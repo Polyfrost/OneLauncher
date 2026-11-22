@@ -153,6 +153,9 @@ const REFUSAL_HOLD: Duration = Duration::from_secs(120);
 const REFUSALS_BEFORE_STOPPING: u32 = 3;
 /// The most of a caller, link or path that is ever shown to the user
 const SHOWN_LIMIT: usize = 120;
+/// Requests answered at once for one game. A game makes a handful; a
+/// question waiting for the user holds one
+const MAX_IN_FLIGHT: usize = 32;
 
 /// Why a question about a change came back no
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,6 +419,9 @@ pub(crate) async fn serve(
         }
     });
 
+    // a game flooding the broker waits for answers instead of piling up
+    // requests, each of which may go to Mojang with the real token
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
     while let Some(frame) = protocol::read_frame(&mut up).await? {
         let (id, request) = match protocol::decode_request(&frame) {
             Ok(decoded) => decoded,
@@ -424,9 +430,13 @@ pub(crate) async fn serve(
                 break;
             }
         };
+        let Ok(permit) = Arc::clone(&in_flight).acquire_owned().await else {
+            break;
+        };
         let shared = Arc::clone(&shared);
         let tx = tx.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             // a host that panics still owes the game an answer, or it waits
             // out its whole timeout
             let reply = tokio::spawn(async move { handle(&shared, request).await })

@@ -764,8 +764,13 @@ impl Component for ClusterSecurity {
                 let protection = match live {
                     Some(live) => live,
                     None => {
-                        oneclient_core::security::predicted_protection(&settings, &folder_name)
-                            .await
+                        oneclient_core::security::predicted_protection(
+                            &state,
+                            cluster_id,
+                            &settings,
+                            &folder_name,
+                        )
+                        .await
                     }
                 };
                 shown.set(Some(protection));

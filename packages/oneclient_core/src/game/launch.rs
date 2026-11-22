@@ -427,7 +427,18 @@ async fn start(
 
     let arg_map = version_info.arguments.clone().unwrap_or_default();
 
-    let protected = protect_launch(state, &cluster, &cwd, &java.absolute_path, account).await?;
+    let x11_game = crate::security::draws_with_x11_only(
+        version_info.libraries.iter().map(|lib| lib.name.as_str()),
+    );
+    let protected = protect_launch(
+        state,
+        &cluster,
+        &cwd,
+        &java.absolute_path,
+        account,
+        x11_game,
+    )
+    .await?;
     // after the sandbox's grants, so they never spread through the links
     let assets = if protected.sandbox.is_sandboxed() {
         match sandboxed_assets(&cluster.dir()?, &assets).await {
@@ -1653,6 +1664,7 @@ async fn protect_launch(
     game_dir: &Path,
     java_path: &str,
     account: &oneclient_auth::MinecraftAccount,
+    x11_game: bool,
 ) -> LauncherResult<ProtectedLaunch> {
     use crate::security::{InstanceSecurity, LauncherBrokerHost};
 
@@ -1760,6 +1772,7 @@ async fn protect_launch(
             temp: temp.clone(),
             microphone,
             localhost: settings.localhost,
+            x11: x11_game,
             #[cfg(unix)]
             discord_socket: unix_discord.as_ref().map(|r| r.path().to_path_buf()),
             #[cfg(not(unix))]

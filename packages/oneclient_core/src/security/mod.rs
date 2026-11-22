@@ -459,17 +459,24 @@ pub async fn shown_protection(
     {
         return live;
     }
-    predicted_protection(&InstanceSecurity::load(cluster_id).await, folder_name).await
+    let settings = InstanceSecurity::load(cluster_id).await;
+    predicted_protection(state, cluster_id, &settings, folder_name).await
 }
 
 /// What the next launch with `settings` will get. Takes the settings rather
 /// than reading them so a view that just changed one shows the result before
 /// the file is written
 pub async fn predicted_protection(
+    state: &crate::state::LauncherState,
+    cluster_id: i64,
     settings: &InstanceSecurity,
     folder_name: &str,
 ) -> oneclient_sandbox::Protection {
     let (sandbox, localhost) = (settings.sandbox, settings.localhost);
+    let x11 = match state.clusters.get(cluster_id).await {
+        Ok(cluster) => version_draws_with_x11_only(&cluster.mc_version),
+        Err(_) => true,
+    };
     let microphone = match settings.microphone {
         Some(choice) => choice,
         None => match paths::cluster_mods_dir(folder_name) {
@@ -479,10 +486,63 @@ pub async fn predicted_protection(
     };
     // finding bubblewrap runs it once
     tokio::task::spawn_blocking(move || {
-        oneclient_sandbox::expected_protection(sandbox, localhost, microphone)
+        oneclient_sandbox::expected_protection(sandbox, localhost, microphone, x11)
     })
     .await
     .unwrap_or_else(|_| oneclient_sandbox::Protection::Off(String::new()))
+}
+
+/// Whether a game with these libraries can only draw through X11: LWJGL 2,
+/// or LWJGL 3 before 3.3.2, whose GLFW predates Wayland. On a Wayland
+/// desktop such a game needs XWayland. A game with neither is assumed to,
+/// so it still gets a window
+pub(crate) fn draws_with_x11_only<'a>(libraries: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut wayland = false;
+    for library in libraries {
+        let mut parts = library.split(':');
+        let (group, name, version) = (parts.next(), parts.next(), parts.next());
+        match (group, name, version) {
+            (Some("org.lwjgl.lwjgl"), Some("lwjgl"), _) => return true,
+            (Some("org.lwjgl"), Some("lwjgl-glfw"), Some(version)) => {
+                if lwjgl_at_least(version, (3, 3, 2)) {
+                    wayland = true;
+                } else {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    !wayland
+}
+
+/// The same from the version name alone, for the badge before a launch:
+/// Minecraft moved to an LWJGL with Wayland in 1.20.5. Names this can't
+/// read, such as snapshots, count as X11 only
+pub fn version_draws_with_x11_only(mc_version: &str) -> bool {
+    let numbers: Vec<u32> = mc_version
+        .split('.')
+        .map_while(|part| part.parse().ok())
+        .collect();
+    match numbers.as_slice() {
+        // 26.1 and on: years for versions
+        [major, ..] if *major >= 2 => false,
+        [1, minor, rest @ ..] => (*minor, rest.first().copied().unwrap_or(0)) < (20, 5),
+        _ => true,
+    }
+}
+
+fn lwjgl_at_least(version: &str, wanted: (u32, u32, u32)) -> bool {
+    let mut numbers = version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let found = (
+        numbers.next().unwrap_or(0),
+        numbers.next().unwrap_or(0),
+        numbers.next().unwrap_or(0),
+    );
+    found >= wanted
 }
 
 pub(crate) async fn has_voice_mod(mods_dir: &Path) -> bool {
@@ -586,6 +646,41 @@ mod tests {
         assert_eq!(back.discord, current.discord);
         assert_eq!(back.app_container_sid, current.app_container_sid);
         assert_eq!(back.protection, current.protection);
+    }
+
+    #[test]
+    fn games_that_need_xwayland_are_told_apart() {
+        use super::{draws_with_x11_only, version_draws_with_x11_only};
+        // 1.8.9: LWJGL 2
+        assert!(draws_with_x11_only([
+            "org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209",
+            "org.lwjgl.lwjgl:lwjgl_util:2.9.4-nightly-20150209",
+        ]));
+        // 1.20.1: GLFW 3.3, X11 only
+        assert!(draws_with_x11_only([
+            "org.lwjgl:lwjgl:3.3.1",
+            "org.lwjgl:lwjgl-glfw:3.3.1",
+            "org.lwjgl:lwjgl-glfw:3.3.1:natives-linux",
+        ]));
+        // 1.21.4: GLFW 3.4, Wayland too
+        assert!(!draws_with_x11_only([
+            "org.lwjgl:lwjgl:3.3.3",
+            "org.lwjgl:lwjgl-glfw:3.3.3",
+            "org.lwjgl:lwjgl-glfw:3.3.3:natives-linux",
+        ]));
+        assert!(draws_with_x11_only(["com.example:other:1.0"]));
+
+        for (version, x11) in [
+            ("1.8.9", true),
+            ("1.20.4", true),
+            ("1.20", true),
+            ("1.20.5", false),
+            ("1.21.4", false),
+            ("26.1", false),
+            ("24w14a", true),
+        ] {
+            assert_eq!(version_draws_with_x11_only(version), x11, "{version}");
+        }
     }
 
     #[test]

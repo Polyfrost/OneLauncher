@@ -236,6 +236,46 @@ async fn links_left_in_the_instance_grant_nothing() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// X servers, XWayland included, also listen on abstract sockets, which no
+/// folder hides and bubblewrap's shared network leaves reachable. From
+/// Linux 6.12 a Landlock scope keeps the game to its own
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn abstract_sockets_outside_stay_out_of_reach() {
+    use std::os::linux::net::SocketAddrExt;
+    let abi = oneclient_sandbox::landlock_abi();
+    let python = Path::new("/usr/bin/python3");
+    if abi < 6 || !python.exists() {
+        eprintln!("skipping: Landlock ABI {abi} can't scope abstract sockets, or no python3");
+        return;
+    }
+    let name = format!("oneclient-escape-{}", std::process::id());
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
+    let connect = format!(
+        "{} -c \"import socket; socket.socket(socket.AF_UNIX).connect('\\0{name}')\"",
+        python.display()
+    );
+    let reachable_outside = std::process::Command::new("/bin/sh")
+        .args(["-c", &connect])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(reachable_outside, "the test's own socket isn't reachable");
+
+    let layout = Layout::new("abstract");
+    let backends = backends(&layout.policy(false)).await;
+    let mut failures = Vec::new();
+    for (name, prepared) in &backends {
+        let (ok, output) = sh(prepared, &layout.instance, &connect).await;
+        if ok {
+            failures.push(format!(
+                "{name}: reached an abstract socket outside: {output}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Other processes of the same user: their environment and their view of
 /// the filesystem (`/proc/<pid>/root`) must stay out of reach, and under
 /// bubblewrap they aren't even listed, since command lines can hold secrets

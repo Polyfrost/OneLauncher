@@ -67,6 +67,9 @@ pub struct SandboxPolicy {
     /// Unix: the launcher's Discord relay socket, shown to the game where
     /// Discord's own would be. Discord's real socket stays out of reach
     pub discord_socket: Option<PathBuf>,
+    /// Linux: the game can only draw through X11 (LWJGL 2, or GLFW before
+    /// 3.4), so on a Wayland desktop it needs XWayland
+    pub x11: bool,
     /// No network at all (installer processors, which only transform jars).
     /// Landlock can't take the network away, so there it stays reachable
     pub offline: bool,
@@ -154,6 +157,13 @@ pub async fn prepare(policy: &SandboxPolicy) -> SandboxResult<Prepared> {
     Ok(unsandboxed("this system has no supported sandbox"))
 }
 
+/// The Landlock ABI this kernel offers, for tests; 0 without Landlock
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn landlock_abi() -> i64 {
+    linux::landlock_abi()
+}
+
 /// Linux: builds the Landlock fallback even where bubblewrap is installed,
 /// so tests can check both backends on one machine
 #[cfg(target_os = "linux")]
@@ -179,8 +189,13 @@ pub const SANDBOX_OFF: &str = "The sandbox is turned off for this instance";
 /// The protection a launch with these settings will get, for the UI before
 /// the game runs. [`prepare`] decides for real; this asks the same questions
 /// of the system without building a sandbox
-pub fn expected_protection(sandbox: bool, localhost: bool, microphone: bool) -> Protection {
-    let _ = (localhost, microphone);
+pub fn expected_protection(
+    sandbox: bool,
+    localhost: bool,
+    microphone: bool,
+    x11: bool,
+) -> Protection {
+    let _ = (localhost, microphone, x11);
     if !sandbox {
         return Protection::Off(SANDBOX_OFF.into());
     }
@@ -189,7 +204,7 @@ pub fn expected_protection(sandbox: bool, localhost: bool, microphone: bool) -> 
     #[cfg(target_os = "macos")]
     return macos::expected();
     #[cfg(target_os = "linux")]
-    return linux::expected(microphone);
+    return linux::expected(microphone, x11);
     #[allow(unreachable_code)]
     Protection::Off("this system has no supported sandbox".into())
 }
@@ -342,14 +357,17 @@ mod tests {
     #[test]
     fn the_prediction_follows_the_settings() {
         assert_eq!(
-            expected_protection(false, false, false),
+            expected_protection(false, false, false, false),
             Protection::Off(SANDBOX_OFF.into())
         );
         #[cfg(windows)]
         {
-            assert_eq!(expected_protection(true, false, false), Protection::Full);
+            assert_eq!(
+                expected_protection(true, false, false, false),
+                Protection::Full
+            );
             assert!(matches!(
-                expected_protection(true, true, false),
+                expected_protection(true, true, false, false),
                 Protection::Partial(gaps) if gaps.len() == 1
             ));
         }

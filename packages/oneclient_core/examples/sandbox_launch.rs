@@ -123,7 +123,12 @@ async fn main() -> LauncherResult<()> {
 
     println!(
         "\nProtection this system gives: {:?}",
-        oneclient_sandbox::expected_protection(args.sandbox, false, false)
+        oneclient_sandbox::expected_protection(
+            args.sandbox,
+            false,
+            false,
+            oneclient_core::security::version_draws_with_x11_only(&args.version),
+        )
     );
     println!("Instance: {}\n", cluster_dir.display());
 

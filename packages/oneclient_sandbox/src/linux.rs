@@ -6,6 +6,11 @@
 //! keyring can't be asked for passwords. Landlock (kernel 5.13+) restricts
 //! file access without namespaces but can't hide sockets, so it is reported
 //! as partial protection.
+//!
+//! bubblewrap leaves the game on the host's network, where X servers also
+//! listen on abstract sockets that no folder hides. From Linux 6.12 a
+//! Landlock scope keeps the game to its own abstract sockets, so it only
+//! reaches XWayland when its Minecraft version can't draw any other way.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -22,6 +27,8 @@ pub(crate) enum Plan {
     Bwrap {
         program: PathBuf,
         args: Vec<OsString>,
+        /// Abstract sockets and signals kept inside the sandbox
+        scoped: bool,
         gaps: Vec<String>,
     },
     Landlock {
@@ -42,6 +49,9 @@ const FLATPAK_OFF: &str = "Flatpak's portal couldn't start a sandbox for the gam
 const AUDIO_GAP: &str =
     "Game audio goes through your sound server, which can't keep the microphone out on Linux";
 const X11_GAP: &str = "X11 lets any window read the keyboard and screen of others; use a Wayland session for full protection";
+const XWAYLAND_GAP: &str = "This version of Minecraft can only draw through XWayland, where X11 apps can read each other's keyboard and screen";
+const OLD_KERNEL_GAP: &str = "Linux before 6.12 can't keep the game away from XWayland, where X11 apps can read each other's keyboard and screen";
+const LANDLOCK_XWAYLAND_GAP: &str = "Without bubblewrap the game can reach XWayland, where X11 apps can read each other's keyboard and screen";
 const NO_BWRAP_GAP: &str = "bubblewrap isn't available, so the game can still reach the keyring and other apps through D-Bus; install bubblewrap for full protection";
 const BWRAP_BLOCKED_GAP: &str = "Your system blocks bubblewrap (on Ubuntu 23.10 and later, AppArmor does), so the game can still reach the keyring and other apps through D-Bus; allow bubblewrap in AppArmor for full protection";
 
@@ -80,6 +90,108 @@ fn x11() -> bool {
     std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none()
 }
 
+/// A Wayland desktop that also runs XWayland for X11 apps
+fn xwayland() -> bool {
+    std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// The Landlock ABI this kernel offers; 0 without Landlock
+pub(crate) fn landlock_abi() -> i64 {
+    static FOUND: OnceLock<i64> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        // LANDLOCK_CREATE_RULESET_VERSION asks for the ABI, not a ruleset
+        const VERSION: libc::c_uint = 1;
+        // SAFETY: no attributes, so nothing is read from memory
+        let abi = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+                VERSION,
+            )
+        };
+        abi.max(0)
+    })
+}
+
+/// A ruleset that only keeps abstract sockets and signals in the sandbox
+fn scope_ruleset() -> Result<landlock::RulesetCreated, landlock::RulesetError> {
+    Ruleset::default().scope(Scope::from_all(ABI::V6))?.create()
+}
+
+/// Applies `ruleset` in the child, just before it runs its program.
+/// Landlock domains carry over into bubblewrap's namespaces and everything
+/// started from there
+fn restrict_on_exec(command: &mut std::process::Command, ruleset: landlock::RulesetCreated) {
+    use std::os::unix::process::CommandExt;
+    let slot = Mutex::new(Some(ruleset));
+    // SAFETY: the closure only takes a prepared ruleset out of an
+    // uncontended mutex and makes the restrict syscalls; no allocation
+    // happens between fork and exec
+    unsafe {
+        command.pre_exec(move || {
+            let ruleset = slot.lock().ok().and_then(|mut s| s.take());
+            if let Some(ruleset) = ruleset {
+                match ruleset.restrict_self() {
+                    Ok(status) if status.ruleset != RulesetStatus::NotEnforced => {}
+                    Ok(_) => return Err(std::io::Error::other("landlock not enforced")),
+                    Err(_) => return Err(std::io::Error::other("landlock failed")),
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Whether bubblewrap runs here inside a Landlock scope. That needs Linux
+/// 6.12 (ABI 6) and a bubblewrap that isn't setuid: a scope needs
+/// `no_new_privs`, under which a setuid program can't gain its privileges.
+/// Tried once for real, so a system where the two don't mix keeps a working
+/// sandbox and reports the gap
+fn scoped_bwrap(program: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| {
+        if landlock_abi() < 6 {
+            return false;
+        }
+        let setuid = std::fs::metadata(program).is_ok_and(|m| m.permissions().mode() & 0o4000 != 0);
+        let Ok(ruleset) =
+            scope_ruleset().inspect_err(|err| tracing::debug!("no Landlock scope: {err}"))
+        else {
+            return false;
+        };
+        if setuid {
+            return false;
+        }
+        let mut probe = std::process::Command::new(program);
+        probe
+            .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        restrict_on_exec(&mut probe, ruleset);
+        probe.status().is_ok_and(|s| s.success())
+    })
+}
+
+/// What a sandbox on the desktop shows the game of X11, as gaps; `bind` is
+/// whether to show it the X socket folder
+fn display_gaps(bwrap_scoped: Option<bool>, x11_game: bool) -> (bool, Vec<String>) {
+    if x11() {
+        return (true, vec![X11_GAP.into()]);
+    }
+    if !xwayland() {
+        return (false, Vec::new());
+    }
+    match bwrap_scoped {
+        // Landlock can't hide the socket folder, or connecting to a socket
+        None => (false, vec![LANDLOCK_XWAYLAND_GAP.into()]),
+        Some(_) if x11_game => (true, vec![XWAYLAND_GAP.into()]),
+        Some(true) => (false, Vec::new()),
+        Some(false) => (false, vec![OLD_KERNEL_GAP.into()]),
+    }
+}
+
 fn flatpak_gaps() -> Vec<String> {
     let mut gaps = vec![crate::flatpak::GAP.to_string()];
     if x11() {
@@ -89,23 +201,23 @@ fn flatpak_gaps() -> Vec<String> {
 }
 
 /// What [`Plan::build`] would report, without building anything
-pub(crate) fn expected(microphone: bool) -> Protection {
+pub(crate) fn expected(microphone: bool, x11_game: bool) -> Protection {
     if std::env::var_os("FLATPAK_ID").is_some() {
         return match flatpak_spawn() {
             Some(_) => Protection::Partial(flatpak_gaps()),
             None => Protection::Off(FLATPAK_OFF.into()),
         };
     }
-    if bwrap().is_none() {
-        return Protection::Partial(vec![no_bwrap_gap()]);
-    }
+    let Some(program) = bwrap() else {
+        let mut gaps = vec![no_bwrap_gap()];
+        gaps.extend(display_gaps(None, x11_game).1);
+        return Protection::Partial(gaps);
+    };
     let mut gaps = Vec::new();
     if !sound_sockets().is_empty() && !microphone {
         gaps.push(AUDIO_GAP.into());
     }
-    if x11() {
-        gaps.push(X11_GAP.into());
-    }
+    gaps.extend(display_gaps(Some(scoped_bwrap(program)), x11_game).1);
     if gaps.is_empty() {
         Protection::Full
     } else {
@@ -243,7 +355,6 @@ impl Plan {
         }
 
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        let x11 = x11();
 
         if let Some(program) = bwrap().filter(|_| use_bwrap) {
             let mut args: Vec<OsString> = Vec::new();
@@ -300,7 +411,8 @@ impl Plan {
                 args.push(home.into());
             }
 
-            let mut gaps = Vec::new();
+            let scoped = scoped_bwrap(program);
+            let (show_x, mut gaps) = display_gaps(Some(scoped), policy.x11);
             if let Some(runtime_dir) = &runtime_dir {
                 args.push("--dir".into());
                 args.push(runtime_dir.clone().into());
@@ -327,7 +439,7 @@ impl Plan {
             if !sound.is_empty() && !policy.microphone {
                 gaps.push(AUDIO_GAP.into());
             }
-            if x11 {
+            if show_x {
                 push(
                     &mut args,
                     &["--ro-bind-try", "/tmp/.X11-unix", "/tmp/.X11-unix"],
@@ -335,7 +447,6 @@ impl Plan {
                 if let Some(auth) = std::env::var_os("XAUTHORITY") {
                     bind(&mut args, "--ro-bind-try", Path::new(&auth));
                 }
-                gaps.push(X11_GAP.into());
             }
 
             for dir in &read {
@@ -349,6 +460,9 @@ impl Plan {
                 // its own process list: other programs' command lines can
                 // hold secrets, and nothing in a game needs to see them
                 &[
+                    // no controlling terminal: a game that could open the
+                    // launcher's could type commands into it (TIOCSTI)
+                    "--new-session",
                     "--unshare-ipc",
                     "--unshare-pid",
                     // the PID the launcher holds is bwrap's: killing it must
@@ -367,6 +481,7 @@ impl Plan {
             return Ok(Self::Bwrap {
                 program: program.clone(),
                 args,
+                scoped,
                 gaps,
             });
         }
@@ -397,13 +512,11 @@ impl Plan {
         }
         read.extend(resolver_file());
         let mut write = write;
-        write.push(PathBuf::from("/dev"));
+        write.extend(devices(policy.microphone));
+        let mut gaps = vec![no_bwrap_gap()];
+        gaps.extend(display_gaps(None, policy.x11).1);
 
-        Ok(Self::Landlock {
-            read,
-            write,
-            gaps: vec![no_bwrap_gap()],
-        })
+        Ok(Self::Landlock { read, write, gaps })
     }
 
     pub(crate) fn protection(&self) -> Protection {
@@ -427,43 +540,66 @@ impl Plan {
                     .spawn()
                     .map(GameChild::Tokio)
             }
-            Self::Bwrap { program, args, .. } => {
+            Self::Bwrap {
+                program,
+                args,
+                scoped,
+                ..
+            } => {
                 let mut prefix = args.clone();
                 // `--chdir` goes before `--`
                 let dashes = prefix.len() - 1;
                 prefix.insert(dashes, spec.cwd.clone().into());
                 prefix.insert(dashes, "--chdir".into());
-                spec.into_tokio(Some((program.clone(), prefix)))
-                    .spawn()
-                    .map(GameChild::Tokio)
+                let mut command = spec.into_tokio(Some((program.clone(), prefix)));
+                if *scoped {
+                    let ruleset = scope_ruleset()
+                        .map_err(|e| std::io::Error::other(format!("landlock: {e}")))?;
+                    restrict_on_exec(command.as_std_mut(), ruleset);
+                }
+                command.spawn().map(GameChild::Tokio)
             }
             Self::Landlock { read, write, .. } => {
                 let ruleset = landlock_ruleset(read, write)
                     .map_err(|e| std::io::Error::other(format!("landlock: {e}")))?;
-                let slot = Mutex::new(Some(ruleset));
                 let mut command = spec.into_tokio(None);
-                // SAFETY: the closure only takes a prepared ruleset out of an
-                // uncontended mutex and makes the restrict syscalls; no
-                // allocation happens between fork and exec
-                unsafe {
-                    command.pre_exec(move || {
-                        let ruleset = slot.lock().ok().and_then(|mut s| s.take());
-                        if let Some(ruleset) = ruleset {
-                            match ruleset.restrict_self() {
-                                Ok(status) if status.ruleset != RulesetStatus::NotEnforced => {}
-                                Ok(_) => {
-                                    return Err(std::io::Error::other("landlock not enforced"));
-                                }
-                                Err(_) => return Err(std::io::Error::other("landlock failed")),
-                            }
-                        }
-                        Ok(())
-                    });
-                }
+                restrict_on_exec(command.as_std_mut(), ruleset);
                 command.spawn().map(GameChild::Tokio)
             }
         }
     }
+}
+
+/// The devices a game uses, for Landlock: never all of `/dev`, which holds
+/// the terminals (where a game could type into the launcher's) and more
+fn devices(microphone: bool) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = [
+        "/dev/null",
+        "/dev/zero",
+        "/dev/full",
+        "/dev/random",
+        "/dev/urandom",
+        "/dev/shm",
+        "/dev/dri",
+        // WSL's GPU
+        "/dev/dxg",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    if microphone {
+        found.push(PathBuf::from("/dev/snd"));
+    }
+    if let Ok(entries) = std::fs::read_dir("/dev") {
+        found.extend(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("nvidia"))
+                .map(|entry| entry.path()),
+        );
+    }
+    found.retain(|path| path.exists());
+    found
 }
 
 fn landlock_ruleset(

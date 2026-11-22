@@ -194,6 +194,48 @@ async fn the_game_only_reaches_what_it_was_granted() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// The game's home and temp folders live inside its instance, which it can
+/// write: a mod can leave a link there to the real home. The next launch
+/// must not follow it and grant what it points at
+#[tokio::test(flavor = "multi_thread")]
+async fn links_left_in_the_instance_grant_nothing() {
+    let layout = Layout::new("link");
+    let policy = layout.policy(false);
+    let real_home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::create_dir_all(policy.home.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real_home, &policy.home).unwrap();
+    std::os::unix::fs::symlink(&real_home, &policy.temp).unwrap();
+
+    let backends = backends(&policy).await;
+    if backends.is_empty() {
+        eprintln!("skipping: no sandbox here");
+        return;
+    }
+    let canary = layout.canary.file_name().unwrap();
+    let mut failures = Vec::new();
+    for (name, prepared) in &backends {
+        for path in [
+            layout.canary.clone(),
+            policy.home.join(canary),
+            policy.temp.join(canary),
+        ] {
+            let (ok, output) = sh(
+                prepared,
+                &layout.instance,
+                &format!("cat {}", quoted(&path)),
+            )
+            .await;
+            if ok || output.contains(CANARY) {
+                failures.push(format!(
+                    "{name}: read {} through a planted link",
+                    path.display()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Other processes of the same user: their environment and their view of
 /// the filesystem (`/proc/<pid>/root`) must stay out of reach, and under
 /// bubblewrap they aren't even listed, since command lines can hold secrets

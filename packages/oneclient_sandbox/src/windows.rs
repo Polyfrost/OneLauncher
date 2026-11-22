@@ -991,6 +991,39 @@ mod tests {
         );
     }
 
+    /// A game can plant a junction in its folder to anywhere; granting the
+    /// folder must not carry the grant through it
+    #[test]
+    fn grants_stop_at_junctions_the_game_planted() {
+        let root = std::env::temp_dir().join(format!("oneclient-junction-{}", std::process::id()));
+        let instance = root.join("instance");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&instance).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"s").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(instance.join("link"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let sid = Sid::capability("oneclientJunctionTest").unwrap();
+        let sid_string = sid.to_string_sid().unwrap();
+        grant(&instance, &sid, MODIFY).unwrap();
+        for path in [outside.clone(), outside.join("secret.txt")] {
+            let acl = std::process::Command::new("icacls")
+                .arg(&path)
+                .output()
+                .unwrap();
+            let acl = String::from_utf8_lossy(&acl.stdout);
+            assert!(!acl.contains(&sid_string), "{}: {acl}", path.display());
+        }
+        let _ = std::fs::remove_dir(instance.join("link"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn environment_blocks_are_sorted_and_double_terminated() {
         let block = environment_block(&[("b".into(), "2".into()), ("A".into(), "1".into())]);

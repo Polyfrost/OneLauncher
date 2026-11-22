@@ -31,15 +31,12 @@ pub(crate) fn spawn_args(
         arg.push(path.as_os_str());
         args.push(arg);
     };
-    for dir in policy
-        .read_write
-        .iter()
-        .chain(&policy.extra_read_write)
-        .chain([&policy.home, &policy.temp])
-    {
+    for dir in &crate::write_roots(policy) {
         expose(&mut args, "sandbox-expose-path", dir);
     }
-    for dir in policy.runtime.iter().chain(&policy.extra_read_only) {
+    let read =
+        crate::outside_write_roots(policy.runtime.iter().chain(&policy.extra_read_only), policy);
+    for dir in &read {
         expose(&mut args, "sandbox-expose-path-ro", dir);
     }
     // the Discord relay: libraries find it through TMPDIR, as on macOS
@@ -109,9 +106,10 @@ mod tests {
                 "--sandbox-flag=share-display",
                 "--sandbox-flag=share-sound",
                 "--sandbox-flag=share-gpu",
+                // home and temp are inside the instance: exposed through
+                // it, never on their own, where a link the game left in
+                // their place would be followed
                 "--sandbox-expose-path=/data/clusters/a",
-                "--sandbox-expose-path=/data/clusters/a/.oneclient/home",
-                "--sandbox-expose-path=/data/clusters/a/.oneclient/tmp",
                 "--sandbox-expose-path-ro=/data/metadata",
                 "--sandbox-expose-path-ro=/home/u/Pictures",
                 "--sandbox-expose-path=/run/user/1/oneclient-discord-1",

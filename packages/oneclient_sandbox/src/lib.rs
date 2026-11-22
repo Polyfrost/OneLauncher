@@ -111,6 +111,7 @@ enum Backend {
 /// launch on an unsupported system; it reports [`Protection::Off`] instead
 pub async fn prepare(policy: &SandboxPolicy) -> SandboxResult<Prepared> {
     for dir in [&policy.home, &policy.temp] {
+        replace_link(dir);
         polyio::create_dir_all(dir)
             .await
             .map_err(|e| SandboxError::Setup(e.to_string()))?;
@@ -159,6 +160,7 @@ pub async fn prepare(policy: &SandboxPolicy) -> SandboxResult<Prepared> {
 #[doc(hidden)]
 pub async fn prepare_landlock(policy: &SandboxPolicy) -> SandboxResult<Prepared> {
     for dir in [&policy.home, &policy.temp] {
+        replace_link(dir);
         polyio::create_dir_all(dir)
             .await
             .map_err(|e| SandboxError::Setup(e.to_string()))?;
@@ -190,6 +192,51 @@ pub fn expected_protection(sandbox: bool, localhost: bool, microphone: bool) -> 
     return linux::expected(microphone);
     #[allow(unreachable_code)]
     Protection::Off("this system has no supported sandbox".into())
+}
+
+/// The folders the game may write, without those inside another one
+pub(crate) fn write_roots(policy: &SandboxPolicy) -> Vec<PathBuf> {
+    let all: Vec<PathBuf> = policy
+        .read_write
+        .iter()
+        .chain(&policy.extra_read_write)
+        .chain([&policy.home, &policy.temp])
+        .cloned()
+        .collect();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for dir in &all {
+        let inside_another = all
+            .iter()
+            .any(|other| other != dir && dir.starts_with(other) && !other.starts_with(dir));
+        if !inside_another && !roots.contains(dir) {
+            roots.push(dir.clone());
+        }
+    }
+    roots
+}
+
+/// `dirs` without those inside one of the folders the game may write. The
+/// game reaches those through that folder already, and it may have replaced
+/// one with a link to anywhere (`.oneclient/home` to the real home): granted
+/// on its own, a sandbox would follow the link and grant where it points
+pub(crate) fn outside_write_roots<'a>(
+    dirs: impl IntoIterator<Item = &'a PathBuf>,
+    policy: &SandboxPolicy,
+) -> Vec<PathBuf> {
+    let roots = write_roots(policy);
+    dirs.into_iter()
+        .filter(|dir| !roots.iter().any(|root| dir.starts_with(root)))
+        .cloned()
+        .collect()
+}
+
+/// Makes `dir` a real folder again if the game left a link in its place, so
+/// the game's home and temp files stay where the launcher put them
+fn replace_link(dir: &std::path::Path) {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        tracing::warn!(dir = %dir.display(), "replacing a link the game left in its own folder");
+        let _ = std::fs::remove_file(dir).or_else(|_| std::fs::remove_dir(dir));
+    }
 }
 
 /// For instances the user opted out of the sandbox
@@ -258,6 +305,37 @@ pub fn forget_instance(instance_id: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_inside_the_instance_are_never_granted_on_their_own() {
+        let instance = PathBuf::from("/data/clusters/a");
+        let policy = SandboxPolicy {
+            runtime: vec![PathBuf::from("/data/metadata")],
+            read_write: vec![instance.clone()],
+            extra_read_only: vec![instance.join("screenshots"), PathBuf::from("/pics")],
+            extra_read_write: vec![PathBuf::from("/shared"), PathBuf::from("/shared/inner")],
+            home: instance.join(".oneclient/home"),
+            temp: instance.join(".oneclient/tmp"),
+            ..Default::default()
+        };
+        assert_eq!(
+            write_roots(&policy),
+            [instance.clone(), PathBuf::from("/shared")]
+        );
+        assert_eq!(
+            outside_write_roots(
+                policy.runtime.iter().chain(&policy.extra_read_only),
+                &policy
+            ),
+            [PathBuf::from("/data/metadata"), PathBuf::from("/pics")]
+        );
+        // a home outside the instance is still granted
+        let apart = SandboxPolicy {
+            home: PathBuf::from("/data/homes/a"),
+            ..policy
+        };
+        assert!(write_roots(&apart).contains(&PathBuf::from("/data/homes/a")));
+    }
 
     #[test]
     fn the_prediction_follows_the_settings() {

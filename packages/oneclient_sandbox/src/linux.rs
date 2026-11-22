@@ -233,19 +233,11 @@ impl Plan {
             });
         }
 
-        let mut read: Vec<PathBuf> = policy
-            .runtime
-            .iter()
-            .chain(&policy.extra_read_only)
-            .cloned()
-            .collect();
-        let write: Vec<PathBuf> = policy
-            .read_write
-            .iter()
-            .chain(&policy.extra_read_write)
-            .chain([&policy.home, &policy.temp])
-            .cloned()
-            .collect();
+        let mut read = crate::outside_write_roots(
+            policy.runtime.iter().chain(&policy.extra_read_only),
+            policy,
+        );
+        let write = crate::write_roots(policy);
         for dir in &write {
             std::fs::create_dir_all(dir)?;
         }

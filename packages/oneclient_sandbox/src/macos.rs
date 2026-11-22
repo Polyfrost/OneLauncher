@@ -34,15 +34,12 @@ pub(crate) fn profile(policy: &SandboxPolicy, home: &Path) -> String {
         "(allow file-read-metadata (literal {}))\n",
         quote(home)
     ));
-    for dir in policy.runtime.iter().chain(&policy.extra_read_only) {
+    let read =
+        crate::outside_write_roots(policy.runtime.iter().chain(&policy.extra_read_only), policy);
+    for dir in &read {
         p.push_str(&format!("(allow file-read* (subpath {}))\n", quote(dir)));
     }
-    for dir in policy
-        .read_write
-        .iter()
-        .chain(&policy.extra_read_write)
-        .chain([&policy.home, &policy.temp])
-    {
+    for dir in &crate::write_roots(policy) {
         p.push_str(&format!(
             "(allow file-read* file-write* (subpath {}))\n",
             quote(dir)

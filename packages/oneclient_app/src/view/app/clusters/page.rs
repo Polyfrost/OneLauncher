@@ -10,9 +10,8 @@ use oneclient_core::settings::ViewLayout;
 use crate::components::ClusterMenuTarget;
 use crate::components::{
     ART_PREVIEW_EDGE, Button, Dropdown, DynamicArt, FilterMenu, FilterOption, Icon, IconType,
-    InstanceRow, ProtectionBadge, ScrollArea, Segment, SegmentedControl, TabBar, TabItem, TextInput,
-    VersionCard,
-    open_folder_button,
+    InstanceRow, ProtectionBadge, ScrollArea, Segment, SegmentedControl, TabBar, TabItem,
+    TextInput, VersionCard, open_folder_button,
 };
 use crate::hooks::{
     settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_game_snapshot,
@@ -878,6 +877,7 @@ impl Component for Sidebar {
                             .horizontal()
                             .width(Size::fill())
                             .content(Content::Flex)
+                            .cross_align(Alignment::Center)
                             .spacing(8.)
                             .child(play_button(
                                 cluster_id,
@@ -885,14 +885,13 @@ impl Component for Sidebar {
                                 launch_button_state(&game, cluster_id, syncing, shared_dir_taken),
                             ))
                             .child(
-                                rect()
-                                    .height(Size::fill())
-                                    .padding(Gaps::new(0., 4., 0., 4.))
-                                    .main_align(Alignment::Center)
-                                    .child(
-                                        ProtectionBadge::new(cluster_id, self.folder_name.clone())
-                                            .size(16.),
-                                    ),
+                                // not `height(fill)`: in this auto-height row
+                                // it takes the whole sidebar and squeezes out
+                                // the title and details above
+                                rect().padding(Gaps::new(0., 4., 0., 4.)).child(
+                                    ProtectionBadge::new(cluster_id, self.folder_name.clone())
+                                        .size(16.),
+                                ),
                             )
                             .child(
                                 Button::new()

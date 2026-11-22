@@ -12,7 +12,10 @@ const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 pub(crate) struct Profile {
     source: Option<String>,
+    localhost: bool,
 }
+
+const LOCALHOST_GAP: &str = "This instance can reach servers running on this computer";
 
 fn quote(path: &Path) -> String {
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -58,6 +61,9 @@ pub(crate) fn profile(policy: &SandboxPolicy, home: &Path) -> String {
     }
     if policy.offline {
         p.push_str("(deny network*)\n");
+    } else if !policy.localhost {
+        // servers on this computer, such as a browser's debugging port
+        p.push_str("(deny network-outbound (remote ip \"localhost:*\"))\n");
     }
     // other apps: no scripting them, no asking the keychain
     p.push_str("(deny appleevent-send)\n");
@@ -70,11 +76,19 @@ pub(crate) fn profile(policy: &SandboxPolicy, home: &Path) -> String {
 }
 
 /// What [`Profile::build`] would report, without building anything
-pub(crate) fn expected() -> Protection {
+pub(crate) fn expected(localhost: bool) -> Protection {
     if Path::new(SANDBOX_EXEC).exists() && std::env::var_os("HOME").is_some() {
-        Protection::Full
+        protected(localhost)
     } else {
         Protection::Off(MISSING.into())
+    }
+}
+
+fn protected(localhost: bool) -> Protection {
+    if localhost {
+        Protection::Partial(vec![LOCALHOST_GAP.into()])
+    } else {
+        Protection::Full
     }
 }
 
@@ -82,23 +96,31 @@ const MISSING: &str = "sandbox-exec is missing on this Mac";
 
 impl Profile {
     pub(crate) fn build(policy: &SandboxPolicy) -> SandboxResult<Self> {
+        let localhost = policy.localhost && !policy.offline;
         if !Path::new(SANDBOX_EXEC).exists() {
-            return Ok(Self { source: None });
+            return Ok(Self {
+                source: None,
+                localhost,
+            });
         }
         let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-            return Ok(Self { source: None });
+            return Ok(Self {
+                source: None,
+                localhost,
+            });
         };
         for dir in policy.read_write.iter().chain([&policy.home, &policy.temp]) {
             std::fs::create_dir_all(dir)?;
         }
         Ok(Self {
             source: Some(profile(policy, &home)),
+            localhost,
         })
     }
 
     pub(crate) fn protection(&self) -> Protection {
         match self.source {
-            Some(_) => Protection::Full,
+            Some(_) => protected(self.localhost),
             None => Protection::Off(MISSING.into()),
         }
     }
@@ -135,6 +157,15 @@ mod tests {
         let allow = p.find("instance \\\"x\\\"").unwrap();
         assert!(deny < allow);
         assert!(p.contains("(deny device-microphone)"));
+        assert!(p.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
+        let open = profile(
+            &SandboxPolicy {
+                localhost: true,
+                ..policy
+            },
+            Path::new("/Users/me"),
+        );
+        assert!(!open.contains("localhost"));
         assert!(p.contains(
             "(deny network-outbound (remote unix-socket (path-regex #\"/discord-ipc-[0-9]+$\")))"
         ));

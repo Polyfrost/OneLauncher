@@ -91,6 +91,20 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo test -p oneclient_sandbox --test escape_unix -- --nocapture --test-threads=1
 
+      # the same tests under bubblewrap in pasta's network, which keeps
+      # servers on this computer out: 24.04 packages passt, and lifting
+      # AppArmor's block lets bubblewrap run. Runner kernels from 6.12 also
+      # check the Landlock scope on abstract sockets
+      - name: (Ubuntu 24.04) Escape tests under bubblewrap and pasta
+        if: matrix.platform == 'ubuntu-24.04'
+        env:
+          ONECLIENT_EXPECT_PASTA: '1'
+        run: |
+          sudo apt-get install -y --no-install-recommends passt
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          echo "kernel $(uname -r)"
+          cargo test -p oneclient_sandbox --test escape_unix -- --nocapture --test-threads=1
+
   # a real game in the real sandbox: the tests above never open a window,
   # which is how the display bug under WSLg went unseen
   launch:

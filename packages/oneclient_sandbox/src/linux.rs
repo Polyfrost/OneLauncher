@@ -11,6 +11,11 @@
 //! listen on abstract sockets that no folder hides. From Linux 6.12 a
 //! Landlock scope keeps the game to its own abstract sockets, so it only
 //! reaches XWayland when its Minecraft version can't draw any other way.
+//!
+//! The host's network also means servers on this computer: a local proxy,
+//! a browser's remote-debugging port. Where `pasta` (from passt) is
+//! installed, the game gets a network namespace of its own instead, which
+//! pasta connects to the internet without the host's loopback.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -29,6 +34,8 @@ pub(crate) enum Plan {
         args: Vec<OsString>,
         /// Abstract sockets and signals kept inside the sandbox
         scoped: bool,
+        /// `pasta`, which starts bubblewrap in a network of its own
+        network: Option<PathBuf>,
         gaps: Vec<String>,
     },
     Landlock {
@@ -52,6 +59,10 @@ const X11_GAP: &str = "X11 lets any window read the keyboard and screen of other
 const XWAYLAND_GAP: &str = "This version of Minecraft can only draw through XWayland, where X11 apps can read each other's keyboard and screen";
 const OLD_KERNEL_GAP: &str = "Linux before 6.12 can't keep the game away from XWayland, where X11 apps can read each other's keyboard and screen";
 const LANDLOCK_XWAYLAND_GAP: &str = "Without bubblewrap the game can reach XWayland, where X11 apps can read each other's keyboard and screen";
+const LOCALHOST_GAP: &str = "This instance can reach servers running on this computer";
+const NO_PASTA_GAP: &str = "The game can reach servers running on this computer, such as a browser's debugging port; install passt (pasta) to keep them out";
+const LANDLOCK_LOCALHOST_GAP: &str =
+    "Without bubblewrap the game can reach servers running on this computer";
 const NO_BWRAP_GAP: &str = "bubblewrap isn't available, so the game can still reach the keyring and other apps through D-Bus; install bubblewrap for full protection";
 const BWRAP_BLOCKED_GAP: &str = "Your system blocks bubblewrap (on Ubuntu 23.10 and later, AppArmor does), so the game can still reach the keyring and other apps through D-Bus; allow bubblewrap in AppArmor for full protection";
 
@@ -200,8 +211,120 @@ fn flatpak_gaps() -> Vec<String> {
     gaps
 }
 
+/// Whether the game can reach servers on this computer, as a gap
+fn localhost_gap(localhost: bool, bwrap: bool, isolated: bool) -> Option<String> {
+    let gap = if localhost {
+        LOCALHOST_GAP
+    } else if !bwrap {
+        LANDLOCK_LOCALHOST_GAP
+    } else if !isolated {
+        NO_PASTA_GAP
+    } else {
+        return None;
+    };
+    Some(gap.into())
+}
+
+/// The address the game sends DNS to inside its own network; pasta passes
+/// it on to the host's resolver, which may well listen on the host's
+/// loopback (systemd-resolved's 127.0.0.53)
+const FORWARDED_DNS: &str = "169.254.0.53";
+
+/// `pasta` options that give the game a network of its own: on the
+/// internet, with the host's loopback out of reach, and ending in `--`
+fn pasta_args() -> Vec<OsString> {
+    [
+        "--config-net",
+        "--quiet",
+        // the gateway is just the way out, never a way to the host itself
+        "--no-map-gw",
+        // the host's listening ports stay out of the game's network...
+        "-T",
+        "none",
+        "-U",
+        "none",
+        // ...while the game's own (a world opened to LAN, voice chat) are
+        // offered on the host, as without the sandbox
+        "-t",
+        "auto",
+        "-u",
+        "auto",
+        "--dns-forward",
+        FORWARDED_DNS,
+        "--",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect()
+}
+
+fn pasta_candidates() -> Vec<PathBuf> {
+    [
+        std::env::var_os("ONECLIENT_PASTA").map(PathBuf::from),
+        std::env::var_os("APPDIR").map(|d| PathBuf::from(d).join("usr/bin/pasta")),
+        Some(PathBuf::from("/usr/bin/pasta")),
+        Some(PathBuf::from("/usr/local/bin/pasta")),
+        Some(PathBuf::from("/run/current-system/sw/bin/pasta")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// `pasta`, when it starts bubblewrap here (with the Landlock scope when
+/// `scoped`). Tried once for real: AppArmor or a kernel can stop the two
+/// from nesting, and then the game keeps the host's network
+fn isolating_pasta(bwrap: &Path, scoped: bool) -> Option<&'static PathBuf> {
+    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            pasta_candidates().into_iter().find(|pasta| {
+                if !pasta.is_file() {
+                    return false;
+                }
+                let mut probe = std::process::Command::new(pasta);
+                probe
+                    .args(pasta_args())
+                    .arg(bwrap)
+                    .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                if scoped {
+                    let Ok(ruleset) = scope_ruleset() else {
+                        return false;
+                    };
+                    restrict_on_exec(&mut probe, ruleset);
+                }
+                probe.status().is_ok_and(|s| s.success())
+            })
+        })
+        .as_ref()
+}
+
+/// The game's resolver file in its own network, written where the game
+/// can't see it: DNS to the address pasta forwards, and the host's search
+/// domains and options. With where it goes, which is where the host's
+/// `/etc/resolv.conf` really is: bubblewrap won't mount over a link
+fn forwarded_resolver(runtime_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let real = std::fs::canonicalize("/etc/resolv.conf").ok()?;
+    let host = std::fs::read_to_string(&real).ok()?;
+    let mut text = format!("nameserver {FORWARDED_DNS}\n");
+    for line in host.lines() {
+        let directive = line.split_whitespace().next().unwrap_or_default();
+        if matches!(directive, "search" | "domain" | "options") {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    let file = runtime_dir.join("oneclient-resolv.conf");
+    let part = runtime_dir.join(format!("oneclient-resolv.conf.{}", std::process::id()));
+    std::fs::write(&part, text).ok()?;
+    std::fs::rename(&part, &file).ok()?;
+    Some((file, real))
+}
+
 /// What [`Plan::build`] would report, without building anything
-pub(crate) fn expected(microphone: bool, x11_game: bool) -> Protection {
+pub(crate) fn expected(microphone: bool, x11_game: bool, localhost: bool) -> Protection {
     if std::env::var_os("FLATPAK_ID").is_some() {
         return match flatpak_spawn() {
             Some(_) => Protection::Partial(flatpak_gaps()),
@@ -211,13 +334,18 @@ pub(crate) fn expected(microphone: bool, x11_game: bool) -> Protection {
     let Some(program) = bwrap() else {
         let mut gaps = vec![no_bwrap_gap()];
         gaps.extend(display_gaps(None, x11_game).1);
+        gaps.extend(localhost_gap(localhost, false, false));
         return Protection::Partial(gaps);
     };
     let mut gaps = Vec::new();
     if !sound_sockets().is_empty() && !microphone {
         gaps.push(AUDIO_GAP.into());
     }
-    gaps.extend(display_gaps(Some(scoped_bwrap(program)), x11_game).1);
+    let scoped = scoped_bwrap(program);
+    gaps.extend(display_gaps(Some(scoped), x11_game).1);
+    let isolated =
+        std::env::var_os("XDG_RUNTIME_DIR").is_some() && isolating_pasta(program, scoped).is_some();
+    gaps.extend(localhost_gap(localhost, true, isolated));
     if gaps.is_empty() {
         Protection::Full
     } else {
@@ -473,8 +601,23 @@ impl Plan {
                     "ALL",
                 ],
             );
+            // its own network, without this computer's servers, where pasta
+            // can make one; offline, no network at all
+            let mut network = None;
             if policy.offline {
                 push(&mut args, &["--unshare-net"]);
+            } else if !policy.localhost
+                && let Some(runtime_dir) = &runtime_dir
+                && let Some(pasta) = isolating_pasta(program, scoped)
+                && let Some((resolver, at)) = forwarded_resolver(runtime_dir)
+            {
+                args.push("--ro-bind".into());
+                args.push(resolver.into());
+                args.push(at.into());
+                network = Some(pasta.clone());
+            }
+            if !policy.offline {
+                gaps.extend(localhost_gap(policy.localhost, true, network.is_some()));
             }
             push(&mut args, &["--"]);
 
@@ -482,6 +625,7 @@ impl Plan {
                 program: program.clone(),
                 args,
                 scoped,
+                network,
                 gaps,
             });
         }
@@ -515,6 +659,9 @@ impl Plan {
         write.extend(devices(policy.microphone));
         let mut gaps = vec![no_bwrap_gap()];
         gaps.extend(display_gaps(None, policy.x11).1);
+        if !policy.offline {
+            gaps.extend(localhost_gap(policy.localhost, false, false));
+        }
 
         Ok(Self::Landlock { read, write, gaps })
     }
@@ -544,6 +691,7 @@ impl Plan {
                 program,
                 args,
                 scoped,
+                network,
                 ..
             } => {
                 let mut prefix = args.clone();
@@ -551,7 +699,19 @@ impl Plan {
                 let dashes = prefix.len() - 1;
                 prefix.insert(dashes, spec.cwd.clone().into());
                 prefix.insert(dashes, "--chdir".into());
-                let mut command = spec.into_tokio(Some((program.clone(), prefix)));
+                // pasta runs bubblewrap in the network it made: the PID
+                // the launcher holds is pasta's, and killing it takes
+                // bubblewrap (`--die-with-parent`) and the game with it
+                let launcher = match network {
+                    Some(pasta) => {
+                        let mut outer = pasta_args();
+                        outer.push(program.clone().into());
+                        outer.extend(prefix);
+                        (pasta.clone(), outer)
+                    }
+                    None => (program.clone(), prefix),
+                };
+                let mut command = spec.into_tokio(Some(launcher));
                 if *scoped {
                     let ruleset = scope_ruleset()
                         .map_err(|e| std::io::Error::other(format!("landlock: {e}")))?;

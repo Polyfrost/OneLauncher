@@ -2626,7 +2626,7 @@
   "oneclient.cluster.security.microphone.on": "Allowed",
   "oneclient.cluster.security.microphone.off": "Blocked",
   "oneclient.cluster.security.localhost.title": "Servers on This Computer",
-  "oneclient.cluster.security.localhost.description": "Lets the game connect to a server or proxy running on this computer. On Windows, allowing it asks for administrator approval once.",
+  "oneclient.cluster.security.localhost.description": "Lets the game connect to a server or proxy running on this computer. On Linux the game also needs it to find worlds opened to LAN. On Windows, changing it asks for administrator approval.",
   "oneclient.cluster.security.folders.title": "Shared Folders",
   "oneclient.cluster.security.folders.description": "Folders outside the instance that mods in it may use. Changes apply the next time the game starts. Files you pick in a mod's file dialog are shared on their own and don't need this.",
   "oneclient.cluster.security.folders.add": "Share a Folder",

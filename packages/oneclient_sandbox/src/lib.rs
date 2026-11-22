@@ -61,8 +61,9 @@ pub struct SandboxPolicy {
     pub home: PathBuf,
     pub temp: PathBuf,
     pub microphone: bool,
-    /// Windows: let the game reach servers on this machine (needs a one-time
-    /// admin prompt). Elsewhere loopback always works
+    /// Let the game reach servers on this machine. Windows asks for admin
+    /// to allow it; Linux keeps them out only where pasta can give the game
+    /// a network of its own
     pub localhost: bool,
     /// Unix: the launcher's Discord relay socket, shown to the game where
     /// Discord's own would be. Discord's real socket stays out of reach
@@ -202,9 +203,9 @@ pub fn expected_protection(
     #[cfg(windows)]
     return windows::expected(localhost);
     #[cfg(target_os = "macos")]
-    return macos::expected();
+    return macos::expected(localhost);
     #[cfg(target_os = "linux")]
-    return linux::expected(microphone, x11);
+    return linux::expected(microphone, x11, localhost);
     #[allow(unreachable_code)]
     Protection::Off("this system has no supported sandbox".into())
 }

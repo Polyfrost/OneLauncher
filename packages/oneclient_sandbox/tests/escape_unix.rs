@@ -276,6 +276,58 @@ async fn abstract_sockets_outside_stay_out_of_reach() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// Servers on this computer, such as a browser's debugging port: Seatbelt
+/// keeps them out, and on Linux so does bubblewrap where pasta gives it a
+/// network of its own. Wherever the game can still reach them, the badge
+/// must say so
+#[tokio::test(flavor = "multi_thread")]
+async fn servers_on_this_computer_are_out_of_reach_or_admitted() {
+    let curl = Path::new("/usr/bin/curl");
+    if !curl.exists() {
+        eprintln!("skipping: no curl");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    let layout = Layout::new("loopback");
+    let backends = backends(&layout.policy(false)).await;
+    let mut failures = Vec::new();
+    for (name, prepared) in &backends {
+        let (reached, output) = sh(
+            prepared,
+            &layout.instance,
+            &format!("{} -sS -o /dev/null -m 5 {url}", curl.display()),
+        )
+        .await;
+        let admitted = matches!(
+            &prepared.protection,
+            Protection::Partial(gaps) if gaps.iter().any(|g| g.contains("servers running on this computer"))
+        );
+        eprintln!("{name}: reached {reached}, admitted {admitted}");
+        if reached != admitted {
+            failures.push(format!(
+                "{name}: reached a local server: {reached}, the badge says so: {admitted}: {output}"
+            ));
+        }
+        // set where pasta is known to be there, so a broken setup can't pass
+        // as a missing one
+        if std::env::var_os("ONECLIENT_EXPECT_PASTA").is_some() && *name == "bubblewrap" && reached
+        {
+            failures.push(format!(
+                "{name}: pasta was expected to keep local servers out"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Other processes of the same user: their environment and their view of
 /// the filesystem (`/proc/<pid>/root`) must stay out of reach, and under
 /// bubblewrap they aren't even listed, since command lines can hold secrets

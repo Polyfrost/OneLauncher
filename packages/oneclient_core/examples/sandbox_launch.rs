@@ -3,13 +3,17 @@
 //! Launches a real game in the sandbox and checks it, for reviewers and
 //! testers:
 //!
-//! `cargo run -p oneclient_core --example sandbox_launch -- [version] [loader] [--seconds N] [--fresh]`
+//! `cargo run -p oneclient_core --example sandbox_launch -- [version] [loader] [--seconds N] [--fresh] [--no-sandbox]`
 //!
-//! - waits for the main menu, then (on Linux) looks at the running game from
-//!   outside: its own process list, your home folder and the session bus out
-//!   of sight, the display still there
+//! - waits for the main menu and says how long that took, then (on Linux)
+//!   looks at the running game from outside: its own process list, your home
+//!   folder and the session bus out of sight, the display still there
 //! - stops it the way the stop button does and checks nothing is left
 //! - exits with 1 if any of that fails
+//!
+//! `--no-sandbox` launches the same instance unprotected, to compare how long
+//! it takes to reach the main menu. The next run without it protects the
+//! instance again
 //!
 //! Files go to `target/sandbox-launch` and are reused, so only the first run
 //! downloads Java and the game; `--fresh` starts over in a new folder. The
@@ -32,6 +36,7 @@ struct Args {
     loader: GameLoader,
     seconds: Option<u64>,
     fresh: bool,
+    sandbox: bool,
 }
 
 fn args() -> Args {
@@ -40,6 +45,7 @@ fn args() -> Args {
         loader: GameLoader::Vanilla,
         seconds: None,
         fresh: false,
+        sandbox: true,
     };
     let mut positional = 0;
     let mut it = std::env::args().skip(1);
@@ -47,6 +53,7 @@ fn args() -> Args {
         match arg.as_str() {
             "--seconds" => args.seconds = it.next().and_then(|s| s.parse().ok()),
             "--fresh" => args.fresh = true,
+            "--no-sandbox" => args.sandbox = false,
             _ if positional == 0 => {
                 args.version = arg;
                 positional += 1;
@@ -104,20 +111,38 @@ async fn main() -> LauncherResult<()> {
     };
     let cluster_dir = cluster.dir()?;
 
+    // set every time, so a run without `--no-sandbox` protects it again
+    let mut security = oneclient_core::security::InstanceSecurity::load(cluster.id).await;
+    if security.sandbox != args.sandbox {
+        security.sandbox = args.sandbox;
+        if let Err(err) = security.save(cluster.id).await {
+            println!("✗ couldn't change the sandbox setting: {err}");
+            std::process::exit(1);
+        }
+    }
+
     println!(
         "\nProtection this system gives: {:?}",
-        oneclient_sandbox::expected_protection(true, false, false)
+        oneclient_sandbox::expected_protection(args.sandbox, false, false)
     );
     println!("Instance: {}\n", cluster_dir.display());
 
+    // the last run's log already says the menu was reached
+    let log = cluster_dir.join("logs").join("latest.log");
+    let _ = std::fs::remove_file(&log);
+
+    let preparing = Instant::now();
     let game = oneclient_core::launch_cluster(&state, cluster.id, &account, true).await?;
+    println!(
+        "  getting the game ready took {:.1}s",
+        preparing.elapsed().as_secs_f32()
+    );
     let Some(pid) = game.pid else {
         println!("✗ the game started without a process id");
         std::process::exit(1);
     };
 
     let mut failed = false;
-    let log = cluster_dir.join("logs").join("latest.log");
     let started = Instant::now();
     let reached = loop {
         if !state.games.is_running(cluster.id) {
@@ -140,7 +165,15 @@ async fn main() -> LauncherResult<()> {
         state.games.kill(cluster.id);
         std::process::exit(1);
     }
-    println!("✓ the game reached the main menu in the sandbox");
+    println!(
+        "✓ the game reached the main menu {} {:.1}s after it started",
+        if args.sandbox {
+            "in the sandbox"
+        } else {
+            "unprotected"
+        },
+        started.elapsed().as_secs_f32()
+    );
 
     #[cfg(target_os = "linux")]
     let game_pid = {
@@ -148,6 +181,7 @@ async fn main() -> LauncherResult<()> {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let game_pid = linux::game_process(pid);
         match game_pid {
+            Some(_) if !args.sandbox => println!("  (unprotected: nothing to check from outside)"),
             Some(game_pid) => failed |= !linux::check_from_outside(game_pid, &root),
             None => {
                 println!("✗ couldn't find the game's Java process under {pid}");

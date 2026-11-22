@@ -129,7 +129,10 @@ where
                     FRAME => {
                         let frame: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                         if allowed(&frame) {
-                            write_frame(&mut discord_write, op, &body).await?;
+                            // written out again from what was checked: with
+                            // a key given twice, Discord might read the other
+                            let checked = serde_json::to_vec(&frame).map_err(io::Error::other)?;
+                            write_frame(&mut discord_write, op, &checked).await?;
                             if let Some(now) = sets_activity(&frame)
                                 && now != shown
                             {
@@ -577,6 +580,15 @@ mod tests {
         let join = json!({"cmd": "SUBSCRIBE", "evt": "ACTIVITY_JOIN", "nonce": "b"});
         send(&mut game, FRAME, join.clone()).await;
         assert_eq!(next(&mut discord).await, (FRAME, join));
+
+        // a command given twice: Discord gets only the one that was checked
+        let twice = br#"{"cmd":"AUTHORIZE","cmd":"SET_ACTIVITY","args":{"pid":1},"nonce":"d"}"#;
+        write_frame(&mut game, FRAME, twice).await.unwrap();
+        let (op, body) = read_frame(&mut discord).await.unwrap().unwrap();
+        assert_eq!(op, FRAME);
+        let text = String::from_utf8(body).unwrap();
+        assert!(!text.contains("AUTHORIZE"), "{text}");
+        assert_eq!(text.matches("\"cmd\"").count(), 1, "{text}");
 
         for (cmd, evt) in [
             ("AUTHORIZE", None),

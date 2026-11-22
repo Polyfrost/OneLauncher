@@ -5565,6 +5565,7 @@ dependencies = [
  "futures-lite",
  "futures-util",
  "junction",
+ "libc",
  "sanitize-filename",
  "serde",
  "serde_json",

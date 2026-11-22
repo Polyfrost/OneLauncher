@@ -1,4 +1,5 @@
 mod archive;
+pub mod confined;
 mod error;
 mod file;
 mod hash;

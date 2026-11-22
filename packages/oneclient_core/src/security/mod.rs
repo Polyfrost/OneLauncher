@@ -353,10 +353,15 @@ pub(crate) async fn resume_session(
         Some(protection) => protection.is_sandboxed(),
         None => InstanceSecurity::load(cluster.id).await.sandbox,
     };
+    let game_roots = match &saved.broker {
+        Some(descriptor) => descriptor.open_roots.clone(),
+        None => vec![cluster_dir.clone()],
+    };
     let host = Arc::new(LauncherBrokerHost::new(
         state,
         cluster,
         cluster_dir,
+        game_roots,
         sandboxed,
     ));
     if let Some(descriptor) = &saved.broker {

@@ -18,6 +18,9 @@ pub struct LauncherBrokerHost {
     pub(crate) cluster_name: String,
     /// The instance's own folder; picked files are copied in here
     pub(crate) cluster_dir: PathBuf,
+    /// The folders the game reads and writes: the instance and the game
+    /// folder, when that's somewhere else
+    pub(crate) game_roots: Vec<PathBuf>,
     pub(crate) sandboxed: bool,
     pub(crate) auth: Arc<AuthService>,
     pub(crate) events: EventBus,
@@ -42,8 +45,9 @@ impl Drop for LauncherBrokerHost {
 
 /// How long the launcher waits for an answer before refusing
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
-/// Further drops from the same folder within this time don't ask again
-const IMPORT_GRACE: Duration = Duration::from_secs(30);
+/// Further drops from the same folder within this time of the question
+/// don't ask again: dropping several files at once asks once
+const IMPORT_GRACE: Duration = Duration::from_secs(15);
 /// How long a mod may wait for the user to download a file
 const DOWNLOAD_WATCH: Duration = Duration::from_secs(15 * 60);
 
@@ -52,12 +56,14 @@ impl LauncherBrokerHost {
         state: &Arc<crate::state::LauncherState>,
         cluster: &oneclient_cluster::Cluster,
         cluster_dir: PathBuf,
+        game_roots: Vec<PathBuf>,
         sandboxed: bool,
     ) -> Self {
         Self {
             cluster_id: cluster.id,
             cluster_name: cluster.name.clone(),
             cluster_dir,
+            game_roots,
             sandboxed,
             auth: Arc::clone(&state.auth),
             events: state.services.events.clone(),
@@ -93,12 +99,13 @@ fn count_join(joins: &mut std::collections::VecDeque<Instant>, now: Instant) -> 
     joins.len() == RECENT_JOINS
 }
 
-/// Waits for `wanted` to show up in `downloads` and copies it into `into`.
-/// Only a file with exactly the size and hash the mod named is copied, so
-/// the game learns nothing else about the folder
+/// Waits for `wanted` to show up in `downloads` and copies it into `folder`
+/// below `root`. Only a file with exactly the size and hash the mod named is
+/// copied, so the game learns nothing else about the folder
 async fn watch_downloads(
     downloads: PathBuf,
-    into: PathBuf,
+    root: PathBuf,
+    folder: PathBuf,
     wanted: WantedDownload,
 ) -> Option<(PathBuf, PathBuf)> {
     let until = Instant::now() + DOWNLOAD_WATCH;
@@ -127,15 +134,17 @@ async fn watch_downloads(
                     continue;
                 }
                 let name = path.file_name()?.to_owned();
-                tokio::fs::create_dir_all(&into).await.ok()?;
-                // the mod watches the folder: it should only ever see the whole file
-                let part = into.join(format!(".{}.part", uuid::Uuid::new_v4().simple()));
-                tokio::fs::copy(&path, &part).await.ok()?;
-                let copy = into.join(name);
-                if tokio::fs::rename(&part, &copy).await.is_err() {
-                    let _ = tokio::fs::remove_file(&part).await;
-                    return None;
-                }
+                // into the game's own folder, which it may have filled with
+                // links; written whole under another name, then renamed,
+                // so the mod watching the folder only ever sees all of it
+                let (from, root, folder) = (path.clone(), root.clone(), folder.clone());
+                let copy = tokio::task::spawn_blocking(move || {
+                    polyio::confined::copy_into(&root, &folder, &name, &from)
+                })
+                .await
+                .ok()?
+                .inspect_err(|err| tracing::warn!("couldn't hand the download over: {err}"))
+                .ok()?;
                 return Some((path, copy));
             }
         }
@@ -381,18 +390,15 @@ impl BrokerHost for LauncherBrokerHost {
             return;
         };
         // where the mod looks: Downloads in the game's own home folder
-        let into = self
-            .cluster_dir
-            .join(".oneclient")
-            .join("home")
-            .join("Downloads");
+        let root = self.cluster_dir.clone();
+        let folder = Path::new(".oneclient").join("home").join("Downloads");
         let cluster_id = self.cluster_id;
         let cluster_name = self.cluster_name.clone();
         let events = self.events.clone();
         let security = Arc::clone(&self.security);
         *slot = Some(tokio::spawn(async move {
             let caller = wanted.caller.clone();
-            let Some((from, copy)) = watch_downloads(downloads, into, wanted).await else {
+            let Some((from, copy)) = watch_downloads(downloads, root, folder, wanted).await else {
                 return;
             };
             let name = copy
@@ -450,7 +456,10 @@ impl BrokerHost for LauncherBrokerHost {
             if !self.sandboxed || !from.is_absolute() {
                 return None;
             }
-            if let Some(reason) = oneclient_sandbox::sensitive_reason(&from) {
+            // judged by where it really is: the game can leave a link to
+            // anywhere in its own folders, under an innocent name
+            let real = tokio::fs::canonicalize(&from).await.ok()?;
+            if let Some(reason) = oneclient_sandbox::sensitive_reason(&real) {
                 self.events
                     .notify(format!("Blocked a mod in {}", self.cluster_name))
                     .body(format!(
@@ -461,11 +470,15 @@ impl BrokerHost for LauncherBrokerHost {
                 return None;
             }
             // only files: a folder could be the whole user profile
-            if !tokio::fs::metadata(&from).await.ok()?.is_file() {
+            if !tokio::fs::metadata(&real).await.ok()?.is_file() {
                 return None;
             }
-            let folder = from.parent()?.to_path_buf();
-            let name = from.file_name()?.to_string_lossy().to_string();
+            // already the game's to read: nothing to copy or ask about
+            if self.game_can_read(&real).await {
+                return Some(from);
+            }
+            let folder = real.parent()?.to_path_buf();
+            let name = real.file_name()?.to_string_lossy().to_string();
             let recent = matches!(
                 &*self.recent_import.lock(),
                 Some((dir, at)) if *dir == folder && at.elapsed() < IMPORT_GRACE
@@ -476,7 +489,7 @@ impl BrokerHost for LauncherBrokerHost {
                         title: format!("Copy {name} into {}?", self.cluster_name),
                         body: format!(
                             "The game says you dropped this file onto its window:\n\n{}\n\nOneClient will copy it into the instance so the game can open it. If you didn't just drag a file into the game, choose Don't allow: a mod may be trying to read your files.",
-                            from.display()
+                            real.display()
                         ),
                         allow: "Copy it in".into(),
                     })
@@ -484,9 +497,11 @@ impl BrokerHost for LauncherBrokerHost {
                 if !allowed {
                     return None;
                 }
+                // from the question, not from each file after it: a mod
+                // can't keep the window open by importing more
+                *self.recent_import.lock() = Some((folder, Instant::now()));
             }
-            *self.recent_import.lock() = Some((folder, Instant::now()));
-            self.copy_in(&from).await
+            self.copy_in(&real).await
         })
     }
 }
@@ -531,28 +546,60 @@ impl LauncherBrokerHost {
     /// The sandbox can't see the user's files, so a picked file is copied
     /// into the instance and the game gets the copy
     async fn copy_in(&self, chosen: &Path) -> Option<PathBuf> {
-        let dir = self.cluster_dir.join(".oneclient").join("imports");
-        polyio::create_dir_all(&dir).await.ok()?;
-        let target = unique_in(&dir, chosen.file_name()?);
-        polyio::copy(chosen, &target).await.ok()?;
-        Some(target)
+        let folder = Path::new(".oneclient").join("imports");
+        let name = unique_in(&self.cluster_dir.join(&folder), chosen.file_name()?)
+            .file_name()?
+            .to_owned();
+        let (root, from) = (self.cluster_dir.clone(), chosen.to_path_buf());
+        // the game may have replaced the folder with a link to anywhere
+        tokio::task::spawn_blocking(move || {
+            polyio::confined::copy_into(&root, &folder, &name, &from)
+        })
+        .await
+        .ok()?
+        .inspect_err(|err| tracing::warn!("couldn't copy the file in: {err}"))
+        .ok()
+    }
+
+    /// Whether `real`, a resolved path, is in a folder the game reads anyway
+    async fn game_can_read(&self, real: &Path) -> bool {
+        let grants = super::InstanceSecurity::load(self.cluster_id).await.grants;
+        self.game_roots
+            .iter()
+            .chain(grants.iter().map(|grant| &grant.path))
+            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .any(|root| real.starts_with(root))
     }
 
     /// The game writes inside the instance; once the file settles it is
     /// moved to where the user asked
     async fn export(&self, destination: PathBuf) -> PathBuf {
-        let dir = self.cluster_dir.join(".oneclient").join("exports");
+        let folder = Path::new(".oneclient").join("exports");
+        let dir = self.cluster_dir.join(&folder);
         let _ = polyio::create_dir_all(&dir).await;
         let staging = unique_in(&dir, destination.file_name().unwrap_or_default());
         let events = self.events.clone();
         let watch = staging.clone();
+        let root = self.cluster_dir.clone();
+        let relative = folder.join(staging.file_name().unwrap_or_default());
         tokio::spawn(async move {
             let mut last = None;
             for _ in 0..(30 * 60) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let size = std::fs::metadata(&watch).ok().map(|m| m.len());
                 if size.is_some() && size == last {
-                    if polyio::copy(&watch, &destination).await.is_ok() {
+                    // what the game wrote, never a file of the user's that
+                    // it left a link to in its place
+                    let (root, relative, to) =
+                        (root.clone(), relative.clone(), destination.clone());
+                    let copied = tokio::task::spawn_blocking(move || {
+                        let mut from = polyio::confined::open_inside(&root, &relative)?;
+                        let mut file = std::fs::File::create(&to)?;
+                        std::io::copy(&mut from, &mut file).map(drop)
+                    })
+                    .await
+                    .is_ok_and(|copied| copied.is_ok());
+                    if copied {
                         let _ = polyio::remove_file(&watch).await;
                         events
                             .notify("Saved from the game")
@@ -621,9 +668,14 @@ mod tests {
         let sha1 = polyio::sha1_file(downloads.join("Pack.ZIP")).await.unwrap();
 
         let wanted = WantedDownload::new("zip", 5, &sha1, "resourcify".into()).unwrap();
-        let (from, copy) = watch_downloads(downloads.clone(), into.clone(), wanted)
-            .await
-            .unwrap();
+        let (from, copy) = watch_downloads(
+            downloads.clone(),
+            root.clone(),
+            PathBuf::from("instance"),
+            wanted,
+        )
+        .await
+        .unwrap();
         assert_eq!(from, downloads.join("Pack.ZIP"));
         assert_eq!(copy, into.join("Pack.ZIP"));
         assert_eq!(std::fs::read(&copy).unwrap(), b"right");

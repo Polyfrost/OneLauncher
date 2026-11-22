@@ -195,6 +195,7 @@ pub fn expected_protection(sandbox: bool, localhost: bool, microphone: bool) -> 
 }
 
 /// The folders the game may write, without those inside another one
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn write_roots(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let all: Vec<PathBuf> = policy
         .read_write
@@ -219,6 +220,7 @@ pub(crate) fn write_roots(policy: &SandboxPolicy) -> Vec<PathBuf> {
 /// game reaches those through that folder already, and it may have replaced
 /// one with a link to anywhere (`.oneclient/home` to the real home): granted
 /// on its own, a sandbox would follow the link and grant where it points
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn outside_write_roots<'a>(
     dirs: impl IntoIterator<Item = &'a PathBuf>,
     policy: &SandboxPolicy,

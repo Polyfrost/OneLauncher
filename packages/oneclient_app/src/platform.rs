@@ -95,7 +95,104 @@ pub fn open_url(url: &str) {
 
 /// For paths the launcher itself produced, which carry no url scheme.
 pub fn open_path(path: &str) {
+    // a folder named `X.app` is a program on macOS, and the game names the
+    // folders in its instance: show one in Finder rather than run it
+    #[cfg(target_os = "macos")]
+    if is_bundle(std::path::Path::new(path)) {
+        return open_folder(std::path::Path::new(path));
+    }
     open_target(path);
+}
+
+#[cfg(target_os = "macos")]
+fn is_bundle(path: &std::path::Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|real| real.is_dir() && real.extension().is_some())
+}
+
+/// Shows a folder in the file manager and can do nothing else, for folders
+/// a sandboxed game names. The game can swap a folder for a program between
+/// the broker's check and this call, and a folder can be a program itself
+/// (an `.app` bundle): opening the path the usual way would run either
+/// outside the sandbox
+pub fn open_folder(path: &std::path::Path) {
+    let path = dunce::simplified(path).to_path_buf();
+    std::thread::spawn(move || {
+        if let Err(err) = show_folder(&path) {
+            tracing::warn!("failed to show {}: {err}", path.display());
+        }
+    });
+}
+
+/// The "explore" verb belongs to folders: a file has none, so nothing runs
+#[cfg(windows)]
+fn show_folder(path: &std::path::Path) -> std::io::Result<()> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    let file = HSTRING::from(path.as_os_str());
+    // SAFETY: NUL-terminated strings that outlive the call
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("explore"),
+            &file,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // values above 32 mean it opened
+    if result.0 as usize > 32 {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "not a folder, or it can't be shown (error {})",
+            result.0 as usize
+        )))
+    }
+}
+
+/// Finder reveals what it's given and never launches it
+#[cfg(target_os = "macos")]
+fn show_folder(path: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn()
+        .map(drop)
+}
+
+/// The file manager shows folders; the fallback ends the path in `/`, which
+/// only a folder answers to
+#[cfg(target_os = "linux")]
+fn show_folder(path: &std::path::Path) -> std::io::Result<()> {
+    use std::process::Stdio;
+
+    let target = path.display().to_string();
+    if file_manager_show(&target).is_ok() {
+        return Ok(());
+    }
+    let folder = format!("{}/", target.trim_end_matches('/'));
+    let opened = open::commands(&folder).into_iter().any(|mut command| {
+        oneclient_common::process::strip_appimage_env(&mut command);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    if opened {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("no file manager opened it"))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn show_folder(_path: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 fn has_allowed_scheme(url: &str) -> bool {
@@ -197,7 +294,7 @@ pub fn reveal_path(file: &std::path::Path) {
         if let Err(err) = select_in_file_manager(&file) {
             tracing::debug!(%err, "couldn't select {}, opening its folder", file.display());
             if let Some(folder) = file.parent() {
-                open_target(&folder.display().to_string());
+                open_folder(folder);
             }
         }
     });

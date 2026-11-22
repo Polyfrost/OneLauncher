@@ -21,7 +21,8 @@ impl SecurityUi for AppSecurityUi {
     }
 
     fn open_path(&self, path: &Path) {
-        crate::platform::open_path(&path.display().to_string());
+        // a folder the game named: shown, never run
+        crate::platform::open_folder(path);
     }
 
     fn pick(&self, request: PickRequest) -> BoxFuture<'_, Option<PathBuf>> {

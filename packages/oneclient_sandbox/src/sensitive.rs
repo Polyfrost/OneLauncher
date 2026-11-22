@@ -72,8 +72,22 @@ const SENSITIVE: &[(&str, &str)] = &[
     ("/steam/ssfn", "Steam login"),
 ];
 
+/// `path` as written, then where it really leads: a link, a junction or a
+/// Windows short name (`MICROS~1`) can hide a sensitive place under another
+/// name, and whoever made the link may be the game
+fn either_form(path: &Path, check: impl Fn(&Path) -> Option<&'static str>) -> Option<&'static str> {
+    check(path).or_else(|| {
+        let real = std::fs::canonicalize(path).ok()?;
+        check(&real)
+    })
+}
+
 /// What a sensitive path holds, or `None` for an ordinary path
 pub fn sensitive_reason(path: &Path) -> Option<&'static str> {
+    either_form(path, reason_as_written)
+}
+
+fn reason_as_written(path: &Path) -> Option<&'static str> {
     let normal = path.to_string_lossy().replace('\\', "/").to_lowercase();
     SENSITIVE
         .iter()
@@ -119,7 +133,9 @@ fn holds_sensitive_file(dir: &Path) -> Option<&'static str> {
         .ok()?
         .filter_map(Result::ok)
         .take(10_000)
-        .find_map(|entry| sensitive_reason(&entry.path()))
+        // as written: a link in a shared folder grants nothing, since every
+        // sandbox checks where it leads
+        .find_map(|entry| reason_as_written(&entry.path()))
 }
 
 /// Why a folder can't be shared with a game, if it can't: it is sensitive,
@@ -127,7 +143,11 @@ fn holds_sensitive_file(dir: &Path) -> Option<&'static str> {
 /// it, so `AppData`, the home folder or `AppData\Local\Google` are refused
 /// as surely as Chrome's own folder
 pub fn grant_refusal(path: &Path) -> Option<&'static str> {
-    if let Some(reason) = sensitive_reason(path) {
+    either_form(path, grant_refusal_as_written)
+}
+
+fn grant_refusal_as_written(path: &Path) -> Option<&'static str> {
+    if let Some(reason) = reason_as_written(path) {
         return Some(reason);
     }
     let normal = normal_dir(path);
@@ -153,7 +173,11 @@ pub fn grant_refusal(path: &Path) -> Option<&'static str> {
 /// user's app data or another launcher's sign-in, as a `.minecraft` shared
 /// with the vanilla launcher does
 pub fn game_dir_refusal(dir: &Path) -> Option<&'static str> {
-    if let Some(reason) = sensitive_reason(dir) {
+    either_form(dir, game_dir_refusal_as_written)
+}
+
+fn game_dir_refusal_as_written(dir: &Path) -> Option<&'static str> {
+    if let Some(reason) = reason_as_written(dir) {
         return Some(reason);
     }
     let normal = normal_dir(dir);
@@ -227,6 +251,27 @@ mod tests {
         std::fs::write(dir.join("launcher_accounts_microsoft_store.json"), b"{}").unwrap();
         assert_eq!(game_dir_refusal(&dir), Some("Minecraft Launcher accounts"));
         assert!(grant_refusal(&dir).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A link with an innocent name, as a game can leave in its folder
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_judged_by_where_it_leads() {
+        let dir = std::env::temp_dir().join(format!("sensitive-link-{}", std::process::id()));
+        let chrome = dir.join(".config/google/chrome/Default");
+        std::fs::create_dir_all(&chrome).unwrap();
+        std::fs::write(chrome.join("Cookies"), b"x").unwrap();
+        let innocent = dir.join("skin.png");
+        std::os::unix::fs::symlink(chrome.join("Cookies"), &innocent).unwrap();
+        let folder = dir.join("screenshots");
+        std::os::unix::fs::symlink(&chrome, &folder).unwrap();
+
+        assert_eq!(
+            sensitive_reason(&innocent),
+            Some("Chrome passwords and cookies")
+        );
+        assert!(grant_refusal(&folder).is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 

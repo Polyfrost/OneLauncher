@@ -108,6 +108,61 @@ async fn the_game_only_reaches_what_it_was_granted() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Servers on this computer, such as a browser's remote-debugging port,
+/// stay out of reach unless the instance's localhost setting is on
+#[tokio::test(flavor = "multi_thread")]
+async fn servers_on_this_computer_stay_out_of_reach() {
+    let curl = PathBuf::from(r"C:\Windows\System32\curl.exe");
+    if !curl.is_file() {
+        eprintln!("skipping: no curl.exe");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    let reachable_outside = std::process::Command::new(&curl)
+        .args(["-sS", "-o", "NUL", "-m", "5", &url])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(reachable_outside, "the test's own server isn't reachable");
+
+    let dir = scratch();
+    let instance_id = 9_300_000 + i64::from(std::process::id() % 100_000);
+    let policy = SandboxPolicy {
+        instance_id,
+        read_write: vec![dir.clone()],
+        home: dir.join("home"),
+        temp: dir.join("tmp"),
+        ..Default::default()
+    };
+    let prepared = oneclient_sandbox::prepare(&policy).await.unwrap();
+    let out = std::fs::File::create(dir.join("out.txt")).unwrap();
+    let mut command = std::process::Command::new(&curl);
+    command
+        .args(["-sS", "-o", "NUL", "-m", "5", &url])
+        .current_dir(&dir);
+    let spec = SpawnSpec::from_command(&command, Some(out.try_clone().unwrap()), Some(out));
+    let reached = prepared
+        .spawn(spec)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .success();
+    oneclient_sandbox::forget_instance(instance_id);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !reached,
+        "a sandboxed game reached a server on this computer"
+    );
+}
+
 /// Installer processors run offline: the same program reaches the web from
 /// a normal sandbox and not from an offline one
 #[tokio::test(flavor = "multi_thread")]

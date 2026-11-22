@@ -495,9 +495,8 @@ impl Container {
         // AppContainer without it. It reads titles, not the user's files
         capabilities.push(Sid::capability("globalMediaControl")?);
 
-        if policy.localhost {
-            exempt_loopback(&sid_string, &policy.home);
-        }
+        // an offline sandbox has no network to reach loopback with
+        let localhost = !policy.offline && set_loopback(&sid_string, policy.localhost);
         if let Err(err) = allow_cursor_control(&sid) {
             // the game still runs; only LWJGL 2's grabbed mouse misbehaves
             tracing::warn!("could not let the game move its cursor: {err}");
@@ -509,7 +508,7 @@ impl Container {
             sid: Arc::new(sid),
             sid_string,
             capabilities,
-            localhost: policy.localhost,
+            localhost,
         })
     }
 
@@ -638,27 +637,60 @@ fn allow_cursor_control(sid: &Sid) -> SandboxResult<()> {
     result
 }
 
-/// AppContainers can't reach loopback by default; lifting that needs admin
-/// once per container
-fn exempt_loopback(sid: &str, home: &Path) {
-    let marker = home.join(".loopback-exempt");
-    if marker.exists() {
-        return;
+/// The AppContainers Windows lets reach loopback, from `CheckNetIsolation
+/// LoopbackExempt -s`, which needs no admin
+fn loopback_exempt_sids() -> Option<Vec<String>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("CheckNetIsolation.exe")
+        .args(["LoopbackExempt", "-s"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| exempt_sids(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn exempt_sids(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("SID:"))
+        .map(|sid| sid.trim().to_string())
+        .collect()
+}
+
+fn is_loopback_exempt(sid: &str) -> bool {
+    loopback_exempt_sids().is_some_and(|sids| sids.iter().any(|s| s.eq_ignore_ascii_case(sid)))
+}
+
+/// AppContainers can't reach loopback by default; changing that either way
+/// needs admin. The setting is checked against what Windows really allows,
+/// not a note the game could delete, so turning localhost off takes the
+/// exemption back. Whether the container can reach loopback afterwards
+fn set_loopback(sid: &str, allowed: bool) -> bool {
+    let exempt = is_loopback_exempt(sid);
+    if exempt == allowed {
+        return exempt;
     }
+    let flag = if allowed { "-a" } else { "-d" };
     let status = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
             "-Command",
             &format!(
-                "Start-Process CheckNetIsolation.exe -ArgumentList 'LoopbackExempt -a -p={sid}' -Verb RunAs -Wait -WindowStyle Hidden"
+                "Start-Process CheckNetIsolation.exe -ArgumentList 'LoopbackExempt {flag} -p={sid}' -Verb RunAs -Wait -WindowStyle Hidden"
             ),
         ])
         .status();
-    if status.is_ok_and(|s| s.success()) {
-        let _ = std::fs::write(marker, b"");
-    } else {
-        tracing::warn!("could not exempt the instance from loopback isolation");
+    if !status.is_ok_and(|s| s.success()) {
+        tracing::warn!(
+            allowed,
+            "could not change the instance's loopback exemption"
+        );
     }
+    is_loopback_exempt(sid)
 }
 
 // ---- process creation
@@ -1022,6 +1054,15 @@ mod tests {
         }
         let _ = std::fs::remove_dir(instance.join("link"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reads_which_containers_reach_loopback() {
+        let listing = "List Loopback Exempted AppContainers \r\n\r\n[1] -----------------------------------------------------------------\r\n    Name: oneclient.cluster.4\r\n    SID:  S-1-15-2-111-222\r\n\r\n[2] -----------------------------------------------------------------\r\n    Name: microsoft.win32webviewhost_cw5n1h2txyewy\r\n    SID:  S-1-15-2-333\r\n\r\nOK.\r\n";
+        assert_eq!(exempt_sids(listing), ["S-1-15-2-111-222", "S-1-15-2-333"]);
+        assert!(exempt_sids("List Loopback Exempted AppContainers \r\n\r\nOK.\r\n").is_empty());
+        // this machine's real list can be read without admin
+        assert!(loopback_exempt_sids().is_some());
     }
 
     #[test]

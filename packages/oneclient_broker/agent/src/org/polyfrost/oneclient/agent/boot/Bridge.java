@@ -289,9 +289,38 @@ final class Bridge {
     }
 
     /** Best-effort: the first class on the stack that isn't the JDK, the game or a loader. */
+    /** HTTP libraries mods bundle, often under their own package */
+    private static final String[] LIBRARIES = {"okhttp3.", "okio.", "kotlinx.coroutines.", "kotlin."};
+
+    /**
+     * For a class of a library in {@link #LIBRARIES}: the package it was
+     * bundled under ({@code gg.essential.lib} for Essential's OkHttp), empty
+     * for the library's own package; null for other classes
+     */
+    static String bundledUnder(String c) {
+        for (String library : LIBRARIES) {
+            int at = c.indexOf(library);
+            if (at == 0) return "";
+            if (at > 0 && c.charAt(at - 1) == '.') return c.substring(0, at - 1);
+        }
+        return null;
+    }
+
+    /**
+     * The mod making the request: the first class on the stack that isn't
+     * the JDK's, the game's, a loader's or an HTTP library's. A request sent
+     * from a library's own thread (OkHttp's dispatcher) has no such frame, so
+     * the package the library was bundled under names the mod instead
+     */
     static String caller() {
+        String bundler = null;
         for (StackTraceElement frame : new Throwable().getStackTrace()) {
             String c = frame.getClassName();
+            String under = bundledUnder(c);
+            if (under != null) {
+                if (bundler == null && under.length() > 0) bundler = under;
+                continue;
+            }
             if (c.startsWith("java.") || c.startsWith("javax.") || c.startsWith("sun.") || c.startsWith("jdk.")
                     || c.startsWith("com.sun.") || c.startsWith("org.polyfrost.oneclient.agent")
                     || c.startsWith("com.mojang.") || c.startsWith("net.minecraft.")
@@ -304,6 +333,6 @@ final class Bridge {
             }
             return c;
         }
-        return "minecraft";
+        return bundler != null ? bundler : "minecraft";
     }
 }

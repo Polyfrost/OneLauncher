@@ -2640,6 +2640,7 @@
   "oneclient.cluster.security.activity.join": "Signed in to a server (%1$s)",
   "oneclient.cluster.security.activity.join_limited": "Paused server sign-ins: too many in a short time (%1$s)",
   "oneclient.cluster.security.activity.join_failed": "Mojang turned down a server sign-in (%1$s): %2$s",
+  "oneclient.cluster.security.activity.file_blocked": "The sandbox kept the game out of %1$s",
   "oneclient.cluster.security.activity.denied": "Blocked %1$s %2$s",
   "oneclient.cluster.security.activity.discord_denied": "Blocked a Discord request (%1$s). Games can only set rich presence",
   "oneclient.cluster.security.activity.alarm": "Blocked: %1$s (%2$s)",

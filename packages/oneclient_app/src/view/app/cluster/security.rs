@@ -56,6 +56,9 @@ fn describe(activity: &Activity) -> String {
             "oneclient.cluster.security.activity.join_failed",
             &[caller, error],
         ),
+        ActivityKind::FileBlocked { path } => {
+            tf("oneclient.cluster.security.activity.file_blocked", &[path])
+        }
         ActivityKind::JoinLimited { caller } => tf(
             "oneclient.cluster.security.activity.join_limited",
             &[caller],
@@ -393,6 +396,7 @@ fn launch_stats(group: &LaunchGroup<'_>) -> LaunchStats {
             | ActivityKind::Alarm { .. }
             | ActivityKind::SensitiveAccess { .. }
             | ActivityKind::OpenRefused { .. }
+            | ActivityKind::FileBlocked { .. }
             | ActivityKind::DiscordDenied { .. }
             | ActivityKind::BadHandshake
             | ActivityKind::JoinLimited { .. } => stats.blocked += 1,

@@ -124,4 +124,9 @@ pub enum ActivityKind {
         path: String,
         caller: String,
     },
+    /// The game couldn't open something outside what the sandbox shows it;
+    /// nothing private, but a mod may need that folder shared
+    FileBlocked {
+        path: String,
+    },
 }

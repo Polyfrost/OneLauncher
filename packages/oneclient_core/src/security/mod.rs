@@ -126,6 +126,10 @@ pub(crate) fn observe_log_line(cluster_id: i64, line: &str, events: &oneclient_e
             .error()
             .send();
     } else if !path.contains(".oneclient") {
+        service.push(Activity::now(
+            cluster_id,
+            oneclient_broker::ActivityKind::FileBlocked { path: path.clone() },
+        ));
         events
             .notify("A mod couldn't open a file")
             .body(format!(

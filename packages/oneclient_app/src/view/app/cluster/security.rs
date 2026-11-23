@@ -60,6 +60,10 @@ fn describe(activity: &Activity) -> String {
             "oneclient.cluster.security.activity.sign_in_refused",
             &[caller, reason],
         ),
+        ActivityKind::UnpublishedMod { file } => tf(
+            "oneclient.cluster.security.activity.unpublished_mod",
+            &[file],
+        ),
         ActivityKind::FileBlocked { path } => {
             tf("oneclient.cluster.security.activity.file_blocked", &[path])
         }

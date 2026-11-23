@@ -2671,6 +2671,7 @@
   "oneclient.cluster.security.sign_ins.refused": "Refused",
   "oneclient.cluster.security.sign_ins.forget": "Forget",
   "oneclient.cluster.security.activity.sign_in_refused": "Didn't let %1$s sign in: %2$s",
+  "oneclient.cluster.security.activity.unpublished_mod": "%1$s matches no file on Modrinth or CurseForge",
   "oneclient.cluster.security.changes.cape.title": "Cape Changes",
   "oneclient.cluster.security.changes.cape.description": "Mods switching between the capes you own or hiding yours. They can't take a cape away.",
   "oneclient.cluster.security.folders.read_only": "Read Only",

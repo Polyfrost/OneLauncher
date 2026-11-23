@@ -129,6 +129,10 @@ pub enum ActivityKind {
         path: String,
         caller: String,
     },
+    /// A jar the game loads that neither Modrinth nor CurseForge publishes
+    UnpublishedMod {
+        file: String,
+    },
     /// The game couldn't open something outside what the sandbox shows it;
     /// nothing private, but a mod may need that folder shared
     FileBlocked {

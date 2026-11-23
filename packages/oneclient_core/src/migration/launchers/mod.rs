@@ -13,6 +13,8 @@ pub mod modrinth_app;
 pub mod prism;
 mod screen;
 
+pub(crate) use import::{ModJar, hash_mod_files, list_mod_files};
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};

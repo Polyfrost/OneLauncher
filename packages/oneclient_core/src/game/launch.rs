@@ -618,6 +618,21 @@ async fn start(
 
     stage(LaunchStage::Running);
     state.games.set_pid(cluster_id, pid);
+    // alongside the game: looking the mods up mustn't hold the launch
+    if cluster.mc_loader.is_modded() {
+        let mut game_dirs = vec![cwd.clone()];
+        if let Ok(dir) = cluster.dir()
+            && dir != cwd
+        {
+            game_dirs.push(dir);
+        }
+        tokio::spawn(crate::security::check_mods(
+            Arc::clone(state),
+            cluster_id,
+            cluster.name.clone(),
+            game_dirs,
+        ));
+    }
     state.discord.set_presence(Presence::Playing {
         cluster: cluster.name.clone(),
         mc_version: cluster.mc_version.clone(),

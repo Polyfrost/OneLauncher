@@ -900,15 +900,15 @@ pub(super) async fn scan_folders(game_dir: &Path, folders: &[ContentType]) -> Sc
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ModJar {
-    pub(super) path: PathBuf,
-    pub(super) name: String,
-    pub(super) enabled: bool,
-    pub(super) hash: String,
-    pub(super) cf_fingerprint: Option<u32>,
+pub(crate) struct ModJar {
+    pub(crate) path: PathBuf,
+    pub(crate) name: String,
+    pub(crate) enabled: bool,
+    pub(crate) hash: String,
+    pub(crate) cf_fingerprint: Option<u32>,
 }
 
-pub(super) struct ModFile {
+pub(crate) struct ModFile {
     path: PathBuf,
     name: String,
     enabled: bool,
@@ -916,7 +916,7 @@ pub(super) struct ModFile {
     modified: Option<SystemTime>,
 }
 
-pub(super) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
+pub(crate) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
     let root = game_dir.join(ContentType::Mod.folder_name());
     let mut pending = vec![(root.clone(), 0usize)];
     let mut files = Vec::new();
@@ -986,7 +986,7 @@ pub(super) fn mod_files_stamp(files: &[ModFile]) -> u64 {
     hasher.finish()
 }
 
-pub(super) async fn hash_mod_files(files: Vec<ModFile>) -> Vec<ModJar> {
+pub(crate) async fn hash_mod_files(files: Vec<ModFile>) -> Vec<ModJar> {
     let mut seen = HashSet::new();
     let mut jars = Vec::new();
     for file in files {

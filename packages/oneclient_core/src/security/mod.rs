@@ -84,8 +84,10 @@ pub(crate) fn denied_path(line: &str) -> Option<String> {
         }
         // AccessDeniedException may carry "-> other" or a reason after the path
         let path = rest.split(" -> ").next().unwrap_or(rest);
-        let path = path.split(": ").next().unwrap_or(path);
-        return Some(path.to_string());
+        let path = path.split(": ").next().unwrap_or(path).trim();
+        // Windows says nothing of the path for some refusals, such as asking
+        // how much space the drive has: nothing to show or share
+        return (!path.is_empty()).then(|| path.to_string());
     }
     None
 }
@@ -706,5 +708,7 @@ mod tests {
             None
         );
         assert_eq!(denied_path("[Render thread/INFO]: all good"), None);
+        // asking for a drive's free space is refused without a path
+        assert_eq!(denied_path("java.nio.file.AccessDeniedException: "), None);
     }
 }

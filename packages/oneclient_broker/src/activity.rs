@@ -40,12 +40,18 @@ pub enum ActivityKind {
     /// A server sign-in Mojang accepted
     Join {
         server_hash: String,
+        /// The game server it was for, as the launcher saw the game's
+        /// connections; empty when it couldn't tell or there was none
+        #[serde(default)]
+        server: String,
         caller: String,
     },
     /// A server sign-in Mojang turned down (`status` 0: it couldn't be
     /// reached), with its reason
     JoinFailed {
         server_hash: String,
+        #[serde(default)]
+        server: String,
         status: u16,
         error: String,
         caller: String,

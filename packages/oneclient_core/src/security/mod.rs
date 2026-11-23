@@ -374,6 +374,8 @@ pub(crate) async fn resume_session(
         game_roots,
         sandboxed,
     ));
+    host.set_container(saved.app_container_sid.clone());
+    host.watch_connections();
     if let Some(descriptor) = &saved.broker {
         match oneclient_broker::start(
             descriptor,

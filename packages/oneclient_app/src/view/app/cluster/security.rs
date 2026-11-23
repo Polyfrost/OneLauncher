@@ -49,6 +49,10 @@ fn describe(activity: &Activity) -> String {
         ActivityKind::BadHandshake => {
             t("oneclient.cluster.security.activity.bad_handshake").to_string()
         }
+        ActivityKind::Join { caller, server, .. } if !server.is_empty() => tf(
+            "oneclient.cluster.security.activity.join_to",
+            &[caller, server],
+        ),
         ActivityKind::Join { caller, .. } => {
             tf("oneclient.cluster.security.activity.join", &[caller])
         }
@@ -1234,6 +1238,7 @@ mod tests {
     fn join(caller: &str) -> ActivityKind {
         ActivityKind::Join {
             server_hash: String::new(),
+            server: String::new(),
             caller: caller.into(),
         }
     }

@@ -194,6 +194,8 @@ mod tests {
         broken: bool,
         rule: Option<ChangeRule>,
         sign_ins: Mutex<Vec<ModSignIn>>,
+        /// What the launcher makes of the game's connections at a sign-in
+        server: Option<Result<String, String>>,
     }
 
     impl BrokerHost for TestHost {
@@ -224,6 +226,11 @@ mod tests {
         fn change_rule(&self, _kind: ChangeKind) -> BoxFuture<'_, ChangeRule> {
             let rule = self.rule.unwrap_or(ChangeRule::Ask);
             Box::pin(async move { rule })
+        }
+
+        fn sign_in_server(&self) -> BoxFuture<'_, Result<String, String>> {
+            let server = self.server.clone().unwrap_or(Ok(String::new()));
+            Box::pin(async move { server })
         }
 
         fn mod_sign_in(&self, request: ModSignIn) -> BoxFuture<'_, SignInAnswer> {
@@ -646,21 +653,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_server_the_user_refused_raises_the_alarm() {
+        let host = Arc::new(TestHost {
+            server: Some(Err("a second server".into())),
+            ..Default::default()
+        });
+        let reply = session::handle(&offline(host.clone()), sign_in("minecraft", "")).await;
+        assert!(matches!(reply, Reply::Http { status: 403, .. }));
+        let log = host.log.lock().unwrap();
+        assert!(log[0].is_alarm(), "{log:?}");
+        assert!(!reached_mojang(&log));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_is_logged_with_the_server_it_was_for() {
+        let host = Arc::new(TestHost {
+            server: Some(Ok("172.65.0.1:25565".into())),
+            ..Default::default()
+        });
+        session::handle(&offline(host.clone()), sign_in("minecraft", "")).await;
+        let log = host.log.lock().unwrap();
+        assert!(
+            matches!(&log[0].kind, ActivityKind::JoinFailed { server, .. } if server == "172.65.0.1:25565"),
+            "{log:?}"
+        );
+    }
+
+    fn pending() -> session::PendingJoin {
+        session::PendingJoin {
+            server_hash: "hash".into(),
+            server: String::new(),
+            caller: "gg.essential".into(),
+        }
+    }
+
+    #[tokio::test]
     async fn every_sign_in_is_logged_with_how_it_went() {
         let host = Arc::new(TestHost::default());
         let shared = shared(host.clone());
         for _ in 0..20 {
-            session::record_join(
-                &shared,
-                "hash".into(),
-                "gg.essential".into(),
-                &Ok((204, vec![], vec![])),
-            );
+            session::record_join(&shared, pending(), &Ok((204, vec![], vec![])));
         }
         session::record_join(
             &shared,
-            "hash".into(),
-            "gg.essential".into(),
+            pending(),
             &Ok((
                 403,
                 vec![],

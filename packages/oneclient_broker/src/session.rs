@@ -81,6 +81,13 @@ pub trait BrokerHost: Send + Sync + 'static {
     fn mod_sign_in(&self, _request: ModSignIn) -> BoxFuture<'_, SignInAnswer> {
         Box::pin(async { SignInAnswer::Refused("mods can't sign in with this account".into()) })
     }
+    /// Before any sign-in goes to Mojang: the game server it's for, as the
+    /// launcher sees the game's connections (empty when it can't tell or
+    /// there is none, as for a mod's own service), or why it's refused,
+    /// such as a second server connection the user didn't agree to
+    fn sign_in_server(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async { Ok(String::new()) })
+    }
 }
 
 /// A sign-in a mod asked for
@@ -670,7 +677,7 @@ async fn http(
     let method = shown(&method, 16);
 
     // a sign-in is logged once Mojang has answered, with how it went
-    let mut join: Option<(String, String)> = None;
+    let mut join: Option<PendingJoin> = None;
     let placement = match policy::decide(&method, &parsed) {
         Decision::Allow(Route::Join) => {
             if !policy::join_names_account(&body, &shared.account()) {
@@ -703,10 +710,31 @@ async fn http(
                     return forbidden();
                 }
             }
-            join = Some((
-                policy::join_server_hash(&body).unwrap_or_default(),
-                caller.clone(),
-            ));
+            // the game server it's for, and a second one the player didn't
+            // open: asked about one question at a time, like the rest
+            let server = {
+                let _one_at_a_time = shared.asking.lock().await;
+                shared.host.sign_in_server().await
+            };
+            let server = match server {
+                Ok(server) => server,
+                Err(reason) => {
+                    if shared.first_report(format!("second-server:{reason}")) {
+                        shared.record(ActivityKind::Alarm {
+                            method,
+                            url,
+                            reason,
+                            caller,
+                        });
+                    }
+                    return forbidden();
+                }
+            };
+            join = Some(PendingJoin {
+                server_hash: policy::join_server_hash(&body).unwrap_or_default(),
+                server,
+                caller: caller.clone(),
+            });
             TokenPlacement::JsonAccessToken
         }
         Decision::Allow(Route::Plain(placement)) => placement,
@@ -782,12 +810,13 @@ async fn http(
             Ok(token) => token,
             Err(err) => {
                 tracing::warn!("broker could not get a token: {err}");
-                if let Some((server_hash, caller)) = join {
+                if let Some(join) = join {
                     shared.record(ActivityKind::JoinFailed {
-                        server_hash,
+                        server_hash: join.server_hash,
+                        server: join.server,
                         status: 401,
                         error: "OneClient couldn't get the account's token".into(),
-                        caller,
+                        caller: join.caller,
                     });
                 }
                 return Reply::Http {
@@ -828,8 +857,8 @@ async fn http(
                 policy::replace_bytes(&body, real.as_bytes(), fake.as_bytes()),
             )
         });
-    if let Some((server_hash, caller)) = join {
-        record_join(shared, server_hash, caller, &forwarded);
+    if let Some(join) = join {
+        record_join(shared, join, &forwarded);
     }
     match forwarded {
         Ok((status, headers, body)) => Reply::Http {
@@ -843,16 +872,29 @@ async fn http(
 
 /// Every sign-in goes in the log: the ones Mojang took, and the ones it
 /// turned down with its reason, so a mod that can't sign in can be told why
+/// A sign-in on its way to Mojang
+pub(crate) struct PendingJoin {
+    pub server_hash: String,
+    /// The game server it's for, when the launcher could tell
+    pub server: String,
+    pub caller: String,
+}
+
 pub(crate) fn record_join(
     shared: &Shared,
-    server_hash: String,
-    caller: String,
+    join: PendingJoin,
     forwarded: &Result<(u16, protocol::Headers, Vec<u8>), reqwest::Error>,
 ) {
+    let PendingJoin {
+        server_hash,
+        server,
+        caller,
+    } = join;
     let (status, error) = match forwarded {
         Ok((status, _, _)) if (200..300).contains(status) => {
             shared.record(ActivityKind::Join {
                 server_hash,
+                server,
                 caller,
             });
             return;
@@ -863,6 +905,7 @@ pub(crate) fn record_join(
     tracing::warn!(status, %error, %caller, "Mojang turned down a server sign-in");
     shared.record(ActivityKind::JoinFailed {
         server_hash,
+        server,
         status,
         error,
         caller,

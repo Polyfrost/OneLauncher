@@ -11,6 +11,7 @@
 //! sandbox does not cover is reported through [`Protection`] so the UI can be
 //! honest about it.
 
+pub mod connections;
 mod env;
 #[cfg(any(target_os = "linux", test))]
 mod flatpak;

@@ -209,3 +209,58 @@ async fn offline_sandboxes_have_no_network() {
     assert!(!fetch(true).await, "an offline sandbox reached the network");
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The launcher finds the game's connections by its AppContainer, so a
+/// process the game started some other way is still counted
+#[tokio::test(flavor = "multi_thread")]
+async fn the_game_s_connections_are_found_by_its_container() {
+    let curl = PathBuf::from(r"C:\Windows\System32\curl.exe");
+    if !curl.is_file() {
+        eprintln!("skipping: no curl.exe");
+        return;
+    }
+    // reserved for documentation: nothing answers, so the connection stays
+    // half open while curl waits
+    let server: std::net::SocketAddr = "192.0.2.1:25565".parse().unwrap();
+    let dir = scratch();
+    let instance_id = 9_400_000 + i64::from(std::process::id() % 100_000);
+    let policy = SandboxPolicy {
+        instance_id,
+        read_write: vec![dir.clone()],
+        home: dir.join("home"),
+        temp: dir.join("tmp"),
+        ..Default::default()
+    };
+    let prepared = oneclient_sandbox::prepare(&policy).await.unwrap();
+    let sid = prepared
+        .app_container_sid
+        .clone()
+        .expect("a sandboxed game has a container");
+    let mut command = std::process::Command::new(&curl);
+    command
+        .args(["-sS", "-o", "NUL", "-m", "10", &format!("http://{server}/")])
+        .current_dir(&dir);
+    let mut child = prepared
+        .spawn(SpawnSpec::from_command(&command, None, None))
+        .unwrap();
+
+    let mut found = false;
+    for _ in 0..50 {
+        // no process of ours: only the container can match
+        let connections = oneclient_sandbox::connections::game_connections(u32::MAX, Some(&sid))
+            .expect("Windows lists connections");
+        if connections.iter().any(|c| c.remote == server) {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    oneclient_sandbox::forget_instance(instance_id);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        found,
+        "the sandboxed process's connection wasn't found by its container"
+    );
+}

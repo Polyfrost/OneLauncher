@@ -515,3 +515,59 @@ async fn killing_the_sandbox_stops_the_game() {
 {left}"
     );
 }
+
+/// The launcher sees the game's connections from outside, under every
+/// backend: how it tells which server a sign-in is for
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_game_s_connections_are_seen_from_outside() {
+    let curl = Path::new("/usr/bin/curl");
+    if !curl.exists() {
+        eprintln!("skipping: no curl");
+        return;
+    }
+    // reserved for documentation: nothing answers, so the connection stays
+    // half open while curl waits
+    let server: std::net::SocketAddr = "192.0.2.1:25565".parse().unwrap();
+    let layout = Layout::new("connections");
+    let backends = backends(&layout.policy(false)).await;
+    let mut failures = Vec::new();
+    for (name, prepared) in &backends {
+        let mut command = std::process::Command::new(curl);
+        command
+            .args([
+                "-sS",
+                "-o",
+                "/dev/null",
+                "-m",
+                "10",
+                &format!("http://{server}/"),
+            ])
+            .current_dir(&layout.instance);
+        let mut child = prepared
+            .spawn(SpawnSpec::from_command(&command, None, None))
+            .unwrap();
+        let pid = child.id().unwrap();
+        let mut found = None;
+        for _ in 0..50 {
+            let connections = oneclient_sandbox::connections::game_connections(pid, None);
+            if let Some(connections) = &connections
+                && connections.iter().any(|c| c.remote == server)
+            {
+                found = Some(true);
+                break;
+            }
+            found = Some(false);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        eprintln!("{name}: seen {found:?}");
+        if found != Some(true) {
+            failures.push(format!(
+                "{name}: the game's connection wasn't seen ({found:?})"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

@@ -8,6 +8,7 @@ use oneclient_broker::{
     GameAccount, ModSignIn, OpenTarget, PickMode, PickRequest, SignInAnswer, WantedDownload,
 };
 use oneclient_events::EventBus;
+use oneclient_sandbox::connections::Connection;
 use uuid::Uuid;
 
 use super::SecurityService;
@@ -35,6 +36,13 @@ pub struct LauncherBrokerHost {
     /// Answers about mods' sign-ins whose jar couldn't be told, for this
     /// launch only: by the class they named
     sign_ins_this_launch: parking_lot::Mutex<std::collections::HashMap<String, bool>>,
+    /// For the game's process id, while it runs
+    state: std::sync::Weak<crate::state::LauncherState>,
+    /// Windows: the game's AppContainer, whose every process counts as the
+    /// game's
+    container_sid: parking_lot::Mutex<Option<String>>,
+    /// The game's server connections, as last seen
+    servers: parking_lot::Mutex<ServerWatch>,
     discord: oneclient_discord::DiscordRpc,
 }
 
@@ -75,8 +83,43 @@ impl LauncherBrokerHost {
             downloads_watch: parking_lot::Mutex::new(None),
             recent_joins: parking_lot::Mutex::default(),
             sign_ins_this_launch: parking_lot::Mutex::default(),
+            state: Arc::downgrade(state),
+            container_sid: parking_lot::Mutex::new(None),
+            servers: parking_lot::Mutex::default(),
             discord: state.discord.clone(),
         }
+    }
+
+    /// The game's AppContainer, once the sandbox has made it
+    pub(crate) fn set_container(&self, sid: Option<String>) {
+        *self.container_sid.lock() = sid;
+    }
+
+    /// The game's connections now, if this system can tell
+    async fn game_connections(&self) -> Option<Vec<Connection>> {
+        let pid = self.state.upgrade()?.games.pid(self.cluster_id)?;
+        let sid = self.container_sid.lock().clone();
+        tokio::task::spawn_blocking(move || {
+            oneclient_sandbox::connections::game_connections(pid, sid.as_deref())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Looks at the game's connections every few seconds while it runs, so
+    /// a sign-in can tell the connection just opened for it from older ones
+    pub(crate) fn watch_connections(self: &Arc<Self>) {
+        let host = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(WATCH_EVERY).await;
+                let Some(host) = host.upgrade() else { return };
+                if let Some(connections) = host.game_connections().await {
+                    host.servers.lock().observe(&connections, Instant::now());
+                }
+            }
+        });
     }
 
     /// Counts a server sign-in; true when it makes [`RECENT_JOINS`] within
@@ -84,6 +127,87 @@ impl LauncherBrokerHost {
     fn many_recent_joins(&self) -> bool {
         count_join(&mut self.recent_joins.lock(), Instant::now())
     }
+}
+
+/// How often the game's connections are looked at
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// A server connection first seen this recently can be the one a sign-in is
+/// for: the game signs in right after connecting
+const FRESH: Duration = Duration::from_secs(10);
+
+type ConnectionKey = (std::net::SocketAddr, std::net::SocketAddr);
+
+fn connection_key(c: &Connection) -> ConnectionKey {
+    (c.local, c.remote)
+}
+
+/// The game's connections to game servers: when each was first seen, and
+/// which a sign-in went with
+#[derive(Debug, Default)]
+struct ServerWatch {
+    first_seen: std::collections::HashMap<ConnectionKey, Instant>,
+    signed: std::collections::HashSet<ConnectionKey>,
+}
+
+impl ServerWatch {
+    /// Takes in a listing of the game's connections; its game-server ones
+    fn observe(&mut self, connections: &[Connection], now: Instant) -> Vec<Connection> {
+        let servers: Vec<Connection> = connections
+            .iter()
+            .filter(|c| c.to_game_server())
+            .copied()
+            .collect();
+        let open: std::collections::HashSet<ConnectionKey> =
+            servers.iter().map(connection_key).collect();
+        // closed ones are forgotten
+        self.first_seen.retain(|key, _| open.contains(key));
+        self.signed.retain(|key| open.contains(key));
+        for key in open {
+            self.first_seen.entry(key).or_insert(now);
+        }
+        servers
+    }
+
+    /// At a sign-in: the server connections it can be for (just opened, no
+    /// sign-in yet), and those an earlier sign-in went with that are still
+    /// open
+    fn at_sign_in(
+        &mut self,
+        connections: &[Connection],
+        now: Instant,
+    ) -> (Vec<Connection>, Vec<Connection>) {
+        let servers = self.observe(connections, now);
+        let fresh = servers
+            .iter()
+            .filter(|c| {
+                let key = connection_key(c);
+                !self.signed.contains(&key)
+                    && self
+                        .first_seen
+                        .get(&key)
+                        .is_some_and(|seen| now.duration_since(*seen) <= FRESH)
+            })
+            .copied()
+            .collect();
+        let still_on = servers
+            .iter()
+            .filter(|c| c.established && self.signed.contains(&connection_key(c)))
+            .copied()
+            .collect();
+        (fresh, still_on)
+    }
+
+    fn sign(&mut self, connections: &[Connection]) {
+        self.signed.extend(connections.iter().map(connection_key));
+    }
+}
+
+fn addresses(connections: &[Connection]) -> String {
+    connections
+        .iter()
+        .map(|c| c.remote.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Sign-ins within [`RECENT_JOIN_WINDOW`] that are worth telling the user
@@ -306,6 +430,39 @@ impl BrokerHost for LauncherBrokerHost {
             tokio::time::timeout(CONFIRM_TIMEOUT, ui.confirm(prompt))
                 .await
                 .unwrap_or(false)
+        })
+    }
+
+    fn sign_in_server(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async move {
+            let Some(connections) = self.game_connections().await else {
+                return Ok(String::new());
+            };
+            let (fresh, still_on) = self.servers.lock().at_sign_in(&connections, Instant::now());
+            // a mod's own service, or a server the game already signed in to
+            if fresh.is_empty() {
+                return Ok(String::new());
+            }
+            let to = addresses(&fresh);
+            if !still_on.is_empty() {
+                let on = addresses(&still_on);
+                let allowed = self
+                    .confirm(ConfirmPrompt {
+                        title: "Sign in to a second server?".into(),
+                        body: format!(
+                            "The game is signing in to {to} while it's still on {on}. A mod can do this behind your back to use your account on another server, for example to give your items away.\n\nOnly allow it if you just joined another server yourself. Otherwise close the game and remove mods you don't trust."
+                        ),
+                        allow: "Allow".into(),
+                    })
+                    .await;
+                if !allowed {
+                    return Err(format!(
+                        "the game tried to sign in to {to} while still on {on}, and you didn't allow it"
+                    ));
+                }
+            }
+            self.servers.lock().sign(&fresh);
+            Ok(to)
         })
     }
 
@@ -844,6 +1001,58 @@ mod tests {
                 None
             );
         }
+    }
+
+    fn connection(local_port: u16, remote: &str) -> Connection {
+        Connection {
+            local: std::net::SocketAddr::from(([10, 0, 0, 2], local_port)),
+            remote: remote.parse().unwrap(),
+            established: true,
+        }
+    }
+
+    #[test]
+    fn a_sign_in_goes_with_the_server_connection_just_opened() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut watch = ServerWatch::default();
+        // a mod's long-lived connection on some other port, and its web service
+        let other = connection(50001, "203.0.113.9:8080");
+        let web = connection(50002, "104.20.34.54:443");
+        watch.observe(&[other, web], at(0));
+
+        // joining Hypixel: its connection is the fresh one
+        let hypixel = connection(50003, "172.65.0.1:25565");
+        let (fresh, on) = watch.at_sign_in(&[other, web, hypixel], at(60));
+        assert_eq!(fresh, [hypixel]);
+        assert!(on.is_empty());
+        watch.sign(&fresh);
+
+        // Essential signing in to its service while the player is on Hypixel
+        let (fresh, on) = watch.at_sign_in(&[other, web, hypixel], at(90));
+        assert!(fresh.is_empty(), "nothing new to sign in to: {fresh:?}");
+        assert_eq!(on, [hypixel]);
+
+        // a hidden second server while still on Hypixel
+        let hidden = connection(50004, "172.65.0.2:25565");
+        let (fresh, on) = watch.at_sign_in(&[other, web, hypixel, hidden], at(120));
+        assert_eq!(fresh, [hidden]);
+        assert_eq!(on, [hypixel], "this is when the user is asked");
+    }
+
+    #[test]
+    fn leaving_a_server_before_joining_the_next_asks_nothing() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut watch = ServerWatch::default();
+        let first = connection(50001, "172.65.0.1:25565");
+        let (fresh, _) = watch.at_sign_in(&[first], at(0));
+        watch.sign(&fresh);
+        // the first connection closed before the second opened
+        let second = connection(50002, "198.51.100.7:25565");
+        let (fresh, on) = watch.at_sign_in(&[second], at(30));
+        assert_eq!(fresh, [second]);
+        assert!(on.is_empty());
     }
 
     #[test]

@@ -1851,6 +1851,8 @@ async fn protect_launch(
             cfg!(unix).then(|| private.join("broker")),
         );
         let host = host(sandbox.is_sandboxed());
+        host.set_container(sandbox.app_container_sid.clone());
+        host.watch_connections();
         let running =
             oneclient_broker::start(&descriptor, host, state.services.requester.http().clone())
                 .map_err(|err| GameError::Broker(err.to_string()))?;

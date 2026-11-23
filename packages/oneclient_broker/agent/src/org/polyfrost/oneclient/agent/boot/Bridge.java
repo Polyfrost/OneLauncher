@@ -288,7 +288,6 @@ final class Bridge {
         return headers;
     }
 
-    /** Best-effort: the first class on the stack that isn't the JDK, the game or a loader. */
     /** HTTP libraries mods bundle, often under their own package */
     private static final String[] LIBRARIES = {"okhttp3.", "okio.", "kotlinx.coroutines.", "kotlin."};
 
@@ -306,6 +305,18 @@ final class Bridge {
         return null;
     }
 
+    /** The JDK's, the game's, a loader's or the agent's own classes: never the caller */
+    private static boolean skipped(String c) {
+        return c.startsWith("java.") || c.startsWith("javax.") || c.startsWith("sun.") || c.startsWith("jdk.")
+                || c.startsWith("com.sun.") || c.startsWith("org.polyfrost.oneclient.agent")
+                || c.startsWith("com.mojang.") || c.startsWith("net.minecraft.")
+                || c.startsWith("net.minecraftforge.") || c.startsWith("net.neoforged.")
+                || c.startsWith("net.fabricmc.") || c.startsWith("org.quiltmc.")
+                || c.startsWith("cpw.mods.") || c.startsWith("org.spongepowered.")
+                || c.startsWith("com.google.") || c.startsWith("org.apache.")
+                || c.startsWith("org.lwjgl.") || c.startsWith("io.netty.");
+    }
+
     /**
      * The mod making the request: the first class on the stack that isn't
      * the JDK's, the game's, a loader's or an HTTP library's. A request sent
@@ -321,18 +332,93 @@ final class Bridge {
                 if (bundler == null && under.length() > 0) bundler = under;
                 continue;
             }
-            if (c.startsWith("java.") || c.startsWith("javax.") || c.startsWith("sun.") || c.startsWith("jdk.")
-                    || c.startsWith("com.sun.") || c.startsWith("org.polyfrost.oneclient.agent")
-                    || c.startsWith("com.mojang.") || c.startsWith("net.minecraft.")
-                    || c.startsWith("net.minecraftforge.") || c.startsWith("net.neoforged.")
-                    || c.startsWith("net.fabricmc.") || c.startsWith("org.quiltmc.")
-                    || c.startsWith("cpw.mods.") || c.startsWith("org.spongepowered.")
-                    || c.startsWith("com.google.") || c.startsWith("org.apache.")
-                    || c.startsWith("org.lwjgl.") || c.startsWith("io.netty.")) {
-                continue;
-            }
+            if (skipped(c)) continue;
             return c;
         }
         return bundler != null ? bundler : "minecraft";
+    }
+
+    /**
+     * The jar the class {@link #caller()} names was loaded from (for a
+     * bundled library, the jar that bundles it), so the launcher can tell
+     * mods apart by their files rather than by names any mod can take.
+     * Empty when the game itself asks, or the jar can't be told
+     */
+    static String callerSource() {
+        Class<?>[] stack = stackClasses();
+        if (stack == null) return "";
+        Class<?> bundled = null;
+        for (Class<?> c : stack) {
+            String name = c.getName();
+            String under = bundledUnder(name);
+            if (under != null) {
+                if (bundled == null && under.length() > 0) bundled = c;
+                continue;
+            }
+            if (skipped(name)) continue;
+            return source(c);
+        }
+        return bundled != null ? source(bundled) : "";
+    }
+
+    static String source(Class<?> c) {
+        try {
+            java.security.CodeSource code = c.getProtectionDomain().getCodeSource();
+            if (code == null || code.getLocation() == null) return "";
+            String url = code.getLocation().toString();
+            if (url.startsWith("jar:")) {
+                int bang = url.indexOf("!/");
+                url = url.substring(4, bang < 0 ? url.length() : bang);
+            }
+            if (!url.startsWith("file:")) return "";
+            return new java.io.File(new java.net.URI(url)).getPath();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** The classes on this thread's stack, innermost first: StackWalker from Java 9, getClassContext before */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Class<?>[] stackClasses() {
+        try {
+            Class<?> walkerClass = Class.forName("java.lang.StackWalker");
+            Class optionClass = Class.forName("java.lang.StackWalker$Option");
+            Object retain = Enum.valueOf(optionClass, "RETAIN_CLASS_REFERENCE");
+            Object walker = walkerClass.getMethod("getInstance", optionClass).invoke(null, retain);
+            final java.lang.reflect.Method declaring =
+                    Class.forName("java.lang.StackWalker$StackFrame").getMethod("getDeclaringClass");
+            java.util.function.Function<java.util.stream.Stream<Object>, Object> collect =
+                    new java.util.function.Function<java.util.stream.Stream<Object>, Object>() {
+                        public Object apply(java.util.stream.Stream<Object> frames) {
+                            List<Class<?>> classes = new ArrayList<Class<?>>();
+                            java.util.Iterator<Object> it = frames.iterator();
+                            while (it.hasNext()) {
+                                try {
+                                    classes.add((Class<?>) declaring.invoke(it.next()));
+                                } catch (Exception e) {
+                                    return null;
+                                }
+                            }
+                            return classes.toArray(new Class<?>[0]);
+                        }
+                    };
+            Object classes = walkerClass.getMethod("walk", java.util.function.Function.class).invoke(walker, collect);
+            if (classes != null) return (Class<?>[]) classes;
+        } catch (Throwable t) {
+            // Java 8 below
+        }
+        try {
+            return new ClassContext().classes();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Java 8 has no StackWalker; the security manager's protected view of the stack does the same */
+    @SuppressWarnings("removal")
+    private static final class ClassContext extends SecurityManager {
+        Class<?>[] classes() {
+            return getClassContext();
+        }
     }
 }

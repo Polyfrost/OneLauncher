@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use oneclient_broker::{
     Activity, ActivityKind, BoxFuture, BrokerHost, ConfirmPrompt, GameAccount, LaunchDescriptor,
-    OpenTarget, PickRequest, WantedDownload,
+    ModSignIn, OpenTarget, PickRequest, SignInAnswer, WantedDownload,
 };
 use uuid::Uuid;
 
@@ -20,6 +20,7 @@ struct Host {
     revealed: Mutex<Vec<PathBuf>>,
     trashed: Mutex<Vec<PathBuf>>,
     watched: Mutex<Vec<Option<WantedDownload>>>,
+    sign_ins: Mutex<Vec<ModSignIn>>,
 }
 
 impl BrokerHost for Host {
@@ -83,6 +84,12 @@ impl BrokerHost for Host {
 
     fn watch_downloads(&self, wanted: Option<WantedDownload>) {
         self.watched.lock().unwrap().push(wanted);
+    }
+
+    /// Refused, so nothing goes to Mojang
+    fn mod_sign_in(&self, request: ModSignIn) -> BoxFuture<'_, SignInAnswer> {
+        self.sign_ins.lock().unwrap().push(request);
+        Box::pin(async { SignInAnswer::Refused("not in tests".into()) })
     }
 }
 
@@ -942,4 +949,108 @@ async fn okhttp_and_apache_account_requests_go_through_the_broker() {
             "{variable}: {asked:?}"
         );
     }
+}
+
+/// A mod's sign-in, from a class in a jar the way mods are loaded
+const SIGN_IN_PROBE: &str = r#"
+package com.example.probe;
+
+public class SignInProbe {
+    public static void main(String[] args) throws Exception {
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+            new java.net.URL("https://sessionserver.mojang.com/session/minecraft/join").openConnection();
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        String body = "{\"accessToken\":\"" + System.getProperty("fake")
+            + "\",\"selectedProfile\":\"00000000000000000000000000000001\",\"serverId\":\"x\"}";
+        c.getOutputStream().write(body.getBytes("UTF-8"));
+        System.out.println("join=" + c.getResponseCode());
+        System.exit(0);
+    }
+}
+"#;
+
+/// The JDK tool next to `java` (`jar`, `javac`)
+fn jdk_tool(java: &str, tool: &str) -> String {
+    let path = std::path::Path::new(java);
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(bin) => bin.join(tool).display().to_string(),
+        None => tool.to_string(),
+    }
+}
+
+/// The launcher tells mods apart by the jar their call came from: the
+/// agent has to find it on a real JVM
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mod_s_sign_in_names_its_jar() {
+    let Some(java) = java() else {
+        eprintln!("skipping: no java");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("oneclient-broker-signin-{}", Uuid::new_v4()));
+    let classes = dir.join("classes");
+    std::fs::create_dir_all(&classes).unwrap();
+    let source = dir.join("SignInProbe.java");
+    std::fs::write(&source, SIGN_IN_PROBE).unwrap();
+    let javac = std::process::Command::new(jdk_tool(&java, "javac"))
+        .arg("-d")
+        .arg(&classes)
+        .arg(&source)
+        .status();
+    let jar = dir.join("probe.jar");
+    let packed = std::process::Command::new(jdk_tool(&java, "jar"))
+        .arg("cf")
+        .arg(&jar)
+        .arg("-C")
+        .arg(&classes)
+        .arg(".")
+        .status();
+    if !matches!(javac, Ok(s) if s.success()) || !matches!(packed, Ok(s) if s.success()) {
+        eprintln!("skipping: no javac or jar next to {java}");
+        let _ = std::fs::remove_dir_all(dir);
+        return;
+    }
+
+    let agent = oneclient_broker::agent::install(&dir.join("agent"))
+        .await
+        .unwrap();
+    let descriptor =
+        LaunchDescriptor::new(1, Uuid::from_u128(1), vec![], None, Some(dir.join("run")));
+    let host = Arc::new(Host::default());
+    let broker =
+        oneclient_broker::start(&descriptor, host.clone(), reqwest::Client::new()).unwrap();
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        tokio::process::Command::new(&java)
+            .args(oneclient_broker::agent::jvm_arguments(&agent, &broker))
+            .arg(format!("-Dfake={}", descriptor.fake_token))
+            .arg("-cp")
+            .arg(&jar)
+            .arg("com.example.probe.SignInProbe")
+            .env(oneclient_broker::KEY_ENV, &descriptor.key)
+            .current_dir(&dir)
+            .output(),
+    )
+    .await
+    .expect("probe timed out")
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    drop(broker);
+
+    // refused by the host, so the broker's 403 and never Mojang
+    assert!(
+        stdout.contains("join=403"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let sign_ins = host.sign_ins.lock().unwrap().clone();
+    assert_eq!(sign_ins.len(), 1, "{sign_ins:?}");
+    assert_eq!(sign_ins[0].caller, "com.example.probe.SignInProbe");
+    assert_eq!(
+        std::path::Path::new(&sign_ins[0].source),
+        jar.as_path(),
+        "the agent named the wrong jar"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -50,6 +50,11 @@ pub enum ActivityKind {
         error: String,
         caller: String,
     },
+    /// A mod's sign-in the user's rule or answer refused
+    SignInRefused {
+        reason: String,
+        caller: String,
+    },
     /// Only in activity from before sign-ins stopped being rate limited
     JoinLimited {
         caller: String,

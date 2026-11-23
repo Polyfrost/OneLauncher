@@ -56,6 +56,10 @@ fn describe(activity: &Activity) -> String {
             "oneclient.cluster.security.activity.join_failed",
             &[caller, error],
         ),
+        ActivityKind::SignInRefused { reason, caller } => tf(
+            "oneclient.cluster.security.activity.sign_in_refused",
+            &[caller, reason],
+        ),
         ActivityKind::FileBlocked { path } => {
             tf("oneclient.cluster.security.activity.file_blocked", &[path])
         }
@@ -397,6 +401,7 @@ fn launch_stats(group: &LaunchGroup<'_>) -> LaunchStats {
             | ActivityKind::SensitiveAccess { .. }
             | ActivityKind::OpenRefused { .. }
             | ActivityKind::FileBlocked { .. }
+            | ActivityKind::SignInRefused { .. }
             | ActivityKind::DiscordDenied { .. }
             | ActivityKind::BadHandshake
             | ActivityKind::JoinLimited { .. } => stats.blocked += 1,
@@ -916,6 +921,54 @@ impl Component for ClusterSecurity {
             t("oneclient.cluster.security.changes.cape.description"),
             |s| &mut s.cape_changes,
         );
+        let sign_in_row = rule_row(
+            settings,
+            cluster_id,
+            &current,
+            IconType::Key01,
+            t("oneclient.cluster.security.changes.sign_in.title"),
+            t("oneclient.cluster.security.changes.sign_in.description"),
+            |s| &mut s.mod_sign_ins,
+        );
+        // the mods asked about so far, with what the user said
+        let sign_in_answers = (!current.sign_in_answers.is_empty()).then(|| {
+            list_card(
+                current
+                    .sign_in_answers
+                    .iter()
+                    .map(|choice| {
+                        let mut without = current.clone();
+                        without
+                            .sign_in_answers
+                            .retain(|c| c.jar_sha256 != choice.jar_sha256);
+                        rect()
+                            .horizontal()
+                            .width(Size::fill())
+                            .content(Content::Flex)
+                            .cross_align(Alignment::Center)
+                            .spacing(10.)
+                            .child(list_text(choice.name.clone(), colors::fg_primary()))
+                            .child(list_text(
+                                t(if choice.allowed {
+                                    "oneclient.cluster.security.sign_ins.allowed"
+                                } else {
+                                    "oneclient.cluster.security.sign_ins.refused"
+                                })
+                                .to_string(),
+                                colors::fg_secondary(),
+                            ))
+                            .child(
+                                Button::new()
+                                    .small()
+                                    .ghost()
+                                    .on_press(move |_| save(settings, cluster_id, without.clone()))
+                                    .text(t("oneclient.cluster.security.sign_ins.forget")),
+                            )
+                            .into_element()
+                    })
+                    .collect(),
+            )
+        });
 
         // ---- shared folders
         let add_folder = {
@@ -1073,6 +1126,10 @@ impl Component for ClusterSecurity {
                     .child(keyed("skin", skin_row))
                     .child(keyed("name", name_row))
                     .child(keyed("cape", cape_row))
+                    .child(keyed("sign-ins", sign_in_row))
+                    .append_children(
+                        sign_in_answers.map(|answers| keyed("sign-in-answers", answers)),
+                    )
                     .child(keyed(
                         "activity-header",
                         section_header(t("oneclient.cluster.security.section.activity")),

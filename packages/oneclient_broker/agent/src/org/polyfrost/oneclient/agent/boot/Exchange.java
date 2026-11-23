@@ -38,6 +38,8 @@ public final class Exchange {
 
     public static Response send(final String method, final String url, final List<String[]> headers,
             final byte[] body, final String caller, int timeoutMillis) throws IOException {
+        // found here, on the thread that asks, like the caller
+        final String source = Bridge.callerSource();
         Bridge.Reply reply = Bridge.INSTANCE.call(Bridge.HTTP, new Bridge.Body() {
             public void write(DataOutputStream out) throws IOException {
                 Bridge.writeString(out, method);
@@ -49,6 +51,7 @@ public final class Exchange {
                 }
                 Bridge.writeBytes(out, body == null ? new byte[0] : body);
                 Bridge.writeString(out, caller);
+                Bridge.writeString(out, source);
             }
         // long enough for the user to answer the launcher's question about an
         // account change (it gives up after a minute)

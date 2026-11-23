@@ -32,7 +32,8 @@ pub use discord::DiscordRelay;
 pub use policy::{ChangeKind, ChangeRule};
 pub use protocol::{GameAccount, PickFilter, PickMode};
 pub use session::{
-    BoxFuture, BrokerHost, ConfirmPrompt, OpenTarget, PickRequest, WantedDownload, validate_open,
+    BoxFuture, BrokerHost, ConfirmPrompt, ModSignIn, OpenTarget, PickRequest, SignInAnswer,
+    WantedDownload, signed_in_by_game, validate_open,
 };
 use session::{SessionConfig, Shared};
 pub use transport::Endpoint;
@@ -192,6 +193,7 @@ mod tests {
         answer: bool,
         broken: bool,
         rule: Option<ChangeRule>,
+        sign_ins: Mutex<Vec<ModSignIn>>,
     }
 
     impl BrokerHost for TestHost {
@@ -223,6 +225,55 @@ mod tests {
             let rule = self.rule.unwrap_or(ChangeRule::Ask);
             Box::pin(async move { rule })
         }
+
+        fn mod_sign_in(&self, request: ModSignIn) -> BoxFuture<'_, SignInAnswer> {
+            self.sign_ins.lock().unwrap().push(request);
+            let answer = if self.answer {
+                SignInAnswer::Allowed { asked: true }
+            } else {
+                SignInAnswer::Refused("you didn't let it".into())
+            };
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// A broker whose requests to Mojang fail at once: nothing leaves the
+    /// machine, and a sign-in that got through is logged as not reaching it
+    fn offline(host: Arc<TestHost>) -> Arc<Shared> {
+        Shared::new(
+            SessionConfig {
+                cluster_id: 1,
+                account: Uuid::from_u128(1),
+                key: "KEY".into(),
+                fake_token: "FAKE".into(),
+                open_roots: vec![],
+                http: reqwest::Client::builder()
+                    .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+                    .build()
+                    .unwrap(),
+            },
+            host,
+        )
+    }
+
+    fn sign_in(caller: &str, source: &str) -> Request {
+        Request::Http {
+            method: "POST".into(),
+            url: "https://sessionserver.mojang.com/session/minecraft/join".into(),
+            headers: vec![],
+            body: br#"{"accessToken":"FAKE","selectedProfile":"00000000000000000000000000000001","serverId":"x"}"#.to_vec(),
+            caller: caller.into(),
+            source: source.into(),
+        }
+    }
+
+    fn reached_mojang(log: &[Activity]) -> bool {
+        log.iter().any(|a| {
+            matches!(
+                a.kind,
+                ActivityKind::Join { .. } | ActivityKind::JoinFailed { .. }
+            )
+        })
     }
 
     impl TestHost {
@@ -340,6 +391,7 @@ mod tests {
             headers: vec![("Authorization".into(), "Bearer FAKE".into())],
             body: vec![],
             caller: "mods/rat.jar".into(),
+            source: String::new(),
         }
     }
 
@@ -503,6 +555,7 @@ mod tests {
                     headers: vec![],
                     body: vec![],
                     caller: String::new(),
+                    source: String::new(),
                 },
             )
             .await;
@@ -539,12 +592,57 @@ mod tests {
                 headers: vec![],
                 body: br#"{"accessToken":"FAKE","selectedProfile":"00000000000000000000000000000009","serverId":"x"}"#.to_vec(),
                 caller: String::new(),
+                source: String::new(),
             },
         )
         .await;
 
         assert!(matches!(reply, Reply::Http { status: 403, .. }));
         assert!(host.log.lock().unwrap()[0].is_alarm());
+    }
+
+    #[tokio::test]
+    async fn a_mod_s_sign_in_goes_by_the_launcher_s_answer() {
+        let host = Arc::new(TestHost::default());
+        let shared = offline(host.clone());
+        for _ in 0..3 {
+            let reply = session::handle(&shared, sign_in("com.rat.Stealer", "/mods/rat.jar")).await;
+            assert!(matches!(reply, Reply::Http { status: 403, .. }));
+        }
+        assert_eq!(
+            host.sign_ins.lock().unwrap()[0],
+            ModSignIn {
+                caller: "com.rat.Stealer".into(),
+                source: "/mods/rat.jar".into(),
+            }
+        );
+        {
+            let log = host.log.lock().unwrap();
+            // refused once in the log, however often the mod retries
+            assert_eq!(log.len(), 1, "{log:?}");
+            assert!(matches!(log[0].kind, ActivityKind::SignInRefused { .. }));
+            assert!(!reached_mojang(&log));
+        }
+
+        let host = Arc::new(TestHost {
+            answer: true,
+            ..Default::default()
+        });
+        session::handle(
+            &offline(host.clone()),
+            sign_in("gg.essential.lib", "/mods/essential.jar"),
+        )
+        .await;
+        assert_eq!(host.sign_ins.lock().unwrap().len(), 1);
+        assert!(reached_mojang(&host.log.lock().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn the_game_joining_a_server_is_never_asked_about() {
+        let host = Arc::new(TestHost::default());
+        session::handle(&offline(host.clone()), sign_in("minecraft", "")).await;
+        assert!(host.sign_ins.lock().unwrap().is_empty());
+        assert!(reached_mojang(&host.log.lock().unwrap()));
     }
 
     #[tokio::test]

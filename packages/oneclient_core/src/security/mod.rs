@@ -19,7 +19,7 @@ use oneclient_common::paths;
 
 pub use host::LauncherBrokerHost;
 pub(crate) use reach::{note_writable, sandboxed_writer};
-pub use settings::{FolderGrant, InstanceSecurity};
+pub use settings::{FolderGrant, InstanceSecurity, SignInChoice};
 
 /// What the launcher's UI provides to the security layer; set once by the app
 pub trait SecurityUi: Send + Sync + 'static {

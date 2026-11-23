@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use oneclient_auth::AuthService;
 use oneclient_broker::{
     Activity, ActivityKind, BoxFuture, BrokerHost, ChangeKind, ChangeRule, ConfirmPrompt,
-    GameAccount, OpenTarget, PickMode, PickRequest, WantedDownload,
+    GameAccount, ModSignIn, OpenTarget, PickMode, PickRequest, SignInAnswer, WantedDownload,
 };
 use oneclient_events::EventBus;
 use uuid::Uuid;
@@ -32,6 +32,9 @@ pub struct LauncherBrokerHost {
     downloads_watch: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// When the game signed in to servers lately
     recent_joins: parking_lot::Mutex<std::collections::VecDeque<Instant>>,
+    /// Answers about mods' sign-ins whose jar couldn't be told, for this
+    /// launch only: by the class they named
+    sign_ins_this_launch: parking_lot::Mutex<std::collections::HashMap<String, bool>>,
     discord: oneclient_discord::DiscordRpc,
 }
 
@@ -71,6 +74,7 @@ impl LauncherBrokerHost {
             recent_import: parking_lot::Mutex::new(None),
             downloads_watch: parking_lot::Mutex::new(None),
             recent_joins: parking_lot::Mutex::default(),
+            sign_ins_this_launch: parking_lot::Mutex::default(),
             discord: state.discord.clone(),
         }
     }
@@ -305,6 +309,79 @@ impl BrokerHost for LauncherBrokerHost {
         })
     }
 
+    fn mod_sign_in(&self, request: ModSignIn) -> BoxFuture<'_, SignInAnswer> {
+        Box::pin(async move {
+            // read each time: a change in the launcher applies to the running game
+            let settings = super::InstanceSecurity::load(self.cluster_id).await;
+            match settings.mod_sign_ins {
+                ChangeRule::Allow => return SignInAnswer::Allowed { asked: false },
+                ChangeRule::Deny => {
+                    return SignInAnswer::Refused(
+                        "your Security settings don't let mods sign in with your account".into(),
+                    );
+                }
+                ChangeRule::Ask => {}
+            }
+
+            let mut roots = self.game_roots.clone();
+            if let Ok(metadata) = oneclient_common::paths::metadata_dir() {
+                roots.push(metadata);
+            }
+            let jar = jar_identity(&request.source, roots).await;
+            let remembered = match &jar {
+                Some((hash, _)) => settings.sign_in_answer(hash),
+                None => self
+                    .sign_ins_this_launch
+                    .lock()
+                    .get(&request.caller)
+                    .copied(),
+            };
+            if let Some(allowed) = remembered {
+                return answer(allowed, false);
+            }
+
+            let shown = match &jar {
+                Some((_, name)) => name.clone(),
+                None => "A mod".to_string(),
+            };
+            let caller = if request.caller.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", request.caller)
+            };
+            let allowed = self
+                .confirm(ConfirmPrompt {
+                    title: format!("Let {shown} sign in with your account?"),
+                    body: format!(
+                        "{shown}{caller} wants to prove to its own service that it's you. Mods like Essential do this for friends and cosmetics.\n\nA mod you allow can also use this to sign you in to servers while the game is open, so only allow mods you trust.{}",
+                        if jar.is_some() {
+                            " Your answer is kept for this mod."
+                        } else {
+                            " OneClient couldn't tell which file this mod is, so it will ask again next launch."
+                        }
+                    ),
+                    allow: "Allow".into(),
+                })
+                .await;
+            match jar {
+                Some((hash, name)) => {
+                    let mut settings = super::InstanceSecurity::load(self.cluster_id).await;
+                    settings.remember_sign_in(hash, name, allowed);
+                    if let Err(err) = settings.save(self.cluster_id).await {
+                        tracing::warn!("could not save the sign-in answer: {err}");
+                    }
+                    self.security.settings_changed();
+                }
+                None => {
+                    self.sign_ins_this_launch
+                        .lock()
+                        .insert(request.caller, allowed);
+                }
+            }
+            answer(allowed, true)
+        })
+    }
+
     fn change_rule(&self, kind: ChangeKind) -> BoxFuture<'_, ChangeRule> {
         // read each time: a change in the launcher applies to the running game
         Box::pin(async move {
@@ -506,6 +583,80 @@ fn capitalise(s: &str) -> String {
     }
 }
 
+fn answer(allowed: bool, asked: bool) -> SignInAnswer {
+    if allowed {
+        SignInAnswer::Allowed { asked }
+    } else {
+        SignInAnswer::Refused(if asked {
+            "you didn't let it sign in".into()
+        } else {
+            "you didn't let this mod sign in before".into()
+        })
+    }
+}
+
+/// Jars bigger than this aren't hashed to tell a mod apart
+const MAX_JAR: u64 = 512 * 1024 * 1024;
+
+/// Whether the launcher may look at `path`, a jar the game named: a plain
+/// local path inside `roots`, the folders the game runs from. The game can
+/// name anything, and on Windows merely opening `\\host\share\x.jar` signs
+/// in to that host with the user's Windows credentials
+fn jar_path_allowed(path: &Path, roots: &[PathBuf]) -> bool {
+    use std::path::Component;
+    let plain = path.is_absolute()
+        && path.components().all(|c| match c {
+            Component::Prefix(prefix) => matches!(
+                prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+            ),
+            Component::ParentDir => false,
+            _ => true,
+        });
+    plain && roots.iter().any(|root| path.starts_with(root))
+}
+
+/// The hash and file name of the jar a mod's call came from, as the agent
+/// reported it. None when there's no such regular file among the folders
+/// the game runs from
+async fn jar_identity(source: &str, roots: Vec<PathBuf>) -> Option<(String, String)> {
+    let path = PathBuf::from(source);
+    if source.is_empty() || !jar_path_allowed(&path, &roots) {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        use sha2::Digest;
+        use std::io::Read;
+        // opened without following a link anywhere below the root: the game
+        // can plant links in its own folders
+        let root = roots.iter().find(|root| path.starts_with(root))?;
+        let mut file = polyio::confined::open_inside(root, path.strip_prefix(root).ok()?).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_JAR {
+            return None;
+        }
+        let mut hasher = sha2::Sha256::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        let hash = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        Some((hash, name))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 fn caller_label(caller: &str) -> String {
     if caller.is_empty() || caller == "minecraft" {
         "an unknown mod".into()
@@ -632,6 +783,68 @@ impl LauncherBrokerHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_jars_in_the_game_s_folders_are_looked_at() {
+        let root = std::env::temp_dir().join("oneclient-jar-roots");
+        let roots = vec![root.clone()];
+        assert!(jar_path_allowed(&root.join("mods").join("a.jar"), &roots));
+        assert!(!jar_path_allowed(&root.join("..").join("a.jar"), &roots));
+        assert!(!jar_path_allowed(Path::new("mods/a.jar"), &roots));
+        assert!(!jar_path_allowed(
+            &std::env::temp_dir().join("a.jar"),
+            &roots
+        ));
+        #[cfg(windows)]
+        {
+            // opening these would sign in to the host with Windows credentials
+            let unc = vec![PathBuf::from(r"\\evil.example\share")];
+            assert!(!jar_path_allowed(
+                Path::new(r"\\evil.example\share\a.jar"),
+                &unc
+            ));
+            let verbatim = vec![PathBuf::from(r"\\?\UNC\evil.example\share")];
+            assert!(!jar_path_allowed(
+                Path::new(r"\\?\UNC\evil.example\share\a.jar"),
+                &verbatim
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mod_is_told_apart_by_its_jar() {
+        let dir = polyio::tempdir().await.unwrap();
+        let root = dunce::canonicalize(dir.dir_path()).unwrap();
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        let jar = root.join("mods").join("essential.jar");
+        std::fs::write(&jar, b"jar").unwrap();
+
+        let (hash, name) = jar_identity(&jar.display().to_string(), vec![root.clone()])
+            .await
+            .unwrap();
+        assert_eq!(name, "essential.jar");
+        let expected: String = <sha2::Sha256 as sha2::Digest>::digest(b"jar")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(hash, expected);
+        assert_eq!(jar_identity("", vec![root.clone()]).await, None);
+        // outside the game's folders: not even opened
+        assert_eq!(
+            jar_identity(&jar.display().to_string(), vec![root.join("other")]).await,
+            None
+        );
+        #[cfg(unix)]
+        {
+            // a link the game planted isn't followed
+            let link = root.join("mods").join("link.jar");
+            std::os::unix::fs::symlink(&jar, &link).unwrap();
+            assert_eq!(
+                jar_identity(&link.display().to_string(), vec![root.clone()]).await,
+                None
+            );
+        }
+    }
 
     #[test]
     fn frequent_sign_ins_are_told_once_per_window() {

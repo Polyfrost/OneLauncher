@@ -20,6 +20,24 @@ pub struct InstanceSecurity {
     pub skin_changes: ChangeRule,
     pub name_changes: ChangeRule,
     pub cape_changes: ChangeRule,
+    /// Mods signing in with the account, as Essential does to prove who the
+    /// player is to its own service. The same sign-in can put the account
+    /// on any server, so each mod is asked about once by default. The game
+    /// joining a server from its menus is never asked about
+    pub mod_sign_ins: ChangeRule,
+    /// What the user answered for each mod, by its jar
+    pub sign_in_answers: Vec<SignInChoice>,
+}
+
+/// The user's answer for one mod's sign-ins. Keyed by the jar's hash: a mod
+/// can take another's class names, but not its file
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInChoice {
+    /// Lowercase hex SHA-256 of the jar
+    pub jar_sha256: String,
+    /// The jar's file name, to show
+    pub name: String,
+    pub allowed: bool,
 }
 
 impl Default for InstanceSecurity {
@@ -32,6 +50,8 @@ impl Default for InstanceSecurity {
             skin_changes: ChangeRule::Allow,
             name_changes: ChangeRule::Deny,
             cape_changes: ChangeRule::Allow,
+            mod_sign_ins: ChangeRule::Ask,
+            sign_in_answers: Vec::new(),
         }
     }
 }
@@ -77,6 +97,23 @@ impl InstanceSecurity {
             ChangeKind::Cape => self.cape_changes,
             _ => ChangeRule::Ask,
         }
+    }
+
+    /// The answer saved for the jar with this hash
+    pub fn sign_in_answer(&self, jar_sha256: &str) -> Option<bool> {
+        self.sign_in_answers
+            .iter()
+            .find(|c| c.jar_sha256 == jar_sha256)
+            .map(|c| c.allowed)
+    }
+
+    pub fn remember_sign_in(&mut self, jar_sha256: String, name: String, allowed: bool) {
+        self.sign_in_answers.retain(|c| c.jar_sha256 != jar_sha256);
+        self.sign_in_answers.push(SignInChoice {
+            jar_sha256,
+            name,
+            allowed,
+        });
     }
 
     /// Adds a folder unless it is, or holds, one rats go after

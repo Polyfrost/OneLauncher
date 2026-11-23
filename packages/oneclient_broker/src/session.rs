@@ -74,6 +74,39 @@ pub trait BrokerHost: Send + Sync + 'static {
     /// One of the game's Discord connections started (`true`) or stopped
     /// showing an activity, so the launcher can step its own presence aside
     fn game_presence(&self, _shown: bool) {}
+    /// A mod, not the game joining a server, wants to sign in with the
+    /// account. Essential and Poly+ prove who the player is to their own
+    /// services this way, but the same sign-in can put the account on any
+    /// server. Hosts without a rule for it refuse
+    fn mod_sign_in(&self, _request: ModSignIn) -> BoxFuture<'_, SignInAnswer> {
+        Box::pin(async { SignInAnswer::Refused("mods can't sign in with this account".into()) })
+    }
+}
+
+/// A sign-in a mod asked for
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModSignIn {
+    /// The class the agent found on the stack; any mod can take any name
+    pub caller: String,
+    /// The jar that class was loaded from, as the agent reported it; empty
+    /// when it couldn't tell
+    pub source: String,
+}
+
+/// What the launcher made of a mod's sign-in
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInAnswer {
+    /// `asked` when the user was asked just now
+    Allowed {
+        asked: bool,
+    },
+    Refused(String),
+}
+
+/// The game's own sign-ins, joining a server from its menus: nothing but
+/// the game, its loader and libraries was on the stack
+pub fn signed_in_by_game(caller: &str) -> bool {
+    caller.is_empty() || caller == "minecraft"
 }
 
 /// A file a mod sent the user to download in their browser. Only a file
@@ -461,7 +494,8 @@ pub(crate) async fn handle(shared: &Shared, mut request: Request) -> Reply {
             headers,
             body,
             caller,
-        } => http(shared, method, url, headers, body, caller).await,
+            source,
+        } => http(shared, method, url, headers, body, caller, source).await,
         Request::Open { target, caller } => open(shared, &target, caller).await,
         Request::Pick {
             mode,
@@ -626,6 +660,7 @@ async fn http(
     mut headers: protocol::Headers,
     mut body: Vec<u8>,
     caller: String,
+    source: String,
 ) -> Reply {
     let Ok(parsed) = Url::parse(&url) else {
         return Reply::Error("invalid URL".into());
@@ -648,6 +683,25 @@ async fn http(
                     });
                 }
                 return forbidden();
+            }
+            if !signed_in_by_game(&caller) {
+                // one question at a time: a mod retrying waits for the answer
+                let answer = {
+                    let _one_at_a_time = shared.asking.lock().await;
+                    shared
+                        .host
+                        .mod_sign_in(ModSignIn {
+                            caller: caller.clone(),
+                            source: source.clone(),
+                        })
+                        .await
+                };
+                if let SignInAnswer::Refused(reason) = answer {
+                    if shared.first_report(format!("sign-in:{source}:{caller}")) {
+                        shared.record(ActivityKind::SignInRefused { reason, caller });
+                    }
+                    return forbidden();
+                }
             }
             join = Some((
                 policy::join_server_hash(&body).unwrap_or_default(),

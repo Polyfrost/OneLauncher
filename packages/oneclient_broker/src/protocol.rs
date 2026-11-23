@@ -54,9 +54,14 @@ pub enum Request {
         url: String,
         headers: Headers,
         body: Vec<u8>,
-        /// The jar the call came from, as the agent saw it on the stack.
+        /// The class the call came from, as the agent saw it on the stack.
         /// A hostile mod can fake this, so it's only shown, never trusted
         caller: String,
+        /// The jar file that class was loaded from; empty when the game
+        /// itself asks or it can't be told. Harder to fake than `caller` (a
+        /// mod can take any class name, but not another mod's file), still
+        /// the agent's word
+        source: String,
     },
     /// Open a link or a folder in the user's real desktop
     Open { target: String, caller: String },
@@ -303,6 +308,7 @@ pub fn encode_request(id: u32, request: &Request) -> Vec<u8> {
             headers,
             body,
             caller,
+            source,
         } => {
             let mut w = Writer::new(id, HTTP);
             w.string(method);
@@ -310,6 +316,7 @@ pub fn encode_request(id: u32, request: &Request) -> Vec<u8> {
             w.headers(headers);
             w.bytes(body);
             w.string(caller);
+            w.string(source);
             w.frame()
         }
         Request::Open { target, caller } => {
@@ -397,6 +404,12 @@ pub fn decode_request(payload: &[u8]) -> io::Result<(u32, Request)> {
             headers: r.headers()?,
             body: r.bytes()?,
             caller: r.string()?,
+            // agents from before it was sent end here
+            source: if r.0.is_empty() {
+                String::new()
+            } else {
+                r.string()?
+            },
         },
         OPEN => Request::Open {
             target: r.string()?,
@@ -553,6 +566,22 @@ mod tests {
     }
 
     #[test]
+    fn an_older_agent_s_request_has_no_source() {
+        let mut w = Writer::new(7, HTTP);
+        w.string("GET");
+        w.string("https://api.minecraftservices.com/minecraft/profile");
+        w.headers(&vec![]);
+        w.bytes(b"");
+        w.string("com.example.Foo");
+        let frame = w.frame();
+        let (_, decoded) = decode_request(&frame[4..]).unwrap();
+        assert!(
+            matches!(&decoded, Request::Http { caller, source, .. } if caller == "com.example.Foo" && source.is_empty()),
+            "{decoded:?}"
+        );
+    }
+
+    #[test]
     fn requests_survive_the_wire() {
         round_trip_request(Request::Hello {
             key: "k".into(),
@@ -563,7 +592,8 @@ mod tests {
             url: "https://sessionserver.mojang.com/session/minecraft/join".into(),
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: b"{}".to_vec(),
-            caller: "mods/foo.jar".into(),
+            caller: "com.example.Foo".into(),
+            source: "mods/foo.jar".into(),
         });
         round_trip_request(Request::Open {
             target: "https://example.com".into(),

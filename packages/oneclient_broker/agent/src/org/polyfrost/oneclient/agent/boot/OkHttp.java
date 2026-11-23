@@ -22,12 +22,24 @@ final class OkHttp {
         return m.invoke(target);
     }
 
+    private static final String CONNECT = "okhttp3.internal.connection.ConnectInterceptor";
+
+    /**
+     * The package OkHttp was bundled under, e.g. {@code gg.essential.lib.};
+     * empty for OkHttp's own. Okio is moved along with it
+     */
+    static String prefix(Object interceptor) {
+        String name = interceptor.getClass().getName();
+        return name.endsWith(CONNECT) ? name.substring(0, name.length() - CONNECT.length()) : "";
+    }
+
     static Object intercept(Object interceptor, Object chain) throws Throwable {
         try {
             Object request = call(chain, "request");
             Object url = call(request, "url");
             if (!Exchange.brokered((String) call(url, "host"))) return Hooks.PASS;
             ClassLoader loader = interceptor.getClass().getClassLoader();
+            String p = prefix(interceptor);
 
             List<String[]> headers = new ArrayList<String[]>();
             Object requestHeaders = call(request, "headers");
@@ -48,8 +60,8 @@ final class OkHttp {
                 if (type != null && !has(headers, "content-type")) {
                     headers.add(new String[] {"Content-Type", type.toString()});
                 }
-                Object buffer = Class.forName("okio.Buffer", true, loader).getConstructor().newInstance();
-                Class<?> sink = Class.forName("okio.BufferedSink", false, loader);
+                Object buffer = Class.forName(p + "okio.Buffer", true, loader).getConstructor().newInstance();
+                Class<?> sink = Class.forName(p + "okio.BufferedSink", false, loader);
                 Method writeTo = requestBody.getClass().getMethod("writeTo", sink);
                 writeTo.setAccessible(true);
                 writeTo.invoke(requestBody, buffer);
@@ -58,7 +70,7 @@ final class OkHttp {
 
             Exchange.Response response = Exchange.send((String) call(request, "method"), url.toString(), headers,
                     body, Exchange.caller(), 90000);
-            return response(loader, request, response);
+            return response(p, loader, request, response);
         } catch (InvocationTargetException e) {
             throw e.getCause();
         }
@@ -71,7 +83,8 @@ final class OkHttp {
         return false;
     }
 
-    private static Object response(ClassLoader loader, Object request, Exchange.Response response) throws Exception {
+    private static Object response(String p, ClassLoader loader, Object request, Exchange.Response response)
+            throws Exception {
         List<String> pairs = new ArrayList<String>();
         String contentType = null;
         for (String[] header : response.headers) {
@@ -87,19 +100,19 @@ final class OkHttp {
         pairs.add("Content-Length");
         pairs.add(String.valueOf(response.body.length));
 
-        Class<?> headersClass = Class.forName("okhttp3.Headers", true, loader);
+        Class<?> headersClass = Class.forName(p + "okhttp3.Headers", true, loader);
         Object headers = headersClass.getMethod("of", String[].class)
                 .invoke(null, (Object) pairs.toArray(new String[0]));
-        Class<?> mediaType = Class.forName("okhttp3.MediaType", true, loader);
+        Class<?> mediaType = Class.forName(p + "okhttp3.MediaType", true, loader);
         Object type = contentType == null ? null : mediaType.getMethod("parse", String.class).invoke(null, contentType);
-        Class<?> bodyClass = Class.forName("okhttp3.ResponseBody", true, loader);
+        Class<?> bodyClass = Class.forName(p + "okhttp3.ResponseBody", true, loader);
         Object body = bodyClass.getMethod("create", mediaType, byte[].class).invoke(null, type, response.body);
-        Class<?> protocol = Class.forName("okhttp3.Protocol", true, loader);
+        Class<?> protocol = Class.forName(p + "okhttp3.Protocol", true, loader);
 
-        Class<?> builderClass = Class.forName("okhttp3.Response$Builder", true, loader);
+        Class<?> builderClass = Class.forName(p + "okhttp3.Response$Builder", true, loader);
         Object builder = builderClass.getConstructor().newInstance();
         long now = System.currentTimeMillis();
-        builderClass.getMethod("request", Class.forName("okhttp3.Request", false, loader)).invoke(builder, request);
+        builderClass.getMethod("request", Class.forName(p + "okhttp3.Request", false, loader)).invoke(builder, request);
         builderClass.getMethod("protocol", protocol).invoke(builder, protocol.getField("HTTP_1_1").get(null));
         builderClass.getMethod("code", int.class).invoke(builder, Integer.valueOf(response.status));
         builderClass.getMethod("message", String.class).invoke(builder, reason(response.status));

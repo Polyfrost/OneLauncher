@@ -868,15 +868,22 @@ async fn run_http_probe(
 }
 
 /// Needs the libraries: `ONECLIENT_TEST_OKHTTP3_CP` (okhttp 3 and okio 1),
-/// `ONECLIENT_TEST_OKHTTP4_CP` (okhttp 4, okio 3 and kotlin-stdlib) and
+/// `ONECLIENT_TEST_OKHTTP4_CP` (okhttp 4, okio 3 and kotlin-stdlib),
 /// `ONECLIENT_TEST_APACHE_CP` (httpclient 4.5, httpcore, commons-logging and
-/// commons-codec), each optional
+/// commons-codec) and `ONECLIENT_TEST_SHADED_OKHTTP_CP` (an OkHttp bundled
+/// under another package, such as Essential's, named in
+/// `ONECLIENT_TEST_SHADED_OKHTTP_PACKAGE`, e.g. `gg.essential.lib.okhttp3`),
+/// each optional
 #[tokio::test(flavor = "multi_thread")]
 async fn okhttp_and_apache_account_requests_go_through_the_broker() {
     let Some(java) = java() else {
         eprintln!("skipping: no java");
         return;
     };
+    // mods bundle OkHttp under their own package
+    let shaded =
+        std::env::var("ONECLIENT_TEST_SHADED_OKHTTP_PACKAGE").unwrap_or_else(|_| "okhttp3".into());
+    let shaded_probe = OKHTTP_PROBE.replace("import okhttp3.*;", &format!("import {shaded}.*;"));
     let probes = [
         (
             "ONECLIENT_TEST_OKHTTP3_CP",
@@ -888,6 +895,12 @@ async fn okhttp_and_apache_account_requests_go_through_the_broker() {
             "ONECLIENT_TEST_OKHTTP4_CP",
             "OkProbe",
             OKHTTP_PROBE,
+            "okhttp=",
+        ),
+        (
+            "ONECLIENT_TEST_SHADED_OKHTTP_CP",
+            "OkProbe",
+            shaded_probe.as_str(),
             "okhttp=",
         ),
         (

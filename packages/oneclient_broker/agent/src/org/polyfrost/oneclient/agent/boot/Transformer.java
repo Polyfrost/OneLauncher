@@ -165,11 +165,32 @@ final class Transformer implements ClassFileTransformer {
     private static final List<Target> RF_COMPANION = Arrays.asList(
             new Target("isUsable", "()Z", false, 1, "rfUsable", Kind.INT, null));
 
-    /** OkHttp 3 and 4, which do their own TLS (see OkHttp) */
+    /**
+     * OkHttp 3 and 4, which do their own TLS (see OkHttp). Mods often bundle
+     * it under their own package (Essential's is gg/essential/lib/okhttp3),
+     * so it is found by its name inside the package, whatever comes before
+     */
     private static final String OK_CONNECT = "okhttp3/internal/connection/ConnectInterceptor";
-    private static final List<Target> OKHTTP = Arrays.asList(
-            new Target("intercept", "(Lokhttp3/Interceptor$Chain;)Lokhttp3/Response;", false, 2, "okIntercept",
-                    Kind.OBJECT, "okhttp3/Response"));
+    private static final Map<String, List<Target>> okhttp = new ConcurrentHashMap<String, List<Target>>();
+
+    /** {@code name}'s prefix before {@code okhttp3/}, or null if it isn't OkHttp's ConnectInterceptor */
+    static String okPrefix(String name) {
+        if (name.equals(OK_CONNECT)) return "";
+        if (!name.endsWith("/" + OK_CONNECT)) return null;
+        return name.substring(0, name.length() - OK_CONNECT.length());
+    }
+
+    private static List<Target> okhttpTargets(final String prefix) {
+        List<Target> targets = okhttp.get(prefix);
+        if (targets == null) {
+            String ok = prefix + "okhttp3/";
+            targets = Arrays.asList(new Target("intercept",
+                    "(L" + ok + "Interceptor$Chain;)L" + ok + "Response;", false, 2, "okIntercept",
+                    Kind.OBJECT, ok + "Response"));
+            okhttp.put(prefix, targets);
+        }
+        return targets;
+    }
 
     /** Apache HttpClient 4's exec chain, which does its own TLS (see ApacheHttp) */
     private static final String APACHE_EXEC = "org/apache/http/impl/execchain/";
@@ -222,8 +243,9 @@ final class Transformer implements ClassFileTransformer {
             if (name.equals(PP_CIO) && Bridge.INSTANCE.configured()) {
                 return remember(loader, name, Patcher.patch(bytes, KTOR_CIO));
             }
-            if (name.equals(OK_CONNECT) && Bridge.INSTANCE.configured()) {
-                return remember(loader, name, Patcher.patch(bytes, OKHTTP));
+            String okPrefix = okPrefix(name);
+            if (okPrefix != null && Bridge.INSTANCE.configured()) {
+                return remember(loader, name, Patcher.patch(bytes, okhttpTargets(okPrefix)));
             }
             if ((name.equals(APACHE_EXEC + "MainClientExec") || name.equals(APACHE_EXEC + "MinimalClientExec"))
                     && Bridge.INSTANCE.configured()) {

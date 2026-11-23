@@ -7,6 +7,7 @@
 //! activity log, and the broker's view of the user's desktop.
 
 mod host;
+mod reach;
 mod settings;
 
 use std::collections::{HashMap, VecDeque};
@@ -17,6 +18,7 @@ use oneclient_broker::{Activity, ConfirmPrompt, PickRequest, RunningBroker};
 use oneclient_common::paths;
 
 pub use host::LauncherBrokerHost;
+pub(crate) use reach::{note_writable, sandboxed_writer};
 pub use settings::{FolderGrant, InstanceSecurity};
 
 /// What the launcher's UI provides to the security layer; set once by the app

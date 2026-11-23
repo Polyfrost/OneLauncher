@@ -1762,6 +1762,19 @@ async fn protect_launch(
         if !game_dir.starts_with(&cluster_dir) {
             read_write.push(game_dir.to_path_buf());
         }
+        // folders other instances may use too, so none of them later runs
+        // unprotected over what this game left there
+        let outside: Vec<PathBuf> = read_write
+            .iter()
+            .chain(&extra_read_write)
+            .filter(|dir| !dir.starts_with(&cluster_dir))
+            .cloned()
+            .collect();
+        crate::security::note_writable(cluster.id, &outside)
+            .await
+            .map_err(|err| {
+                GameError::Sandbox(format!("couldn't note the shared folders: {err}"))
+            })?;
         let policy = oneclient_sandbox::SandboxPolicy {
             instance_id: cluster.id,
             runtime: vec![metadata.clone()],
@@ -1783,6 +1796,18 @@ async fn protect_launch(
             .await
             .map_err(|err| GameError::Sandbox(err.to_string()))?
     } else {
+        let folders = [game_dir.to_path_buf(), cluster_dir.clone()];
+        if let Some((dir, other)) = crate::security::sandboxed_writer(cluster.id, &folders).await {
+            let other = match state.clusters.get(other).await {
+                Ok(other) => other.name,
+                Err(_) => "an instance that ran sandboxed".to_string(),
+            };
+            return Err(GameError::SharedWithSandboxed {
+                dir: dir.display().to_string(),
+                other,
+            }
+            .into());
+        }
         oneclient_sandbox::unsandboxed(oneclient_sandbox::SANDBOX_OFF)
     };
     tracing::info!(cluster_id = cluster.id, protection = ?sandbox.protection, "game protection");

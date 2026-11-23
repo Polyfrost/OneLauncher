@@ -72,6 +72,11 @@ pub enum GameError {
     )]
     UnsafeGameDir { dir: String, reason: String },
 
+    #[error(
+        "this instance's sandbox is off, and {dir} is also used by {other}, which runs sandboxed. A mod there could leave code in that folder for this instance to run unprotected. Give this instance its own game folder in its settings, or turn its sandbox back on."
+    )]
+    SharedWithSandboxed { dir: String, other: String },
+
     #[error("OneClient could not start the account protection for this game: {0}")]
     Broker(String),
 

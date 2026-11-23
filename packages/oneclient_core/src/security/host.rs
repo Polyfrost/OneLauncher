@@ -83,8 +83,10 @@ impl LauncherBrokerHost {
 }
 
 /// Sign-ins within [`RECENT_JOIN_WINDOW`] that are worth telling the user
-/// about. Joining a server signs in once; hopping between a few is normal
-const RECENT_JOINS: usize = 4;
+/// about. Joining a server signs in once, hopping between a few is normal,
+/// and mods such as Essential and Poly+ sign in to their own services at
+/// every launch: a modpack with ten of them stays below this
+const RECENT_JOINS: usize = 12;
 const RECENT_JOIN_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 fn count_join(joins: &mut std::collections::VecDeque<Instant>, now: Instant) -> bool {
@@ -646,11 +648,14 @@ mod tests {
         let start = Instant::now();
         let mut joins = std::collections::VecDeque::new();
         let at = |secs| start + Duration::from_secs(secs);
-        let told: Vec<bool> = [0, 60, 120, 180, 240, 300]
-            .into_iter()
-            .map(|secs| count_join(&mut joins, at(secs)))
+        // ten mods signing in at launch say nothing; the twelfth sign-in in
+        // ten minutes does, once
+        let told: Vec<bool> = (0..14)
+            .map(|i| count_join(&mut joins, at(i * 30)))
             .collect();
-        assert_eq!(told, [false, false, false, true, false, false]);
+        let mut expected = [false; 14];
+        expected[RECENT_JOINS - 1] = true;
+        assert_eq!(told, expected);
         // long after, a few joins are quiet again
         assert!(!count_join(&mut joins, at(3600)));
     }

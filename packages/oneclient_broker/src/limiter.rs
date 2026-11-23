@@ -24,9 +24,11 @@ pub enum Take {
 }
 
 impl JoinLimiter {
-    /// Burst of 8, then one join every two minutes (30 an hour)
+    /// Burst of 16, then one join a minute (60 an hour). Mods such as
+    /// Essential and Poly+ sign in to their own services at every launch, so
+    /// a modpack with many of them still starts within the burst
     pub fn standard() -> Self {
-        Self::new(8, Duration::from_secs(120))
+        Self::new(16, Duration::from_secs(60))
     }
 
     pub fn new(capacity: u32, per_token: Duration) -> Self {

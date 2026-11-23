@@ -68,11 +68,71 @@ final class OkHttp {
                 body = (byte[]) call(buffer, "readByteArray");
             }
 
+            Object listener = listener(chain);
+            event(listener, chain, "requestHeadersStart");
+            event(listener, chain, "requestHeadersEnd", request);
+            if (requestBody != null) {
+                event(listener, chain, "requestBodyStart");
+                event(listener, chain, "requestBodyEnd", Long.valueOf(body.length));
+            }
             Exchange.Response response = Exchange.send((String) call(request, "method"), url.toString(), headers,
                     body, Exchange.caller(), 90000);
-            return response(p, loader, request, response);
+            event(listener, chain, "responseHeadersStart");
+            Object built = response(p, loader, request, response);
+            event(listener, chain, "responseHeadersEnd", built);
+            event(listener, chain, "responseBodyStart");
+            event(listener, chain, "responseBodyEnd", Long.valueOf(response.body.length));
+            return built;
         } catch (InvocationTargetException e) {
             throw e.getCause();
+        }
+    }
+
+    /**
+     * The call's EventListener: OkHttp 4 keeps it on the call, OkHttp 3 on
+     * the chain. Null if neither is found
+     */
+    private static Object listener(Object chain) {
+        try {
+            Object call = call(chain, "call");
+            for (Method m : call.getClass().getMethods()) {
+                if (m.getName().startsWith("getEventListener") && m.getParameterTypes().length == 0) {
+                    m.setAccessible(true);
+                    return m.invoke(call);
+                }
+            }
+        } catch (Exception ignored) {
+            // OkHttp 3 below
+        }
+        try {
+            return call(chain, "eventListener");
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Tells the call's listener what a real exchange would: mods log and
+     * time requests with these (Essential's request log needs the request
+     * and response headers events, and fails the request without them).
+     * A listener that throws is ignored, as OkHttp can't do better either
+     */
+    private static void event(Object listener, Object chain, String name, Object... args) {
+        if (listener == null) return;
+        try {
+            Object call = call(chain, "call");
+            for (Method m : listener.getClass().getMethods()) {
+                if (m.getName().equals(name) && m.getParameterTypes().length == args.length + 1) {
+                    Object[] all = new Object[args.length + 1];
+                    all[0] = call;
+                    System.arraycopy(args, 0, all, 1, args.length);
+                    m.setAccessible(true);
+                    m.invoke(listener, all);
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            Main.log("OkHttp listener " + name + " failed: " + e);
         }
     }
 

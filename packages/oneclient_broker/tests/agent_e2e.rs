@@ -784,9 +784,16 @@ import okhttp3.*;
 public class OkProbe {
     public static void main(String[] args) throws Exception {
         String fake = System.getProperty("fake");
+        // mods log requests with these (Essential fails a request whose
+        // headers events never came)
+        StringBuilder events = new StringBuilder();
         OkHttpClient client = new OkHttpClient.Builder()
             .addInterceptor(chain -> chain.proceed(chain.request().newBuilder()
                 .header("Authorization", "Bearer " + fake).build()))
+            .eventListener(new EventListener() {
+                @Override public void requestHeadersEnd(Call call, Request request) { events.append("request,"); }
+                @Override public void responseHeadersEnd(Call call, Response response) { events.append("response,"); }
+            })
             .build();
         Request request = new Request.Builder()
             .url("https://api.minecraftservices.com/minecraft/profile/capes/active")
@@ -795,6 +802,7 @@ public class OkProbe {
         try (Response response = client.newCall(request).execute()) {
             System.out.println("okhttp=" + response.code() + " " + response.body().string());
         }
+        System.out.println("events=" + events);
         System.exit(0);
     }
 }
@@ -922,6 +930,12 @@ async fn okhttp_and_apache_account_requests_go_through_the_broker() {
             stdout.contains(&format!("{prefix}403 ")) && stdout.contains("OneClient blocked"),
             "{variable}: {stdout}"
         );
+        if prefix == "okhttp=" {
+            assert!(
+                stdout.contains("events=request,response,"),
+                "{variable}: the call's listener missed the exchange: {stdout}"
+            );
+        }
         assert_eq!(asked.len(), 1, "{variable}: {asked:?}");
         assert!(
             asked[0].contains("change your cape"),

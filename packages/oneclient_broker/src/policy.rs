@@ -38,7 +38,7 @@ pub enum TokenPlacement {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// `POST /session/minecraft/join`, rate limited and logged
+    /// `POST /session/minecraft/join`, logged with how it went
     Join,
     /// Anything else on the allowlist
     Plain(TokenPlacement),

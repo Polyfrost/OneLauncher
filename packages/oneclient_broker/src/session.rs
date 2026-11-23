@@ -15,7 +15,6 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::activity::{Activity, ActivityKind};
-use crate::limiter::{JoinLimiter, Take};
 use crate::policy::{self, AccountChange, ChangeKind, ChangeRule, Decision, Route, TokenPlacement};
 use crate::protocol::{self, GameAccount, PickFilter, PickMode, Reply, Request};
 
@@ -185,7 +184,6 @@ struct Refusals {
 pub(crate) struct Shared {
     pub config: SessionConfig,
     pub host: Arc<dyn BrokerHost>,
-    pub joins: Mutex<JoinLimiter>,
     /// One question at a time: a burst of requests waits for the first answer
     asking: tokio::sync::Mutex<()>,
     /// The account the game plays as; an in-game switcher can change it
@@ -203,7 +201,6 @@ impl Shared {
     pub fn new(config: SessionConfig, host: Arc<dyn BrokerHost>) -> Arc<Self> {
         Arc::new(Self {
             host,
-            joins: Mutex::new(JoinLimiter::standard()),
             asking: tokio::sync::Mutex::new(()),
             account: Mutex::new(config.account),
             reported: Mutex::default(),
@@ -637,6 +634,8 @@ async fn http(
     let url = shown(parsed.as_str(), 2 * SHOWN_LIMIT);
     let method = shown(&method, 16);
 
+    // a sign-in is logged once Mojang has answered, with how it went
+    let mut join: Option<(String, String)> = None;
     let placement = match policy::decide(&method, &parsed) {
         Decision::Allow(Route::Join) => {
             if !policy::join_names_account(&body, &shared.account()) {
@@ -650,25 +649,10 @@ async fn http(
                 }
                 return forbidden();
             }
-            let take = shared
-                .joins
-                .lock()
-                .map(|mut l| l.try_take())
-                .unwrap_or(Take::Paused { first: false });
-            if let Take::Paused { first } = take {
-                if first {
-                    shared.record(ActivityKind::JoinLimited { caller });
-                }
-                return Reply::Http {
-                    status: 429,
-                    headers: vec![],
-                    body: br#"{"error":"TooManyRequests","errorMessage":"OneClient limited how often this game can authenticate to servers"}"#.to_vec(),
-                };
-            }
-            shared.record(ActivityKind::Join {
-                server_hash: policy::join_server_hash(&body).unwrap_or_default(),
-                caller,
-            });
+            join = Some((
+                policy::join_server_hash(&body).unwrap_or_default(),
+                caller.clone(),
+            ));
             TokenPlacement::JsonAccessToken
         }
         Decision::Allow(Route::Plain(placement)) => placement,
@@ -744,6 +728,14 @@ async fn http(
             Ok(token) => token,
             Err(err) => {
                 tracing::warn!("broker could not get a token: {err}");
+                if let Some((server_hash, caller)) = join {
+                    shared.record(ActivityKind::JoinFailed {
+                        server_hash,
+                        status: 401,
+                        error: "OneClient couldn't get the account's token".into(),
+                        caller,
+                    });
+                }
                 return Reply::Http {
                     status: 401,
                     headers: vec![],
@@ -764,30 +756,76 @@ async fn http(
 
     // sent the way it was decided on: methods are case-sensitive on the wire
     let method = method.to_ascii_uppercase();
-    match forward(&shared.config.http, &method, parsed, headers, body).await {
-        Ok((status, headers, body)) => {
+    let forwarded = forward(&shared.config.http, &method, parsed, headers, body)
+        .await
+        .map(|(status, headers, body)| {
             // responses never legitimately echo the token; make sure the real
-            // one can't ride back into the game in one
-            let (body, headers) = if real.is_empty() {
-                (body, headers)
-            } else {
-                let fake = shared.config.fake_token.as_str();
-                (
-                    policy::replace_bytes(&body, real.as_bytes(), fake.as_bytes()),
-                    headers
-                        .into_iter()
-                        .map(|(name, value)| (name, value.replace(&real, fake)))
-                        .collect(),
-                )
-            };
-            Reply::Http {
-                status,
-                headers,
-                body,
+            // one can't ride back into the game, or into the log, in one
+            if real.is_empty() {
+                return (status, headers, body);
             }
-        }
+            let fake = shared.config.fake_token.as_str();
+            (
+                status,
+                headers
+                    .into_iter()
+                    .map(|(name, value)| (name, value.replace(&real, fake)))
+                    .collect(),
+                policy::replace_bytes(&body, real.as_bytes(), fake.as_bytes()),
+            )
+        });
+    if let Some((server_hash, caller)) = join {
+        record_join(shared, server_hash, caller, &forwarded);
+    }
+    match forwarded {
+        Ok((status, headers, body)) => Reply::Http {
+            status,
+            headers,
+            body,
+        },
         Err(err) => Reply::Error(format!("request failed: {err}")),
     }
+}
+
+/// Every sign-in goes in the log: the ones Mojang took, and the ones it
+/// turned down with its reason, so a mod that can't sign in can be told why
+pub(crate) fn record_join(
+    shared: &Shared,
+    server_hash: String,
+    caller: String,
+    forwarded: &Result<(u16, protocol::Headers, Vec<u8>), reqwest::Error>,
+) {
+    let (status, error) = match forwarded {
+        Ok((status, _, _)) if (200..300).contains(status) => {
+            shared.record(ActivityKind::Join {
+                server_hash,
+                caller,
+            });
+            return;
+        }
+        Ok((status, _, body)) => (*status, mojang_error(body)),
+        Err(err) => (0, format!("couldn't reach Mojang: {err}")),
+    };
+    tracing::warn!(status, %error, %caller, "Mojang turned down a server sign-in");
+    shared.record(ActivityKind::JoinFailed {
+        server_hash,
+        status,
+        error,
+        caller,
+    });
+}
+
+/// Mojang's reason from an error body (`{"error": ..., "errorMessage": ...}`)
+fn mojang_error(body: &[u8]) -> String {
+    let json: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let field = |name: &str| json.get(name).and_then(|v| v.as_str()).unwrap_or("");
+    let error = match (field("error"), field("errorMessage")) {
+        ("", "") => String::from_utf8_lossy(body).into_owned(),
+        (error, "") => error.to_string(),
+        ("", message) => message.to_string(),
+        (error, message) => format!("{error}: {message}"),
+    };
+    shown(error.trim(), SHOWN_LIMIT)
 }
 
 fn forbidden() -> Reply {

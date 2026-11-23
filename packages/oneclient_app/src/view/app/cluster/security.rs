@@ -52,6 +52,10 @@ fn describe(activity: &Activity) -> String {
         ActivityKind::Join { caller, .. } => {
             tf("oneclient.cluster.security.activity.join", &[caller])
         }
+        ActivityKind::JoinFailed { error, caller, .. } => tf(
+            "oneclient.cluster.security.activity.join_failed",
+            &[caller, error],
+        ),
         ActivityKind::JoinLimited { caller } => tf(
             "oneclient.cluster.security.activity.join_limited",
             &[caller],

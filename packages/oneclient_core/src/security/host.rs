@@ -241,16 +241,6 @@ impl BrokerHost for LauncherBrokerHost {
                     .info()
                     .send();
             }
-            ActivityKind::JoinLimited { caller } => {
-                self.events
-                    .notify("Slowed down server sign-ins")
-                    .body(format!(
-                        "{} signed in to servers unusually often, so OneClient paused it.",
-                        caller_label(caller)
-                    ))
-                    .error()
-                    .send();
-            }
             ActivityKind::BadHandshake => {
                 tracing::warn!(
                     cluster_id = self.cluster_id,

@@ -37,10 +37,20 @@ pub enum ActivityKind {
     },
     /// Something connected to the broker without the launch key
     BadHandshake,
+    /// A server sign-in Mojang accepted
     Join {
         server_hash: String,
         caller: String,
     },
+    /// A server sign-in Mojang turned down (`status` 0: it couldn't be
+    /// reached), with its reason
+    JoinFailed {
+        server_hash: String,
+        status: u16,
+        error: String,
+        caller: String,
+    },
+    /// Only in activity from before sign-ins stopped being rate limited
     JoinLimited {
         caller: String,
     },

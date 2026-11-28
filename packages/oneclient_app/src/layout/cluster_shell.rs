@@ -7,7 +7,7 @@ use oneclient_content::packages::ContentType;
 use crate::components::{Button, Icon, IconType, TabBar, TabItem};
 use crate::hooks::{
     cluster_content_items, query_is_loading, use_bisect, use_cluster, use_cluster_content,
-    use_dispatch, use_game_snapshot, use_launcher, use_version_metadata,
+    use_dispatch, use_game_snapshot, use_launcher, use_settings_snapshot, use_version_metadata,
 };
 use crate::i18n::t;
 use crate::routes::Route;
@@ -135,7 +135,16 @@ impl Component for ClusterShell {
         let show_mod_tabs = cluster.as_ref().is_none_or(|c| !c.lacks_mod_loader());
         let mods_query = use_cluster_content(cluster_id, ContentType::Mod);
         let show_litematica = is_litematica(&cluster_content_items(&mods_query));
-        let launch_state = launch_button_state(&game, cluster_id, syncing, shared_dir_taken);
+        let allow_duplicate = use_settings_snapshot()
+            .settings
+            .allow_parallel_running_clusters;
+        let launch_state = launch_button_state(
+            &game,
+            cluster_id,
+            syncing,
+            shared_dir_taken,
+            allow_duplicate,
+        );
         let bisecting = use_bisect(cluster_id).is_some();
         let mut question_hidden = use_state(|| false);
         let mut sharing = use_state(|| false);

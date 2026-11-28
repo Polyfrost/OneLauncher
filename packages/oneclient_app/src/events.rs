@@ -20,6 +20,12 @@ use crate::state::{AppChannel, AppState, GameState, LoginProgress, StorageScanPr
 /// Maximum time to batch live log updates before notifying game subscribers
 const GAME_LOG_FLUSH: Duration = Duration::from_millis(120);
 
+/// The live buffer only keeps the tail of a session the whole log stays in
+/// `cluster-output.log` a chatty modded session runs to hundreds of thousands
+/// of lines and holding on to every one of them is what grows the launcher's
+/// memory over a long session
+const LIVE_LOG_LINES: usize = 20_000;
+
 const COALESCE_BUDGET: usize = 1024;
 
 pub struct EventPump {
@@ -403,9 +409,26 @@ impl EventPump {
 }
 
 fn append_game_logs(game: &mut GameState, logs: impl IntoIterator<Item = (i64, String)>) {
+    let mut touched: Vec<i64> = Vec::new();
+
     for (cluster_id, line) in logs {
+        if !touched.contains(&cluster_id) {
+            touched.push(cluster_id);
+        }
         let buffer = game.logs.entry(cluster_id).or_default();
         std::sync::Arc::make_mut(buffer).push(std::sync::Arc::from(line));
+    }
+
+    // Trimmed once per batch rather than per line draining the front of the
+    // buffer on every line would shift the whole thing every time
+    for cluster_id in touched {
+        let Some(buffer) = game.logs.get_mut(&cluster_id) else {
+            continue;
+        };
+        let buffer = std::sync::Arc::make_mut(buffer);
+        if buffer.len() > LIVE_LOG_LINES {
+            buffer.drain(..buffer.len() - LIVE_LOG_LINES);
+        }
     }
 }
 
@@ -487,6 +510,40 @@ mod tests {
         assert_eq!(lines, ["first", "second", "third"]);
         assert_eq!(game.stage(1), Some(LaunchStage::Exited));
         assert_eq!(game.error.as_deref(), Some("launch failed"));
+    }
+
+    #[test]
+    fn live_log_keeps_only_its_most_recent_lines() {
+        let mut game = GameState::default();
+        let overflow = 500;
+
+        append_game_logs(
+            &mut game,
+            (0..LIVE_LOG_LINES + overflow).map(|n| (1, format!("line {n}"))),
+        );
+
+        let buffer = &game.logs[&1];
+        assert_eq!(buffer.len(), LIVE_LOG_LINES);
+        assert_eq!(buffer[0].as_ref(), format!("line {overflow}"));
+        assert_eq!(
+            buffer[LIVE_LOG_LINES - 1].as_ref(),
+            format!("line {}", LIVE_LOG_LINES + overflow - 1)
+        );
+    }
+
+    #[test]
+    fn live_log_trim_leaves_other_instances_alone() {
+        let mut game = GameState::default();
+        append_game_logs(&mut game, vec![(2, "other instance".into())]);
+
+        append_game_logs(
+            &mut game,
+            (0..LIVE_LOG_LINES + 10).map(|n| (1, format!("line {n}"))),
+        );
+
+        assert_eq!(game.logs[&1].len(), LIVE_LOG_LINES);
+        assert_eq!(game.logs[&2].len(), 1);
+        assert_eq!(game.logs[&2][0].as_ref(), "other instance");
     }
 }
 

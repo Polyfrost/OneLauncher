@@ -206,6 +206,9 @@ async fn start(
         )
         .await
     {
+        if err.is_cancelled() {
+            return Err(err);
+        }
         tracing::warn!(cluster_id, error = %err, "failed to apply bundle java override");
     }
 
@@ -314,7 +317,8 @@ async fn start(
     }
 
     let native_ok = crate::game::natives::native_java_ok(&version_info);
-    let required_major = version_info.java_version.as_ref().map(|v| v.major_version);
+    let required_major =
+        crate::clusters::java_override::effective_java_major(state, &cluster, &version_info).await;
     let pinned = state
         .java
         .runtime_for_profile(profile.java_path.as_deref())
@@ -534,7 +538,8 @@ async fn start(
     );
     tracing::debug!(cluster_id, ?jvm_args, main_class = %version_info.main_class, "jvm arguments");
 
-    let (mut command, wrapper) = base_command(&profile, &java.absolute_path);
+    let java_exe = oneclient_java::legacy_gl_executable(Path::new(&java.absolute_path)).await;
+    let (mut command, wrapper) = base_command(&profile, &java_exe.to_string_lossy());
 
     if let Some(gpu) = profile.gpu().or(crate::game::gpu::DEFAULT) {
         crate::game::gpu::select(&mut command, &java.absolute_path, gpu).await;

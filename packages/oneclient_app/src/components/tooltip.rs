@@ -274,7 +274,6 @@ impl Component for TooltipBubble {
                     .text(self.text.to_string())
                     .font_size(text_size(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .max_lines(4)
                     .color(colors::fg_primary()),
             )
     }

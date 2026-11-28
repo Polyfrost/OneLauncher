@@ -325,8 +325,13 @@ impl MutationCapability for ClusterMutation {
                     .map_err(|err| err.to_string())?;
                 let reason = if crate::hooks::update_check_running(*cluster_id)
                     || crate::hooks::modpack_job_running(*cluster_id)
+                    || crate::hooks::exporting(*cluster_id)
                 {
                     Err(t("oneclient.cluster.settings.features.wait_content").to_owned())
+                } else if let Some(syncing) =
+                    crate::hooks::sync_actions::sync_launch_block(*cluster_id).await
+                {
+                    Err(syncing.to_owned())
                 } else if *on {
                     set_up_bundles(&state, *cluster_id, &cluster.name, None).await
                 } else {

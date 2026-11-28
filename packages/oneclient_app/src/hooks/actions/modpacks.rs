@@ -643,6 +643,20 @@ impl Actions {
         });
     }
 
+    async fn refuse_during_sync(&self, cluster_id: ClusterId) -> bool {
+        let syncing = crate::hooks::sync_actions::sync_launch_block(cluster_id)
+            .await
+            .is_some();
+        if syncing {
+            self.notify(t("oneclient.actions.launch.syncing"))
+                .body(t("oneclient.actions.modpacks.sync_busy"))
+                .error()
+                .send();
+            self.release_modpack_job();
+        }
+        syncing
+    }
+
     pub fn cancel_modpack(&self) {
         self.with_engine(|app| app.notifications.close_modpack_confirm());
         let waiting = with_slot(|slot| {
@@ -749,16 +763,7 @@ impl Actions {
                     *cluster_id
                 }
             };
-            if crate::hooks::sync_actions::sync_launch_block(cluster_id)
-                .await
-                .is_some()
-            {
-                actions
-                    .notify(t("oneclient.actions.launch.syncing"))
-                    .body(t("oneclient.actions.modpacks.sync_busy"))
-                    .error()
-                    .send();
-                actions.release_modpack_job();
+            if actions.refuse_during_sync(cluster_id).await {
                 return;
             }
             actions.lock_modpack_cluster(cluster_id);

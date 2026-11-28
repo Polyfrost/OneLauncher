@@ -97,7 +97,7 @@ pub use logs::{
     use_log_action, use_log_content, use_upload_log,
 };
 pub use migration::{MigrationQuery, has_migration_data, migration_detection, use_migration};
-pub(crate) use bundles::{use_feature_support};
+pub(crate) use bundles::use_feature_support;
 pub(crate) use mutations::take_bundles;
 pub use mutations::{
     ClusterAction, ClusterMutation, invalidate_cluster_content_queries, invalidate_cluster_queries,

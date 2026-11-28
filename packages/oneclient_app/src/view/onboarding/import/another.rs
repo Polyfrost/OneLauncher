@@ -27,7 +27,7 @@ use crate::view::onboarding::{onboarding_compact, onboarding_dense};
 const NAME_COLUMN: f32 = 160.;
 
 /// The installs not brought over yet
-pub(crate) fn remaining<'a>(ctx: &'a ImportCtx) -> Vec<&'a ExternalDetection> {
+pub(crate) fn remaining(ctx: &ImportCtx) -> Vec<&ExternalDetection> {
     let plan = ctx.plan.read();
     ctx.sources
         .iter()

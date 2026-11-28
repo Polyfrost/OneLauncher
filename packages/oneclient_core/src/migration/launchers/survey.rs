@@ -362,7 +362,7 @@ fn walk_size(path: &Path, cancel: &CancellationToken) -> Option<u64> {
     while let Some(dir) = pending.pop() {
         for entry in entries(&dir) {
             seen += 1;
-            if seen % 256 == 0 && cancel.is_cancelled() {
+            if seen.is_multiple_of(256) && cancel.is_cancelled() {
                 return None;
             }
             let Ok(meta) = entry.metadata() else {

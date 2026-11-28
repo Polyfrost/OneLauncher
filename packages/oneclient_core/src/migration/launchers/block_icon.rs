@@ -82,7 +82,7 @@ fn jars(root: &Path) -> Vec<PathBuf> {
             Some((modified, jar))
         })
         .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found
         .into_iter()
         .take(JARS_TRIED)

@@ -95,7 +95,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         instances.push(read_profile(root, &dir, file.profile, &played).await);
     }
 
-    instances.sort_by(|a, b| b.hints.last_played.cmp(&a.hints.last_played));
+    instances.sort_by_key(|i| std::cmp::Reverse(i.hints.last_played));
     tracing::info!(instances = instances.len(), "detected Dawn");
 
     // The most recently played profile's settings are what the player

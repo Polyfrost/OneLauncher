@@ -86,7 +86,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         instances.push(instance);
     }
 
-    instances.sort_by(|a, b| b.hints.last_played.cmp(&a.hints.last_played));
+    instances.sort_by_key(|i| std::cmp::Reverse(i.hints.last_played));
     tracing::info!(instances = instances.len(), "detected Minecraft Launcher");
 
     Ok(Some(ExternalDetection {

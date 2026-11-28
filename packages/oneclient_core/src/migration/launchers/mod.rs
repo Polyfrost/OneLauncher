@@ -409,7 +409,7 @@ impl ExternalInstance {
         let count = |dir: PathBuf, want: fn(&std::fs::DirEntry) -> bool| async move {
             tokio::task::spawn_blocking(move || {
                 std::fs::read_dir(dir)
-                    .map(|entries| entries.flatten().filter(|e| want(e)).count())
+                    .map(|entries| entries.flatten().filter(want).count())
                     .unwrap_or(0)
             })
             .await

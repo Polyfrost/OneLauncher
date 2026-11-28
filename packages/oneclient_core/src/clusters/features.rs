@@ -563,11 +563,14 @@ pub fn pkg_key(cluster_id: ClusterId, bundle_name: &str, package_id: &str) -> St
     format!("{cluster_id}|{bundle_name}|{package_id}")
 }
 
+type BundleOverrides = Vec<(String, String, OverrideType)>;
+type BundleChoices = Vec<(String, bool)>;
+
 pub fn bundle_plan(
     cluster_id: i64,
     archives: &[BundleArchive],
     selected: &HashSet<String>,
-) -> (Vec<(String, String, OverrideType)>, Vec<(String, bool)>) {
+) -> (BundleOverrides, BundleChoices) {
     let kept = kept_package_ids(cluster_id, archives, selected);
     let in_taken: HashSet<String> = archives
         .iter()

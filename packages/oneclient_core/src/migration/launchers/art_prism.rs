@@ -215,7 +215,7 @@ fn find_all<'a>(b: &'a [u8], what: &'a [u8]) -> impl Iterator<Item = usize> + 'a
 fn names_start(b: &[u8], known: usize) -> usize {
     let mut start = known;
     for at in (known.saturating_sub(8192)..known).rev() {
-        if (known - at) % 2 == 0
+        if (known - at).is_multiple_of(2)
             && let Some(name) = name_at(b, at)
             && at + 6 + 2 * name.encode_utf16().count() == start
         {

@@ -118,7 +118,7 @@ pub(crate) fn import_sources(found: Vec<ExternalDetection>) -> Vec<ExternalDetec
     for detection in &mut found {
         detection
             .instances
-            .sort_by(|a, b| b.hints.last_played.cmp(&a.hints.last_played));
+            .sort_by_key(|i| std::cmp::Reverse(i.hints.last_played));
     }
     found.sort_by_key(|d| launcher_rank(d.launcher));
     found

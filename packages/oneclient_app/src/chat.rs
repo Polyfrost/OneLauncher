@@ -976,8 +976,10 @@ mod tests {
     #[test]
     fn an_own_message_never_toasts_and_an_unlisted_group_is_flagged() {
         let own = Uuid::from_u128(9);
-        let mut chat = ChatState::default();
-        chat.owner = Some(own);
+        let mut chat = ChatState {
+            owner: Some(own),
+            ..Default::default()
+        };
 
         let received = chat.receive(7, live(1, own), false, SocialTab::Chat);
 
@@ -1582,8 +1584,10 @@ mod tests {
         let other = Uuid::from_u128(2);
         let members = [me, other];
 
-        let mut chat = ChatState::default();
-        chat.owner = Some(me);
+        let mut chat = ChatState {
+            owner: Some(me),
+            ..Default::default()
+        };
         assert_eq!(chat.online_count(&members), 0);
 
         chat.connected = true;
@@ -1602,8 +1606,10 @@ mod tests {
         let member = Uuid::from_u128(2);
         let direct = Uuid::from_u128(3);
 
-        let mut chat = ChatState::default();
-        chat.owner = Some(me);
+        let mut chat = ChatState {
+            owner: Some(me),
+            ..Default::default()
+        };
         chat.set_conversations(vec![
             shared_group(1, vec![me, member]),
             GroupSummary {

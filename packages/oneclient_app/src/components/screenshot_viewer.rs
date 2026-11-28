@@ -308,17 +308,6 @@ fn fitted_size((w, h): (f32, f32), (iw, ih): (u32, u32)) -> (f32, f32) {
     (iw as f32 * scale, ih as f32 * scale)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::fitted_size;
-
-    #[test]
-    fn fitted_size_keeps_aspect() {
-        assert_eq!(fitted_size((200., 100.), (100, 100)), (100., 100.));
-        assert_eq!(fitted_size((100., 200.), (100, 50)), (100., 50.));
-        assert_eq!(fitted_size((100., 200.), (0, 50)), (100., 200.));
-    }
-}
 
 fn chevron_btn(
     icon: IconType,
@@ -406,4 +395,17 @@ fn header_row(
                 .child(Icon::new(IconType::XClose).size(18.)),
         )
         .into_element()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::fitted_size;
+
+    #[test]
+    fn fitted_size_keeps_aspect() {
+        assert_eq!(fitted_size((200., 100.), (100, 100)), (100., 100.));
+        assert_eq!(fitted_size((100., 200.), (100, 50)), (100., 50.));
+        assert_eq!(fitted_size((100., 200.), (0, 50)), (100., 200.));
+    }
 }

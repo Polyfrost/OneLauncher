@@ -1,3 +1,10 @@
+// The settings section nests a second layout group, so closing both stacks a
+// pair of `#[end_layout]` attributes that clippy flags as a duplicate, and the
+// router derive also generates a match arm call it can prove unreachable. The
+// allows sit at module level because the derive does not forward attributes
+// into its output.
+#![allow(unreachable_code, clippy::duplicated_attributes)]
+
 use freya::prelude::*;
 use freya::router::*;
 

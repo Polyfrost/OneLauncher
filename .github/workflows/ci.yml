@@ -1,0 +1,66 @@
+name: CI
+
+# Fast quality gate: format check, clippy and the test suite on every push to
+# main and every pull request. This does not build installers - the dev build
+# workflow packages installers for main pushes, and the release workflow for
+# version bumps. Keeping the lint/test path separate from packaging means CI
+# feedback lands before an installer build would even finish, and the two
+# profiles never fight over one cache (they use different cargo fingerprints -
+# see `cache-namespace` on the Setup Rust step).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# sqlx macros expand queries at compile time from the prepared metadata in
+# .sqlx/, which works without a database as long as SQLX_OFFLINE is set.
+env:
+  SQLX_OFFLINE: 'true'
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: fmt · clippy · test (linux-x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Same package set the packaging workflows install, minus libfuse2 (only
+      # the AppImage bundler needs that). clippy compiles the whole workspace,
+      # so it links against all of these.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config clang python3 \
+            libfontconfig-dev libfreetype-dev \
+            libgl1-mesa-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          save-cache: true
+          restore-cache: true
+          # Debug-profile artifacts (clippy/test) must not mix with the release
+          # workflows' caches: their fingerprints differ, so a shared namespace
+          # would just thrash.
+          cache-namespace: ci-cache
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace

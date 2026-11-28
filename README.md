@@ -103,6 +103,22 @@ Add one per user-facing change with `knope document-change` (installed via `carg
 and uses the new entry as the GitHub release body, which is what the launcher's changelog page shows.
 
 
+### Automated builds
+
+| Workflow | Runs | Produces |
+|---|---|---|
+| CI | every push to `main` and every PR | format check, clippy and the test suite |
+| OneClient Dev Builds (Unsigned) | every push to `main` | a numbered prerelease `oneclient-<version>-dev.N` with installers for Windows x86_64, macOS (Intel & Apple Silicon) and Linux x86_64, plus `SHA256SUMS.txt` |
+| OneClient Release Build (Unsigned) | manual dispatch | consumes change files, bumps the version, tags `oneclient-<version>` and publishes installers + `SHA256SUMS.txt` |
+
+Dev builds are cut automatically from `main`: every push lands its own tagged prerelease, so old builds stay
+downloadable and build numbers never repeat. A commit message starting with `[skip ci]` postpones its dev build
+to the next push, and a `Release-Title:` trailer (or the workflow's `title` input) names the release.
+
+The upstream-only distribution workflows (SignPath signing, Apple notarization, AUR / COPR / Flatpak / changelog
+publishing, Crowdin, the Nix updater) need Polyfrost's infrastructure secrets and are not carried on this fork;
+the unsigned release workflow above replaces `oneclient_release.yml`.
+
 ## Code signing
 
 This program uses free code signing provided by [SignPath.io](https://signpath.io?utm_source=foundation&utm_medium=github&utm_campaign=0install), and a certificate by the [SignPath Foundation](https://signpath.org?utm_source=foundation&utm_medium=github&utm_campaign=0install). We thank them very much to their contributions to OSS software!

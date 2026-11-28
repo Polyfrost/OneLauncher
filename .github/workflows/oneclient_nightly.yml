@@ -1,16 +1,25 @@
-name: OneClient Nightly (Unsigned)
+name: OneClient Dev Builds (Unsigned)
 
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      title:
+        description: 'Optional dev build title (otherwise the Release-Title: commit trailer, or a default)'
+        required: false
+        type: string
 
+# A dev build only touches shared state - the tag and the release - in the
+# final publish job, and that job writes them within a few seconds. Cancelling
+# superseded runs therefore risks little and saves hours: a burst of pushes to
+# main builds once for the last commit instead of once per commit.
 concurrency:
-  group: oneclient-nightly-${{ github.ref }}
+  group: oneclient-dev-${{ github.ref }}
   cancel-in-progress: true
 
-# Nightlies are unsigned test builds, so they do not need the release profile's
+# Dev builds are unsigned test builds, so they do not need the release profile's
 # whole-program optimization - and that optimization is exactly what makes them
 # slow. `lto = "fat"` + `codegen-units = 1` force a single-threaded re-optimization
 # of the entire dependency graph at link time, on every run, which no cache can
@@ -19,15 +28,27 @@ concurrency:
 #
 # These are cargo's documented profile overrides, so `target/release` stays the
 # output directory and every path below is unaffected. The shipped release binary
-# is untouched: oneclient_release.yml still builds the fat-LTO profile from
+# is untouched: the release workflow still builds the fat-LTO profile from
 # Cargo.toml. That difference is why the two workflows must not share a cache
 # namespace - see `cache-namespace` on the Setup Rust step.
 env:
   CARGO_PROFILE_RELEASE_LTO: thin
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
 
+permissions:
+  contents: read
+
 jobs:
   build:
+    timeout-minutes: 90
+    # Same escape hatch as before the dev channel existed: a commit whose
+    # message carries [skip ci] postpones its own dev build to the next push.
+    if: >-
+      !(contains(github.event.head_commit.message, '[skip ci]') ||
+        contains(github.event.head_commit.message, '[ci skip]') ||
+        contains(github.event.head_commit.message, '[no ci]') ||
+        contains(github.event.head_commit.message, '[skip actions]') ||
+        contains(github.event.head_commit.message, '[actions skip]'))
     permissions:
       contents: read
     strategy:
@@ -71,9 +92,9 @@ jobs:
           target: ${{ matrix.target }}
           save-cache: true
           restore-cache: true
-          # Separate namespace: nightly's thin-LTO dependency artifacts have
-          # different cargo fingerprints than the release workflow's fat-LTO ones,
-          # so a shared cache would just thrash between the two.
+          # Separate namespace: dev builds' thin-LTO dependency artifacts have
+          # different cargo fingerprints than the release workflow's fat-LTO
+          # ones, so a shared cache would just thrash between the two.
           cache-namespace: nightly-cache
 
       - name: (Linux) Install system dependencies
@@ -222,11 +243,16 @@ jobs:
           Write-Host "OK: $($(Get-ChildItem 'target/crt/*.dll').Count) CRT DLLs sit beside oneclient_app.exe"
 
       # Upload debug info (dSYM / .dwp / .pdb produced by the release profile's
-      # split-debuginfo) to Sentry so nightly crash reports get real file/function/
-      # line stack traces instead of raw addresses. Runs on every main push, so
-      # each unique build's symbols land in Sentry (matched by debug-id). Skips
-      # silently unless SENTRY_AUTH_TOKEN secret + SENTRY_ORG/SENTRY_PROJECT vars
-      # are configured.
+      # split-debuginfo) to Sentry so dev-build crash reports get real
+      # file/function/line stack traces instead of raw addresses. Runs on every
+      # main push, so each unique build's symbols land in Sentry (matched by
+      # debug-id). Skips silently unless SENTRY_AUTH_TOKEN secret +
+      # SENTRY_ORG/SENTRY_PROJECT vars are configured.
+      #
+      # sentry-cli is installed from a pinned release with the binary's sha256
+      # checked against the digest recorded here, instead of piping the
+      # get-cli bootstrap script into bash: a compromised sentry.io or CDN
+      # must not mean arbitrary code on a runner holding SENTRY_AUTH_TOKEN.
       - name: Upload debug symbols to Sentry
         shell: bash
         env:
@@ -234,14 +260,51 @@ jobs:
           SENTRY_ORG: ${{ vars.SENTRY_ORG }}
           SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
           OUT_DIR: ${{ steps.outdir.outputs.dir }}
+          SENTRY_CLI_VERSION: 3.8.2
+          SENTRY_CLI_LINUX_X86_64_SHA256: c958865f9d4000183509ea21b1f04925d5390de6d8d87386b9e69f2b305070c3
+          SENTRY_CLI_DARWIN_X86_64_SHA256: 084591ee1f0a43ba8696ccde30d4a79cd9a70d0fa294c5a10143a340f8f332ff
+          SENTRY_CLI_DARWIN_ARM64_SHA256: c80d92b6d34eb64fe7402f56cc7968fbb15aab1c763254ad428b55cc98ec7dcf
+          SENTRY_CLI_WINDOWS_X86_64_SHA256: 50009f23c49d6e9ff7624204c7035855303b49c5e326708ee783c1fdf783ac83
         run: |
           set -euo pipefail
           if [ -z "${SENTRY_AUTH_TOKEN:-}" ] || [ -z "${SENTRY_ORG:-}" ] || [ -z "${SENTRY_PROJECT:-}" ]; then
             echo "Sentry credentials not configured (need SENTRY_AUTH_TOKEN secret + SENTRY_ORG/SENTRY_PROJECT vars); skipping debug-symbol upload."
             exit 0
           fi
-          curl -sL https://sentry.io/get-cli/ | bash
-          export PATH="/usr/local/bin:$PATH"
+
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64)
+              asset="sentry-cli-linux-x86_64"
+              expected="$SENTRY_CLI_LINUX_X86_64_SHA256" ;;
+            Darwin/x86_64)
+              asset="sentry-cli-darwin-x86_64"
+              expected="$SENTRY_CLI_DARWIN_X86_64_SHA256" ;;
+            Darwin/arm64)
+              asset="sentry-cli-darwin-arm64"
+              expected="$SENTRY_CLI_DARWIN_ARM64_SHA256" ;;
+            MINGW*/x86_64 | MSYS*/x86_64)
+              asset="sentry-cli-windows-x86_64.exe"
+              expected="$SENTRY_CLI_WINDOWS_X86_64_SHA256" ;;
+            *)
+              echo "::error::Unsupported runner for sentry-cli: $(uname -s)/$(uname -m)"
+              exit 1 ;;
+          esac
+
+          # Verify with a relative name: absolute Windows paths carry
+          # backslashes, which sha256sum -c reads as escape sequences.
+          (
+            cd "$RUNNER_TEMP"
+            curl -fsSL -o "sentry-cli" \
+              "https://github.com/getsentry/sentry-cli/releases/download/${SENTRY_CLI_VERSION}/${asset}"
+            if [ "$(uname -s)" = "Darwin" ]; then
+              echo "$expected  sentry-cli" | shasum -a 256 -c -
+            else
+              echo "$expected  sentry-cli" | sha256sum -c -
+            fi
+            chmod +x sentry-cli
+          )
+          bin="$RUNNER_TEMP/sentry-cli"
+
           SYMS="$(mktemp -d)"
           shopt -s nullglob
           for f in "$OUT_DIR"/oneclient_app "$OUT_DIR"/oneclient_app.exe \
@@ -249,7 +312,7 @@ jobs:
             [ -e "$f" ] || continue
             cp -R "$f" "$SYMS/"
           done
-          sentry-cli debug-files upload --include-sources "$SYMS"
+          "$bin" debug-files upload --include-sources "$SYMS"
 
       - name: Collect installers
         id: collect
@@ -258,16 +321,17 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           mkdir -p dist
-          # Human-facing installers only; skip the .sig-paired updater bundles
-          # (no updater manifest is produced for unsigned nightly builds).
+          # Human-facing installers; skip the .sig-paired updater bundles (no
+          # updater manifest is produced for unsigned dev builds).
           for f in "${{ steps.outdir.outputs.dir }}"/*.dmg \
                    "${{ steps.outdir.outputs.dir }}"/*.deb \
                    "${{ steps.outdir.outputs.dir }}"/*.rpm \
-                   "${{ steps.outdir.outputs.dir }}"/*.AppImage; do
+                   "${{ steps.outdir.outputs.dir }}"/*.AppImage \
+                   "${{ steps.outdir.outputs.dir }}"/*-setup.exe; do
             [ -e "$f" ] || continue
             cp "$f" dist/
           done
-          # Raw executable, renamed per platform so the unzipped uploads don't collide.
+          # Raw executable, renamed per platform so the uploads don't collide.
           bin="${{ steps.outdir.outputs.dir }}/oneclient_app"
           ext=""
           [ -e "$bin.exe" ] && ext=".exe"
@@ -278,49 +342,215 @@ jobs:
           fi
           ls -la dist
 
-      - name: Upload unsigned executable
+      - name: Upload build artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          path: dist/oneclient_app-${{ matrix.os_key }}-${{ matrix.arch }}*
+          name: dev-${{ matrix.os_key }}-${{ matrix.arch }}
+          path: dist/*
           archive: false
           if-no-files-found: error
           retention-days: 14
 
-      - name: (macOS) Upload unsigned dmg
-        if: matrix.os_key == 'darwin'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+  # ---------------------------------------------------------------------------
+  # Cut the dev release: one numbered prerelease per push to main, tagged
+  # oneclient-<version>-dev.N. The number is a single monotonic ledger across
+  # version bumps, so build N always refers to the same tree. Failure safety:
+  # a failed build pushes no tag and cuts no release; a run that dies between
+  # the tag push and the release is resumed by the orphan-tag repair path in
+  # "Resolve the next dev build number"; re-running a run that already
+  # published is a no-op (SKIP).
+  publish-dev-release:
+    needs: build
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      # Releases are authored by whoever the ABASING_TOKEN secret belongs to
+      # when it is configured, and by github-actions[bot] otherwise.
+      GH_TOKEN: ${{ secrets.ABASING_TOKEN || secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          path: dist/*.dmg
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
+          # The release notes walk the full commit range between dev tags, and
+          # the ledger reads tags, so this job needs history.
+          fetch-depth: 0
 
-      - name: (Linux) Upload unsigned deb
-        if: matrix.os_key == 'linux'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: Download build artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          path: dist/*.deb
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
+          pattern: dev-*
+          merge-multiple: true
+          path: dist
 
-      - name: (Linux) Upload unsigned rpm
-        if: matrix.os_key == 'linux'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          path: dist/*.rpm
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
+      - name: Generate SHA256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f SHA256SUMS.txt
+          sha256sum --binary * | LC_ALL=C sort -k 2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
-      - name: (Linux) Upload unsigned AppImage
-        if: matrix.os_key == 'linux'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          path: dist/*.AppImage
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
+      - name: Resolve the next dev build number
+        id: version
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+
+          read_version() {
+            sed -n -E '/^\[workspace\.package\]/,/^\[/ s/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n1
+          }
+          VERSION="$(read_version)"
+          if [ -z "$VERSION" ]; then
+            echo "::error::Could not read version from [workspace.package] in Cargo.toml"
+            exit 1
+          fi
+
+          # Ledger: every oneclient-*-dev.N tag, in version order. The last dot
+          # segment is the number; it keeps counting across version bumps.
+          LAST_N=0
+          PREV_TAG=""
+          while IFS= read -r tag; do
+            n=${tag##*.}
+            if [ "$n" -gt "$LAST_N" ]; then
+              LAST_N=$n
+              PREV_TAG=$tag
+            fi
+          done < <(git tag -l 'oneclient-*-dev.*' --sort=version:refname)
+
+          HEAD_TAG="$(git tag --points-at HEAD | grep -E '^oneclient-.*-dev\.[0-9]+$' | head -n1 || true)"
+
+          SKIP=false
+          N=$(( LAST_N + 1 ))
+          if [ -n "$HEAD_TAG" ] && [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            if gh release view "$HEAD_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              echo "HEAD is already released as $HEAD_TAG - nothing to do."
+              SKIP=true
+            else
+              # A previous run died between the tag push and the release:
+              # resume that number instead of burning it.
+              echo "Found orphan tag $HEAD_TAG at HEAD (release missing) - resuming it."
+              N=${HEAD_TAG##*.}
+            fi
+          fi
+
+          {
+            echo "version=$VERSION"
+            echo "number=$N"
+            echo "tag=oneclient-$VERSION-dev.$N"
+            echo "prev_tag=$PREV_TAG"
+            echo "skip=$SKIP"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate release notes
+        if: steps.version.outputs.skip != 'true'
+        env:
+          TITLE_INPUT: ${{ github.event.inputs.title }}
+          VERSION: ${{ steps.version.outputs.version }}
+          NUMBER: ${{ steps.version.outputs.number }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="$PREV_TAG..HEAD"
+            SINCE="$PREV_TAG"
+          else
+            # First dev build on this ledger: summarize the last 20 commits
+            # instead of the whole repository history.
+            RANGE="HEAD~20..HEAD"
+            SINCE="the last 20 commits"
+          fi
+          COUNT=$(git rev-list --count "$RANGE")
+          SHORT_SHA=$(git rev-parse --short HEAD)
+
+          # Title precedence: dispatch input > Release-Title: trailer > default.
+          TITLE="$TITLE_INPUT"
+          if [ -z "$TITLE" ]; then
+            # grep without -m1 / head: an early-exiting consumer would SIGPIPE
+            # git log under pipefail and silently lose the title.
+            TITLE=$(git log --format=%B "$RANGE" | grep '^Release-Title:' \
+                    | sed -n '1s/^Release-Title:[[:space:]]*//p' || true)
+          fi
+          if [ -z "$TITLE" ]; then TITLE="OneClient $VERSION dev build $NUMBER"; fi
+          echo "TITLE=$TITLE" >> "$GITHUB_ENV"
+
+          # The version-bump commits the release workflow pushes ("chore:
+          # release ...") are pipeline infrastructure, not changes - keep them
+          # out of the notes.
+          {
+            echo "Dev build \`$TAG\` - auto-cut from \`main\` @ \`$SHORT_SHA\` ($COUNT commit(s) since $SINCE)."
+            echo
+            if [ -n "$PREV_TAG" ]; then
+              echo "Full diff: [$PREV_TAG...$TAG](https://github.com/$GITHUB_REPOSITORY/compare/$PREV_TAG...$TAG)"
+              echo
+            fi
+            echo "### Changes"
+            echo
+            { git log --reverse --format='- %s' "$RANGE" \
+              | grep -v '^- chore: release ' \
+              | awk '{ if (length($0) > 200) print substr($0, 1, 200) "…"; else print }' || true; }
+            echo
+            echo "<details><summary>Full commit messages</summary>"
+            echo
+            { git log --reverse --format='%h %s%n%n%b%n---' "$RANGE" \
+              | grep -v -E '^[0-9a-f]{7,} chore: release ' || true; }
+            echo
+            echo "</details>"
+            echo
+            echo "### Downloads"
+            echo
+            echo "| Platform | Installer | Portable |"
+            echo "| --- | --- | --- |"
+            echo "| Windows x86_64 | \`OneClient_*-setup.exe\` | \`oneclient_app-windows-x86_64.exe\` |"
+            echo "| macOS Apple Silicon | \`OneClient_*aarch64*.dmg\` | \`oneclient_app-darwin-aarch64\` |"
+            echo "| macOS Intel | \`OneClient_*x86_64*.dmg\` | \`oneclient_app-darwin-x86_64\` |"
+            echo "| Linux x86_64 | \`.AppImage\` / \`.deb\` / \`.rpm\` | \`oneclient_app-linux-x86_64\` |"
+            echo
+            echo "SHA256 checksums for every file are in \`SHA256SUMS.txt\`."
+            echo
+            echo "> [!WARNING]"
+            echo "> Dev builds are unsigned test builds. Windows SmartScreen and macOS Gatekeeper will warn on first launch, and a newer dev build can replace it at any time."
+          } > notes.md
+          echo "--- notes.md (first 40 lines):"
+          head -40 notes.md
+
+      - name: Tag and publish the dev release
+        if: steps.version.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+            git tag "$TAG"
+          fi
+          if ! git push origin "refs/tags/$TAG"; then
+            # Rejected: the tag exists remotely. Accept only if it is the exact
+            # same commit (a racing/repaired run), never silently move it.
+            git fetch --tags --force origin
+            if [ "$(git rev-parse "refs/tags/$TAG")" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::Remote tag $TAG points at a different commit - investigate manually."
+              exit 1
+            fi
+            echo "Remote tag $TAG already points at HEAD - accepting."
+          fi
+          if ! gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --verify-tag \
+              --title "$TITLE" \
+              --notes-file notes.md \
+              dist/*; then
+            # A repaired run may find the release already exists - refresh its
+            # assets in place instead of failing.
+            echo "Release $TAG already exists - replacing its assets."
+            gh release upload "$TAG" --clobber dist/* --repo "$GITHUB_REPOSITORY"
+          fi
+          echo "--- published:"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json name,tagName,isPrerelease,url \
+            -q '"name=" + .name + " tag=" + .tagName + " prerelease=" + (.isPrerelease|tostring) + " url=" + .url'
 
   prune-caches:
     needs: build

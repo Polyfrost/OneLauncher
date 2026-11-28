@@ -347,7 +347,6 @@ jobs:
         with:
           name: dev-${{ matrix.os_key }}-${{ matrix.arch }}
           path: dist/*
-          archive: false
           if-no-files-found: error
           retention-days: 14
 

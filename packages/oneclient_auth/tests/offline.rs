@@ -5,10 +5,21 @@ use oneclient_auth::{
 };
 use uuid::Uuid;
 
-fn isolate_launcher_dir() {
-    oneclient_common::paths::set_launcher_dir(
-        std::env::temp_dir().join(format!("oneclient-auth-test-{}", Uuid::new_v4())),
-    );
+// The launcher dir overrides are process globals and only the first
+// `set_launcher_dir` lands, so every test here ends up sharing one directory.
+// The mutex keeps their saves from stepping on each other, the fixed path
+// makes the shared directory predictable, and each test starts by dropping
+// the previous one's state.
+static LAUNCHER_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn isolate_launcher_dir() -> std::sync::MutexGuard<'static, ()> {
+    let guard = LAUNCHER_DIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = std::env::temp_dir().join("oneclient-auth-test");
+    oneclient_common::paths::set_launcher_dir(dir.clone());
+    let _ = std::fs::remove_dir_all(dir);
+    guard
 }
 
 fn fake_microsoft_account(username: &str) -> oneclient_auth::MinecraftAccount {
@@ -21,7 +32,7 @@ fn fake_microsoft_account(username: &str) -> oneclient_auth::MinecraftAccount {
 
 #[tokio::test]
 async fn offline_appearance_round_trips_through_auth_json() {
-    isolate_launcher_dir();
+    let _isolation = isolate_launcher_dir();
 
     let mut store = CredentialsStore::default();
     let offline = store.add_offline_account("Steve".into()).unwrap();
@@ -53,7 +64,7 @@ async fn offline_appearance_round_trips_through_auth_json() {
 
 #[tokio::test]
 async fn appearance_is_rejected_for_microsoft_accounts() {
-    isolate_launcher_dir();
+    let _isolation = isolate_launcher_dir();
 
     let mut store = CredentialsStore::default();
     let msa = fake_microsoft_account("MsaUser");
@@ -80,7 +91,7 @@ fn offline_uuid_matches_vanilla_algorithm() {
 
 #[tokio::test]
 async fn offline_account_allowed_without_microsoft() {
-    isolate_launcher_dir();
+    let _isolation = isolate_launcher_dir();
 
     let mut store = CredentialsStore::default();
     let offline = store.add_offline_account("Steve".into()).unwrap();
@@ -92,7 +103,7 @@ async fn offline_account_allowed_without_microsoft() {
 
 #[tokio::test]
 async fn offline_account_allowed_when_microsoft_exists() {
-    isolate_launcher_dir();
+    let _isolation = isolate_launcher_dir();
 
     let mut store = CredentialsStore::default();
     let msa = fake_microsoft_account("MsaUser");
@@ -105,7 +116,7 @@ async fn offline_account_allowed_when_microsoft_exists() {
 
 #[tokio::test]
 async fn blank_offline_username_is_fatal() {
-    isolate_launcher_dir();
+    let _isolation = isolate_launcher_dir();
 
     let mut store = CredentialsStore::default();
     let err = store.add_offline_account("   ".into()).unwrap_err();
@@ -155,7 +166,7 @@ fn token_expiring_imminently_counts_as_expired() {
 
 #[tokio::test]
 async fn default_account_returns_expired_token_without_refreshing() {
-    isolate_launcher_dir();
+    let _isolation = isolate_launcher_dir();
 
     let mut store = CredentialsStore::default();
     let mut msa = fake_microsoft_account("MsaUser");
@@ -177,7 +188,7 @@ async fn default_account_returns_expired_token_without_refreshing() {
 
 #[tokio::test]
 async fn signed_out_account_stays_listed_and_default() {
-    isolate_launcher_dir();
+    let _isolation = isolate_launcher_dir();
 
     let mut store = CredentialsStore::default();
     let msa = fake_microsoft_account("MsaUser");

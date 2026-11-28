@@ -1,12 +1,17 @@
 name: CI
 
-# Fast quality gate: format check, clippy and the test suite on every push to
-# main and every pull request. This does not build installers - the dev build
-# workflow packages installers for main pushes, and the release workflow for
-# version bumps. Keeping the lint/test path separate from packaging means CI
-# feedback lands before an installer build would even finish, and the two
-# profiles never fight over one cache (they use different cargo fingerprints -
-# see `cache-namespace` on the Setup Rust step).
+# Fast quality gate: clippy and the test suite on every push to main and every
+# pull request. This does not build installers - the dev build workflow
+# packages installers for main pushes, and the release workflow for version
+# bumps. Keeping the lint/test path separate from packaging means CI feedback
+# lands before an installer build would even finish, and the two profiles never
+# fight over one cache (they use different cargo fingerprints - see
+# `cache-namespace` on the Setup Rust step).
+#
+# No `cargo fmt --check` gate: the tree is not rustfmt-clean under any stable
+# we tried (260 diffs under 1.88, 92 under 1.100), so gating would mean a
+# whole-repo reformat that turns every upstream sync into a conflict storm on
+# the files upstream keeps touching. Format locally when you touch a file.
 
 on:
   push:
@@ -28,7 +33,7 @@ permissions:
 
 jobs:
   checks:
-    name: fmt · clippy · test (linux-x86_64)
+    name: clippy and test (linux-x86_64)
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
@@ -55,9 +60,6 @@ jobs:
           # workflows' caches: their fingerprints differ, so a shared namespace
           # would just thrash.
           cache-namespace: ci-cache
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
 
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings

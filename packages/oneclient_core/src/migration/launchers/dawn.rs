@@ -98,13 +98,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     instances.sort_by(|a, b| b.hints.last_played.cmp(&a.hints.last_played));
     tracing::info!(instances = instances.len(), "detected Dawn");
 
-    // Dawn draws every profile on the same banner unless it has its own
-    if let Some(banner) = profile_banner().await {
-        for instance in &mut instances {
-            instance.hints.banner.get_or_insert_with(|| banner.clone());
-        }
-    }
-
     // The most recently played profile's settings are what the player
     // knows; other sync groups usually hold the same file
     let newest = instances
@@ -247,12 +240,8 @@ const BANNER_ENTRY: &str =
 /// The banner Dawn shows its profiles on, copied once out of the installed
 /// Dawn app into OneClient's caches, so the import screens show profiles the
 /// way Dawn does. `None` when Dawn's app isn't installed here
-pub(super) async fn profile_banner() -> Option<PathBuf> {
+pub(super) async fn profile_banner(cache: &Path) -> Option<PathBuf> {
     let jar = tokio::task::spawn_blocking(art_jar).await.ok().flatten()?;
-    let cache = oneclient_common::paths::caches_dir()
-        .ok()?
-        .join("import-art")
-        .join("dawn");
     // Named after the jar, so a Dawn update brings its new banner
     let stem = jar.file_stem()?.to_string_lossy().to_string();
     let out = cache.join(format!("{stem}-banner.png"));
@@ -263,8 +252,7 @@ pub(super) async fn profile_banner() -> Option<PathBuf> {
         .await
         .ok()?;
     let bytes = zip.read(BANNER_ENTRY).await.ok()?;
-    polyio::create_dir_all(&cache).await.ok()?;
-    polyio::write(&out, bytes).await.ok()?;
+    super::art::keep(&out, bytes).await?;
     Some(out)
 }
 

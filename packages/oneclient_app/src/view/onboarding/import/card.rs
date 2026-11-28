@@ -13,7 +13,7 @@ use oneclient_core::{ExternalInstance, ExternalLauncher};
 use super::Toast;
 use super::frame::keyboard_ring;
 use super::plan::{ImportKey, ImportPlan, InstancePick, SourceId, features_possible};
-use super::poster::{poster_asset, poster_image, series_poster};
+use super::poster::{Poster, own_poster, series_poster};
 use super::sources::{
     count_text, details_line, is_client_build, launcher_logo, loader_asset, loader_image,
     loader_pill, loader_text, played_ago,
@@ -383,8 +383,8 @@ impl InstanceCard {
     /// tick sits beside the name, the loader of a vanilla one at its foot
     fn poster_art(&self) -> Element {
         let instance = &self.instance;
-        let art = poster_asset(instance)
-            .and_then(|asset| poster_image(&asset))
+        let art = own_poster(instance)
+            .map(|path| Poster { path }.into_element())
             .unwrap_or_else(|| version_art(&instance.mc_version).into_element());
         rect()
             .width(Size::px(POSTER_W))
@@ -893,9 +893,9 @@ impl InstanceCard {
             backdrop: true,
         };
         // Lunar's own versions show a small copy of their poster
-        let poster = poster_asset(instance)
+        let poster = own_poster(instance)
             .or_else(|| series_poster(instance).filter(|_| !avatar.has_picture()))
-            .and_then(|asset| poster_image(&asset));
+            .map(|path| Poster { path }.into_element());
         let (thumb_h, thumb_round) = if poster.is_some() {
             (48., 6.)
         } else {
@@ -1039,7 +1039,7 @@ impl Component for PackArt {
         let icon = avatar.has_picture().then(|| avatar.into_element());
         let poster = || {
             series_poster(instance)
-                .and_then(|asset| poster_image(&asset))
+                .map(|path| Poster { path }.into_element())
                 .unwrap_or_else(|| version_art(&instance.mc_version).into_element())
         };
         match self.place {
@@ -1266,22 +1266,7 @@ impl Avatar {
         self.instance.icon.is_some()
             || self.instance.hints.drawn_icon.is_some()
             || self.remote_project().is_some()
-            || builtin_icon(&self.instance).is_some()
     }
-}
-
-/// One of Prism's own icons (`grass`, `enderman_legacy`), as bundled from
-/// Prism; a key it doesn't know is Prism's default, the grass block
-fn builtin_icon(instance: &ExternalInstance) -> Option<(String, bytes::Bytes)> {
-    let key = instance.hints.builtin_icon.as_deref()?;
-    let key = if key == "default" { "grass" } else { key };
-    [
-        format!("launchers/prism-icons/{key}.svg"),
-        format!("launchers/prism-icons/{key}.png"),
-        "launchers/prism-icons/grass.svg".to_string(),
-    ]
-    .into_iter()
-    .find_map(|asset| crate::AppAssets::get_bytes(&asset).map(|bytes| (asset, bytes)))
 }
 
 impl Component for Avatar {
@@ -1307,11 +1292,14 @@ impl Component for Avatar {
             }
         });
 
-        let builtin = use_hook({
-            let instance = self.instance.clone();
-            move || builtin_icon(&instance)
-        });
         let picture: Element = match (&local, loaded_image(url.as_deref(), &icon_query)) {
+            // Prism's newer icons
+            (Some((key, bytes, _)), _) if key.ends_with(".svg") => {
+                SvgViewer::new((key.clone(), bytes.clone()))
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .into_element()
+            }
             (Some((key, bytes, small)), _) => ImageViewer::new((key.clone(), bytes.clone()))
                 .width(Size::fill())
                 .height(Size::fill())
@@ -1330,48 +1318,36 @@ impl Component for Avatar {
                 .aspect_ratio(AspectRatio::Max)
                 .image_cover(ImageCover::Center)
                 .into_element(),
-            (None, None) => match &builtin {
-                Some((key, bytes)) if key.ends_with(".svg") => {
-                    SvgViewer::new((key.clone(), bytes.clone()))
-                        .width(Size::fill())
-                        .height(Size::fill())
-                        .into_element()
-                }
-                Some((key, bytes)) => ImageViewer::new((key.clone(), bytes.clone()))
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .aspect_ratio(AspectRatio::Max)
-                    .image_cover(ImageCover::Center)
-                    .sampling_mode(SamplingMode::Nearest)
-                    .into_element(),
-                None if self.backdrop => rect()
-                    .center()
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .background(Color::from_rgb(0x26, 0x33, 0x38))
-                    .child(
-                        if self.instance.launcher == ExternalLauncher::ModrinthApp
-                            || self.remote_project().is_some()
-                        {
-                            Icon::new(IconType::Cube01)
-                                .size(self.size.map_or(56., |s| s * 0.5))
-                                .color(Color::from_rgb(0x8d, 0x9a, 0x9f))
-                                .into_element()
-                        } else {
-                            let logo = self.instance.hints.badge;
-                            launcher_logo(
-                                logo.unwrap_or(self.instance.launcher),
-                                self.size.map_or(84., |s| s * 0.7),
-                            )
-                        },
-                    )
-                    .into_element(),
-                None => rect()
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .background(colors::page_elevated())
-                    .into_element(),
-            },
+            (None, None) if self.backdrop => rect()
+                .center()
+                .width(Size::fill())
+                .height(Size::fill())
+                .background(Color::from_rgb(0x26, 0x33, 0x38))
+                .child(
+                    if self.instance.launcher == ExternalLauncher::ModrinthApp
+                        || self.remote_project().is_some()
+                    {
+                        Icon::new(IconType::Cube01)
+                            .size(self.size.map_or(56., |s| s * 0.5))
+                            .color(Color::from_rgb(0x8d, 0x9a, 0x9f))
+                            .into_element()
+                    } else {
+                        let logo = self.instance.hints.badge;
+                        launcher_logo(
+                            logo.unwrap_or(self.instance.launcher),
+                            self.size.map_or(84., |s| s * 0.7),
+                        )
+                    },
+                )
+                .into_element(),
+            // Nothing behind it: the launcher's logo, as it is
+            (None, None) => {
+                let logo = self.instance.hints.badge;
+                launcher_logo(
+                    logo.unwrap_or(self.instance.launcher),
+                    self.size.unwrap_or(44.),
+                )
+            }
         };
         let mut frame = match self.size {
             Some(size) => rect().width(Size::px(size)).height(Size::px(size)),

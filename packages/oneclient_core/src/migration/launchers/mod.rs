@@ -9,6 +9,9 @@
 //! along, its mods stay behind
 
 mod archive;
+mod art;
+mod art_lunar;
+mod art_prism;
 pub mod atlauncher;
 pub mod badlion;
 mod block_icon;
@@ -373,9 +376,12 @@ pub struct ImportHints {
     /// The client whose logo marks the profile, when it is not the
     /// launcher's own (Lunar runs Badlion and plain vanilla profiles too)
     pub badge: Option<ExternalLauncher>,
-    /// One of the launcher's own icons, which it keeps inside the app rather
-    /// than as a file: Prism's `grass`, `flame`, `enderman_legacy` and so on
+    /// The icon the launcher's own list has for it, by the launcher's name
+    /// for it: Prism's `grass`, the Minecraft Launcher's `Furnace` (or a
+    /// picture of the player's, as a `data:` address)
     pub builtin_icon: Option<String>,
+    /// Lunar's poster for the version, from Lunar's own files
+    pub poster: Option<PathBuf>,
     /// The loader the launcher says the profile runs, when the import takes
     /// it as plain (Dawn's own features ride on Fabric)
     pub shown_loader: Option<GameLoader>,
@@ -645,6 +651,7 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
         for instance in &mut detection.instances {
             instance.fill_hints().await;
         }
+        art::fill(detection).await;
     }
 
     found
@@ -759,6 +766,7 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
         for instance in &mut detection.instances {
             instance.fill_hints().await;
         }
+        art::fill(detection).await;
     }
     Ok(detection)
 }

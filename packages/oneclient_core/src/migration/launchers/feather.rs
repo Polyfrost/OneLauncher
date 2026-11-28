@@ -109,14 +109,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         }
     }
 
-    // Feather's players are on Dawn now: its banner, when Dawn is here
-    let mut instances = instances;
-    if let Some(banner) = super::dawn::profile_banner().await {
-        for instance in &mut instances {
-            instance.hints.banner.get_or_insert_with(|| banner.clone());
-        }
-    }
-
     Ok(Some(ExternalDetection {
         launcher: ExternalLauncher::Feather,
         root: root.to_path_buf(),

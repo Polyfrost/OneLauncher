@@ -310,7 +310,6 @@ pub(crate) fn loader_asset(loader: GameLoader) -> Option<&'static str> {
         GameLoader::Fabric => Some("icons/fabric.png"),
         GameLoader::Forge => Some("icons/forge.png"),
         GameLoader::NeoForge => Some("icons/neo-forge.png"),
-        GameLoader::Quilt => Some("launchers/prism-icons/quiltmc.svg"),
         _ => None,
     }
 }
@@ -318,18 +317,13 @@ pub(crate) fn loader_asset(loader: GameLoader) -> Option<&'static str> {
 /// A loader's mark at the size it has beside its name
 pub(crate) fn loader_image(asset: &'static str) -> Option<Element> {
     let bytes = AppAssets::get_bytes(asset)?;
-    Some(if asset.ends_with(".svg") {
-        SvgViewer::new((asset, bytes))
-            .width(Size::px(13.))
-            .height(Size::px(13.))
-            .into_element()
-    } else {
+    Some(
         ImageViewer::new((asset, bytes))
             .width(Size::px(13.))
             .height(Size::px(13.))
             .aspect_ratio(AspectRatio::Min)
-            .into_element()
-    })
+            .into_element(),
+    )
 }
 
 /// The chip itself: the loader's mark and its name, on a dark pill so it

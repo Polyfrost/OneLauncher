@@ -23,15 +23,7 @@ const LIGHT: [f32; 3] = [1.39, 1.0, 0.42];
 
 /// The icon `key` names, as a picture in OneClient's caches; `None` when it
 /// can't be drawn here
-pub(super) async fn icon(root: &Path, key: &str) -> Option<PathBuf> {
-    let cache = oneclient_common::paths::caches_dir()
-        .ok()?
-        .join("import-art")
-        .join("minecraft");
-    icon_in(root, key, &cache).await
-}
-
-async fn icon_in(root: &Path, key: &str, cache: &Path) -> Option<PathBuf> {
+pub(super) async fn icon(root: &Path, key: &str, cache: &Path) -> Option<PathBuf> {
     if key.starts_with("data:") {
         return custom(key, cache).await;
     }
@@ -49,8 +41,7 @@ async fn icon_in(root: &Path, key: &str, cache: &Path) -> Option<PathBuf> {
             .await
             .ok()
             .flatten()?;
-        polyio::create_dir_all(cache).await.ok()?;
-        polyio::write(&out, png).await.ok()?;
+        super::art::keep(&out, png).await?;
         return Some(out);
     }
     None
@@ -73,8 +64,7 @@ async fn custom(uri: &str, cache: &Path) -> Option<PathBuf> {
         .collect();
     let out = cache.join(format!("own-{name}.png"));
     if !out.is_file() {
-        polyio::create_dir_all(cache).await.ok()?;
-        polyio::write(&out, bytes).await.ok()?;
+        super::art::keep(&out, bytes).await?;
     }
     Some(out)
 }
@@ -344,9 +334,9 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode(bytes)
             )
         };
-        let own = icon_in(dir.dir_path(), &encode(png.get_ref()), dir.dir_path()).await;
+        let own = icon(dir.dir_path(), &encode(png.get_ref()), dir.dir_path()).await;
         assert!(own.is_some_and(|path| path.is_file()));
-        let text = icon_in(dir.dir_path(), &encode(b"hello"), dir.dir_path()).await;
+        let text = icon(dir.dir_path(), &encode(b"hello"), dir.dir_path()).await;
         assert_eq!(text, None);
     }
 }

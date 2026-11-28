@@ -169,9 +169,10 @@ async fn read_profile(
         .filter(|dir| dir.is_dir())
         .unwrap_or_else(|| root.to_path_buf());
 
-    // The launcher draws an installation without one as a grass block
-    let key = profile["icon"].as_str().filter(|key| !key.is_empty());
-    let drawn_icon = super::block_icon::icon(root, key.unwrap_or("Grass")).await;
+    let builtin_icon = profile["icon"]
+        .as_str()
+        .filter(|key| !key.is_empty())
+        .map(str::to_string);
 
     let mut settings = ExternalSettings {
         mem_max: profile["javaArgs"].as_str().and_then(max_memory_mb),
@@ -207,7 +208,7 @@ async fn read_profile(
         hints: ImportHints {
             client_profile: parsed.loader == GameLoader::Vanilla,
             last_played: played,
-            drawn_icon,
+            builtin_icon,
             ..ImportHints::default()
         },
     })

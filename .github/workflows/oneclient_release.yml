@@ -276,6 +276,11 @@ jobs:
       # split-debuginfo) to Sentry so crash reports get real file/function/line
       # stack traces instead of raw addresses. Skips silently unless the repo has
       # a SENTRY_AUTH_TOKEN secret plus SENTRY_ORG / SENTRY_PROJECT variables.
+      #
+      # sentry-cli is installed from a pinned release with the binary's sha256
+      # checked against the digest recorded here, instead of piping the
+      # get-cli bootstrap script into bash: a compromised sentry.io or CDN
+      # must not mean arbitrary code on a runner holding SENTRY_AUTH_TOKEN.
       - name: Upload debug symbols to Sentry
         shell: bash
         env:
@@ -283,14 +288,51 @@ jobs:
           SENTRY_ORG: ${{ vars.SENTRY_ORG }}
           SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
           OUT_DIR: ${{ steps.outdir.outputs.dir }}
+          SENTRY_CLI_VERSION: 3.8.2
+          SENTRY_CLI_LINUX_X86_64_SHA256: c958865f9d4000183509ea21b1f04925d5390de6d8d87386b9e69f2b305070c3
+          SENTRY_CLI_DARWIN_X86_64_SHA256: 084591ee1f0a43ba8696ccde30d4a79cd9a70d0fa294c5a10143a340f8f332ff
+          SENTRY_CLI_DARWIN_ARM64_SHA256: c80d92b6d34eb64fe7402f56cc7968fbb15aab1c763254ad428b55cc98ec7dcf
+          SENTRY_CLI_WINDOWS_X86_64_SHA256: 50009f23c49d6e9ff7624204c7035855303b49c5e326708ee783c1fdf783ac83
         run: |
           set -euo pipefail
           if [ -z "${SENTRY_AUTH_TOKEN:-}" ] || [ -z "${SENTRY_ORG:-}" ] || [ -z "${SENTRY_PROJECT:-}" ]; then
             echo "Sentry credentials not configured (need SENTRY_AUTH_TOKEN secret + SENTRY_ORG/SENTRY_PROJECT vars); skipping debug-symbol upload."
             exit 0
           fi
-          curl -sL https://sentry.io/get-cli/ | bash
-          export PATH="/usr/local/bin:$PATH"
+
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64)
+              asset="sentry-cli-linux-x86_64"
+              expected="$SENTRY_CLI_LINUX_X86_64_SHA256" ;;
+            Darwin/x86_64)
+              asset="sentry-cli-darwin-x86_64"
+              expected="$SENTRY_CLI_DARWIN_X86_64_SHA256" ;;
+            Darwin/arm64)
+              asset="sentry-cli-darwin-arm64"
+              expected="$SENTRY_CLI_DARWIN_ARM64_SHA256" ;;
+            MINGW*/x86_64 | MSYS*/x86_64)
+              asset="sentry-cli-windows-x86_64.exe"
+              expected="$SENTRY_CLI_WINDOWS_X86_64_SHA256" ;;
+            *)
+              echo "::error::Unsupported runner for sentry-cli: $(uname -s)/$(uname -m)"
+              exit 1 ;;
+          esac
+
+          # Verify with a relative name: absolute Windows paths carry
+          # backslashes, which sha256sum -c reads as escape sequences.
+          (
+            cd "$RUNNER_TEMP"
+            curl -fsSL -o "sentry-cli" \
+              "https://github.com/getsentry/sentry-cli/releases/download/${SENTRY_CLI_VERSION}/${asset}"
+            if [ "$(uname -s)" = "Darwin" ]; then
+              echo "$expected  sentry-cli" | shasum -a 256 -c -
+            else
+              echo "$expected  sentry-cli" | sha256sum -c -
+            fi
+            chmod +x sentry-cli
+          )
+          bin="$RUNNER_TEMP/sentry-cli"
+
           SYMS="$(mktemp -d)"
           shopt -s nullglob
           for f in "$OUT_DIR"/oneclient_app "$OUT_DIR"/oneclient_app.exe \
@@ -298,7 +340,7 @@ jobs:
             [ -e "$f" ] || continue
             cp -R "$f" "$SYMS/"
           done
-          sentry-cli debug-files upload --include-sources "$SYMS"
+          "$bin" debug-files upload --include-sources "$SYMS"
 
       - name: Upload installers and build manifest fragment
         if: matrix.os_key == 'linux'

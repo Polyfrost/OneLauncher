@@ -366,7 +366,7 @@ impl JavaService {
 
     async fn install_native(&self, major: u32) -> Option<JavaRuntime> {
         static UNAVAILABLE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
-        if HostTarget::native() == HostTarget::CURRENT
+        if HostTarget::native().arch == HostTarget::fallback_arch()
             || UNAVAILABLE.lock().unwrap().contains(&major)
         {
             return None;
@@ -661,7 +661,7 @@ fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
     if native_ok {
         HostTarget::runtime_arches()
     } else {
-        vec![HostTarget::CURRENT.arch]
+        vec![HostTarget::fallback_arch()]
     }
 }
 

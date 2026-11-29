@@ -8,4 +8,5 @@ pub struct PackageMetadataRow {
     pub summary: String,
     pub author: String,
     pub icon_url: Option<String>,
+    pub updated_at: Option<String>,
 }

@@ -7,6 +7,8 @@ use oneclient_common::domain::ProviderId;
 pub enum PackageError {
     #[error("no primary download file on version")]
     NoPrimaryFile,
+    #[error("downloads for this file are turned off on CurseForge, so it has to be downloaded from its project page")]
+    DownloadsDisabled,
     #[error("package is not a modpack")]
     NotModpack,
     #[error("unsupported modpack format")]

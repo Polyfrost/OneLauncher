@@ -35,7 +35,6 @@ permissions:
 
 jobs:
   sync:
-    if: github.repository == 'Polyfrost/OneLauncher'
     name: Sync sources
 
     if: >-
@@ -59,7 +58,6 @@ jobs:
           download_translations: false
 
   publish:
-    if: github.repository == 'Polyfrost/OneLauncher'
     name: Publish translations to R2
 
     needs: sync

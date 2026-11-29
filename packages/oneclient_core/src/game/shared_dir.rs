@@ -14,13 +14,13 @@ use crate::state::{LauncherServices, LauncherState};
 use oneclient_cluster::remove_mods_link;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
-use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::fabric_version;
 use oneclient_content::packages::local_manifest::JarModId;
 use oneclient_content::packages::store::manifest::{self, ManifestEntry, MaterializedManifest};
 use oneclient_content::packages::store::{
     artifact_absolute_path, link_or_copy, materialize_file, remove_entry, sweep_staging_files,
 };
+use oneclient_content::packages::{PackageError, PackageStore};
 
 const REDIRECTED_DIRS: [&str; 2] = ["logs", "crash-reports"];
 
@@ -2432,24 +2432,49 @@ async fn adopt_file(
     content_type: ContentType,
     discard_stale: bool,
 ) -> Option<oneclient_content::ContentResult<oneclient_db::models::ArtifactRow>> {
+    let cached = if content_type == ContentType::Mod {
+        match verified_cached_artifact(services, path).await {
+            Ok(cached) => cached,
+            Err(err) => {
+                tracing::warn!(
+                    file = %path.display(),
+                    error = %err,
+                    "cannot verify the cached copy of a dropped mod; leaving the mod in place"
+                );
+                return Some(Err(err));
+            }
+        }
+    } else {
+        None
+    };
+
     // Packs are never discarded: a hand-dropped pack can share a hash with a cached
     // artifact (another instance's copy, or one removed in the launcher) and
     // deleting it here loses the user's file without relinking it
     if discard_stale
-        && content_type == ContentType::Mod
         && !cluster.is_isolated()
         && let Some(name) = path.file_name().and_then(|n| n.to_str())
-        && let Some(row) = stale_launcher_content(services, cluster, path).await
+        && let Some(row) = cached
     {
-        match PackageStore::link_by_hash(&row.hash, cluster.id, Some(name), &services.content())
+        if duplicates_linked_file(services, cluster, path, &row.hash).await {
+            tracing::info!(file = name, "dropped file duplicates a mod already here");
+            return Some(Ok(row));
+        }
+
+        if artifact_dao::is_launcher_owned(&services.db, &row.hash, cluster.id)
             .await
+            .unwrap_or(false)
         {
-            Ok(()) => {
-                tracing::info!(file = name, "relinked a dropped copy of cached content");
-                return Some(Ok(row));
-            }
-            Err(err) => {
-                tracing::warn!(file = name, error = %err, "failed to relink cached content; importing it");
+            match PackageStore::link_by_hash(&row.hash, cluster.id, Some(name), &services.content())
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(file = name, "relinked a dropped copy of cached content");
+                    return Some(Ok(row));
+                }
+                Err(err) => {
+                    tracing::warn!(file = name, error = %err, "failed to relink cached content; importing it");
+                }
             }
         }
     }
@@ -2517,28 +2542,42 @@ async fn matches_disabled_link(
     }
 }
 
-async fn stale_launcher_content(
+async fn duplicates_linked_file(
     services: &LauncherServices,
     cluster: &Cluster,
     path: &Path,
-) -> Option<oneclient_db::models::ArtifactRow> {
-    let hash = polyio::normalize_hash(&polyio::sha1_file(path).await.ok()?);
-    if !artifact_dao::is_launcher_owned(&services.db, &hash, cluster.id)
+    hash: &str,
+) -> bool {
+    let Ok(Some(link)) = artifact_dao::get_cluster_artifact(&services.db, cluster.id, hash).await
+    else {
+        return false;
+    };
+
+    polyio::sha1_file(path.with_file_name(&link.cluster_file_name))
         .await
-        .unwrap_or(false)
-    {
-        return None;
+        .is_ok_and(|on_disk| polyio::normalize_hash(&on_disk) == hash)
+}
+
+async fn verified_cached_artifact(
+    services: &LauncherServices,
+    path: &Path,
+) -> oneclient_content::ContentResult<Option<oneclient_db::models::ArtifactRow>> {
+    let expected = polyio::normalize_hash(&polyio::sha1_file(path).await?);
+    let Some(row) = artifact_dao::get_artifact_by_hash(&services.db, &expected).await? else {
+        return Ok(None);
+    };
+
+    let cached = artifact_absolute_path(&row.path)?;
+    if !polyio::try_exists(&cached).await.unwrap_or(true) {
+        return Ok(None);
     }
 
-    let row = artifact_dao::get_artifact_by_hash(&services.db, &hash)
-        .await
-        .ok()
-        .flatten()?;
+    let actual = polyio::normalize_hash(&polyio::sha1_file(&cached).await?);
+    if actual != expected {
+        return Err(PackageError::HashMismatch { expected, actual }.into());
+    }
 
-    let cached = artifact_absolute_path(&row.path).ok()?;
-    cache_intact(&cached, &row.hash, row.size_bytes)
-        .await
-        .then_some(row)
+    Ok(Some(row))
 }
 
 fn has_content_extension(content_type: ContentType, name: &str) -> bool {

@@ -192,7 +192,7 @@ impl Worker {
             .assets(
                 Assets::new()
                     .large_image(LARGE_IMAGE)
-                    .large_text("OneClient"),
+                    .large_text("OneClient Abasing Edition"),
             )
             .buttons(vec![Button::new(
                 self.strings.website_button.as_str(),

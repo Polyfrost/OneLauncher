@@ -2,17 +2,21 @@
 
 <img src=".github/media/RepoBanner.png" alt="Repository Banner" />
 
-# OneClient  |  OneLauncher
+# OneClient Abasing Edition
 The monorepo containing the code for OneLauncher, OneClient, and their core backend.
 
 OneClient is a Minecraft client featuring fully 100% open-source components, offering many packaged and pre-configured mods in one click.
+
+This repository builds **OneClient Abasing Edition**, the Abasing fork of [Polyfrost's OneClient](https://github.com/Polyfrost/OneLauncher): the original project environment is preserved, and every fork build is clearly branded as the Abasing Edition.
 
 </div>
 
 ## Installing
 
-You can install the latest release of OneClient from our website: [https://polyfrost.org/projects/oneclient](https://polyfrost.org/projects/oneclient)
-as well as our [GitHub releases](https://github.com/Polyfrost/OneLauncher/releases/latest).
+Install OneClient Abasing Edition from this repository's [releases](https://github.com/Abasing/OneLauncher/releases) - dev builds are cut automatically on every push to `main`.
+
+Upstream OneClient installs from [polyfrost.org/projects/oneclient](https://polyfrost.org/projects/oneclient)
+as well as [Polyfrost's GitHub releases](https://github.com/Polyfrost/OneLauncher/releases/latest).
 
 | Windows (x86_64) | macOS (Intel & Apple Silicon) | Linux (x86_64)                                          |
 |------------------|-------------------------------|---------------------------------------------------------|

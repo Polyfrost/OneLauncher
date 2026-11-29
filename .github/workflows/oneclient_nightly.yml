@@ -1,4 +1,4 @@
-name: OneClient Dev Builds (Unsigned)
+name: OneClient Abasing Edition Dev Builds (Unsigned)
 
 
 on:
@@ -472,7 +472,7 @@ jobs:
             TITLE=$(git log --format=%B "$RANGE" | grep '^Release-Title:' \
                     | sed -n '1s/^Release-Title:[[:space:]]*//p' || true)
           fi
-          if [ -z "$TITLE" ]; then TITLE="OneClient $VERSION dev build $NUMBER"; fi
+          if [ -z "$TITLE" ]; then TITLE="OneClient Abasing Edition $VERSION dev build $NUMBER"; fi
           echo "TITLE=$TITLE" >> "$GITHUB_ENV"
 
           # The version-bump commits the release workflow pushes ("chore:
@@ -480,6 +480,9 @@ jobs:
           # out of the notes.
           {
             echo "Dev build \`$TAG\` - auto-cut from \`main\` @ \`$SHORT_SHA\` ($COUNT commit(s) since $SINCE)."
+            echo
+            echo "> [!NOTE]"
+            echo "> These builds are **OneClient Abasing Edition** - this fork's own branded installers, clearly labelled in the installer and UI."
             echo
             if [ -n "$PREV_TAG" ]; then
               echo "Full diff: [$PREV_TAG...$TAG](https://github.com/$GITHUB_REPOSITORY/compare/$PREV_TAG...$TAG)"
@@ -502,9 +505,9 @@ jobs:
             echo
             echo "| Platform | Installer | Portable |"
             echo "| --- | --- | --- |"
-            echo "| Windows x86_64 | \`OneClient_*-setup.exe\` | \`oneclient_app-windows-x86_64.exe\` |"
-            echo "| macOS Apple Silicon | \`OneClient_*aarch64*.dmg\` | \`oneclient_app-darwin-aarch64\` |"
-            echo "| macOS Intel | \`OneClient_*x86_64*.dmg\` | \`oneclient_app-darwin-x86_64\` |"
+            echo "| Windows x86_64 | \`OneClient Abasing Edition_*-setup.exe\` | \`oneclient_app-windows-x86_64.exe\` |"
+            echo "| macOS Apple Silicon | \`OneClient Abasing Edition_*aarch64*.dmg\` | \`oneclient_app-darwin-aarch64\` |"
+            echo "| macOS Intel | \`OneClient Abasing Edition_*x86_64*.dmg\` | \`oneclient_app-darwin-x86_64\` |"
             echo "| Linux x86_64 | \`.AppImage\` / \`.deb\` / \`.rpm\` | \`oneclient_app-linux-x86_64\` |"
             echo
             echo "SHA256 checksums for every file are in \`SHA256SUMS.txt\`."

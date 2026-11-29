@@ -2335,6 +2335,8 @@
   "oneclient.settings.java.table.vendor": "VENDOR",
   "oneclient.settings.java.table.version": "VERSION",
   "oneclient.settings.language.section.available": "AVAILABLE LANGUAGES",
+  "oneclient.settings.launcher.auto_update.description": "Install launcher updates as soon as they are found. With it off, the launcher asks before each update.",
+  "oneclient.settings.launcher.auto_update.title": "Update Automatically",
   "oneclient.settings.launcher.close_behaviour.background": "Close to background",
   "oneclient.settings.launcher.close_behaviour.description": "What closing the window does. In the background OneClient keeps running, open it again from the tray icon or by launching it.",
   "oneclient.settings.launcher.close_behaviour.exit": "Exit",

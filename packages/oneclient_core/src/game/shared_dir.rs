@@ -2530,10 +2530,17 @@ async fn stale_launcher_content(
         return None;
     }
 
-    artifact_dao::get_artifact_by_hash(&services.db, &hash)
+    let row = artifact_dao::get_artifact_by_hash(&services.db, &hash)
         .await
         .ok()
-        .flatten()
+        .flatten()?;
+
+    // A relink to a missing cache file would leave nothing to materialize and the
+    // cleanup would then delete the dropped copy; importing it refills the cache
+    let cached = artifact_absolute_path(&row.path).ok()?;
+    cache_intact(&cached, &row.hash, row.size_bytes)
+        .await
+        .then_some(row)
 }
 
 fn has_content_extension(content_type: ContentType, name: &str) -> bool {

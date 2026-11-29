@@ -122,3 +122,84 @@ async fn a_mod_removed_in_the_launcher_stays_removed_before_the_first_launch() {
     assert!(!mods.join("a.jar").exists());
     assert!(!sync_cluster_mods(&state, cluster.id).await);
 }
+
+#[tokio::test]
+async fn a_jar_another_cluster_uses_survives_being_dropped_in() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let create = |name: &'static str| {
+        let global = global.clone();
+        let state = state.clone();
+        async move {
+            state
+                .clusters
+                .create(
+                    &global,
+                    CreateClusterOptions::new(name, "26.2", GameLoader::Fabric),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let launch = |cluster: oneclient_cluster::Cluster| {
+        let state = state.clone();
+        async move {
+            let game_dir = oneclient_common::paths::cluster_game_dir(
+                &cluster.folder_name,
+                cluster.is_isolated(),
+            )
+            .unwrap();
+            oneclient_core::game::materialize_content(
+                &state.services,
+                &cluster,
+                &game_dir,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let ctx = state.services.content();
+
+    let first = create("First").await;
+    let first_mods = first.dir().unwrap().join("mods");
+    std::fs::create_dir_all(&first_mods).unwrap();
+    std::fs::write(first_mods.join("own.jar"), jar("own")).unwrap();
+    launch(first.clone()).await;
+
+    let second = create("Second").await;
+    let second_mods = second.dir().unwrap().join("mods");
+    std::fs::create_dir_all(&second_mods).unwrap();
+    std::fs::write(second_mods.join("own.jar"), jar("own")).unwrap();
+    assert!(sync_cluster_mods(&state, second.id).await);
+    assert!(second_mods.join("own.jar").exists(), "live sync deleted it");
+    launch(second.clone()).await;
+    assert!(
+        second_mods.join("own.jar").exists(),
+        "the launch deleted it"
+    );
+
+    let third = create("Third").await;
+    let third_mods = third.dir().unwrap().join("mods");
+    std::fs::create_dir_all(&third_mods).unwrap();
+    let hash = PackageStore::list_linked_artifacts(first.id, &ctx)
+        .await
+        .unwrap()[0]
+        .hash
+        .clone();
+    let row = oneclient_db::dao::artifact::get_artifact_by_hash(&state.services.db, &hash)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(
+        oneclient_content::packages::store::artifact_absolute_path(&row.path).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(third_mods.join("own.jar"), jar("own")).unwrap();
+    launch(third).await;
+    assert!(
+        third_mods.join("own.jar").exists(),
+        "a relink to a missing cache file deleted it"
+    );
+}

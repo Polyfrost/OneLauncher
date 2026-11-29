@@ -124,8 +124,10 @@ pub fn natives_cover(libraries: &[Library], java_arch: &str, emulated_arch: &str
     let (wanted, emulated) = (arch_segment(java_arch), arch_segment(emulated_arch));
     libraries.iter().all(|lib| {
         let family = natives_family(lib);
-        let legacy_ok = OPTIONAL_NATIVES.contains(&family.as_str())
-            || !has_active_native(lib, emulated_arch)
+        if OPTIONAL_NATIVES.contains(&family.as_str()) {
+            return true;
+        }
+        let legacy_ok = !has_active_native(lib, emulated_arch)
             || if rules_allow(lib, java_arch) {
                 native_download(lib, java_arch).is_some()
             } else {
@@ -142,6 +144,7 @@ pub fn natives_cover(libraries: &[Library], java_arch: &str, emulated_arch: &str
 }
 
 const OPTIONAL_NATIVES: &[&str] = &[
+    "com.mojang:jtracy",
     "net.java.jinput:jinput-platform",
     "tv.twitch:twitch-platform",
     "tv.twitch:twitch-external-platform",
@@ -1882,6 +1885,15 @@ mod tests {
         ));
         assert!(!natives_cover(
             &[x64.clone(), other_os_arm64],
+            "aarch64",
+            "amd64"
+        ));
+        let jtracy: Library = serde_json::from_value(serde_json::json!({
+            "name": format!("com.mojang:jtracy:1.14.38:natives-{host}")
+        }))
+        .unwrap();
+        assert!(natives_cover(
+            &[x64.clone(), arm64.clone(), jtracy],
             "aarch64",
             "amd64"
         ));

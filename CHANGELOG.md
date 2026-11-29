@@ -1,3 +1,12 @@
+## 2.13.2 (2026-11-29)
+
+### Fixes
+
+- Java 25 builds older than 25.0.5 are replaced with a newer one, since they have G1 bugs that corrupt the heap and crash the game by [Wyvest](https://github.com/Wyvest)
+- Resource packs and shaders copied into an instance folder now show up on the Textures and Shaders pages right away instead of after the next launch by [Wyvest](https://github.com/Wyvest)
+- Toggles no longer flash off when list rows scroll into view by [Wyvest](https://github.com/Wyvest)
+- "Don't show again?" in the updates popup is now remembered when you press Cancel or close the popup, not only Proceed by [Wyvest](https://github.com/Wyvest)
+
 ## 2.13.1 (2026-11-28)
 
 ### Fixes

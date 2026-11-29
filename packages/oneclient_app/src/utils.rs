@@ -254,36 +254,48 @@ pub fn format_memory_gb(mb: u32) -> String {
 }
 
 /// `45` -> `45s` `540` -> `9m` `7200` -> `2h` `7384` -> `2h 3m` `180000` -> `2d 2h`
+///
+/// The unit letters come from the locale, so a translation only has to supply
+/// the abbreviations (`d` `h` `m` `s` in English) and the count order stays fixed
 pub fn format_duration(secs: i64) -> String {
     if secs <= 0 {
-        return "0m".to_string();
+        return format!("0{}", t("oneclient.ui.duration.minutes"));
     }
 
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3600;
     let minutes = (secs % 3600) / 60;
 
+    let sec = t("oneclient.ui.duration.seconds");
+    let min = t("oneclient.ui.duration.minutes");
+    let hr = t("oneclient.ui.duration.hours");
+    let day = t("oneclient.ui.duration.days");
+
     match (days, hours, minutes) {
-        (0, 0, 0) => format!("{secs}s"),
-        (0, 0, m) => format!("{m}m"),
-        (0, h, 0) => format!("{h}h"),
-        (0, h, m) => format!("{h}h {m}m"),
-        (d, 0, _) => format!("{d}d"),
-        (d, h, _) => format!("{d}d {h}h"),
+        (0, 0, 0) => format!("{secs}{sec}"),
+        (0, 0, count) => format!("{count}{min}"),
+        (0, count, 0) => format!("{count}{hr}"),
+        (0, h, m) => format!("{h}{hr} {m}{min}"),
+        (count, 0, _) => format!("{count}{day}"),
+        (d, h, _) => format!("{d}{day} {h}{hr}"),
     }
 }
 
 /// `3723` -> `1h 2m` `83` -> `1m 23s` `45` -> `45s`
 pub fn format_durations(secs: i64) -> String {
+    let sec = t("oneclient.ui.duration.seconds");
+    let min = t("oneclient.ui.duration.minutes");
+    let hr = t("oneclient.ui.duration.hours");
+
     if secs <= 0 {
-        return "0s".to_string();
+        return format!("0{sec}");
     }
     if secs >= 3600 {
-        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+        format!("{}{hr} {}{min}", secs / 3600, (secs % 3600) / 60)
     } else if secs >= 60 {
-        format!("{}m {}s", secs / 60, secs % 60)
+        format!("{}{min} {}{sec}", secs / 60, secs % 60)
     } else {
-        format!("{secs}s")
+        format!("{secs}{sec}")
     }
 }
 

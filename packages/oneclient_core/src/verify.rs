@@ -201,7 +201,10 @@ async fn run_verify(
             .await
             .ok()
             .flatten()
-            .map_or_else(|| std::env::consts::ARCH.to_string(), |rt| rt.os_arch)
+            .map_or_else(
+                || crate::game::natives::default_java_arch(&version_info).to_string(),
+                |rt| rt.os_arch,
+            )
     };
 
     // Counted apart from content which repairs itself as it goes one bucket

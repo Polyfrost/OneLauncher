@@ -62,8 +62,13 @@ impl HostTarget {
     }
 
     #[must_use]
+    pub const fn fallback_arch() -> HostArch {
+        fallback_arch(Self::CURRENT)
+    }
+
+    #[must_use]
     pub fn runtime_arches() -> Vec<HostArch> {
-        runtime_arches(Self::native().arch, Self::CURRENT.arch)
+        runtime_arches(Self::native().arch, Self::fallback_arch())
     }
 
     /// Liberica takes architecture and bitness as separate query parameters
@@ -125,22 +130,29 @@ pub fn runs_natively(os_arch: &str) -> bool {
     HostArch::from_os_arch(os_arch).is_none_or(|arch| arch == HostTarget::native().arch)
 }
 
-/// A native-arch Java under an emulated launcher cannot load the game's
-/// emulated-only natives. Any other runtime runs it, so an explicit pin is
-/// honored and the native preference stays with auto selection
+/// A native-arch Java cannot load the game's emulated-only natives. Any other
+/// runtime runs it, so an explicit pin is honored and the native preference
+/// stays with auto selection
 #[must_use]
 pub fn wrong_arch_for_game(os_arch: &str, native_ok: bool) -> bool {
     let native = HostTarget::native();
     !native_ok
-        && native != HostTarget::CURRENT
+        && native.arch != HostTarget::fallback_arch()
         && HostArch::from_os_arch(os_arch) == Some(native.arch)
 }
 
-fn runtime_arches(native: HostArch, built_for: HostArch) -> Vec<HostArch> {
-    if native == built_for {
+const fn fallback_arch(built_for: HostTarget) -> HostArch {
+    match (built_for.os, built_for.arch) {
+        (HostOs::Windows, HostArch::Aarch64) => HostArch::X86_64,
+        (_, arch) => arch,
+    }
+}
+
+fn runtime_arches(native: HostArch, fallback: HostArch) -> Vec<HostArch> {
+    if native == fallback {
         vec![native]
     } else {
-        vec![native, built_for]
+        vec![native, fallback]
     }
 }
 
@@ -544,6 +556,28 @@ mod tests {
         assert_eq!(
             runtime_arches(HostArch::X86_64, HostArch::X86_64),
             vec![HostArch::X86_64]
+        );
+    }
+
+    #[test]
+    fn only_a_windows_arm_build_falls_back_to_x64() {
+        let fallback = |os, arch| fallback_arch(HostTarget { arch, os });
+
+        assert_eq!(
+            fallback(HostOs::Windows, HostArch::Aarch64),
+            HostArch::X86_64
+        );
+        assert_eq!(
+            fallback(HostOs::Windows, HostArch::X86_64),
+            HostArch::X86_64
+        );
+        assert_eq!(
+            fallback(HostOs::MacOs, HostArch::Aarch64),
+            HostArch::Aarch64
+        );
+        assert_eq!(
+            fallback(HostOs::Linux { musl: false }, HostArch::Aarch64),
+            HostArch::Aarch64
         );
     }
 

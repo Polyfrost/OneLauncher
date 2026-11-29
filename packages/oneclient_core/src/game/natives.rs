@@ -14,8 +14,16 @@ pub(crate) fn native_java_ok(version_info: &VersionInfo) -> bool {
     oneclient_mc::natives_cover(
         &version_info.libraries,
         HostTarget::native().arch.os_arch(),
-        HostTarget::CURRENT.arch.os_arch(),
+        HostTarget::fallback_arch().os_arch(),
     )
+}
+
+pub(crate) fn default_java_arch(version_info: &VersionInfo) -> &'static str {
+    if native_java_ok(version_info) {
+        HostTarget::native().arch.os_arch()
+    } else {
+        HostTarget::fallback_arch().os_arch()
+    }
 }
 
 pub(crate) fn natives_dir(version_name: &str) -> Option<PathBuf> {

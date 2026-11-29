@@ -1645,6 +1645,7 @@
   "oneclient.components.lobby.toast.you_were_kicked_body": "You can rejoin if you're invited again.",
   "oneclient.components.lobby.your_lobby": "Your party",
   "oneclient.components.log_viewer.auto_scroll": "Auto-scroll",
+  "oneclient.components.log_viewer.jump_to_bottom": "Jump to bottom",
   "oneclient.components.memory_field.custom": "Custom",
   "oneclient.components.microsoft_java_prompt.never": "Don't ask again",
   "oneclient.components.microsoft_java_prompt.proceed": "Proceed",

@@ -205,7 +205,7 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           if (-not $vs) { Write-Error 'no Visual Studio installation found'; exit 1 }
           if (-not (Test-Path "$env:ProgramFiles\LLVM\bin\clang-cl.exe")) { Write-Error 'LLVM is not installed'; exit 1 }
-          "VCINSTALLDIR=$vs\VC" >> $env:GITHUB_ENV
+          New-Item -ItemType Junction -Force -Path "$env:ProgramFiles\Microsoft Visual Studio\2022\BuildTools" -Target $vs -ErrorAction Stop
           "LLVM_HOME=$env:ProgramFiles\LLVM" >> $env:GITHUB_ENV
           "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
 

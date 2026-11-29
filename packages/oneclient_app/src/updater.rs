@@ -92,6 +92,8 @@ async fn run_check(auto_install: bool, events: EventBus) -> anyhow::Result<()> {
         let rpm_managed = tokio::task::spawn_blocking(rpm_manages_install)
             .await
             .unwrap_or(false);
+        #[cfg(not(target_os = "linux"))]
+        let rpm_managed = false;
         notify_manual_update(&events, &update.version, rpm_managed);
         return Ok(());
     }

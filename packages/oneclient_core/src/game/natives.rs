@@ -18,8 +18,9 @@ pub(crate) fn native_java_ok(version_info: &VersionInfo) -> bool {
     )
 }
 
-pub(crate) fn default_java_arch(version_info: &VersionInfo) -> &'static str {
-    if native_java_ok(version_info) {
+pub(crate) fn default_java_arch(version_info: &VersionInfo, major: Option<u32>) -> &'static str {
+    let native_java_exists = !cfg!(windows) || major.is_none_or(|major| major >= 11);
+    if native_java_exists && native_java_ok(version_info) {
         HostTarget::native().arch.os_arch()
     } else {
         HostTarget::fallback_arch().os_arch()

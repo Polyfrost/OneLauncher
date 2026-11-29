@@ -123,15 +123,38 @@ fn classifier_arch(lib: &Library) -> Option<&str> {
 pub fn natives_cover(libraries: &[Library], java_arch: &str, emulated_arch: &str) -> bool {
     let (wanted, emulated) = (arch_segment(java_arch), arch_segment(emulated_arch));
     libraries.iter().all(|lib| {
-        let legacy_ok = native_download(lib, emulated_arch).is_none()
-            || native_download(lib, java_arch).is_some();
+        let family = natives_family(lib);
+        let legacy_ok = OPTIONAL_NATIVES.contains(&family.as_str())
+            || !has_active_native(lib, emulated_arch)
+            || if rules_allow(lib, java_arch) {
+                native_download(lib, java_arch).is_some()
+            } else {
+                libraries.iter().any(|other| {
+                    natives_family(other) == family && has_active_native(other, java_arch)
+                })
+            };
         let classifier_ok = classifier_arch(lib) != Some(emulated)
             || libraries.iter().any(|other| {
-                natives_family(other) == natives_family(lib)
-                    && classifier_arch(other) == Some(wanted)
+                natives_family(other) == family && classifier_arch(other) == Some(wanted)
             });
         legacy_ok && classifier_ok
     })
+}
+
+const OPTIONAL_NATIVES: &[&str] = &[
+    "net.java.jinput:jinput-platform",
+    "tv.twitch:twitch-platform",
+    "tv.twitch:twitch-external-platform",
+];
+
+fn has_active_native(lib: &Library, java_arch: &str) -> bool {
+    native_download(lib, java_arch).is_some() && rules_allow(lib, java_arch)
+}
+
+fn rules_allow(lib: &Library, java_arch: &str) -> bool {
+    lib.rules
+        .as_ref()
+        .is_none_or(|rules| validate_rules(rules, java_arch, false))
 }
 
 fn native_download_size(lib: &Library, java_arch: &str) -> u64 {
@@ -1792,6 +1815,48 @@ mod tests {
         ));
         assert!(natives_cover(&[x64_only], "amd64", "amd64"));
         assert!(natives_cover(&[plain], "aarch64", "amd64"));
+    }
+
+    #[test]
+    fn natives_cover_ignores_optional_natives() {
+        for name in OPTIONAL_NATIVES {
+            let mut lib = native_lib(&["windows", "osx", "linux"]);
+            lib.name = format!("{name}:1.0");
+            assert!(natives_cover(&[lib], "aarch64", "amd64"));
+        }
+    }
+
+    #[test]
+    fn natives_cover_follows_a_rule_swapped_library() {
+        let arm = format!("{}-arm64", oneclient_common::constants::TARGET_OS);
+        let rule = |action: &str| {
+            serde_json::from_value(serde_json::json!([{ "action": action, "os": { "name": arm } }]))
+                .unwrap()
+        };
+        let mut x64 = native_lib(&["windows", "osx", "linux"]);
+        x64.rules = Some(rule("disallow"));
+        let mut arm64 = native_lib(&["windows-arm64", "osx-arm64", "linux-arm64"]);
+        arm64.name = "org.lwjgl.lwjgl:lwjgl-platform:2.9.4+legacyfabric.18".into();
+        arm64.rules = Some(rule("allow"));
+
+        assert!(!natives_cover(
+            std::slice::from_ref(&x64),
+            "aarch64",
+            "amd64"
+        ));
+        assert!(natives_cover(
+            &[x64.clone(), arm64.clone()],
+            "aarch64",
+            "amd64"
+        ));
+        assert!(natives_cover(
+            &[x64.clone(), arm64.clone()],
+            "amd64",
+            "amd64"
+        ));
+
+        arm64.rules = Some(rule("disallow"));
+        assert!(!natives_cover(&[x64, arm64], "aarch64", "amd64"));
     }
 
     #[test]

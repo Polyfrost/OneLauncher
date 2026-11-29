@@ -193,6 +193,9 @@ async fn run_verify(
     // Library rules are per-architecture use the runtime this cluster launches
     // with or a different library set than the launch path installs is verified
     let java_arch = {
+        let major =
+            crate::clusters::java_override::effective_java_major(state, &cluster, &version_info)
+                .await;
         let global = state.settings.read().global_game_settings.clone();
         let profile = state.clusters.resolve_settings(&global, &cluster).await?;
         state
@@ -202,7 +205,7 @@ async fn run_verify(
             .ok()
             .flatten()
             .map_or_else(
-                || crate::game::natives::default_java_arch(&version_info).to_string(),
+                || crate::game::natives::default_java_arch(&version_info, major).to_string(),
                 |rt| rt.os_arch,
             )
     };

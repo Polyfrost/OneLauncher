@@ -210,6 +210,7 @@ impl Component for PackageCard {
                                     .font_size(text_size(14.))
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
                                     .color(colors::fg_primary()),
                             )
                             .child(
@@ -228,6 +229,7 @@ impl Component for PackageCard {
                                             ))
                                             .font_size(text_size(10.))
                                             .max_lines(1)
+                                            .text_overflow(TextOverflow::Ellipsis)
                                             .color(colors::fg_primary().with_a(140)),
                                     )
                                     .child(Icon::new(self.item.provider).size(11.)),
@@ -338,6 +340,7 @@ impl Component for ListRow {
                                     .font_size(text_size(15.))
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
                                     .color(colors::fg_primary()),
                             )
                             .child(
@@ -348,6 +351,7 @@ impl Component for ListRow {
                                     ))
                                     .font_size(text_size(10.))
                                     .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
                                     .color(colors::fg_primary().with_a(140)),
                             )
                             .child(Icon::new(item.provider).size(12.)),

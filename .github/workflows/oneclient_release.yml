@@ -215,8 +215,7 @@ jobs:
         if: matrix.os_key == 'linux'
         env:
           CI: 'true'
-          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
-          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+      
         run: cargo packager --release --formats ${{ matrix.formats }} --verbose
 
       - name: Resolve packager output dir

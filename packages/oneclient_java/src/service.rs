@@ -239,36 +239,17 @@ impl JavaService {
             && !below_patch_floor(&runtime.version)
         {
             return Ok(self
-                .prefer_native(runtime.clone(), native_ok, progress)
+                .prefer_native(runtime.clone(), native_ok, search_system, progress)
                 .await);
         }
 
         let mut chosen = recorded;
-        if search_system {
-            let located = crate::locate::locate_java().await?;
-            self.register_located(&located).await?;
-            let usable: Vec<_> = located
-                .into_iter()
-                .filter(|(_, info)| !platform::wrong_arch_for_game(&info.os_arch, native_ok))
-                .collect();
-
-            // A located runtime displaces a recorded one by being a fixed build
-            // first, a native one second and a JDK third
-            if let Some((path, info)) = crate::locate::best_for_major(&usable, major)
-                && chosen.as_ref().is_none_or(|runtime| {
-                    (
-                        !below_patch_floor(&info.version),
-                        platform::runs_natively(&info.os_arch),
-                        info.is_jdk,
-                    ) > (
-                        !below_patch_floor(&runtime.version),
-                        platform::runs_natively(&runtime.os_arch),
-                        runtime.is_jdk,
-                    )
-                })
-            {
-                chosen = Some(self.persist(path, info).await?);
-            }
+        if search_system
+            && let Some(better) = self
+                .locate_better(major, native_ok, chosen.as_ref())
+                .await?
+        {
+            chosen = Some(better);
         }
 
         if let Some(runtime) = chosen {
@@ -286,7 +267,9 @@ impl JavaService {
                     ),
                 }
             }
-            return Ok(self.prefer_native(runtime, native_ok, progress).await);
+            return Ok(self
+                .prefer_native(runtime, native_ok, false, progress)
+                .await);
         }
 
         if auto_install {
@@ -368,22 +351,46 @@ impl JavaService {
         &self,
         runtime: JavaRuntime,
         native_ok: bool,
+        search_system: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaRuntime {
         if !native_ok || platform::runs_natively(&runtime.os_arch) {
             return runtime;
         }
-        self.install_native(runtime.major, progress)
+        self.install_native(&runtime, search_system, progress)
             .await
             .unwrap_or(runtime)
     }
 
-    async fn install_native(
+    async fn locate_better(
         &self,
         major: u32,
+        native_ok: bool,
+        current: Option<&JavaRuntime>,
+    ) -> JavaResult<Option<JavaRuntime>> {
+        let located = crate::locate::locate_java().await?;
+        self.register_located(&located).await?;
+        let usable: Vec<_> = located
+            .into_iter()
+            .filter(|(_, info)| !platform::wrong_arch_for_game(&info.os_arch, native_ok))
+            .collect();
+
+        match crate::locate::best_for_major(&usable, major) {
+            Some((path, info)) if current.is_none_or(|runtime| displaces(info, runtime)) => {
+                self.persist(path, info).await.map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn install_native(
+        &self,
+        current: &JavaRuntime,
+        search_system: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> Option<JavaRuntime> {
         static UNAVAILABLE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+        let major = current.major;
         // No vendor ships an ARM64 build that old for Windows
         let never_native = cfg!(windows) && major < 11;
         if never_native
@@ -391,6 +398,14 @@ impl JavaService {
             || UNAVAILABLE.lock().unwrap().contains(&major)
         {
             return None;
+        }
+
+        if search_system {
+            match self.locate_better(major, true, Some(current)).await {
+                Ok(Some(native)) => return Some(native),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(major, "could not scan for a native Java: {err}"),
+            }
         }
 
         match self
@@ -694,6 +709,20 @@ fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
     }
 }
 
+/// A located runtime displaces a recorded one by being a fixed build
+/// first, a native one second and a JDK third
+fn displaces(info: &JavaCheckInfo, runtime: &JavaRuntime) -> bool {
+    (
+        !below_patch_floor(&info.version),
+        platform::runs_natively(&info.os_arch),
+        info.is_jdk,
+    ) > (
+        !below_patch_floor(&runtime.version),
+        platform::runs_natively(&runtime.os_arch),
+        runtime.is_jdk,
+    )
+}
+
 fn pick_order(runtime: &JavaRuntime, preferred: &JavaVendor) -> (bool, bool, bool, bool, Vec<u32>) {
     (
         !below_patch_floor(&runtime.version),
@@ -839,6 +868,35 @@ mod tests {
         assert!(!below_patch_floor("25.0.12"));
         assert!(!below_patch_floor("21.0.1"));
         assert!(!below_patch_floor("26"));
+    }
+
+    #[test]
+    fn only_a_fixed_native_build_displaces_a_fixed_emulated_jdk() {
+        let native = HostTarget::native().arch;
+        let other = match native {
+            HostArch::X86_64 => HostArch::Aarch64,
+            _ => HostArch::X86_64,
+        };
+        let recorded = JavaRuntime {
+            absolute_path: "/emulated/bin/java".into(),
+            major: 25,
+            version: "25.0.5".into(),
+            vendor: JavaVendor::Zulu,
+            os_arch: other.os_arch().into(),
+            is_jdk: true,
+            probe_version: PROBE_VERSION,
+        };
+        let located = |version: &str, arch: HostArch, is_jdk| JavaCheckInfo {
+            version: version.into(),
+            vendor: "Azul Systems, Inc.".into(),
+            os_arch: arch.os_arch().into(),
+            is_jdk,
+        };
+
+        assert!(displaces(&located("25.0.5", native, true), &recorded));
+        assert!(displaces(&located("25.0.5", native, false), &recorded));
+        assert!(!displaces(&located("25.0.4", native, true), &recorded));
+        assert!(!displaces(&located("25.0.6", other, true), &recorded));
     }
 
     #[test]

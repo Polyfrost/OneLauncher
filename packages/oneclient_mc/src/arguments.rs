@@ -58,7 +58,14 @@ pub fn java_arguments(
         parsed.push(classpaths.to_string());
     }
 
-    let custom = split_custom_args(&custom_args);
+    let mut custom = split_custom_args(&custom_args);
+    custom.retain(|arg| {
+        let supported = flag_supported(arg, java_major);
+        if !supported {
+            tracing::warn!(arg = %arg, java_major, "dropping a JVM argument this Java does not recognise");
+        }
+        supported
+    });
 
     parsed.extend(performance_flags(
         java_major,
@@ -148,6 +155,22 @@ fn is_collector_flag(arg: &str) -> bool {
     ];
 
     arg.starts_with("-XX:") && COLLECTORS.iter().any(|name| arg.contains(name))
+}
+
+const FLAG_MIN_JAVA: [(&str, u32); 2] = [("UseCompactObjectHeaders", 24), ("ZGenerational", 21)];
+
+fn flag_supported(arg: &str, java_major: u32) -> bool {
+    let Some(flag) = arg.strip_prefix("-XX:") else {
+        return true;
+    };
+    let name = flag
+        .trim_start_matches(['+', '-'])
+        .split('=')
+        .next()
+        .unwrap_or_default();
+    FLAG_MIN_JAVA
+        .iter()
+        .all(|&(gated, min)| name != gated || java_major >= min)
 }
 
 fn is_64_bit(java_arch: &str) -> bool {
@@ -629,8 +652,9 @@ where
 mod tests {
     use super::{
         HashMap, Library, Path, SidedDataEntry, ZGC_MIN_HEAP_MB, append_profile_game_arguments,
-        classpaths, drop_repeated_arguments, get_library, is_collector_flag, java_arguments,
-        minecraft_arguments, performance_flags, processor_arguments, split_custom_args,
+        classpaths, drop_repeated_arguments, flag_supported, get_library, is_collector_flag,
+        java_arguments, minecraft_arguments, performance_flags, processor_arguments,
+        split_custom_args,
     };
     use oneclient_common::Resolution;
 
@@ -1120,6 +1144,44 @@ mod tests {
             .expect("a jar that was never downloaded must not fail the launch");
         assert!(!cp.contains("lwjgl-platform"));
         assert!(cp.contains("fabric-loader") && cp.contains("lwjgl-2.9.4"));
+    }
+
+    #[test]
+    fn custom_flags_newer_than_the_java_are_dropped() {
+        assert!(!flag_supported("-XX:+UseCompactObjectHeaders", 21));
+        assert!(!flag_supported("-XX:-UseCompactObjectHeaders", 23));
+        assert!(flag_supported("-XX:+UseCompactObjectHeaders", 24));
+        assert!(!flag_supported("-XX:+ZGenerational", 17));
+        assert!(flag_supported("-XX:+ZGenerational", 21));
+        assert!(flag_supported("-XX:+UnlockExperimentalVMOptions", 8));
+        assert!(flag_supported("-Dfoo=UseCompactObjectHeaders", 8));
+
+        let natives = std::env::temp_dir();
+        let custom = "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:+UnlockExperimentalVMOptions -XX:MaxGCPauseMillis=50 -XX:+ExplicitGCInvokesConcurrent -XX:+UseCompactObjectHeaders";
+        let args = |major| {
+            java_arguments(
+                None,
+                &natives,
+                &natives,
+                "/libs/client.jar",
+                "1.21.11",
+                4096,
+                custom.to_string(),
+                "amd64",
+                major,
+            )
+            .unwrap()
+        };
+
+        let j21 = args(21);
+        assert!(!j21.contains(&"-XX:+UseCompactObjectHeaders".to_string()));
+        for kept in split_custom_args(custom)
+            .iter()
+            .filter(|a| *a != "-XX:+UseCompactObjectHeaders")
+        {
+            assert!(j21.contains(kept), "{kept} was dropped on Java 21");
+        }
+        assert!(args(25).contains(&"-XX:+UseCompactObjectHeaders".to_string()));
     }
 
     #[test]

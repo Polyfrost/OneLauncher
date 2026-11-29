@@ -12,6 +12,18 @@ const IDLE_POLL: Duration = Duration::from_secs(3600);
 
 const LARGE_IMAGE: &str = "onelauncher_logo_512";
 
+/// The texts the presence renders. The worker lives on its own thread without
+/// access to the launcher's locale, so the app pushes a fresh copy whenever
+/// the language changes; the defaults keep the pre-app phase and the example
+/// in English
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RpcStrings {
+    pub idle_details: String,
+    pub playing_details: String,
+    pub idle_state: String,
+    pub website_button: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Presence {
     #[default]
@@ -22,27 +34,9 @@ pub enum Presence {
     },
 }
 
-impl Presence {
-    fn details(&self) -> &'static str {
-        match self {
-            Self::Idle => "Idle",
-            Self::Playing { .. } => "Playing Minecraft",
-        }
-    }
-
-    fn state(&self) -> String {
-        match self {
-            Self::Idle => "In the launcher".to_owned(),
-            Self::Playing {
-                cluster,
-                mc_version,
-            } => format!("{cluster} ({mc_version})"),
-        }
-    }
-}
-
 enum Command {
     SetPresence(Presence),
+    SetStrings(RpcStrings),
     SetEnabled(bool),
     Shutdown,
 }
@@ -68,6 +62,10 @@ impl DiscordRpc {
         self.send(Command::SetPresence(presence));
     }
 
+    pub fn set_strings(&self, strings: RpcStrings) {
+        self.send(Command::SetStrings(strings));
+    }
+
     pub fn set_enabled(&self, enabled: bool) {
         self.send(Command::SetEnabled(enabled));
     }
@@ -89,6 +87,7 @@ struct Worker {
     connected: bool,
     ever_connected: bool,
     presence: Presence,
+    strings: RpcStrings,
     presence_since: i64,
     next_attempt: Instant,
 }
@@ -101,6 +100,7 @@ impl Worker {
             connected: false,
             ever_connected: false,
             presence: Presence::Idle,
+            strings: RpcStrings::default(),
             presence_since: chrono::Utc::now().timestamp(),
             next_attempt: Instant::now(),
         }
@@ -112,6 +112,7 @@ impl Worker {
         loop {
             match rx.recv_timeout(self.poll_interval()) {
                 Ok(Command::SetPresence(presence)) => self.set_presence(presence),
+                Ok(Command::SetStrings(strings)) => self.set_strings(strings),
                 Ok(Command::SetEnabled(enabled)) => self.set_enabled(enabled),
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => self.publish(),
@@ -141,6 +142,17 @@ impl Worker {
         self.publish();
     }
 
+    fn set_strings(&mut self, strings: RpcStrings) {
+        if self.strings == strings {
+            return;
+        }
+
+        self.strings = strings;
+        // The idle presence was rendered in the previous language; republish so
+        // it switches even though nothing about the presence itself changed
+        self.publish();
+    }
+
     fn set_enabled(&mut self, enabled: bool) {
         if self.enabled == enabled {
             return;
@@ -161,9 +173,20 @@ impl Worker {
             return;
         }
 
-        let state = self.presence.state();
+        let details = match &self.presence {
+            Presence::Idle => self.strings.idle_details.as_str(),
+            Presence::Playing { .. } => self.strings.playing_details.as_str(),
+        };
+        let state = match &self.presence {
+            Presence::Idle => self.strings.idle_state.clone(),
+            Presence::Playing {
+                cluster,
+                mc_version,
+            } => format!("{cluster} ({mc_version})"),
+        };
+
         let activity = Activity::new()
-            .details(self.presence.details())
+            .details(details)
             .state(&state)
             .timestamps(Timestamps::new().start(self.presence_since))
             .assets(
@@ -171,7 +194,10 @@ impl Worker {
                     .large_image(LARGE_IMAGE)
                     .large_text("OneClient"),
             )
-            .buttons(vec![Button::new("Website", "https://polyfrost.org/")]);
+            .buttons(vec![Button::new(
+                self.strings.website_button.as_str(),
+                "https://polyfrost.org/",
+            )]);
 
         if let Err(err) = self.client.set_activity(activity) {
             tracing::warn!("Discord RPC set_activity failed: {err}");

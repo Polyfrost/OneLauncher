@@ -2535,8 +2535,6 @@ async fn stale_launcher_content(
         .ok()
         .flatten()?;
 
-    // A relink to a missing cache file would leave nothing to materialize and the
-    // cleanup would then delete the dropped copy; importing it refills the cache
     let cached = artifact_absolute_path(&row.path).ok()?;
     cache_intact(&cached, &row.hash, row.size_bytes)
         .await

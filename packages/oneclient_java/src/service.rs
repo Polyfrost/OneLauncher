@@ -113,17 +113,17 @@ impl JavaService {
         #[cfg(unix)]
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
-        if runtime.probe_version == PROBE_VERSION {
-            if Path::new(&runtime.absolute_path).is_file() {
-                return Ok(Some(runtime));
-            }
-
+        if !Path::new(&runtime.absolute_path).is_file() {
             tracing::warn!(
                 path = %runtime.absolute_path,
                 "forgetting recorded Java runtime: the executable is gone"
             );
             self.store.delete_by_path(&runtime.absolute_path).await?;
             return Ok(None);
+        }
+
+        if runtime.probe_version == PROBE_VERSION {
+            return Ok(Some(runtime));
         }
 
         match checker::check_java_runtime(runtime.absolute_path.clone()).await {
@@ -506,8 +506,14 @@ impl JavaService {
 
         match self.events.ask(prompt).await? {
             Some(chosen) if chosen.value => {
-                self.prepare(LEGACY_MACOS_MAX_MAJOR, native_ok, search_system, false, None)
-                    .await
+                self.prepare(
+                    LEGACY_MACOS_MAX_MAJOR,
+                    native_ok,
+                    search_system,
+                    false,
+                    None,
+                )
+                .await
             }
             Some(_) => Ok(runtime),
             None => Err(JavaError::Cancelled),
@@ -750,6 +756,29 @@ pub(crate) fn parse_major_version(version: &str) -> Result<u32, JavaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stale_probe_with_a_missing_executable_is_forgotten() {
+        let store = crate::store::MemoryJavaStore::new();
+        let runtime = JavaRuntime {
+            absolute_path: "/oneclient/missing/bin/java".into(),
+            major: 25,
+            version: "25.0.5".into(),
+            vendor: JavaVendor::Zulu,
+            os_arch: "aarch64".into(),
+            is_jdk: true,
+            probe_version: PROBE_VERSION - 1,
+        };
+        store.upsert(&runtime).await.unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, events);
+
+        assert!(service.revalidate(runtime).await.unwrap().is_none());
+        assert!(store.list().await.unwrap().is_empty());
+    }
 
     #[test]
     fn legacy_versions_take_the_second_component() {

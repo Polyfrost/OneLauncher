@@ -21,10 +21,17 @@ fi
 
 # The updater bundle isn't always arch-tagged by cargo-packager, so the two
 # macOS legs would collide on the release. Rename the updater artifact + its .sig
-# to an arch-unique name before upload, and point the manifest at that name.
+# (if present) to an arch-unique name before upload, and point the manifest at that name.
 unique="OneClient_${VERSION}_${OS_KEY}_${ARCH}.${ext}"
 cp "$updater_file" "$OUT_DIR/$unique"
-cp "$updater_file.sig" "$OUT_DIR/$unique.sig"
+
+sig_content=""
+if [ -f "$updater_file.sig" ]; then
+  cp "$updater_file.sig" "$OUT_DIR/$unique.sig"
+  sig_content="$(cat "$updater_file.sig")"
+else
+  echo "::warning::No signature file found at $updater_file.sig; uploading unsigned artifact"
+fi
 
 # cargo-packager names the .deb after the binary (oneclient_app_<ver>_amd64.deb).
 # Rename it to the same OneClient_<ver>_<os>_<arch> scheme as the other assets so
@@ -46,7 +53,7 @@ if [ -e "${rpm_matches[0]:-}" ]; then
 fi
 
 # Upload human-facing installers (dmg/renamed deb/renamed rpm/AppImage/signed exe) +
-# the renamed updater bundle and its .sig. Skip the un-renamed updater bundle to avoid clashes.
+# the renamed updater bundle and its .sig (if it exists). Skip the un-renamed updater bundle to avoid clashes.
 for f in "$OUT_DIR"/*.dmg ${deb_unique:+"$OUT_DIR/$deb_unique"} ${rpm_unique:+"$OUT_DIR/$rpm_unique"} "$OUT_DIR"/*.AppImage "$OUT_DIR"/*-setup.exe "$OUT_DIR/$unique" "$OUT_DIR/$unique.sig"; do
   [ -e "$f" ] || continue
   gh release upload "$TAG" "$f" --clobber
@@ -58,7 +65,7 @@ case "$OS_KEY" in
   darwin) KEYS="darwin-${ARCH} macos-${ARCH}" ;;
   *)      KEYS="${OS_KEY}-${ARCH}" ;;
 esac
-SIG="$(cat "$updater_file.sig")" \
+SIG="$sig_content" \
 URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${base}" \
 FMT="$fmt" \
 KEYS="$KEYS" \

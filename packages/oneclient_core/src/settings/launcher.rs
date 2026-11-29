@@ -64,6 +64,10 @@ pub struct LauncherSettings {
     pub max_concurrent_requests: usize,
     pub global_game_settings: GameSettingsProfile,
     pub allow_parallel_running_clusters: bool,
+    /// Dropping files on the window installs them straight away with the
+    /// inferred types instead of opening the confirmation dialog; the dialog's
+    /// "don't ask again" and the launcher settings row both set this
+    pub skip_file_drop_prompt: bool,
     pub launch_behaviour: LaunchBehaviour,
     pub open_game_log_on_launch: bool,
     pub run_in_background: bool,
@@ -141,6 +145,7 @@ impl Default for LauncherSettings {
             max_concurrent_requests: 25,
             global_game_settings: GameSettingsProfile::default_global_profile(),
             allow_parallel_running_clusters: true,
+            skip_file_drop_prompt: false,
             launch_behaviour: LaunchBehaviour::default(),
             open_game_log_on_launch: true,
             // Mac apps stay in the Dock when their window closes

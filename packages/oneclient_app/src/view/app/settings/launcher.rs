@@ -69,6 +69,11 @@ impl Component for SettingsLauncher {
             move || v
         });
 
+        let skip_drop_prompt = use_state({
+            let v = settings.skip_file_drop_prompt;
+            move || v
+        });
+
         let mut first = use_state(|| true);
         use_side_effect(move || {
             let discord = *discord_rpc.read();
@@ -79,6 +84,7 @@ impl Component for SettingsLauncher {
             let behaviour = *launch_behaviour.read();
             let game_log = *open_game_log.read();
             let auto_update = *auto_update.read();
+            let skip_drop_prompt = *skip_drop_prompt.read();
             if *first.peek() {
                 first.set(false);
                 return;
@@ -92,6 +98,7 @@ impl Component for SettingsLauncher {
                 next.launch_behaviour = behaviour;
                 next.open_game_log_on_launch = game_log;
                 next.auto_update = auto_update;
+                next.skip_file_drop_prompt = skip_drop_prompt;
             });
         });
 
@@ -172,6 +179,16 @@ impl Component for SettingsLauncher {
                     toggle(open_game_log),
                     open_game_log,
                     defaults.open_game_log_on_launch,
+                ),
+            ))
+            .child(settings_row(
+                IconType::FilePlus02,
+                t("oneclient.settings.launcher.dropped_files.title"),
+                t("oneclient.settings.launcher.dropped_files.description"),
+                resettable(
+                    toggle(skip_drop_prompt),
+                    skip_drop_prompt,
+                    defaults.skip_file_drop_prompt,
                 ),
             ))
             .child(settings_row(

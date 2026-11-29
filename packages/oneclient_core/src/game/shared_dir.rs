@@ -321,16 +321,11 @@ pub async fn materialize_content(
             link_desired(&cluster_dir, &mods, copy_mod_files, &mut failed_copies).await;
         mods_copied(&failed_copies)?;
         mod_entries.extend(held_mods);
-        let spared = if isolated {
-            failed_imports
-        } else {
-            HashSet::new()
-        };
         drop_unmaterialized(
             &cluster_dir.join(ContentType::Mod.folder_name()),
             ContentType::Mod,
             &mod_entries,
-            &spared,
+            &failed_imports,
         )
         .await;
         manifest::save(
@@ -2443,16 +2438,20 @@ async fn adopt_file(
     if discard_stale
         && content_type == ContentType::Mod
         && !cluster.is_isolated()
-        && is_stale_launcher_content(services, path).await
+        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && let Some(row) = stale_launcher_content(services, cluster, path).await
     {
-        tracing::debug!(
-            file = %path.display(),
-            "discarding stale launcher content; the cache still holds it"
-        );
-        if let Err(err) = polyio::remove_file(path).await {
-            tracing::warn!(file = %path.display(), error = %err, "failed to discard stale content");
+        match PackageStore::link_by_hash(&row.hash, cluster.id, Some(name), &services.content())
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(file = name, "relinked a dropped copy of cached content");
+                return Some(Ok(row));
+            }
+            Err(err) => {
+                tracing::warn!(file = name, error = %err, "failed to relink cached content; importing it");
+            }
         }
-        return None;
     }
 
     let imported =
@@ -2494,6 +2493,10 @@ async fn discard_adopted_original(
         }
     }
 
+    tracing::info!(
+        file = name,
+        "clearing the original of content now held in the cache"
+    );
     if let Err(err) = polyio::remove_file(path).await {
         tracing::warn!(file = name, error = %err, "failed to clear the adopted original");
     }
@@ -2514,15 +2517,23 @@ async fn matches_disabled_link(
     }
 }
 
-async fn is_stale_launcher_content(services: &LauncherServices, path: &Path) -> bool {
-    let Ok(hash) = polyio::sha1_file(path).await else {
-        return false;
-    };
-    let hash = polyio::normalize_hash(&hash);
-
-    artifact_dao::is_launcher_owned(&services.db, &hash)
+async fn stale_launcher_content(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    path: &Path,
+) -> Option<oneclient_db::models::ArtifactRow> {
+    let hash = polyio::normalize_hash(&polyio::sha1_file(path).await.ok()?);
+    if !artifact_dao::is_launcher_owned(&services.db, &hash, cluster.id)
         .await
         .unwrap_or(false)
+    {
+        return None;
+    }
+
+    artifact_dao::get_artifact_by_hash(&services.db, &hash)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn has_content_extension(content_type: ContentType, name: &str) -> bool {

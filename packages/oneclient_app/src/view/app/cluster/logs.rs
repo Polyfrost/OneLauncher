@@ -132,8 +132,6 @@ impl Component for ClusterLogs {
         let mut selected = use_state(PathBuf::new);
         let search_id = use_a11y();
         let open_game_output = use_hook(try_consume_root_context::<OpenGameOutput>);
-        let dispatch = use_dispatch();
-        let mut dumping = use_state(|| false);
         let running = use_game_snapshot().is_running(cluster_id);
         let current_cluster = use_reactive(&cluster_id);
 
@@ -207,47 +205,21 @@ impl Component for ClusterLogs {
         let upload_path = selected_info.as_ref().map(|info| info.path.clone());
 
         let dump_button = running.then(|| {
-            Button::new()
-                .secondary()
-                .enabled(!dumping())
-                .tooltip(t("oneclient.cluster.logs.thread_dump.tooltip"))
-                .on_press(move |_| {
-                    let dispatch = dispatch.clone();
-                    dumping.set(true);
-                    spawn(async move {
-                        let result = off_ui(async move {
-                            let state = crate::launcher::state()?;
-                            let path =
-                                oneclient_core::game::thread_dump(&state, cluster_id).await?;
-                            let too_long = oneclient_core::log_exceeds_upload_limit(&path)
-                                .await
-                                .unwrap_or_default();
-                            Ok::<_, oneclient_core::LauncherError>((path, too_long))
-                        })
-                        .await;
-                        dumping.set(false);
-                        match result {
-                            Ok(_) if *current_cluster.peek() != cluster_id => {}
-                            Ok((path, too_long)) => {
-                                invalidate_logs_queries().await;
-                                category.set(Category::Logs);
-                                selected.set(path);
-                                confirm.set(Some(if too_long {
-                                    Confirm::UploadTooLong
-                                } else {
-                                    Confirm::Upload
-                                }));
-                            }
-                            Err(err) => dispatch
-                                .notify(t("oneclient.cluster.logs.thread_dump.failed"))
-                                .body(err.to_string())
-                                .error()
-                                .send(),
+            ThreadDumpButton::new(cluster_id)
+                .on_dump(EventHandler::from(
+                    move |(path, too_long): (PathBuf, bool)| {
+                        if *current_cluster.peek() != cluster_id {
+                            return;
                         }
-                    });
-                })
-                .child(Icon::new(IconType::Terminal).size(15.))
-                .text(t("oneclient.cluster.logs.thread_dump"))
+                        category.set(Category::Logs);
+                        selected.set(path);
+                        confirm.set(Some(if too_long {
+                            Confirm::UploadTooLong
+                        } else {
+                            Confirm::Upload
+                        }));
+                    },
+                ))
                 .into_element()
         });
 
@@ -293,6 +265,7 @@ impl Component for ClusterLogs {
                         has_log,
                         upload_path,
                         search_id,
+                        None,
                     )),
             ));
 
@@ -398,6 +371,77 @@ fn top_bar(
         .into_element()
 }
 
+/// Takes a thread dump of the running game and hands the file to the caller.
+/// Lives on the logs page's top bar and in the live log's viewer controls.
+#[derive(PartialEq)]
+pub(crate) struct ThreadDumpButton {
+    cluster_id: i64,
+    on_dump: Option<EventHandler<(PathBuf, bool)>>,
+}
+
+impl ThreadDumpButton {
+    pub fn new(cluster_id: i64) -> Self {
+        Self {
+            cluster_id,
+            on_dump: None,
+        }
+    }
+
+    /// Called with the dump file and whether it sits above the upload limit
+    pub fn on_dump(mut self, handler: EventHandler<(PathBuf, bool)>) -> Self {
+        self.on_dump = Some(handler);
+        self
+    }
+}
+
+impl Component for ThreadDumpButton {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let on_dump = self.on_dump.clone();
+        let dispatch = use_dispatch();
+        let mut dumping = use_state(|| false);
+
+        Button::new()
+            .secondary()
+            .enabled(!dumping())
+            .tooltip(t("oneclient.cluster.logs.thread_dump.tooltip"))
+            .on_press(move |_| {
+                let dispatch = dispatch.clone();
+                let on_dump = on_dump.clone();
+                dumping.set(true);
+                spawn(async move {
+                    let result = off_ui(async move {
+                        let state = crate::launcher::state()?;
+                        let path =
+                            oneclient_core::game::thread_dump(&state, cluster_id).await?;
+                        let too_long = oneclient_core::log_exceeds_upload_limit(&path)
+                            .await
+                            .unwrap_or_default();
+                        Ok::<_, oneclient_core::LauncherError>((path, too_long))
+                    })
+                    .await;
+                    dumping.set(false);
+                    match result {
+                        Ok((path, too_long)) => {
+                            invalidate_logs_queries().await;
+                            if let Some(on_dump) = on_dump.as_ref() {
+                                on_dump.call((path, too_long));
+                            }
+                        }
+                        Err(err) => dispatch
+                            .notify(t("oneclient.cluster.logs.thread_dump.failed"))
+                            .body(err.to_string())
+                            .error()
+                            .send(),
+                    }
+                });
+            })
+            .child(Icon::new(IconType::Terminal).size(15.))
+            .text(t("oneclient.cluster.logs.thread_dump"))
+            .into_element()
+    }
+}
+
 pub fn viewer_header(
     search: State<String>,
     level: State<LevelFilter>,
@@ -405,6 +449,7 @@ pub fn viewer_header(
     has_log: bool,
     upload_path: Option<PathBuf>,
     search_id: AccessibilityId,
+    dump: Option<Element>,
 ) -> impl IntoElement {
     rect()
         .vertical()
@@ -420,6 +465,7 @@ pub fn viewer_header(
                     has_log,
                     upload_path,
                     search_id,
+                    dump,
                 )),
         )
         .child(
@@ -438,6 +484,7 @@ pub fn viewer_controls(
     has_log: bool,
     upload_path: Option<PathBuf>,
     search_id: AccessibilityId,
+    dump: Option<Element>,
 ) -> impl IntoElement {
     let on_key_down = move |e: Event<KeyboardEventData>| {
         let find = matches!(&e.key, Key::Character(c) if c.as_str().eq_ignore_ascii_case("f"))
@@ -490,6 +537,7 @@ pub fn viewer_controls(
                 )
                 .into_element(),
         )
+        .maybe_child(dump)
         .child(UploadToMclogs::new(upload_path, confirm))
         .into_element()
 }

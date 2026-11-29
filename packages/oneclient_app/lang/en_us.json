@@ -741,6 +741,7 @@
   "oneclient.cluster.logs.size": "%s on disk",
   "oneclient.cluster.logs.thread_dump": "Thread dump",
   "oneclient.cluster.logs.thread_dump.failed": "Couldn't take a thread dump",
+  "oneclient.cluster.logs.thread_dump.saved": "Thread dump written to the cluster's logs",
   "oneclient.cluster.logs.thread_dump.tooltip": "Capture what every game thread is doing, useful when the game is frozen",
   "oneclient.cluster.logs.upload.body": "This log will be uploaded to mclo.gs and hosted publicly. Anyone with the link can read it. Don't upload logs containing sensitive information.",
   "oneclient.cluster.logs.upload.confirm": "Upload",

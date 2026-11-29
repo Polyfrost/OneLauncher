@@ -116,8 +116,9 @@ downloadable and build numbers never repeat. A commit message starting with `[sk
 to the next push, and a `Release-Title:` trailer (or the workflow's `title` input) names the release.
 
 The upstream-only distribution workflows (SignPath signing, Apple notarization, AUR / COPR / Flatpak / changelog
-publishing, Crowdin, the Nix updater) need Polyfrost's infrastructure secrets and are not carried on this fork;
-the unsigned release workflow above replaces `oneclient_release.yml`.
+publishing, Crowdin, the Nix updater) are carried unchanged from Polyfrost, but their jobs skip outside
+`Polyfrost/OneLauncher` because they need Polyfrost's infrastructure secrets; the unsigned release workflow above
+takes their place for builds from this fork.
 
 ## Code signing
 

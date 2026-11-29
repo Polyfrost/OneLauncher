@@ -109,6 +109,7 @@ pub enum IconType {
     Check,
     ChevronDown,
     ChevronRight,
+    ChevronsDown,
     ChevronsLeft,
     ChevronsRight,
     ClipboardCheck,

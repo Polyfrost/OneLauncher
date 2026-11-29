@@ -212,6 +212,10 @@ jobs:
       - name: Build release binary
         shell: bash
         run: |
+          if [ "${{ matrix.platform }}" = windows-11-arm ]; then
+            subst T: "$(cygpath -w "$GITHUB_WORKSPACE")"
+            export CARGO_TARGET_DIR=T:/target
+          fi
           if [ -n "${{ matrix.target }}" ]; then
             cargo build --release --bin oneclient_app --target ${{ matrix.target }}
           else

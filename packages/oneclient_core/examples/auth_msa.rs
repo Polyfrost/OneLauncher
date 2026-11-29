@@ -1,5 +1,6 @@
 use std::process::Command;
 
+use oneclient_auth::LoginPageCopy;
 use oneclient_core::{LauncherResult, dev, logger};
 
 #[tokio::main]
@@ -7,7 +8,8 @@ async fn main() -> LauncherResult<()> {
     logger::init_debug()?;
     let state = dev::initialize().await?;
 
-    let session = state.auth.begin_microsoft_login().await?;
+    // The example has no UI, so the sign-in pages keep their English default copy
+    let session = state.auth.begin_microsoft_login(LoginPageCopy::default()).await?;
 
     println!("Sign in with EITHER method:\n");
     println!("  Browser: opening {}", session.browser.auth_url);

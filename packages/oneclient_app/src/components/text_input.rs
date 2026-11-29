@@ -23,6 +23,16 @@ fn text_input(value: impl Into<WritableSetter<String>>) -> Input {
         .placeholder_color(colors::fg_secondary())
 }
 
+/// Freya draws the caret over the start of the placeholder, so without a leading space it covers
+/// part of the first letter
+fn clear_of_caret(placeholder: &str) -> String {
+    if placeholder.is_empty() {
+        String::new()
+    } else {
+        format!(" {placeholder}")
+    }
+}
+
 pub fn validate_number(validator: InputValidator) {
     let text = validator.text();
 
@@ -82,7 +92,7 @@ impl TextInput {
     }
 
     pub fn placeholder(mut self, placeholder: impl Into<std::borrow::Cow<'static, str>>) -> Self {
-        self.input = self.input.placeholder(placeholder);
+        self.input = self.input.placeholder(clear_of_caret(&placeholder.into()));
         self
     }
 

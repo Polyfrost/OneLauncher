@@ -492,6 +492,14 @@ impl WardrobeData {
         cosmetics
     }
 
+    /// The picked variants' bundles, by the slot each is worn in
+    pub fn pick_bundles(&self, group: &CosmeticGroup) -> Vec<(BodySlot, BundleKeys)> {
+        self.resolved_pick(group)
+            .into_iter()
+            .filter_map(|(slot, id)| Some((slot, self.bundle_keys(self.variant(id)?.1)?)))
+            .collect()
+    }
+
     /// The variant's bundle in the colors the player gave it
     pub fn bundle_keys(&self, variant: &CosmeticVariant) -> Option<BundleKeys> {
         let colors = self.colors.as_ref();
@@ -565,18 +573,46 @@ pub(super) fn is_new(created_at: &str) -> bool {
     })
 }
 
+/// A pet by itself, since the game doesn't attach it to the player
+pub(super) fn pet_thumbnail(
+    data: &WardrobeData,
+    cosmetics: Vec<(BodySlot, BundleKeys)>,
+    interactive: bool,
+) -> Element {
+    LookThumb {
+        uuid: data.uuid.clone(),
+        skin: None,
+        cape: None,
+        cosmetics,
+        emote: None,
+        particle_color: None,
+        yaw: FRONT_YAW,
+        zoom: 1.0,
+        interactive,
+        solo: true,
+    }
+    .into_element()
+}
+
 pub(super) fn shop_thumbnail(
     data: &WardrobeData,
     item: &StoreItem,
     variant: &StoreVariant,
     interactive: bool,
 ) -> Element {
+    if item.kind == CosmeticType::Pet
+        && let Some(asset) = variant.asset_id.or(item.asset_id)
+    {
+        let pet = (BodySlot::Pet, BundleKeys::new(api::asset_url(asset)));
+        return pet_thumbnail(data, vec![pet], interactive);
+    }
     // Cards show the generated cover; only the big preview renders the cape on the player
     if interactive
         && item.kind == CosmeticType::Cape
         && let Some(asset) = variant.asset_id.or(item.asset_id)
     {
         return LookThumb {
+            solo: false,
             uuid: data.uuid.clone(),
             skin: None,
             cape: Some(CapeSource::Plus(BundleKeys::new(api::asset_url(asset)))),
@@ -597,6 +633,7 @@ pub(super) fn shop_thumbnail(
             .default_slot()
             .map(|slot| (slot, BundleKeys::new(url.clone())));
         return LookThumb {
+            solo: false,
             uuid: data.uuid.clone(),
             skin: None,
             cape: data.current_cape(),
@@ -2313,6 +2350,7 @@ fn mojang_card(ctx: &GridCtx, cape: &MojangCape) -> Element {
         selected: ctx.selected() == Some(picked.clone()),
         badge: None,
         thumbnail: LookThumb {
+            solo: false,
             uuid: data.uuid.clone(),
             skin: None,
             cape: Some(CapeSource::Mojang(cape.url.clone())),
@@ -2367,10 +2405,15 @@ fn owned_card(ctx: &GridCtx, group: &CosmeticGroup) -> Element {
     };
     let on_equip = ctx.equip(toggle);
 
-    let thumbnail = CoverThumb {
-        url: variant.and_then(|variant| data.variant_cover(variant)),
-    }
-    .into_element();
+    let pet = group.kind == CosmeticType::Pet;
+    let thumbnail = if pet {
+        pet_thumbnail(data, data.pick_bundles(group), false)
+    } else {
+        CoverThumb {
+            url: variant.and_then(|variant| data.variant_cover(variant)),
+        }
+        .into_element()
+    };
 
     // Swatch ids are indexes into the chip list, since a Both chip has no single variant id
     let options = variant_options(group);
@@ -2411,7 +2454,9 @@ fn owned_card(ctx: &GridCtx, group: &CosmeticGroup) -> Element {
         selected: ctx.selected() == Some(picked.clone()),
         badge: None,
         thumbnail,
-        preview: variant.and_then(|variant| data.preview_for_variant(variant.id)),
+        preview: variant
+            .filter(|_| !pet)
+            .and_then(|variant| data.preview_for_variant(variant.id)),
         menu: vec![
             {
                 let preview = ctx.select(picked.clone());
@@ -2560,7 +2605,8 @@ fn shop_card(ctx: &GridCtx, item: &StoreItem) -> Element {
         preview: variant
             .preview_url
             .clone()
-            .or_else(|| item.preview_url.clone()),
+            .or_else(|| item.preview_url.clone())
+            .filter(|_| item.kind != CosmeticType::Pet),
         menu: vec![
             {
                 let preview = preview.clone();
@@ -2666,6 +2712,24 @@ fn bundle_card(ctx: &GridCtx, bundle: &BundleInfo) -> Element {
 fn emote_card(ctx: &GridCtx, emote: &EmoteInfo) -> Element {
     let data = ctx.data;
     let picked = Selection::Emote(emote.id);
+    let cover = data.cover_for_variant(emote.id);
+    // Only the store knows an emote's cover, and it doesn't list every emote
+    let thumbnail = match &emote.url {
+        Some(url) if cover.is_none() => LookThumb {
+            uuid: data.uuid.clone(),
+            skin: None,
+            cape: None,
+            cosmetics: Vec::new(),
+            emote: Some(url.clone()),
+            particle_color: None,
+            yaw: FRONT_YAW,
+            zoom: 1.0,
+            interactive: false,
+            solo: false,
+        }
+        .into_element(),
+        _ => CoverThumb { url: cover }.into_element(),
+    };
 
     WardrobeCard {
         name: emote.name.clone(),
@@ -2676,10 +2740,7 @@ fn emote_card(ctx: &GridCtx, emote: &EmoteInfo) -> Element {
         action_enabled: false,
         selected: ctx.selected() == Some(picked.clone()),
         badge: None,
-        thumbnail: CoverThumb {
-            url: data.cover_for_variant(emote.id),
-        }
-        .into_element(),
+        thumbnail,
         preview: data.preview_for_variant(emote.id),
         menu: vec![{
             let preview = ctx.select(picked.clone());
@@ -2806,6 +2867,7 @@ fn outfit_card(ctx: &GridCtx, outfit: &OutfitInfo) -> Element {
         selected: ctx.selected() == Some(Selection::Outfit(id)),
         badge: outfit.favorite.then(Badge::favorite),
         thumbnail: LookThumb {
+            solo: false,
             uuid: data.uuid.clone(),
             cosmetics: data.look_cosmetics(&outfit.equipped, Vec::new()),
             emote: None,
@@ -2990,6 +3052,7 @@ fn skin_card(ctx: &GridCtx, skin: &SkinInfo) -> Element {
         selected: ctx.selected() == Some(Selection::Skin(id)),
         badge: skin.favorite.then(Badge::favorite),
         thumbnail: LookThumb {
+            solo: false,
             uuid: data.uuid.clone(),
             skin: Some((skin.url.clone(), slim)),
             cape: None,

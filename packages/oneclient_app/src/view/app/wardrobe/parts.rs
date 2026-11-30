@@ -1001,6 +1001,8 @@ pub(super) struct LookThumb {
     pub yaw: f32,
     pub zoom: f32,
     pub interactive: bool,
+    /// Only the cosmetics, without the player
+    pub solo: bool,
 }
 
 const COSMETIC_SLOTS: [BodySlot; 14] = [
@@ -1088,6 +1090,7 @@ impl Component for LookThumb {
             .yaw(self.yaw)
             .zoom(self.zoom)
             .draggable(self.interactive)
+            .solo(self.solo)
             .focus_y(if self.zoom > 1.2 { 1.5 } else { 0. })
             .width(Size::fill())
             .height(Size::fill())

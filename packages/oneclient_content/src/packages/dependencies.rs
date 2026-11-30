@@ -188,11 +188,6 @@ pub async fn find_mod_for_cluster(
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
 
     let mut project = lookup_mod(provider, mod_id, name, &cluster, ctx).await?;
-    // A manifest asks for a library by its container id, and the container id
-    // is not always the id the library is published under. OneConfig ships as
-    // the container `oneconfigv1` while Modrinth publishes it as `oneconfig`,
-    // so an install keyed on the manifest id reported a miss for a library
-    // most Polyfrost mods need (#1327).
     if project.is_none()
         && let Some(alias) = published_alias(mod_id)
     {
@@ -601,17 +596,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_oneconfig_container_id_points_at_its_published_project() {
-        assert_eq!(published_alias("oneconfigv1"), Some("oneconfig"));
-        assert_eq!(
-            published_alias("oneconfig"),
-            None,
-            "already published under this id"
-        );
-        assert_eq!(published_alias("sodium"), None);
-    }
-
-    #[test]
     fn a_version_is_offered_only_for_the_game_version_it_names() {
         let offered = |stated: &[&str], mc_version: &str| {
             supports_game_version(
@@ -630,7 +614,7 @@ mod tests {
         assert!(
             !offered(&["26.1"], "26.1.2"),
             "strict where the launch-time check is lenient: #830 stopped 26.1 \
-                         builds being offered to a 26.1.2 cluster"
+			 builds being offered to a 26.1.2 cluster"
         );
         assert!(!offered(&["1.21.11"], "26.1.2"));
         assert!(

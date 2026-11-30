@@ -51,6 +51,8 @@ pub struct TextInput {
     on_submit: Option<EventHandler<String>>,
     multiline: bool,
     expandable: bool,
+    clearable: bool,
+    a11y_id: Option<AccessibilityId>,
     max_grow: Option<f32>,
     placeholder: String,
     padding: Gaps,
@@ -71,6 +73,8 @@ impl TextInput {
             on_submit: None,
             multiline: false,
             expandable: false,
+            clearable: false,
+            a11y_id: None,
             max_grow: None,
             placeholder: String::new(),
             padding: Gaps::new_symmetric(GAP_VERT, GAP_HORI),
@@ -144,6 +148,11 @@ impl TextInput {
         self
     }
 
+    pub fn clearable(mut self) -> Self {
+        self.clearable = true;
+        self
+    }
+
     pub fn mode(mut self, mode: InputMode) -> Self {
         self.input = self.input.mode(mode);
         self
@@ -155,6 +164,8 @@ impl TextInput {
     }
 
     pub fn a11y_id(mut self, a11y_id: impl Into<AccessibilityId>) -> Self {
+        let a11y_id = a11y_id.into();
+        self.a11y_id = Some(a11y_id);
         self.input = self.input.a11y_id(a11y_id);
         self
     }
@@ -250,11 +261,35 @@ fn handle_multiline_key(e: &Event<KeyboardEventData>) -> bool {
     }
 }
 
+fn trailing_button(
+    icon: IconType,
+    tooltip: &'static str,
+    mut on_press: impl FnMut(Event<PressEventData>) + 'static,
+) -> Rect {
+    rect()
+        .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
+        .child(
+            Button::new()
+                .ghost()
+                .icon()
+                .width(Size::px(22.))
+                .height(Size::px(22.))
+                .padding(3.)
+                .tooltip(tooltip)
+                .on_press(move |e: Event<PressEventData>| {
+                    e.stop_propagation();
+                    on_press(e);
+                })
+                .child(Icon::new(icon).size(14.).color(colors::fg_secondary())),
+        )
+}
+
 impl Component for TextInput {
     fn render(&self) -> impl IntoElement {
         let mut expanded = use_state(|| false);
         let mut area = use_state(Area::default);
         let mut text_height = use_state(|| 0f32);
+        let own_id = use_a11y();
 
         let mut card = rect()
             .layout(self.layout.clone())
@@ -339,28 +374,27 @@ impl Component for TextInput {
         });
 
         if self.expandable {
-            input = input.trailing(
-                rect()
-                    .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
-                    .child(
-                        Button::new()
-                            .ghost()
-                            .icon()
-                            .width(Size::px(22.))
-                            .height(Size::px(22.))
-                            .padding(3.)
-                            .tooltip(t("oneclient.components.text_input.expand"))
-                            .on_press(move |e: Event<PressEventData>| {
-                                e.stop_propagation();
-                                expanded.set(true);
-                            })
-                            .child(
-                                Icon::new(IconType::Maximize01)
-                                    .size(14.)
-                                    .color(colors::fg_secondary()),
-                            ),
-                    ),
-            );
+            input = input.trailing(trailing_button(
+                IconType::Maximize01,
+                t("oneclient.components.text_input.expand"),
+                move |_| expanded.set(true),
+            ));
+        }
+
+        if self.clearable {
+            let field_id = self.a11y_id.unwrap_or(own_id);
+            input = input.a11y_id(field_id);
+            if !self.value.read().is_empty() {
+                let mut value = self.value.clone();
+                input = input.trailing(trailing_button(
+                    IconType::XClose,
+                    t("oneclient.common.clear"),
+                    move |_| {
+                        value.write().clear();
+                        field_id.request_focus();
+                    },
+                ));
+            }
         }
 
         card.maybe_child(sizer).maybe_child(expanded_input).child(
@@ -557,5 +591,26 @@ mod tests {
         enter(&mut test, Modifiers::empty());
         assert!(draft.peek().is_empty());
         assert!(input_height(&test) <= one_line);
+    }
+    #[test]
+    fn clearing_empties_the_field_and_keeps_the_focus() {
+        fn field() -> Element {
+            TextInput::new(use_consume::<State<String>>())
+                .width(Size::fill())
+                .clearable()
+                .into_element()
+        }
+        let (mut test, draft, _) = launch(field, "abc");
+        let x = test
+            .find(|node, element| {
+                (element.accessibility().builder.role() == AccessibilityRole::Button)
+                    .then(|| node.layout().area.center())
+            })
+            .unwrap();
+        test.click_cursor((x.x as f64, x.y as f64));
+        settle(&mut test);
+        assert!(draft.peek().is_empty());
+        test.write_text("z");
+        assert_eq!(*draft.peek(), "z");
     }
 }

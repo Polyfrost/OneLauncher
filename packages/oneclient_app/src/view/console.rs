@@ -222,6 +222,7 @@ fn view_row(
         .child(
             rect().width(Size::flex(1.0)).child(
                 TextInput::new(search)
+                    .clearable()
                     .placeholder(t("oneclient.console.filter_placeholder"))
                     .leading(
                         Icon::new(IconType::SearchMd)

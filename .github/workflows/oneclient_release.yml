@@ -304,8 +304,8 @@ jobs:
             echo "Sentry credentials not configured (need SENTRY_AUTH_TOKEN secret + SENTRY_ORG/SENTRY_PROJECT vars); skipping debug-symbol upload."
             exit 0
           fi
-          curl -sL https://sentry.io/get-cli/ | bash
-          export PATH="/usr/local/bin:$PATH"
+          tool_dir="$(bash .github/scripts/install-sentry-cli.sh)"
+          export PATH="$tool_dir:$PATH"
           SYMS="$(mktemp -d)"
           shopt -s nullglob
           for f in "$OUT_DIR"/oneclient_app "$OUT_DIR"/oneclient_app.exe \

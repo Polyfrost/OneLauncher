@@ -50,6 +50,7 @@ pub struct TextInput {
     on_submit: Option<EventHandler<String>>,
     multiline: bool,
     expandable: bool,
+    clearable: bool,
     layout: LayoutData,
     style: StyleState,
     text_style: TextStyleData,
@@ -67,6 +68,7 @@ impl TextInput {
             on_submit: None,
             multiline: false,
             expandable: false,
+            clearable: false,
             layout: LayoutData::default(),
             style: StyleState::default(),
             text_style: TextStyleData::default(),
@@ -124,6 +126,11 @@ impl TextInput {
 
     pub fn expandable(mut self, expandable: bool) -> Self {
         self.expandable = expandable;
+        self
+    }
+
+    pub fn clearable(mut self) -> Self {
+        self.clearable = true;
         self
     }
 
@@ -292,6 +299,32 @@ impl Component for TextInput {
                             })
                             .child(
                                 Icon::new(IconType::Maximize01)
+                                    .size(14.)
+                                    .color(colors::fg_secondary()),
+                            ),
+                    ),
+            );
+        }
+
+        if self.clearable && !self.value.read().is_empty() {
+            let mut value = self.value.clone();
+            input = input.trailing(
+                rect()
+                    .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
+                    .child(
+                        Button::new()
+                            .ghost()
+                            .icon()
+                            .width(Size::px(22.))
+                            .height(Size::px(22.))
+                            .padding(3.)
+                            .tooltip(t("oneclient.common.clear"))
+                            .on_press(move |e: Event<PressEventData>| {
+                                e.stop_propagation();
+                                value.write().clear();
+                            })
+                            .child(
+                                Icon::new(IconType::XClose)
                                     .size(14.)
                                     .color(colors::fg_secondary()),
                             ),

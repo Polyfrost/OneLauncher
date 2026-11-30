@@ -6,15 +6,14 @@ resolver = "3"
 
 [workspace.package]
 authors = [
-  "Polyfrost",
-  "Polyfrost Contributors",
+  "Abasing",
 ]
-documentation = "https://github.com/Polyfrost/OneLauncher"
+documentation = "https://github.com/Abasing/OneLauncher"
 edition = "2024"
-homepage = "https://polyfrost.org/projects/oneclient"
+homepage = "https://github.com/Abasing/OneLauncher"
 license = "GPL-3.0-only"
 readme = "README.md"
-repository = "https://github.com/Polyfrost/OneLauncher"
+repository = "https://github.com/Abasing/OneLauncher"
 rust-version = "1.97"
 version = "2.14.1"
 

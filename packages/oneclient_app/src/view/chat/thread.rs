@@ -986,6 +986,7 @@ impl Component for Composer {
         let mut emoji_open = use_state(|| false);
         let mut picker_area = use_state(Area::default);
         let mut toggle_area = use_state(Area::default);
+        let mut input_height = use_state(|| 38f32);
         let mut loaded_edit = use_state(|| None::<i64>);
         let mut stashed = use_state(String::new);
         let mut edit_ended = use_state(|| false);
@@ -1051,7 +1052,11 @@ impl Component for Composer {
 
         let picker = emoji_open().then(|| {
             rect()
-                .position(Position::new_absolute().left(12.).bottom(56.))
+                .position(
+                    Position::new_absolute()
+                        .left(12.)
+                        .bottom(*input_height.read() + 18.),
+                )
                 .layer(Layer::Overlay)
                 .on_sized(move |e: Event<SizedEventData>| picker_area.set_if_modified(e.area))
                 .on_global_pointer_down(move |e: Event<PointerEventData>| {
@@ -1142,6 +1147,9 @@ impl Component for Composer {
             .child(
                 rect()
                     .key("input")
+                    .on_sized(move |e: Event<SizedEventData>| {
+                        input_height.set_if_modified(e.area.height());
+                    })
                     .horizontal()
                     .width(Size::fill())
                     .padding(Gaps::new_all(4.))
@@ -1168,30 +1176,22 @@ impl Component for Composer {
                             )),
                     )
                     .child(
-                        ScrollArea::new()
+                        TextInput::new(draft)
+                            .bare()
                             .width(Size::flex(1.0))
-                            .height(Size::Inner)
-                            .max_height(Size::px(6. * text_size(19.)))
-                            .stick_bottom(true)
-                            .child(
-                            TextInput::new(draft)
-                                .bare()
-                                .width(Size::fill())
-                                .height(Size::Inner)
-                                .font_size(text_size(14.))
-                                .multiline(true)
-                                .auto_focus(*edit_ended.peek())
-                                .placeholder(tf("oneclient.chat.thread.message_placeholder", &[&title]))
-                                .on_pre_key_down(submit_on_enter(
-                                    draft.into(),
-                                    EventHandler::new(move |_| {
-                                        emoji_open.set(false);
-                                        submit_draft(&on_key, draft, editing, group_id, cooling, &sent_by_key);
-                                    }),
-                                    false,
-                                ))
-                                .key(edit_id),
-                            ),
+                            .font_size(text_size(14.))
+                            .auto_grow(6. * text_size(19.))
+                            .auto_focus(*edit_ended.peek())
+                            .placeholder(tf("oneclient.chat.thread.message_placeholder", &[&title]))
+                            .on_pre_key_down(submit_on_enter(
+                                draft.into(),
+                                EventHandler::new(move |_| {
+                                    emoji_open.set(false);
+                                    submit_draft(&on_key, draft, editing, group_id, cooling, &sent_by_key);
+                                }),
+                                false,
+                            ))
+                            .key(edit_id),
                     )
                     .child(
                         rect()

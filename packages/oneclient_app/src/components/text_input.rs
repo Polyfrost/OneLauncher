@@ -2,6 +2,7 @@ use freya::prelude::*;
 
 use crate::components::{Button, Icon, IconType, OverlayPopup};
 use crate::i18n::t;
+use crate::platform::type_line_break;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::clamp_to_window;
 
@@ -50,6 +51,9 @@ pub struct TextInput {
     on_submit: Option<EventHandler<String>>,
     multiline: bool,
     expandable: bool,
+    max_grow: Option<f32>,
+    placeholder: String,
+    padding: Gaps,
     layout: LayoutData,
     style: StyleState,
     text_style: TextStyleData,
@@ -67,6 +71,9 @@ impl TextInput {
             on_submit: None,
             multiline: false,
             expandable: false,
+            max_grow: None,
+            placeholder: String::new(),
+            padding: Gaps::new_symmetric(GAP_VERT, GAP_HORI),
             layout: LayoutData::default(),
             style: StyleState::default(),
             text_style: TextStyleData::default(),
@@ -82,6 +89,8 @@ impl TextInput {
     }
 
     pub fn placeholder(mut self, placeholder: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        let placeholder = placeholder.into();
+        self.placeholder = placeholder.to_string();
         self.input = self.input.placeholder(placeholder);
         self
     }
@@ -99,16 +108,16 @@ impl TextInput {
     }
 
     pub fn compact(mut self) -> Self {
-        self.input = self
-            .input
-            .padding(Gaps::new_symmetric(GAP_VERT / 2., GAP_HORI / 1.5));
+        self.padding = Gaps::new_symmetric(GAP_VERT / 2., GAP_HORI / 1.5);
+        self.input = self.input.padding(self.padding);
         self.font_size(text_size(12.))
     }
 
     pub fn bare(mut self) -> Self {
+        self.padding = Gaps::new_symmetric(0., 4.);
         self.input = self
             .input
-            .padding(Gaps::new_symmetric(0., 4.))
+            .padding(self.padding)
             .background(Color::TRANSPARENT)
             .focus_background(Color::TRANSPARENT)
             .border_fill(Color::TRANSPARENT)
@@ -118,8 +127,16 @@ impl TextInput {
 
     pub fn multiline(mut self, multiline: bool) -> Self {
         self.input = self.input.multiline(multiline);
+        if multiline {
+            self.input = self.input.on_pre_key_down(line_break_on_enter());
+        }
         self.multiline = multiline;
         self
+    }
+
+    pub fn auto_grow(mut self, max_height: f32) -> Self {
+        self.max_grow = Some(max_height);
+        self.multiline(true)
     }
 
     pub fn expandable(mut self, expandable: bool) -> Self {
@@ -201,11 +218,11 @@ pub fn submit_on_enter(
 ) -> Callback<Event<KeyboardEventData>, bool> {
     Callback::new(move |e: Event<KeyboardEventData>| match &e.key {
         Key::Named(NamedKey::Enter)
-            if if needs_modifier {
-                e.modifiers.contains(Modifiers::ctrl_or_meta())
+            if e.modifiers.contains(if needs_modifier {
+                Modifiers::ctrl_or_meta()
             } else {
-                !e.modifiers.contains(Modifiers::SHIFT)
-            } =>
+                Modifiers::SHIFT
+            }) == needs_modifier =>
         {
             e.stop_propagation();
             e.prevent_default();
@@ -213,20 +230,31 @@ pub fn submit_on_enter(
             on_submit.call(text);
             false
         }
+        _ => handle_multiline_key(&e),
+    })
+}
+
+fn line_break_on_enter() -> Callback<Event<KeyboardEventData>, bool> {
+    Callback::new(|e: Event<KeyboardEventData>| handle_multiline_key(&e))
+}
+
+fn handle_multiline_key(e: &Event<KeyboardEventData>) -> bool {
+    match &e.key {
         Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Shift) => true,
         Key::Named(NamedKey::Tab) => false,
-        _ => {
+        key => {
             e.stop_propagation();
             e.prevent_default();
-            true
+            *key != Key::Named(NamedKey::Enter) || !type_line_break()
         }
-    })
+    }
 }
 
 impl Component for TextInput {
     fn render(&self) -> impl IntoElement {
         let mut expanded = use_state(|| false);
         let mut area = use_state(Area::default);
+        let mut text_height = use_state(|| 0f32);
 
         let mut card = rect()
             .layout(self.layout.clone())
@@ -238,13 +266,40 @@ impl Component for TextInput {
 
         card.style_mut().clone_from(&self.style);
 
+        let sizer = self.max_grow.map(|max| {
+            card = card
+                .clone()
+                .height(Size::px(text_height().ceil().min(max)));
+
+            let text = self.value.read().clone();
+            rect()
+                .position(Position::new_absolute().top(0.).left(0.))
+                .width(Size::fill())
+                .padding(self.padding)
+                .opacity(0.)
+                .interactive(false)
+                .on_sized(move |e: Event<SizedEventData>| {
+                    text_height.set_if_modified(e.area.height());
+                })
+                .child(
+                    paragraph()
+                        .width(Size::fill())
+                        .a11y_builder(|node| node.set_hidden())
+                        .span(if text.is_empty() {
+                            self.placeholder.clone()
+                        } else {
+                            text
+                        }),
+                )
+        });
+
         let mut input = self.input.clone();
         if self.multiline
             && let Some(on_submit) = self.on_submit.clone()
         {
             input = input.on_pre_key_down(submit_on_enter(self.value.clone(), on_submit, true));
         }
-        if !matches!(self.layout.height, Size::Inner) {
+        if self.max_grow.is_some() || !matches!(self.layout.height, Size::Inner) {
             input = input.height(Size::fill());
         }
 
@@ -275,6 +330,7 @@ impl Component for TextInput {
                             self.input
                                 .clone()
                                 .multiline(true)
+                                .on_pre_key_down(line_break_on_enter())
                                 .auto_focus(true)
                                 .width(Size::px(EXPANDED_WIDTH))
                                 .height(Size::px(EXPANDED_HEIGHT)),
@@ -307,7 +363,7 @@ impl Component for TextInput {
             );
         }
 
-        card.maybe_child(expanded_input).child(
+        card.maybe_child(sizer).maybe_child(expanded_input).child(
             input
                 .map(self.text_style.text_align, |mut el, text_align| {
                     el = el.text_align(text_align);
@@ -333,11 +389,13 @@ mod tests {
 
     use super::*;
 
-    fn composer() -> impl IntoElement {
-        let mut draft = use_state(String::new);
+    fn input(needs_modifier: bool) -> impl IntoElement {
+        let mut draft = use_consume::<State<String>>();
         let mut sent = use_consume::<State<Vec<String>>>();
-        TextInput::new(draft)
-            .multiline(true)
+        let field = TextInput::new(draft)
+            .bare()
+            .width(Size::flex(1.0))
+            .auto_grow(114.)
             .auto_focus(true)
             .on_pre_key_down(submit_on_enter(
                 draft.into(),
@@ -345,29 +403,80 @@ mod tests {
                     sent.write().push(text);
                     draft.set(String::new());
                 }),
-                false,
-            ))
+                needs_modifier,
+            ));
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .content(Content::Flex)
+            .child(rect().width(Size::px(30.)).height(Size::px(30.)))
+            .child(field)
+    }
+
+    fn composer() -> Element {
+        input(false).into_element()
+    }
+
+    fn console() -> Element {
+        input(true).into_element()
+    }
+
+    fn launch(
+        app: fn() -> Element,
+        text: &'static str,
+    ) -> (TestingRunner, State<String>, State<Vec<String>>) {
+        let (mut test, (draft, sent)) = TestingRunner::new(
+            app,
+            (300., 300.).into(),
+            move |runner| {
+                (
+                    runner.provide_root_context(|| State::create(text.to_string())),
+                    runner.provide_root_context(|| State::create(Vec::<String>::new())),
+                )
+            },
+            1.,
+        );
+        settle(&mut test);
+        (test, draft, sent)
+    }
+
+    fn settle(test: &mut TestingRunner) {
+        for _ in 0..4 {
+            test.sync_and_update();
+        }
+    }
+
+    fn press(test: &mut TestingRunner, key: Key, modifiers: Modifiers) {
+        test.send_event(PlatformEvent::Keyboard {
+            name: KeyboardEventName::KeyDown,
+            key,
+            code: Code::Unidentified,
+            modifiers,
+        });
+        settle(test);
     }
 
     fn enter(test: &mut TestingRunner, modifiers: Modifiers) {
-        test.send_event(PlatformEvent::Keyboard {
-            name: KeyboardEventName::KeyDown,
-            key: Key::Named(NamedKey::Enter),
-            code: Code::Enter,
-            modifiers,
-        });
-        test.sync_and_update();
+        press(test, Key::Named(NamedKey::Enter), modifiers);
+    }
+
+    fn paragraphs(test: &TestingRunner) -> Vec<Area> {
+        test.find_many(|node, element| {
+            Paragraph::try_downcast(element).map(|_| node.layout().area)
+        })
+    }
+
+    fn input_height(test: &TestingRunner) -> f32 {
+        test.find(|node, element| {
+            (element.accessibility().builder.role() == AccessibilityRole::MultilineTextInput)
+                .then(|| node.layout().area.height())
+        })
+        .unwrap()
     }
 
     #[test]
     fn shift_enter_breaks_the_line_and_enter_submits() {
-        let (mut test, sent) = TestingRunner::new(
-            composer,
-            (300., 300.).into(),
-            |runner| runner.provide_root_context(|| State::create(Vec::<String>::new())),
-            1.,
-        );
-        test.sync_and_update();
+        let (mut test, _, sent) = launch(composer, "");
         test.write_text("a");
         enter(&mut test, Modifiers::SHIFT);
         test.write_text("b");
@@ -375,5 +484,78 @@ mod tests {
 
         enter(&mut test, Modifiers::default());
         assert_eq!(*sent.peek(), vec!["a\nb".to_string()]);
+    }
+
+    #[test]
+    fn enter_breaks_the_line_and_ctrl_enter_submits_when_a_modifier_is_needed() {
+        let (mut test, _, sent) = launch(console, "");
+        test.write_text("a");
+        enter(&mut test, Modifiers::default());
+        test.write_text("b");
+        assert!(sent.peek().is_empty());
+
+        enter(&mut test, Modifiers::ctrl_or_meta());
+        assert_eq!(*sent.peek(), vec!["a\nb".to_string()]);
+    }
+
+    #[test]
+    fn a_typed_line_break_replaces_the_selection() {
+        let (mut test, draft, _) = launch(composer, "abc");
+        press(
+            &mut test,
+            Key::Character("a".into()),
+            Modifiers::ctrl_or_meta(),
+        );
+        press(&mut test, Key::Character("\n".into()), Modifiers::empty());
+        assert_eq!(*draft.peek(), "\n");
+    }
+
+    #[test]
+    fn auto_grow_measures_wrapped_lines_like_the_input() {
+        let (test, ..) = launch(
+            composer,
+            "a long line that wraps in the narrow field more than once, so it needs the space",
+        );
+        let areas = paragraphs(&test);
+        assert_eq!(areas.len(), 2);
+        assert!((areas[0].height() - areas[1].height()).abs() <= 1.);
+        assert!((input_height(&test) - areas[1].height()).abs() <= 1.);
+        assert!(areas[1].height() > 30.);
+    }
+
+    #[test]
+    fn auto_grow_stops_at_the_cap_and_follows_the_cursor() {
+        let (mut test, draft, _) = launch(composer, "");
+        test.write_text("a");
+        settle(&mut test);
+        let one_line = input_height(&test);
+        assert!(one_line > 5.);
+        enter(&mut test, Modifiers::SHIFT);
+        assert!((input_height(&test) - 2. * one_line).abs() <= 2.);
+        assert_eq!(paragraphs(&test)[1].min_y(), 0.);
+
+        for _ in 0..20 {
+            enter(&mut test, Modifiers::SHIFT);
+        }
+        assert_eq!(input_height(&test), 114.);
+        assert!((paragraphs(&test)[1].max_y() - 114.).abs() <= 1.);
+
+        for _ in 0..25 {
+            press(
+                &mut test,
+                Key::Named(NamedKey::ArrowUp),
+                Modifiers::empty(),
+            );
+        }
+        assert_eq!(paragraphs(&test)[1].min_y(), 0.);
+        enter(&mut test, Modifiers::SHIFT);
+        test.write_text("x");
+        settle(&mut test);
+        assert!(draft.peek().lines().take(2).any(|line| line.contains('x')));
+        assert_eq!(paragraphs(&test)[1].min_y(), 0.);
+
+        enter(&mut test, Modifiers::empty());
+        assert!(draft.peek().is_empty());
+        assert!(input_height(&test) <= one_line);
     }
 }

@@ -251,7 +251,7 @@ async fn download_and_install(
         match method {
             InstallMethod::Bundle => update.install(bytes)?,
             #[cfg(target_os = "linux")]
-            InstallMethod::Deb => deb::install(&update.version, &bytes)?,
+            InstallMethod::Deb => deb::install(&bytes)?,
         }
 
         // Converts the same download card into its finished state rather than adding a second
@@ -270,8 +270,9 @@ async fn download_and_install(
         events.fail_progress(
             progress_id,
             t("oneclient.updater.failed.title"),
-            tf("oneclient.updater.failed.body", &[&version, &RELEASES_URL]),
+            tf("oneclient.updater.failed.body", &[&version]),
         );
+        notify_manual_update(&events, &version);
     }
     result?;
 
@@ -281,18 +282,27 @@ async fn download_and_install(
 
 #[cfg(target_os = "linux")]
 mod deb {
+    use std::io::Write;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     use anyhow::Context;
     use cargo_packager_updater::Update;
-    use uuid::Uuid;
 
     const PACKAGE: &str = "one-client";
     const BINARY: &str = "/usr/bin/oneclient_app";
+    const PKEXEC: &str = "/usr/bin/pkexec";
+    const INSTALL_SCRIPT: &str = r#"set -e
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cat > "$dir/oneclient.deb"
+[ "$(wc -c < "$dir/oneclient.deb")" -eq "$1" ]
+apt-get install -y -o DPkg::Lock::Timeout=120 "$dir/oneclient.deb" < /dev/null
+"#;
 
     pub fn is_installed() -> bool {
         std::env::current_exe().is_ok_and(|exe| exe == Path::new(BINARY))
+            && Path::new(PKEXEC).exists()
             && Command::new("dpkg-query")
                 .args(["-W", "-f=${Status}", PACKAGE])
                 .output()
@@ -316,19 +326,23 @@ mod deb {
         Ok(update)
     }
 
-    pub fn install(version: &str, bytes: &[u8]) -> anyhow::Result<()> {
-        let path = std::env::temp_dir().join(format!("OneClient_{version}_{}.deb", Uuid::new_v4()));
-        std::fs::write(&path, bytes)?;
+    pub fn install(bytes: &[u8]) -> anyhow::Result<()> {
+        let mut child = Command::new(PKEXEC)
+            .args(["/bin/sh", "-c", INSTALL_SCRIPT, "sh"])
+            .arg(bytes.len().to_string())
+            .stdin(Stdio::piped())
+            .spawn()
+            .context("failed to run pkexec")?;
 
-        let status = Command::new("pkexec")
-            .args(["apt-get", "install", "-y", "-o", "DPkg::Lock::Timeout=120"])
-            .arg(&path)
-            .status();
-        let _ = std::fs::remove_file(&path);
+        let written = child
+            .stdin
+            .take()
+            .context("pkexec has no stdin")?
+            .write_all(bytes);
 
-        let status = status.context("failed to run pkexec")?;
-        anyhow::ensure!(status.success(), "apt-get install exited with {status}");
-        Ok(())
+        let status = child.wait().context("failed to wait for pkexec")?;
+        anyhow::ensure!(status.success(), "package install exited with {status}");
+        written.context("failed to send the package to pkexec")
     }
 }
 

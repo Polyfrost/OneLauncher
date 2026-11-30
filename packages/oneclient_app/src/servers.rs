@@ -1820,6 +1820,14 @@ pub fn reset_world(id: String, keep: u32) {
     );
 }
 
+pub async fn world_has_links(id: String) -> bool {
+    let found = off_ui(async move { servers::world_has_links(&servers::server_dir(&id)?).await });
+    found.await.unwrap_or_else(|err| {
+        tracing::warn!(%err, "could not check the world for links");
+        true
+    })
+}
+
 pub fn restore_backup(id: String, backup: std::path::PathBuf) {
     run(
         id.clone(),

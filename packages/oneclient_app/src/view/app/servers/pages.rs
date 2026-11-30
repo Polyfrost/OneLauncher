@@ -13,7 +13,7 @@ use crate::servers::{self, ServerStatus};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::centered_note;
 use crate::utils::format_size;
-use crate::view::app::cluster::confirm_dialog;
+use crate::view::app::cluster::{confirm_dialog, dialog};
 use crate::view::app::settings::settings_row;
 
 fn page(children: Vec<Element>) -> Element {
@@ -183,6 +183,7 @@ impl Component for ServerBackups {
         let running = use_server_hub().status(&self.server_id) != ServerStatus::Stopped;
         let mut armed = use_state(|| None::<PathBuf>);
         let mut deleting = use_state(|| None::<(PathBuf, String)>);
+        let mut replacing_links = use_state(|| None::<PathBuf>);
         let (Some(server), Some(files)) = (server, files) else {
             return centered_note(t("oneclient.servers.loading"));
         };
@@ -246,7 +247,15 @@ impl Component for ServerBackups {
                         )
                         .on_press(move |_| {
                             if armed.peek().as_ref() != Some(&restore_path) {
-                                armed.set(Some(restore_path.clone()));
+                                let (id, path) = (id.clone(), restore_path.clone());
+                                spawn(async move {
+                                    if servers::world_has_links(id).await {
+                                        armed.set(None);
+                                        replacing_links.set(Some(path));
+                                    } else {
+                                        armed.set(Some(path));
+                                    }
+                                });
                                 return;
                             }
                             armed.set(None);
@@ -277,7 +286,31 @@ impl Component for ServerBackups {
                 actions,
             ));
         }
-        let dialog = deleting.read().clone().map(|(path, label)| {
+        let link_dialog = replacing_links.read().clone().map(|path| {
+            let id = self.server_id.clone();
+            dialog(
+                t("oneclient.servers.backups.links.title").to_string(),
+                t("oneclient.servers.backups.links.body").to_string(),
+                None,
+                move || replacing_links.set(None),
+                [
+                    Button::new()
+                        .secondary()
+                        .on_press(move |_| replacing_links.set(None))
+                        .text(t("oneclient.common.cancel"))
+                        .into_element(),
+                    Button::new()
+                        .danger()
+                        .on_press(move |_| {
+                            replacing_links.set(None);
+                            servers::restore_backup(id.clone(), path.clone());
+                        })
+                        .text(t("oneclient.servers.backups.restore"))
+                        .into_element(),
+                ],
+            )
+        });
+        let delete_dialog = deleting.read().clone().map(|(path, label)| {
             let id = self.server_id.clone();
             confirm_dialog(
                 tf("oneclient.servers.backups.delete_confirm.title", &[&label]),
@@ -293,7 +326,8 @@ impl Component for ServerBackups {
             .width(Size::fill())
             .height(Size::fill())
             .child(page(children))
-            .maybe_child(dialog)
+            .maybe_child(delete_dialog)
+            .maybe_child(link_dialog)
             .into_element()
     }
 }

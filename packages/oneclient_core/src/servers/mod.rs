@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 pub use backups::{
     BackupInfo, create_backup, create_backup_if, is_own_backup, list_backups, reset_world, restore_backup, world_folders,
-    world_name,
+    world_has_links, world_name,
 };
 pub use install::{
     ImportGuess, PackInfo, Progress, copy_from_instance, detect_import, download_pack,
@@ -121,6 +121,8 @@ pub async fn server_command(
         .kill_on_drop(false);
     oneclient_common::process::no_window(command.as_std_mut());
     oneclient_common::process::strip_appimage_env(command.as_std_mut());
+    #[cfg(unix)]
+    command.process_group(0);
     Ok(command)
 }
 
@@ -226,6 +228,44 @@ pub fn lan_ip() -> Option<std::net::IpAddr> {
 }
 
 fn probe_lan_ip() -> Option<std::net::IpAddr> {
+    routed_ip().or_else(interface_ip)
+}
+
+fn interface_ip() -> Option<std::net::IpAddr> {
+    let networks = sysinfo::Networks::new_with_refreshed_list();
+    let found = networks
+        .iter()
+        .filter(|(_, data)| data.operational_state() == sysinfo::InterfaceOperationalState::Up)
+        .flat_map(|(name, data)| {
+            data.ip_networks()
+                .iter()
+                .map(move |net| (name.as_str(), net.addr))
+        });
+    pick_lan_ip(found)
+}
+
+const VIRTUAL_INTERFACES: [&str; 11] = [
+    "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "bridge", "utun", "tun", "tap",
+    "vethernet",
+];
+
+fn pick_lan_ip<'a>(
+    found: impl Iterator<Item = (&'a str, std::net::IpAddr)>,
+) -> Option<std::net::IpAddr> {
+    found
+        .filter_map(|(name, ip)| match ip {
+            std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => {
+                let lower = name.to_lowercase();
+                let is_virtual = VIRTUAL_INTERFACES.iter().any(|v| lower.starts_with(v));
+                Some((v4.is_link_local(), is_virtual, lower, v4))
+            }
+            _ => None,
+        })
+        .min()
+        .map(|(.., ip)| ip.into())
+}
+
+fn routed_ip() -> Option<std::net::IpAddr> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:80").ok()?;
     Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
@@ -250,6 +290,24 @@ mod tests {
         tokio::fs::write(dir.join(ICON_FILE), b"imported").await.unwrap();
         seed_icon(dir, png).await.unwrap();
         assert_eq!(tokio::fs::read(dir.join(ICON_FILE)).await.unwrap(), b"imported");
+    }
+
+    #[test]
+    fn the_lan_address_prefers_real_private_interfaces() {
+        let pick = |found: &[(&str, &str)]| {
+            pick_lan_ip(found.iter().map(|(name, ip)| (*name, ip.parse().unwrap())))
+                .map(|ip| ip.to_string())
+        };
+        let lan = [
+            ("docker0", "172.17.0.1"),
+            ("wlan0", "192.168.1.9"),
+            ("eth0", "169.254.3.4"),
+            ("eth0", "fe80::1"),
+        ];
+        assert_eq!(pick(&lan).as_deref(), Some("192.168.1.9"));
+        assert_eq!(pick(&lan[2..]).as_deref(), Some("169.254.3.4"));
+        assert_eq!(pick(&lan[..1]).as_deref(), Some("172.17.0.1"));
+        assert_eq!(pick(&[("lo", "127.0.0.1"), ("eth0", "8.8.8.8")]), None);
     }
 
     #[test]

@@ -217,12 +217,11 @@ async fn reserve_target(
             continue;
         }
         let tmp = backups.join(format!("{name}.zip.tmp"));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .await
-        {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&tmp).await {
             Ok(file) => return Ok((target, tmp, file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
@@ -243,6 +242,22 @@ async fn write_zip(dir: &Path, files: Vec<PathBuf>, file: tokio::fs::File) -> La
         let unreadable = |err: std::io::Error| {
             LauncherError::Server(format!("could not read {}: {err}", path.display()))
         };
+        let relative = entry_name(dir, &path)?;
+        let meta = match tokio::fs::metadata(&path).await {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(unreadable(err)),
+        };
+        if meta.is_dir() {
+            if !relative.is_empty() {
+                let builder = entry_builder(format!("{relative}/"), &meta);
+                writer
+                    .write_entry_whole(builder, &[])
+                    .await
+                    .map_err(|e| LauncherError::Server(e.to_string()))?;
+            }
+            continue;
+        }
         let mut source = match tokio::fs::File::open(&path).await {
             Ok(source) => source,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -254,13 +269,7 @@ async fn write_zip(dir: &Path, files: Vec<PathBuf>, file: tokio::fs::File) -> La
             .read_to_end(&mut bytes)
             .await
             .map_err(unreadable)?;
-        let relative = path
-            .strip_prefix(dir)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let builder =
-            async_zip::ZipEntryBuilder::new(relative.into(), async_zip::Compression::Deflate);
+        let builder = entry_builder(relative, &meta);
         if (bytes.len() as u64) < WHOLE_FILE_LIMIT {
             writer
                 .write_entry_whole(builder, &bytes)
@@ -293,6 +302,63 @@ async fn write_zip(dir: &Path, files: Vec<PathBuf>, file: tokio::fs::File) -> La
     Ok(())
 }
 
+fn entry_name(dir: &Path, path: &Path) -> LauncherResult<String> {
+    path.strip_prefix(dir)
+        .unwrap_or(path)
+        .components()
+        .map(|part| part.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("/"))
+        .ok_or_else(|| {
+            LauncherError::Server(format!(
+                "{} has a name that is not valid text, rename it to back up the world",
+                path.display()
+            ))
+        })
+}
+
+fn entry_builder(name: String, meta: &std::fs::Metadata) -> async_zip::ZipEntryBuilder {
+    let builder = async_zip::ZipEntryBuilder::new(name.into(), async_zip::Compression::Deflate);
+    #[cfg(unix)]
+    let builder = builder
+        .unix_permissions(std::os::unix::fs::MetadataExt::mode(meta) as u16);
+    #[cfg(not(unix))]
+    let _ = meta;
+    builder
+}
+
+pub async fn world_has_links(dir: &Path) -> LauncherResult<bool> {
+    let roots: Vec<PathBuf> = world_folders(dir)
+        .await?
+        .into_iter()
+        .map(|folder| dir.join(folder))
+        .collect();
+    let found = tokio::task::spawn_blocking(move || {
+        for root in roots {
+            match std::fs::symlink_metadata(&root) {
+                Ok(meta) if meta.is_symlink() || holds_links(&root)? => return Ok(true),
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+        }
+        Ok::<_, std::io::Error>(false)
+    })
+    .await
+    .map_err(|e| LauncherError::Server(e.to_string()))??;
+    Ok(found)
+}
+
+fn holds_links(dir: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() || kind.is_dir() && holds_links(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     collect_inside(dir, &mut Vec::new(), out)
 }
@@ -307,6 +373,7 @@ fn collect_inside(
         return Ok(());
     }
     parents.push(real);
+    out.push(dir.to_path_buf());
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -333,7 +400,23 @@ pub async fn restore_backup(dir: &Path, backup: &Path, keep: u32) -> LauncherRes
     let staging = dir.join(".restore");
     let _ = tokio::fs::remove_dir_all(&staging).await;
     let result = async {
-        polyio::extract_zip(backup, &staging).await?;
+        let builder = tokio::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            let mut private = builder;
+            private.mode(0o700);
+            private
+        };
+        builder.create(&staging).await?;
+        let own = backup
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_own_backup);
+        if cfg!(unix) && own {
+            polyio::extract_zip_exact(backup, &staging).await?;
+        } else {
+            polyio::extract_zip(backup, &staging).await?;
+        }
         let base = backup_base(worlds_in(&staging).await?, &world_name(dir).await)?;
         if any_exists(dir, &world_folders(dir).await?).await? {
             backup_keeping(dir, keep, Some(backup), || true).await?;
@@ -672,12 +755,81 @@ mod tests {
         link(&dir.join("missing"), &world.join("dangling"));
 
         let backup = create_backup(dir, 10).await.unwrap();
+        assert!(super::world_has_links(dir).await.unwrap());
         restore_backup(dir, &backup, 10).await.unwrap();
+        assert!(!super::world_has_links(dir).await.unwrap());
 
         let restored = world.join("region").join("r.0.0.mca");
         assert_eq!(std::fs::read(restored).unwrap(), b"region");
         assert!(!world.join("loop").exists());
         assert!(elsewhere.join("r.0.0.mca").is_file());
+    }
+
+    #[tokio::test]
+    async fn a_linked_world_folder_counts_as_a_link() {
+        let tmp = polyio::tempdir().await.expect("dir");
+        let dir = tmp.dir_path();
+        let (world, elsewhere) = (dir.join("world"), dir.join("elsewhere"));
+        assert!(!super::world_has_links(dir).await.unwrap());
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, &world).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&world)
+                .arg(&elsewhere)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(super::world_has_links(dir).await.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_modes_and_names_survive_a_restore() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = polyio::tempdir().await.expect("dir");
+        let dir = tmp.dir_path();
+        let world = dir.join("world");
+        let mode = |path: &std::path::Path| {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
+        let set = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        std::fs::create_dir_all(world.join("private")).unwrap();
+        let files = [
+            ("level.dat", 0o600),
+            ("run.sh", 0o755),
+            ("locked", 0o400),
+            ("a\\b", 0o644),
+            ("a:b", 0o640),
+            ("ab", 0o600),
+            ("private/inside", 0o644),
+        ];
+        for (name, mode) in files {
+            std::fs::write(world.join(name), name).unwrap();
+            set(&world.join(name), mode);
+        }
+        set(&world.join("private"), 0o700);
+
+        let backup = create_backup(dir, 10).await.unwrap();
+        assert_eq!(mode(&backup), 0o600);
+        restore_backup(dir, &backup, 10).await.unwrap();
+        for (name, expected) in files {
+            let path = world.join(name);
+            assert_eq!(std::fs::read(&path).unwrap(), name.as_bytes(), "{name}");
+            assert_eq!(mode(&path), expected, "{name}");
+        }
+        assert_eq!(mode(&world.join("private")), 0o700);
+
+        let bad = dir.join(std::ffi::OsStr::from_bytes(b"world/\xff"));
+        assert!(super::entry_name(dir, &bad).is_err());
     }
 
     #[tokio::test]

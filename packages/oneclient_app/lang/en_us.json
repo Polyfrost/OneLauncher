@@ -2724,6 +2724,8 @@
   "oneclient.servers.backups.delete_confirm.title": "Delete the backup from %s?",
   "oneclient.servers.backups.delete_failed": "Couldn't delete the backup",
   "oneclient.servers.backups.empty": "No backups yet.",
+  "oneclient.servers.backups.links.body": "This world has or may have folders or files linked to another location. Restoring replaces those links with ordinary copies inside the server folder. The originals are left untouched, but the server will no longer use them.",
+  "oneclient.servers.backups.links.title": "Replace links with copies?",
   "oneclient.servers.backups.now": "Back up now",
   "oneclient.servers.backups.off": "Automatic backups are off",
   "oneclient.servers.backups.restore": "Restore",

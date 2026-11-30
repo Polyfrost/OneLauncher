@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use freya::query::{
     Mutation, MutationCapability, MutationStateData, QueriesStorage, Query, QueryCapability,
@@ -8,7 +8,7 @@ use oneclient_auth::{AccountKind, LoginPageCopy, MicrosoftLoginSession, Minecraf
 use oneclient_core::LauncherError;
 use uuid::Uuid;
 
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 
 const SIGN_OUT_LEAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -26,7 +26,9 @@ fn login_page_copy() -> LoginPageCopy {
 static HANDLED_LOGIN_CODE: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn login_code_already_handled(user_code: &str) -> bool {
-    let mut handled = HANDLED_LOGIN_CODE.lock().unwrap();
+    let mut handled = HANDLED_LOGIN_CODE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if handled.as_deref() == Some(user_code) {
         return true;
     }
@@ -35,7 +37,9 @@ pub fn login_code_already_handled(user_code: &str) -> bool {
 }
 
 pub fn reset_login_code_dedup() {
-    *HANDLED_LOGIN_CODE.lock().unwrap() = None;
+    *HANDLED_LOGIN_CODE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -139,6 +143,21 @@ pub async fn invalidate_auth_queries(account_id: Option<Uuid>) {
     }
 }
 
+async fn notify_account_added(account: &MinecraftAccount) {
+    let Ok(state) = crate::launcher::state() else {
+        return;
+    };
+    state
+        .services
+        .events
+        .notify(t("oneclient.mutations.accounts.added.title"))
+        .body(tf(
+            "oneclient.mutations.accounts.added.body",
+            &[&account.username],
+        ))
+        .send();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BeginMicrosoftLoginMutation;
 
@@ -173,6 +192,7 @@ impl MutationCapability for FinishMicrosoftLoginMutation {
     async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
         if let Ok(account) = result {
             invalidate_auth_queries(Some(account.id)).await;
+            notify_account_added(account).await;
         }
     }
 }
@@ -220,6 +240,7 @@ impl MutationCapability for AddMicrosoftAccountMutation {
     async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
         if let Ok(account) = result {
             invalidate_auth_queries(Some(account.id)).await;
+            notify_account_added(account).await;
         }
     }
 }

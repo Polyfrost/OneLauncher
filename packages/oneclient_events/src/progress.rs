@@ -3,7 +3,7 @@
 //! task that will never complete
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use uuid::Uuid;
 
@@ -304,7 +304,11 @@ impl GroupedProgressChild {
             child_id: self.inner.child_id,
             phase,
         });
-        let mut mirrored = self.inner.mirrored.lock().unwrap();
+        let mut mirrored = self
+            .inner
+            .mirrored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         mirrored.phase = Some(phase);
         for mirror in &mirrored.to {
             mirror.set_phase(phase);
@@ -333,7 +337,11 @@ impl GroupedProgressChild {
             current,
             total,
         });
-        let mut mirrored = self.inner.mirrored.lock().unwrap();
+        let mut mirrored = self
+            .inner
+            .mirrored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         mirrored.current = Some(current);
         for mirror in &mirrored.to {
             mirror.set_progress(current, Some(total));
@@ -353,11 +361,20 @@ impl GroupedProgressChild {
             session_id: self.inner.session_id,
             child_id: self.inner.child_id,
         });
-        self.inner.mirrored.lock().unwrap().to.clear();
+        self.inner
+            .mirrored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .to
+            .clear();
     }
 
     pub fn mirror_into(&self, other: GroupedProgressChild) {
-        let mut mirrored = self.inner.mirrored.lock().unwrap();
+        let mut mirrored = self
+            .inner
+            .mirrored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.inner.finished.load(Ordering::Relaxed) {
             return;
         }

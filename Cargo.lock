@@ -5322,7 +5322,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plusrenderer"
 version = "0.1.0"
-source = "git+https://github.com/Polyfrost/plusrenderer?tag=v1.3.0#c0ef02a1bba8503efec9bb1d9c0974f7fc51d0dc"
+source = "git+https://github.com/Polyfrost/plusrenderer?tag=v1.3.1#036a879c098ccca59003f727a150f54e51e2e920"
 dependencies = [
  "crc32fast",
  "libm",

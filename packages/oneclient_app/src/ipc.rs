@@ -241,7 +241,6 @@ mod imp {
 #[cfg(unix)]
 mod imp {
     use super::{BindError, IpcCommand, exchange, handle};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::mpsc::UnboundedSender;
@@ -285,7 +284,7 @@ mod imp {
     /// keep other local users from sending a launch of their choosing
     fn bound(path: &Path) -> std::io::Result<Listener> {
         let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        polyio::set_owner_only(path)?;
 
         Ok(Listener {
             listener,

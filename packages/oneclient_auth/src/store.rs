@@ -22,6 +22,11 @@ impl CredentialsStore {
             return Ok(Self::default());
         }
 
+        // Older builds left the file readable by everyone
+        if let Err(err) = polyio::set_owner_only(&path) {
+            tracing::warn!("failed to restrict the auth file to its owner: {err}");
+        }
+
         match polyio::read_json(&path).await {
             Ok(store) => Ok(store),
             Err(err) => {
@@ -35,7 +40,7 @@ impl CredentialsStore {
     pub async fn save(&self) -> AuthResult<()> {
         let path = paths::auth_file()?;
 
-        polyio::write_json_atomic(&path, self).await?;
+        polyio::write_json_atomic_private(&path, self).await?;
         Ok(())
     }
 

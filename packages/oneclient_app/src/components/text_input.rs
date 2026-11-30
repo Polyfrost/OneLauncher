@@ -1,7 +1,9 @@
 use freya::prelude::*;
 
 use crate::components::{Button, Icon, IconType, OverlayPopup};
+use crate::hooks::use_search_target;
 use crate::i18n::t;
+use crate::keyboard_shortcuts::app_shortcut;
 use crate::platform::type_line_break;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::clamp_to_window;
@@ -51,6 +53,9 @@ pub struct TextInput {
     on_submit: Option<EventHandler<String>>,
     multiline: bool,
     expandable: bool,
+    enabled: bool,
+    search: bool,
+    pre_key_down: Option<Callback<Event<KeyboardEventData>, bool>>,
     clearable: bool,
     a11y_id: Option<AccessibilityId>,
     max_grow: Option<f32>,
@@ -73,6 +78,9 @@ impl TextInput {
             on_submit: None,
             multiline: false,
             expandable: false,
+            enabled: true,
+            search: false,
+            pre_key_down: None,
             clearable: false,
             a11y_id: None,
             max_grow: None,
@@ -88,7 +96,14 @@ impl TextInput {
     }
 
     pub fn enabled(mut self, enabled: impl Into<bool>) -> Self {
-        self.input = self.input.enabled(enabled);
+        self.enabled = enabled.into();
+        self.input = self.input.enabled(self.enabled);
+        self
+    }
+
+    /// Lets Ctrl/Cmd+F and Ctrl/Cmd+L focus this field while it is on screen.
+    pub fn search(mut self) -> Self {
+        self.search = true;
         self
     }
 
@@ -131,9 +146,6 @@ impl TextInput {
 
     pub fn multiline(mut self, multiline: bool) -> Self {
         self.input = self.input.multiline(multiline);
-        if multiline {
-            self.input = self.input.on_pre_key_down(line_break_on_enter());
-        }
         self.multiline = multiline;
         self
     }
@@ -184,7 +196,7 @@ impl TextInput {
         mut self,
         on_pre_key_down: impl Into<Callback<Event<KeyboardEventData>, bool>>,
     ) -> Self {
-        self.input = self.input.on_pre_key_down(on_pre_key_down);
+        self.pre_key_down = Some(on_pre_key_down.into());
         self
     }
 }
@@ -286,12 +298,18 @@ fn trailing_button(
         )
 }
 
+/// What Freya's `Input` does with a key when no pre-handler is set.
+fn default_pre_key_down(e: &Event<KeyboardEventData>) -> bool {
+    e.key == Key::Named(NamedKey::Enter) || handle_multiline_key(e)
+}
+
 impl Component for TextInput {
     fn render(&self) -> impl IntoElement {
         let mut expanded = use_state(|| false);
         let mut area = use_state(Area::default);
+        let field_id = use_hook(|| self.a11y_id.unwrap_or_else(AccessibilityId::new_unique));
+        use_search_target(field_id, self.search && self.enabled);
         let mut text_height = use_state(|| 0f32);
-        let own_id = use_a11y();
 
         let mut card = rect()
             .layout(self.layout.clone())
@@ -331,11 +349,25 @@ impl Component for TextInput {
         });
 
         let mut input = self.input.clone();
-        if self.multiline
-            && let Some(on_submit) = self.on_submit.clone()
-        {
-            input = input.on_pre_key_down(submit_on_enter(self.value.clone(), on_submit, true));
+        if self.search || self.clearable {
+            input = input.a11y_id(field_id);
         }
+        let pre_key_down = self.pre_key_down.clone().or_else(|| {
+            self.multiline.then(|| match self.on_submit.clone() {
+                Some(on_submit) => submit_on_enter(self.value.clone(), on_submit, true),
+                None => line_break_on_enter(),
+            })
+        });
+        input = input.on_pre_key_down(move |e: Event<KeyboardEventData>| {
+            // A focused input swallows every key
+            if app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta()).is_some() {
+                return false;
+            }
+            match &pre_key_down {
+                Some(pre_key_down) => pre_key_down.call(e),
+                None => default_pre_key_down(&e),
+            }
+        });
         if self.max_grow.is_some() || !matches!(self.layout.height, Size::Inner) {
             input = input.height(Size::fill());
         }
@@ -383,20 +415,16 @@ impl Component for TextInput {
             ));
         }
 
-        if self.clearable {
-            let field_id = self.a11y_id.unwrap_or(own_id);
-            input = input.a11y_id(field_id);
-            if !self.value.read().is_empty() {
-                let mut value = self.value.clone();
-                input = input.trailing(trailing_button(
-                    IconType::XClose,
-                    t("oneclient.common.clear"),
-                    move |_| {
-                        value.write().clear();
-                        field_id.request_focus();
-                    },
-                ));
-            }
+        if self.clearable && !self.value.read().is_empty() {
+            let mut value = self.value.clone();
+            input = input.trailing(trailing_button(
+                IconType::XClose,
+                t("oneclient.common.clear"),
+                move |_| {
+                    value.write().clear();
+                    field_id.request_focus();
+                },
+            ));
         }
 
         card.maybe_child(sizer).maybe_child(expanded_input).child(

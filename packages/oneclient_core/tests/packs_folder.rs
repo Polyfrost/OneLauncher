@@ -524,3 +524,68 @@ async fn a_dropped_copy_of_a_switched_off_pack_is_left_alone() {
     );
     std::fs::remove_file(packs.join("dropped (2).zip")).unwrap();
 }
+
+#[tokio::test]
+async fn identical_shaders_under_different_names_all_survive_launches() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Identical", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+
+    let shared_dir = paths::shared_minecraft_dir().unwrap();
+    let shaders = shared_dir.join("shaderpacks");
+    let nested = shaders.join("BSL");
+    std::fs::create_dir_all(&nested).unwrap();
+    let names = ["BSL_v10.1.8.zip", "(Day).zip", "(Night).zip"];
+    for name in names {
+        std::fs::write(shaders.join(name), pack("bsl")).unwrap();
+    }
+    std::fs::write(nested.join("BSL_v10.1.8.zip"), pack("bsl")).unwrap();
+
+    for _ in 0..2 {
+        materialize_content(&state.services, &cluster, &shared_dir, false, false)
+            .await
+            .unwrap();
+
+        for name in names {
+            assert_eq!(
+                std::fs::read(shaders.join(name)).unwrap(),
+                pack("bsl"),
+                "{name} is still in the folder"
+            );
+        }
+        assert_eq!(
+            std::fs::read(nested.join("BSL_v10.1.8.zip")).unwrap(),
+            pack("bsl")
+        );
+        let links = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(links.len(), 1, "one artifact backs every copy");
+        assert!(names.contains(&links[0].cluster_file_name.as_str()));
+    }
+
+    PackageStore::set_artifact_enabled_to(
+        cluster.id,
+        &PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap()[0]
+            .hash,
+        false,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    for name in names {
+        std::fs::remove_file(shaders.join(name)).ok();
+    }
+    std::fs::remove_dir_all(&nested).unwrap();
+}

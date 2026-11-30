@@ -337,6 +337,8 @@ fn toolbar(
     fit.stacked |= has_chips && *chips_width.read() == 0.;
 
     let search = TextInput::new(parts.query)
+        .search()
+        .clearable()
         .placeholder(parts.placeholder)
         .width(Size::px(fit.search_w))
         .height(Size::px(CONTROL_H))

@@ -128,10 +128,11 @@ impl Component for Home {
         };
         let wheel_mover = mover.clone();
         let on_wheel = move |e: Event<WheelEventData>| {
-            if wheel_claims.any() || !e.source.is_device() {
+            if !e.source.is_device() {
                 return;
             }
             // A touchpad fling belongs to the swipe that settled the stack.
+            let claimed = wheel_claims.any();
             if e.source == WheelSource::Pixel {
                 let mut coast_at = chain.coast_at;
                 if chain.coasting() {
@@ -144,7 +145,8 @@ impl Component for Home {
                     TouchPhase::Started => finger_down.set(true),
                     TouchPhase::Ended | TouchPhase::Cancelled => {
                         finger_down.set(false);
-                        if *pass_all.peek() {
+                        // Only when the stack owns this gesture, not a list scrolled on versions
+                        if *pass_all.peek() && !claimed {
                             coast_at.set(Some(Instant::now()));
                             settle();
                         }
@@ -153,6 +155,11 @@ impl Component for Home {
                     TouchPhase::Moved => {}
                 }
             }
+
+            if claimed {
+                return;
+            }
+
             let vh = *viewport_h.peek();
             let delta = normalize_wheel_delta(e.delta_y, e.source, *scale_factor.peek());
             if delta == 0. || vh <= 0. {

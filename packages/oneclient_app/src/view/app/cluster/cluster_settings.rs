@@ -149,10 +149,10 @@ impl Component for ClusterSettings {
 
         let instance_row = {
             InstanceRow {
-                editable: cluster.user_created,
+                display_name: crate::utils::instance_display_name(&cluster),
                 facts: InstanceFacts {
                     cluster_id,
-                    name: crate::utils::instance_display_name(&cluster),
+                    name: cluster.name.clone(),
                     description: cluster.description.clone(),
                     tags: cluster.tags.clone(),
                     cover: cluster.cover_file(),
@@ -589,7 +589,7 @@ impl Component for ToggleRow {
 
 #[derive(PartialEq)]
 struct InstanceRow {
-    editable: bool,
+    display_name: String,
     facts: InstanceFacts,
 }
 
@@ -598,27 +598,19 @@ impl Component for InstanceRow {
         let mut editing = use_state(|| false);
         let mut deleting = use_state(|| false);
         let cluster_id = self.facts.cluster_id;
-        let name = self.facts.name.clone();
+        let name = self.display_name.clone();
         let facts = self.facts.clone();
-
-        let editable = self.editable;
-        let description = if editable {
-            t("oneclient.cluster.settings.instance.description.editable")
-        } else {
-            t("oneclient.cluster.settings.instance.description")
-        };
 
         let buttons = rect()
             .horizontal()
             .spacing(8.)
-            .maybe_child(editable.then(|| {
+            .child(
                 Button::new()
                     .small()
                     .secondary()
                     .on_press(move |_| editing.set(true))
-                    .text(t("oneclient.common.edit"))
-                    .into_element()
-            }))
+                    .text(t("oneclient.common.edit")),
+            )
             .child(
                 Button::new()
                     .small()
@@ -631,17 +623,9 @@ impl Component for InstanceRow {
             .vertical()
             .width(Size::fill())
             .child(settings_row(
-                if editable {
-                    IconType::Pencil01
-                } else {
-                    IconType::Trash01
-                },
-                if editable {
-                    t("oneclient.cluster.settings.instance.title")
-                } else {
-                    t("oneclient.cluster.settings.instance.delete_title")
-                },
-                description,
+                IconType::Pencil01,
+                t("oneclient.cluster.settings.instance.title"),
+                t("oneclient.cluster.settings.instance.description"),
                 buttons,
             ))
             .maybe_child(editing.read().then(|| {
@@ -1375,10 +1359,7 @@ impl Component for TextRow {
                     return;
                 }
                 last.set(raw.clone());
-                let patch = match raw.trim() {
-                    "" => Patch::Clear,
-                    v => Patch::Set(v.to_string()),
-                };
+                let patch = Patch::Set(raw.trim().to_string());
                 dispatch.update_cluster_profile(cluster_id, field.patch(patch));
             });
         }

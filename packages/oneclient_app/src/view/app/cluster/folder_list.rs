@@ -194,6 +194,8 @@ impl Component for ContentToolbar {
         fit.stacked |= unmeasured;
 
         let search = TextInput::new(self.search.unwrap_or(empty_search))
+            .search()
+            .clearable()
             .enabled(self.search.is_some())
             .placeholder(t("oneclient.cluster.package_manager.search"))
             .width(Size::px(fit.search_w))

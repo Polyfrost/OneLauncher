@@ -13,8 +13,11 @@ use crate::i18n::{format_placeholders, t, tf};
 
 pub type ClusterGroups = BTreeMap<ReleaseLine, Vec<Cluster>>;
 
-/// Keep the built-in label independent of the loader and the stored instance name.
+/// Default display title for built-in OneClient versions that have not been renamed.
 pub fn builtin_oneclient_title(cluster: &Cluster) -> Option<String> {
+    if cluster.has_own_name() {
+        return None;
+    }
     builtin_version_title(&cluster.mc_version, cluster.kind, cluster.user_created)
 }
 
@@ -275,34 +278,43 @@ pub fn format_memory_gb(mb: u32) -> String {
 /// `45` -> `45s` `540` -> `9m` `7200` -> `2h` `7384` -> `2h 3m` `180000` -> `2d 2h`
 pub fn format_duration(secs: i64) -> String {
     if secs <= 0 {
-        return "0m".to_string();
+        return format!("0{}", t("oneclient.ui.duration.minutes"));
     }
 
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3600;
     let minutes = (secs % 3600) / 60;
 
+    let sec = t("oneclient.ui.duration.seconds");
+    let min = t("oneclient.ui.duration.minutes");
+    let hr = t("oneclient.ui.duration.hours");
+    let day = t("oneclient.ui.duration.days");
+
     match (days, hours, minutes) {
-        (0, 0, 0) => format!("{secs}s"),
-        (0, 0, m) => format!("{m}m"),
-        (0, h, 0) => format!("{h}h"),
-        (0, h, m) => format!("{h}h {m}m"),
-        (d, 0, _) => format!("{d}d"),
-        (d, h, _) => format!("{d}d {h}h"),
+        (0, 0, 0) => format!("{secs}{sec}"),
+        (0, 0, m) => format!("{m}{min}"),
+        (0, h, 0) => format!("{h}{hr}"),
+        (0, h, m) => format!("{h}{hr} {m}{min}"),
+        (d, 0, _) => format!("{d}{day}"),
+        (d, h, _) => format!("{d}{day} {h}{hr}"),
     }
 }
 
 /// `3723` -> `1h 2m` `83` -> `1m 23s` `45` -> `45s`
 pub fn format_durations(secs: i64) -> String {
+    let sec = t("oneclient.ui.duration.seconds");
+    let min = t("oneclient.ui.duration.minutes");
+    let hr = t("oneclient.ui.duration.hours");
+
     if secs <= 0 {
-        return "0s".to_string();
+        return format!("0{sec}");
     }
     if secs >= 3600 {
-        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+        format!("{}{hr} {}{min}", secs / 3600, (secs % 3600) / 60)
     } else if secs >= 60 {
-        format!("{}m {}s", secs / 60, secs % 60)
+        format!("{}{min} {}{sec}", secs / 60, secs % 60)
     } else {
-        format!("{secs}s")
+        format!("{secs}{sec}")
     }
 }
 
@@ -320,6 +332,18 @@ pub fn abbreviate_number(n: u64) -> String {
 
 pub fn count_label(count: usize, one: &str, many: &str) -> String {
     format_placeholders(if count == 1 { one } else { many }, &[&count])
+}
+
+const MAX_LISTED: usize = 3;
+
+/// A short comma-separated list, with longer lists collapsed to "and N more".
+pub fn listed(names: impl Iterator<Item = String>) -> String {
+    let names: Vec<String> = names.collect();
+    let shown = names[..names.len().min(MAX_LISTED)].join(", ");
+    match names.len().saturating_sub(MAX_LISTED) {
+        0 => shown,
+        extra => tf("oneclient.actions.listed.more", &[&shown, &extra]),
+    }
 }
 
 pub fn shorten(text: &str, max_chars: usize, ellipsis: &str) -> String {
@@ -456,6 +480,12 @@ mod tests {
             ..versioned(1, "26.3")
         };
         assert_eq!(instance_display_name(&builtin), "26.3 OneClient Fabric");
+
+        let renamed_builtin = Cluster {
+            name: "Builder's world".into(),
+            ..builtin.clone()
+        };
+        assert_eq!(instance_display_name(&renamed_builtin), "Builder's world");
 
         let custom = Cluster {
             user_created: true,

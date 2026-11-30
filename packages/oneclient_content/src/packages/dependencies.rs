@@ -187,24 +187,17 @@ pub async fn find_mod_for_cluster(
 ) -> ContentResult<Option<ModInstallTarget>> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
 
-    let project = match provider.get_project(mod_id, ctx).await {
-        Ok(project) if project.content_type == ContentType::Mod => Some((project.id, project.name)),
-        Ok(project) => {
-            tracing::debug!(
-                mod_id,
-                content_type = ?project.content_type,
-                "the mod id names a project that is not a mod, searching instead"
-            );
-            search_mod(provider, mod_id, name, &cluster, ctx).await?
-        }
-        Err(err) => {
-            tracing::debug!(
-                mod_id,
-                "no project under the mod id, searching instead: {err}"
-            );
-            search_mod(provider, mod_id, name, &cluster, ctx).await?
-        }
-    };
+    let mut project = lookup_mod(provider, mod_id, name, &cluster, ctx).await?;
+    if project.is_none()
+        && let Some(alias) = published_alias(mod_id)
+    {
+        tracing::debug!(
+            mod_id,
+            alias,
+            "nothing under the manifest id, retrying under the published id"
+        );
+        project = lookup_mod(provider, alias, name, &cluster, ctx).await?;
+    }
 
     let Some((project_id, name)) = project else {
         return Ok(None);
@@ -396,6 +389,45 @@ async fn search_mod(
         .into_iter()
         .find(|hit| wanted.contains(&squash(&hit.slug)) || wanted.contains(&squash(&hit.name)))
         .map(|hit| (hit.id, hit.name)))
+}
+
+/// The id a library is published under, when a manifest's container id for it
+/// differs. OneConfig ships as the container `oneconfigv1` (what fabric.mod.json
+/// and Forge metadata ask for) but lives on Modrinth as `oneconfig`.
+fn published_alias(mod_id: &str) -> Option<&str> {
+    match mod_id {
+        "oneconfigv1" => Some("oneconfig"),
+        _ => None,
+    }
+}
+
+async fn lookup_mod(
+    provider: &dyn PackageProvider,
+    mod_id: &str,
+    name: Option<&str>,
+    cluster: &ClusterRow,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<(String, String)>> {
+    match provider.get_project(mod_id, ctx).await {
+        Ok(project) if project.content_type == ContentType::Mod => {
+            Ok(Some((project.id, project.name)))
+        }
+        Ok(project) => {
+            tracing::debug!(
+                mod_id,
+                content_type = ?project.content_type,
+                "the mod id names a project that is not a mod, searching instead"
+            );
+            search_mod(provider, mod_id, name, cluster, ctx).await
+        }
+        Err(err) => {
+            tracing::debug!(
+                mod_id,
+                "no project under the mod id, searching instead: {err}"
+            );
+            search_mod(provider, mod_id, name, cluster, ctx).await
+        }
+    }
 }
 
 fn squash(text: &str) -> String {

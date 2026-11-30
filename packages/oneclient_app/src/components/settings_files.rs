@@ -197,6 +197,8 @@ pub fn note(text: impl Into<String>, size: f32) -> Element {
 pub fn settings_file_picker(choice: FileChoice, fill: bool) -> Vec<Element> {
     let files = choice.files.read().clone();
     let search = TextInput::new(choice.query)
+        .search()
+        .clearable()
         .width(Size::fill())
         .enabled(files.as_ref().is_some_and(|files| !files.is_empty()))
         .placeholder(t("oneclient.components.settings_files.search"))

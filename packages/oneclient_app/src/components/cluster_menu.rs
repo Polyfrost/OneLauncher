@@ -34,11 +34,7 @@ impl ClusterMenuTarget {
 }
 
 pub fn cluster_title(cluster: &Cluster) -> String {
-    if !cluster.is_isolated() || cluster.user_created {
-        crate::utils::instance_display_name(cluster)
-    } else {
-        format!("{} {}", cluster.mc_version, cluster.mc_loader)
-    }
+    crate::utils::instance_display_name(cluster)
 }
 
 pub(crate) fn cluster_menu_entries(cluster_id: i64) -> [(IconType, &'static str, Route); 7] {

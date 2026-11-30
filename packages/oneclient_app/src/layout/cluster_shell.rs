@@ -362,11 +362,17 @@ impl Component for InstanceHeader {
                 .child(close);
         };
         let branded = crate::utils::builtin_oneclient_title(cluster);
-        let subtitle = if branded.is_some() {
-            cluster.mc_loader.to_string()
-        } else {
-            format!("{} · {}", cluster.mc_version, cluster.mc_loader)
-        };
+        let subtitle = cluster
+            .description
+            .clone()
+            .filter(|description| !description.trim().is_empty())
+            .unwrap_or_else(|| {
+                if branded.is_some() {
+                    cluster.mc_loader.to_string()
+                } else {
+                    format!("{} · {}", cluster.mc_version, cluster.mc_loader)
+                }
+            });
         let title = branded.unwrap_or_else(|| crate::utils::instance_display_name(cluster));
 
         header

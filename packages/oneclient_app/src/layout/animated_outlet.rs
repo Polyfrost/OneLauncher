@@ -5,7 +5,8 @@ use freya::router::*;
 use super::app_shell::{appshell_overlay, back_button, hides_overlay, navigate_back};
 use super::workspace_dialog::{RoutedPage, WorkspaceDialog, WorkspacePopup};
 use crate::Route;
-use crate::hooks::use_overlay_claims;
+use crate::hooks::{use_overlay_claims, use_search_targets};
+use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
 use crate::theme;
 use crate::ui::entrance_motion_layer;
 
@@ -51,6 +52,12 @@ fn mouse_history_allowed(
     workspace_is_topmost && mounted_dialog_count == 1
 }
 
+/// Where Ctrl/Cmd+, goes: nowhere while a popup is open or Settings is already showing.
+fn settings_shortcut(dialog: Option<WorkspaceDialog>, overlay_open: bool) -> Option<Route> {
+    (!overlay_open && dialog != Some(WorkspaceDialog::Settings))
+        .then_some(Route::SettingsLauncher {})
+}
+
 fn enter_kind(from: &Route, to: &Route) -> Enter {
     if WorkspaceDialog::for_route(to).is_some()
         || (matches!(from, Route::Browser { .. }) && matches!(to, Route::Browser { .. }))
@@ -80,6 +87,7 @@ impl Component for AnimatedAppOutlet {
         let dialog = WorkspaceDialog::for_route(&route);
         let at_home = matches!(&page, Route::Home {});
         let escape = escape_action(&route);
+        let search_targets = use_search_targets();
 
         let mut origin_route = use_state(|| page.clone());
         let mut last_route = use_state(|| page.clone());
@@ -111,6 +119,22 @@ impl Component for AnimatedAppOutlet {
                     crate::platform::open_path(&dir.to_string_lossy());
                 }
                 return;
+            }
+
+            match app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta()) {
+                Some(AppShortcut::OpenSettings) => {
+                    if let Some(settings) = settings_shortcut(dialog, key_claims.any()) {
+                        let _ = RouterContext::get().push(settings);
+                    }
+                    return;
+                }
+                Some(AppShortcut::FocusSearch) => {
+                    if search_targets.focus(&key_claims) {
+                        e.prevent_default();
+                    }
+                    return;
+                }
+                None => {}
             }
 
             if e.key != Key::Named(NamedKey::Escape) || key_claims.any() {

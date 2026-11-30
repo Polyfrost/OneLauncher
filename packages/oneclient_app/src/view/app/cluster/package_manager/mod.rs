@@ -905,7 +905,7 @@ impl Component for PackageManager {
                     chosen.iter().filter(|p| p.enabled != enabled).collect();
                 let actions: Vec<ClusterAction> = targets
                     .iter()
-                    .filter_map(|p| toggle_action(p, cluster_id, enabled))
+                    .filter_map(|p| toggle_action(p, cluster_id, content_type, enabled))
                     .collect();
                 if actions.is_empty() {
                     return;
@@ -916,13 +916,13 @@ impl Component for PackageManager {
                 }
                 let (folders, targets): (Vec<&PackageEntry>, Vec<&PackageEntry>) = targets
                     .into_iter()
-                    .filter(|p| toggle_action(p, cluster_id, false).is_some())
+                    .filter(|p| toggle_action(p, cluster_id, content_type, false).is_some())
                     .partition(|p| p.folder_pack().is_some());
                 if !folders.is_empty() {
                     mutation.mutate(ClusterAction::Batch(
                         folders
                             .iter()
-                            .filter_map(|p| toggle_action(p, cluster_id, false))
+                            .filter_map(|p| toggle_action(p, cluster_id, content_type, false))
                             .collect(),
                     ));
                 }
@@ -1018,6 +1018,7 @@ impl Component for PackageManager {
                             .chain(folder_deletable.iter().map(|(name, enabled)| {
                                 ClusterAction::RemoveFolderPack {
                                     cluster_id,
+                                    content_type,
                                     name: name.clone(),
                                     enabled: *enabled,
                                 }
@@ -1423,6 +1424,14 @@ mod tests {
             bundled_delete_action(installed, 1),
             Some(ClusterAction::SetBundlePackageRemoved { removed: true, .. })
         ));
+    }
+
+    #[test]
+    fn search_shows_hidden_packages_without_changing_the_choice() {
+        for saved in [HiddenFilter::Hide, HiddenFilter::Show] {
+            assert!(search_hidden_filter(saved, &SearchQuery::new("")) == saved);
+            assert!(search_hidden_filter(saved, &SearchQuery::new("a")) == HiddenFilter::Show);
+        }
     }
 
     #[test]

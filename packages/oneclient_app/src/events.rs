@@ -583,6 +583,8 @@ pub async fn start_launcher(
 
     oneclient_net::status::start(state.services.requester.clone());
     crate::translations::start(state.services.requester.clone());
+    // The language may have been installed before the launcher state existed
+    crate::translations::sync_discord_strings();
     oneclient_polyplus::start(
         std::sync::Arc::clone(&state.auth),
         state.services.events.clone(),

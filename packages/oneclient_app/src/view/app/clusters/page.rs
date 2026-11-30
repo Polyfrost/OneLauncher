@@ -385,7 +385,7 @@ impl Component for Clusters {
                     major: line.major,
                     key: parsed.and_then(|p| p.key()),
                     loader: cluster.mc_loader,
-                    user_created: cluster.user_created,
+                    has_own_name: cluster.has_own_name(),
                     base: Sidebar {
                         picker: line_picker(line, &cluster, &clusters_for_line, selected_cluster),
                         description: cluster.description.clone(),
@@ -526,7 +526,7 @@ pub(super) fn card_width_for(width: f32, columns: usize, gap: f32) -> f32 {
 }
 
 fn picker_caption(cluster: &Cluster) -> String {
-    if cluster.user_created {
+    if cluster.has_own_name() {
         format!("{} \u{b7} {}", cluster.name, cluster_caption(cluster))
     } else {
         crate::utils::builtin_oneclient_title(cluster).unwrap_or_else(|| cluster_caption(cluster))
@@ -678,6 +678,8 @@ fn layout_toggle(layout: State<ViewLayout>) -> Element {
 
 pub(crate) fn search_input(query: State<String>, width: Size) -> Element {
     TextInput::new(query)
+        .search()
+        .clearable()
         .width(width)
         .height(Size::px(34.))
         .placeholder(t("oneclient.clusters.page.search"))
@@ -811,7 +813,7 @@ struct LineSidebar {
     major: u32,
     key: Option<VersionKey>,
     loader: GameLoader,
-    user_created: bool,
+    has_own_name: bool,
     base: Sidebar,
 }
 
@@ -821,7 +823,7 @@ impl Component for LineSidebar {
 
         let mut sidebar = self.base.clone();
         if let Some(metadata) = metadata {
-            if !self.user_created {
+            if !self.has_own_name {
                 sidebar.title = metadata.name;
             }
             sidebar.description = sidebar.description.or(metadata.long_description);

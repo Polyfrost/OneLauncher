@@ -276,9 +276,10 @@ impl Component for SettingsShell {
 /// The same height and text size as the inputs on the settings rows
 const SEARCH_HEIGHT: f32 = 34.;
 
-fn search_box(mut search: State<String>) -> impl IntoElement {
-    let has_query = !search.read().trim().is_empty();
-    let base = TextInput::new(search)
+fn search_box(search: State<String>) -> impl IntoElement {
+    TextInput::new(search)
+        .search()
+        .clearable()
         .placeholder(t("oneclient.layout.settings.search.placeholder"))
         .width(Size::fill())
         .height(Size::px(SEARCH_HEIGHT))
@@ -287,26 +288,7 @@ fn search_box(mut search: State<String>) -> impl IntoElement {
                 .size(16.)
                 .color(colors::fg_secondary())
                 .into_element(),
-        );
-
-    if !has_query {
-        return base;
-    }
-
-    base.trailing(
-        rect()
-            .padding(Gaps::new_symmetric(2., 2.))
-            .corner_radius(rounded(6.))
-            .background(Color::TRANSPARENT)
-            .cursor(CursorIcon::Pointer)
-            .on_press(move |_| search.set(String::new()))
-            .child(
-                Icon::new(IconType::XClose)
-                    .size(16.)
-                    .color(colors::fg_secondary()),
-            )
-            .into_element(),
-    )
+        )
 }
 
 /// A title hit outranks a keyword or description hit however well those scored

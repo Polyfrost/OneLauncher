@@ -84,7 +84,7 @@ impl Component for ActiveClusterPanel {
                 .child(LobbyHeroChip);
         };
 
-        let version = format!("{} {}", cluster.mc_version, cluster.mc_loader);
+        let version = cluster.default_name();
         let (title, subtitle) = if let Some(title) = builtin_oneclient_title(&cluster) {
             let mut details = vec![cluster.mc_loader.to_string()];
             details.extend(metadata.map(|m| m.name.clone()));
@@ -93,7 +93,7 @@ impl Component for ActiveClusterPanel {
             (cluster.name.clone(), version)
         } else {
             let mut parts = vec!["OneClient".to_string()];
-            let title = if cluster.user_created {
+            let title = if cluster.has_own_name() {
                 parts.push(version);
                 cluster.name.clone()
             } else {

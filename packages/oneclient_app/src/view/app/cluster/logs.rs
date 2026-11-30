@@ -552,17 +552,10 @@ impl Component for ViewerHeader {
         } = self.clone();
         let mut width = use_state(|| 0.);
         let compact = width() < COMPACT_VIEWER_TOOLBAR_WIDTH;
-        let on_key_down = move |e: Event<KeyboardEventData>| {
-            let find = matches!(&e.key, Key::Character(c) if c.as_str().eq_ignore_ascii_case("f"))
-                && e.modifiers.contains(Modifiers::ctrl_or_meta());
-            if find && has_log {
-                e.prevent_default();
-                search_id.request_focus();
-            }
-        };
-
         let search_input = {
             let base = TextInput::new(search)
+                .search()
+                .clearable()
                 .a11y_id(search_id)
                 .enabled(has_log)
                 .leading(
@@ -599,7 +592,6 @@ impl Component for ViewerHeader {
             .cross_align(Alignment::Center)
             .content(Content::Flex)
             .spacing(10.)
-            .on_global_key_down(on_key_down)
             .child(rect().width(Size::flex(1.0)).child(search_input))
             .maybe_child((!compact).then(|| filters.clone()))
             .child(UploadToMclogs::new(upload_path, confirm));
@@ -821,6 +813,8 @@ impl Component for LogPicker {
                             )
                             .child(
                                 TextInput::new(filter)
+                                    .search()
+                                    .clearable()
                                     .auto_focus(true)
                                     .placeholder(t("oneclient.cluster.logs.picker.search"))
                                     .leading(

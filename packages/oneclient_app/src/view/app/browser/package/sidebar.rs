@@ -383,7 +383,7 @@ fn details_card(project: &ProjectDetail) -> impl IntoElement {
 }
 
 fn newest_releases_first(versions: &[String]) -> Vec<String> {
-    let mut releases: Vec<String> = versions
+    let releases: Vec<String> = versions
         .iter()
         .filter(|v| {
             v.split('.')
@@ -392,12 +392,30 @@ fn newest_releases_first(versions: &[String]) -> Vec<String> {
         })
         .cloned()
         .collect();
-    if releases.is_empty() {
-        return versions.iter().rev().cloned().collect();
-    }
-    releases.sort_by_key(|v| std::cmp::Reverse(version_sort_key(v)));
-    releases.dedup();
-    releases
+    let mut shown = if releases.is_empty() {
+        versions.to_vec()
+    } else {
+        releases
+    };
+    shown.sort_by(|a, b| game_version_key(b).cmp(&game_version_key(a)));
+    shown.dedup();
+    shown
+}
+
+fn game_version_key(version: &str) -> ((u32, u32, u32), u8, u32, &str) {
+    let (base, stage) = version.split_once('-').unwrap_or((version, ""));
+    let name = stage.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-');
+    let number = stage[name.len()..]
+        .trim_start_matches('-')
+        .parse()
+        .unwrap_or(0);
+    let rank = match name {
+        "snapshot" => 0,
+        "pre" => 1,
+        "rc" => 2,
+        _ => 3,
+    };
+    (version_sort_key(base), rank, number, version)
 }
 
 fn detail_row(icon: IconType, key: &str, value: &str) -> Element {
@@ -536,5 +554,28 @@ mod tests {
     fn snapshot_only_projects_keep_their_versions() {
         let versions: Vec<String> = ["26w13a", "26w14a"].map(String::from).to_vec();
         assert_eq!(newest_releases_first(&versions), ["26w14a", "26w13a"]);
+    }
+
+    #[test]
+    fn snapshot_only_projects_sort_by_stage_and_number() {
+        let versions: Vec<String> = [
+            "26.4-pre-1",
+            "26.4-pre-2",
+            "26.4-snapshot-10",
+            "26.4-snapshot-3",
+            "26.4-snapshot-9",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            newest_releases_first(&versions),
+            [
+                "26.4-pre-2",
+                "26.4-pre-1",
+                "26.4-snapshot-10",
+                "26.4-snapshot-9",
+                "26.4-snapshot-3",
+            ]
+        );
     }
 }

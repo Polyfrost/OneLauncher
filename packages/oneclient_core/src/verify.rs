@@ -257,16 +257,8 @@ async fn run_verify(
     verify_cluster_content(state, cluster_id, progress, &mut report).await?;
 
     let game_dir = cluster.game_dir()?;
-    report.processed_mods_kept = match state.games.dir_in_use_by(&game_dir, None) {
-        Some(holder) => {
-            tracing::info!(
-                holder,
-                "a game is using this directory; keeping its processed mods"
-            );
-            true
-        }
-        None => !clear_processed_mods(&game_dir).await,
-    };
+    let holder = state.games.dir_in_use_by(&game_dir, None);
+    report.processed_mods_kept = !clear_processed_mods(&game_dir, holder).await;
 
     // Runs `prepare` directly not the launch path which skips clusters already
     // marked `Ready` and so never heals one with deleted files
@@ -301,10 +293,18 @@ async fn run_verify(
     Ok(report)
 }
 
-async fn clear_processed_mods(game_dir: &Path) -> bool {
+async fn clear_processed_mods(game_dir: &Path, holder: Option<i64>) -> bool {
     let dir = game_dir.join(".fabric").join("processedMods");
-    if polyio::stat(&dir).await.is_err() {
+    if matches!(tokio::fs::try_exists(&dir).await, Ok(false)) {
         return true;
+    }
+
+    if let Some(holder) = holder {
+        tracing::info!(
+            holder,
+            "a game is using this directory; keeping its processed mods"
+        );
+        return false;
     }
 
     match polyio::remove_dir_all(&dir).await {
@@ -646,12 +646,29 @@ mod tests {
         std::fs::write(root.join(".fabric").join("other"), b"x").unwrap();
         std::fs::write(root.join("options.txt"), b"x").unwrap();
 
-        assert!(clear_processed_mods(&root).await);
-        assert!(clear_processed_mods(&root).await);
+        assert!(!clear_processed_mods(&root, Some(1)).await);
+        assert!(processed.join("jankson.jar").exists());
 
+        assert!(clear_processed_mods(&root, None).await);
         assert!(!processed.exists());
+
+        assert!(clear_processed_mods(&root, None).await);
+        assert!(clear_processed_mods(&root, Some(1)).await);
         assert!(root.join(".fabric").join("other").exists());
         assert!(root.join("options.txt").exists());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_processed_mods_path_is_not_reported_cleared() {
+        let root =
+            std::env::temp_dir().join(format!("oneclient-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".fabric"), b"x").unwrap();
+
+        assert!(!clear_processed_mods(&root, None).await);
 
         std::fs::remove_dir_all(&root).ok();
     }

@@ -24,7 +24,7 @@ use crate::notifications::{
     BlockedDownloads, ExistingPackView, FlaggedChoice, ModpackConfirm, ModpackImportView,
 };
 use crate::state::AppChannel;
-use crate::utils::{count_label, listed as listed_names};
+use crate::utils::{count_label, listed};
 
 enum JobSlot {
     Idle,
@@ -1123,10 +1123,6 @@ fn notify_outcome(
         ))
         .error()
         .send();
-}
-
-pub(crate) fn listed(names: impl Iterator<Item = String>) -> String {
-    listed_names(&names.collect::<Vec<_>>())
 }
 
 #[cfg(test)]

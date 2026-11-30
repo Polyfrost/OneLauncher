@@ -11,7 +11,8 @@ mod external_import;
 pub use external_import::{AlternativePick, ExternalImportJob};
 mod modpacks;
 
-pub(crate) use modpacks::{listed, modpack_job_in_shared_dir};
+pub(crate) use crate::utils::listed;
+pub(crate) use modpacks::modpack_job_in_shared_dir;
 pub use modpacks::{modpack_job_running, remember_reviewed_pack};
 mod release_migration;
 mod share;

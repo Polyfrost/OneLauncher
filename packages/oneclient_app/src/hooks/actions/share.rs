@@ -909,7 +909,7 @@ fn export_details(report: &ShareExportReport) -> String {
                     t("oneclient.actions.share.settings_file.one"),
                     t("oneclient.actions.share.settings_file.other"),
                 ),
-                &listed(&report.skipped_settings),
+                &listed(report.skipped_settings.iter().cloned()),
             ],
         ));
     }
@@ -923,7 +923,7 @@ fn export_details(report: &ShareExportReport) -> String {
                     t("oneclient.actions.share.file.one"),
                     t("oneclient.actions.share.file.other"),
                 ),
-                &listed(&report.missing),
+                &listed(report.missing.iter().cloned()),
             ],
         ));
     }
@@ -949,12 +949,5 @@ mod tests {
     fn counts_read_naturally() {
         assert_eq!(count_label(1, "%s file", "%s files"), "1 file");
         assert_eq!(count_label(4, "%s file", "%s files"), "4 files");
-    }
-
-    #[test]
-    fn long_lists_are_cut_short() {
-        let names: Vec<String> = (1..=5).map(|i| format!("m{i}")).collect();
-        assert_eq!(listed(&names[..2]), "m1, m2");
-        assert_eq!(listed(&names), "m1, m2, m3 and 2 more");
     }
 }

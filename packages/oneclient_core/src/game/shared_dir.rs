@@ -944,7 +944,9 @@ pub(crate) async fn lock_mods_sync(cluster_id: i64) -> tokio::sync::OwnedMutexGu
     > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
     let lock = {
-        let mut locks = LOCKS.lock().unwrap();
+        let mut locks = LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         locks.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
         locks.entry(cluster_id).or_default().clone()
     };
@@ -1595,7 +1597,9 @@ async fn skip_shadowed_bundle_mods(
                     .await
                     .is_ok()
             } else {
-                SAID.lock().unwrap().insert((cluster.id, item.hash.clone()))
+                SAID.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert((cluster.id, item.hash.clone()))
             };
             if newly {
                 newly_skipped.push(item.file_name.clone());
@@ -1670,7 +1674,11 @@ pub(crate) async fn jar_bundled_mod_ids(services: &LauncherServices, hash: &str)
     static BUNDLED: std::sync::Mutex<std::collections::BTreeMap<String, Vec<JarModId>>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-    if let Some(ids) = BUNDLED.lock().unwrap().get(hash) {
+    if let Some(ids) = BUNDLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(hash)
+    {
         return ids.clone();
     }
 
@@ -1680,7 +1688,10 @@ pub(crate) async fn jar_bundled_mod_ids(services: &LauncherServices, hash: &str)
 
     let ids = oneclient_content::packages::read_jar_bundled_mod_ids(&jar).await;
     if polyio::try_exists(&jar).await.unwrap_or(false) {
-        BUNDLED.lock().unwrap().insert(hash.to_owned(), ids.clone());
+        BUNDLED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(hash.to_owned(), ids.clone());
     }
     ids
 }
@@ -1760,13 +1771,19 @@ async fn cached_mod_id(hash: &str, jar: &Path) -> Option<JarModId> {
     static IDS: std::sync::Mutex<std::collections::BTreeMap<String, Option<JarModId>>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-    if let Some(id) = IDS.lock().unwrap().get(hash) {
+    if let Some(id) = IDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(hash)
+    {
         return id.clone();
     }
 
     let id = oneclient_content::packages::local_manifest::read_jar_mod_id(jar).await;
     if id.is_some() || polyio::try_exists(jar).await.unwrap_or(false) {
-        IDS.lock().unwrap().insert(hash.to_owned(), id.clone());
+        IDS.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(hash.to_owned(), id.clone());
     }
     id
 }

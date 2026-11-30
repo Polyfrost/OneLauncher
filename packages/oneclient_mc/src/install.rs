@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use futures_util::{StreamExt, stream};
 use interfrost::api::minecraft::{
@@ -818,7 +818,10 @@ pub async fn download_version_info(
 
     if let Some(cached) = cached {
         if oneclient_net::status::current().online
-            && VERSION_INFO_REFRESHED.lock().unwrap().insert(path.clone())
+            && VERSION_INFO_REFRESHED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(path.clone())
         {
             let ctx = ctx.clone();
             let version = version.clone();
@@ -852,7 +855,10 @@ pub async fn download_version_info(
 
     let info = fetch_version_info(ctx, progress, version, loader, &version_id).await?;
     polyio::write_json_atomic(&path, &info).await?;
-    VERSION_INFO_REFRESHED.lock().unwrap().insert(path);
+    VERSION_INFO_REFRESHED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(path);
     Ok(info)
 }
 

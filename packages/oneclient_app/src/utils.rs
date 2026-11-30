@@ -306,13 +306,9 @@ pub fn count_label(count: usize, one: &str, many: &str) -> String {
 const MAX_LISTED: usize = 3;
 
 /// A short comma-separated list, with longer lists collapsed to "and N more".
-pub fn listed(names: &[String]) -> String {
-    let shown = names
-        .iter()
-        .take(MAX_LISTED)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
+pub fn listed(names: impl Iterator<Item = String>) -> String {
+    let names: Vec<String> = names.collect();
+    let shown = names[..names.len().min(MAX_LISTED)].join(", ");
     match names.len().saturating_sub(MAX_LISTED) {
         0 => shown,
         extra => tf("oneclient.actions.listed.more", &[&shown, &extra]),

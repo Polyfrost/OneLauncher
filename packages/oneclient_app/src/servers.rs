@@ -350,6 +350,46 @@ mod kill_with_launcher {
     }
 }
 
+#[cfg(unix)]
+mod kill_with_launcher {
+    use std::process::Stdio;
+
+    pub fn watch(pid: u32) -> std::io::Result<tokio::process::Child> {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "read -r _; kill -TERM \"$1\"", "sh"])
+            .arg(pid.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(false);
+        oneclient_common::process::strip_appimage_env(command.as_std_mut());
+        command.spawn()
+    }
+}
+
+#[cfg(unix)]
+pub fn quit_on_signals() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    for kind in [SignalKind::terminate(), SignalKind::interrupt()] {
+        let Ok(mut signals) = signal(kind) else {
+            continue;
+        };
+        tokio::spawn(async move {
+            let mut asked = false;
+            while signals.recv().await.is_some() {
+                if asked || !servers::in_use() {
+                    std::process::exit(128 + kind.as_raw_value());
+                }
+                asked = true;
+                crate::ipc::send(crate::ipc::IpcCommand::Quit);
+            }
+        });
+    }
+}
+
 /// Asks every running server to save and stop before the launcher quits, killing what
 /// is still up after the grace period so nothing is left holding a world lock
 pub async fn stop_all() {
@@ -613,9 +653,14 @@ pub fn start(station: Station, id: String) {
                     .get("server-port")
                     .and_then(|port| port.trim().parse().ok())
                     .unwrap_or(servers::DEFAULT_PORT);
-                if any_address && std::net::TcpListener::bind(("0.0.0.0", port)).is_err() {
+                if any_address && let Err(err) = servers::check_port(port) {
+                    let reason = if err.kind() == std::io::ErrorKind::AddrInUse {
+                        "is already in use".to_string()
+                    } else {
+                        format!("cannot be opened ({err})")
+                    };
                     return Err(oneclient_core::LauncherError::Server(format!(
-                        "port {port} is already in use, change it in the server's settings"
+                        "port {port} {reason}, change it in the server's settings"
                     )));
                 }
                 let mut command = servers::server_command(&state, &server).await?;
@@ -703,6 +748,16 @@ pub fn start(station: Station, id: String) {
                         boot_failed = true;
                         if let Some(pid) = pid {
                             oneclient_core::game::kill_process(pid);
+                            let id = id.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(FORCE_AFTER).await;
+                                crate::launcher::off_ui_blocking(move || {
+                                    if same_process(&id, Some(pid)) {
+                                        force_kill(pid);
+                                    }
+                                })
+                                .await;
+                            });
                         }
                     }
                 }
@@ -1001,12 +1056,26 @@ pub fn disable_mods_and_restart(
     });
 }
 
+fn exit_code(status: std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return Some(128 + signal);
+    }
+    status.code()
+}
+
 async fn drive(
     id: String,
     mut child: tokio::process::Child,
     tx: mpsc::UnboundedSender<Output>,
     mut cmd_rx: mpsc::UnboundedReceiver<String>,
 ) {
+    #[cfg(unix)]
+    let watchdog = child.id().and_then(|pid| {
+        kill_with_launcher::watch(pid)
+            .inspect_err(|err| tracing::warn!("server will not stop with the launcher: {err}"))
+            .ok()
+    });
     let mut readers = Vec::new();
     for reader in [
         child
@@ -1078,7 +1147,11 @@ async fn drive(
         })
     });
 
-    let code = child.wait().await.ok().and_then(|s| s.code());
+    let code = child.wait().await.ok().and_then(exit_code);
+    #[cfg(unix)]
+    if let Some(mut watchdog) = watchdog {
+        let _ = watchdog.kill().await;
+    }
     if let Some(stats) = stats {
         stats.abort();
     }
@@ -2051,6 +2124,28 @@ mod tests {
             assert!(!is_saved_line(&line("<Bob> x]: Saved the game")));
             assert!(!is_saved_line(&line("<Bob> x] Saved the game")));
         }
+    }
+
+    #[test]
+    fn a_process_ended_by_a_signal_still_has_an_exit_code() {
+        #[cfg(unix)]
+        {
+            let status = std::os::unix::process::ExitStatusExt::from_raw(9);
+            assert_eq!(super::exit_code(status), Some(137));
+        }
+        assert_eq!(super::exit_code(Default::default()), Some(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_watchdog_ends_the_server_once_the_launcher_is_gone() {
+        let mut server = tokio::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let mut watchdog = super::kill_with_launcher::watch(server.id().unwrap()).unwrap();
+        assert!(server.try_wait().unwrap().is_none());
+        drop(watchdog.stdin.take());
+        let status = server.wait().await.unwrap();
+        assert_eq!(super::exit_code(status), Some(143));
+        watchdog.wait().await.unwrap();
     }
 
     #[tokio::test]

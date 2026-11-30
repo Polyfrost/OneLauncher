@@ -294,15 +294,37 @@ async fn write_zip(dir: &Path, files: Vec<PathBuf>, file: tokio::fs::File) -> La
 }
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    collect_inside(dir, &mut Vec::new(), out)
+}
+
+fn collect_inside(
+    dir: &Path,
+    parents: &mut Vec<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    let real = std::fs::canonicalize(dir)?;
+    if parents.contains(&real) {
+        return Ok(());
+    }
+    parents.push(real);
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            collect(&path, out)?;
-        } else {
+        let mut kind = entry.file_type()?;
+        if kind.is_symlink() {
+            kind = match std::fs::metadata(&path) {
+                Ok(meta) => meta.file_type(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+        }
+        if kind.is_dir() {
+            collect_inside(&path, parents, out)?;
+        } else if kind.is_file() {
             out.push(path);
         }
     }
+    parents.pop();
     Ok(())
 }
 
@@ -620,6 +642,42 @@ mod tests {
         assert!(!dir.join("world").join("a.txt").exists());
         assert!(!nether_level.exists());
         assert_eq!(list_backups(dir).await.len(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn linked_folders_are_backed_up_once_and_survive_a_restore() {
+        let tmp = polyio::tempdir().await.expect("dir");
+        let dir = tmp.dir_path();
+        let (world, elsewhere) = (dir.join("world"), dir.join("elsewhere"));
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(world.join("level.dat"), b"level").unwrap();
+        std::fs::write(elsewhere.join("r.0.0.mca"), b"region").unwrap();
+        let link = |target: &std::path::Path, at: &std::path::Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, at).unwrap();
+            #[cfg(windows)]
+            assert!(
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(at)
+                    .arg(target)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        link(&elsewhere, &world.join("region"));
+        link(&world, &world.join("loop"));
+        link(&dir.join("missing"), &world.join("dangling"));
+
+        let backup = create_backup(dir, 10).await.unwrap();
+        restore_backup(dir, &backup, 10).await.unwrap();
+
+        let restored = world.join("region").join("r.0.0.mca");
+        assert_eq!(std::fs::read(restored).unwrap(), b"region");
+        assert!(!world.join("loop").exists());
+        assert!(elsewhere.join("r.0.0.mca").is_file());
     }
 
     #[tokio::test]

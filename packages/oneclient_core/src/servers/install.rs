@@ -641,6 +641,7 @@ async fn run_logged(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     oneclient_common::process::no_window(command.as_std_mut());
+    oneclient_common::process::strip_appimage_env(command.as_std_mut());
     command.kill_on_drop(true);
     let log = std::sync::Mutex::new(std::fs::File::create(log)?);
     let mut child = command.spawn()?;

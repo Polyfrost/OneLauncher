@@ -708,6 +708,8 @@ pub mod frame {
 pub mod macos {
     use std::time::Duration;
 
+    type Id = *mut core::ffi::c_void;
+
     pub fn loop_memory_collector() {
         tokio::spawn(async {
             tokio::time::sleep(Duration::from_secs(8)).await;
@@ -732,14 +734,43 @@ pub mod macos {
     /// delegate doesn't answer `applicationShouldHandleReopen:`, so it's added to its class.
     /// Call once the event loop exists, the class is registered when it starts
     pub fn handle_dock_reopen() {
-        type Id = *mut core::ffi::c_void;
-
         // BOOL is one byte on both Intel and Apple silicon
         unsafe extern "C" fn should_handle_reopen(_: Id, _: Id, _: Id, _: i8) -> i8 {
             crate::ipc::send(crate::ipc::IpcCommand::Focus);
             1
         }
 
+        add_delegate_method(
+            c"applicationShouldHandleReopen:hasVisibleWindows:",
+            should_handle_reopen as *const core::ffi::c_void,
+            c"c@:@c",
+        );
+    }
+
+    pub fn handle_quit() {
+        const TERMINATE_CANCEL: usize = 0;
+        const TERMINATE_NOW: usize = 1;
+
+        unsafe extern "C" fn should_terminate(_: Id, _: Id, _: Id) -> usize {
+            if !oneclient_core::servers::in_use() {
+                return TERMINATE_NOW;
+            }
+            crate::ipc::send(crate::ipc::IpcCommand::Quit);
+            TERMINATE_CANCEL
+        }
+
+        add_delegate_method(
+            c"applicationShouldTerminate:",
+            should_terminate as *const core::ffi::c_void,
+            c"Q@:@",
+        );
+    }
+
+    fn add_delegate_method(
+        name: &core::ffi::CStr,
+        imp: *const core::ffi::c_void,
+        types: &core::ffi::CStr,
+    ) {
         unsafe {
             unsafe extern "C" {
                 fn objc_getClass(name: *const core::ffi::c_char) -> Id;
@@ -754,15 +785,15 @@ pub mod macos {
 
             let class = objc_getClass(c"WinitApplicationDelegate".as_ptr());
             if class.is_null() {
-                tracing::warn!("winit's app delegate is missing, the Dock icon won't reopen the window");
+                tracing::warn!("winit's app delegate is missing, could not add {name:?}");
                 return;
             }
             // Fails only if a future winit implements it itself, which is just as good
             class_addMethod(
                 class,
-                sel_registerName(c"applicationShouldHandleReopen:hasVisibleWindows:".as_ptr()),
-                should_handle_reopen as *const core::ffi::c_void,
-                c"c@:@c".as_ptr(),
+                sel_registerName(name.as_ptr()),
+                imp,
+                types.as_ptr(),
             );
         }
     }

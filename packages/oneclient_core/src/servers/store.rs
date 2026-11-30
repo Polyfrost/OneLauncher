@@ -276,9 +276,16 @@ pub async fn free_port() -> u16 {
             );
         }
     }
-    next_free_port(DEFAULT_PORT, &taken, |port| {
-        std::net::TcpListener::bind(("0.0.0.0", port)).is_ok()
-    })
+    next_free_port(DEFAULT_PORT, &taken, |port| check_port(port).is_ok())
+}
+
+pub fn check_port(port: u16) -> std::io::Result<()> {
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+    drop(TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?);
+    match TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)) {
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => Err(err),
+        _ => Ok(()),
+    }
 }
 
 fn next_free_port(
@@ -301,7 +308,7 @@ pub async fn delete_server(id: &str) -> LauncherResult<()> {
         .await
         .map_err(|e| LauncherError::Server(e.to_string()))?
         .map_err(|e| {
-            LauncherError::Server(format!("could not move server {id} to the recycle bin: {e}"))
+            LauncherError::Server(format!("could not move server {id} to the trash: {e}"))
         })
 }
 
@@ -400,7 +407,18 @@ pub async fn accept_eula(dir: &Path) -> LauncherResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_free_port, slug};
+    use super::{check_port, next_free_port, slug};
+
+    #[test]
+    fn a_port_held_on_either_address_family_is_in_use() {
+        for address in ["0.0.0.0:0", "[::]:0"] {
+            let Ok(held) = std::net::TcpListener::bind(address) else {
+                continue;
+            };
+            let port = held.local_addr().unwrap().port();
+            assert!(check_port(port).is_err(), "{address}");
+        }
+    }
 
     #[test]
     fn next_free_port_skips_ports_of_other_servers_and_bound_ones() {

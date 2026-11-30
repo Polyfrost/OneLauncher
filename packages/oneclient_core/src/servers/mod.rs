@@ -28,7 +28,7 @@ pub use players::{
 pub use properties::Properties;
 pub use store::{
     DEFAULT_MEMORY_MB, DEFAULT_PORT, LocalServer, META_FILE, PID_FILE, Platform, ServerKind, accept_eula,
-    allocate_id, clear_pid, delete_server, free_port, kill_orphan, list_servers, load_server,
+    allocate_id, check_port, clear_pid, delete_server, free_port, kill_orphan, list_servers, load_server,
     save_server, server_dir, servers_root, write_pid,
 };
 pub use crate::storage::dir_size;
@@ -120,6 +120,7 @@ pub async fn server_command(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(false);
     oneclient_common::process::no_window(command.as_std_mut());
+    oneclient_common::process::strip_appimage_env(command.as_std_mut());
     Ok(command)
 }
 

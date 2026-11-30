@@ -45,6 +45,8 @@ impl App for OneClientApp {
             platform::register_main_window(Platform::window_id());
             #[cfg(target_os = "macos")]
             platform::macos::handle_dock_reopen();
+            #[cfg(target_os = "macos")]
+            platform::macos::handle_quit();
         });
 
         let actions = use_hook(move || {
@@ -207,6 +209,9 @@ fn main() {
         oneclient_core::logger::init()
     }
     .expect("Failed to initialize logger");
+
+    #[cfg(unix)]
+    oneclient_app::servers::quit_on_signals();
 
     match adopted {
         Ok(Some(from)) => {

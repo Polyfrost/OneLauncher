@@ -48,6 +48,9 @@ const NAME_Y: f32 = 39.;
 const NAME_PIXEL: f32 = 0.43;
 /// Moves the camera back and up so a worn nameplate fits above the head
 const NAMEPLATE_FRAMING: (f32, f32) = (1.15, 2.);
+const SOLO_MARGIN: f32 = 1.1;
+/// When a still shows an emote, unless it ends sooner
+const STILL_SECONDS: f32 = 1.;
 const MAX_EFFECT_QUADS: usize = 4096;
 
 #[derive(PartialEq, Clone)]
@@ -65,6 +68,7 @@ pub struct PlayerModel {
     zoom: f32,
     focus_y: f32,
     draggable: bool,
+    solo: bool,
 }
 
 impl PlayerModel {
@@ -83,6 +87,7 @@ impl PlayerModel {
             zoom: 1.0,
             focus_y: 0.0,
             draggable: true,
+            solo: false,
         }
     }
 
@@ -98,6 +103,12 @@ impl PlayerModel {
 
     pub fn draggable(mut self, draggable: bool) -> Self {
         self.draggable = draggable;
+        self
+    }
+
+    /// Draws the cosmetics alone, framed to fit
+    pub fn solo(mut self, solo: bool) -> Self {
+        self.solo = solo;
         self
     }
 
@@ -155,6 +166,7 @@ struct Look {
     cape: Option<Bytes>,
     cosmetics: Vec<(api::BodySlot, CosmeticBundle)>,
     emote: Option<CosmeticBundle>,
+    solo: bool,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -183,6 +195,8 @@ struct Player {
     effect_textures: Vec<Option<SkImage>>,
     quads: Vec<f32>,
     nameplate: Option<Nameplate>,
+    /// Center and radius of what a solo look draws
+    solo: Option<([f32; 3], f32)>,
     aura: Option<usize>,
     start: Option<Instant>,
     /// When a one-shot emote plays again, and how often.
@@ -213,11 +227,20 @@ impl Player {
                 Some(_) => NAMEPLATE_FRAMING,
                 None => (1., 0.),
             };
+            let (distance, target) = match self.solo {
+                Some((center, radius)) => {
+                    let zoomed = frame.distance / CAM_DIST;
+                    let narrow = (w / fit).min(1.);
+                    let fits = radius / (FOV_Y_DEG.to_radians() * 0.5).sin() / narrow;
+                    (fits * SOLO_MARGIN * zoomed, center)
+                }
+                None => (frame.distance * back, [0., frame.target_y + up, 0.]),
+            };
             let camera = Camera::orbit(
                 -frame.yaw.to_degrees(),
                 frame.pitch.to_degrees(),
-                frame.distance * back,
-                [0., frame.target_y + up, 0.],
+                distance,
+                target,
             );
             let projection = Projection::new(&camera.view, [w, fit]);
             self.pose(frame.seconds);
@@ -326,6 +349,15 @@ impl Player {
         (quads, front)
     }
 
+    /// The moment a still of the emote is taken at
+    fn still_seconds(&self) -> f32 {
+        if self.look.as_ref().is_none_or(|look| look.emote.is_none()) {
+            return 0.;
+        }
+        let ends = self.replay.map(|(period, _)| (period - EMOTE_PAUSE) / 2.);
+        ends.map_or(STILL_SECONDS, |middle| middle.min(STILL_SECONDS))
+    }
+
     fn seconds(&self) -> f32 {
         self.start.map_or(0., |start| start.elapsed().as_secs_f32())
     }
@@ -377,6 +409,9 @@ impl Player {
             let index = FIRST_COSMETIC + index;
             if let Some(engine) = &cosmetic.engine {
                 let colors = &cosmetic.colors;
+                if !look.solo && roaming_pet(engine) {
+                    continue;
+                }
                 self.load_engine(&mut scene, &mut textures, index, *slot, engine, colors);
                 continue;
             }
@@ -391,11 +426,12 @@ impl Player {
                 .as_deref()
                 .and_then(|json| serde_json::from_slice::<serde_json::Value>(json).ok());
             // Flying and walking pets roam beside the player in game; only shoulder pets attach.
-            if pet.as_ref().is_some_and(|pet| {
+            let roams = pet.as_ref().is_some_and(|pet| {
                 !pet["archetype"]
                     .as_str()
                     .is_some_and(|kind| kind.eq_ignore_ascii_case("shoulder"))
-            }) {
+            });
+            if roams && !look.solo {
                 continue;
             }
             let model = match plusrenderer::bedrock::parse_one(geometry) {
@@ -463,6 +499,13 @@ impl Player {
                 worn.engine.as_deref()?.effect_texture(path)?.image()
             })
             .collect();
+        self.solo = None;
+        if look.solo {
+            // Hidden rather than unloaded, since cosmetics hang off its bones
+            scene.set_visible(PLAYER, false);
+            scene.pose(0.);
+            self.solo = bounds(&scene.build_mesh(&Affine::IDENTITY).positions);
+        }
         self.scene = scene;
         self.textures = textures;
         self.start = Some(Instant::now());
@@ -498,9 +541,6 @@ impl Player {
             EngineAsset::Cosmetic {
                 asset, colorway, ..
             } => {
-                if roaming_pet(engine) {
-                    return;
-                }
                 if let Err(err) = scene.load_asset(index, asset.clone()) {
                     tracing::warn!("cosmetic failed to load: {err:?}");
                     return;
@@ -523,6 +563,25 @@ impl Player {
             }
         }
     }
+}
+
+/// The center and radius around `x, y, z` triples
+fn bounds(positions: &[f32]) -> Option<([f32; 3], f32)> {
+    let (points, _) = positions.as_chunks::<3>();
+    let first = *points.first()?;
+    let (min, max) = points.iter().fold((first, first), |(min, max), p| {
+        (
+            std::array::from_fn(|i| min[i].min(p[i])),
+            std::array::from_fn(|i| max[i].max(p[i])),
+        )
+    });
+    let center = std::array::from_fn(|i| (min[i] + max[i]) / 2.);
+    let radius = (0..3)
+        .map(|i| (max[i] - min[i]).powi(2))
+        .sum::<f32>()
+        .sqrt()
+        / 2.;
+    (radius > 0.).then_some((center, radius))
 }
 
 /// Flying and walking pets roam beside the player in game; only shoulder pets attach.
@@ -559,6 +618,7 @@ impl Component for PlayerModel {
             cape: self.cape.clone(),
             cosmetics: self.cosmetics.clone(),
             emote: self.emote.clone(),
+            solo: self.solo,
         };
         {
             let mut player = player.borrow_mut();
@@ -623,7 +683,12 @@ impl Component for PlayerModel {
         let draggable = self.draggable;
         let distance = CAM_DIST / (self.zoom * *wheel_zoom.read());
         let target_y = MODEL_CENTER_Y + self.focus_y;
-        let (cur_yaw, cur_pitch, now) = (yaw(), pitch(), seconds());
+        let now = if draggable {
+            seconds()
+        } else {
+            player.borrow().still_seconds()
+        };
+        let (cur_yaw, cur_pitch) = (yaw(), pitch());
         let tint = self.particle_color.map(|color| color as u32);
         let draw_player = player.clone();
 
@@ -958,6 +1023,7 @@ mod tests {
             cape: None,
             cosmetics: worn.map(|bundle| (slot, bundle)).into_iter().collect(),
             emote,
+            solo: false,
         });
         player
     }
@@ -1028,5 +1094,41 @@ mod tests {
         );
         // The particle sits on the feet, below the view's middle
         assert!(a.y.max(c.y) > 500., "{a:?} {c:?}");
+    }
+
+    #[test]
+    fn solo_draws_a_roaming_pet_without_the_player() {
+        let geometry = r#"{"format_version":"1.12.0","minecraft:geometry":[{
+            "description":{"identifier":"geometry.ufo","texture_width":16,"texture_height":16},
+            "bones":[{"name":"ufo","pivot":[0,0,0],"cubes":[{"origin":[-4,0,-4],"size":[8,4,8],"uv":[0,0]}]}]}]}"#;
+        let pet = || {
+            let files = vec![
+                file("ufo.geo.json", geometry),
+                file("pet.json", r#"{"archetype":"flying"}"#),
+            ];
+            CosmeticBundle::read(files, None).unwrap()
+        };
+        let load = |solo| {
+            let mut player = Player::default();
+            player.load(Look {
+                skin: Bytes::new(),
+                slim: false,
+                cape: None,
+                cosmetics: vec![(api::BodySlot::Pet, pet())],
+                emote: None,
+                solo,
+            });
+            let mesh = player.scene.build_mesh(&Affine::IDENTITY);
+            let slots: Vec<u32> = mesh.runs.iter().map(|run| run.texture).collect();
+            (slots, player.solo)
+        };
+        let (slots, framed) = load(false);
+        assert!(slots.iter().all(|slot| *slot == PLAYER as u32));
+        assert_eq!(framed, None);
+
+        let (slots, framed) = load(true);
+        assert!(!slots.is_empty() && slots.iter().all(|slot| *slot != PLAYER as u32));
+        let (_, radius) = framed.unwrap();
+        assert!((radius - 6.).abs() < 0.01, "{radius}");
     }
 }

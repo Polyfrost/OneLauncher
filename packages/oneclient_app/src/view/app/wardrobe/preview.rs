@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use super::page::{
     BACK_VIEW_TYPES, Section, Selection, Shared, WardrobeData, add_to_cart, cart_key, cart_name,
-    collection_label, is_new, perform, perform_then, pick_key, shop_thumbnail, toggle_owned,
-    type_label, variant_label, variant_options,
+    collection_label, is_new, perform, perform_then, pet_thumbnail, pick_key, shop_thumbnail,
+    toggle_owned, type_label, variant_label, variant_options,
 };
 use super::parts::{BACK_YAW, CapeSource, CoverThumb, FRONT_YAW, LookThumb, money, price_label};
 use crate::components::{
@@ -573,10 +573,7 @@ impl Component for PreviewPanel {
         let try_on: Vec<_> = tried.map_or_else(Vec::new, |group| {
             // Hide the group's other slots so switching hands doesn't show both
             equipped.retain(|_, id| group.variants.iter().all(|variant| variant.id != *id));
-            data.resolved_pick(group)
-                .into_iter()
-                .filter_map(|(slot, id)| Some((slot, data.bundle_keys(data.variant(id)?.1)?)))
-                .collect()
+            data.pick_bundles(group)
         });
         let cosmetics = data.look_cosmetics(&equipped, try_on);
         let emote = match &picked {
@@ -610,17 +607,24 @@ impl Component for PreviewPanel {
                     } else {
                         Size::flex(1.)
                     })
-                    .child(LookThumb {
-                        uuid: data.uuid.clone(),
-                        skin,
-                        cape,
-                        cosmetics,
-                        emote,
-                        particle_color,
-                        yaw: if show_back { BACK_YAW } else { FRONT_YAW },
-                        zoom: 1.0,
-                        interactive: true,
-                    }),
+                    .child(
+                        match owned.filter(|group| group.kind == api::CosmeticType::Pet) {
+                            Some(pet) => pet_thumbnail(data, data.pick_bundles(pet), true),
+                            None => LookThumb {
+                                solo: false,
+                                uuid: data.uuid.clone(),
+                                skin,
+                                cape,
+                                cosmetics,
+                                emote,
+                                particle_color,
+                                yaw: if show_back { BACK_YAW } else { FRONT_YAW },
+                                zoom: 1.0,
+                                interactive: true,
+                            }
+                            .into_element(),
+                        },
+                    ),
             )
             .child(overlay)
             .maybe_child((!footer.is_empty()).then(|| {

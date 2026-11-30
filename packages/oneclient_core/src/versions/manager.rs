@@ -95,7 +95,10 @@ impl VersionsManager {
 
         if !added.is_empty() {
             tracing::info!(added = ?added, "versions manifest gained new versions");
-            let mut pending = self.added.lock().unwrap();
+            let mut pending = self
+                .added
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for target in added {
                 if !pending.contains(&target) {
                     pending.push(target);
@@ -123,7 +126,12 @@ impl VersionsManager {
     }
 
     pub fn take_added_versions(&self) -> Vec<ReleaseTarget> {
-        std::mem::take(&mut *self.added.lock().unwrap())
+        std::mem::take(
+            &mut *self
+                .added
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     #[tracing::instrument(level = "debug", skip(services))]

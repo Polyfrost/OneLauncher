@@ -99,7 +99,6 @@ impl Component for ClusterSettings {
 
         let instance_row = {
             InstanceRow {
-                editable: cluster.user_created,
                 facts: InstanceFacts {
                     cluster_id,
                     name: cluster.name.clone(),
@@ -526,7 +525,6 @@ impl Component for ToggleRow {
 
 #[derive(PartialEq)]
 struct InstanceRow {
-    editable: bool,
     facts: InstanceFacts,
 }
 
@@ -538,24 +536,16 @@ impl Component for InstanceRow {
         let name = self.facts.name.clone();
         let facts = self.facts.clone();
 
-        let editable = self.editable;
-        let description = if editable {
-            t("oneclient.cluster.settings.instance.description.editable")
-        } else {
-            t("oneclient.cluster.settings.instance.description")
-        };
-
         let buttons = rect()
             .horizontal()
             .spacing(8.)
-            .maybe_child(editable.then(|| {
+            .child(
                 Button::new()
                     .small()
                     .secondary()
                     .on_press(move |_| editing.set(true))
-                    .text(t("oneclient.common.edit"))
-                    .into_element()
-            }))
+                    .text(t("oneclient.common.edit")),
+            )
             .child(
                 Button::new()
                     .small()
@@ -570,7 +560,7 @@ impl Component for InstanceRow {
             .child(settings_row(
                 IconType::Pencil01,
                 t("oneclient.cluster.settings.instance.title"),
-                description,
+                t("oneclient.cluster.settings.instance.description"),
                 buttons,
             ))
             .maybe_child(editing.read().then(|| {
@@ -1326,10 +1316,7 @@ impl Component for TextRow {
                     return;
                 }
                 last.set(raw.clone());
-                let patch = match raw.trim() {
-                    "" => Patch::Clear,
-                    v => Patch::Set(v.to_string()),
-                };
+                let patch = Patch::Set(raw.trim().to_string());
                 dispatch.update_cluster_profile(cluster_id, field.patch(patch));
             });
         }
@@ -2001,6 +1988,8 @@ impl Component for GameOptionsModal {
                 .color(colors::fg_secondary())
                 .into_element(),
             TextInput::new(search)
+                .search()
+                .clearable()
                 .placeholder(t("oneclient.cluster.settings.game_options.search"))
                 .width(Size::fill())
                 .into_element(),

@@ -622,6 +622,8 @@ fn header(
         )
         .child(
             TextInput::new(query)
+                .search()
+                .clearable()
                 .width(Size::px(search_width))
                 .placeholder(t("oneclient.browser.index.search"))
                 .leading(
@@ -797,7 +799,7 @@ impl Component for SidePicker {
 /// Falls back to the bare version while the manifest hasn't arrived or doesn't cover it
 fn version_name(metadata: &[VersionMetadata], cluster: &Cluster) -> String {
     if cluster.user_created {
-        return format!("{} {}", cluster.mc_version, cluster.mc_loader);
+        return cluster.default_name();
     }
     parse_mc_version(&cluster.mc_version)
         .and_then(|parsed| {

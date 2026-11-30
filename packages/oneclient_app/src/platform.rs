@@ -1,9 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use freya::prelude::{Platform, WindowConfig, WinitPlatformExt, spawn_global};
+use freya::prelude::{
+    Code, Key, Modifiers, Platform, RendererContext, WindowConfig, WinitPlatformExt, spawn_global,
+};
 use freya::radio::RadioStation;
 use freya::winit::window::WindowId;
+use freya_core::integration::{KeyboardEventName, PlatformEvent};
+use freya_winit::plugins::PluginHandle;
 use oneclient_core::settings::LaunchBehaviour;
 
 use crate::state::{AppChannel, AppState};
@@ -31,6 +35,29 @@ pub fn register_main_window(id: WindowId) {
 #[must_use]
 pub fn main_window() -> Option<WindowId> {
     MAIN_WINDOW.get()
+}
+
+#[must_use]
+pub fn type_line_break() -> bool {
+    if MAIN_WINDOW_CONFIG.with_borrow(Option::is_none) {
+        return false;
+    }
+
+    let window = Platform::window_id();
+    drop(
+        Platform::get().post_callback(move |ctx: &mut RendererContext| {
+            PluginHandle::new(ctx.proxy).send_platform_event(
+                PlatformEvent::Keyboard {
+                    name: KeyboardEventName::KeyDown,
+                    key: Key::Character("\n".into()),
+                    code: Code::Unidentified,
+                    modifiers: Modifiers::empty(),
+                },
+                window,
+            );
+        }),
+    );
+    true
 }
 
 pub fn focus_window() {
@@ -127,6 +154,7 @@ pub fn follow_game(
 }
 
 pub fn open_url(url: &str) {
+    let url = url.trim();
     if !has_allowed_scheme(url) {
         tracing::warn!("refused to open url with a disallowed scheme: {url}");
         return;
@@ -189,14 +217,66 @@ fn select_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
         .map_err(std::io::Error::other)
 }
 
+/// winit can't see the desktop color scheme on Linux, so ask the settings portal.
+/// Calls `on_change` with `true` for dark and `false` for light, once at startup and then on
+/// every change. It blocks while the portal is around, so keep it off the UI thread
+#[cfg(target_os = "linux")]
+pub fn watch_portal_color_scheme(mut on_change: impl FnMut(bool)) -> zbus::Result<()> {
+    use zbus::zvariant::OwnedValue;
+
+    const NAMESPACE: &str = "org.freedesktop.appearance";
+    const KEY: &str = "color-scheme";
+
+    let connection = zbus::blocking::Connection::session()?;
+    let proxy = zbus::blocking::Proxy::new(
+        &connection,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+    )?;
+    // subscribe before the first read so a change in between is not lost
+    let changes = proxy.receive_signal_with_args("SettingChanged", &[(0, NAMESPACE), (1, KEY)])?;
+    let initial: OwnedValue = proxy
+        .call("ReadOne", &(NAMESPACE, KEY))
+        .or_else(|_| proxy.call("Read", &(NAMESPACE, KEY)))?;
+    if let Some(dark) = scheme_is_dark(&initial) {
+        on_change(dark);
+    }
+    for message in changes {
+        let Ok((_, _, value)) = message.body().deserialize::<(String, String, OwnedValue)>() else {
+            continue;
+        };
+        if let Some(dark) = scheme_is_dark(&value) {
+            on_change(dark);
+        }
+    }
+    Ok(())
+}
+
+/// 0 is no preference, 1 is dark and 2 is light. `Read` wraps the u32 in an extra variant
+#[cfg(target_os = "linux")]
+fn scheme_is_dark(value: &zbus::zvariant::Value<'_>) -> Option<bool> {
+    use zbus::zvariant::Value;
+
+    match value {
+        Value::U32(1) => Some(true),
+        Value::U32(2) => Some(false),
+        Value::Value(inner) => scheme_is_dark(inner),
+        _ => None,
+    }
+}
+
+/// Some url handlers split arguments on control characters, so those are refused
 fn has_allowed_scheme(url: &str) -> bool {
-    let Some((scheme, _)) = url.split_once(':') else {
+    if url != url.trim() || url.chars().any(char::is_control) {
+        return false;
+    }
+
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
 
-    ALLOWED_URL_SCHEMES
-        .iter()
-        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    ALLOWED_URL_SCHEMES.contains(&parsed.scheme())
 }
 
 #[cfg(target_os = "linux")]
@@ -735,6 +815,33 @@ pub mod macos {
                 should_handle_reopen as *const core::ffi::c_void,
                 c"c@:@c".as_ptr(),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_allowed_scheme;
+
+    #[test]
+    fn only_well_formed_links_with_an_allowed_scheme_open() {
+        for url in [
+            "https://polyfrost.org",
+            "HTTP://localhost:8000/icon.png",
+            "mailto:someone@example.com",
+        ] {
+            assert!(has_allowed_scheme(url), "{url}");
+        }
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            r"C:\Windows\System32",
+            "https:",
+            " https://polyfrost.org",
+            "https://polyfrost.org\n--flag",
+            "http://example.com\u{0}",
+        ] {
+            assert!(!has_allowed_scheme(url), "{url:?}");
         }
     }
 }

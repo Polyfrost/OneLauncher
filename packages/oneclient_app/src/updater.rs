@@ -211,7 +211,14 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
         let total = downloaded.get().max(1);
         events.progress(progress_id, &label, total, total);
 
-        update.install(bytes)?;
+        if let Err(err) = install(&update, bytes) {
+            events.fail_progress(
+                progress_id,
+                t("oneclient.updater.available.title"),
+                tf("oneclient.updater.manual.body", &[&version, &RELEASES_URL]),
+            );
+            return Err(err);
+        }
 
         // Converts the same download card into its finished state rather than adding a second
         events.finish_progress(
@@ -225,6 +232,69 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
 
     tracing::info!("update installed; restart to apply");
     Ok(())
+}
+
+#[cfg(windows)]
+fn install(update: &Update, bytes: Vec<u8>) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    use cargo_packager_updater::UpdateFormat;
+
+    if !matches!(update.format, UpdateFormat::Nsis) {
+        return Ok(update.install(bytes)?);
+    }
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let installer = std::env::temp_dir().join(format!("oneclient-update-{}.exe", Uuid::new_v4()));
+    std::fs::write(&installer, &bytes)?;
+
+    let win_config = update.config.windows.clone().unwrap_or_default();
+    let args: Vec<String> = win_config
+        .install_mode
+        .unwrap_or_default()
+        .nsis_args()
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .chain(win_config.installer_args.unwrap_or_default())
+        .collect();
+
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let powershell =
+        std::path::Path::new(&system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+
+    let mut quoted = std::ffi::OsString::from("\"");
+    quoted.push(&installer);
+    quoted.push("\"");
+
+    let mut via_powershell = std::process::Command::new(powershell);
+    via_powershell
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "Start-Process"])
+        .arg(&quoted);
+    if !args.is_empty() {
+        via_powershell.arg("-ArgumentList").arg(args.join(", "));
+    }
+
+    if let Err(err) = via_powershell.spawn() {
+        tracing::warn!(%err, "could not start the installer through PowerShell; starting it directly");
+        if let Err(err) = std::process::Command::new(&installer)
+            .creation_flags(DETACHED_PROCESS)
+            .args(&args)
+            .spawn()
+        {
+            let _ = std::fs::remove_file(&installer);
+            return Err(anyhow::anyhow!(err).context("installer failed to start"));
+        }
+    }
+
+    std::process::exit(0);
+}
+
+#[cfg(not(windows))]
+fn install(update: &Update, bytes: Vec<u8>) -> anyhow::Result<()> {
+    Ok(update.install(bytes)?)
 }
 
 #[cfg(test)]

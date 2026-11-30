@@ -190,6 +190,7 @@ pub fn settings_file_picker(choice: FileChoice, fill: bool) -> Vec<Element> {
     };
     let search = TextInput::new(choice.query)
         .search()
+        .clearable()
         .width(Size::fill())
         .placeholder(t("oneclient.components.settings_files.search"))
         .leading(

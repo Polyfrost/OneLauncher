@@ -14,9 +14,9 @@ use crate::components::{
     disable_request, guard_disable, run_guarded, toggle_action,
 };
 use crate::hooks::{
-    ClusterAction, EssentialGuardKind, disable_warnings, package_meta_batch, use_cluster_mutation,
-    use_disable_confirm, use_disable_warnings, use_dispatch, use_essential_guard,
-    use_game_snapshot, use_package_meta_batch, use_selection, use_view_state,
+    ClusterAction, EssentialGuardKind, PackageCheck, disable_warnings, package_meta_batch,
+    use_cluster_mutation, use_disable_confirm, use_disable_warnings, use_dispatch,
+    use_essential_guard, use_game_snapshot, use_package_meta_batch, use_selection, use_view_state,
 };
 use crate::i18n::{t, tf};
 
@@ -866,7 +866,7 @@ impl Component for PackageManager {
                     chosen.iter().filter(|p| p.enabled != enabled).collect();
                 let actions: Vec<ClusterAction> = targets
                     .iter()
-                    .filter_map(|p| toggle_action(p, cluster_id, enabled))
+                    .filter_map(|p| toggle_action(p, cluster_id, content_type, enabled))
                     .collect();
                 if actions.is_empty() {
                     return;
@@ -877,13 +877,13 @@ impl Component for PackageManager {
                 }
                 let (folders, targets): (Vec<&PackageEntry>, Vec<&PackageEntry>) = targets
                     .into_iter()
-                    .filter(|p| toggle_action(p, cluster_id, false).is_some())
+                    .filter(|p| toggle_action(p, cluster_id, content_type, false).is_some())
                     .partition(|p| p.folder_pack().is_some());
                 if !folders.is_empty() {
                     mutation.mutate(ClusterAction::Batch(
                         folders
                             .iter()
-                            .filter_map(|p| toggle_action(p, cluster_id, false))
+                            .filter_map(|p| toggle_action(p, cluster_id, content_type, false))
                             .collect(),
                     ));
                 }
@@ -907,10 +907,16 @@ impl Component for PackageManager {
             .into()
         };
 
-        let checkable: Vec<(String, String)> = chosen
+        let checkable: Vec<PackageCheck> = chosen
             .iter()
             .filter(|p| p.update_checkable())
-            .filter_map(|p| Some((p.hash.clone()?, p.name.clone())))
+            .filter_map(|p| {
+                Some(PackageCheck {
+                    hash: p.hash.clone()?,
+                    name: p.name.clone(),
+                    modpack: p.modpack.clone(),
+                })
+            })
             .collect();
 
         let bulk = Bulk {
@@ -973,6 +979,7 @@ impl Component for PackageManager {
                             .chain(folder_deletable.iter().map(|(name, enabled)| {
                                 ClusterAction::RemoveFolderPack {
                                     cluster_id,
+                                    content_type,
                                     name: name.clone(),
                                     enabled: *enabled,
                                 }

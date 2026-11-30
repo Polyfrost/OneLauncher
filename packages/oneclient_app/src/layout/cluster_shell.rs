@@ -164,18 +164,18 @@ impl Component for ClusterShell {
 
         let header = cluster.as_ref().map(|cluster| {
             let loader_version = format!("{} {}", cluster.mc_loader, cluster.mc_version);
-            let (title, subtitle) = if cluster.user_created {
-                let subtitle = cluster
-                    .description
-                    .clone()
-                    .filter(|d| !d.trim().is_empty())
-                    .unwrap_or(loader_version);
-                (cluster.name.clone(), subtitle)
+            let description = cluster.description.clone().filter(|d| !d.trim().is_empty());
+            let title = if cluster.has_own_name() {
+                cluster.name.clone()
             } else {
-                let subtitle = metadata
-                    .and_then(|m| m.long_description)
-                    .unwrap_or_else(|| cluster.name.clone());
-                (loader_version, subtitle)
+                loader_version.clone()
+            };
+            let subtitle = if cluster.user_created {
+                description.unwrap_or(loader_version)
+            } else {
+                description
+                    .or_else(|| metadata.and_then(|m| m.long_description))
+                    .unwrap_or_else(|| cluster.name.clone())
             };
             cluster_header(
                 title,

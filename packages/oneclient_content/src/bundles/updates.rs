@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use oneclient_db::dao::artifact as artifact_dao;
@@ -58,6 +58,8 @@ impl Default for Prefetches {
 }
 
 pub const BUNDLE_APPLY_BUDGET: Duration = Duration::from_secs(60);
+/// Longer launch budget for an instance with no bundle files yet, so it doesn't start with an empty mods folder
+pub(crate) const FIRST_BUNDLE_INSTALL_BUDGET: Duration = Duration::from_secs(5 * 60);
 
 fn prefetch_key(file: &BundleFile) -> String {
     let sha1 = match &file.kind {
@@ -77,7 +79,11 @@ fn shared_prefetch(
     ctx: &ContentCtx,
 ) -> SharedPrefetch {
     let key = prefetch_key(file);
-    let mut running = ctx.prefetches.running.lock().unwrap();
+    let mut running = ctx
+        .prefetches
+        .running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if let Some((task, source)) = running.get(&key) {
         if let Some(child) = child {
             source.mirror_into(child.clone());
@@ -97,7 +103,11 @@ fn shared_prefetch(
         async move {
             let _permit = ctx.prefetches.permits.acquire().await;
             let fetched = prefetch_bundle_file(&file, Some(&source), &ctx).await;
-            ctx.prefetches.running.lock().unwrap().remove(&key);
+            ctx.prefetches
+                .running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
             fetched.map_err(|err| format!("{err:#}"))
         }
     });
@@ -137,7 +147,7 @@ pub(crate) async fn prefetch_until(
 
 fn cluster_lock(cluster_id: i64) -> Arc<AsyncMutex<()>> {
     let locks = CLUSTER_UPDATE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = locks.lock().unwrap();
+    let mut map = locks.lock().unwrap_or_else(PoisonError::into_inner);
     map.entry(cluster_id)
         .or_insert_with(|| Arc::new(AsyncMutex::new(())))
         .clone()
@@ -161,10 +171,7 @@ pub async fn cluster_has_bundle_content(cluster_id: i64, ctx: &ContentCtx) -> Co
         return Ok(false);
     }
 
-    if !bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
-        .await?
-        .is_empty()
-    {
+    if bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? {
         return Ok(true);
     }
 
@@ -1764,7 +1771,7 @@ mod tests {
             unreachable_file(),
             external_revision,
         ] {
-            let _ = shared_prefetch(&file, None, &ctx);
+            drop(shared_prefetch(&file, None, &ctx));
         }
 
         assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 7);

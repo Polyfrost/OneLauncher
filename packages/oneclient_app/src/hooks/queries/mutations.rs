@@ -1,6 +1,7 @@
 use freya::query::{Mutation, MutationCapability, QueriesStorage, UseMutation, use_mutation};
-use oneclient_common::domain::GameLoader;
+use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::LiveSync;
+use oneclient_core::clusters::Cluster;
 use oneclient_db::models::{ClusterId, ClusterKind};
 use std::path::PathBuf;
 
@@ -155,22 +156,7 @@ pub(crate) async fn take_bundles(
     let state = state.clone();
     let bundles = bundles.to_vec();
     let failure = crate::launcher::off_ui(async move {
-        match state.clusters.set_takes_bundles(cluster_id).await {
-            Ok(cluster) => {
-                let failure = set_up_bundles(&state, &cluster, Some(&bundles)).await;
-                oneclient_content::modpacks::recheck_duplicates(
-                    cluster_id,
-                    oneclient_content::modpacks::MODPACK_BUNDLE_NAME,
-                    &state.services.content(),
-                )
-                .await;
-                failure
-            }
-            Err(err) => {
-                tracing::warn!(cluster_id, error = %err, "could not turn on bundles for the improved instance");
-                Some(err.to_string())
-            }
-        }
+        turn_on_bundles(&state, cluster_id, Some(&bundles)).await
     })
     .await;
     if let Some(reason) = failure {
@@ -179,6 +165,29 @@ pub(crate) async fn take_bundles(
             .body(reason)
             .error()
             .send();
+    }
+}
+
+pub(crate) async fn turn_on_bundles(
+    state: &std::sync::Arc<oneclient_core::LauncherState>,
+    cluster_id: ClusterId,
+    selected: Option<&[String]>,
+) -> Option<String> {
+    match state.clusters.set_takes_bundles(cluster_id).await {
+        Ok(cluster) => {
+            let failure = set_up_bundles(state, &cluster, selected).await;
+            oneclient_content::modpacks::recheck_duplicates(
+                cluster_id,
+                oneclient_content::modpacks::MODPACK_BUNDLE_NAME,
+                &state.services.content(),
+            )
+            .await;
+            failure
+        }
+        Err(err) => {
+            tracing::warn!(cluster_id, error = %err, "could not turn on bundles for the instance");
+            Some(err.to_string())
+        }
     }
 }
 
@@ -258,11 +267,13 @@ pub enum ClusterAction {
     },
     SetFolderPackEnabled {
         cluster_id: ClusterId,
+        content_type: ContentType,
         name: String,
         enabled: bool,
     },
     RemoveFolderPack {
         cluster_id: ClusterId,
+        content_type: ContentType,
         name: String,
         enabled: bool,
     },
@@ -390,21 +401,39 @@ impl MutationCapability for ClusterMutation {
             }
             ClusterAction::SetFolderPackEnabled {
                 cluster_id,
+                content_type,
                 name,
                 enabled,
             } => {
-                folder_pack_op(&state, *cluster_id, |dir| async move {
-                    oneclient_core::game::set_folder_pack_enabled(&dir, name, *enabled).await
+                let launcher = state.clone();
+                folder_pack_op(&state, *cluster_id, |cluster| async move {
+                    oneclient_core::game::set_folder_pack_enabled(
+                        &launcher.services,
+                        &cluster,
+                        *content_type,
+                        name,
+                        *enabled,
+                    )
+                    .await
                 })
                 .await
             }
             ClusterAction::RemoveFolderPack {
                 cluster_id,
+                content_type,
                 name,
                 enabled,
             } => {
-                folder_pack_op(&state, *cluster_id, |dir| async move {
-                    oneclient_core::game::remove_folder_pack(&dir, name, *enabled).await
+                let launcher = state.clone();
+                folder_pack_op(&state, *cluster_id, |cluster| async move {
+                    oneclient_core::game::remove_folder_pack(
+                        &launcher.services,
+                        &cluster,
+                        *content_type,
+                        name,
+                        *enabled,
+                    )
+                    .await
                 })
                 .await
             }
@@ -899,7 +928,7 @@ async fn folder_pack_op<F, Fut>(
     op: F,
 ) -> Result<(), oneclient_content::ContentError>
 where
-    F: FnOnce(PathBuf) -> Fut,
+    F: FnOnce(Cluster) -> Fut,
     Fut: std::future::Future<Output = std::io::Result<()>>,
 {
     let invalid = |err: &dyn std::fmt::Display| oneclient_content::ContentError::InvalidData {
@@ -910,8 +939,7 @@ where
         .get(cluster_id)
         .await
         .map_err(|e| invalid(&e))?;
-    let dir = cluster.game_dir().map_err(|e| invalid(&e))?;
-    op(dir).await.map_err(|e| invalid(&e))
+    op(cluster).await.map_err(|e| invalid(&e))
 }
 
 fn notify_reset(

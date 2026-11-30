@@ -1,7 +1,7 @@
 //! Its own Freya window sharing no radio station or query storage with the main one all it needs is the process-wide channel in [`oneclient_core::logger::console`]
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use freya::prelude::*;
 use oneclient_core::logger;
@@ -68,14 +68,16 @@ fn raise_to_debug() {
     }
 
     if logger::set_filter(&logger::debug_directives()).is_ok() {
-        *PREVIOUS_DIRECTIVES.lock().expect("console directives") = Some(previous);
+        *PREVIOUS_DIRECTIVES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(previous);
     }
 }
 
 fn restore_directives() {
     let Some(previous) = PREVIOUS_DIRECTIVES
         .lock()
-        .expect("console directives")
+        .unwrap_or_else(PoisonError::into_inner)
         .take()
     else {
         return;
@@ -235,6 +237,7 @@ fn view_row(
             rect().width(Size::flex(1.0)).child(
                 TextInput::new(search)
                     .search()
+                    .clearable()
                     .placeholder(t("oneclient.console.filter_placeholder"))
                     .leading(
                         Icon::new(IconType::SearchMd)

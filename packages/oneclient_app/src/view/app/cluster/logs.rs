@@ -441,6 +441,7 @@ pub fn viewer_controls(
 ) -> impl IntoElement {
     let search_input = {
         let base = TextInput::new(search)
+            .clearable()
             .a11y_id(search_id)
             .search()
             .enabled(has_log)
@@ -624,6 +625,7 @@ impl Component for LogPicker {
                             .child(
                                 TextInput::new(filter)
                                     .search()
+                                    .clearable()
                                     .auto_focus(true)
                                     .placeholder(t("oneclient.cluster.logs.picker.search"))
                                     .leading(

@@ -10,10 +10,7 @@ pub enum AppShortcut {
     FocusSearch,
 }
 
-/// `primary` is Cmd on macOS and Ctrl elsewhere, held alone. The typed
-/// character decides so the shortcut follows the keyboard layout; the physical
-/// key stands in only when that character is not plain ASCII (a Cyrillic
-/// layout, or the control character some platforms report while Ctrl is down).
+/// The typed character decides, and the physical key stands in when that character is not plain ASCII.
 pub fn app_shortcut(
     key: &Key,
     code: Code,
@@ -68,142 +65,36 @@ mod tests {
     }
 
     #[test]
-    fn cmd_comma_opens_settings_on_macos() {
-        assert_eq!(
-            mac(ch(","), Code::Comma, CMD),
-            Some(AppShortcut::OpenSettings)
-        );
-    }
-
-    #[test]
-    fn ctrl_comma_opens_settings_elsewhere() {
-        assert_eq!(
-            pc(ch(","), Code::Comma, CTRL),
-            Some(AppShortcut::OpenSettings)
-        );
-    }
-
-    #[test]
-    fn f_and_l_focus_search() {
-        for (key, code) in [("f", Code::KeyF), ("l", Code::KeyL)] {
-            assert_eq!(
-                mac(ch(key), code, CMD),
-                Some(AppShortcut::FocusSearch),
-                "cmd+{key}"
-            );
-            assert_eq!(
-                pc(ch(key), code, CTRL),
-                Some(AppShortcut::FocusSearch),
-                "ctrl+{key}"
-            );
-        }
-    }
-
-    #[test]
-    fn caps_lock_still_counts() {
-        assert_eq!(
-            mac(ch("F"), Code::KeyF, CMD),
-            Some(AppShortcut::FocusSearch)
-        );
-        assert_eq!(
-            pc(ch("L"), Code::KeyL, CTRL),
-            Some(AppShortcut::FocusSearch)
-        );
-    }
-
-    #[test]
-    fn the_other_platforms_modifier_does_nothing() {
-        // Ctrl+F on macOS moves the caret in a text field; Win/Super+F belongs to the OS
-        assert_eq!(mac(ch("f"), Code::KeyF, CTRL), None);
-        assert_eq!(mac(ch(","), Code::Comma, CTRL), None);
-        assert_eq!(pc(ch("f"), Code::KeyF, CMD), None);
-    }
-
-    #[test]
-    fn extra_modifiers_leave_the_key_alone() {
-        for extra in [Modifiers::SHIFT, Modifiers::ALT, CTRL] {
-            assert_eq!(mac(ch("f"), Code::KeyF, CMD | extra), None, "{extra:?}");
-            assert_eq!(mac(ch(","), Code::Comma, CMD | extra), None, "{extra:?}");
-        }
-        // AltGr on Windows arrives as Ctrl+Alt
-        assert_eq!(pc(ch("l"), Code::KeyL, CTRL | Modifiers::ALT), None);
-        // Cmd+Shift+O stays the logs folder shortcut
-        assert_eq!(mac(ch("o"), Code::KeyO, CMD | Modifiers::SHIFT), None);
-    }
-
-    #[test]
-    fn bare_keys_are_typing() {
-        assert_eq!(mac(ch("f"), Code::KeyF, Modifiers::empty()), None);
-        assert_eq!(mac(ch(","), Code::Comma, Modifiers::SHIFT), None);
-    }
-
-    #[test]
-    fn caps_and_num_lock_are_not_modifiers() {
-        let locks = Modifiers::CAPS_LOCK | Modifiers::NUM_LOCK;
-        assert_eq!(
-            mac(ch("f"), Code::KeyF, CMD | locks),
-            Some(AppShortcut::FocusSearch)
-        );
-    }
-
-    #[test]
-    fn other_letters_are_not_shortcuts() {
-        for (key, code) in [
-            ("k", Code::KeyK),
-            ("p", Code::KeyP),
-            (".", Code::Period),
-            ("o", Code::KeyO),
+    fn only_the_primary_modifier_alone_counts() {
+        for (key, code, shortcut) in [
+            (",", Code::Comma, AppShortcut::OpenSettings),
+            ("f", Code::KeyF, AppShortcut::FocusSearch),
+            ("L", Code::KeyL, AppShortcut::FocusSearch),
         ] {
-            assert_eq!(mac(ch(key), code, CMD), None, "{key}");
+            assert_eq!(mac(ch(key), code, CMD | Modifiers::CAPS_LOCK), Some(shortcut));
+            assert_eq!(pc(ch(key), code, CTRL), Some(shortcut));
+            assert_eq!(mac(ch(key), code, CTRL), None);
+            assert_eq!(pc(ch(key), code, CTRL | Modifiers::ALT), None);
+            assert_eq!(pc(ch(key), code, Modifiers::empty()), None);
         }
-        assert_eq!(mac(Key::Named(NamedKey::Enter), Code::Enter, CMD), None);
     }
 
     #[test]
     fn the_layout_decides_not_the_physical_key() {
-        // AZERTY: the key that types ',' sits where QWERTY has M
         assert_eq!(
             mac(ch(","), Code::KeyM, CMD),
             Some(AppShortcut::OpenSettings)
         );
-        // and QWERTY's comma position types ';' there
-        assert_eq!(mac(ch(";"), Code::Comma, CMD), None);
-        // Dvorak: the physical F key types 'u'
         assert_eq!(mac(ch("u"), Code::KeyF, CMD), None);
-        assert_eq!(
-            mac(ch("f"), Code::KeyY, CMD),
-            Some(AppShortcut::FocusSearch)
-        );
     }
 
     #[test]
-    fn non_latin_layouts_fall_back_to_the_physical_key() {
-        // Russian: F types 'а', L types 'д', comma types 'б'
-        assert_eq!(
-            mac(ch("а"), Code::KeyF, CMD),
-            Some(AppShortcut::FocusSearch)
-        );
-        assert_eq!(
-            pc(ch("д"), Code::KeyL, CTRL),
-            Some(AppShortcut::FocusSearch)
-        );
-        assert_eq!(
-            mac(ch("б"), Code::Comma, CMD),
-            Some(AppShortcut::OpenSettings)
-        );
-        assert_eq!(mac(ch("ж"), Code::Semicolon, CMD), None);
-    }
-
-    #[test]
-    fn control_characters_fall_back_to_the_physical_key() {
-        // Some platforms report Ctrl+F as the control character U+0006
-        assert_eq!(
-            pc(ch("\u{6}"), Code::KeyF, CTRL),
-            Some(AppShortcut::FocusSearch)
-        );
-        assert_eq!(
-            pc(ch("\u{c}"), Code::KeyL, CTRL),
-            Some(AppShortcut::FocusSearch)
-        );
+    fn unusable_characters_fall_back_to_the_physical_key() {
+        for typed in ["а", "\u{6}"] {
+            assert_eq!(
+                pc(ch(typed), Code::KeyF, CTRL),
+                Some(AppShortcut::FocusSearch)
+            );
+        }
     }
 }

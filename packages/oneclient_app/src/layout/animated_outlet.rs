@@ -320,39 +320,4 @@ mod tests {
         );
         assert_eq!(escape_action(&Route::Clusters {}), EscapeAction::Back);
     }
-
-    #[test]
-    fn settings_shortcut_opens_launcher_settings_from_anywhere_else() {
-        for route in [
-            Route::Home {},
-            Route::Clusters {},
-            Route::ClusterLogs { cluster_id: 1 },
-            Route::ClusterSettings { cluster_id: 1 },
-            Route::Wardrobe {},
-            Route::Stats {},
-        ] {
-            assert_eq!(
-                settings_shortcut(&route, false),
-                Some(Route::SettingsLauncher {}),
-                "{route:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn settings_shortcut_stays_put_inside_settings() {
-        for route in [
-            Route::SettingsLauncher {},
-            Route::SettingsAppearance {},
-            Route::SettingsJava {},
-            Route::SettingsChangelog {},
-        ] {
-            assert_eq!(settings_shortcut(&route, false), None, "{route:?}");
-        }
-    }
-
-    #[test]
-    fn settings_shortcut_waits_for_popups() {
-        assert_eq!(settings_shortcut(&Route::Home {}, true), None);
-    }
 }

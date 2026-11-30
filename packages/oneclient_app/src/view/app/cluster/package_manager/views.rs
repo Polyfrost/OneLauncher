@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::PoisonError;
 
 use super::*;
 
@@ -13,7 +14,7 @@ use crate::components::{
     Segment, SegmentedControl, TextInput, bundled_delete_action, package_context_menu,
     parse_folder_pack_id, run_guarded, use_shared_delete,
 };
-use crate::hooks::{ClusterAction, Selection, use_cluster_mutation, use_dispatch};
+use crate::hooks::{ClusterAction, PackageCheck, Selection, use_cluster_mutation, use_dispatch};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, rounded_px, text_size};
@@ -434,6 +435,7 @@ pub(super) fn toolbar_bar(
     let mut controls: Vec<Element> = vec![
         TextInput::new(search)
             .search()
+            .clearable()
             .placeholder(t("oneclient.cluster.package_manager.search"))
             .width(Size::px(180.))
             .leading(
@@ -989,7 +991,9 @@ impl Component for ContentBox {
             })
             .collect();
         use_side_effect_with_deps(&copy_groups, move |groups| {
-            let mut request = crate::hooks::COPIES_REQUEST.lock().unwrap();
+            let mut request = crate::hooks::COPIES_REQUEST
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let Some((_, wanted)) = request.as_ref().filter(|(cluster, _)| *cluster == cluster_id)
             else {
                 return;
@@ -1019,6 +1023,7 @@ impl Component for ContentBox {
                 cluster.mutate(match parse_folder_pack_id(&hash) {
                     Some((name, enabled)) => ClusterAction::RemoveFolderPack {
                         cluster_id,
+                        content_type,
                         name: name.to_string(),
                         enabled,
                     },
@@ -1046,7 +1051,7 @@ impl Component for ContentBox {
                 let order = order.clone();
                 let click_key = key.clone();
                 let copies_key = key.clone();
-                PackageRow::new(item, cluster_id, package_type)
+                PackageRow::new(item, cluster_id, package_type, content_type)
                     .layout(layout)
                     .selection(is_selected, selecting, move |()| {
                         selection.click(click_key.clone(), &order)
@@ -1124,7 +1129,7 @@ impl Component for ContentBox {
                         .width(Size::fill())
                         .height(Size::px(CARD_H))
                         .child(
-                            PackageRow::new(entry, cluster_id, package_type)
+                            PackageRow::new(entry, cluster_id, package_type, content_type)
                                 .on_context(move |(x, y)| menu.set(Some((x, y, for_menu.clone()))))
                                 .key(key),
                         )
@@ -1225,14 +1230,21 @@ impl Component for ContentBox {
                     on_delete,
                     on_bundled,
                     (move |()| selection.toggle(key.clone())).into(),
-                    item.hash.clone().filter(|_| item.update_checkable()).map(|hash| {
-                        let dispatch = dispatch.clone();
-                        let package = (hash, item.name.clone());
-                        (move |()| {
-                            dispatch.check_package_updates(cluster_id, vec![package.clone()])
-                        })
-                        .into()
-                    }),
+                    item.hash
+                        .clone()
+                        .filter(|_| item.update_checkable())
+                        .map(|hash| {
+                            let dispatch = dispatch.clone();
+                            let package = PackageCheck {
+                                hash,
+                                name: item.name.clone(),
+                                modpack: item.modpack.clone(),
+                            };
+                            (move |()| {
+                                dispatch.check_package_updates(cluster_id, vec![package.clone()])
+                            })
+                            .into()
+                        }),
                 )
             };
             menu_for

@@ -122,6 +122,7 @@ impl Component for ListPane {
                     .child(
                         TextInput::new(query)
                             .search()
+                            .clearable()
                             .width(Size::fill())
                             .height(Size::px(32.))
                             .font_size(text_size(12.))

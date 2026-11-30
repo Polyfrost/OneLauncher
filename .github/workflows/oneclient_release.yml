@@ -258,7 +258,11 @@ jobs:
           CI: 'true'
           CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
           CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
-        run: cargo packager --release --formats ${{ matrix.formats }} --verbose
+        run: |
+          cargo packager --release --formats ${{ matrix.formats }} --verbose
+          for deb in target/release/*.deb; do
+            cargo packager signer sign "$deb"
+          done
 
       - name: Resolve packager output dir
         id: outdir

@@ -5322,8 +5322,12 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plusrenderer"
 version = "0.1.0"
-source = "git+https://github.com/Polyfrost/plusrenderer?rev=914ddf8cae388126407d86925a05fa3db085ebbc#914ddf8cae388126407d86925a05fa3db085ebbc"
+source = "git+https://github.com/Polyfrost/plusrenderer?tag=v1.3.0#c0ef02a1bba8503efec9bb1d9c0974f7fc51d0dc"
 dependencies = [
+ "crc32fast",
+ "libm",
+ "miniz_oxide 0.8.9",
+ "png",
  "serde",
  "serde_json",
 ]

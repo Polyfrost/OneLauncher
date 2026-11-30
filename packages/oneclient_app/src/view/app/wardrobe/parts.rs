@@ -7,9 +7,11 @@ use crate::components::{
 use freya::elements::image::{AspectRatio, ImageHandle, image};
 use freya::engine::prelude::{SkData, SkImage};
 use oneclient_polyplus::api::{BodySlot, SwatchArt};
+use oneclient_polyplus::colors::AURA_SLOT;
 
 use crate::AppAssets;
-use crate::hooks::wardrobe::{use_cosmetic_bundle, use_swatch};
+use crate::components::CosmeticBundle;
+use crate::hooks::wardrobe::{CosmeticBundleKeys, use_cosmetic_bundle, use_swatch};
 use crate::hooks::{loaded_image, settled_or_loading, use_cached_image};
 use crate::i18n::t;
 use crate::theme::{colors, rounded, rounded_px, text_size};
@@ -39,7 +41,7 @@ fn global_point(event: &Event<PressEventData>) -> Option<(f32, f32)> {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum CapeSource {
     Mojang(String),
-    Plus(String),
+    Plus(CosmeticBundleKeys),
 }
 
 #[derive(Clone, PartialEq)]
@@ -213,7 +215,7 @@ pub(super) fn price_label(
 pub(super) struct Swatch {
     pub id: i32,
     pub name: String,
-    pub texture: Option<String>,
+    pub texture: Option<CosmeticBundleKeys>,
     pub cape: bool,
     pub selected: bool,
 }
@@ -993,7 +995,7 @@ pub(super) struct LookThumb {
     pub uuid: String,
     pub skin: Option<(String, bool)>,
     pub cape: Option<CapeSource>,
-    pub cosmetics: Vec<(BodySlot, String)>,
+    pub cosmetics: Vec<(BodySlot, CosmeticBundleKeys)>,
     pub emote: Option<String>,
     pub particle_color: Option<i32>,
     pub yaw: f32,
@@ -1001,7 +1003,7 @@ pub(super) struct LookThumb {
     pub interactive: bool,
 }
 
-const COSMETIC_SLOTS: [BodySlot; 10] = [
+const COSMETIC_SLOTS: [BodySlot; 14] = [
     BodySlot::Backpack,
     BodySlot::Glasses,
     BodySlot::Wings,
@@ -1012,6 +1014,10 @@ const COSMETIC_SLOTS: [BodySlot; 10] = [
     BodySlot::Boots,
     BodySlot::Shoulder,
     BodySlot::Pet,
+    BodySlot::Tail,
+    BodySlot::Nameplate,
+    BodySlot::EffectA,
+    BodySlot::EffectB,
 ];
 
 impl Component for LookThumb {
@@ -1023,20 +1029,20 @@ impl Component for LookThumb {
             Some(CapeSource::Mojang(url)) => Some(url.clone()),
             _ => None,
         };
-        let plus_url = match &self.cape {
-            Some(CapeSource::Plus(url)) => Some(url.clone()),
+        let plus_keys = match &self.cape {
+            Some(CapeSource::Plus(keys)) => Some(keys.clone()),
             _ => None,
         };
         let mojang_query = use_cached_image(mojang_url.clone(), 0);
-        let plus_query = use_cosmetic_bundle(plus_url.clone());
-        let url_for = |slot: BodySlot| {
+        let plus_query = use_cosmetic_bundle(plus_keys.clone());
+        let keys_for = |slot: BodySlot| {
             self.cosmetics
                 .iter()
                 .find(|(worn, _)| *worn == slot)
-                .map(|(_, url)| url.clone())
+                .map(|(_, keys)| keys.clone())
         };
-        let cosmetic_queries = COSMETIC_SLOTS.map(|slot| use_cosmetic_bundle(url_for(slot)));
-        let emote_query = use_cosmetic_bundle(self.emote.clone());
+        let cosmetic_queries = COSMETIC_SLOTS.map(|slot| use_cosmetic_bundle(keys_for(slot)));
+        let emote_query = use_cosmetic_bundle(self.emote.clone().map(CosmeticBundleKeys::new));
 
         let skin = self.skin.as_ref().map(|(url, slim)| {
             let bytes = loaded_image(Some(url.as_str()), &skin_query)
@@ -1044,25 +1050,34 @@ impl Component for LookThumb {
                 .unwrap_or_else(|| default_skin(*slim));
             (bytes, *slim)
         });
-        let cape = match (&mojang_url, &plus_url) {
+        let cape = match (&mojang_url, &plus_keys) {
             (Some(url), _) => {
                 loaded_image(Some(url.as_str()), &mojang_query).map(|(_, bytes)| bytes)
             }
-            (None, Some(_)) => {
-                settled_or_loading(&plus_query).and_then(|bundle| bundle.sheet.or(bundle.texture))
-            }
+            (None, Some(keys)) => settled_or_loading(&plus_query).and_then(|bundle| {
+                let colors = keys.colors.clone();
+                CosmeticBundle { colors, ..bundle }.cape()
+            }),
             (None, None) => None,
         };
         let cosmetics = COSMETIC_SLOTS
             .iter()
             .zip(&cosmetic_queries)
-            .filter(|(slot, _)| url_for(**slot).is_some())
-            .filter_map(|(slot, query)| Some((*slot, settled_or_loading(query)?)))
+            .filter_map(|(slot, query)| {
+                let mut colors = keys_for(*slot)?.colors;
+                // An aura's palette follows the particle color, even where no palette is saved
+                if *slot == BodySlot::Aura {
+                    colors.remove(AURA_SLOT);
+                    colors.extend(self.particle_color.map(|rgb| (AURA_SLOT.into(), rgb)));
+                }
+                let bundle = settled_or_loading(query)?;
+                Some((*slot, CosmeticBundle { colors, ..bundle }))
+            })
             .collect();
         let emote = self
             .emote
             .as_ref()
-            .and_then(|_| settled_or_loading(&emote_query)?.animation);
+            .and_then(|_| settled_or_loading(&emote_query));
 
         PlayerModel::new(self.uuid.clone())
             .skin(skin)

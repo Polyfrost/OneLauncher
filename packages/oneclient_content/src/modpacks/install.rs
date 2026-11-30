@@ -679,7 +679,6 @@ async fn candidate_files(locations: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
-#[tracing::instrument(level = "debug", skip(found, ctx), fields(files = found.len()))]
 pub async fn store_blocked_files(
     found: &[(PathBuf, BlockedFile)],
     ctx: &ContentCtx,
@@ -697,6 +696,7 @@ pub async fn store_blocked_files(
     Ok(())
 }
 
+#[tracing::instrument(level = "debug", skip(found, ctx), fields(files = found.len()))]
 pub async fn import_blocked_files(
     cluster_id: i64,
     bundle_name: &str,

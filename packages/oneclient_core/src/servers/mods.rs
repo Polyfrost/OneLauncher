@@ -4,9 +4,9 @@ use std::sync::{LazyLock, Mutex};
 
 use oneclient_common::domain::{ContentType, ProviderId};
 use oneclient_content::packages::{
-    DependencyKind, DependencyResolution, FileIdentity, InstalledPackage, PackageStore,
+    DependencyKind, DependencyResolution, FileIdentity, InstalledPackage, PackageStore, ProjectDetail,
     ReleaseType, ResolvedDependency, VersionDetail, VersionSummary, curseforge_fingerprint,
-    modrinth_client_only, modrinth_plugin_versions, store::artifact_absolute_path,
+    modrinth_client_only, modrinth_plugin_versions, store::artifact_absolute_path, version_web_url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,6 +35,13 @@ pub struct ModSource {
     pub project_id: String,
     pub version_id: String,
     pub version_number: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualDownload {
+    pub name: String,
+    pub version: String,
+    pub url: Option<String>,
 }
 
 const SOURCES_FILE: &str = "oneclient-mods.json";
@@ -353,11 +360,15 @@ fn usable_text(value: &str) -> Option<String> {
 fn parse_mcmod(bytes: &[u8]) -> Parsed {
     let text = String::from_utf8_lossy(bytes);
     let json: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
-    let first = json
-        .get("modList")
-        .unwrap_or(&json)
-        .as_array()
-        .and_then(|mods| mods.first());
+    let mods = json.get("modList").unwrap_or(&json).as_array();
+    let first = mods.and_then(|mods| mods.first());
+    let ids = mods
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("modid").and_then(Value::as_str))
+        .filter_map(usable_text)
+        .filter(|id| id != "examplemod")
+        .collect();
     let text = |key: &str| {
         first
             .and_then(|m| m.get(key))
@@ -383,7 +394,10 @@ fn parse_mcmod(bytes: &[u8]) -> Parsed {
             ..ServerMod::default()
         },
         icon_path: text("logoFile").map(|p| p.trim_start_matches('/').to_string()),
-        meta: ModMeta::default(),
+        meta: ModMeta {
+            ids,
+            ..ModMeta::default()
+        },
     }
 }
 
@@ -422,7 +436,10 @@ fn parse_plugin_yml(text: &str) -> Parsed {
             ..ServerMod::default()
         },
         icon_path: None,
-        meta: ModMeta::default(),
+        meta: ModMeta {
+            ids: value("name").into_iter().collect(),
+            ..ModMeta::default()
+        },
     }
 }
 
@@ -449,9 +466,13 @@ pub async fn record_sources(
         }
     }
     sources.retain(|file, _| present.contains(file));
+    write_sources(dir, &sources).await
+}
+
+async fn write_sources(dir: &Path, sources: &HashMap<String, ModSource>) -> LauncherResult<()> {
     let target = dir.join(SOURCES_FILE);
     let tmp = target.with_extension("json.tmp");
-    tokio::fs::write(&tmp, serde_json::to_vec_pretty(&sources)?).await?;
+    tokio::fs::write(&tmp, serde_json::to_vec_pretty(sources)?).await?;
     tokio::fs::rename(&tmp, &target).await?;
     Ok(())
 }
@@ -460,23 +481,58 @@ type FileKey = (PathBuf, u64, Option<std::time::SystemTime>);
 
 static UNKNOWN: LazyLock<Mutex<HashSet<FileKey>>> = LazyLock::new(Default::default);
 
-pub async fn identify_mods(
+#[derive(Debug)]
+pub struct FoundSource {
+    file: String,
+    key: FileKey,
+    source: ModSource,
+}
+
+async fn file_key(path: PathBuf) -> FileKey {
+    let meta = tokio::fs::metadata(&path).await.ok();
+    (
+        path,
+        meta.as_ref().map_or(0, std::fs::Metadata::len),
+        meta.and_then(|m| m.modified().ok()),
+    )
+}
+
+async fn identify_mods(state: &LauncherState, dir: &Path, folder: &str) -> LauncherResult<bool> {
+    let found = find_sources(state, dir, folder).await?;
+    record_found(dir, folder, found).await
+}
+
+pub async fn record_found(
+    dir: &Path,
+    folder: &str,
+    found: Vec<FoundSource>,
+) -> LauncherResult<bool> {
+    let known = read_sources(dir).await;
+    let mut unchanged = Vec::new();
+    for FoundSource { file, key, source } in found {
+        if !known.contains_key(&file) && file_key(key.0.clone()).await == key {
+            unchanged.push((file, source));
+        }
+    }
+    let any = !unchanged.is_empty();
+    if any {
+        record_sources(dir, folder, unchanged).await?;
+    }
+    Ok(any)
+}
+
+pub async fn find_sources(
     state: &LauncherState,
     dir: &Path,
     folder: &str,
-) -> LauncherResult<bool> {
+) -> LauncherResult<Vec<FoundSource>> {
     let sources = read_sources(dir).await;
     let mut pending = Vec::new();
     if let Ok(mut entries) = tokio::fs::read_dir(dir.join(folder)).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().to_string();
             let base = name.trim_end_matches(DISABLED).to_string();
-            let meta = entry.metadata().await.ok();
-            let key = (
-                entry.path(),
-                meta.as_ref().map_or(0, std::fs::Metadata::len),
-                meta.and_then(|m| m.modified().ok()),
-            );
+            let key = file_key(entry.path()).await;
             if base.ends_with(".jar")
                 && !sources.contains_key(&base)
                 && !UNKNOWN.lock().unwrap().contains(&key)
@@ -486,7 +542,7 @@ pub async fn identify_mods(
         }
     }
     if pending.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
 
     let ctx = state.services.content();
@@ -503,16 +559,17 @@ pub async fn identify_mods(
         .await
         .map_err(std::io::Error::other)??;
         match oneclient_db::dao::artifact::get_release_by_hash(&ctx.db, &identity.sha1).await? {
-            Some(row) => found.push((
-                base,
-                ModSource {
+            Some(row) => found.push(FoundSource {
+                file: base,
+                key,
+                source: ModSource {
                     provider: ProviderId::from_repr(row.provider as u8)
                         .unwrap_or(ProviderId::Modrinth),
                     project_id: row.project_id,
                     version_id: row.version_id,
                     version_number: row.display_version,
                 },
-            )),
+            }),
             None => identities.push((base, key, identity)),
         }
     }
@@ -525,15 +582,16 @@ pub async fn identify_mods(
         .await?;
     for (base, key, identity) in identities {
         match matched.get(&identity.sha1) {
-            Some((provider, version)) => found.push((
-                base,
-                ModSource {
+            Some((provider, version)) => found.push(FoundSource {
+                file: base,
+                key,
+                source: ModSource {
                     provider: *provider,
                     project_id: version.project_id.clone(),
                     version_id: version.version_id.clone(),
                     version_number: version.version_number.clone(),
                 },
-            )),
+            }),
             None if complete => {
                 UNKNOWN.lock().unwrap().insert(key);
             }
@@ -541,11 +599,85 @@ pub async fn identify_mods(
         }
     }
 
-    let any = !found.is_empty();
-    if any {
-        record_sources(dir, folder, found).await?;
+    Ok(found)
+}
+
+pub async fn add_mods(
+    state: &LauncherState,
+    server: &LocalServer,
+    picked: Vec<PathBuf>,
+) -> LauncherResult<()> {
+    let dir = server.dir()?;
+    let folder = server.content_folder();
+    let mut copied = Vec::new();
+    let result = copy_mods(&dir, folder, &picked, &mut copied).await;
+    if let Err(err) = identify_mods(state, &dir, folder).await {
+        tracing::warn!(%err, "could not identify the added mods");
     }
-    Ok(any)
+    let dropped = drop_replaced(&dir, folder, &copied).await;
+    result.and(dropped)
+}
+
+async fn copy_mods(
+    dir: &Path,
+    folder: &str,
+    picked: &[PathBuf],
+    copied: &mut Vec<String>,
+) -> LauncherResult<()> {
+    let mods = dir.join(folder);
+    tokio::fs::create_dir_all(&mods).await?;
+    for source in picked {
+        let Some(name) = source.file_name() else {
+            continue;
+        };
+        let target = mods.join(name);
+        if let (Ok(from), Ok(to)) = (
+            tokio::fs::canonicalize(source).await,
+            tokio::fs::canonicalize(&target).await,
+        ) && from == to
+        {
+            continue;
+        }
+        let name = name.to_string_lossy().to_string();
+        let mut sources = read_sources(dir).await;
+        if sources.remove(&name).is_some() {
+            write_sources(dir, &sources).await?;
+        }
+        copy_jar(source, &target).await?;
+        let disabled = mods.join(format!("{name}{DISABLED}"));
+        copied.push(name);
+        remove_if_present(&disabled).await?;
+    }
+    Ok(())
+}
+
+async fn drop_replaced(dir: &Path, folder: &str, added: &[String]) -> LauncherResult<()> {
+    let mods = dir.join(folder);
+    let sources = read_sources(dir).await;
+    for name in added {
+        let Some(source) = sources.get(name) else {
+            continue;
+        };
+        let ids = mod_meta(&mods.join(name)).await.ids;
+        if ids.is_empty() {
+            continue;
+        }
+        let replaced = replaced_jars(
+            &mods,
+            &sources,
+            source.provider,
+            &source.project_id,
+            &ids,
+            None,
+        )
+        .await;
+        for file in replaced.iter().filter(|file| !added.contains(file)) {
+            for path in [mods.join(file), mods.join(format!("{file}{DISABLED}"))] {
+                remove_if_present(&path).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn install_mod(
@@ -554,7 +686,8 @@ pub async fn install_mod(
     provider_id: ProviderId,
     project_id: &str,
     version_id: &str,
-) -> LauncherResult<()> {
+    updating: Option<&str>,
+) -> LauncherResult<Vec<ManualDownload>> {
     let ctx = state.services.content();
     let provider = state.services.packages.get(provider_id)?;
     let project = provider.get_project(project_id, &ctx).await?;
@@ -586,14 +719,16 @@ pub async fn install_mod(
     }
 
     let sources = read_sources(&dir).await;
-    let installed = list_mods(&dir, folder)
-        .await
-        .into_iter()
-        .filter_map(|m| m.source)
+    let present = list_mods(&dir, folder).await;
+    let stay_disabled = updating.is_some() && all_disabled(&present, |m| from_project(m, provider_id, &version.project_id));
+    let installed = present
+        .iter()
+        .filter_map(|m| m.source.clone())
         .filter(|s| s.provider == provider_id)
         .map(|s| s.project_id)
         .collect();
-    if !server.plugins()
+    if !stay_disabled
+        && !server.plugins()
         && client_only(state, provider_id, [&version])
             .await?
             .contains(&version.project_id)
@@ -603,7 +738,12 @@ pub async fn install_mod(
             project.name
         )));
     }
-    let mut resolution = if server.plugins() {
+    if let Some(manual) = manual_download(state, provider_id, &project, &version).await? {
+        return Ok(vec![manual]);
+    }
+    let mut resolution = if stay_disabled {
+        DependencyResolution::default()
+    } else if server.plugins() {
         plugin_dependencies(state, provider_id, &version, &server.mc_version, installed).await
     } else {
         oneclient_content::packages::resolve_required_for(
@@ -633,12 +773,21 @@ pub async fn install_mod(
             .retain(|dep| !blocked.contains(&dep.version.project_id));
     }
 
-    for (project, version) in std::iter::once((project, version)).chain(
+    let has_dependencies = !resolution.install.is_empty();
+    let mut present_ids = HashSet::new();
+    let mut manual = Vec::new();
+    for (is_root, project, version) in std::iter::once((true, project, version)).chain(
         resolution
             .install
             .into_iter()
-            .map(|dep| (dep.project, dep.version)),
+            .map(|dep| (false, dep.project, dep.version)),
     ) {
+        if !is_root
+            && let Some(item) = manual_download(state, provider_id, &project, &version).await?
+        {
+            manual.push(item);
+            continue;
+        }
         let row =
             PackageStore::download_and_cache(provider_id, &project, &version, false, None, &ctx)
                 .await?;
@@ -648,21 +797,34 @@ pub async fn install_mod(
         else {
             continue;
         };
-        tokio::fs::copy(artifact_absolute_path(&row.path)?, mods.join(&file_name)).await?;
-        for (file, old) in &sources {
-            if old.provider == provider_id && old.project_id == project.id {
-                let mut stale = vec![mods.join(format!("{file}{DISABLED}"))];
-                if *file != file_name {
-                    stale.push(mods.join(file));
-                }
-                for path in stale {
-                    if let Err(err) = remove_if_present(&path).await {
-                        let _ = remove_if_present(&mods.join(&file_name)).await;
-                        return Err(err.into());
-                    }
-                }
-            }
+        let cached = artifact_absolute_path(&row.path)?;
+        let ids = mod_meta(&cached).await.ids;
+        if !is_root && ids.iter().any(|id| present_ids.contains(id)) {
+            tracing::info!("{} is already on the server, not adding it again", project.name);
+            continue;
         }
+        let replaced = replaced_jars(
+            &mods,
+            &sources,
+            provider_id,
+            &project.id,
+            &ids,
+            updating.filter(|_| is_root),
+        )
+        .await;
+        let disabled = is_root
+            && updating.is_some()
+            && (stay_disabled || all_disabled(&present, |m| is_one_of(m, &replaced)));
+        let target = if disabled {
+            format!("{file_name}{DISABLED}")
+        } else {
+            file_name.clone()
+        };
+        place_jar(&cached, &mods, &target, replaced.iter().map(String::as_str)).await?;
+        if is_root && has_dependencies {
+            present_ids = enabled_ids(&mods).await;
+        }
+        present_ids.extend(ids);
         let source = ModSource {
             provider: provider_id,
             project_id: project.id,
@@ -671,7 +833,142 @@ pub async fn install_mod(
         };
         record_sources(&dir, folder, [(file_name, source)]).await?;
     }
+    Ok(manual)
+}
+
+async fn place_jar(
+    cached: &Path,
+    mods: &Path,
+    target: &str,
+    replaced: impl Iterator<Item = &str>,
+) -> std::io::Result<()> {
+    let mut keep_new = tokio::fs::try_exists(mods.join(target)).await?;
+    copy_jar(cached, &mods.join(target)).await?;
+    for file in replaced {
+        for name in [file.to_string(), format!("{file}{DISABLED}")] {
+            if name == target {
+                continue;
+            }
+            let old = mods.join(name);
+            let present = tokio::fs::try_exists(&old).await.unwrap_or(false);
+            if let Err(err) = remove_if_present(&old).await {
+                if !keep_new {
+                    let _ = remove_if_present(&mods.join(target)).await;
+                }
+                return Err(err);
+            }
+            keep_new |= present;
+        }
+    }
     Ok(())
+}
+
+async fn copy_jar(source: &Path, target: &Path) -> std::io::Result<()> {
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let copied = async {
+        tokio::fs::copy(source, &tmp).await?;
+        tokio::fs::rename(&tmp, target).await
+    }
+    .await;
+    if copied.is_err() {
+        let _ = remove_if_present(&tmp).await;
+    }
+    copied
+}
+
+async fn replaced_jars(
+    mods: &Path,
+    sources: &HashMap<String, ModSource>,
+    provider: ProviderId,
+    project_id: &str,
+    ids: &[String],
+    updating: Option<&str>,
+) -> Vec<String> {
+    let updating = updating.map(|file| file.trim_end_matches(DISABLED));
+    let mut out = Vec::new();
+    for (file, old) in sources {
+        if old.provider != provider || old.project_id != project_id {
+            continue;
+        }
+        let mut old_ids = mod_meta(&mods.join(file)).await.ids;
+        old_ids.extend(mod_meta(&mods.join(format!("{file}{DISABLED}"))).await.ids);
+        let same = match updating {
+            Some(updating) if ids.is_empty() => file == updating,
+            _ if ids.is_empty() => old_ids.is_empty(),
+            _ => old_ids.iter().any(|id| ids.contains(id)),
+        };
+        if same {
+            out.push(file.clone());
+        }
+    }
+    if out.is_empty()
+        && let Some(updating) = updating
+        && sources
+            .get(updating)
+            .is_some_and(|s| s.provider == provider && s.project_id == project_id)
+    {
+        out.push(updating.to_string());
+    }
+    out
+}
+
+fn all_disabled(mods: &[ServerMod], matches: impl Fn(&ServerMod) -> bool) -> bool {
+    let mut copies = mods.iter().filter(|m| matches(m)).peekable();
+    copies.peek().is_some() && copies.all(|m| !m.enabled)
+}
+
+fn is_one_of(item: &ServerMod, files: &[String]) -> bool {
+    let name = item.file_name.trim_end_matches(DISABLED);
+    files.iter().any(|f| f == name)
+}
+
+fn from_project(item: &ServerMod, provider: ProviderId, project_id: &str) -> bool {
+    item.source
+        .as_ref()
+        .is_some_and(|s| s.provider == provider && s.project_id == project_id)
+}
+
+async fn enabled_ids(mods: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(mods).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".jar") {
+                out.extend(mod_meta(&entry.path()).await.ids);
+            }
+        }
+    }
+    out
+}
+
+async fn manual_download(
+    state: &LauncherState,
+    provider: ProviderId,
+    project: &ProjectDetail,
+    version: &VersionDetail,
+) -> LauncherResult<Option<ManualDownload>> {
+    if let Some(file) = version.primary_file() {
+        if !file.url.is_empty() {
+            return Ok(None);
+        }
+        let sha1 = polyio::normalize_hash(&file.sha1);
+        if !sha1.is_empty() && super::install::stored_file(state, &sha1).await?.is_some() {
+            return Ok(None);
+        }
+    }
+    let page = project.web_url();
+    Ok(Some(ManualDownload {
+        name: project.name.clone(),
+        version: version.version_number.clone(),
+        url: version_web_url(
+            provider,
+            &version.project_id,
+            &version.version_id,
+            page.as_deref(),
+        ),
+    }))
 }
 
 async fn client_only<'a>(
@@ -774,6 +1071,13 @@ fn newest_build(builds: &[VersionSummary]) -> Option<&VersionSummary> {
         .or_else(|| builds.iter().max_by_key(|v| v.published))
 }
 
+fn newer_build(
+    builds: &[VersionSummary],
+    installed: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<&VersionSummary> {
+    newest_build(builds).filter(|b| installed.is_none_or(|at| b.published > at))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModUpdate {
     pub file_name: String,
@@ -836,8 +1140,26 @@ async fn newest_for_version(
                     continue;
                 }
             };
-            let newest = newest_build(&builds)
-                .map(|b| (b.version_id.clone(), b.version_number.clone()));
+            let listed = builds
+                .iter()
+                .find(|b| b.version_id == source.version_id)
+                .map(|b| b.published);
+            let installed = match listed {
+                None if !enabled_only => match state.services.packages.get(source.provider) {
+                    Ok(provider) => provider
+                        .get_version(&source.project_id, &source.version_id, &ctx)
+                        .await
+                        .ok()
+                        .map(|v| v.published),
+                    Err(_) => None,
+                },
+                listed => listed,
+            };
+            let newest = match newer_build(&builds, installed) {
+                Some(build) => Some((build.version_id.clone(), build.version_number.clone())),
+                None => installed
+                    .map(|_| (source.version_id.clone(), source.version_number.clone())),
+            };
             out.push((file_name, source, newest));
         }
         return Ok(out);
@@ -883,21 +1205,40 @@ async fn newest_for_version(
     Ok(out)
 }
 
-pub async fn migrate_mods(state: &LauncherState, server: &LocalServer) -> LauncherResult<Vec<String>> {
+pub async fn migrate_mods(
+    state: &LauncherState,
+    server: &LocalServer,
+) -> LauncherResult<(Vec<String>, Vec<ManualDownload>)> {
+    let mut manual = Vec::new();
     if !server.takes_content() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), manual));
     }
     let dir = server.dir()?;
     let folder = server.content_folder();
     let mut disabled = Vec::new();
-    for (file_name, source, newest) in newest_for_version(state, server, true).await? {
+    let mut found = newest_for_version(state, server, true).await?;
+    found.sort_by_key(|(_, _, newest)| newest.is_some());
+    for (file_name, source, newest) in found {
         let keep = match newest {
             Some((version_id, _)) if version_id == source.version_id => true,
             Some((version_id, _)) => {
-                match install_mod(state, server, source.provider, &source.project_id, &version_id)
-                    .await
+                match install_mod(
+                    state,
+                    server,
+                    source.provider,
+                    &source.project_id,
+                    &version_id,
+                    Some(&file_name),
+                )
+                .await
                 {
-                    Ok(()) => true,
+                    Ok(left) => {
+                        manual.extend(left);
+                        !sourced_mods(server, true)
+                            .await?
+                            .iter()
+                            .any(|(file, s)| *file == file_name && *s == source)
+                    }
                     Err(err) => {
                         tracing::warn!(%err, "could not move {file_name} to the new version");
                         false
@@ -915,7 +1256,7 @@ pub async fn migrate_mods(state: &LauncherState, server: &LocalServer) -> Launch
             Err(err) => return Err(err.into()),
         }
     }
-    Ok(disabled)
+    Ok((disabled, manual))
 }
 
 async fn remove_if_present(path: &Path) -> std::io::Result<()> {
@@ -944,8 +1285,75 @@ pub async fn set_mod_enabled(
 
 #[cfg(test)]
 mod tests {
-    use super::{ModSource, list_mods, parse_meta, record_sources};
+    use super::{
+        FoundSource, ModSource, all_disabled, copy_mods, drop_replaced, enabled_ids, file_key,
+        from_project, list_mods, parse_meta, read_sources, record_found, record_sources,
+    };
     use oneclient_common::domain::ProviderId;
+
+    async fn write_jar(path: &std::path::Path, meta: &str) {
+        let out = tokio::fs::File::create(path).await.unwrap();
+        let mut zip = async_zip::tokio::write::ZipFileWriter::with_tokio(out);
+        let entry = async_zip::ZipEntryBuilder::new(
+            "fabric.mod.json".into(),
+            async_zip::Compression::Stored,
+        );
+        zip.write_entry_whole(entry, meta.as_bytes()).await.unwrap();
+        let mut out = zip.close().await.unwrap().into_inner();
+        tokio::io::AsyncWriteExt::flush(&mut out).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn added_jars_replace_the_older_build_and_nothing_else() {
+        let tmp = polyio::tempdir().await.expect("dir");
+        let dir = tmp.dir_path();
+        let mods = dir.join("mods");
+        polyio::create_dir_all(&mods).await.unwrap();
+        polyio::create_dir_all(dir.join("downloads")).await.unwrap();
+        let foo = r#"{"id":"foo"}"#;
+        write_jar(&mods.join("foo-1.jar"), foo).await;
+        write_jar(&mods.join("foo-chat.jar"), r#"{"id":"foochat"}"#).await;
+        write_jar(&mods.join("same.jar"), r#"{"id":"same"}"#).await;
+        write_jar(&dir.join("downloads/foo-2.jar"), foo).await;
+        write_jar(&dir.join("downloads/same.jar"), r#"{"id":"same"}"#).await;
+        let source = |id: &str| ModSource {
+            provider: ProviderId::CurseForge,
+            project_id: id.into(),
+            version_id: "v".into(),
+            version_number: "1.0".into(),
+        };
+        let old = ["foo-1.jar", "foo-chat.jar"].map(|f| (f.to_string(), source("foo")));
+        record_sources(dir, "mods", old).await.unwrap();
+        record_sources(dir, "mods", [("same.jar".to_string(), source("same"))])
+            .await
+            .unwrap();
+
+        let itself = [mods.join("foo-1.jar")];
+        let mut added = Vec::new();
+        copy_mods(dir, "mods", &itself, &mut added).await.unwrap();
+        assert!(added.is_empty());
+        assert!(tokio::fs::metadata(&itself[0]).await.unwrap().len() > 0);
+
+        let picked =
+            ["foo-2.jar", "same.jar", "missing.jar"].map(|f| dir.join("downloads").join(f));
+        assert!(copy_mods(dir, "mods", &picked, &mut added).await.is_err());
+        assert_eq!(added, ["foo-2.jar", "same.jar"]);
+        assert!(!read_sources(dir).await.contains_key("same.jar"));
+
+        let key = file_key(mods.join("foo-2.jar")).await;
+        let found = |size| FoundSource {
+            file: "foo-2.jar".into(),
+            key: (key.0.clone(), size, key.2),
+            source: source("foo"),
+        };
+        assert!(!record_found(dir, "mods", vec![found(key.1 + 1)]).await.unwrap());
+        assert!(record_found(dir, "mods", vec![found(key.1)]).await.unwrap());
+        drop_replaced(dir, "mods", &added).await.unwrap();
+        assert!(!mods.join("foo-1.jar").exists());
+        for kept in ["foo-2.jar", "foo-chat.jar", "same.jar"] {
+            assert!(mods.join(kept).exists());
+        }
+    }
 
     #[tokio::test]
     async fn sources_follow_disabled_jars_and_drop_deleted_ones() {
@@ -981,6 +1389,148 @@ mod tests {
         assert!(!saved.contains("gone.jar"));
     }
 
+    #[tokio::test]
+    async fn placing_a_jar_drops_the_old_files_and_never_the_new_one() {
+        for (target, old) in [
+            ("a-2.jar", "a-1.jar"),
+            ("a-2.jar.disabled", "a-1.jar.disabled"),
+            ("a-1.jar", "a-1.jar"),
+            ("a-1.jar.disabled", "a-1.jar.disabled"),
+            ("a-1.jar", "a-1.jar.disabled"),
+        ] {
+            let tmp = polyio::tempdir().await.expect("dir");
+            let mods = tmp.dir_path().join("mods");
+            polyio::create_dir_all(&mods).await.unwrap();
+            let cached = tmp.dir_path().join("cached.jar");
+            tokio::fs::write(&cached, b"new").await.unwrap();
+            tokio::fs::write(mods.join(old), b"old").await.unwrap();
+            tokio::fs::write(mods.join("other.jar"), b"other").await.unwrap();
+            super::place_jar(&cached, &mods, target, ["a-1.jar"].into_iter())
+                .await
+                .unwrap();
+            assert_eq!(tokio::fs::read(mods.join(target)).await.unwrap(), b"new");
+            assert!(mods.join("other.jar").exists());
+            assert_eq!(std::fs::read_dir(&mods).unwrap().count(), 2, "{target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn updates_replace_only_the_same_mod_of_a_project() {
+        let tmp = polyio::tempdir().await.expect("dir");
+        let mods = tmp.dir_path().join("mods");
+        polyio::create_dir_all(&mods).await.unwrap();
+        write_jar(&mods.join("foo-1.jar.disabled"), r#"{"id":"foo"}"#).await;
+        write_jar(&mods.join("foo-chat.jar"), r#"{"id":"foochat"}"#).await;
+        write_jar(&mods.join("plain.jar"), "{}").await;
+        let sources = ["foo-1.jar", "foo-chat.jar", "plain.jar"]
+            .map(|file| {
+                let source = ModSource {
+                    provider: ProviderId::CurseForge,
+                    project_id: "foo".into(),
+                    version_id: "v".into(),
+                    version_number: "1.0".into(),
+                };
+                (file.to_string(), source)
+            })
+            .into();
+        let provider = ProviderId::CurseForge;
+        let ids = ["foo".to_string()];
+        let listed = list_mods(tmp.dir_path(), "mods").await;
+        for updating in [None, Some("foo-1.jar.disabled"), Some("foo-chat.jar")] {
+            let found =
+                super::replaced_jars(&mods, &sources, provider, "foo", &ids, updating).await;
+            assert_eq!(found, ["foo-1.jar"]);
+            assert!(super::all_disabled(&listed, |m| super::is_one_of(m, &found)));
+        }
+        assert!(!super::all_disabled(&listed, |m| super::is_one_of(m, &["foo-chat.jar".into()])));
+        assert!(!super::all_disabled(&listed, |m| super::is_one_of(m, &[])));
+        let renamed = ["bar".to_string()];
+        for (project, updating, expected) in [
+            ("foo", Some("foo-1.jar.disabled"), &["foo-1.jar"][..]),
+            ("foo", Some("plain.jar"), &["plain.jar"]),
+            ("foo", Some("unknown.jar"), &[]),
+            ("other", Some("foo-1.jar"), &[]),
+            ("foo", None, &[]),
+        ] {
+            let found =
+                super::replaced_jars(&mods, &sources, provider, project, &renamed, updating).await;
+            assert_eq!(found, expected);
+        }
+        for (updating, expected) in [
+            (None, "plain.jar"),
+            (Some("foo-1.jar.disabled"), "foo-1.jar"),
+        ] {
+            let found = super::replaced_jars(&mods, &sources, provider, "foo", &[], updating).await;
+            assert_eq!(found, [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_cleanup_keeps_a_working_jar() {
+        for (existing, kept) in [
+            (Some("foo.jar"), true),
+            (Some("foo-1.jar"), true),
+            (None, false),
+        ] {
+            let tmp = polyio::tempdir().await.expect("dir");
+            let mods = tmp.dir_path().join("mods");
+            polyio::create_dir_all(mods.join("stuck.jar")).await.unwrap();
+            let cached = tmp.dir_path().join("cached.jar");
+            tokio::fs::write(&cached, b"new").await.unwrap();
+            if let Some(name) = existing {
+                tokio::fs::write(mods.join(name), b"old").await.unwrap();
+            }
+            let replaced = ["foo-1.jar", "stuck.jar"].into_iter();
+            assert!(super::place_jar(&cached, &mods, "foo.jar", replaced).await.is_err());
+            assert_eq!(mods.join("foo.jar").exists(), kept);
+        }
+
+        let tmp = polyio::tempdir().await.expect("dir");
+        let target = tmp.dir_path().join("foo.jar");
+        tokio::fs::write(&target, b"old").await.unwrap();
+        let missing = tmp.dir_path().join("missing.jar");
+        assert!(super::copy_jar(&missing, &target).await.is_err());
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn updates_know_disabled_mods_and_ids_come_from_enabled_jars() {
+        let tmp = polyio::tempdir().await.expect("dir");
+        let dir = tmp.dir_path();
+        polyio::create_dir_all(dir.join("mods")).await.unwrap();
+        for (file, meta) in [
+            ("a.jar.disabled", r#"{"id":"aaa"}"#),
+            ("b.jar", r#"{"id":"bbb","provides":["ccc"]}"#),
+        ] {
+            write_jar(&dir.join("mods").join(file), meta).await;
+        }
+        let source = |id: &str| ModSource {
+            provider: ProviderId::Modrinth,
+            project_id: id.into(),
+            version_id: "v".into(),
+            version_number: "1.0".into(),
+        };
+        record_sources(
+            dir,
+            "mods",
+            [("a.jar".into(), source("a")), ("b.jar".into(), source("b"))],
+        )
+        .await
+        .unwrap();
+
+        let mods = list_mods(dir, "mods").await;
+        assert!(all_disabled(&mods, |m| from_project(m, ProviderId::Modrinth, "a")));
+        assert!(!all_disabled(&mods, |m| from_project(m, ProviderId::CurseForge, "a")));
+        assert!(!all_disabled(&mods, |m| from_project(m, ProviderId::Modrinth, "b")));
+        assert!(!all_disabled(&mods, |m| from_project(m, ProviderId::Modrinth, "new")));
+        let ids = enabled_ids(&dir.join("mods")).await;
+        assert_eq!(ids, ["bbb".to_string(), "ccc".to_string()].into());
+
+        assert_eq!(parse_meta("plugin.yml", b"name: Vault\n").meta.ids, ["Vault"]);
+        let old_forge = br#"[{"modid":"one"},{"modid":"examplemod"}]"#;
+        assert_eq!(parse_meta("mcmod.info", old_forge).meta.ids, ["one"]);
+    }
+
     #[test]
     fn newest_plugin_build_prefers_releases() {
         use oneclient_content::packages::{ReleaseType, VersionSummary};
@@ -1008,6 +1558,12 @@ mod tests {
             super::newest_build(&builds).map(|v| v.version_id.as_str()),
             Some("new")
         );
+        let offered = |at: usize| {
+            super::newer_build(&builds, Some(builds[at].published)).map(|v| v.version_id.as_str())
+        };
+        assert_eq!(offered(0), Some("new"));
+        assert_eq!(offered(1), None);
+        assert_eq!(offered(2), None);
         assert_eq!(
             super::newest_build(&builds[2..]).map(|v| v.version_id.as_str()),
             Some("beta")

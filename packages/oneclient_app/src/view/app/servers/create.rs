@@ -439,15 +439,6 @@ impl Component for CreateServerModal {
                 server.platform = platform;
                 server.memory_mb = memory;
                 server.performance_flags = *form.performance.read();
-                if let Some(major) = java_major.filter(|_| server.performance_flags) {
-                    server.jvm_args = oneclient_mc::server_performance_flags(
-                        major,
-                        std::env::consts::ARCH,
-                        std::env::consts::OS,
-                        memory,
-                    )
-                    .join(" ");
-                }
                 server.eula = true;
                 server.source_cluster = (kind == ServerKind::FromInstance)
                     .then(|| *form.cluster.read())
@@ -487,8 +478,8 @@ impl Component for CreateServerModal {
                 close_done.call(());
                 spawn_global(async move {
                     let name = server.name.clone();
-                    match off_ui(async move { servers::allocate_id(&name).await }).await {
-                        Ok(id) => {
+                    match off_ui(async move { runtime::allocate(&name).await }).await {
+                        Ok((id, held)) => {
                             server.id = id.clone();
                             if let Some(icon) = icon {
                                 let dir = servers::server_dir(&id);
@@ -510,8 +501,8 @@ impl Component for CreateServerModal {
                                     tracing::warn!(%err, "could not copy the custom server jar");
                                 }
                             }
-                            runtime::install(station, server, prepare, Some(port));
-                            let _ = router.push(Route::ServerOverview { server_id: id });
+                            runtime::install(station, server, prepare, Some(port), held);
+                            let _ = router.push(Route::ServerOverview { server_id: id }.target());
                         }
                         Err(err) => {
                             if let Ok(state) = crate::launcher::state() {

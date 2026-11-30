@@ -77,18 +77,7 @@ impl Component for IconSeeder {
             let Some((_, bytes)) = loaded.clone() else {
                 return;
             };
-            let id = id.clone();
-            crate::servers::run(
-                id.clone(),
-                t("oneclient.servers.settings.motd.icon_failed"),
-                async move {
-                    oneclient_core::servers::set_icon_bytes(
-                        &oneclient_core::servers::server_dir(&id)?,
-                        bytes.to_vec(),
-                    )
-                    .await
-                },
-            );
+            crate::servers::seed_icon(id.clone(), bytes.to_vec());
         });
         rect()
     }

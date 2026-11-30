@@ -538,6 +538,7 @@ impl Component for InstallButton {
                                     provider,
                                     project_id.clone(),
                                     version_id,
+                                    None,
                                 );
                             } else if add_to_cluster {
                                 dispatch.import_modpack(

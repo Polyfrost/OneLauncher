@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use freya::prelude::spawn_global;
 use oneclient_content::modpacks::{
     BlockedFile, MODPACK_BUNDLE_NAME, ModpackInstallReport, find_blocked_downloads,
-    import_blocked_files, store_blocked_files,
+    import_blocked_files,
 };
 use oneclient_content::packages::ResolvedAlternative;
 use oneclient_core::clusters::{
@@ -997,16 +997,12 @@ impl Actions {
                     if found.is_empty() {
                         return Ok(Vec::new());
                     }
-                    let ctx = state.services.content();
                     match &server_id {
                         Some(server_id) => {
-                            store_blocked_files(&found, &ctx).await?;
-                            let dir = oneclient_core::servers::load_server(server_id)
-                                .await?
-                                .dir()?;
-                            oneclient_core::servers::add_blocked_files(&dir, &found).await?;
+                            crate::servers::add_blocked_files(server_id, &found).await?;
                         }
                         None => {
+                            let ctx = state.services.content();
                             import_blocked_files(cluster_id, &bundle_name, &found, &ctx).await?;
                         }
                     }

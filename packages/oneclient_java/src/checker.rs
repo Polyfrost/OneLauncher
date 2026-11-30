@@ -21,8 +21,23 @@ pub struct JavaCheckInfo {
     pub is_jdk: bool,
 }
 
+impl JavaCheckInfo {
+    pub fn major(&self) -> JavaResult<u32> {
+        crate::service::parse_major_version(&self.version)
+    }
+}
+
 #[tracing::instrument(level = "debug", skip(absolute_path))]
 pub async fn check_java_runtime(absolute_path: String) -> JavaResult<JavaCheckInfo> {
+    probe(absolute_path, true).await
+}
+
+#[tracing::instrument(level = "debug", skip(absolute_path))]
+pub async fn check_headless_java_runtime(absolute_path: String) -> JavaResult<JavaCheckInfo> {
+    probe(absolute_path, false).await
+}
+
+async fn probe(absolute_path: String, needs_awt: bool) -> JavaResult<JavaCheckInfo> {
     let temp_dir = get_java_info_dir().await?;
 
     let mut command = tokio::process::Command::new(&absolute_path);
@@ -82,7 +97,7 @@ pub async fn check_java_runtime(absolute_path: String) -> JavaResult<JavaCheckIn
     };
 
     // Minecraft needs AWT a headless image launches fine and then dies mid-game
-    if !has_usable_awt(&info) {
+    if needs_awt && !has_usable_awt(&info) {
         tracing::warn!(
             path = %absolute_path,
             classes = probe_flag(&info, "java.awt"),

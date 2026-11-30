@@ -137,7 +137,7 @@ fn create_theme(dispatch: &Actions) {
         match copy_family("dark", t("oneclient.settings.appearance.theme.new_name")).await {
             Ok(id) => {
                 select_family(&dispatch, &id);
-                let _ = router.push(Route::SettingsThemeEditor { id });
+                let _ = router.push(Route::SettingsThemeEditor { id }.target());
             }
             Err(err) => notify_failure(
                 &dispatch,

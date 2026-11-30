@@ -234,6 +234,25 @@ impl Route {
     }
 }
 
+impl Route {
+    pub fn target(&self) -> NavigationTarget {
+        NavigationTarget::Internal(self.to_string())
+    }
+}
+
 pub fn router() -> impl IntoElement {
     Router::<Route>::new(|| RouterConfig::default().with_initial_path(Route::Startup {}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_are_built_without_a_freya_context() {
+        let route = Route::ServerOverview {
+            server_id: "smp".into(),
+        };
+        assert_eq!(route.target(), NavigationTarget::Internal(route.to_string()));
+    }
 }

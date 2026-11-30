@@ -24,6 +24,7 @@ const STOP_POLL: Duration = Duration::from_millis(250);
 const FORCE_AFTER: Duration = Duration::from_secs(20);
 const BOOT_WAIT: Duration = Duration::from_secs(600);
 const SAVE_WAIT: Duration = Duration::from_secs(120);
+const BACKUP_WAIT: Duration = Duration::from_secs(300);
 const CRASH_TRACE_LINES: usize = 150;
 const MAX_AUTO_RESTARTS: u32 = 5;
 const LINE_BATCH: Duration = Duration::from_millis(50);
@@ -108,6 +109,7 @@ impl ServerHub {
 static STDIN: LazyLock<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>> =
     LazyLock::new(Default::default);
 static STOPPING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+static STOP_SENT: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Default::default);
 static PIDS: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Default::default);
 static BACKUP_HOURS: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Default::default);
 static RESTARTING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
@@ -120,14 +122,68 @@ static FILES: Locks = LazyLock::new(Default::default);
 static MODS: Locks = LazyLock::new(Default::default);
 static BACKUPS: Locks = LazyLock::new(Default::default);
 
-async fn hold(locks: &'static Locks, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+pub struct Held {
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+    _in_use: servers::InUse,
+}
+
+async fn hold(locks: &'static Locks, id: &str) -> oneclient_core::LauncherResult<Held> {
+    let in_use = servers::InUse::begin(&*launcher::state()?)?;
+    Ok(hold_claimed(locks, id, in_use).await)
+}
+
+async fn hold_claimed(locks: &'static Locks, id: &str, in_use: servers::InUse) -> Held {
     let lock = locks
         .lock()
         .unwrap()
         .entry(id.to_string())
         .or_default()
         .clone();
-    lock.lock_owned().await
+    Held {
+        _lock: lock.lock_owned().await,
+        _in_use: in_use,
+    }
+}
+
+pub async fn allocate(name: &str) -> oneclient_core::LauncherResult<(String, Held)> {
+    let in_use = servers::InUse::begin(&*launcher::state()?)?;
+    let id = servers::allocate_id(name).await?;
+    let held = hold_claimed(&FILES, &id, in_use).await;
+    Ok((id, held))
+}
+
+async fn backup_turn(id: &str, keep_waiting: impl Fn() -> bool) -> Option<Held> {
+    let asked = Instant::now();
+    while asked.elapsed() < BACKUP_WAIT && keep_waiting() {
+        match tokio::time::timeout(STOP_POLL, hold(&BACKUPS, id)).await {
+            Ok(Ok(turn)) => return Some(turn),
+            Ok(Err(_)) => return None,
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+fn same_process(id: &str, pid: Option<u32>) -> bool {
+    PIDS.lock().unwrap().get(id).copied() == pid
+        && pid.is_none_or(|pid| oneclient_core::game::is_process_alive(pid, None))
+}
+
+async fn save_confirmed(
+    confirmed: impl Future<Output = ()>,
+    keep_waiting: impl Fn() -> bool,
+) -> bool {
+    tokio::pin!(confirmed);
+    let asked = Instant::now();
+    while asked.elapsed() < SAVE_WAIT && keep_waiting() {
+        if tokio::time::timeout(STOP_POLL, confirmed.as_mut())
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn saved_signal(id: &str) -> Arc<tokio::sync::Notify> {
@@ -139,8 +195,19 @@ fn saved_signal(id: &str) -> Arc<tokio::sync::Notify> {
         .clone()
 }
 
+fn log_message(line: &str) -> &str {
+    let separator = if line.starts_with('[') { "]: " } else { "] " };
+    let message = line
+        .split_once(separator)
+        .map_or(line, |(_, message)| message)
+        .trim();
+    message
+        .strip_prefix("[Minecraft-Server] ")
+        .unwrap_or(message)
+}
+
 fn is_saved_line(line: &str) -> bool {
-    line.contains("Saved the game") || line.contains("Saved the world")
+    matches!(log_message(line), "Saved the game" | "Saved the world")
 }
 
 static LAST_OUTPUT: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
@@ -190,12 +257,10 @@ fn actions() -> Option<crate::Actions> {
     GlobalContexts::try_get()?.try_get_context::<crate::Actions>()
 }
 
-/// Asks every running server to save and stop before the launcher quits, killing what
-/// is still up after the grace period so nothing is left holding a world lock
-/// For exits that skip [`stop_all`], like closing the window from the taskbar: runs after the
-/// UI is gone, on the still-alive runtime, so it can only ask, wait and then kill
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// For exits that skip [`stop_all`], like closing the window from the taskbar: runs after the
+/// UI is gone, on the still-alive runtime, so it can only ask, wait and then kill
 pub fn stop_all_blocking() {
     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
     let running: Vec<(String, u32)> = PIDS
@@ -207,9 +272,7 @@ pub fn stop_all_blocking() {
     if running.is_empty() {
         return;
     }
-    for (id, _) in &running {
-        send_command(id, "stop");
-    }
+    let _turns = tokio::runtime::Handle::current().block_on(ask_to_stop(running.clone()));
     let asked = Instant::now();
     let mut left: Vec<(String, u32, Option<Instant>)> =
         running.into_iter().map(|(id, pid)| (id, pid, None)).collect();
@@ -285,9 +348,16 @@ mod kill_with_launcher {
     }
 }
 
+/// Asks every running server to save and stop before the launcher quits, killing what
+/// is still up after the grace period so nothing is left holding a world lock
 pub async fn stop_all() {
     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
-    let running: Vec<String> = PIDS.lock().unwrap().keys().cloned().collect();
+    let running: Vec<(String, u32)> = PIDS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, pid)| (id.clone(), *pid))
+        .collect();
     if running.is_empty() {
         return;
     }
@@ -299,10 +369,7 @@ pub async fn stop_all() {
             .servers
             .shutting_down = true;
     }
-    for id in &running {
-        STOPPING.lock().unwrap().insert(id.clone());
-        send_command(id, "stop");
-    }
+    let _turns = ask_to_stop(running).await;
     let asked = Instant::now();
     let mut killed: HashMap<String, Instant> = HashMap::new();
     loop {
@@ -336,6 +403,36 @@ pub async fn stop_all() {
             .servers
             .shutting_down = false;
     }
+}
+
+async fn ask_to_stop(running: Vec<(String, u32)>) -> Vec<Held> {
+    let mut asking = Vec::new();
+    for (id, pid) in running {
+        STOPPING.lock().unwrap().insert(id.clone());
+        asking.push(tokio::spawn(request_stop(id, pid)));
+    }
+    let mut turns = Vec::new();
+    for ask in asking {
+        turns.extend(ask.await.ok().and_then(|(turn, _)| turn));
+    }
+    turns
+}
+
+fn stop_sent(id: &str, pid: u32) -> bool {
+    STOP_SENT.lock().unwrap().get(id) == Some(&pid)
+}
+
+async fn request_stop(id: String, pid: u32) -> (Option<Held>, bool) {
+    let turn = backup_turn(&id, || {
+        !stop_sent(&id, pid) && same_process(&id, Some(pid))
+    })
+    .await;
+    if !same_process(&id, Some(pid)) {
+        return (turn, true);
+    }
+    STOP_SENT.lock().unwrap().insert(id.clone(), pid);
+    let sent = send_command(&id, "stop");
+    (turn, sent)
 }
 
 pub fn force_stop_all() {
@@ -403,7 +500,6 @@ pub fn send_command(id: &str, command: &str) -> bool {
         .is_some_and(|tx| tx.send(command.trim().to_string()).is_ok())
 }
 
-/// The name in a "joined the game" or "left the game" line
 fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
@@ -424,6 +520,7 @@ fn strip_ansi(line: &str) -> String {
     out
 }
 
+/// The name in a "joined the game" or "left the game" line
 fn player_event(line: &str) -> Option<(bool, String)> {
     let message = line.split_once("]: ").map_or(line, |(_, m)| m).trim();
     let message = message.strip_prefix("System chat: ").unwrap_or(message);
@@ -491,11 +588,15 @@ pub fn start(station: Station, id: String) {
     });
 
     spawn_global(async move {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let spawned = off_ui({
             let id = id.clone();
             async move {
-                let _files = hold(&FILES, &id).await;
+                let _files = hold(&FILES, &id).await?;
+                let _mods = hold(&MODS, &id).await?;
+                let _backups = hold(&BACKUPS, &id).await?;
                 let state = launcher::state()?;
+                let in_use = servers::InUse::begin(&state)?;
                 let server = servers::load_server(&id).await?;
                 let dir = server.dir()?;
                 if servers::kill_orphan(&dir).await? {
@@ -527,14 +628,20 @@ pub fn start(station: Station, id: String) {
                 if let Some(pid) = child.id() {
                     // Registered while the file lock is held, so a queued world operation sees it
                     PIDS.lock().unwrap().insert(id.clone(), pid);
+                    STDIN.lock().unwrap().insert(id.clone(), cmd_tx);
                     servers::write_pid(&dir, pid).await;
                 }
-                Ok::<_, oneclient_core::LauncherError>((child, server))
+                let backed_up = servers::list_backups(&dir)
+                    .await
+                    .into_iter()
+                    .find(|backup| servers::is_own_backup(&backup.name))
+                    .map(|backup| backup.created.to_utc());
+                Ok::<_, oneclient_core::LauncherError>((child, server, in_use, backed_up))
             }
         })
         .await;
 
-        let (mut child, server) = match spawned {
+        let (mut child, server, _in_use, backed_up) = match spawned {
             Ok(spawned) => spawned,
             Err(err) => {
                 STOPPING.lock().unwrap().remove(&id);
@@ -548,8 +655,6 @@ pub fn start(station: Station, id: String) {
             let _ = child.start_kill();
         }
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        STDIN.lock().unwrap().insert(id.clone(), cmd_tx);
         let pid = child.id();
         write(station, &id, |live| live.pid = pid);
         tokio::spawn(drive(id.clone(), child, tx, cmd_rx));
@@ -558,7 +663,7 @@ pub fn start(station: Station, id: String) {
             .lock()
             .unwrap()
             .insert(id.clone(), server.backup_hours);
-        let mut last_backup = Instant::now();
+        let mut last_backup = backed_up.unwrap_or(server.created_at);
         let mut held = None;
         let mut boot_failed = false;
         loop {
@@ -586,14 +691,15 @@ pub fn start(station: Station, id: String) {
                     if batch.iter().any(|line| is_saved_line(line)) {
                         saved_signal(&id).notify_waiters();
                     }
+                    let failed = batch.iter().any(|line| is_boot_failure(line));
+                    write_lines(station, &id, batch);
                     // A failed boot can leave mod threads holding the JVM open, so it would never exit
-                    if !boot_failed && batch.iter().any(|line| is_boot_failure(line)) {
+                    if failed && !boot_failed && !station.peek().servers.get(&id).booted {
                         boot_failed = true;
                         if let Some(pid) = pid {
                             oneclient_core::game::kill_process(pid);
                         }
                     }
-                    write_lines(station, &id, batch);
                 }
                 Output::Stats(memory, cpu) => {
                     write(station, &id, |live| {
@@ -601,9 +707,11 @@ pub fn start(station: Station, id: String) {
                         live.cpu_percent = cpu;
                     });
                     let hours = BACKUP_HOURS.lock().unwrap().get(&id).copied().unwrap_or(0);
-                    let every = Duration::from_secs(u64::from(hours) * 3600);
-                    if hours > 0 && last_backup.elapsed() >= every {
-                        last_backup = Instant::now();
+                    let now = chrono::Utc::now();
+                    if station.peek().servers.get(&id).booted
+                        && backup_due(hours, last_backup, now)
+                    {
+                        last_backup = now;
                         backup(id.clone(), true);
                     }
                 }
@@ -618,6 +726,7 @@ pub fn start(station: Station, id: String) {
                     }
                     STDIN.lock().unwrap().remove(&id);
                     PIDS.lock().unwrap().remove(&id);
+                    STOP_SENT.lock().unwrap().remove(&id);
                     BACKUP_HOURS.lock().unwrap().remove(&id);
                     if let Some(pid) = pid {
                         LAST_WRITE.lock().unwrap().remove(&pid);
@@ -640,14 +749,23 @@ pub fn start(station: Station, id: String) {
                     }
                     invalidate_server(&id).await;
                     crate::hooks::invalidate_logs_queries().await;
+                    break;
                 }
             }
         }
     });
 }
 
+fn backup_due(
+    hours: u32,
+    last: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    hours > 0 && now - last >= chrono::Duration::hours(i64::from(hours))
+}
+
 fn is_boot_failure(line: &str) -> bool {
-    line.contains("Failed to start the minecraft server")
+    log_message(line) == "Failed to start the minecraft server"
 }
 
 fn is_wrong_side_line(line: &str) -> bool {
@@ -792,7 +910,8 @@ pub fn set_mod_enabled(id: String, file_name: String, enabled: bool) {
         id.clone(),
         t("oneclient.servers.mods.toggle_failed"),
         async move {
-            let _mods = hold(&MODS, &id).await;
+            let _mods = hold(&MODS, &id).await?;
+            ensure_stopped(&id)?;
             let server = servers::load_server(&id).await?;
             servers::set_mod_enabled(&server.dir()?, server.content_folder(), &file_name, enabled)
                 .await?;
@@ -811,7 +930,8 @@ pub fn disable_mods_and_restart(
         let result = off_ui({
             let id = id.clone();
             async move {
-                let _mods = hold(&MODS, &id).await;
+                let _mods = hold(&MODS, &id).await?;
+                ensure_stopped(&id)?;
                 let server = servers::load_server(&id).await?;
                 let dir = server.dir()?;
                 for file_name in &file_names {
@@ -935,8 +1055,8 @@ pub fn stop(station: Station, id: String) {
     }
     STOPPING.lock().unwrap().insert(id.clone());
     write(station, &id, |live| live.status = ServerStatus::Stopping);
-    let sent = send_command(&id, "stop");
     let Some(armed) = live.pid else {
+        send_command(&id, "stop");
         return;
     };
     spawn_global(async move {
@@ -944,6 +1064,10 @@ pub fn stop(station: Station, id: String) {
             let now = station.peek().servers.get(&id);
             now.status == ServerStatus::Stopping && now.pid == Some(armed)
         };
+        let (_turn, sent) = off_ui(request_stop(id.clone(), armed)).await;
+        if !still_stopping() {
+            return;
+        }
         if sent {
             if !live.booted {
                 let waiting = Instant::now();
@@ -1014,33 +1138,36 @@ pub fn restart(station: Station, id: String) {
 /// While running, saving is paused so the copy is not torn mid-write
 pub fn backup(id: String, quiet: bool) {
     spawn_global(async move {
-        let _turn = hold(&BACKUPS, &id).await;
-        let saved = saved_signal(&id);
-        let confirmed = saved.notified();
-        tokio::pin!(confirmed);
-        confirmed.as_mut().enable();
-        let running = send_command(&id, "save-off");
-        let flushed = !running || {
-            send_command(&id, "save-all flush");
-            tokio::time::timeout(SAVE_WAIT, confirmed).await.is_ok()
-        };
-        let result = if flushed {
-            off_ui({
-                let id = id.clone();
-                async move {
-                    let server = servers::load_server(&id).await?;
-                    servers::create_backup(&server.dir()?, server.backups_kept).await
+        let result = off_ui({
+            let id = id.clone();
+            async move {
+                let _turn = hold(&BACKUPS, &id).await?;
+                let pid = PIDS.lock().unwrap().get(&id).copied();
+                let saved = saved_signal(&id);
+                let mut confirmed = std::pin::pin!(saved.notified());
+                confirmed.as_mut().enable();
+                let running = send_command(&id, "save-off");
+                let flushed = !running || {
+                    send_command(&id, "save-all flush");
+                    save_confirmed(confirmed, || {
+                        same_process(&id, pid) && !STOPPING.lock().unwrap().contains(&id)
+                    })
+                    .await
+                };
+                let result = if flushed {
+                    back_up_world(&id, pid).await
+                } else {
+                    Err(oneclient_core::LauncherError::Server(
+                        "the server stopped or did not confirm saving the world in time, no backup was made".into(),
+                    ))
+                };
+                if running {
+                    send_command(&id, "save-on");
                 }
-            })
-            .await
-        } else {
-            Err(oneclient_core::LauncherError::Server(
-                "the server did not confirm saving the world in time, no backup was made".into(),
-            ))
-        };
-        if running {
-            send_command(&id, "save-on");
-        }
+                result
+            }
+        })
+        .await;
         match result {
             Ok(_) if !quiet => {
                 if let Ok(state) = launcher::state() {
@@ -1056,6 +1183,14 @@ pub fn backup(id: String, quiet: bool) {
         }
         invalidate_server(&id).await;
     });
+}
+
+async fn back_up_world(
+    id: &str,
+    pid: Option<u32>,
+) -> oneclient_core::LauncherResult<std::path::PathBuf> {
+    let server = servers::load_server(id).await?;
+    servers::create_backup_if(&server.dir()?, server.backups_kept, || same_process(id, pid)).await
 }
 
 async fn save_install_log(id: &str, text: String) {
@@ -1081,7 +1216,13 @@ async fn save_install_log(id: &str, text: String) {
 }
 
 /// Installs in the background, the server shows as installing until it finishes
-pub fn install(station: Station, mut server: LocalServer, prepare: Prepare, port: Option<u16>) {
+pub fn install(
+    station: Station,
+    mut server: LocalServer,
+    prepare: Prepare,
+    port: Option<u16>,
+    held: Held,
+) {
     let id = server.id.clone();
     let name = server.name.clone();
     write(station, &id, |live| {
@@ -1103,17 +1244,17 @@ pub fn install(station: Station, mut server: LocalServer, prepare: Prepare, port
         }
     });
     spawn_global(async move {
-        let files = hold(&FILES, &id).await;
-        let listed = off_ui({
+        let listed = if server.installed() {
+            Ok(())
+        } else {
             let server = server.clone();
-            async move { servers::save_server(&server).await }
-        })
-        .await;
+            off_ui(async move { servers::save_server(&server).await }).await
+        };
         invalidate_server(&id).await;
         let failed_tx = log_tx.clone();
         let mods_id = id.clone();
         let result = off_ui(async move {
-            let _files = files;
+            let _files = held;
             let progress = move |line: String| {
                 let _ = log_tx.send(line);
             };
@@ -1125,7 +1266,7 @@ pub fn install(station: Station, mut server: LocalServer, prepare: Prepare, port
             match prepare {
                 Prepare::None => {}
                 Prepare::Instance(cluster_id, game_dir) => {
-                    let _mods = hold(&MODS, &mods_id).await;
+                    let _mods = hold(&MODS, &mods_id).await?;
                     step(format!("Copying mods from {}", game_dir.display()));
                     let (copied, skipped) =
                         servers::copy_from_instance(&state, cluster_id, &game_dir, &dir).await?;
@@ -1143,7 +1284,7 @@ pub fn install(station: Station, mut server: LocalServer, prepare: Prepare, port
                         ));
                     }
                     step(format!("Copying {}", source.display()));
-                    polyio::copy_dir(&source, &dir, &[servers::PID_FILE]).await?;
+                    polyio::copy_dir(&source, &dir, &import_excludes(&server)).await?;
                 }
             }
             if !server.prepared {
@@ -1185,6 +1326,12 @@ pub fn install(station: Station, mut server: LocalServer, prepare: Prepare, port
     });
 }
 
+fn import_excludes(server: &LocalServer) -> Vec<&str> {
+    let mut names = vec![servers::PID_FILE, servers::META_FILE];
+    names.extend(server.custom_jar.as_deref());
+    names
+}
+
 pub fn retry_install(station: Station, id: String) {
     if station.peek().servers.status(&id) != ServerStatus::Stopped {
         return;
@@ -1193,13 +1340,17 @@ pub fn retry_install(station: Station, id: String) {
     spawn_global(async move {
         let loaded = off_ui({
             let id = id.clone();
-            async move { servers::load_server(&id).await }
+            async move {
+                let files = hold(&FILES, &id).await?;
+                let server = servers::load_server(&id).await?;
+                Ok::<_, oneclient_core::LauncherError>((server, files))
+            }
         })
         .await;
         match loaded {
-            Ok(server) => {
+            Ok((server, files)) => {
                 let prepare = Prepare::redo(&server);
-                install(station, server, prepare, None);
+                install(station, server, prepare, None, files);
             }
             Err(err) => {
                 write(station, &id, |live| live.status = ServerStatus::Stopped);
@@ -1218,14 +1369,15 @@ pub fn update_software(station: Station, id: String, mc_version: Option<String>)
         let prepared = off_ui({
             let id = id.clone();
             async move {
-                let _files = hold(&FILES, &id).await;
+                let files = hold(&FILES, &id).await?;
+                ensure_stopped(&id)?;
                 let mut server = servers::load_server(&id).await?;
                 let dir = server.dir()?;
                 let mut moved = false;
                 if let Some(version) = mc_version.filter(|v| *v != server.mc_version) {
                     let world = dir.join(&servers::world_folders(&dir).await?[0]);
                     if tokio::fs::try_exists(&world).await.unwrap_or(false) {
-                        let _backups = hold(&BACKUPS, &id).await;
+                        let _backups = hold(&BACKUPS, &id).await?;
                         servers::create_backup(&dir, server.backups_kept).await?;
                     }
                     server.mc_version = version;
@@ -1234,22 +1386,25 @@ pub fn update_software(station: Station, id: String, mc_version: Option<String>)
                 }
                 server.loader_version = None;
                 server.java_major = None;
-                servers::save_server(&server).await?;
                 let disabled = if moved {
-                    let _mods = hold(&MODS, &id).await;
+                    servers::save_server(&server).await?;
+                    let _mods = hold(&MODS, &id).await?;
                     servers::migrate_mods(&*launcher::state()?, &server).await
                 } else {
-                    Ok(Vec::new())
+                    Ok((Vec::new(), Vec::new()))
                 };
-                Ok::<_, oneclient_core::LauncherError>((server, disabled))
+                Ok::<_, oneclient_core::LauncherError>((server, disabled, files))
             }
         })
         .await;
         match prepared {
-            Ok((server, disabled)) => {
+            Ok((server, disabled, files)) => {
                 match disabled {
-                    Ok(disabled) if !disabled.is_empty() => {
-                        if let Some(actions) = actions() {
+                    Ok((disabled, manual)) => {
+                        notify_manual(manual);
+                        if !disabled.is_empty()
+                            && let Some(actions) = actions()
+                        {
                             actions
                                 .notify(t("oneclient.servers.settings.version.mods_disabled.title"))
                                 .body(tf(
@@ -1259,10 +1414,9 @@ pub fn update_software(station: Station, id: String, mc_version: Option<String>)
                                 .send();
                         }
                     }
-                    Ok(_) => {}
                     Err(err) => notify_error(t("oneclient.servers.settings.version.mods_failed"), err),
                 }
-                install(station, server, Prepare::None, None);
+                install(station, server, Prepare::None, None, files);
             }
             Err(err) => {
                 write(station, &id, |live| live.status = ServerStatus::Stopped);
@@ -1282,19 +1436,19 @@ pub fn use_custom_jar(station: Station, id: String, jar: std::path::PathBuf) {
         let prepared = off_ui({
             let id = id.clone();
             async move {
-                let _files = hold(&FILES, &id).await;
+                let files = hold(&FILES, &id).await?;
                 ensure_stopped(&id)?;
                 let mut server = servers::load_server(&id).await?;
                 servers::use_custom_jar(&mut server, &jar).await?;
                 servers::save_server(&server).await?;
-                Ok::<_, oneclient_core::LauncherError>(server)
+                Ok::<_, oneclient_core::LauncherError>((server, files))
             }
         })
         .await;
         match prepared {
-            Ok(server) => {
+            Ok((server, files)) => {
                 let prepare = Prepare::redo(&server);
-                install(station, server, prepare, None);
+                install(station, server, prepare, None, files);
             }
             Err(err) => {
                 write(station, &id, |live| live.status = ServerStatus::Stopped);
@@ -1325,8 +1479,14 @@ pub fn delete_server(id: String) {
                     0,
                     0,
                 );
-                let _files = hold(&FILES, &id).await;
-                let deleted = servers::delete_server(&id).await;
+                let deleted = async {
+                    let _files = hold(&FILES, &id).await?;
+                    let _mods = hold(&MODS, &id).await?;
+                    let _backups = hold(&BACKUPS, &id).await?;
+                    ensure_stopped(&id)?;
+                    servers::delete_server(&id).await
+                }
+                .await;
                 match &deleted {
                     Ok(()) => events.finish_progress(
                         progress_id,
@@ -1414,7 +1574,7 @@ pub fn update(id: String, change: impl FnOnce(&mut LocalServer) + Send + 'static
         let result = off_ui({
             let id = id.clone();
             async move {
-                let _files = hold(&FILES, &id).await;
+                let _files = hold(&FILES, &id).await?;
                 let mut server = servers::load_server(&id).await?;
                 change(&mut server);
                 servers::save_server(&server).await?;
@@ -1439,7 +1599,7 @@ pub fn set_property(id: String, key: &'static str, value: String) {
         let result = off_ui({
             let id = id.clone();
             async move {
-                let _files = hold(&FILES, &id).await;
+                let _files = hold(&FILES, &id).await?;
                 let dir = servers::server_dir(&id)?;
                 let mut props = servers::Properties::load(&dir).await?;
                 props.set(key, &value);
@@ -1465,7 +1625,11 @@ pub fn load_properties(id: String, mut editing: freya::prelude::State<Option<Str
         })
         .await;
         match loaded {
-            Ok(text) => editing.set(Some(text)),
+            Ok(text) => {
+                if let Some(mut editing) = editing.try_write() {
+                    *editing = Some(text);
+                }
+            }
             Err(err) => notify_error(t("oneclient.servers.settings.properties.load_failed"), err),
         }
     });
@@ -1478,7 +1642,7 @@ pub fn write_properties(id: String, text: String) {
         let result = off_ui({
             let id = id.clone();
             async move {
-                let _files = hold(&FILES, &id).await;
+                let _files = hold(&FILES, &id).await?;
                 let dir = servers::server_dir(&id)?;
                 let mut props = servers::Properties::load(&dir).await?;
                 props.replace_text(&text);
@@ -1522,8 +1686,8 @@ pub fn reset_world(id: String, keep: u32) {
         id.clone(),
         t("oneclient.servers.settings.reset.failed"),
         async move {
-            let _files = hold(&FILES, &id).await;
-            let _backups = hold(&BACKUPS, &id).await;
+            let _files = hold(&FILES, &id).await?;
+            let _backups = hold(&BACKUPS, &id).await?;
             ensure_stopped(&id)?;
             servers::reset_world(&servers::server_dir(&id)?, keep).await
         },
@@ -1535,8 +1699,8 @@ pub fn restore_backup(id: String, backup: std::path::PathBuf) {
         id.clone(),
         t("oneclient.servers.backups.restore_failed"),
         async move {
-            let _files = hold(&FILES, &id).await;
-            let _backups = hold(&BACKUPS, &id).await;
+            let _files = hold(&FILES, &id).await?;
+            let _backups = hold(&BACKUPS, &id).await?;
             ensure_stopped(&id)?;
             let server = servers::load_server(&id).await?;
             servers::restore_backup(&server.dir()?, &backup, server.backups_kept).await
@@ -1544,15 +1708,118 @@ pub fn restore_backup(id: String, backup: std::path::PathBuf) {
     );
 }
 
+pub fn delete_backup(id: String, backup: std::path::PathBuf) {
+    run(
+        id.clone(),
+        t("oneclient.servers.backups.delete_failed"),
+        async move {
+            let _backups = hold(&BACKUPS, &id).await?;
+            tokio::fs::remove_file(backup).await?;
+            Ok(())
+        },
+    );
+}
+
+pub fn add_mods(id: String, sources: Vec<std::path::PathBuf>) {
+    run(
+        id.clone(),
+        t("oneclient.servers.mods.add_failed"),
+        async move {
+            let _mods = hold(&MODS, &id).await?;
+            ensure_stopped(&id)?;
+            let server = servers::load_server(&id).await?;
+            servers::add_mods(&*launcher::state()?, &server, sources).await
+        },
+    );
+}
+
+pub async fn add_blocked_files(
+    id: &str,
+    found: &[(std::path::PathBuf, oneclient_content::modpacks::BlockedFile)],
+) -> oneclient_core::LauncherResult<()> {
+    let _files = hold(&FILES, id).await?;
+    let _mods = hold(&MODS, id).await?;
+    ensure_stopped(id)?;
+    let state = launcher::state()?;
+    oneclient_content::modpacks::store_blocked_files(found, &state.services.content()).await?;
+    let dir = servers::load_server(id).await?.dir()?;
+    servers::add_blocked_files(&dir, found).await
+}
+
+pub fn set_icon(id: String, source: std::path::PathBuf) {
+    run(
+        id.clone(),
+        t("oneclient.servers.settings.motd.icon_failed"),
+        async move {
+            let _files = hold(&FILES, &id).await?;
+            servers::set_icon(&servers::server_dir(&id)?, source).await
+        },
+    );
+}
+
+pub fn seed_icon(id: String, bytes: Vec<u8>) {
+    if !launcher::state().is_ok_and(|state| servers::InUse::begin(&state).is_ok()) {
+        return;
+    }
+    run(
+        id.clone(),
+        t("oneclient.servers.settings.motd.icon_failed"),
+        async move {
+            let _files = hold(&FILES, &id).await?;
+            servers::seed_icon(&servers::server_dir(&id)?, bytes).await
+        },
+    );
+}
+
+pub fn delete_mod(id: String, file_name: String) {
+    run(
+        id.clone(),
+        t("oneclient.servers.mods.remove_failed"),
+        async move {
+            let _mods = hold(&MODS, &id).await?;
+            ensure_stopped(&id)?;
+            let server = servers::load_server(&id).await?;
+            let mods = server.dir()?.join(server.content_folder());
+            tokio::fs::remove_file(mods.join(file_name)).await?;
+            Ok(())
+        },
+    );
+}
+
+fn notify_manual(items: Vec<servers::ManualDownload>) {
+    let Some(actions) = actions() else {
+        return;
+    };
+    for item in items {
+        let notice = actions
+            .notify(t("oneclient.servers.mods.manual.title"))
+            .body(tf(
+                "oneclient.servers.mods.manual.body",
+                &[&item.name, &item.version],
+            ));
+        match item.url {
+            Some(url) => notice
+                .action(NotificationAction {
+                    label: t("oneclient.servers.mods.manual.open").to_string(),
+                    kind: NotificationActionKind::OpenUrl(url),
+                })
+                .send(),
+            None => notice.send(),
+        }
+    }
+}
+
 pub fn identify_mods(id: String) {
     spawn_global(async move {
         let result = off_ui({
             let id = id.clone();
             async move {
-                let _mods = hold(&MODS, &id).await;
                 let state = launcher::state()?;
                 let server = servers::load_server(&id).await?;
-                servers::identify_mods(&state, &server.dir()?, server.content_folder()).await
+                let (dir, folder) = (server.dir()?, server.content_folder());
+                let found = servers::find_sources(&state, &dir, folder).await?;
+                let _mods = hold(&MODS, &id).await?;
+                servers::record_found(&dir, folder, found).await
             }
         })
         .await;
@@ -1570,6 +1837,7 @@ pub fn install_mod(
     provider: oneclient_common::domain::ProviderId,
     project_id: String,
     version_id: String,
+    updating: Option<String>,
 ) {
     if !stopped_or_warn(&id) {
         return;
@@ -1581,18 +1849,28 @@ pub fn install_mod(
         let result = off_ui({
             let (id, project_id) = (id.clone(), project_id.clone());
             async move {
-                let _mods = hold(&MODS, &id).await;
+                let _mods = hold(&MODS, &id).await?;
+                ensure_stopped(&id)?;
                 let state = launcher::state()?;
                 let server = servers::load_server(&id).await?;
-                servers::install_mod(&state, &server, provider, &project_id, &version_id).await
+                servers::install_mod(
+                    &state,
+                    &server,
+                    provider,
+                    &project_id,
+                    &version_id,
+                    updating.as_deref(),
+                )
+                .await
             }
         })
         .await;
         write(station, &id, |live| {
             live.installing.retain(|p| *p != project_id)
         });
-        if let Err(err) = result {
-            notify_error(t("oneclient.servers.mods.install_failed"), err);
+        match result {
+            Ok(manual) => notify_manual(manual),
+            Err(err) => notify_error(t("oneclient.servers.mods.install_failed"), err),
         }
         invalidate_server(&id).await;
     });
@@ -1634,7 +1912,7 @@ pub fn add_player(id: String, name: String, op: bool) {
                     name,
                 )
             };
-            let _files = hold(&FILES, &id).await;
+            let _files = hold(&FILES, &id).await?;
             servers::add_to_list(
                 &servers::server_dir(&id)?,
                 servers::list_file(&mc_version, op),
@@ -1656,7 +1934,7 @@ pub fn remove_player(id: String, name: String, op: bool) {
         t("oneclient.servers.players.remove_failed"),
         async move {
             let mc_version = servers::load_server(&id).await?.mc_version;
-            let _files = hold(&FILES, &id).await;
+            let _files = hold(&FILES, &id).await?;
             servers::remove_from_list(
                 &servers::server_dir(&id)?,
                 servers::list_file(&mc_version, op),
@@ -1670,9 +1948,86 @@ pub fn remove_player(id: String, name: String, op: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_mod_culprit, is_boot_failure, missing_client_class_culprits, player_event,
-        player_uuid,
+        backup_due, client_mod_culprit, import_excludes, is_boot_failure, is_saved_line,
+        missing_client_class_culprits, player_event, player_uuid,
     };
+
+    #[test]
+    fn players_cannot_fake_server_log_lines() {
+        for prefix in [
+            "[10:12:51] [Server thread/INFO]: ",
+            "[10:12:51 INFO]: ",
+            "[10:12:51] [Server thread/INFO] [minecraft/DedicatedServer]: ",
+            "2013-01-01 10:12:51 [INFO] ",
+            "2013-01-01 10:12:51 [INFO] [Minecraft-Server] ",
+        ] {
+            let line = |message: &str| format!("{prefix}{message}");
+            assert!(is_boot_failure(&line("Failed to start the minecraft server")));
+            assert!(is_saved_line(&line("Saved the game")));
+            assert!(!is_boot_failure(&line("<Bob> Failed to start the minecraft server")));
+            assert!(!is_saved_line(&line("<Bob> Saved the game")));
+            assert!(!is_saved_line(&line("<Bob> x]: Saved the game")));
+            assert!(!is_saved_line(&line("<Bob> x] Saved the game")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_request_only_reaches_the_process_it_was_made_for() {
+        let id = "stop-request-test".to_string();
+        let pid = std::process::id();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        super::PIDS.lock().unwrap().insert(id.clone(), pid);
+        super::STDIN.lock().unwrap().insert(id.clone(), tx);
+
+        super::request_stop(id.clone(), pid.wrapping_add(1)).await;
+        assert!(rx.try_recv().is_err());
+        assert!(!super::stop_sent(&id, pid));
+
+        assert!(super::request_stop(id.clone(), pid).await.1);
+        assert_eq!(rx.try_recv().unwrap(), "stop");
+        assert!(super::stop_sent(&id, pid));
+        assert!(!super::stop_sent(&id, pid.wrapping_add(1)));
+
+        super::PIDS.lock().unwrap().remove(&id);
+        super::STDIN.lock().unwrap().remove(&id);
+        super::STOP_SENT.lock().unwrap().remove(&id);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_save_ends_when_the_server_does() {
+        let polls = std::cell::Cell::new(0);
+        let dies = || {
+            polls.set(polls.get() + 1);
+            polls.get() < 3
+        };
+        assert!(!super::save_confirmed(std::future::pending(), dies).await);
+        assert_eq!(polls.get(), 3);
+        assert!(super::save_confirmed(std::future::ready(()), || true).await);
+    }
+
+    #[test]
+    fn automatic_backups_count_from_the_last_one_across_sessions() {
+        let now = chrono::Utc::now();
+        let ago = |hours| now - chrono::Duration::hours(hours);
+        assert!(backup_due(6, ago(6), now));
+        assert!(!backup_due(6, ago(5), now));
+        assert!(!backup_due(0, ago(100), now));
+        assert!(!backup_due(6, ago(-1), now));
+    }
+
+    #[test]
+    fn importing_never_replaces_the_picked_jar_or_the_server_file() {
+        use oneclient_core::servers::{LocalServer, META_FILE, PID_FILE, ServerKind};
+        let mut server = LocalServer::new(
+            "s".into(),
+            ServerKind::Import,
+            "1.21.4".into(),
+            oneclient_common::GameLoader::Vanilla,
+        );
+        assert_eq!(import_excludes(&server), [PID_FILE, META_FILE]);
+        server.custom_jar = Some("server.jar".into());
+        assert_eq!(import_excludes(&server), [PID_FILE, META_FILE, "server.jar"]);
+    }
 
     #[test]
     fn finds_every_mod_that_needs_a_client_class() {

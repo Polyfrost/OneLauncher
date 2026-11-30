@@ -184,6 +184,10 @@ pub async fn relocate(
 
     let _in_progress = InProgress::begin();
 
+    if let Some(reason) = servers_busy() {
+        return Err(reason);
+    }
+
     drop_materialized_content(state).await;
 
     let skip = skipped_names(&plan.from);
@@ -418,6 +422,10 @@ fn busy_reason(state: &LauncherState) -> Option<String> {
         return Some("Wait for the sync from the shared folder to finish first.".to_string());
     }
 
+    if let Some(reason) = servers_busy() {
+        return Some(reason);
+    }
+
     let active = state.games.active_ids().len();
     if active == 0 {
         return None;
@@ -427,6 +435,19 @@ fn busy_reason(state: &LauncherState) -> Option<String> {
         "Close Minecraft first. {active} instance{} still open.",
         if active == 1 { " is" } else { "s are" }
     ))
+}
+
+fn servers_busy() -> Option<String> {
+    crate::servers::in_use().then(|| {
+        "Stop your servers and wait for their backups and installs to finish first.".to_string()
+    })
+}
+
+pub fn moving(state: &LauncherState) -> Option<String> {
+    if in_progress() {
+        return Some("wait for the game data move to finish first".to_string());
+    }
+    current_dir().map_or_else(Some, |current| restart_pending(state, &current))
 }
 
 fn skipped_names(from: &Path) -> Vec<OsString> {

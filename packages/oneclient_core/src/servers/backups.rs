@@ -93,13 +93,37 @@ pub async fn list_backups(dir: &Path) -> Vec<BackupInfo> {
 
 /// Zips the world folder, then drops the oldest backups past `keep`
 pub async fn create_backup(dir: &Path, keep: u32) -> LauncherResult<PathBuf> {
-    backup_keeping(dir, keep, None).await
+    create_backup_if(dir, keep, || true).await
+}
+
+pub async fn create_backup_if(
+    dir: &Path,
+    keep: u32,
+    intact: impl Fn() -> bool,
+) -> LauncherResult<PathBuf> {
+    backup_keeping(dir, keep, None, intact).await
+}
+
+const STAMP: &str = "%Y-%m-%d_%H-%M-%S";
+
+#[must_use]
+pub fn is_own_backup(name: &str) -> bool {
+    const STAMP_LEN: usize = "2026-11-15_13-00-00".len();
+    let (Some(stamp), Some(rest)) = (name.get(..STAMP_LEN), name.get(STAMP_LEN..)) else {
+        return false;
+    };
+    let counted = rest.is_empty()
+        || rest
+            .strip_prefix('-')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    counted && chrono::NaiveDateTime::parse_from_str(stamp, STAMP).is_ok()
 }
 
 async fn backup_keeping(
     dir: &Path,
     keep: u32,
     protect: Option<&Path>,
+    intact: impl Fn() -> bool,
 ) -> LauncherResult<PathBuf> {
     let folders = world_folders(dir).await?;
     if !tokio::fs::try_exists(dir.join(&folders[0]))
@@ -123,26 +147,50 @@ async fn backup_keeping(
 
     let backups = dir.join(BACKUPS_DIR);
     tokio::fs::create_dir_all(&backups).await?;
+    drop_unfinished(&backups).await;
     let (target, tmp, file) = reserve_target(
         &backups,
-        &Local::now().format("%Y-%m-%d_%H-%M-%S").to_string(),
+        &Local::now().format(STAMP).to_string(),
     )
     .await?;
     if let Err(err) = write_zip(dir, files, file).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(err);
     }
+    if !intact() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(LauncherError::Server(
+            "the server stopped while the backup was running, no backup was made".into(),
+        ));
+    }
     tokio::fs::rename(&tmp, &target).await?;
 
     for old in list_backups(dir)
         .await
         .into_iter()
+        .filter(|old| is_own_backup(&old.name))
         .skip(keep.max(1) as usize)
         .filter(|old| Some(old.path.as_path()) != protect)
     {
         let _ = tokio::fs::remove_file(old.path).await;
     }
     Ok(target)
+}
+
+async fn drop_unfinished(backups: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(backups).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".zip.tmp"))
+            .is_some_and(is_own_backup)
+        {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
 }
 
 async fn reserve_target(
@@ -204,10 +252,13 @@ async fn write_zip(dir: &Path, files: Vec<PathBuf>, file: tokio::fs::File) -> La
             .await
             .map_err(|e| LauncherError::Server(e.to_string()))?;
     }
-    writer
+    let mut file = writer
         .close()
         .await
-        .map_err(|e| LauncherError::Server(e.to_string()))?;
+        .map_err(|e| LauncherError::Server(e.to_string()))?
+        .into_inner();
+    tokio::io::AsyncWriteExt::flush(&mut file).await?;
+    file.sync_all().await?;
     Ok(())
 }
 
@@ -232,7 +283,7 @@ pub async fn restore_backup(dir: &Path, backup: &Path, keep: u32) -> LauncherRes
         polyio::extract_zip(backup, &staging).await?;
         let current = dir.join(&world_folders(dir).await?[0]);
         if tokio::fs::try_exists(&current).await? {
-            backup_keeping(dir, keep, Some(backup)).await?;
+            backup_keeping(dir, keep, Some(backup), || true).await?;
         }
         swap_in_backup(dir, &staging).await
     }
@@ -327,8 +378,60 @@ pub async fn reset_world(dir: &Path, keep: u32) -> LauncherResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        backup_base, checked_world, create_backup, list_backups, reserve_target, restore_backup,
+        backup_base, checked_world, create_backup, create_backup_if, is_own_backup, list_backups,
+        reserve_target, reset_world, restore_backup,
     };
+
+    #[test]
+    fn only_names_the_launcher_writes_count_as_its_backups() {
+        assert!(is_own_backup("2026-11-15_13-00-00"));
+        assert!(is_own_backup("2026-11-15_13-00-00-12"));
+        assert!(!is_own_backup("2026-11-15-13-00-00"));
+        assert!(!is_own_backup("2026-11-15_13-00-00-"));
+        assert!(!is_own_backup("2026-11-15_13-00-00-old"));
+        assert!(!is_own_backup("world_2026-11-15_13-00-00"));
+        assert!(!is_own_backup("2026-99-15_13-00-00"));
+        assert!(!is_own_backup(""));
+        assert!(!is_own_backup(&"\u{e9}".repeat(10)));
+    }
+
+    #[tokio::test]
+    async fn pruning_and_reset_keep_foreign_zips_and_a_readable_backup() {
+        let tmp = polyio::tempdir().await.expect("dir");
+        let dir = tmp.dir_path();
+        let level = dir.join("world").join("level.dat");
+        tokio::fs::create_dir_all(dir.join("world")).await.unwrap();
+        tokio::fs::create_dir_all(dir.join("backups")).await.unwrap();
+        tokio::fs::write(&level, b"first").await.unwrap();
+        let foreign = dir.join("backups").join("2026-01-01-00-00-00.zip");
+        tokio::fs::write(&foreign, b"theirs").await.unwrap();
+
+        let unfinished = dir.join("backups").join("2026-01-01_00-00-00.zip.tmp");
+        tokio::fs::write(&unfinished, b"half").await.unwrap();
+
+        let kept = create_backup(dir, 1).await.unwrap();
+        assert!(!unfinished.exists());
+        assert!(create_backup_if(dir, 1, || false).await.is_err());
+        assert!(kept.is_file());
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::fs::write(&level, b"second").await.unwrap();
+        reset_world(dir, 1).await.unwrap();
+
+        assert!(!level.exists());
+        assert!(!kept.exists());
+        assert_eq!(tokio::fs::read(&foreign).await.unwrap(), b"theirs");
+        let backups = list_backups(dir).await;
+        assert_eq!(backups.len(), 2);
+        let own = backups.iter().find(|b| is_own_backup(&b.name)).unwrap();
+        let check = dir.join("check");
+        polyio::extract_zip(&own.path, &check).await.unwrap();
+        assert_eq!(
+            tokio::fs::read(check.join("world").join("level.dat")).await.unwrap(),
+            b"second"
+        );
+        assert_eq!(std::fs::read_dir(dir.join("backups")).unwrap().count(), 2);
+    }
 
     #[tokio::test]
     async fn backups_in_the_same_second_get_their_own_file() {

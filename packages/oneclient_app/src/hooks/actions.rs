@@ -1609,9 +1609,9 @@ impl Actions {
                     if copied {
                         let mods = crate::routes::Route::ClusterMods { cluster_id };
                         if let Some(router) = &router
-                            && router.current::<crate::routes::Route>() != mods
+                            && router.full_route_string() != mods.to_string()
                         {
-                            let _ = router.push(mods);
+                            let _ = router.push(mods.target());
                         }
                     }
                 }

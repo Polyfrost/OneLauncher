@@ -99,6 +99,7 @@ impl Installer {
                 self.provider,
                 project_id,
                 version_id,
+                None,
             );
             return;
         }
@@ -323,21 +324,10 @@ impl Component for BrowserPackage {
         };
 
         let remove_id = project.as_ref().map(|p| p.id.clone());
-        let folder = server.as_ref().map_or("mods", |s| s.folder);
         let remove_dispatch = dispatch.clone();
         let (on_remove, remove_dialog) = use_shared_delete(cluster_id, move |(name, hash)| {
             if let Some(server_id) = server_id.clone() {
-                crate::servers::run(
-                    server_id.clone(),
-                    crate::i18n::t("oneclient.servers.mods.remove_failed"),
-                    async move {
-                        let file = oneclient_core::servers::server_dir(&server_id)?
-                            .join(folder)
-                            .join(hash);
-                        tokio::fs::remove_file(file).await?;
-                        Ok(())
-                    },
-                );
+                crate::servers::delete_mod(server_id, hash);
             } else if let Some(project_id) = &remove_id {
                 remove_dispatch.remove_package_version(
                     cluster_id,

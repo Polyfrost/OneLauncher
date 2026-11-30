@@ -82,7 +82,7 @@ pub use queries::{
     use_add_offline_account, use_available_bundles, use_begin_microsoft_login,
     use_bundle_overrides, use_bundle_updates, use_bundles_with_status, use_cached_image,
     use_cancel_microsoft_login, use_changelog, use_cluster, use_cluster_analytics,
-    use_cluster_content, use_cluster_logs, use_cluster_mutation, use_cluster_profile,
+    run_cluster_action, use_cluster_content, use_cluster_logs, use_cluster_mutation, use_cluster_profile,
     use_cluster_screenshots, use_cluster_settings, use_clusters, use_current_account,
     use_default_account, use_disable_warnings, use_discard_leftovers, use_finish_microsoft_login,
     use_folder_packs, use_game_profile, use_game_versions, use_global_analytics,

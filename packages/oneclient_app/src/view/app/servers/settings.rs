@@ -1288,13 +1288,7 @@ impl Component for MotdRow {
                         return;
                     };
                     let source = file.path().to_path_buf();
-                    servers::run(
-                        id.clone(),
-                        t("oneclient.servers.settings.motd.icon_failed"),
-                        async move {
-                            core::set_icon(&core::server_dir(&id)?, source).await
-                        },
-                    );
+                    servers::set_icon(id, source);
                 });
             })
             .text(t("oneclient.servers.settings.motd.change_icon"));
@@ -1458,25 +1452,7 @@ fn performance_row(server: &LocalServer) -> Element {
         toggle_controlled(
             on,
             (move |()| {
-                servers::update(id.clone(), move |s| {
-                    let rest = oneclient_mc::without_server_performance_flags(&s.jvm_args);
-                    s.jvm_args = match s.java_major.filter(|_| !on) {
-                        Some(major) => format!(
-                            "{} {rest}",
-                            oneclient_mc::server_performance_flags(
-                                major,
-                                std::env::consts::ARCH,
-                                std::env::consts::OS,
-                                s.memory_mb,
-                            )
-                            .join(" ")
-                        )
-                        .trim()
-                        .to_string(),
-                        None => rest,
-                    };
-                    s.performance_flags = !on;
-                });
+                servers::update(id.clone(), move |s| s.performance_flags = !on);
             })
             .into(),
         ),

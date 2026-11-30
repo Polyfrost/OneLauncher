@@ -120,7 +120,6 @@ pub(crate) struct ServerBrowse {
     pub mc_version: String,
     pub loader: GameLoader,
     pub plugins: bool,
-    pub folder: &'static str,
     pub installed: HashMap<(ProviderId, String), Installed>,
 }
 
@@ -162,7 +161,6 @@ fn use_provide_server_browse(server_id: &str) {
     let mods = settled_or_loading(&use_server_mods(server_id.to_string()));
     let next = server.map(|s| ServerBrowse {
         plugins: s.plugins(),
-        folder: s.content_folder(),
         id: s.id,
         name: s.name,
         mc_version: s.mc_version,

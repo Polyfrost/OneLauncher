@@ -163,7 +163,6 @@ async fn loader_version(state: &LauncherState, server: &LocalServer) -> Launcher
         })
 }
 
-/// Downloads the server software into the server folder and records how to start it
 pub type Progress<'a> = &'a (dyn Fn(String) + Send + Sync);
 
 /// Formats a step like a server log line so the console's level filter and colours apply
@@ -178,6 +177,7 @@ fn step(progress: Progress<'_>, message: impl std::fmt::Display) {
     progress(step_line("INFO", message));
 }
 
+/// Downloads the server software into the server folder and records how to start it
 pub async fn install_server(
     state: &Arc<LauncherState>,
     server: &mut LocalServer,
@@ -1105,7 +1105,6 @@ fn pack_loader(deps: &std::collections::HashMap<String, String>) -> (GameLoader,
     .unwrap_or((GameLoader::Vanilla, None))
 }
 
-/// Unpacks a .mrpack as a server: server overrides, and every file the server can use
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportGuess {
     pub mc_version: Option<String>,
@@ -1162,7 +1161,10 @@ fn neoforge_mc(version: &str) -> Option<String> {
     Some(match (major, minor) {
         (major, 0) if major < 25 => format!("1.{major}"),
         (major, minor) if major < 25 => format!("1.{major}.{minor}"),
-        (major, minor) => format!("{major}.{minor}"),
+        (major, minor) => match parts.next().and_then(|p| p.parse::<u32>().ok()) {
+            Some(patch) if patch > 0 => format!("{major}.{minor}.{patch}"),
+            _ => format!("{major}.{minor}"),
+        },
     })
 }
 
@@ -1263,6 +1265,7 @@ fn allowed_pack_download(url: &str) -> bool {
     })
 }
 
+/// Unpacks a .mrpack as a server: server overrides, and every file the server can use
 pub async fn unpack_pack(
     state: &LauncherState,
     pack: &Path,
@@ -1397,7 +1400,7 @@ async fn install_pack_files(
     Ok((manifest.override_prefixes, missing))
 }
 
-async fn stored_file(state: &LauncherState, sha1: &str) -> LauncherResult<Option<PathBuf>> {
+pub(super) async fn stored_file(state: &LauncherState, sha1: &str) -> LauncherResult<Option<PathBuf>> {
     let ctx = state.services.content();
     Ok(
         oneclient_db::dao::artifact::get_artifact_by_hash(&ctx.db, sha1)
@@ -1794,6 +1797,8 @@ mod tests {
 
         assert_eq!(neoforge_mc("21.1.77").as_deref(), Some("1.21.1"));
         assert_eq!(neoforge_mc("21.0.10").as_deref(), Some("1.21"));
+        assert_eq!(neoforge_mc("26.1.0.4-beta").as_deref(), Some("26.1"));
+        assert_eq!(neoforge_mc("26.1.1.2").as_deref(), Some("26.1.1"));
     }
 
     #[test]

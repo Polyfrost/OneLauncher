@@ -198,7 +198,7 @@ impl Component for ServerMods {
             }),
         );
 
-        let (add_dir, add_id) = (mods_dir.clone(), self.server_id.clone());
+        let add_id = self.server_id.clone();
         let toolbar = {
             let mut top = CornerRadius::new_all(0.);
             top.fill_top(rounded_px(12.));
@@ -252,6 +252,7 @@ impl Component for ServerMods {
                                     update.provider,
                                     update.project_id.clone(),
                                     update.version_id.clone(),
+                                    Some(update.file_name.clone()),
                                 );
                             }
                         })
@@ -295,8 +296,8 @@ impl Component for ServerMods {
                         .secondary()
                         .height(Size::px(CONTROL_H))
                         .font_size(text_size(12.))
-                        .enabled(modded)
-                        .on_press(move |_| add_files(add_id.clone(), add_dir.clone()))
+                        .enabled(modded && !running)
+                        .on_press(move |_| add_files(add_id.clone()))
                         .child(Icon::new(IconType::FilePlus02).size(15.))
                         .text(t("oneclient.cluster.package_manager.add_from_file")),
                 )
@@ -396,6 +397,7 @@ impl Component for ServerMods {
                             update.provider,
                             update.project_id.clone(),
                             update.version_id.clone(),
+                            Some(update.file_name.clone()),
                         );
                     },
                 );
@@ -411,22 +413,14 @@ impl Component for ServerMods {
         });
 
         let delete_dialog = deleting.read().clone().map(|item| {
-            let path = mods_dir.join(&item.file_name);
+            let file_name = item.file_name.clone();
             let remove_id = self.server_id.clone();
             confirm_dialog(
                 tf("oneclient.servers.mods.delete.title", &[&item.name]),
                 t("oneclient.servers.mods.delete.body").to_string(),
                 move || deleting.set(None),
                 move || {
-                    let path = path.clone();
-                    servers::run(
-                        remove_id.clone(),
-                        t("oneclient.servers.mods.remove_failed"),
-                        async move {
-                            tokio::fs::remove_file(path).await?;
-                            Ok(())
-                        },
-                    );
+                    servers::delete_mod(remove_id.clone(), file_name.clone());
                     deleting.set(None);
                 },
             )
@@ -468,7 +462,7 @@ impl Component for ServerMods {
     }
 }
 
-fn add_files(id: String, target: PathBuf) {
+fn add_files(id: String) {
     spawn(async move {
         let Some(picked) = rfd::AsyncFileDialog::new()
             .set_title(t("oneclient.cluster.package_manager.import.picker_title"))
@@ -479,15 +473,7 @@ fn add_files(id: String, target: PathBuf) {
             return;
         };
         let sources: Vec<PathBuf> = picked.iter().map(|f| f.path().to_path_buf()).collect();
-        servers::run(id, t("oneclient.servers.mods.add_failed"), async move {
-            tokio::fs::create_dir_all(&target).await?;
-            for source in sources {
-                if let Some(name) = source.file_name() {
-                    tokio::fs::copy(&source, target.join(name)).await?;
-                }
-            }
-            Ok(())
-        });
+        servers::add_mods(id, sources);
     });
 }
 

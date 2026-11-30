@@ -13,6 +13,7 @@ use crate::servers::{self, ServerStatus};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::centered_note;
 use crate::utils::format_size;
+use crate::view::app::cluster::confirm_dialog;
 use crate::view::app::settings::settings_row;
 
 fn page(children: Vec<Element>) -> Element {
@@ -181,6 +182,7 @@ impl Component for ServerBackups {
         let files = settled_or_loading(&use_server_files(self.server_id.clone()));
         let running = use_server_hub().status(&self.server_id) != ServerStatus::Stopped;
         let mut armed = use_state(|| None::<PathBuf>);
+        let mut deleting = use_state(|| None::<(PathBuf, String)>);
         let (Some(server), Some(files)) = (server, files) else {
             return centered_note(t("oneclient.servers.loading"));
         };
@@ -229,8 +231,8 @@ impl Component for ServerBackups {
         for backup in &files.backups {
             let path = backup.path.clone();
             let confirming = armed.read().as_ref() == Some(&path);
-            let (restore_path, delete_path, id, delete_id) =
-                (path.clone(), path.clone(), id.clone(), id.clone());
+            let (restore_path, delete_path, id) = (path.clone(), path, id.clone());
+            let delete_label = backup.created.format("%Y-%m-%d %H:%M").to_string();
             let actions = rect()
                 .horizontal()
                 .spacing(8.)
@@ -263,15 +265,7 @@ impl Component for ServerBackups {
                         .small()
                         .alt(t("oneclient.servers.backups.delete"))
                         .on_press(move |_| {
-                            let path = delete_path.clone();
-                            servers::run(
-                                delete_id.clone(),
-                                t("oneclient.servers.backups.delete_failed"),
-                                async move {
-                                    tokio::fs::remove_file(path).await?;
-                                    Ok(())
-                                },
-                            );
+                            deleting.set(Some((delete_path.clone(), delete_label.clone())));
                         })
                         .child(Icon::new(IconType::Trash01).size(14.)),
                 )
@@ -283,6 +277,23 @@ impl Component for ServerBackups {
                 actions,
             ));
         }
-        page(children)
+        let dialog = deleting.read().clone().map(|(path, label)| {
+            let id = self.server_id.clone();
+            confirm_dialog(
+                tf("oneclient.servers.backups.delete_confirm.title", &[&label]),
+                t("oneclient.servers.backups.delete_confirm.body").to_string(),
+                move || deleting.set(None),
+                move || {
+                    servers::delete_backup(id.clone(), path.clone());
+                    deleting.set(None);
+                },
+            )
+        });
+        rect()
+            .width(Size::fill())
+            .height(Size::fill())
+            .child(page(children))
+            .maybe_child(dialog)
+            .into_element()
     }
 }

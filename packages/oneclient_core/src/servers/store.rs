@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{LauncherError, LauncherResult};
 
-const META_FILE: &str = "oneclient-server.json";
+pub const META_FILE: &str = "oneclient-server.json";
 pub const BACKUPS_DIR: &str = "backups";
 pub const DEFAULT_PORT: u16 = 25565;
 pub const DEFAULT_MEMORY_MB: u32 = 2048;

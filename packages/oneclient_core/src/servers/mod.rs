@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use backups::{
-    BackupInfo, create_backup, list_backups, reset_world, restore_backup, world_folders,
+    BackupInfo, create_backup, create_backup_if, is_own_backup, list_backups, reset_world, restore_backup, world_folders,
     world_name,
 };
 pub use install::{
@@ -19,15 +19,15 @@ pub use install::{
     supports_loader, unpack_pack, use_custom_jar,
 };
 pub use mods::{
-    ModSource, ModUpdate, ServerMod, check_mod_updates, identify_mods, install_mod, list_mods,
-    migrate_mods, plugin_builds, record_sources, set_mod_enabled,
+    ManualDownload, ModSource, ModUpdate, ServerMod, add_mods, check_mod_updates, find_sources, install_mod, list_mods,
+    migrate_mods, plugin_builds, record_found, record_sources, set_mod_enabled,
 };
 pub use players::{
     ListedPlayer, add_to_list, ensure_lists, list_file, read_list, remove_from_list,
 };
 pub use properties::Properties;
 pub use store::{
-    DEFAULT_MEMORY_MB, DEFAULT_PORT, LocalServer, PID_FILE, Platform, ServerKind, accept_eula,
+    DEFAULT_MEMORY_MB, DEFAULT_PORT, LocalServer, META_FILE, PID_FILE, Platform, ServerKind, accept_eula,
     allocate_id, clear_pid, delete_server, free_port, kill_orphan, list_servers, load_server,
     save_server, server_dir, servers_root, write_pid,
 };
@@ -37,6 +37,61 @@ use crate::state::LauncherState;
 use crate::{LauncherError, LauncherResult};
 
 pub const ICON_FILE: &str = "server-icon.png";
+
+static IN_USE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug)]
+pub struct InUse(());
+
+impl InUse {
+    pub fn begin(state: &LauncherState) -> LauncherResult<Self> {
+        let guard = Self::claim();
+        match crate::relocate::moving(state) {
+            Some(reason) => Err(LauncherError::Server(reason)),
+            None => Ok(guard),
+        }
+    }
+
+    fn claim() -> Self {
+        IN_USE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        IN_USE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[must_use]
+pub fn in_use() -> bool {
+    IN_USE.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+async fn java_args(server: &LocalServer, java: &Path) -> Vec<String> {
+    let custom = oneclient_mc::split_custom_args(&server.jvm_args);
+    if !server.performance_flags {
+        return custom;
+    }
+    let found = match oneclient_java::check_headless_java_runtime(java.display().to_string()).await {
+        Ok(info) => info.major().map(|major| (major, info.os_arch)),
+        Err(err) => Err(err),
+    };
+    match found {
+        Ok((major, arch)) => oneclient_mc::with_server_performance_flags(
+            custom,
+            major,
+            &arch,
+            std::env::consts::OS,
+            server.memory_mb,
+        ),
+        Err(err) => {
+            tracing::warn!(%err, "could not inspect the server's Java, starting without performance flags");
+            custom
+        }
+    }
+}
 
 /// The full `java ...` command, stdio piped so the console can read and type into it
 pub async fn server_command(
@@ -48,6 +103,7 @@ pub async fn server_command(
     }
     let dir = server.dir()?;
     let java = java_for(state, server).await?;
+    let args = java_args(server, &java).await;
     let mut command = tokio::process::Command::new(java);
     command
         .arg(format!("-Xmx{}M", server.memory_mb))
@@ -56,7 +112,7 @@ pub async fn server_command(
                 .performance_flags
                 .then(|| format!("-Xms{}M", server.memory_mb)),
         )
-        .args(server.jvm_args.split_whitespace())
+        .args(args)
         .args(&server.launch)
         .current_dir(&dir)
         .stdin(std::process::Stdio::piped())
@@ -84,6 +140,13 @@ pub async fn set_icon_bytes(dir: &Path, bytes: Vec<u8>) -> LauncherResult<()> {
     })
     .await
     .map_err(|e| LauncherError::Server(e.to_string()))?
+}
+
+pub async fn seed_icon(dir: &Path, bytes: Vec<u8>) -> LauncherResult<()> {
+    if tokio::fs::try_exists(dir.join(ICON_FILE)).await? {
+        return Ok(());
+    }
+    set_icon_bytes(dir, bytes).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +233,31 @@ fn probe_lan_ip() -> Option<std::net::IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn seeding_an_icon_never_replaces_one() {
+        let tmp = polyio::tempdir().await.expect("dir");
+        let dir = tmp.dir_path();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+
+        seed_icon(dir, png.clone()).await.unwrap();
+        assert!(dir.join(ICON_FILE).is_file());
+        tokio::fs::write(dir.join(ICON_FILE), b"imported").await.unwrap();
+        seed_icon(dir, png).await.unwrap();
+        assert_eq!(tokio::fs::read(dir.join(ICON_FILE)).await.unwrap(), b"imported");
+    }
+
+    #[test]
+    fn servers_in_use_are_counted_until_their_guard_drops() {
+        let guard = InUse::claim();
+        assert!(in_use());
+        drop(guard);
+        assert!(!in_use());
+    }
 
     #[test]
     fn old_versions_use_legacy_property_and_list_formats() {

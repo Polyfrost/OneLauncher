@@ -46,9 +46,14 @@ impl Properties {
     pub async fn write(&self, dir: &Path) -> std::io::Result<()> {
         let text = self.to_string();
         let bytes = if self.latin1 {
-            text.chars()
-                .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
-                .collect()
+            let mut bytes = Vec::with_capacity(text.len());
+            for c in text.chars() {
+                match u8::try_from(u32::from(c)) {
+                    Ok(byte) => bytes.push(byte),
+                    Err(_) => bytes.extend(unicode_escape(c).into_bytes()),
+                }
+            }
+            bytes
         } else {
             text.into_bytes()
         };
@@ -133,15 +138,18 @@ fn escape(value: &str) -> String {
                 out.push('\\');
                 out.push(ch);
             }
-            c if !c.is_ascii() => {
-                for unit in c.encode_utf16(&mut [0; 2]) {
-                    out.push_str(&format!("\\u{unit:04x}"));
-                }
-            }
+            c if !c.is_ascii() => out.push_str(&unicode_escape(c)),
             c => out.push(c),
         }
     }
     out
+}
+
+fn unicode_escape(c: char) -> String {
+    c.encode_utf16(&mut [0; 2])
+        .iter()
+        .map(|unit| format!("\\u{unit:04x}"))
+        .collect()
 }
 
 fn unescape(value: &str) -> String {
@@ -256,11 +264,13 @@ mod tests {
             .await
             .unwrap();
         let mut props = Properties::load(dir).await.unwrap();
-        props.replace_text("#edited\nmotd=Caf\u{e9} \u{e8}\n");
+        props.replace_text("#edited\nmotd=Caf\u{e9} \u{e8}\u{2713}\n");
         props.write(dir).await.unwrap();
         assert_eq!(
             tokio::fs::read(dir.join(super::FILE)).await.unwrap(),
-            b"#edited\nmotd=Caf\xe9 \xe8\n"
+            b"#edited\nmotd=Caf\xe9 \xe8\\u2713\n"
         );
+        let saved = Properties::load(dir).await.unwrap();
+        assert_eq!(saved.get("motd").as_deref(), Some("Caf\u{e9} \u{e8}\u{2713}"));
     }
 }

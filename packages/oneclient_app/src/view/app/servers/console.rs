@@ -87,7 +87,11 @@ impl Component for ConsolePanel {
 
         let send_id = self.server_id.clone();
         let mut send = move |text: String| {
-            if !text.trim().is_empty() && servers::send_command(&send_id, &text) {
+            let stops = running && matches!(text.trim(), "stop" | "/stop");
+            if stops {
+                servers::stop(station, send_id.clone());
+            }
+            if stops || (!text.trim().is_empty() && servers::send_command(&send_id, &text)) {
                 command.set(String::new());
             }
         };

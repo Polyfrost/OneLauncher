@@ -224,23 +224,20 @@ pub fn server_performance_flags(
 }
 
 #[must_use]
-pub fn without_server_performance_flags(args: &str) -> String {
-    let ours = |arg: &str| {
-        matches!(arg, "-XX:+UseZGC" | "-XX:+ZGenerational")
-            || [
-                &SERVER_G1_LIGHT[..],
-                &SERVER_G1_AIKAR,
-                &SERVER_G1_AIKAR_STANDARD,
-                &SERVER_G1_AIKAR_LARGE,
-                &SERVER_ZGC,
-            ]
-            .iter()
-            .any(|preset| preset.contains(&arg))
+pub fn with_server_performance_flags(
+    custom: Vec<String>,
+    java_major: u32,
+    java_arch: &str,
+    os: &str,
+    mem_max: u32,
+) -> Vec<String> {
+    let mut args = if custom.iter().any(|arg| is_collector_flag(arg)) {
+        Vec::new()
+    } else {
+        server_performance_flags(java_major, java_arch, os, mem_max)
     };
-    args.split_whitespace()
-        .filter(|arg| !ours(arg))
-        .collect::<Vec<_>>()
-        .join(" ")
+    args.extend(custom);
+    args
 }
 
 fn is_collector_flag(arg: &str) -> bool {
@@ -267,7 +264,7 @@ fn is_64_bit(java_arch: &str) -> bool {
 
 /// Whitespace-separated double quotes for values containing spaces
 /// Must not be passed as one argv entry or the JVM sees one unrecognised option
-fn split_custom_args(raw: &str) -> Vec<String> {
+pub fn split_custom_args(raw: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
@@ -1073,10 +1070,22 @@ mod tests {
         assert!(!has(&server(25, "amd64", "windows", 10240), "-XX:+ZGenerational"));
         assert!(server(7, "amd64", "windows", 4096).is_empty());
 
-        let preset = server(21, "amd64", "windows", 10240).join(" ");
+        let with = |custom: &[&str]| {
+            let custom = custom.iter().map(ToString::to_string).collect();
+            super::with_server_performance_flags(custom, 21, "amd64", "windows", 10240)
+        };
+        let mixed = with(&["-XX:+UnlockExperimentalVMOptions", "-Dfoo=1"]);
+        assert!(has(&mixed, "-XX:+UseZGC") && has(&mixed, "-Dfoo=1"));
+        assert!(has(&mixed, "-XX:+UnlockExperimentalVMOptions"));
+        for own in [
+            &["-XX:+UseG1GC"][..],
+            &["-XX:+UnlockExperimentalVMOptions", "-XX:+UseEpsilonGC"],
+        ] {
+            assert_eq!(with(own), own);
+        }
         assert_eq!(
-            super::without_server_performance_flags(&format!("{preset} -Dfoo=1 -Xss2m")),
-            "-Dfoo=1 -Xss2m"
+            super::split_custom_args("-javaagent:\"C:/My Files/a.jar\" -Xss2m"),
+            ["-javaagent:C:/My Files/a.jar", "-Xss2m"]
         );
     }
 

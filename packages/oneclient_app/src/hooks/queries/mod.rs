@@ -97,7 +97,7 @@ pub use migration::{MigrationQuery, has_migration_data, migration_detection, use
 pub(crate) use mutations::take_bundles;
 pub use mutations::{
     ClusterAction, ClusterMutation, invalidate_cluster_content_queries, invalidate_cluster_queries,
-    invalidate_profile_queries, use_cluster_mutation,
+    invalidate_profile_queries, run_cluster_action, use_cluster_mutation,
 };
 pub use package_updates::{PackageUpdatesQuery, package_updates, stale_hashes, use_package_updates};
 pub use packages::ALL_VERSIONS;

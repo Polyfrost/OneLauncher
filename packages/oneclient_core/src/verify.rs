@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use oneclient_common::paths;
@@ -64,6 +64,7 @@ pub struct ClusterVerifyReport {
     /// Game files re-downloaded uncounted because the assets index was gone too
     pub reinstalled_game_files: bool,
     pub natives_in_use_by: Option<String>,
+    pub processed_mods_kept: bool,
 }
 
 impl ClusterVerifyReport {
@@ -77,7 +78,12 @@ impl ClusterVerifyReport {
 
     #[must_use]
     pub fn summary(&self) -> String {
-        let summary = self.counts_summary();
+        let mut summary = self.counts_summary();
+        if self.processed_mods_kept {
+            summary.push_str(
+                " Cached mod jars could not be cleared, verify again after closing the game.",
+            );
+        }
         match &self.natives_in_use_by {
             Some(name) => format!(
                 "{summary} Native libraries were skipped because {name} is running, verify again after closing it."
@@ -250,6 +256,18 @@ async fn run_verify(
 
     verify_cluster_content(state, cluster_id, progress, &mut report).await?;
 
+    let game_dir = cluster.game_dir()?;
+    report.processed_mods_kept = match state.games.dir_in_use_by(&game_dir, None) {
+        Some(holder) => {
+            tracing::info!(
+                holder,
+                "a game is using this directory; keeping its processed mods"
+            );
+            true
+        }
+        None => !clear_processed_mods(&game_dir).await,
+    };
+
     // Runs `prepare` directly not the launch path which skips clusters already
     // marked `Ready` and so never heals one with deleted files
     let natives_holder = crate::game::natives::natives_holder(state, &version_info.id, None)
@@ -283,7 +301,22 @@ async fn run_verify(
     Ok(report)
 }
 
-fn staged_path(path: &std::path::Path) -> Option<PathBuf> {
+async fn clear_processed_mods(game_dir: &Path) -> bool {
+    let dir = game_dir.join(".fabric").join("processedMods");
+    if polyio::stat(&dir).await.is_err() {
+        return true;
+    }
+
+    match polyio::remove_dir_all(&dir).await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(path = %dir.display(), "could not clear the processed mods: {err}");
+            false
+        }
+    }
+}
+
+fn staged_path(path: &Path) -> Option<PathBuf> {
     let mut aside = path.file_name()?.to_os_string();
     aside.push(".stale");
 
@@ -536,6 +569,7 @@ mod tests {
             unrepairable: Vec::new(),
             reinstalled_game_files: false,
             natives_in_use_by: None,
+            processed_mods_kept: false,
         };
 
         assert!(!report.is_clean());
@@ -601,5 +635,24 @@ mod tests {
             report.summary(),
             "Checked 12 files: 1 corrupt, 1 could not be replaced."
         );
+    }
+
+    #[tokio::test]
+    async fn clearing_processed_mods_leaves_the_rest_of_the_game_dir() {
+        let root = std::env::temp_dir().join(format!("oneclient-processed-{}", std::process::id()));
+        let processed = root.join(".fabric").join("processedMods");
+        std::fs::create_dir_all(&processed).unwrap();
+        std::fs::write(processed.join("jankson.jar"), [0u8; 64]).unwrap();
+        std::fs::write(root.join(".fabric").join("other"), b"x").unwrap();
+        std::fs::write(root.join("options.txt"), b"x").unwrap();
+
+        assert!(clear_processed_mods(&root).await);
+        assert!(clear_processed_mods(&root).await);
+
+        assert!(!processed.exists());
+        assert!(root.join(".fabric").join("other").exists());
+        assert!(root.join("options.txt").exists());
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -50,8 +50,10 @@ impl Component for AppShell {
         let list_wheel = crate::components::PageWheelInput::provide();
         let route = use_route::<Route>();
         let page = super::workspace_dialog::provide_app_page(&route);
-        let primary_list = match &page {
-            Route::Browser { .. } => Some(crate::components::PrimaryList::Browse),
+        let primary_list = match &route {
+            Route::Browser {
+                in_instance: false, ..
+            } => Some(crate::components::PrimaryList::Browse),
             Route::Wardrobe {} => Some(crate::components::PrimaryList::Wardrobe),
             _ => None,
         };
@@ -654,15 +656,11 @@ pub(crate) fn navigate_back(at_home: bool) {
     }
 }
 
-pub(crate) fn back_button(destination: &str) -> impl IntoElement {
+pub(crate) fn back_button(destination: &str, on_back: impl Fn() + 'static) -> Button {
     Button::new()
         .ghost()
         .small()
-        .on_press(|_| {
-            // Only rendered off home so the history-empty fallback is reachable
-            navigate_back(false);
-        })
-        .margin(Gaps::new(0., 0., 0., 32.))
+        .on_press(move |_| on_back())
         .child(Icon::new(IconType::ArrowLeft).size(12.))
         .text(tf("oneclient.layout.back_to", &[&destination]))
 }

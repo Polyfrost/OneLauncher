@@ -1,4 +1,4 @@
-use freya::prelude::*;
+use freya::{animation::*, prelude::*};
 
 use crate::hooks::use_settings_snapshot;
 
@@ -26,4 +26,36 @@ impl Component for AnimationClockDriver {
 /// toggled, and so it never reads the one frame of stale speed before the driver above applies it
 pub fn use_animations_enabled() -> bool {
     use_settings_snapshot().settings.animations_enabled
+}
+
+/// Slide newly selected content into place without blanking the pane or moving its chrome.
+pub(crate) fn use_menu_slide<T: Clone + PartialEq + 'static>(
+    selection: &T,
+    offset: impl FnOnce(&T, &T) -> f32,
+) -> f32 {
+    let enabled = use_animations_enabled();
+    let mut previous = use_state(|| selection.clone());
+    let mut distance = use_state(|| 0.);
+    let anim = use_animation(|_| {
+        AnimNum::new(0., 1.)
+            .time(240)
+            .ease(Ease::Out)
+            .function(Function::Cubic)
+    });
+    let shift = {
+        let previous = previous.peek();
+        (&*previous != selection).then(|| offset(&previous, selection))
+    };
+    if let Some(shift) = shift {
+        previous.set(selection.clone());
+        distance.set(if enabled { shift } else { 0. });
+        if enabled && shift != 0. {
+            anim.run(AnimDirection::Forward);
+        }
+    }
+    if enabled && *distance.peek() != 0. {
+        *distance.peek() * (1. - anim.read().value())
+    } else {
+        0.
+    }
 }

@@ -89,10 +89,10 @@ impl Component for ClusterScreenshots {
         let editing = selection.is_active();
 
         let actions = toolbar_actions(
+            self.cluster_id,
             &shots,
             !cluster.uses_dedicated_dir(),
             folder.clone(),
-            editing,
             selection,
             selected.len(),
             confirm_delete,
@@ -277,17 +277,17 @@ impl Component for ClusterScreenshots {
 }
 
 fn toolbar_actions(
+    cluster_id: i64,
     shots: &[ScreenshotInfo],
     shared: bool,
     folder: Option<PathBuf>,
-    editing: bool,
     selection: Selection<PathBuf>,
     count: usize,
     mut confirm_delete: State<bool>,
 ) -> Vec<Element> {
     let all_paths: Vec<PathBuf> = shots.iter().map(|s| s.path.clone()).collect();
 
-    if !editing {
+    if !selection.is_active() {
         let noun = t("oneclient.cluster.screenshots.title").to_lowercase();
         let tip = if shared {
             t("oneclient.cluster.folder.tip.shared").to_string()
@@ -295,7 +295,7 @@ fn toolbar_actions(
             instance_only_notice(&noun)
         };
         let mut actions = vec![
-            scope_chip(shared, tip),
+            scope_chip(cluster_id, shared, tip),
             open_folder_action(
                 folder,
                 t("oneclient.layout.cluster.screenshots_folder").to_string(),

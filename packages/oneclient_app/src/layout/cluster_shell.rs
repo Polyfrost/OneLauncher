@@ -1,4 +1,3 @@
-use freya::animation::*;
 use freya::prelude::*;
 use freya::router::*;
 
@@ -12,7 +11,6 @@ use crate::theme::{colors, glass, rounded, text_size};
 
 use super::workspace_dialog::{CONTENT_TOP, WorkspaceLayout, close_button, header_divider};
 use super::workspace_rail;
-use crate::ui::entrance_motion_layer;
 use crate::view::app::ExportInstanceModal;
 use crate::view::app::{
     launch_button_label, launch_button_state, launch_syncing, use_shared_dir_taken,
@@ -28,14 +26,14 @@ const LAUNCH_WIDTH: f32 = 124.;
 #[derive(PartialEq, Clone, Copy)]
 pub enum ClusterViewShellTab {
     Overview,
-    Logs,
-    GameLog,
-    Screenshots,
     Mods,
     Shaders,
     Textures,
-    Worlds,
     DataPacks,
+    Worlds,
+    Screenshots,
+    Logs,
+    GameLog,
     Settings,
 }
 
@@ -143,6 +141,16 @@ impl Component for ClusterShell {
         let layout = WorkspaceLayout::current();
         let (cluster_id, active_tab) =
             route_cluster(&route).unwrap_or((0, ClusterViewShellTab::Overview));
+        let slide = crate::motion::use_menu_slide(
+            &(cluster_id, active_tab),
+            |&(from_instance, from), &(to_instance, to)| {
+                if from_instance == to_instance {
+                    24. * f32::from(to as i8 - from as i8).signum()
+                } else {
+                    0.
+                }
+            },
+        );
         // Settings and Overview put their scrollbar in this inset from inside their viewport.
         let pane_right = if matches!(
             active_tab,
@@ -203,7 +211,9 @@ impl Component for ClusterShell {
                 cluster_id,
                 show_back: false,
             })
-            .child(header_divider())
+            .child(header_divider().maybe(layout.fullscreen, |divider| {
+                divider.margin(Gaps::new_symmetric(0., layout.padding))
+            }))
             .child(
                 rect()
                     .horizontal()
@@ -243,14 +253,14 @@ impl Component for ClusterShell {
                                 }
                                 .into_element()
                             }))
-                            .child(
-                                rect()
-                                    .width(Size::fill())
-                                    .height(Size::flex(1.))
-                                    .corner_radius(rounded(12.))
-                                    .overflow(Overflow::Clip)
-                                    .child(AnimatedRouter::<Route>::new(ClusterContentOutlet)),
-                            ),
+                            .child(rect().width(Size::fill()).height(Size::flex(1.)).child(
+                                crate::ui::entrance_motion_layer(
+                                    slide,
+                                    0.,
+                                    1.,
+                                    Outlet::<Route>::new(),
+                                ),
+                            )),
                     ),
             )
             .maybe_child(bisecting.then(|| {
@@ -264,55 +274,6 @@ impl Component for ClusterShell {
 }
 
 #[derive(PartialEq)]
-struct ClusterContentOutlet;
-
-impl Component for ClusterContentOutlet {
-    fn render(&self) -> impl IntoElement {
-        let mut router = use_animated_router::<Route>();
-
-        let anim = use_animation(|_conf| {
-            AnimNum::new(0., 1.)
-                .time(160)
-                .ease(Ease::Out)
-                .function(Function::Cubic)
-        });
-        let mut last_to = use_state(|| None::<Route>);
-
-        let (to, is_transition) = match &*router.read() {
-            AnimatedRouterContext::FromTo(_, to) => (to.clone(), true),
-            AnimatedRouterContext::In(to) => (to.clone(), false),
-        };
-        let motion = crate::motion::use_animations_enabled();
-
-        if last_to.peek().as_ref() != Some(&to) {
-            last_to.set(Some(to.clone()));
-            if is_transition {
-                anim.run(AnimDirection::Forward);
-            }
-        }
-
-        let anim_finished = *anim.has_run_yet().read() && !*anim.is_running().read();
-
-        use_side_effect_with_deps(&anim_finished, move |&finished| {
-            if finished {
-                Platform::get().current_window().request_redraw();
-            }
-        });
-
-        if anim_finished && matches!(&*router.peek(), AnimatedRouterContext::FromTo(_, _)) {
-            router.write().settle();
-        }
-
-        let opacity = if anim_finished || !is_transition || !motion {
-            1.
-        } else {
-            0.82 + anim.get().value() * 0.18
-        };
-        entrance_motion_layer(0., 0., opacity, Outlet::<Route>::new())
-    }
-}
-
-#[derive(PartialEq)]
 pub(super) struct InstanceHeader {
     pub cluster_id: i64,
     pub show_back: bool,
@@ -322,6 +283,8 @@ impl Component for InstanceHeader {
     fn render(&self) -> impl IntoElement {
         let cluster_id = self.cluster_id;
         let layout = WorkspaceLayout::current();
+        let cover_size = if layout.fullscreen { 54. } else { 40. };
+        let title_size = if layout.fullscreen { 27. } else { 18. };
         let dispatch = use_dispatch();
         let game = use_game_snapshot();
         let launcher = use_launcher();
@@ -332,7 +295,7 @@ impl Component for InstanceHeader {
             launch_button_state(&game, cluster_id, syncing, shared_dir_taken);
         let kill_dispatch = dispatch.clone();
         let mut sharing = use_state(|| false);
-        let close = close_button();
+        let close = (!layout.fullscreen).then(close_button);
 
         let header = layout
             .header()
@@ -355,11 +318,11 @@ impl Component for InstanceHeader {
                     label()
                         .text(t("oneclient.layout.workspace.instance"))
                         .width(Size::flex(1.))
-                        .font_size(text_size(18.))
+                        .font_size(text_size(title_size))
                         .font_weight(FontWeight::BOLD)
                         .color(colors::fg_primary()),
                 )
-                .child(close);
+                .maybe_child(close);
         };
         let branded = crate::utils::builtin_oneclient_title(cluster);
         let subtitle = cluster
@@ -378,8 +341,8 @@ impl Component for InstanceHeader {
         header
             .child(
                 rect()
-                    .width(Size::px(40.))
-                    .height(Size::px(40.))
+                    .width(Size::px(cover_size))
+                    .height(Size::px(cover_size))
                     .corner_radius(rounded(8.))
                     .overflow(Overflow::Clip)
                     .child(DynamicArt::for_cluster(cluster).max_edge(ART_PREVIEW_EDGE)),
@@ -392,7 +355,7 @@ impl Component for InstanceHeader {
                     .child(
                         label()
                             .text(title)
-                            .font_size(text_size(18.))
+                            .font_size(text_size(title_size))
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
                             .font_weight(FontWeight::BOLD)
@@ -444,13 +407,13 @@ impl Component for InstanceHeader {
                     }),
                 launch_label,
             ))
-            .child(
+            .maybe_child(close.as_ref().map(|_| {
                 rect()
                     .width(Size::px(1.))
                     .height(Size::px(20.))
-                    .background(colors::component_border()),
-            )
-            .child(close)
+                    .background(colors::component_border())
+            }))
+            .maybe_child(close)
             .maybe_child((*sharing.read()).then(|| {
                 ExportInstanceModal::new(
                     cluster_id,
@@ -486,8 +449,9 @@ fn cluster_tabs(
     use ClusterViewShellTab::*;
 
     let groups = [
-        [Some(Overview), show_mod_tabs.then_some(Mods), None, None],
+        [Some(Overview), None, None, None, None],
         [
+            show_mod_tabs.then_some(Mods),
             show_mod_tabs.then_some(Shaders),
             Some(Textures),
             show_datapacks.then_some(DataPacks),
@@ -497,6 +461,7 @@ fn cluster_tabs(
             Some(Screenshots),
             Some(Logs),
             (show_game_log || active == GameLog).then_some(GameLog),
+            None,
             None,
         ],
     ];
@@ -732,7 +697,7 @@ mod tests {
                         path: std::path::PathBuf::new(),
                         shared: true,
                     }),
-                    WorkspaceLayout::for_size(800., 600.),
+                    WorkspaceLayout::for_size(800., 600., false),
                 )
             },
             (800., 390.).into(),
@@ -805,7 +770,7 @@ mod tests {
                         path: std::path::PathBuf::new(),
                         shared: true,
                     }),
-                    WorkspaceLayout::for_size(800., 600.),
+                    WorkspaceLayout::for_size(800., 600., false),
                 )
             },
             (800., 300.).into(),
@@ -863,7 +828,7 @@ mod tests {
                         mod_tabs: true,
                     },
                     None,
-                    WorkspaceLayout::for_size(800., 600.),
+                    WorkspaceLayout::for_size(800., 600., false),
                 )
             },
             (800., 300.).into(),

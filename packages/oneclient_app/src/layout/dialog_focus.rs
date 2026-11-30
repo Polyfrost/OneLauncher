@@ -5,18 +5,17 @@ use std::{
     rc::Rc,
 };
 
-use freya::{borderless::BorderlessPlugin, prelude::*};
+use freya::{borderless::ResizeBands, prelude::*};
 use freya_core::{
     accessibility::tree::ACCESSIBILITY_ROOT_ID, element::EventHandlerType,
     elements::rect::RectElement, events::name::EventName, node_id::NodeId, tree::Tree,
 };
 use freya_winit::plugins::{FreyaPlugin, PluginEvent, PluginHandle};
 
-use crate::components::{MountedDialog, mounted_dialogs};
+use crate::components::{MountedDialog, OVERLAY_MAX_LEVEL, mounted_dialogs};
 
 #[derive(Default)]
 pub struct DialogFocusPlugin {
-    borderless: BorderlessPlugin,
     tabs: Rc<RefCell<HashMap<u64, Vec<bool>>>>,
     windows: HashMap<u64, WindowFocus>,
 }
@@ -93,13 +92,25 @@ impl FreyaPlugin for DialogFocusPlugin {
     }
 
     fn root_component(&self, root: Element) -> Element {
-        // Apply our handler directly to Freya's integration, then wrap it with
-        // Borderless. Freya's plugin map has no registration order.
-        self.borderless
-            .root_component(install_tab_handler(root, self.tabs.clone()))
+        let root = install_tab_handler(root, self.tabs.clone());
+        rect()
+            .expanded()
+            .child(root)
+            .maybe(!cfg!(target_os = "macos"), |root| {
+                // ResizeBands raises itself by one overlay level. Keep the native
+                // window edges above modal backdrops and all of their children.
+                root.child(
+                    rect()
+                        .layer(Layer::OverlayLevel(OVERLAY_MAX_LEVEL - 1))
+                        .width(Size::px(0.))
+                        .height(Size::px(0.))
+                        .child(ResizeBands::new(6.)),
+                )
+            })
+            .into_element()
     }
 
-    fn on_event(&mut self, event: &mut PluginEvent, handle: PluginHandle) {
+    fn on_event(&mut self, event: &mut PluginEvent, _handle: PluginHandle) {
         match event {
             PluginEvent::RunnerCreated { runner } => {
                 runner.provide_root_context(MountedDialog::new);
@@ -145,7 +156,6 @@ impl FreyaPlugin for DialogFocusPlugin {
             }
             _ => {}
         }
-        self.borderless.on_event(event, handle);
     }
 }
 
@@ -526,6 +536,41 @@ fn next_focus(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn resize_bands_are_reachable_above_a_modal_backdrop() {
+        let (mut runner, ()) = freya_testing::TestingRunner::new(
+            || {
+                DialogFocusPlugin::default().root_component(
+                    rect()
+                        .expanded()
+                        .child(
+                            rect()
+                                .expanded()
+                                .background(Color::BLACK)
+                                .layer(Layer::OverlayLevel(OVERLAY_MAX_LEVEL)),
+                        )
+                        .into_element(),
+                )
+            },
+            (360., 260.).into(),
+            |_| (),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 3);
+        for (point, cursor) in [
+            ((2., 130.), CursorIcon::EwResize),
+            ((358., 130.), CursorIcon::EwResize),
+            ((180., 2.), CursorIcon::NsResize),
+            ((180., 258.), CursorIcon::NsResize),
+            ((3., 3.), CursorIcon::NwseResize),
+            ((180., 130.), CursorIcon::Default),
+        ] {
+            runner.move_cursor(point);
+            assert_eq!(runner.cursor_icon(), cursor);
+        }
+    }
 
     #[test]
     fn borderless_integration_dispatches_tab_in_keyboard_mode() {

@@ -6,7 +6,8 @@ use oneclient_core::settings::LauncherSettings;
 
 use super::settings_page;
 use crate::components::{
-    Button, ColorPicker, ContextMenu, Icon, IconType, TooltipPlacement, toggle, use_tooltip_anchor,
+    Button, ColorPicker, ContextMenu, Icon, IconType, TooltipPlacement, toggle, toggle_controlled,
+    use_tooltip_anchor,
 };
 use crate::hooks::{Actions, use_debounced, use_dispatch, use_settings_snapshot};
 use crate::i18n::{t, tf};
@@ -93,12 +94,32 @@ impl Component for SettingsAppearance {
                     .child(section_with_action(
                         t("oneclient.settings.appearance.style"),
                         Some(theme_actions(&dispatch)),
-                        style_picker(&settings.theme, dense, true),
+                        style_picker(
+                            &settings.theme,
+                            dense,
+                            Some(crate::layout::settings_content_width()),
+                        ),
                     )),
             ))
             .child(section_header(t(
                 "oneclient.settings.appearance.section.effects",
             )))
+            .child(super::focus_anchor(
+                "appearance.fullscreen_workspaces",
+                settings_row(
+                    IconType::LayoutTop,
+                    t("oneclient.settings.appearance.fullscreen_workspaces.title"),
+                    t("oneclient.settings.appearance.fullscreen_workspaces.description"),
+                    toggle_controlled(
+                        settings.fullscreen_workspaces,
+                        EventHandler::new(move |()| {
+                            dispatch.edit_settings(|settings| {
+                                settings.fullscreen_workspaces = !settings.fullscreen_workspaces;
+                            });
+                        }),
+                    ),
+                ),
+            ))
             .child(accent_color_row(accent, defaults.accent_color.clone()))
             .child(dynamic_background_row(
                 dynamic_bg,
@@ -526,6 +547,17 @@ fn animations_row(animations_on: State<bool>, default: bool) -> impl IntoElement
         t("oneclient.settings.appearance.animations.description"),
         resettable(toggle(animations_on), animations_on, default),
     )
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "appearance.fullscreen_workspaces",
+        icon: IconType::LayoutTop,
+        title: "oneclient.settings.appearance.fullscreen_workspaces.title",
+        description: "oneclient.settings.appearance.fullscreen_workspaces.description",
+        keywords: &["popup", "modal", "fullscreen", "workspace"],
+        route: Route::SettingsAppearance {},
+    }
 }
 
 inventory::submit! {

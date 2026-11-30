@@ -7,7 +7,7 @@ use oneclient_events::Level;
 use crate::{
     components::{
         Button, ButtonVariant, Icon, IconType, OverlayPopup, ScrollArea, popup_surface,
-        progress_track, use_popup_intro,
+        progress_track,
     },
     hooks::{LinkConfirmState, use_dispatch, use_link_confirm, use_notifications_snapshot},
     i18n::{t, tf},
@@ -45,8 +45,6 @@ impl Component for NotificationPanel {
     fn render(&self) -> impl IntoElement {
         let inbox = use_notifications_snapshot().inbox;
 
-        let progress = use_popup_intro();
-
         let mut rows: Vec<Element> = Vec::new();
         // Toast-only notices are ephemeral: never surface them in the center
         let visible: Vec<InboxEntry> = inbox
@@ -76,7 +74,7 @@ impl Component for NotificationPanel {
             .scrollbar_gutter(true)
             .children(rows);
 
-        popup_surface(progress)
+        popup_surface()
             .content(Content::Flex)
             .width(Size::px(368.))
             .height(Size::px(480.))

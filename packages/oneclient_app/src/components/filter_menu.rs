@@ -1,13 +1,17 @@
-use freya::animation::{AnimNum, Ease, OnCreation, use_animation};
 use freya::prelude::*;
 
 use super::overlay_popup::{EscapeOwner, use_transient_escape};
-use crate::components::{Button, Icon, IconType, OVERLAY_BASE_LEVEL, OVERLAY_MAX_LEVEL};
+use crate::components::{
+    Button, Icon, IconType, OVERLAY_BASE_LEVEL, OVERLAY_MAX_LEVEL, ScrollArea,
+};
 use crate::hooks::use_overlay_claim_when;
 use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
+use crate::ui::window_logical_size;
 
-const PANEL_W: f32 = 172.;
+const PANEL_W: f32 = 212.;
+const PANEL_INSET: f32 = 8.;
+const PANEL_GAP: f32 = 6.;
 const BUTTON_W: f32 = 34.;
 
 #[derive(Clone, PartialEq)]
@@ -67,6 +71,7 @@ impl FilterMenu {
 impl Component for FilterMenu {
     fn render(&self) -> impl IntoElement {
         let mut open = use_state(|| false);
+        let mut anchor = use_state(|| None::<Area>);
         let requested_open = open();
         let (visible, escape) = use_transient_escape(OVERLAY_MAX_LEVEL, requested_open);
         use_overlay_claim_when(visible);
@@ -82,6 +87,7 @@ impl Component for FilterMenu {
 
         rect()
             .width(Size::px(BUTTON_W))
+            .on_sized(move |event: Event<SizedEventData>| anchor.set_if_modified(Some(event.area)))
             .child(
                 Button::new()
                     .secondary()
@@ -95,14 +101,16 @@ impl Component for FilterMenu {
                     })
                     .child(Icon::new(IconType::Sliders04).size(16.).color(icon_color)),
             )
-            .maybe_child(visible.then(|| {
-                FilterPanel {
-                    sections: self.sections.clone(),
-                    on_close: (move |()| open.set(false)).into(),
-                    escape,
-                }
-                .into_element()
-            }))
+            .maybe_child(
+                (*anchor.read())
+                    .filter(|_| visible)
+                    .map(|anchor| FilterPanel {
+                        sections: self.sections.clone(),
+                        on_close: (move |()| open.set(false)).into(),
+                        escape,
+                        anchor,
+                    }),
+            )
     }
 }
 
@@ -111,6 +119,7 @@ struct FilterPanel {
     sections: Vec<FilterSection>,
     on_close: EventHandler<()>,
     escape: EscapeOwner,
+    anchor: Area,
 }
 
 impl Component for FilterPanel {
@@ -121,21 +130,24 @@ impl Component for FilterPanel {
 
         let a11y_id = use_a11y();
 
-        let fade = use_animation(|conf| {
-            conf.on_creation(OnCreation::Run);
-            AnimNum::new(0., 1.).time(160).ease(Ease::Out)
-        });
-        let progress = fade.read().value();
+        let progress = super::overlay_popup::use_popup_intro();
 
         let theme = colors::active_theme();
-        let mut panel =
+        let window = window_logical_size();
+        let top = self.anchor.max_y() + PANEL_GAP;
+        let left = (self.anchor.max_x() - PANEL_W).clamp(
+            PANEL_INSET,
+            (window.width - PANEL_W - PANEL_INSET).max(PANEL_INSET),
+        );
+        let available = (window.height - top - 3. * PANEL_INSET).max(0.);
+
+        let panel =
             crate::theme::glass::popup_panel(rect(), 10., colors::page_elevated().with_a(230))
                 .vertical()
                 .width(Size::fill())
                 .spacing(4.)
-                .padding(Gaps::new_all(8.))
-                .opacity(progress)
-                .offset_y((progress - 1.0) * 6.)
+                .padding(Gaps::new_all(PANEL_INSET))
+                .overflow(Overflow::Clip)
                 .maybe(!theme.liquid_glass, |el| el.backdrop_blur(12.))
                 .border(crate::ui::border_all_color(1., colors::component_border()))
                 .shadow(Shadow::from((
@@ -153,18 +165,26 @@ impl Component for FilterPanel {
                     }
                 });
 
-        for section in &self.sections {
-            panel = panel.child(section_label(section.title));
-            for option in &section.options {
-                panel = panel.child(ChoiceRow {
-                    option: option.clone(),
-                });
-            }
-        }
+        let entries = self.sections.iter().flat_map(|section| {
+            std::iter::once(section_label(section.title).into_element()).chain(
+                section
+                    .options
+                    .iter()
+                    .cloned()
+                    .map(|option| ChoiceRow { option }.into_element()),
+            )
+        });
+        let options = ScrollArea::new()
+            .height(Size::Inner)
+            .max_height(Size::px(available))
+            .auto_hide_scrollbar()
+            .scrollbar_gutter(true)
+            .spacing(4.)
+            .children(entries);
 
         rect()
             .height(Size::px(0.))
-            .width(Size::px(PANEL_W))
+            .width(Size::px(0.))
             .layer(Layer::Overlay)
             .child(
                 rect()
@@ -176,10 +196,18 @@ impl Component for FilterPanel {
             )
             .child(
                 rect()
-                    .width(Size::fill())
+                    .width(Size::px(PANEL_W))
                     .layer(Layer::OverlayLevel(OVERLAY_MAX_LEVEL))
-                    .margin(Gaps::new(6., 0., 0., -(PANEL_W - BUTTON_W)))
-                    .child(panel),
+                    .position(
+                        Position::new_global()
+                            .left(left)
+                            .top(top - 10. * (1. - progress)),
+                    )
+                    .child(
+                        panel
+                            .maybe(!theme.liquid_glass, |el| el.opacity(progress))
+                            .child(options),
+                    ),
             )
     }
 }

@@ -4,7 +4,7 @@ use std::{
 };
 
 use freya::{
-    animation::{AnimNum, Ease, OnCreation, use_animation},
+    animation::{AnimNum, Ease, Function, OnCreation, use_animation},
     prelude::*,
 };
 
@@ -14,7 +14,7 @@ use crate::theme::{colors, rounded};
 const SCRIM_ALPHA: f32 = 90.;
 const SCRIM_MIN_ALPHA: u8 = 1;
 const PANEL_RADIUS_PX: f32 = 14.;
-const PANEL_SLIDE_PX: f32 = 8.;
+const POPOVER_SHIFT: f32 = -8.;
 // Keep a complete dialog below the next peer, including its deepest controls.
 const DIALOG_LAYER_BAND: i16 = 128;
 const OVERLAY_LEVEL_GAP: i16 = i16::MAX / 16;
@@ -83,20 +83,33 @@ pub fn overlay_is_topmost(level: u8) -> bool {
 pub fn use_popup_intro() -> f32 {
     let intro = use_animation(|conf| {
         conf.on_creation(OnCreation::Run);
-        AnimNum::new(0., 1.).time(200).ease(Ease::Out)
+        AnimNum::new(0., 1.)
+            .time(220)
+            .ease(Ease::Out)
+            .function(Function::Cubic)
     });
-    intro.read().value()
+    if popup_animations_enabled() {
+        intro.read().value()
+    } else {
+        1.
+    }
+}
+
+pub(super) fn popup_animations_enabled() -> bool {
+    let has_settings = try_consume_context::<
+        freya::radio::RadioStation<crate::state::AppState, crate::state::AppChannel>,
+    >()
+    .is_some();
+    !has_settings || crate::motion::use_animations_enabled()
 }
 
 /// Chrome shared by the panels anchored inside an [`OverlayPopup`]. The caller
 /// owns the size, padding and children.
-pub fn popup_surface(progress: f32) -> Rect {
+pub fn popup_surface() -> Rect {
     let theme = colors::active_theme();
     let radius = crate::theme::rounded_px(PANEL_RADIUS_PX);
     let rect = rect()
         .vertical()
-        .opacity(progress)
-        .margin(Gaps::new((1. - progress) * -PANEL_SLIDE_PX, 0., 0., 0.))
         .corner_radius(rounded(PANEL_RADIUS_PX))
         .shadow(Shadow::from((
             0.,
@@ -274,7 +287,10 @@ pub struct OverlayPopup {
     children: Vec<Element>,
     on_close: Option<EventHandler<()>>,
     position: Position,
+    positioned: bool,
     backdrop: bool,
+    enter_shift: f32,
+    intro_progress: Option<f32>,
     overlay_level: u8,
     key: DiffKey,
 }
@@ -291,7 +307,10 @@ impl OverlayPopup {
             children: Vec::new(),
             on_close: None,
             position: Position::new_global().top(0.).left(0.),
+            positioned: false,
             backdrop: true,
+            enter_shift: 16.,
+            intro_progress: None,
             overlay_level: OVERLAY_BASE_LEVEL,
             key: DiffKey::None,
         }
@@ -299,6 +318,18 @@ impl OverlayPopup {
 
     pub fn position(mut self, position: Position) -> Self {
         self.position = position;
+        self.positioned = true;
+        self.enter_shift = POPOVER_SHIFT;
+        self
+    }
+
+    pub fn enter_shift(mut self, shift: f32) -> Self {
+        self.enter_shift = shift;
+        self
+    }
+
+    pub(crate) fn intro_progress(mut self, progress: Option<f32>) -> Self {
+        self.intro_progress = progress;
         self
     }
 
@@ -345,19 +376,29 @@ impl Component for OverlayPopup {
         let a11y_id = use_a11y();
         let window = Platform::get().current_window();
         let previous_focus = use_hook(|| *window.focused_accessibility_id.peek());
+        let parent = use_hook(try_consume_context::<ContainingDialog>);
         use_provide_context(|| ContainingDialog(a11y_id));
         let scrim_close = self.on_close.clone();
         let key_close = self.on_close.clone();
-        let level = self.overlay_level;
+        let level = OPEN_LEVELS.with_borrow(|open| {
+            let parent = parent.and_then(|parent| {
+                open.iter().find(|entry| {
+                    entry.window == window.id
+                        && matches!(entry.scope, EscapeScope::Dialog(id, _) if id == parent.0)
+                })
+            });
+            parent.map_or(self.overlay_level, |entry| {
+                self.overlay_level
+                    .max((entry.level + 1).min(OVERLAY_MAX_LEVEL))
+            })
+        });
 
         let escape =
             use_overlay_level_id(level, Some(EscapeScope::Dialog(a11y_id, previous_focus)));
         let offset = escape.dialog_offset(level);
 
-        let fade = use_animation(|conf| {
-            conf.on_creation(OnCreation::Run);
-            AnimNum::new(0., 1.).time(180).ease(Ease::Out)
-        });
+        let intro = use_popup_intro();
+        let progress = self.intro_progress.unwrap_or(intro);
 
         let scrim_alpha = if self.backdrop {
             if colors::active_theme().liquid_glass {
@@ -368,7 +409,7 @@ impl Component for OverlayPopup {
         } else {
             0.
         };
-        let alpha = ((fade.read().value() * scrim_alpha) as u8).max(SCRIM_MIN_ALPHA);
+        let alpha = ((progress * scrim_alpha) as u8).max(SCRIM_MIN_ALPHA);
 
         rect()
             .layer(Layer::OverlayLevel(level))
@@ -384,7 +425,9 @@ impl Component for OverlayPopup {
                     .background(Color::from_argb(alpha, 0, 0, 0))
                     .on_all_press(move |e: Event<PressEventData>| {
                         e.stop_propagation();
-                        if let Some(on_close) = scrim_close.as_ref() {
+                        if escape.is_topmost()
+                            && let Some(on_close) = scrim_close.as_ref()
+                        {
                             on_close.call(());
                         }
                     }),
@@ -398,7 +441,13 @@ impl Component for OverlayPopup {
                     .a11y_role(AccessibilityRole::Dialog)
                     .a11y_builder(|node| node.set_modal())
                     .layer(Layer::Relative(offset))
-                    .on_pointer_press(|e: Event<PointerEventData>| e.stop_propagation())
+                    // The wrapper moves the surface and everything inside it together.
+                    .offset_y(self.enter_shift * (1. - progress))
+                    // A centered dialog can have a transparent window-sized layout wrapper.
+                    // Its painted panel blocks presses, while the surrounding scrim stays clickable.
+                    .maybe(self.positioned, |el| {
+                        el.on_pointer_press(|e: Event<PointerEventData>| e.stop_propagation())
+                    })
                     .on_global_key_down(move |e: Event<KeyboardEventData>| {
                         if e.key == Key::Named(NamedKey::Escape)
                             && escape.is_topmost()
@@ -423,6 +472,93 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn without_motion() {
+        crate::hooks::use_provide_station(|| {
+            let mut app = crate::state::AppState::default();
+            app.settings.settings.animations_enabled = false;
+            app
+        });
+    }
+
+    #[test]
+    fn centered_popup_dismisses_at_its_edges_but_keeps_blank_panel_clicks_inside() {
+        use freya_testing::TestingRunner;
+
+        let closes = Rc::new(Cell::new(0));
+        let counter = closes.clone();
+        let (mut runner, ()) = TestingRunner::new(
+            move || {
+                without_motion();
+                let counter = counter.clone();
+                OverlayPopup::new()
+                    .on_close(move |_| counter.set(counter.get() + 1))
+                    .child(
+                        rect()
+                            .width(Size::window_percent(100.))
+                            .height(Size::window_percent(100.))
+                            .center()
+                            .child(
+                                rect()
+                                    .width(Size::px(100.))
+                                    .height(Size::px(60.))
+                                    .background(Color::WHITE),
+                            ),
+                    )
+            },
+            (280., 180.).into(),
+            |_| (),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 3);
+        runner.press_cursor((140., 90.));
+        runner.release_cursor((140., 90.));
+        assert_eq!(closes.get(), 0);
+        for point in [(10., 90.), (270., 90.), (140., 10.), (140., 170.)] {
+            runner.press_cursor(point);
+            runner.release_cursor(point);
+        }
+        assert_eq!(closes.get(), 4);
+    }
+
+    #[test]
+    fn entrance_moves_the_frame_and_its_content_together() {
+        use freya_testing::TestingRunner;
+
+        fn app() -> impl IntoElement {
+            OverlayPopup::new().enter_shift(32.).child(
+                rect()
+                    .width(Size::px(110.))
+                    .height(Size::px(60.))
+                    .padding(8.)
+                    .background(Color::WHITE)
+                    .child(label().text("Content")),
+            )
+        }
+        let (mut runner, ()) = TestingRunner::new(app, (280., 180.).into(), |_| (), 1.);
+        let geometry = |runner: &TestingRunner| {
+            let frame = runner
+                .find(|node, element| {
+                    (element.style().background == Fill::Color(Color::WHITE))
+                        .then(|| node.layout().area.min_y())
+                })
+                .unwrap();
+            let text = runner
+                .find(|node, element| {
+                    Label::try_downcast(element)
+                        .filter(|label| label.text.as_ref() == "Content")
+                        .map(|_| node.layout().area.min_y())
+                })
+                .unwrap();
+            (frame, text)
+        };
+        runner.poll_n(Duration::ZERO, 3);
+        let before = geometry(&runner);
+        runner.poll(Duration::from_millis(16), Duration::from_millis(300));
+        let after = geometry(&runner);
+        assert!(before.0 > after.0 + 5.);
+        assert!((before.0 - after.0 - (before.1 - after.1)).abs() < 0.5);
+    }
+
     #[test]
     fn newest_equal_level_dialog_owns_pointer_and_escape_after_reopening() {
         use freya_testing::TestingRunner;
@@ -435,6 +571,7 @@ mod tests {
         }
 
         fn app() -> impl IntoElement {
+            without_motion();
             let calls = use_consume::<Calls>();
             let generation = use_consume::<State<u64>>();
             let button = |called: Rc<Cell<bool>>| {
@@ -513,6 +650,7 @@ mod tests {
         use freya_testing::TestingRunner;
 
         fn app() -> impl IntoElement {
+            without_motion();
             crate::hooks::use_provide_overlay_claims();
             let mut open = use_consume::<State<bool>>();
             rect().maybe_child(open().then(|| {

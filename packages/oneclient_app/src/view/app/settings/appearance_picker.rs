@@ -227,15 +227,16 @@ fn quiet_outline() -> Color {
 /// Narrowest a style card gets before the list drops a column
 const STYLE_CARD_MIN_W: f32 = 280.;
 
-/// Two columns until the first layout pass reports the real width
 fn style_columns(width: f32, gap: f32) -> usize {
-    if width <= 0. {
-        return 2;
-    }
     (((width + gap) / (STYLE_CARD_MIN_W + gap)).floor() as usize).max(1)
 }
 
-pub(crate) fn style_picker(theme_id: &str, dense: bool, manage: bool) -> impl IntoElement {
+pub(crate) fn style_picker(
+    theme_id: &str,
+    dense: bool,
+    settings_width: Option<f32>,
+) -> impl IntoElement {
+    let manage = settings_width.is_some();
     let (family, mode) = split_theme(theme_id);
     // System previews follow whichever variant the OS has the launcher showing right now
     let show_light = match mode {
@@ -269,7 +270,7 @@ pub(crate) fn style_picker(theme_id: &str, dense: bool, manage: bool) -> impl In
 
     let gap = if dense { 10. } else { 12. };
     // As many equal columns as fit, so a wide window fills its row instead of leaving space
-    let mut width = use_state(|| 0f32);
+    let mut width = use_state(|| settings_width.unwrap_or_default());
     let columns = if manage {
         style_columns(*width.read(), gap)
     } else {

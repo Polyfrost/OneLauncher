@@ -72,6 +72,7 @@ pub struct LauncherSettings {
     /// `Some(true)`/`Some(false)` forces it on or off
     pub window_frame_fix: Option<bool>,
     pub animations_enabled: bool,
+    pub fullscreen_workspaces: bool,
     pub theme: String,
     pub accent_color: Option<String>,
     pub language: Option<String>,
@@ -138,6 +139,7 @@ impl Default for LauncherSettings {
             start_maximized: false,
             window_frame_fix: None,
             animations_enabled: true,
+            fullscreen_workspaces: false,
             theme: "dark".to_string(),
             accent_color: None,
             language: None,

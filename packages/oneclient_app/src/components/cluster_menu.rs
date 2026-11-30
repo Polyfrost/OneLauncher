@@ -161,7 +161,7 @@ pub(crate) enum InstanceOverviewSurface {
 
 #[derive(PartialEq)]
 pub(crate) struct InstanceOverviewButton {
-    pub position: State<Option<(f32, f32)>>,
+    pub cluster_id: i64,
     pub surface: InstanceOverviewSurface,
     pub name: String,
 }
@@ -173,8 +173,7 @@ impl Component for InstanceOverviewButton {
         let keyboard = use_focus(id)() == Focus::Keyboard;
         let hot = hovered() || keyboard;
         let theme = colors::active_theme();
-        let mut position = self.position;
-        let mut anchor = use_state(|| (0., 0.));
+        let cluster_id = self.cluster_id;
 
         let base = rect()
             .width(Size::px(OVERVIEW_BUTTON_PX))
@@ -224,51 +223,40 @@ impl Component for InstanceOverviewButton {
         };
 
         let tooltip = crate::components::use_tooltip_anchor(
-            Some(t("oneclient.components.cluster_menu.more_actions").into()),
+            Some(t("oneclient.components.cluster_menu.overview").into()),
             crate::components::TooltipPlacement::Top,
         );
-        rect()
-            .on_sized(move |e: Event<SizedEventData>| {
-                anchor.set_if_modified((e.area.min_x(), e.area.max_y() + 4.));
-            })
-            .child(
-                tooltip.attach(
-                    button
-                        .a11y_id(id)
-                        .a11y_role(AccessibilityRole::Button)
-                        .a11y_focusable(true)
-                        .a11y_alt(crate::i18n::tf(
-                            "oneclient.components.cluster_menu.open_actions",
-                            &[&self.name],
-                        ))
-                        .cursor(CursorIcon::Pointer)
-                        .maybe(keyboard, |button| {
-                            button.border(
-                                border_all_color(2., colors::brand())
-                                    .alignment(BorderAlignment::Inner),
-                            )
-                        })
-                        .on_pointer_over(move |_| hovered.set_if_modified(true))
-                        .on_pointer_move(move |_| hovered.set_if_modified(true))
-                        // The tooltip owns pointer-leave on this rect; use pointer-out for the face.
-                        .on_pointer_out(move |_| hovered.set_if_modified(false))
-                        .on_press(move |e: Event<PressEventData>| {
-                            e.stop_propagation();
-                            let point = match e.data() {
-                                PressEventData::Mouse(m) => {
-                                    (m.global_location.x as f32, m.global_location.y as f32)
-                                }
-                                _ => *anchor.peek(),
-                            };
-                            position.set(Some(point));
-                        })
-                        .child(
-                            Icon::new(IconType::DotsVertical)
-                                .size(if theme.pixel_icons { 26. } else { 18. })
-                                .color(colors::fg_primary()),
-                        ),
-                ),
-            )
+        rect().child(
+            tooltip.attach(
+                button
+                    .a11y_id(id)
+                    .a11y_role(AccessibilityRole::Button)
+                    .a11y_focusable(true)
+                    .a11y_alt(crate::i18n::tf(
+                        "oneclient.components.cluster_menu.open_overview",
+                        &[&self.name],
+                    ))
+                    .cursor(CursorIcon::Pointer)
+                    .maybe(keyboard, |button| {
+                        button.border(
+                            border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner),
+                        )
+                    })
+                    .on_pointer_over(move |_| hovered.set_if_modified(true))
+                    .on_pointer_move(move |_| hovered.set_if_modified(true))
+                    // The tooltip owns pointer-leave on this rect; use pointer-out for the face.
+                    .on_pointer_out(move |_| hovered.set_if_modified(false))
+                    .on_press(move |e: Event<PressEventData>| {
+                        e.stop_propagation();
+                        let _ = RouterContext::get().push(Route::ClusterOverview { cluster_id });
+                    })
+                    .child(
+                        Icon::new(IconType::DotsVertical)
+                            .size(if theme.pixel_icons { 26. } else { 18. })
+                            .color(colors::fg_primary()),
+                    ),
+            ),
+        )
     }
 }
 
@@ -369,16 +357,15 @@ mod tests {
     use std::{cell::Cell, rc::Rc, time::Duration};
 
     #[tokio::test]
-    async fn menu_button_clears_hover_with_tooltips_enabled() {
+    async fn overview_button_clears_hover_with_tooltips_enabled() {
         let mut test = launch_test(|| {
             crate::components::use_provide_tooltips();
-            let position = use_state(|| None);
             rect()
                 .expanded()
                 .horizontal()
                 .background(Color::BLUE)
                 .children((1..=2).map(|cluster_id| InstanceOverviewButton {
-                    position,
+                    cluster_id,
                     surface: InstanceOverviewSurface::List,
                     name: cluster_id.to_string(),
                 }))
@@ -405,15 +392,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn menu_button_reveals_when_the_pointer_reaches_it() {
+    async fn overview_button_reveals_when_the_pointer_reaches_it() {
         let mut test = launch_test(|| {
             crate::components::use_provide_tooltips();
-            let position = use_state(|| None);
             rect()
                 .expanded()
                 .background(Color::BLUE)
                 .child(InstanceOverviewButton {
-                    position,
+                    cluster_id: 1,
                     surface: InstanceOverviewSurface::Artwork { reveal: false },
                     name: "Version".into(),
                 })
@@ -434,35 +420,52 @@ mod tests {
         assert_eq!(button_pixel(&mut test), skia_safe::Color::BLUE);
     }
 
-    #[tokio::test]
-    async fn clicking_the_menu_button_opens_the_menu_without_activating_the_card() {
-        let menu_position = Rc::new(Cell::new(None));
+    #[test]
+    fn clicking_an_overview_button_opens_the_target_without_activating_the_card() {
         let activations = Rc::new(Cell::new(0));
-        let position = menu_position.clone();
         let pressed = activations.clone();
         let (mut runner, ()) = TestingRunner::new(
             move || {
                 crate::components::use_provide_tooltips();
                 let menu = use_state(|| None);
-                position.set(menu());
                 let pressed = pressed.clone();
                 use_instance_menu_trigger(menu, true, move |_| pressed.set(pressed.get() + 1))
                     .width(Size::fill())
                     .height(Size::fill())
+                    .horizontal()
                     .child(InstanceOverviewButton {
-                        position: menu,
+                        cluster_id: 42,
                         surface: InstanceOverviewSurface::List,
-                        name: "Version".into(),
+                        name: "List instance".into(),
+                    })
+                    .child(InstanceOverviewButton {
+                        cluster_id: 73,
+                        surface: InstanceOverviewSurface::Artwork { reveal: true },
+                        name: "Artwork instance".into(),
                     })
             },
             (120., 80.).into(),
-            |_| (),
+            |runner| {
+                runner.provide_root_context(|| {
+                    RouterContext::create_global::<Route>(freya::router::RouterConfig::default())
+                });
+            },
             1.,
         );
         runner.poll_n(Duration::ZERO, 3);
-        runner.click_cursor((8., 14.));
-        runner.poll_n(Duration::ZERO, 3);
-        assert_eq!(menu_position.get(), Some((8., 14.)));
+
+        for (point, cluster_id) in [((8., 14.), 42), ((40., 14.), 73)] {
+            runner.click_cursor(point);
+            runner.poll_n(Duration::ZERO, 3);
+            runner.run_in(|| {
+                let router = RouterContext::get();
+                assert_eq!(
+                    router.current::<Route>(),
+                    Route::ClusterOverview { cluster_id }
+                );
+                router.go_back();
+            });
+        }
         assert_eq!(activations.get(), 0);
     }
 

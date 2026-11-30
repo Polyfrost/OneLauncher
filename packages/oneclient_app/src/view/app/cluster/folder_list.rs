@@ -11,13 +11,13 @@ use oneclient_core::settings::ViewLayout;
 use crate::components::{
     Button, CARD_H, CONTENT_GRID_MIN_W, CardLayout, CardTone, GRID_GAP, Icon, IconType,
     LazySection, LocalImage, OverlayPopup, ROW_GAP, ROW_ICON, ROW_RADIUS, ScrollArea, Segment,
-    SegmentedControl, Spinner, TextInput, TooltipPlacement, card_description, card_surface,
-    content_card_height, icon_box, joined_line, kebab_button, meta_size, meta_text, on_secondary,
-    row_line, row_surface, row_title, use_tooltip_anchor,
+    SegmentedControl, Spinner, TextInput, card_description, card_surface, content_card_height,
+    icon_box, joined_line, kebab_button, meta_size, meta_text, on_secondary, row_line, row_surface,
+    row_title,
 };
 use crate::hooks::{
     PersistedView, loaded_image, settled_or_loading, use_cached_image, use_clusters,
-    use_game_snapshot, use_settings_snapshot, use_view_state,
+    use_game_snapshot, use_view_state_with_default,
 };
 use crate::i18n::t;
 use crate::layout::ClusterShell;
@@ -71,66 +71,12 @@ pub(super) fn matches_search(needle: &str, fields: &[&str]) -> bool {
     needle.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(needle))
 }
 
-/// The layout the content pages start in before the user has ever picked one
-fn initial_content_layout(stored: bool) -> Option<ViewLayout> {
-    (!stored).then_some(ViewLayout::List)
-}
-
 /// The list or grid choice every instance content page shares, defaulting to List
 pub(super) fn use_content_view() -> PersistedView {
-    let settings = use_settings_snapshot().settings;
-    let initial =
-        use_hook(|| initial_content_layout(settings.view_states.contains_key(CONTENT_VIEW_KEY)));
-    let view = use_view_state(CONTENT_VIEW_KEY);
-    let mut layout = view.layout;
-    use_hook(move || {
-        if let Some(initial) = initial {
-            spawn(async move { layout.set(initial) });
-        }
-    });
-    view
+    use_view_state_with_default(CONTENT_VIEW_KEY, ViewLayout::List)
 }
 
-/// How the toolbar lays out at a measured width
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ToolbarFit {
-    stacked: bool,
-    /// The search width after reserving room for the controls on its line
-    search_w: f32,
-}
-
-/// The width every control needs on one line, with the search at its minimum
-fn toolbar_intrinsic_width(filters_w: f32, actions_w: f32) -> f32 {
-    SEARCH_MIN_W + toolbar_group_space(filters_w) + toolbar_group_space(actions_w)
-}
-
-fn toolbar_group_space(width: f32) -> f32 {
-    if width > 0. { width + GROUP_GAP } else { 0. }
-}
-
-fn toolbar_fit(available: f32, filters_w: f32, actions_w: f32) -> ToolbarFit {
-    let intrinsic = toolbar_intrinsic_width(filters_w, actions_w);
-    let stacked = available < intrinsic;
-    let search_w = if stacked {
-        (available - toolbar_group_space(filters_w)).clamp(0., SEARCH_MAX_W)
-    } else {
-        (available - (intrinsic - SEARCH_MIN_W)).clamp(SEARCH_MIN_W, SEARCH_MAX_W)
-    };
-    ToolbarFit { stacked, search_w }
-}
-
-fn toolbar_height(available: f32, two_lines: bool) -> f32 {
-    // Keep the list aligned with pages with a fuller toolbar at narrow widths.
-    if two_lines || available < CONTENT_TOOLBAR_BREAKPOINT {
-        STACKED_TOOLBAR_H
-    } else {
-        CONTROL_H
-    }
-}
-
-/// The one toolbar of every instance content page
-///
-/// Search first, then the page's filter and view controls, a spacer, then the page's actions.
+/// Search and its filters wrap together with the action group based on their actual widths.
 #[derive(PartialEq)]
 struct ContentToolbar {
     search: Option<State<String>>,
@@ -138,67 +84,18 @@ struct ContentToolbar {
     actions: Vec<Element>,
 }
 
-fn track_width(mut state: State<f32>) -> impl FnMut(Event<SizedEventData>) {
-    move |event: Event<SizedEventData>| {
-        let next = event.data().area.width();
-        if (*state.peek() - next).abs() > 0.5 {
-            state.set(next);
-        }
-    }
-}
-
-/// The natural width of a control group, from what layout reports
-///
-/// A stacked line gives each group the whole pane, so it reports the natural width. On one line
-/// a group that does not fit gets squeezed, so a smaller report there is not trusted.
-pub(super) fn natural_width(stored: f32, measured: f32, stacked: bool) -> f32 {
-    if stacked {
-        measured
-    } else {
-        stored.max(measured)
-    }
-}
-
-fn track_group_width(mut state: State<f32>, stacked: bool) -> impl FnMut(Event<SizedEventData>) {
-    move |event: Event<SizedEventData>| {
-        let stored = *state.peek();
-        let next = natural_width(stored, event.data().area.width(), stacked);
-        if (stored - next).abs() > 0.5 {
-            state.set(next);
-        }
-    }
-}
-
-fn gap(width: f32) -> Element {
-    rect().width(Size::px(width)).into_element()
-}
-
 impl Component for ContentToolbar {
     fn render(&self) -> impl IntoElement {
-        let width = use_state(|| 0f32);
         let empty_search = use_state(String::new);
-        let mut filters_w = use_state(|| 0f32);
-        let mut actions_w = use_state(|| 0f32);
-        // New controls (bulk selection, a different tab's action) are measured afresh
-        let signature = (self.filters.len(), self.actions.len());
-        use_side_effect_with_deps(&signature, move |_| {
-            filters_w.set_if_modified(0.);
-            actions_w.set_if_modified(0.);
-        });
-        // Until each group has been measured at its natural width it lays out stacked
-        let unmeasured = (!self.filters.is_empty() && *filters_w.read() == 0.)
-            || (!self.actions.is_empty() && *actions_w.read() == 0.);
-        let available = *width.read();
-        let mut fit = toolbar_fit(available, *filters_w.read(), *actions_w.read());
-        // Until the groups have reported their natural widths, give them their own lines.
-        fit.stacked |= unmeasured;
-
+        let (available, _) = ClusterShell::workspace_pane_size();
+        // Start at the same width on every tab so there is no layout change after mounting.
+        let search_width = (available * 0.30).clamp(SEARCH_MIN_W, SEARCH_MAX_W);
         let search = TextInput::new(self.search.unwrap_or(empty_search))
             .search()
             .clearable()
             .enabled(self.search.is_some())
             .placeholder(t("oneclient.cluster.package_manager.search"))
-            .width(Size::px(fit.search_w))
+            .width(Size::px(search_width))
             .height(Size::px(CONTROL_H))
             .leading(
                 Icon::new(IconType::SearchMd)
@@ -206,75 +103,37 @@ impl Component for ContentToolbar {
                     .color(colors::fg_secondary())
                     .into_element(),
             );
-        let filters = (!self.filters.is_empty()).then(|| {
+        let group = || {
             rect()
                 .horizontal()
                 .height(Size::px(CONTROL_H))
                 .cross_align(Alignment::Center)
                 .spacing(CONTROL_GAP)
-                .on_sized(track_group_width(filters_w, fit.stacked))
-                .children(self.filters.clone())
-                .into_element()
-        });
-        let actions = (!self.actions.is_empty()).then(|| {
-            rect()
-                .horizontal()
-                .height(Size::px(CONTROL_H))
-                .cross_align(Alignment::Center)
-                .spacing(CONTROL_GAP)
-                .on_sized(track_group_width(actions_w, fit.stacked))
-                .children(self.actions.clone())
-                .into_element()
-        });
-        let line = || {
-            rect()
-                .horizontal()
-                .width(Size::fill())
-                .height(Size::px(CONTROL_H))
-                .cross_align(Alignment::Center)
-                .content(Content::Flex)
         };
-        let lead_gap = filters.is_some().then(|| gap(GROUP_GAP));
-
-        let inner = if fit.stacked {
-            let find = {
-                line()
-                    .child(search)
-                    .maybe_child(lead_gap)
-                    .maybe_child(filters)
-                    .into_element()
-            };
-            rect()
+        let toolbar = rect().width(Size::fill());
+        let toolbar = if available < CONTENT_TOOLBAR_BREAKPOINT {
+            // Giving the actions their own row prevents intrinsic labels from being measured
+            // against the narrow remainder of the search row.
+            toolbar
                 .vertical()
-                .width(Size::fill())
                 .spacing(CONTROL_GAP)
-                .child(find)
-                .maybe_child(actions.map(|actions| {
-                    line()
-                        .main_align(Alignment::End)
-                        .child(actions)
-                        .into_element()
+                .height(Size::px(if self.actions.is_empty() {
+                    CONTROL_H
+                } else {
+                    STACKED_TOOLBAR_H
                 }))
         } else {
-            let trail_gap = actions.is_some().then(|| gap(GROUP_GAP));
-            line()
-                .child(search)
-                .maybe_child(lead_gap)
-                .maybe_child(filters)
-                .child(rect().width(Size::flex(1.0)))
-                .maybe_child(trail_gap)
-                .maybe_child(actions)
+            toolbar
+                .horizontal()
+                .content(Content::Wrap {
+                    wrap_spacing: Some(CONTROL_GAP),
+                })
+                .spacing(GROUP_GAP)
+                .min_height(Size::px(CONTROL_H))
         };
-
-        rect()
-            .vertical()
-            .width(Size::fill())
-            .height(Size::px(toolbar_height(
-                available,
-                fit.stacked && !self.actions.is_empty(),
-            )))
-            .on_sized(track_width(width))
-            .child(inner)
+        toolbar
+            .child(group().child(search).children(self.filters.clone()))
+            .maybe_child((!self.actions.is_empty()).then(|| group().children(self.actions.clone())))
     }
 }
 
@@ -294,13 +153,14 @@ pub(super) fn content_toolbar(
 /// Says whether the page's content is shared with other instances; its tooltip has the full sentence
 #[derive(PartialEq)]
 struct ScopeChip {
+    cluster_id: i64,
     shared: bool,
     tip: String,
 }
 
 impl Component for ScopeChip {
     fn render(&self) -> impl IntoElement {
-        let tooltip = use_tooltip_anchor(Some(self.tip.clone().into()), TooltipPlacement::Bottom);
+        let mut open = use_state(|| false);
         let (icon, text) = if self.shared {
             (
                 IconType::Users01,
@@ -312,32 +172,35 @@ impl Component for ScopeChip {
                 t("oneclient.cluster.content.scope.instance"),
             )
         };
-
-        tooltip.attach(
-            rect()
-                .horizontal()
-                .height(Size::px(SCOPE_CHIP_H))
-                .padding(Gaps::new_symmetric(0., 10.))
-                .cross_align(Alignment::Center)
-                .spacing(6.)
-                .corner_radius(rounded(999.))
-                .background(colors::component_bg())
-                .border(border_all_color(1., colors::component_border()))
-                .child(Icon::new(icon).size(14.).color(colors::fg_secondary()))
-                .child(
-                    label()
-                        .text(text)
-                        .font_size(text_size(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .max_lines(1)
-                        .color(colors::fg_primary()),
-                ),
-        )
+        rect()
+            .child(
+                Button::new()
+                    .secondary()
+                    .height(Size::px(SCOPE_CHIP_H))
+                    .corner_radius(rounded(999.))
+                    .font_size(text_size(12.))
+                    .tooltip(self.tip.clone())
+                    .on_press(move |_| open.set(true))
+                    .child(Icon::new(icon).size(14.))
+                    .text(text)
+                    .child(Icon::new(IconType::ChevronDown).size(12.)),
+            )
+            .maybe_child(
+                open().then(|| super::cluster_settings::FolderSharingDialog {
+                    cluster_id: self.cluster_id,
+                    close: EventHandler::new(move |()| open.set(false)),
+                }),
+            )
     }
 }
 
-pub(super) fn scope_chip(shared: bool, tip: String) -> Element {
-    ScopeChip { shared, tip }.into_element()
+pub(super) fn scope_chip(cluster_id: i64, shared: bool, tip: String) -> Element {
+    ScopeChip {
+        cluster_id,
+        shared,
+        tip,
+    }
+    .into_element()
 }
 
 /// The page's "Open folder" action: an icon button whose tooltip names exactly which folder it opens
@@ -686,6 +549,7 @@ pub(super) fn content_box(
     empty: Option<Element>,
     notices: Vec<String>,
 ) -> Element {
+    let initial_viewport = ClusterShell::workspace_pane_size();
     let scroll = (count > 0).then(|| {
         match layout {
             CardLayout::List => content_scroll().lazy(count, CARD_H, ROW_GAP, row),
@@ -700,6 +564,7 @@ pub(super) fn content_box(
                 |_| rect().into_element(),
             ),
         }
+        .initial_viewport(initial_viewport)
         .into_element()
     });
 
@@ -949,59 +814,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toolbar_stacks_only_below_its_intrinsic_width() {
-        // Mods: category, filter and layout toggle, then copy, folder and add
-        let (filters, actions) = (306., 300.);
-        let intrinsic = toolbar_intrinsic_width(filters, actions);
-        assert_eq!(
-            intrinsic,
-            SEARCH_MIN_W + GROUP_GAP + filters + GROUP_GAP + actions
-        );
-
-        assert!(toolbar_fit(intrinsic - 1., filters, actions).stacked);
-        let fits = toolbar_fit(intrinsic, filters, actions);
-        assert!(!fits.stacked);
-        assert_eq!(fits.search_w, SEARCH_MIN_W);
-    }
-
-    #[test]
-    fn short_toolbars_stay_on_one_line_without_moving_the_list() {
-        let available = 700.;
-        assert!(!toolbar_fit(available, 68., 34.).stacked);
-        assert!(toolbar_fit(available, 298., 294.).stacked);
-        assert_eq!(toolbar_height(available, false), STACKED_TOOLBAR_H);
-        assert_eq!(toolbar_height(available, true), STACKED_TOOLBAR_H);
-        assert_eq!(toolbar_height(800., false), CONTROL_H);
-        assert_eq!(toolbar_height(800., true), STACKED_TOOLBAR_H);
-    }
-
-    #[test]
-    fn stacked_search_reserves_filter_space_and_caps_its_width() {
-        let at = |available| toolbar_fit(available, 298., 294.).search_w;
-        assert_eq!(at(516.), 206.);
-        assert_eq!(at(748.), 280.);
-        assert_eq!(at(776.), 160.);
-        assert_eq!(at(896.), 280.);
-    }
-
-    #[test]
-    fn toolbar_counts_only_present_groups() {
-        assert_eq!(toolbar_intrinsic_width(0., 0.), SEARCH_MIN_W);
-        assert_eq!(
-            toolbar_intrinsic_width(0., 34.),
-            SEARCH_MIN_W + GROUP_GAP + 34.
-        );
-        assert_eq!(toolbar_fit(200., 0., 120.).search_w, 200.);
-    }
-
-    #[test]
-    fn squeezed_groups_keep_their_natural_width() {
-        assert_eq!(natural_width(290., 200., false), 290.);
-        assert_eq!(natural_width(290., 320., false), 320.);
-        assert_eq!(natural_width(290., 200., true), 200.);
-    }
-
-    #[test]
     fn selection_actions_fit_the_narrow_workspace_without_moving() {
         let package_width = SELECTION_COUNT_W + 5. * CONTROL_H + 5. * CONTROL_GAP;
         let screenshot_width = SELECTION_COUNT_W + 4. * CONTROL_H + 4. * CONTROL_GAP;
@@ -1009,12 +821,6 @@ mod tests {
         assert_eq!(screenshot_width, 258.);
         assert!(package_width <= 524.);
         assert!(screenshot_width <= 524.);
-    }
-
-    #[test]
-    fn content_pages_default_to_the_list_layout() {
-        assert_eq!(initial_content_layout(false), Some(ViewLayout::List));
-        assert_eq!(initial_content_layout(true), None);
     }
 
     #[tokio::test]

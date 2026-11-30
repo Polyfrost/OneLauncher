@@ -12,7 +12,7 @@ mod minecraft;
 mod storage;
 mod theme_editor;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use freya::prelude::*;
 
@@ -57,6 +57,7 @@ const FOCUS_FLASH: std::time::Duration = std::time::Duration::from_millis(1600);
 thread_local! {
     static SETTINGS_SCROLL_CTX: RefCell<Option<ScrollAreaCtx>> = const { RefCell::new(None) };
     static SETTINGS_SCROLL_CONTROLLER: RefCell<Option<ScrollController>> = const { RefCell::new(None) };
+    static PRESENTATION_SCROLL: Cell<Option<i32>> = const { Cell::new(None) };
     static PENDING_SETTING_FOCUS: RefCell<Option<PendingFocus>> = const { RefCell::new(None) };
 }
 
@@ -148,7 +149,10 @@ fn take_pending_setting_focus(title: &str, description: &str) -> bool {
 /// rather than a settings row). Consumed like `take_pending_setting_focus`.
 fn take_pending_focus_id(id: &str) -> bool {
     PENDING_SETTING_FOCUS.with(|cell| {
-        let hit = cell.borrow().as_ref().is_some_and(|pending| pending.id == id);
+        let hit = cell
+            .borrow()
+            .as_ref()
+            .is_some_and(|pending| pending.id == id);
         if hit {
             *cell.borrow_mut() = None;
         }
@@ -241,6 +245,18 @@ fn settings_focus_offset(row_top: f32, viewport_top: f32, scrolled: f32) -> i32 
 
 pub(crate) fn provide_settings_scroll(controller: ScrollController) {
     SETTINGS_SCROLL_CONTROLLER.with(|cell| *cell.borrow_mut() = Some(controller));
+}
+
+pub(crate) fn preserve_settings_scroll_for_presentation() {
+    PRESENTATION_SCROLL.set(
+        SETTINGS_SCROLL_CTX.with(|ctx| ctx.borrow().map(|ctx| ctx.corrected_y.round() as i32)),
+    );
+}
+
+pub(crate) fn restore_settings_scroll_for_presentation(mut controller: ScrollController) {
+    if let Some(y) = PRESENTATION_SCROLL.take() {
+        controller.scroll_to_y(y);
+    }
 }
 
 pub(crate) fn provide_settings_scroll_ctx(ctx: ScrollAreaCtx) {
@@ -795,19 +811,28 @@ mod tests {
     fn pending_focus_survives_loading_but_is_cleared_when_abandoned_or_failed() {
         let storage = Route::SettingsStorage {};
         store_pending_focus(
-            "storage.cleanup", "Free up space", "Remove unused files.", storage.clone(),
+            "storage.cleanup",
+            "Free up space",
+            "Remove unused files.",
+            storage.clone(),
         );
         retain_pending_setting_focus_for(&storage);
         assert!(take_pending_focus_id("storage.cleanup"));
 
         store_pending_focus(
-            "storage.cleanup", "Free up space", "Remove unused files.", storage.clone(),
+            "storage.cleanup",
+            "Free up space",
+            "Remove unused files.",
+            storage.clone(),
         );
         retain_pending_setting_focus_for(&Route::SettingsJava {});
         assert!(!take_pending_focus_id("storage.cleanup"));
 
         store_pending_focus(
-            "storage.cleanup", "Free up space", "Remove unused files.", storage.clone(),
+            "storage.cleanup",
+            "Free up space",
+            "Remove unused files.",
+            storage.clone(),
         );
         clear_failed_setting_focus(&storage);
         assert!(!take_pending_focus_id("storage.cleanup"));

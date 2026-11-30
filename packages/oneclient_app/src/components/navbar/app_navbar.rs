@@ -48,12 +48,14 @@ impl Component for Navbar {
 
         let theme = theme::colors::active_theme();
         let route = crate::layout::use_app_page();
+        let workspace_open = use_route::<Route>() != route;
+        let fullscreen = crate::hooks::use_fullscreen_workspaces();
         let stack = use_home_stack();
-        let home_visible = home_page_in_view(&route, stack);
+        let home_visible = !(fullscreen && workspace_open) && home_page_in_view(&route, stack);
         // While a workspace dialog is open the page stays mounted under it, so the routed page
         // and the app page differ. The light band would show through above the dialog then, so
         // the bar drops it and draws its controls in the on-art ink over the dimmed page.
-        let dialog_open = use_route::<Route>() != route;
+        let dialog_open = workspace_open && !fullscreen;
         let light_band = theme.colors.light && !theme.liquid_glass;
         let over_art = (!theme.liquid_glass && !theme.colors.light && home_visible)
             || (light_band && dialog_open);

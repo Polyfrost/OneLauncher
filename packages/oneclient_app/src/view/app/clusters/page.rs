@@ -851,8 +851,8 @@ impl Component for Sidebar {
             SIDEBAR_PADDING_PX
         };
 
-        let menu_button = |surface| InstanceOverviewButton {
-            position: menu,
+        let overview_button = |surface| InstanceOverviewButton {
+            cluster_id,
             surface,
             name: self.title.clone(),
         };
@@ -893,7 +893,7 @@ impl Component for Sidebar {
                 rect()
                     .position(Position::new_absolute().top(14.).right(14.))
                     .layer(Layer::Relative(7))
-                    .child(menu_button(InstanceOverviewSurface::Artwork {
+                    .child(overview_button(InstanceOverviewSurface::Artwork {
                         reveal: true,
                     }))
             }))
@@ -977,7 +977,7 @@ impl Component for Sidebar {
                             .maybe_child(
                                 art_height
                                     .is_none()
-                                    .then(|| menu_button(InstanceOverviewSurface::List)),
+                                    .then(|| overview_button(InstanceOverviewSurface::List)),
                             ),
                     ),
             );

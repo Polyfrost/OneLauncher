@@ -6,7 +6,7 @@ use crate::theme::{colors, text_size};
 use crate::ui::border_all_color;
 use crate::utils::capitalize;
 
-const CATEGORY_SCROLLBAR_GUTTER: f32 = 14.;
+pub(super) const CATEGORY_SCROLLBAR_GUTTER: f32 = 14.;
 
 #[derive(PartialEq)]
 pub(super) struct CategorySidebar {

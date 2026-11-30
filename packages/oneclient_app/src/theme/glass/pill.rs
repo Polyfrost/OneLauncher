@@ -95,6 +95,14 @@ fn nearest(slots: &[Slot], center: f32, viewport: Option<(f32, f32)>) -> Option<
         .map(|(index, _)| index)
 }
 
+fn slots_ready(slots: &[Slot]) -> bool {
+    !slots.is_empty()
+        && slots.iter().all(|slot| slot.end > slot.start)
+        && slots
+            .windows(2)
+            .all(|pair| pair[1].center() > pair[0].center())
+}
+
 impl PillTrack {
     pub fn viewport(self, rect: Rect) -> Rect {
         let mut viewport = self.viewport;
@@ -108,6 +116,10 @@ impl PillTrack {
     /// the real selection otherwise.
     pub fn highlights(self, index: usize, selected: bool) -> bool {
         (*self.over.read()).map_or(selected, |over| over == index)
+    }
+
+    pub(crate) fn indicator_ready(self) -> bool {
+        slots_ready(&self.slots.read())
     }
 
     pub fn option(self, rect: Rect, index: usize, enabled: bool) -> Rect {
@@ -274,11 +286,7 @@ impl Component for PillIndicator {
         let selected = slots.get(active.unwrap_or(0)).copied().unwrap_or_default();
         let cross_size = selected.cross_end - selected.cross_start;
         let held = (*self.track.drag.read()).filter(|drag| drag.option < slots.len());
-        let ready = !slots.is_empty()
-            && slots.iter().all(|slot| slot.end > slot.start)
-            && slots
-                .windows(2)
-                .all(|pair| pair[1].center() > pair[0].center());
+        let ready = slots_ready(&slots);
         let dragged = held.and_then(|held| {
             let delta = held.delta.filter(|_| ready)?;
             Some(edges_at(&slots, slots[held.option].center() + delta))

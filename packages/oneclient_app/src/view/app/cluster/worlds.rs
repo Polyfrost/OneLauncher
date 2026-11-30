@@ -108,6 +108,7 @@ impl Component for ClusterWorlds {
         let mut controls = Vec::new();
         if shared {
             controls.push(scope_chip(
+                self.cluster_id,
                 true,
                 t("oneclient.cluster.worlds.shared_notice").to_string(),
             ));

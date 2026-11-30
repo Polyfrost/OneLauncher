@@ -52,7 +52,7 @@ impl PageWheelInput {
 }
 
 const LAZY_OVERSCAN: i64 = 3;
-const SCROLLBAR_GUTTER: f32 = 14.;
+pub(crate) const SCROLLBAR_GUTTER: f32 = 14.;
 const BOTTOM_SLOP: f32 = 2.;
 const DEFAULT_FADE_HEIGHT: f32 = 18.;
 
@@ -229,6 +229,7 @@ pub struct ScrollArea {
     stick_bottom: bool,
     anchor_key: Option<i64>,
     reset_key: Option<u64>,
+    initial_viewport: (f32, f32),
     controller: Option<ScrollController>,
     primary_list: Option<PrimaryList>,
     keyboard_paging: bool,
@@ -263,6 +264,7 @@ impl ScrollArea {
             stick_bottom: false,
             anchor_key: None,
             reset_key: None,
+            initial_viewport: (0., 0.),
             controller: None,
             primary_list: None,
             keyboard_paging: false,
@@ -286,6 +288,12 @@ impl ScrollArea {
 
     pub fn max_height(mut self, max_height: Size) -> Self {
         self.max_height = max_height;
+        self
+    }
+
+    /// Give the virtualized builder room to fill the very first frame.
+    pub fn initial_viewport(mut self, size: (f32, f32)) -> Self {
+        self.initial_viewport = size;
         self
     }
 
@@ -404,6 +412,7 @@ impl ScrollArea {
         render: impl Fn(usize) -> Element + 'static,
     ) -> Self {
         let slot = (item_height + spacing).max(1.);
+        let mounted = RefCell::new(HashMap::<usize, Element>::new());
         let rendered = RefCell::new(None::<((usize, usize), Element)>);
         self.builder = Some(Box::new(move |ctx: ScrollAreaCtx| {
             let first =
@@ -426,19 +435,23 @@ impl ScrollArea {
             if top_pad > 0. {
                 container = container.child(rect().width(Size::fill()).height(Size::px(top_pad)));
             }
-            for i in first..last {
-                container = container.child(
+            let mut mounted = mounted.borrow_mut();
+            mounted.retain(|index, _| (first..last).contains(index));
+            for index in first..last {
+                let row = mounted.entry(index).or_insert_with(|| {
                     rect()
-                        .key(i)
+                        .key(index)
                         .width(Size::fill())
                         .height(Size::px(slot))
                         .child(
                             rect()
                                 .width(Size::fill())
                                 .height(Size::px(item_height))
-                                .child(render(i)),
-                        ),
-                );
+                                .child(render(index)),
+                        )
+                        .into_element()
+                });
+                container = container.child(row.clone());
             }
             if bottom_pad > 0. {
                 container =
@@ -698,14 +711,22 @@ impl ScrollArea {
         let vp_w = *viewport_w.read();
         let ct_h = *content_h.read();
 
-        let target_y = corrected_scroll(ct_h, vp_h, scrolled_y as f32);
+        // A remounted view may receive a saved offset before its first layout.
+        let clamp_y = |y: f32| {
+            if vp_h == 0. && ct_h == 0. {
+                y.min(0.)
+            } else {
+                corrected_scroll(ct_h, vp_h, y)
+            }
+        };
+        let target_y = clamp_y(scrolled_y as f32);
         let target_x = if horizontal {
             corrected_scroll(content_w, vp_w, scrolled_x as f32)
         } else {
             0.
         };
         let animated = controller.animated_position(Point2D::new(target_x, target_y));
-        let corrected_y = corrected_scroll(ct_h, vp_h, animated.y);
+        let corrected_y = clamp_y(animated.y);
         let corrected_x = if horizontal {
             corrected_scroll(content_w, vp_w, animated.x)
         } else {
@@ -754,7 +775,15 @@ impl ScrollArea {
         }
 
         let content_el = if let Some(builder) = &self.builder {
-            let inner = builder(ctx);
+            let inner = builder(if vp_w > 0. && vp_h > 0. {
+                ctx
+            } else {
+                ScrollAreaCtx {
+                    viewport_w: self.initial_viewport.0,
+                    viewport_h: self.initial_viewport.1,
+                    ..ctx
+                }
+            });
             if padding != Gaps::default() {
                 rect()
                     .width(Size::fill())
@@ -1671,6 +1700,33 @@ mod tests {
     }
 
     #[test]
+    fn flat_list_only_builds_rows_entering_the_visible_range() {
+        use std::{cell::Cell, rc::Rc};
+
+        fn app() -> impl IntoElement {
+            let built = use_consume::<Rc<Cell<usize>>>();
+            ScrollArea::new().lazy(1000, 50., 0., move |index| {
+                built.set(built.get() + 1);
+                label().text(index.to_string()).into_element()
+            })
+        }
+
+        let (mut runner, built) = freya_testing::TestingRunner::new(
+            app,
+            Size2D::new(320., 240.),
+            |runner| runner.provide_root_context(|| Rc::new(Cell::new(0usize))),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 5);
+        let initial = built.get();
+        assert!(initial < 30);
+        runner.scroll((60., 80.), (0., -200.));
+        runner.poll(Duration::from_millis(16), Duration::from_millis(250));
+        assert!(built.get() > initial);
+        assert!(built.get() < initial + 9);
+    }
+
+    #[test]
     fn section_items_reuse_overlapping_rows_as_the_viewport_moves() {
         use std::{cell::Cell, rc::Rc};
 
@@ -1829,5 +1885,31 @@ mod tests {
         assert!(scrolled_to_bottom(1000., 300., -699.));
         assert!(!scrolled_to_bottom(1000., 300., -600.));
         assert!(scrolled_to_bottom(200., 300., 0.));
+    }
+
+    #[test]
+    fn virtualized_builder_uses_the_initial_viewport_until_measured() {
+        let sizes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorded = sizes.clone();
+        let (mut runner, ()) = freya_testing::TestingRunner::new(
+            move || {
+                let recorded = recorded.clone();
+                ScrollArea::new()
+                    .width(Size::px(280.))
+                    .height(Size::px(150.))
+                    .initial_viewport((300., 180.))
+                    .content(move |ctx| {
+                        recorded.borrow_mut().push((ctx.viewport_w, ctx.viewport_h));
+                        rect().height(Size::px(800.)).into_element()
+                    })
+            },
+            (400., 300.).into(),
+            |_| (),
+            1.,
+        );
+        runner.poll_n(std::time::Duration::ZERO, 4);
+        let sizes = sizes.borrow();
+        assert_eq!(sizes.first(), Some(&(300., 180.)));
+        assert_eq!(sizes.last(), Some(&(280., 150.)));
     }
 }

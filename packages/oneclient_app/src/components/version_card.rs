@@ -228,22 +228,18 @@ impl Component for VersionCard {
                                         art: self.art.clone().into_element(),
                                     })
                                     .child(artwork_caption(&self.title, caption, self.count))
-                                    .maybe(self.menu.is_some(), |el| {
-                                        el.child(
-                                            rect()
-                                                .position(
-                                                    Position::new_absolute().right(8.).top(7.),
-                                                )
-                                                .layer(Layer::Relative(7))
-                                                .child(InstanceOverviewButton {
-                                                    position: menu_at,
-                                                    surface: InstanceOverviewSurface::Artwork {
-                                                        reveal: hovered || keyboard,
-                                                    },
-                                                    name: self.title.clone(),
-                                                }),
-                                        )
-                                    })
+                                    .maybe_child(self.menu.as_ref().map(|target| {
+                                        rect()
+                                            .position(Position::new_absolute().right(8.).top(7.))
+                                            .layer(Layer::Relative(7))
+                                            .child(InstanceOverviewButton {
+                                                cluster_id: target.cluster_id,
+                                                surface: InstanceOverviewSurface::Artwork {
+                                                    reveal: hovered || keyboard,
+                                                },
+                                                name: self.title.clone(),
+                                            })
+                                    }))
                                     .maybe_child(self.show_play.then(|| {
                                         rect()
                                             .position(Position::new_absolute().right(8.).bottom(7.))

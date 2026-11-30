@@ -21,10 +21,11 @@ use crate::hooks::use_cluster;
 use crate::hooks::{
     BROWSE_PAGE_SIZE, BrowserUiState, bundle_overrides_map, bundles_with_status_items,
     category_list, cluster_content_items, content_type_for_slug, pick_version_metadata,
-    query_error, query_is_busy, query_is_loading, search_items, search_pending, search_total, settled_or_loading,
-    use_browser_compat, use_browser_state_store, use_browser_type, use_bundle_overrides,
-    use_bundles_with_status, use_cluster_content, use_clusters, use_debounced,
-    use_package_categories, use_package_search, use_versions, use_view_state, versions_metadata,
+    query_error, query_is_busy, query_is_loading, search_items, search_pending, search_total,
+    settled_or_loading, use_browser_compat, use_browser_state_store, use_browser_type,
+    use_bundle_overrides, use_bundles_with_status, use_cluster_content, use_clusters,
+    use_debounced, use_package_categories, use_package_search, use_versions, use_view_state,
+    versions_metadata,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -441,9 +442,13 @@ impl Component for BrowserBody {
         let bundles = use_bundles_with_status(cluster_id);
         let overrides = use_bundle_overrides(cluster_id);
         let ownership_ready = ownership_ready(
-            cluster_id != 0 && !matches!(content_type, ContentType::DataPack | ContentType::Modpack),
-            query_is_loading(&content) || query_is_loading(&bundles) || query_is_loading(&overrides),
-            query_error(&content).is_some() || query_error(&bundles).is_some()
+            cluster_id != 0
+                && !matches!(content_type, ContentType::DataPack | ContentType::Modpack),
+            query_is_loading(&content)
+                || query_is_loading(&bundles)
+                || query_is_loading(&overrides),
+            query_error(&content).is_some()
+                || query_error(&bundles).is_some()
                 || query_error(&overrides).is_some(),
         );
         let installed = installed_map(
@@ -475,6 +480,13 @@ impl Component for BrowserBody {
             current_page,
             mode == ViewLayout::Grid,
         );
+
+        // Run the reveal only when there are real rows. Keep loading placeholders and
+        // the toolbar steady, and leave wheel scrolling to the virtual list.
+        let results_slide =
+            crate::motion::use_menu_slide(&(results_key, packages.is_empty()), |_, &(_, empty)| {
+                if empty { 0. } else { 12. }
+            });
 
         // A page switch reports no total until it settles holding the last count keeps the pager in place
         let live_pages = (total > 0).then(|| total.div_ceil(BROWSE_PAGE_SIZE).max(1));
@@ -515,7 +527,6 @@ impl Component for BrowserBody {
             return instance::InstanceBrowse {
                 cluster_id,
                 package_type,
-                target,
                 override_button: override_button(instance::CONTROL_H),
                 provider,
                 curseforge_blocked,
@@ -535,6 +546,7 @@ impl Component for BrowserBody {
                 failed: status == ListStatus::Failed,
                 on_retry: retry.into(),
                 scroll_key: results_key,
+                results_slide,
                 total,
                 page,
                 pages,
@@ -561,6 +573,7 @@ impl Component for BrowserBody {
 
         let fade_surface = colors::page();
         let sa = ScrollArea::new()
+            .height(Size::fill())
             .bottom_fade(fade_surface)
             .primary_list(crate::components::PrimaryList::Browse)
             .reset_key(results_key)
@@ -689,7 +702,13 @@ impl Component for BrowserBody {
                                     .width(Size::fill())
                                     .height(Size::flex(1.0))
                                     .cross_align(Alignment::Center)
-                                    .child(results)
+                                    .overflow(Overflow::Clip)
+                                    .child(crate::ui::entrance_motion_layer(
+                                        0.,
+                                        results_slide,
+                                        1.,
+                                        results,
+                                    ))
                                     .on_sized(move |event: Event<SizedEventData>| {
                                         let w = event.data().area.width();
                                         if (w - *grid_width.peek()).abs() > 0.5 {
@@ -921,9 +940,7 @@ fn results_toolbar(
         })
         // Probed across the whole toolbar's width so a label is never measured squeezed
         .maybe_child(side.map(|_| label_probe(sides().map(|(_, text)| text), label_widths, 0)))
-        .maybe_child(
-            loader.map(|_| label_probe(loaders().map(|(_, text)| text), label_widths, 1)),
-        )
+        .maybe_child(loader.map(|_| label_probe(loaders().map(|(_, text)| text), label_widths, 1)))
         .child(label_probe(sorts().map(|(_, text)| text), label_widths, 2))
         .child(
             SegmentedControl::new(view_mode)

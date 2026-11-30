@@ -266,7 +266,7 @@ impl Component for ClusterCard {
                                     .position(Position::new_absolute().right(8.).top(7.))
                                     .layer(Layer::Relative(7))
                                     .child(InstanceOverviewButton {
-                                        position: menu,
+                                        cluster_id,
                                         surface: InstanceOverviewSurface::Artwork {
                                             reveal: hovered || focus() == Focus::Keyboard,
                                         },

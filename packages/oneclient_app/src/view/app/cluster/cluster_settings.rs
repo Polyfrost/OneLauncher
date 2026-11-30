@@ -952,6 +952,66 @@ impl Component for SyncSharedRow {
 }
 
 #[derive(PartialEq)]
+pub(super) struct FolderSharingDialog {
+    pub cluster_id: i64,
+    pub close: EventHandler<()>,
+}
+
+impl Component for FolderSharingDialog {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let cluster = use_cluster(cluster_id);
+        let close = self.close.clone();
+        let button_close = self.close.clone();
+        crate::components::OverlayPopup::new()
+            .on_close(move |()| close.call(()))
+            .child(
+                rect()
+                    .width(Size::window_percent(100.))
+                    .height(Size::window_percent(100.))
+                    .center()
+                    .child(
+                        crate::theme::glass::popup_panel(rect(), 14., colors::page_elevated())
+                            .vertical()
+                            .width(Size::px(580.))
+                            .max_width(Size::window_percent(90.))
+                            .spacing(12.)
+                            .padding(20.)
+                            .border(border_all_color(1., colors::component_border()))
+                            .on_all_press(|event: Event<PressEventData>| event.stop_propagation())
+                            .child(
+                                label()
+                                    .text(t("oneclient.cluster.content.scope.settings"))
+                                    .font_size(text_size(18.))
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .color(colors::fg_primary()),
+                            )
+                            .maybe_child(cluster.as_ref().map(|cluster| {
+                                DirTargetRow {
+                                    cluster_id,
+                                    target: cluster.dir_target.clone(),
+                                    locked: cluster.is_isolated(),
+                                }
+                                .into_element()
+                            }))
+                            .child(
+                                rect()
+                                    .horizontal()
+                                    .width(Size::fill())
+                                    .main_align(Alignment::End)
+                                    .child(
+                                        Button::new()
+                                            .secondary()
+                                            .on_press(move |_| button_close.call(()))
+                                            .text(t("oneclient.common.close")),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[derive(PartialEq)]
 struct DirTargetRow {
     cluster_id: i64,
     target: DirTarget,

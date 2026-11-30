@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 
-use freya::animation::*;
 use freya::prelude::*;
 use freya::router::*;
 use freya::text_edit::Clipboard;
@@ -10,7 +9,7 @@ use sysinfo::MemoryRefreshKind;
 use sysinfo::RefreshKind;
 use sysinfo::System;
 
-use crate::components::{Button, Icon, IconType, TextInput, TooltipPlacement};
+use crate::components::{Button, Icon, IconType, ScrollArea, TextInput, TooltipPlacement};
 use crate::hooks::{latest_changelog_version, use_changelog, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -21,6 +20,19 @@ use super::workspace_rail;
 use crate::use_dispatch;
 
 const SEARCH_RESULTS_MAX: usize = 12;
+const FULL_PAGE_SCROLL_INSET: f32 = 8.;
+
+pub(crate) fn settings_content_width() -> f32 {
+    let layout = WorkspaceLayout::current();
+    if layout.fullscreen {
+        layout.pane_width()
+            - layout.padding
+            - FULL_PAGE_SCROLL_INSET
+            - crate::components::SCROLLBAR_GUTTER
+    } else {
+        layout.pane_width()
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct SearchItem {
@@ -170,43 +182,19 @@ impl Component for SettingsShell {
             crate::view::app::settings::clear_pending_setting_focus();
         }
         let scroll = use_scroll_controller(ScrollConfig::default);
+        use_hook(move || {
+            crate::view::app::settings::restore_settings_scroll_for_presentation(scroll)
+        });
         crate::view::app::settings::provide_settings_scroll(scroll);
 
-        let animate = crate::motion::use_animations_enabled();
-        let anim = use_animation(|_| {
-            AnimNum::new(0., 1.)
-                .time(220)
-                .ease(Ease::Out)
-                .function(Function::Cubic)
-        });
         let mut last_route = use_state(|| route.clone());
         if *last_route.peek() != route {
             last_route.set(route.clone());
-            // A rail tab picked while searching should show its page, not the old results
-            if !search.peek().is_empty() {
-                search.set(String::new());
-            }
-            if animate {
-                anim.run(AnimDirection::Forward);
-            }
+            search.set_if_modified(String::new());
         }
-        // The dialog moves as one piece on open. Only subsequent category changes move the content.
-        let p = if animate && *anim.has_run_yet().read() {
-            anim.get().value()
-        } else {
-            1.
-        };
-
+        let slide = crate::motion::use_menu_slide(&route, |_, _| if searching { 0. } else { -24. });
         let children: Vec<Element> = if !searching {
-            const SHIFT_PX: f32 = 16.;
-            vec![
-                rect()
-                    .width(Size::fill())
-                    .offset_y((1.0 - p) * SHIFT_PX)
-                    .opacity(p)
-                    .child(Outlet::<Route>::new())
-                    .into_element(),
-            ]
+            vec![Outlet::<Route>::new().into_element()]
         } else {
             search_results(&query, search)
         };
@@ -218,6 +206,81 @@ impl Component for SettingsShell {
         } else {
             active.label()
         };
+        let rail = sidebar(&route, active, changelog_unread, layout, search).into_element();
+        let pane = if layout.fullscreen {
+            ScrollArea::new()
+        } else {
+            crate::view::app::settings::settings_pane()
+        }
+        .spacing(6.)
+        .reset_key(u64::from(searching))
+        .scroll_controller(scroll)
+        .on_ctx(crate::view::app::settings::provide_settings_scroll_ctx)
+        .children(children);
+
+        if layout.fullscreen {
+            let search_width = (layout.pane_width() * 0.40).clamp(130., 256.);
+            return rect()
+                .horizontal()
+                .content(Content::Flex)
+                .width(Size::fill())
+                .height(Size::fill())
+                .padding(Gaps::new(
+                    8.,
+                    layout.padding,
+                    layout.padding,
+                    layout.padding,
+                ))
+                .overflow(Overflow::Clip)
+                .child(rail)
+                .child(
+                    rect()
+                        .vertical()
+                        .content(Content::Flex)
+                        .width(Size::flex(1.))
+                        .height(Size::fill())
+                        .spacing(18.)
+                        .padding(Gaps::new(0., 0., 0., layout.padding))
+                        .child(
+                            rect()
+                                .horizontal()
+                                .content(Content::Flex)
+                                .cross_align(Alignment::Center)
+                                .width(Size::fill())
+                                .spacing(12.)
+                                .child(
+                                    label()
+                                        .text(title)
+                                        .width(Size::flex(1.))
+                                        .font_size(text_size(30.))
+                                        .font_weight(FontWeight::SEMI_BOLD)
+                                        .max_lines(1)
+                                        .text_overflow(TextOverflow::Ellipsis)
+                                        .color(colors::fg_primary()),
+                                )
+                                .child(
+                                    rect()
+                                        .width(Size::px(search_width))
+                                        .child(search_box(search)),
+                                ),
+                        )
+                        .child(
+                            rect()
+                                .width(Size::fill())
+                                .height(Size::flex(1.))
+                                .overflow(Overflow::Clip)
+                                .child(crate::ui::entrance_motion_layer(
+                                    slide,
+                                    0.,
+                                    1.,
+                                    pane.height(Size::fill())
+                                        .scrollbar_gutter(true)
+                                        .padding(Gaps::new(0., FULL_PAGE_SCROLL_INSET, 8., 0.)),
+                                )),
+                        ),
+                );
+        }
+
         rect()
             .vertical()
             .content(Content::Flex)
@@ -252,22 +315,25 @@ impl Component for SettingsShell {
                     .content(Content::Flex)
                     .width(Size::fill())
                     .height(Size::flex(1.))
-                    .padding(Gaps::new(0., 0., 0., layout.padding))
-                    .child(sidebar(&route, active, changelog_unread, layout, search))
+                    .padding(Gaps::new(0., 0., layout.padding, layout.padding))
+                    .child(rail)
                     .child(
                         rect()
                             .width(Size::flex(1.))
                             .height(Size::fill())
                             .padding(Gaps::new(0., 0., layout.padding, 0.))
-                            .child(
-                                crate::view::app::settings::settings_pane()
-                                    .padding(Gaps::new(CONTENT_TOP, layout.padding, 0., 0.))
-                                    .spacing(6.)
-                                    .reset_key(u64::from(searching))
-                                    .scroll_controller(scroll)
-                                    .on_ctx(crate::view::app::settings::provide_settings_scroll_ctx)
-                                    .children(children),
-                            ),
+                            .overflow(Overflow::Clip)
+                            .child(crate::ui::entrance_motion_layer(
+                                slide,
+                                0.,
+                                1.,
+                                pane.height(Size::fill()).padding(Gaps::new(
+                                    CONTENT_TOP,
+                                    layout.padding,
+                                    0.,
+                                    0.,
+                                )),
+                            )),
                     ),
             )
     }

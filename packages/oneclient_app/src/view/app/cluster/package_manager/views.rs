@@ -10,10 +10,10 @@ use oneclient_content::packages::ContentType;
 use oneclient_core::settings::ViewLayout;
 
 use crate::components::{
-    Button, CardLayout, ChevronToggle, ContextMenu, CopyStatus, Dropdown, FilterMenu, FilterOption,
-    Icon, IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, PackageEntry, PackageRow,
-    ROW_GAP, ROW_RADIUS, bundled_delete_action, package_context_menu, parse_folder_pack_id,
-    run_guarded, use_shared_delete,
+    Button, CardLayout, ChevronToggle, ContextMenu, CopyStatus, FilterMenu, FilterOption, Icon,
+    IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, PackageEntry, PackageRow, ROW_GAP,
+    ROW_RADIUS, bundled_delete_action, package_context_menu, parse_folder_pack_id, run_guarded,
+    use_shared_delete,
 };
 use crate::hooks::{ClusterAction, PackageCheck, Selection, use_cluster_mutation, use_dispatch};
 use crate::i18n::{t, tf};
@@ -349,8 +349,6 @@ impl Bulk {
     }
 }
 
-const CATEGORY_W: f32 = 180.;
-
 fn folder_tip(content_type: ContentType, shared: bool) -> String {
     let scope = t(match content_type {
         ContentType::Shader => "oneclient.cluster.folder.tip.shaders",
@@ -395,34 +393,14 @@ pub(super) fn toolbar_bar(
 ) -> Element {
     let local_tab = matches!(selected, Tab::Local);
 
-    let labels: Vec<String> = tabs.iter().map(Tab::label).collect();
-    let current = selected.label();
-
-    // One compact dropdown replaces the row of category chips; it names the active value
-    let category = {
-        let mut active = active;
-        let tabs = tabs.to_vec();
-        Dropdown::new(
-            tf("oneclient.cluster.package_manager.category", &[&current]),
-            labels,
-        )
-        .outlined()
-        .solid_menu()
-        .width(Size::px(CATEGORY_W))
-        .height(Size::px(CONTROL_H))
-        .tooltip(t("oneclient.cluster.package_manager.category.tooltip"))
-        .on_select(move |idx: usize| {
-            if let Some(tab) = tabs.get(idx) {
-                active.set_if_modified(tab.clone());
-            }
-        })
-        .into_element()
+    let view_controls = if bulk.active() {
+        Vec::new()
+    } else {
+        vec![
+            filter_button(sort, current_sort, filters, show, hidden).into_element(),
+            layout_toggle(layout),
+        ]
     };
-    let mut view_controls = vec![category];
-    if !bulk.active() {
-        view_controls.push(filter_button(sort, current_sort, filters, show, hidden).into_element());
-        view_controls.push(layout_toggle(layout));
-    }
 
     let actions = if bulk.active() {
         bulk.controls()
@@ -430,7 +408,7 @@ pub(super) fn toolbar_bar(
         let shared = scope.as_ref().is_some_and(|scope| scope.shared);
         let mut controls = Vec::new();
         if let Some(scope) = scope {
-            controls.push(scope_chip(scope.shared, scope.tip));
+            controls.push(scope_chip(cluster_id, scope.shared, scope.tip));
         }
         controls.push(copy_list_button(
             dispatch.clone(),
@@ -450,7 +428,30 @@ pub(super) fn toolbar_bar(
         controls
     };
 
-    content_toolbar(Some(search), view_controls, actions)
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .spacing(8.)
+        .child(content_toolbar(Some(search), view_controls, actions))
+        .maybe_child((tabs.len() > 1).then(|| {
+            rect()
+                .horizontal()
+                .content(Content::Wrap {
+                    wrap_spacing: Some(4.),
+                })
+                .width(Size::fill())
+                .spacing(4.)
+                .children(tabs.iter().map(|tab| {
+                    PackageCategoryTab {
+                        label: tab.label(),
+                        selected: tab == selected,
+                        tab: tab.clone(),
+                        active,
+                    }
+                    .into_element()
+                }))
+        }))
+        .into_element()
 }
 
 /// The page's primary action: browse providers, or pick files on the Local tab
@@ -952,6 +953,7 @@ impl Component for ContentBox {
         };
 
         let count = normal_count + advanced_count;
+        let initial_viewport = crate::layout::ClusterShell::workspace_pane_size();
         let scroll = (count > 0).then(|| {
             let mut sections = vec![LazySection {
                 header: false,
@@ -993,6 +995,7 @@ impl Component for ContentBox {
                     header,
                 ),
             }
+            .initial_viewport(initial_viewport)
             .into_element()
         });
 
@@ -1333,4 +1336,68 @@ fn local_empty(
             open_folder_button(folder),
         ],
     )
+}
+
+#[derive(PartialEq)]
+struct PackageCategoryTab {
+    label: String,
+    selected: bool,
+    tab: Tab,
+    active: State<Tab>,
+}
+
+impl Component for PackageCategoryTab {
+    fn render(&self) -> impl IntoElement {
+        let id = use_a11y();
+        let focus = use_focus(id);
+        let mut hovered = use_state(|| false);
+        let tab = self.tab.clone();
+        let mut active = self.active;
+        let selected = self.selected;
+        rect()
+            .height(Size::px(30.))
+            .center()
+            .padding(Gaps::new_symmetric(0., 12.))
+            .corner_radius(rounded(8.))
+            .background(if selected {
+                colors::brand().with_a(38)
+            } else if hovered() {
+                colors::component_bg_hover()
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                border_all_color(
+                    1.,
+                    if focus().is_focused() {
+                        colors::brand()
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .alignment(BorderAlignment::Inner),
+            )
+            .a11y_id(id)
+            .a11y_focusable(true)
+            .a11y_role(AccessibilityRole::Tab)
+            .a11y_alt(self.label.clone())
+            .a11y_builder(move |node| node.set_selected(selected))
+            .on_pointer_enter(move |_| hovered.set(true))
+            .on_pointer_leave(move |_| hovered.set(false))
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| active.set_if_modified(tab.clone()))
+            .child(
+                label()
+                    .text(self.label.clone())
+                    .max_width(Size::px(180.))
+                    .font_size(text_size(12.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .color(if selected {
+                        colors::fg_primary()
+                    } else {
+                        colors::fg_secondary()
+                    }),
+            )
+    }
 }

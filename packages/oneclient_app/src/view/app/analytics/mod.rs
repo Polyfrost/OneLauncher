@@ -78,7 +78,7 @@ pub(super) fn analytics_message(
 }
 
 const CHART_GAP: f32 = 16.;
-const CHART_MIN_W: f32 = 420.;
+const CHART_MIN_W: f32 = 480.;
 
 fn charts_grid(cards: Vec<Element>) -> Element {
     ChartsGrid { cards }.into_element()
@@ -135,37 +135,54 @@ pub(super) fn chart_card(
 }
 
 pub(super) fn card_header(title: &str, subtitle: String, trailing: Option<Element>) -> Element {
-    rect()
-        .horizontal()
-        .content(Content::Flex)
-        .width(Size::fill())
-        .cross_align(Alignment::Center)
-        .spacing(12.)
-        .child(
-            rect()
-                .vertical()
-                .width(Size::flex(1.0))
-                .spacing(2.)
-                .child(
-                    label()
-                        .text(title.to_string())
-                        .font_size(text_size(16.))
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .max_lines(1)
-                        .width(Size::fill())
-                        .color(colors::fg_primary()),
-                )
-                .child(
-                    label()
-                        .text(subtitle)
-                        .font_size(text_size(12.))
-                        .max_lines(1)
-                        .width(Size::fill())
-                        .color(colors::fg_secondary()),
-                ),
-        )
-        .maybe_child(trailing)
-        .into_element()
+    ChartHeader {
+        title: title.to_string(),
+        subtitle,
+        trailing,
+    }
+    .into_element()
+}
+
+#[derive(PartialEq)]
+struct ChartHeader {
+    title: String,
+    subtitle: String,
+    trailing: Option<Element>,
+}
+
+impl Component for ChartHeader {
+    fn render(&self) -> impl IntoElement {
+        let mut width = use_state(|| 0f32);
+        let inline = width() >= 420.;
+        let title = label()
+            .text(self.title.clone())
+            .width(if inline { Size::flex(1.) } else { Size::fill() })
+            .font_size(text_size(16.))
+            .font_weight(FontWeight::SEMI_BOLD)
+            .color(colors::fg_primary());
+        let title_row = rect()
+            .horizontal()
+            .content(Content::Flex)
+            .width(Size::fill())
+            .cross_align(Alignment::Center)
+            .spacing(12.)
+            .child(title)
+            .maybe_child(self.trailing.clone().filter(|_| inline));
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .spacing(6.)
+            .on_sized(move |e: Event<SizedEventData>| width.set_if_modified(e.area.width()))
+            .child(title_row)
+            .child(
+                label()
+                    .text(self.subtitle.clone())
+                    .width(Size::fill())
+                    .font_size(text_size(12.))
+                    .color(crate::view::app::settings::readable_secondary()),
+            )
+            .maybe_child(self.trailing.clone().filter(|_| !inline))
+    }
 }
 
 pub(super) fn nav_button(
@@ -199,4 +216,39 @@ pub(super) fn card() -> Rect {
         .corner_radius(rounded(14.))
         .background(colors::page_elevated())
         .border(border_all_color(1., colors::component_border()))
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+    use freya_testing::TestingRunner;
+    use std::time::Duration;
+
+    #[test]
+    fn narrow_chart_wraps_its_subtitle_above_the_controls() {
+        fn app() -> impl IntoElement {
+            card_header(
+                "Playtime by day",
+                "Every Monday you have played, added up across all of your game sessions".into(),
+                Some(label().text("Hour / Day / Month").into_element()),
+            )
+        }
+        for width in [285., 530.] {
+            let (mut runner, ()) = TestingRunner::new(app, (width, 200.).into(), |_| (), 1.);
+            runner.poll_n(Duration::ZERO, 5);
+            let area = |query: &str| {
+                runner
+                    .find(|node, element| {
+                        Label::try_downcast(element)
+                            .filter(|label| label.text.starts_with(query))
+                            .map(|_| node.layout().area)
+                    })
+                    .unwrap()
+            };
+            let subtitle = area("Every Monday");
+            let controls = area("Hour");
+            assert!(controls.max_x() <= width);
+            assert!(subtitle.max_y() <= controls.min_y() || controls.max_y() <= subtitle.min_y());
+        }
+    }
 }

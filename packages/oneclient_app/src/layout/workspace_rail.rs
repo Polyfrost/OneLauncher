@@ -65,8 +65,12 @@ pub(super) fn navigation(layout: WorkspaceLayout, rail: &RailScroll) -> ScrollAr
     if colors::active_theme().liquid_glass {
         area
     } else {
-        area.bottom_fade(colors::page_elevated())
-            .bottom_fade_height(FADE_HEIGHT)
+        area.bottom_fade(if layout.fullscreen {
+            colors::page()
+        } else {
+            colors::page_elevated()
+        })
+        .bottom_fade_height(FADE_HEIGHT)
     }
 }
 
@@ -359,7 +363,9 @@ impl Component for Tab {
         row(self.height)
             .background(if active && lens.is_none() {
                 colors::brand().with_a(if colors::is_light() { 34 } else { 67 })
-            } else if hovered && !highlighted {
+            } else if (active && lens.is_some_and(|(track, _)| !track.indicator_ready()))
+                || (hovered && !highlighted)
+            {
                 colors::ghost_overlay_hover()
             } else {
                 Color::TRANSPARENT
@@ -389,7 +395,17 @@ impl Component for Tab {
                     }
                 }
             })
-            .child(Icon::new(self.icon).size(16.).color(ink))
+            .child(
+                rect()
+                    .width(Size::px(16.))
+                    .height(Size::px(16.))
+                    .center()
+                    .child(
+                        Icon::new(self.icon)
+                            .size(if self.icon == IconType::Eye { 21. } else { 16. })
+                            .color(ink),
+                    ),
+            )
             .child(
                 label()
                     .text(self.label)

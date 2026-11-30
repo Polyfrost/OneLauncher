@@ -133,7 +133,7 @@ pub(crate) use optional_mods_popup::OptionalModCard;
 pub use optional_mods_popup::OptionalModsPopup;
 pub use overlay_popup::{
     OVERLAY_BASE_LEVEL, OVERLAY_MAX_LEVEL, OverlayPopup, overlay_is_topmost, popup_surface,
-    use_open_level, use_popup_intro,
+    use_open_level,
 };
 pub use package_delete_dialog::use_shared_delete;
 pub(crate) use package_row::{
@@ -155,6 +155,7 @@ pub use progress_track::progress_track;
 pub use recents_row::RecentsRow;
 pub use release_migration_popup::ReleaseMigrationPopup;
 pub use screenshot_viewer::{ScreenshotViewer, screenshot_context_menu};
+pub(crate) use scrollview::SCROLLBAR_GUTTER;
 pub use scrollview::{LazySection, PageWheelInput, PrimaryList, ScrollArea, ScrollAreaCtx};
 pub(crate) use scrollview::{corrected_scroll, normalize_wheel_delta};
 pub use segmented_control::{Segment, SegmentedControl};

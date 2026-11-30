@@ -25,13 +25,12 @@ const CONTROL_GAP: f32 = 8.;
 const GROUP_GAP: f32 = 12.;
 const SEARCH_MIN_W: f32 = 160.;
 const SEARCH_MAX_W: f32 = 280.;
-const TARGET_CHIP_H: f32 = 28.;
 const PICKER_W: f32 = 132.;
-/// The provider switch with its names, before it has been measured
-const PROVIDER_LABELS_W: f32 = 240.;
-/// The provider switch as icons only, before it has been measured. Deliberately generous: a low
-/// guess would let the line overflow and the controls overlap
-const PROVIDER_ICONS_W: f32 = 124.;
+const PROVIDER_SEGMENT_W: f32 = 28.;
+const PROVIDER_ICON_SIZE: f32 = 14.;
+const PROVIDER_LABEL_GAP: f32 = 6.;
+const PROVIDER_LABEL_PADDING: f32 = 20.;
+const PROVIDER_TRACK_CHROME: f32 = 8.;
 /// Breathing room kept on a single toolbar line, so measuring noise never makes it overlap
 const ONE_LINE_SLACK: f32 = 8.;
 /// A rail row's text inset
@@ -51,55 +50,43 @@ struct ToolbarFit {
     provider_labels: bool,
 }
 
-/// Keep everything on one line for as long as possible: first the search shrinks to its minimum,
-/// then the provider switch drops its names for icons, and only then do the pickers move to a
-/// second line. `controls_w` is the pickers' group with the provider names showing.
-fn toolbar_fit(available: f32, chips_w: f32, controls_w: f32, icon_controls_w: f32) -> ToolbarFit {
-    let chips = if chips_w > 0. {
-        chips_w + GROUP_GAP
+/// Reserve a slot for every picker, including Modrinth's side picker when CurseForge is active.
+fn toolbar_fit(
+    available: f32,
+    has_override: bool,
+    picker_count: usize,
+    label_width: f32,
+) -> ToolbarFit {
+    let chips = if has_override { 108. + GROUP_GAP } else { 0. };
+    let reserved = chips
+        + picker_count as f32 * (PICKER_W + CONTROL_GAP)
+        + PROVIDER_TRACK_CHROME
+        + GROUP_GAP
+        + ONE_LINE_SLACK;
+    let labelled_segment_w = provider_label_segment_width(label_width);
+    let provider_labels =
+        label_width > 0. && available >= SEARCH_MIN_W + reserved + 2. * labelled_segment_w;
+    let segment_w = if provider_labels {
+        labelled_segment_w
     } else {
-        0.
+        PROVIDER_SEGMENT_W
     };
-    let one_line = SEARCH_MIN_W + chips + GROUP_GAP + controls_w + ONE_LINE_SLACK;
-    let one_line_icons = SEARCH_MIN_W + chips + GROUP_GAP + icon_controls_w + ONE_LINE_SLACK;
-    if available >= one_line {
-        ToolbarFit {
-            stacked: false,
-            search_w: (available - (one_line - SEARCH_MIN_W)).clamp(SEARCH_MIN_W, SEARCH_MAX_W),
-            provider_labels: true,
-        }
-    } else if available >= one_line_icons {
-        ToolbarFit {
-            stacked: false,
-            search_w: (available - (one_line_icons - SEARCH_MIN_W))
-                .clamp(SEARCH_MIN_W, SEARCH_MAX_W),
-            provider_labels: false,
-        }
+    let together = reserved + 2. * segment_w;
+    let stacked = available < SEARCH_MIN_W + together;
+    let search_w = if stacked {
+        available - chips
     } else {
-        ToolbarFit {
-            stacked: true,
-            search_w: (available - chips).clamp(0., SEARCH_MAX_W),
-            provider_labels: available >= controls_w,
-        }
+        available - together
+    };
+    ToolbarFit {
+        stacked,
+        search_w: search_w.clamp(0., SEARCH_MAX_W),
+        provider_labels,
     }
 }
 
-/// The pickers' group with the provider names: as last measured with them, or an estimate
-fn labelled_controls_w(measured: f32, pickers: usize) -> f32 {
-    if measured > 0. {
-        measured
-    } else {
-        PROVIDER_LABELS_W + pickers as f32 * (PICKER_W + CONTROL_GAP)
-    }
-}
-
-/// The pickers' group with the provider switch as icons: as last measured that way, or an estimate
-fn icon_controls_w(measured: f32, pickers: usize) -> f32 {
-    if measured > 0. {
-        measured
-    } else {
-        PROVIDER_ICONS_W + pickers as f32 * (PICKER_W + CONTROL_GAP)
-    }
+fn provider_label_segment_width(label_width: f32) -> f32 {
+    (label_width + PROVIDER_ICON_SIZE + PROVIDER_LABEL_GAP + PROVIDER_LABEL_PADDING).ceil()
 }
 
 /// Whether the result count fits beside a pager of `window` pages centered in `width`
@@ -121,7 +108,6 @@ fn track_width(mut state: State<f32>) -> impl FnMut(Event<SizedEventData>) {
 pub(super) struct InstanceBrowse {
     pub cluster_id: i64,
     pub package_type: String,
-    pub target: Option<(&'static str, String)>,
     pub override_button: Option<OverrideButton>,
     pub provider: State<ProviderId>,
     pub curseforge_blocked: bool,
@@ -145,6 +131,7 @@ pub(super) struct InstanceBrowse {
     pub on_retry: EventHandler<()>,
     /// Changes with every effective search, so any change scrolls back to the top
     pub scroll_key: u64,
+    pub results_slide: f32,
     pub total: usize,
     pub page: State<usize>,
     pub pages: Option<usize>,
@@ -159,9 +146,6 @@ impl InstanceBrowse {
 
         let pane_width = use_state(|| 0f32);
         let toolbar_width = use_state(|| 0f32);
-        let chips_width = use_state(|| 0f32);
-        let controls_width = use_state(|| 0f32);
-        let icon_controls_width = use_state(|| 0f32);
 
         let width = *pane_width.read();
         let compact = width > 0. && width < COMPACT_W;
@@ -253,7 +237,6 @@ impl InstanceBrowse {
                     "oneclient.browser.index.search_type",
                     &[&type_title(&self.package_type).to_lowercase()],
                 ),
-                target: self.target,
                 override_button: self.override_button,
                 provider: self.provider,
                 curseforge_blocked: self.curseforge_blocked,
@@ -264,9 +247,6 @@ impl InstanceBrowse {
                 side_slot: self.side_slot,
             },
             toolbar_width,
-            chips_width,
-            controls_width,
-            icon_controls_width,
         );
 
         rect()
@@ -296,7 +276,13 @@ impl InstanceBrowse {
                         rect()
                             .width(Size::fill())
                             .height(Size::flex(1.))
-                            .child(results),
+                            .overflow(Overflow::Clip)
+                            .child(crate::ui::entrance_motion_layer(
+                                0.,
+                                self.results_slide,
+                                1.,
+                                results,
+                            )),
                     )
                     .maybe_child(pager),
             )
@@ -306,7 +292,6 @@ impl InstanceBrowse {
 
 struct Toolbar {
     placeholder: String,
-    target: Option<(&'static str, String)>,
     override_button: Option<OverrideButton>,
     provider: State<ProviderId>,
     curseforge_blocked: bool,
@@ -317,24 +302,18 @@ struct Toolbar {
     side_slot: bool,
 }
 
-fn toolbar(
-    parts: Toolbar,
-    width: State<f32>,
-    chips_width: State<f32>,
-    controls_width: State<f32>,
-    icon_controls_width: State<f32>,
-) -> Element {
-    let has_chips = parts.target.is_some() || parts.override_button.is_some();
-    let pickers =
-        usize::from(parts.loader.is_some()) + usize::from(parts.side.is_some() || parts.side_slot);
-    let mut fit = toolbar_fit(
+fn toolbar(parts: Toolbar, width: State<f32>) -> Element {
+    let pickers = usize::from(parts.loader.is_some())
+        + usize::from(parts.side.is_some() || parts.side_slot)
+        + 1;
+    let provider_label_width = use_state(|| 0.);
+    let label_width = *provider_label_width.read();
+    let fit = toolbar_fit(
         *width.read(),
-        *chips_width.read(),
-        labelled_controls_w(*controls_width.read(), pickers),
-        icon_controls_w(*icon_controls_width.read(), pickers),
+        parts.override_button.is_some(),
+        pickers,
+        label_width,
     );
-    // Until the chips report their natural width they get the search's line to themselves
-    fit.stacked |= has_chips && *chips_width.read() == 0.;
 
     let search = TextInput::new(parts.query)
         .search()
@@ -348,33 +327,17 @@ fn toolbar(
                 .color(colors::fg_secondary())
                 .into_element(),
         );
-    let chips = has_chips.then(|| {
-        rect()
-            .horizontal()
-            .height(Size::px(CONTROL_H))
-            .cross_align(Alignment::Center)
-            .spacing(CONTROL_GAP)
-            .on_sized(track_width(chips_width))
-            .maybe_child(
-                parts
-                    .target
-                    .map(|(verb, name)| target_chip(verb, &name).into_element()),
-            )
-            .maybe_child(parts.override_button)
-            .into_element()
-    });
-
     let curseforge_blocked = parts.curseforge_blocked;
-    let labels = fit.provider_labels;
     let providers = SegmentedControl::new(parts.provider)
         .no_tint()
         .static_indicator()
-        .height(CONTROL_H);
-    let providers = if labels {
-        providers
-    } else {
-        providers.equal_width(CONTROL_H)
-    };
+        .height(28.)
+        .icon_size(PROVIDER_ICON_SIZE)
+        .equal_width(if fit.provider_labels {
+            provider_label_segment_width(label_width)
+        } else {
+            PROVIDER_SEGMENT_W
+        });
     let providers = providers.segments(ProviderId::REMOTE_PROVIDERS.iter().map(move |provider| {
         let mut segment = Segment::new(*provider)
             .icon(IconType::from(*provider))
@@ -384,7 +347,7 @@ fn toolbar(
                 .disabled(true)
                 .tooltip(t("oneclient.browser.index.curseforge_blocked"));
         }
-        if labels {
+        if fit.provider_labels {
             segment.label(provider.to_string())
         } else {
             segment
@@ -395,19 +358,6 @@ fn toolbar(
         .height(Size::px(CONTROL_H))
         .cross_align(Alignment::Center)
         .spacing(CONTROL_GAP)
-        // Only a measurement with the names showing says how much room the names need
-        .on_sized(move |event: Event<SizedEventData>| {
-            let next = event.data().area.width();
-            // each form of the switch keeps its own measurement
-            let mut target = if labels {
-                controls_width
-            } else {
-                icon_controls_width
-            };
-            if (*target.peek() - next).abs() > 0.5 {
-                target.set(next);
-            }
-        })
         // The side picker leads the group, so on a provider without it the reserved room reads as
         // part of the gap before the controls instead of a hole between them
         .maybe_child(match parts.side {
@@ -438,7 +388,6 @@ fn toolbar(
             height: CONTROL_H,
         });
 
-    // No flex here: a squeezed group would report less than it needs and never restack
     let line = || {
         rect()
             .horizontal()
@@ -452,7 +401,7 @@ fn toolbar(
         .cross_align(Alignment::Center)
         .spacing(GROUP_GAP)
         .child(search)
-        .maybe_child(chips);
+        .maybe_child(parts.override_button);
     let inner = if fit.stacked {
         rect()
             .vertical()
@@ -473,39 +422,26 @@ fn toolbar(
         .vertical()
         .width(Size::fill())
         .on_sized(track_width(width))
+        .child(
+            rect()
+                .vertical()
+                .position(Position::new_absolute().left(0.).top(0.))
+                .opacity(0.)
+                .interactive(false)
+                .a11y_builder(|node| node.set_hidden())
+                .on_sized(track_width(provider_label_width))
+                .children(ProviderId::REMOTE_PROVIDERS.iter().map(|provider| {
+                    label()
+                        .text(provider.to_string())
+                        .font_size(text_size(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .max_lines(1)
+                })),
+        )
         .child(inner)
         .into_element()
 }
 
-/// Where installs go; the content pages' scope chip carries the same kind of fact
-fn target_chip(verb: &'static str, name: &str) -> impl IntoElement {
-    rect()
-        .horizontal()
-        .height(Size::px(TARGET_CHIP_H))
-        .max_width(Size::px(240.))
-        .padding(Gaps::new_symmetric(0., 10.))
-        .cross_align(Alignment::Center)
-        .spacing(6.)
-        .corner_radius(rounded(999.))
-        .background(colors::component_bg())
-        .border(border_all_color(1., colors::component_border()))
-        .child(
-            Icon::new(IconType::Download01)
-                .size(14.)
-                .color(colors::fg_secondary()),
-        )
-        .child(
-            label()
-                .text(format!("{verb} {name}"))
-                .font_size(text_size(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .color(colors::fg_primary()),
-        )
-}
-
-/// No results: the content pages' empty surface, its message about 30% down
 fn empty_panel() -> Element {
     result_surface(
         rect()
@@ -600,37 +536,34 @@ impl Component for CategoryRail {
             .into_element()
         });
 
-        let list = rect()
-            .vertical()
-            .width(Size::fill())
-            .spacing(self.row_gap)
-            .child(all)
-            .children(rows);
         let scroll = ScrollArea::new()
             .width(Size::fill())
             .height(Size::flex(1.))
-            .padding(Gaps::new(0., self.gap, 0., 0.));
-        // Glass dialogs have no solid surface to fade into
-        let scroll = if colors::active_theme().liquid_glass {
-            scroll
-        } else {
-            scroll
-                .bottom_fade(colors::page_elevated())
-                .bottom_fade_height(crate::view::app::settings::SCROLL_FADE_HEIGHT)
-        };
+            .auto_hide_scrollbar()
+            // Provider category counts differ. Reserve the same track even when the list fits.
+            .padding(Gaps::new(
+                0.,
+                super::sidebar::CATEGORY_SCROLLBAR_GUTTER + 4.,
+                4.,
+                0.,
+            ))
+            .spacing(self.row_gap)
+            .child(all)
+            .append_children(rows);
 
         rect()
             .vertical()
             .content(Content::Flex)
             .width(Size::px(self.width + self.gap))
             .height(Size::fill())
-            .spacing(GROUP_GAP)
+            .padding(Gaps::new(0., self.gap, 0., 0.))
+            .spacing(CONTROL_GAP)
             .child(
                 // As tall as the toolbar, so the heading sits on the search's centre line
                 rect()
                     .width(Size::fill())
                     .height(Size::px(CONTROL_H))
-                    .padding(Gaps::new(0., self.gap, 0., RAIL_INSET))
+                    .padding(Gaps::new(0., 0., 0., RAIL_INSET))
                     .main_align(Alignment::Center)
                     .child(
                         label()
@@ -640,7 +573,7 @@ impl Component for CategoryRail {
                             .color(ClusterShell::workspace_rail_ink()),
                     ),
             )
-            .child(scroll.children([list.into_element()]))
+            .child(scroll)
     }
 }
 
@@ -723,47 +656,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_toolbar_keeps_one_line_while_every_control_fits() {
-        // search 160, chips 260 and a 520 pickers group
-        let one_line = SEARCH_MIN_W + 260. + GROUP_GAP + GROUP_GAP + 520. + ONE_LINE_SLACK;
-        let fit = toolbar_fit(one_line, 260., 520., 400.);
-        assert!(!fit.stacked && fit.provider_labels);
-        assert_eq!(fit.search_w, SEARCH_MIN_W);
-        // Extra room widens the search up to the content pages' maximum
-        assert_eq!(toolbar_fit(one_line + 60., 260., 520., 400.).search_w, 220.);
-        assert_eq!(
-            toolbar_fit(one_line + 400., 260., 520., 400.).search_w,
-            SEARCH_MAX_W
-        );
-    }
+    fn the_toolbar_stacks_before_search_and_filters_overlap() {
+        let compact = toolbar_fit(460., true, 2, 75.);
+        assert!(compact.stacked && !compact.provider_labels);
+        assert_eq!(compact.search_w, SEARCH_MAX_W);
 
-    #[test]
-    fn the_provider_names_go_before_the_toolbar_wraps() {
-        // 972 is one line with names; with a 400 icon group 852 still fits on one line
-        let fit = toolbar_fit(900., 260., 520., 400.);
-        assert!(!fit.stacked && !fit.provider_labels);
-        assert_eq!(fit.search_w, SEARCH_MIN_W + 48.);
-        let fit = toolbar_fit(852., 260., 520., 400.);
-        assert!(!fit.stacked && !fit.provider_labels);
-        assert_eq!(fit.search_w, SEARCH_MIN_W);
-    }
+        let medium = toolbar_fit(700., true, 2, 75.);
+        assert!(!medium.stacked && !medium.provider_labels);
 
-    #[test]
-    fn a_narrow_toolbar_stacks_and_drops_the_provider_names_last() {
-        let fit = toolbar_fit(780., 260., 520., 400.);
-        assert!(fit.stacked && fit.provider_labels);
-        assert_eq!(fit.search_w, SEARCH_MAX_W);
-        // A pane narrower than the 800x600 one: the search takes what the chips leave and the
-        // switch shows icons
-        let fit = toolbar_fit(508., 260., 520., 400.);
-        assert!(fit.stacked && !fit.provider_labels);
-        assert_eq!(fit.search_w, 236.);
-    }
+        let wide = toolbar_fit(1000., true, 2, 75.);
+        assert!(!wide.stacked && wide.provider_labels);
+        assert_eq!(wide.search_w, SEARCH_MAX_W);
 
-    #[test]
-    fn the_pickers_are_estimated_until_measured_with_names() {
-        assert_eq!(labelled_controls_w(0., 2), PROVIDER_LABELS_W + 280.);
-        assert_eq!(labelled_controls_w(498., 2), 498.);
+        // Another picker needs room too, even on the provider that doesn't expose it.
+        assert!(!toolbar_fit(900., true, 3, 75.).provider_labels);
     }
 
     #[test]
@@ -792,7 +698,6 @@ mod toolbar_tests {
             let side = use_state(|| None::<SearchSide>);
             let parts = Toolbar {
                 placeholder: "Search mods".into(),
-                target: None,
                 override_button: None,
                 provider,
                 curseforge_blocked: false,
@@ -802,15 +707,9 @@ mod toolbar_tests {
                 side: (provider() == ProviderId::Modrinth).then_some(side),
                 side_slot: true,
             };
-            toolbar(
-                parts,
-                use_state(|| 0.),
-                use_state(|| 0.),
-                use_state(|| 0.),
-                use_state(|| 0.),
-            )
+            toolbar(parts, use_state(|| 0.))
         }
-        for width in [1400., 700.] {
+        for (width, labelled) in [(1000., true), (580., false), (480., false)] {
             let (mut runner, provider) = TestingRunner::new(
                 app,
                 (width, 300.).into(),
@@ -820,15 +719,34 @@ mod toolbar_tests {
             let area = |runner: &TestingRunner, text: &str| {
                 runner
                     .find(|node, element| {
-                        Label::try_downcast(element)
-                            .filter(|label| label.text.as_ref() == text)
-                            .map(|_| node.layout().area)
+                        let label_matches = Label::try_downcast(element)
+                            .is_some_and(|label| label.text.as_ref() == text);
+                        let mut access = element.accessibility().builder.clone();
+                        element.finish_accessibility(&mut access);
+                        (access.label() == Some(text)
+                            || (label_matches
+                                && (text != "CurseForge"
+                                    || node.layout().area.min_x() > SEARCH_MIN_W)))
+                            .then(|| node.layout().area)
                     })
                     .unwrap_or_else(|| panic!("no {text} at {width}"))
             };
             runner.poll_n(Duration::ZERO, 8);
             let names = ["CurseForge", "Relevance"];
             let before = names.map(|name| area(&runner, name));
+            let side = area(&runner, "Any side");
+            assert!(side.max_x() <= before[0].min_x());
+            assert!(before[1].max_x() <= width);
+            let visible_label = |runner: &TestingRunner| {
+                runner
+                    .find_many(|_, element| {
+                        Label::try_downcast(element)
+                            .filter(|label| label.text.as_ref() == "CurseForge")
+                            .map(|_| ())
+                    })
+                    .len()
+            };
+            assert_eq!(visible_label(&runner), if labelled { 2 } else { 1 });
             let target = before[0].center();
             runner.click_cursor((f64::from(target.x), f64::from(target.y)));
             runner.poll_n(Duration::ZERO, 8);
@@ -840,5 +758,50 @@ mod toolbar_tests {
                 assert_eq!(a.min_y(), b.min_y());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod category_tests {
+    use super::*;
+    use freya_testing::TestingRunner;
+    use std::time::Duration;
+
+    #[test]
+    fn all_keeps_its_width_when_the_provider_adds_or_removes_a_scrollbar() {
+        fn app() -> impl IntoElement {
+            let count = use_consume::<State<usize>>();
+            CategoryRail {
+                categories: (0..count()).map(|i| format!("Category {i}")).collect(),
+                selected: use_state(Vec::new),
+                width: 196.,
+                gap: 16.,
+                row_height: 32.,
+                row_gap: 2.,
+            }
+        }
+        let (mut runner, mut count) = TestingRunner::new(
+            app,
+            (800., 240.).into(),
+            |runner| runner.provide_root_context(|| State::create(2usize)),
+            1.,
+        );
+        let all_width = |runner: &TestingRunner| {
+            runner
+                .find(|node, element| {
+                    let mut access = element.accessibility().builder.clone();
+                    element.finish_accessibility(&mut access);
+                    (access.label() == Some("All")).then(|| node.layout().area.width())
+                })
+                .unwrap()
+        };
+        runner.poll_n(Duration::ZERO, 8);
+        let before = all_width(&runner);
+        runner.run_in(|| count.set(30));
+        runner.poll_n(Duration::ZERO, 8);
+        assert_eq!(all_width(&runner), before);
+        runner.run_in(|| count.set(2));
+        runner.poll_n(Duration::ZERO, 8);
+        assert_eq!(all_width(&runner), before);
     }
 }

@@ -247,47 +247,57 @@ impl Component for LogViewer {
             .overflow(Overflow::Clip)
             .background(colors::page_elevated())
             .corner_radius(rounded(12.))
+            .border(
+                crate::ui::border_all_color(1., colors::component_border())
+                    .alignment(BorderAlignment::Inner),
+            )
             .maybe_child(
                 (!self.title.is_empty() || self.actions.is_some())
                     .then(|| toolbar(self.title.clone(), self.actions.clone())),
             )
             .maybe_child(self.header.clone())
             .child(
-                ScrollArea::new()
-                    .scroll_controller(scroll)
-                    .horizontal(content_w)
-                    .stick_bottom(stick_bottom)
-                    .on_user_scroll(move |_| {
-                        if streaming {
-                            auto_scroll.set_if_modified(false);
-                        }
-                    })
-                    .on_overscroll_bottom(move |_| {
-                        if streaming {
-                            auto_scroll.set_if_modified(true);
-                        }
-                    })
-                    .content(move |ctx: ScrollAreaCtx| {
-                        scroll_body(BodyArgs {
-                            ctx,
-                            scroll,
-                            lines: lines.clone(),
-                            content_h,
-                            content_w,
-                            num_col_w,
-                            count,
-                            sel_anchor,
-                            sel_focus,
-                            selecting,
-                            numbers: numbers.clone(),
-                            on_jump: on_jump.clone(),
-                            jump_to,
-                            auto_scroll,
-                            flash_line,
-                            flash_anim,
-                            flash,
-                        })
-                    }),
+                rect()
+                    .width(Size::fill())
+                    .height(Size::flex(1.))
+                    .background(colors::page())
+                    .child(
+                        ScrollArea::new()
+                            .scroll_controller(scroll)
+                            .horizontal(content_w)
+                            .stick_bottom(stick_bottom)
+                            .on_user_scroll(move |_| {
+                                if streaming {
+                                    auto_scroll.set_if_modified(false);
+                                }
+                            })
+                            .on_overscroll_bottom(move |_| {
+                                if streaming {
+                                    auto_scroll.set_if_modified(true);
+                                }
+                            })
+                            .content(move |ctx: ScrollAreaCtx| {
+                                scroll_body(BodyArgs {
+                                    ctx,
+                                    scroll,
+                                    lines: lines.clone(),
+                                    content_h,
+                                    content_w,
+                                    num_col_w,
+                                    count,
+                                    sel_anchor,
+                                    sel_focus,
+                                    selecting,
+                                    numbers: numbers.clone(),
+                                    on_jump: on_jump.clone(),
+                                    jump_to,
+                                    auto_scroll,
+                                    flash_line,
+                                    flash_anim,
+                                    flash,
+                                })
+                            }),
+                    ),
             )
             .maybe_child(streaming.then(|| AutoScrollFab { auto_scroll }.into_element()))
     }
@@ -350,7 +360,11 @@ impl Component for AutoScrollFab {
             .position(Position::new_absolute().bottom(16.).right(22.))
             // Above the ScrollArea thumbs (Layer 999) so it paints and takes pointer events on top
             .layer(Layer::Relative(1000))
-            .child(if on { button.primary() } else { button.secondary() })
+            .child(if on {
+                button.primary()
+            } else {
+                button.secondary()
+            })
     }
 }
 

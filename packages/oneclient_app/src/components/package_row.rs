@@ -1363,7 +1363,15 @@ impl Component for PackageTitle {
                 })
                 .collect()
         };
-        let (title_budget, visible) = title_badge_budget(info_width(), title_width(), &widths);
+        let available_width = info_width();
+        let (title_budget, visible) = title_badge_budget(available_width, title_width(), &widths);
+        // Let the first layout pass size the title inside its column. Badge measurements
+        // arrive after that pass, and a zero-width budget would flash an empty title.
+        let title_max_width = if available_width > 0. {
+            Size::px(title_budget)
+        } else {
+            Size::fill()
+        };
         let hidden = badges
             .iter()
             .zip(&visible)
@@ -1416,7 +1424,7 @@ impl Component for PackageTitle {
             .child(measurement)
             .child(
                 rect()
-                    .max_width(Size::px(title_budget))
+                    .max_width(title_max_width)
                     .child(row_title_label(item.name.clone(), colors::fg_primary())),
             )
             .children(badges.into_iter().zip(visible).enumerate().filter_map(

@@ -1,4 +1,4 @@
-use freya::prelude::*;
+use freya::{animation::*, prelude::*};
 
 use crate::components::{Icon, IconType, ScrollArea, TooltipPlacement, use_tooltip_anchor};
 use crate::hooks::use_overlay_claim_when;
@@ -118,6 +118,23 @@ impl Component for Dropdown {
             open.set(false);
         }
 
+        let intro = use_animation(|_| {
+            AnimNum::new(0., 1.)
+                .time(180)
+                .ease(Ease::Out)
+                .function(Function::Cubic)
+        });
+        use_side_effect_with_deps(&is_open, move |&open| {
+            if open {
+                intro.run(AnimDirection::Forward);
+            }
+        });
+        let slide = if super::overlay_popup::popup_animations_enabled() {
+            -6. * (1. - intro.read().value())
+        } else {
+            0.
+        };
+
         if !is_open && list_area().is_some() {
             let _ = list_area.take();
         }
@@ -140,19 +157,15 @@ impl Component for Dropdown {
         let list_h =
             visible as f32 * OPTION_HEIGHT + visible.saturating_sub(1) as f32 * OPTION_SPACING;
 
-        let offset_y = match (button_area(), list_area()) {
-            (Some(button), Some(list)) => {
-                let root_height = window_logical_size().height;
-                let space_below = root_height - button.max_y();
-                let space_above = button.min_y();
-                if list.height() > space_below && list.height() <= space_above {
-                    -(button.height() + list.height() + 8.)
-                } else {
-                    0.
-                }
+        let menu_height = list_h + 8.;
+        let top = button_area().map_or(4., |button| {
+            let space_below = window_logical_size().height - button.max_y();
+            if menu_height + 4. > space_below && menu_height + 4. <= button.min_y() {
+                -(button.height() + menu_height + 4.)
+            } else {
+                4.
             }
-            _ => 0.,
-        };
+        });
 
         let list_width = button_area()
             .map(|b| Size::px(b.width()))
@@ -160,10 +173,8 @@ impl Component for Dropdown {
 
         let on_global_pointer_up = move |e: Event<PointerEventData>| {
             let loc = e.global_location();
-            let inside = list_area().is_some_and(|area| {
-                area.translate((0., offset_y).into())
-                    .contains((loc.x as f32, loc.y as f32).into())
-            });
+            let inside =
+                list_area().is_some_and(|area| area.contains((loc.x as f32, loc.y as f32).into()));
             if !(multi && inside) {
                 open.set_if_modified(false);
             }
@@ -233,8 +244,7 @@ impl Component for Dropdown {
                     rect()
                         .layer(Layer::Overlay)
                         .width(list_width)
-                        .margin(Gaps::new(4., 0., 0., 0.))
-                        .offset_y(offset_y)
+                        .position(Position::new_absolute().top(top + slide).left(0.))
                         .content(Content::Fit)
                         .on_sized(move |e: Event<SizedEventData>| {
                             list_area.set_if_modified(Some(e.area));

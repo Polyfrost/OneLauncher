@@ -951,12 +951,13 @@ fn seconds_until(until: Option<chrono::DateTime<chrono::FixedOffset>>) -> i64 {
 
 fn format_cooldown(seconds: i64) -> String {
     let (hours, minutes) = (seconds / 3600, seconds % 3600 / 60);
+    let min = t("oneclient.ui.duration.minutes");
     if hours > 0 {
-        format!("{hours}h {minutes}m")
+        format!("{hours}{} {minutes}{min}", t("oneclient.ui.duration.hours"))
     } else if minutes > 0 {
-        format!("{minutes}m")
+        format!("{minutes}{min}")
     } else {
-        format!("{seconds}s")
+        format!("{seconds}{}", t("oneclient.ui.duration.seconds"))
     }
 }
 

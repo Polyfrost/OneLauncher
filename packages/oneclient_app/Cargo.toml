@@ -137,6 +137,8 @@ digest-algorithm = "sha256"
 timestamp-url = "https://timestamp.digicert.com"
 
 [package.metadata.packager.nsis]
+# Without one the installer ships the stock NSIS icon (upstream never set one).
+installer-icon = "icons/icon.ico"
 preinstall-section = """
 Section "-OneClientWaitForExit"
   ; The updater starts this installer unattended and then quits. The packager's own

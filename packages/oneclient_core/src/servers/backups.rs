@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Local};
+use tokio::io::AsyncReadExt;
 
 use super::properties::Properties;
 use super::store::BACKUPS_DIR;
@@ -126,10 +127,7 @@ async fn backup_keeping(
     intact: impl Fn() -> bool,
 ) -> LauncherResult<PathBuf> {
     let folders = world_folders(dir).await?;
-    if !tokio::fs::try_exists(dir.join(&folders[0]))
-        .await
-        .unwrap_or(false)
-    {
+    if !any_exists(dir, &folders).await? {
         return Err(LauncherError::Server(
             "there is no world to back up yet".into(),
         ));
@@ -175,6 +173,15 @@ async fn backup_keeping(
         let _ = tokio::fs::remove_file(old.path).await;
     }
     Ok(target)
+}
+
+async fn any_exists(dir: &Path, folders: &[String]) -> std::io::Result<bool> {
+    for folder in folders {
+        if tokio::fs::try_exists(dir.join(folder)).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn drop_unfinished(backups: &Path) {
@@ -223,6 +230,9 @@ async fn reserve_target(
     }
 }
 
+const WHOLE_FILE_LIMIT: u64 = 16 * 1024 * 1024;
+const STREAM_CHUNK: usize = 256 * 1024;
+
 async fn write_zip(dir: &Path, files: Vec<PathBuf>, file: tokio::fs::File) -> LauncherResult<()> {
     let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
     for path in files {
@@ -230,16 +240,20 @@ async fn write_zip(dir: &Path, files: Vec<PathBuf>, file: tokio::fs::File) -> La
         if path.file_name().is_some_and(|n| n == "session.lock") {
             continue;
         }
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(LauncherError::Server(format!(
-                    "could not read {}: {err}",
-                    path.display()
-                )));
-            }
+        let unreadable = |err: std::io::Error| {
+            LauncherError::Server(format!("could not read {}: {err}", path.display()))
         };
+        let mut source = match tokio::fs::File::open(&path).await {
+            Ok(source) => source,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(unreadable(err)),
+        };
+        let mut bytes = Vec::new();
+        (&mut source)
+            .take(WHOLE_FILE_LIMIT)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(unreadable)?;
         let relative = path
             .strip_prefix(dir)
             .unwrap_or(&path)
@@ -247,8 +261,25 @@ async fn write_zip(dir: &Path, files: Vec<PathBuf>, file: tokio::fs::File) -> La
             .replace('\\', "/");
         let builder =
             async_zip::ZipEntryBuilder::new(relative.into(), async_zip::Compression::Deflate);
-        writer
-            .write_entry_whole(builder, &bytes)
+        if (bytes.len() as u64) < WHOLE_FILE_LIMIT {
+            writer
+                .write_entry_whole(builder, &bytes)
+                .await
+                .map_err(|e| LauncherError::Server(e.to_string()))?;
+            continue;
+        }
+        let mut entry = writer
+            .write_entry_stream(builder)
+            .await
+            .map_err(|e| LauncherError::Server(e.to_string()))?;
+        let mut filled = bytes.len();
+        while filled > 0 {
+            futures_lite::AsyncWriteExt::write_all(&mut entry, &bytes[..filled]).await?;
+            bytes.resize(STREAM_CHUNK, 0);
+            filled = source.read(&mut bytes).await.map_err(unreadable)?;
+        }
+        entry
+            .close()
             .await
             .map_err(|e| LauncherError::Server(e.to_string()))?;
     }
@@ -281,37 +312,54 @@ pub async fn restore_backup(dir: &Path, backup: &Path, keep: u32) -> LauncherRes
     let _ = tokio::fs::remove_dir_all(&staging).await;
     let result = async {
         polyio::extract_zip(backup, &staging).await?;
-        let current = dir.join(&world_folders(dir).await?[0]);
-        if tokio::fs::try_exists(&current).await? {
+        let base = backup_base(worlds_in(&staging).await?, &world_name(dir).await)?;
+        if any_exists(dir, &world_folders(dir).await?).await? {
             backup_keeping(dir, keep, Some(backup), || true).await?;
         }
-        swap_in_backup(dir, &staging).await
+        swap_in_backup(dir, &staging, &base).await
     }
     .await;
     let _ = tokio::fs::remove_dir_all(&staging).await;
     result
 }
 
-fn backup_base(mut folders: Vec<String>) -> Option<String> {
-    folders.sort();
-    folders
-        .iter()
-        .find(|n| !n.ends_with("_nether") && !n.ends_with("_the_end"))
-        .or(folders.first())
-        .cloned()
-}
-
-async fn swap_in_backup(dir: &Path, staging: &Path) -> LauncherResult<()> {
+async fn worlds_in(staging: &Path) -> std::io::Result<Vec<String>> {
     let mut found = Vec::new();
     let mut entries = tokio::fs::read_dir(staging).await?;
     while let Some(entry) = entries.next_entry().await? {
-        if entry.file_type().await?.is_dir() {
+        let is_world = ["level.dat", "level.dat_old"]
+            .iter()
+            .any(|file| entry.path().join(file).is_file());
+        if is_world {
             found.push(entry.file_name().to_string_lossy().to_string());
         }
     }
-    let base = backup_base(found)
-        .ok_or_else(|| LauncherError::Server("the backup has no world folder in it".into()))?;
+    Ok(found)
+}
 
+fn backup_base(worlds: Vec<String>, current: &str) -> LauncherResult<String> {
+    let ours = DIMENSION_SUFFIXES
+        .iter()
+        .any(|suffix| worlds.contains(&format!("{current}{suffix}")));
+    if ours {
+        return Ok(current.to_string());
+    }
+    let mut mains = worlds
+        .into_iter()
+        .filter(|n| !n.ends_with("_nether") && !n.ends_with("_the_end"));
+    match (mains.next(), mains.next()) {
+        (Some(base), None) => Ok(base),
+        (None, _) => Err(LauncherError::Server(
+            "the backup has no world folder with a level.dat in it".into(),
+        )),
+        (Some(_), Some(_)) => Err(LauncherError::Server(
+            "the backup has several worlds in it and none is named like this server's world".into(),
+        )),
+    }
+}
+
+async fn swap_in_backup(dir: &Path, staging: &Path, base: &str) -> LauncherResult<()> {
+    let whole = tokio::fs::try_exists(staging.join(base)).await?;
     let mut moves = Vec::new();
     for (suffix, target) in DIMENSION_SUFFIXES.iter().zip(world_folders(dir).await?) {
         let from = staging.join(format!("{base}{suffix}"));
@@ -319,6 +367,9 @@ async fn swap_in_backup(dir: &Path, staging: &Path) -> LauncherResult<()> {
             .await
             .unwrap_or(false)
             .then_some(from);
+        if from.is_none() && !whole {
+            continue;
+        }
         moves.push((from, dir.join(&target), dir.join(format!(".{target}-replaced"))));
     }
 
@@ -513,11 +564,83 @@ mod tests {
     #[test]
     fn restore_finds_the_overworld_beside_paper_dimensions() {
         let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let base = |n: &[&str]| backup_base(names(n), "world").ok();
         assert_eq!(
-            backup_base(names(&["world_the_end", "world_nether", "world"])).as_deref(),
+            base(&["world_the_end", "world_nether", "world"]).as_deref(),
             Some("world")
         );
-        assert_eq!(backup_base(names(&["old"])).as_deref(), Some("old"));
-        assert_eq!(backup_base(Vec::new()), None);
+        assert_eq!(base(&["old_nether", "old"]).as_deref(), Some("old"));
+        assert_eq!(base(&["old", "other", "world"]).as_deref(), Some("world"));
+        assert_eq!(base(&["world_nether"]).as_deref(), Some("world"));
+        assert_eq!(base(&["old", "other"]), None);
+        assert_eq!(base(&["old_nether"]), None);
+        assert_eq!(base(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn restore_only_touches_worlds_the_zip_really_holds() {
+        let tmp = polyio::tempdir().await.expect("dir");
+        let dir = tmp.dir_path();
+        let pack = async |name: &str, files: &[&str]| {
+            let root = dir.join(name);
+            for file in files {
+                let path = root.join(file);
+                tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+                tokio::fs::write(&path, b"zip").await.unwrap();
+            }
+            let mut found = Vec::new();
+            super::collect(&root, &mut found).unwrap();
+            let zip = dir.join(format!("{name}.zip"));
+            let out = tokio::fs::File::create(&zip).await.unwrap();
+            super::write_zip(&root, found, out).await.unwrap();
+            zip
+        };
+        let mixed = pack("mixed", &["config/a.txt", "world/level.dat"]).await;
+        let contents = pack("contents", &["level.dat", "region/r.0.0.mca"]).await;
+        let wrapped = pack("wrapped", &["outer/world/level.dat"]).await;
+        let nether = pack("nether", &["world_nether/level.dat"]).await;
+
+        let level = dir.join("world").join("level.dat");
+        let nether_level = dir.join("world_nether").join("level.dat");
+        tokio::fs::create_dir_all(dir.join("world")).await.unwrap();
+        tokio::fs::write(&level, b"mine").await.unwrap();
+        for bad in [&contents, &wrapped] {
+            assert!(restore_backup(dir, bad, 10).await.is_err());
+        }
+        assert!(list_backups(dir).await.is_empty());
+
+        restore_backup(dir, &nether, 10).await.unwrap();
+        assert_eq!(tokio::fs::read(&level).await.unwrap(), b"mine");
+        assert_eq!(tokio::fs::read(&nether_level).await.unwrap(), b"zip");
+
+        tokio::fs::remove_dir_all(dir.join("world")).await.unwrap();
+        let before = list_backups(dir).await.len();
+        restore_backup(dir, &mixed, 10).await.unwrap();
+        assert_eq!(tokio::fs::read(&level).await.unwrap(), b"zip");
+        assert!(!dir.join("world").join("a.txt").exists());
+        assert!(!nether_level.exists());
+        assert_eq!(list_backups(dir).await.len(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn big_files_are_streamed_and_restored_unchanged() {
+        let tmp = polyio::tempdir().await.expect("dir");
+        let dir = tmp.dir_path();
+        let world = dir.join("world");
+        tokio::fs::create_dir_all(&world).await.unwrap();
+        tokio::fs::write(world.join("level.dat"), b"level").await.unwrap();
+        let limit = super::WHOLE_FILE_LIMIT as usize;
+        let bytes = |len: usize| (0..len).map(|i| (i / 7 % 251) as u8).collect::<Vec<_>>();
+        let sizes = [0, limit - 1, limit, limit + super::STREAM_CHUNK + 5];
+        for len in sizes {
+            tokio::fs::write(world.join(len.to_string()), bytes(len)).await.unwrap();
+        }
+        let backup = create_backup(dir, 10).await.unwrap();
+        tokio::fs::remove_dir_all(&world).await.unwrap();
+        restore_backup(dir, &backup, 10).await.unwrap();
+        for len in sizes {
+            let restored = tokio::fs::read(world.join(len.to_string())).await.unwrap();
+            assert!(restored == bytes(len), "{len}");
+        }
     }
 }

@@ -44,6 +44,20 @@ pub struct ManualDownload {
     pub url: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallNotes {
+    pub manual: Vec<ManualDownload>,
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MigrationNotes {
+    pub disabled: Vec<String>,
+    pub unchecked: Vec<String>,
+    pub manual: Vec<ManualDownload>,
+    pub missing: Vec<String>,
+}
+
 const SOURCES_FILE: &str = "oneclient-mods.json";
 
 const DISABLED: &str = ".disabled";
@@ -687,7 +701,7 @@ pub async fn install_mod(
     project_id: &str,
     version_id: &str,
     updating: Option<&str>,
-) -> LauncherResult<Vec<ManualDownload>> {
+) -> LauncherResult<InstallNotes> {
     let ctx = state.services.content();
     let provider = state.services.packages.get(provider_id)?;
     let project = provider.get_project(project_id, &ctx).await?;
@@ -721,12 +735,7 @@ pub async fn install_mod(
     let sources = read_sources(&dir).await;
     let present = list_mods(&dir, folder).await;
     let stay_disabled = updating.is_some() && all_disabled(&present, |m| from_project(m, provider_id, &version.project_id));
-    let installed = present
-        .iter()
-        .filter_map(|m| m.source.clone())
-        .filter(|s| s.provider == provider_id)
-        .map(|s| s.project_id)
-        .collect();
+    let installed = enabled_projects(&present, provider_id);
     if !stay_disabled
         && !server.plugins()
         && client_only(state, provider_id, [&version])
@@ -739,12 +748,15 @@ pub async fn install_mod(
         )));
     }
     if let Some(manual) = manual_download(state, provider_id, &project, &version).await? {
-        return Ok(vec![manual]);
+        return Ok(InstallNotes {
+            manual: vec![manual],
+            ..InstallNotes::default()
+        });
     }
     let mut resolution = if stay_disabled {
         DependencyResolution::default()
     } else if server.plugins() {
-        plugin_dependencies(state, provider_id, &version, &server.mc_version, installed).await
+        plugin_dependencies(state, provider_id, &version, &server.mc_version, installed).await?
     } else {
         oneclient_content::packages::resolve_required_for(
             provider_id,
@@ -754,11 +766,7 @@ pub async fn install_mod(
             installed,
             &ctx,
         )
-        .await
-        .unwrap_or_else(|err| {
-            tracing::warn!(%err, "dependency resolution failed, installing the mod alone");
-            Default::default()
-        })
+        .await?
     };
 
     if !server.plugins() {
@@ -768,14 +776,19 @@ pub async fn install_mod(
             resolution.install.iter().map(|dep| &dep.version),
         )
         .await?;
-        resolution
+        let (left_out, install): (Vec<_>, Vec<_>) = resolution
             .install
-            .retain(|dep| !blocked.contains(&dep.version.project_id));
+            .into_iter()
+            .partition(|dep| blocked.contains(&dep.version.project_id));
+        resolution.install = install;
+        resolution
+            .unresolved
+            .extend(left_out.into_iter().map(|dep| dep.project.id));
     }
 
     let has_dependencies = !resolution.install.is_empty();
-    let mut present_ids = HashSet::new();
-    let mut manual = Vec::new();
+    let mut notes = InstallNotes::default();
+    let mut downloaded = Vec::new();
     for (is_root, project, version) in std::iter::once((true, project, version)).chain(
         resolution
             .install
@@ -785,7 +798,7 @@ pub async fn install_mod(
         if !is_root
             && let Some(item) = manual_download(state, provider_id, &project, &version).await?
         {
-            manual.push(item);
+            notes.manual.push(item);
             continue;
         }
         let row =
@@ -798,6 +811,11 @@ pub async fn install_mod(
             continue;
         };
         let cached = artifact_absolute_path(&row.path)?;
+        downloaded.push((is_root, project, version, file_name, cached));
+    }
+
+    let mut present_ids = HashSet::new();
+    for (is_root, project, version, file_name, cached) in downloaded {
         let ids = mod_meta(&cached).await.ids;
         if !is_root && ids.iter().any(|id| present_ids.contains(id)) {
             tracing::info!("{} is already on the server, not adding it again", project.name);
@@ -833,7 +851,50 @@ pub async fn install_mod(
         };
         record_sources(&dir, folder, [(file_name, source)]).await?;
     }
-    Ok(manual)
+    if !resolution.unresolved.is_empty() {
+        let mut found: HashSet<String> = enabled_ids(&mods)
+            .await
+            .iter()
+            .map(|id| id.to_lowercase())
+            .collect();
+        found.extend(
+            list_mods(&dir, folder)
+                .await
+                .into_iter()
+                .filter(|m| m.enabled)
+                .filter_map(|m| m.name)
+                .map(|name| name.to_lowercase()),
+        );
+        let mut wanted = Vec::new();
+        for label in resolution.unresolved {
+            wanted.push(match provider.get_project(&label, &ctx).await {
+                Ok(project) => (project.slug, project.name),
+                Err(_) => (label.clone(), label),
+            });
+        }
+        notes.missing = unmet(wanted, &found);
+    }
+    Ok(notes)
+}
+
+fn enabled_projects(mods: &[ServerMod], provider: ProviderId) -> HashSet<String> {
+    mods.iter()
+        .filter(|m| m.enabled)
+        .filter_map(|m| m.source.as_ref())
+        .filter(|s| s.provider == provider)
+        .map(|s| s.project_id.clone())
+        .collect()
+}
+
+fn unmet(wanted: Vec<(String, String)>, found: &HashSet<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (slug, name) in wanted {
+        let met = found.contains(&slug.to_lowercase()) || found.contains(&name.to_lowercase());
+        if !met && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 async fn place_jar(
@@ -1009,12 +1070,23 @@ pub async fn plugin_builds(
 
 const MAX_PLUGIN_DEPENDENCIES: usize = 20;
 
-fn required_projects(version: &VersionDetail) -> Vec<String> {
+enum Wanted {
+    Project(String),
+    Version(String),
+    Name(String),
+}
+
+fn required(version: &VersionDetail) -> Vec<Wanted> {
     version
         .dependencies
         .iter()
         .filter(|d| d.kind == DependencyKind::Required)
-        .filter_map(|d| d.project_id.clone())
+        .filter_map(|d| {
+            let project = d.project_id.clone().map(Wanted::Project);
+            project
+                .or_else(|| d.version_id.clone().map(Wanted::Version))
+                .or_else(|| d.name.clone().map(Wanted::Name))
+        })
         .collect()
 }
 
@@ -1024,22 +1096,44 @@ async fn plugin_dependencies(
     root: &VersionDetail,
     mc_version: &str,
     mut seen: HashSet<String>,
-) -> DependencyResolution {
+) -> LauncherResult<DependencyResolution> {
     let mut out = DependencyResolution::default();
-    let Ok(provider) = state.services.packages.get(provider_id) else {
-        return out;
-    };
+    let provider = state.services.packages.get(provider_id)?;
     let ctx = state.services.content();
     seen.insert(root.project_id.clone());
-    let mut queue: std::collections::VecDeque<String> = required_projects(root).into();
-    while let Some(project_id) = queue.pop_front() {
-        if out.install.len() >= MAX_PLUGIN_DEPENDENCIES || !seen.insert(project_id.clone()) {
+    let mut queue: std::collections::VecDeque<Wanted> = required(root).into();
+    while let Some(wanted) = queue.pop_front() {
+        let (project_id, pinned) = match wanted {
+            Wanted::Project(id) => (id, None),
+            Wanted::Version(id) => match provider.get_version("", &id, &ctx).await {
+                Ok(version) => (version.project_id, Some(id)),
+                Err(_) => {
+                    out.unresolved.push(id);
+                    continue;
+                }
+            },
+            Wanted::Name(name) => {
+                out.unresolved.push(name);
+                continue;
+            }
+        };
+        if !seen.insert(project_id.clone()) {
+            continue;
+        }
+        if out.install.len() >= MAX_PLUGIN_DEPENDENCIES {
+            out.unresolved.push(project_id);
             continue;
         }
         let pick = plugin_builds(state, provider_id, &project_id, mc_version)
             .await
             .ok()
-            .and_then(|builds| newest_build(&builds).map(|b| b.version_id.clone()));
+            .and_then(|builds| {
+                builds
+                    .iter()
+                    .find(|b| pinned.as_ref() == Some(&b.version_id))
+                    .or_else(|| newest_build(&builds))
+                    .map(|b| b.version_id.clone())
+            });
         let found = match pick {
             Some(version_id) => tokio::join!(
                 provider.get_project(&project_id, &ctx),
@@ -1054,13 +1148,13 @@ async fn plugin_dependencies(
             out.unresolved.push(project_id);
             continue;
         };
-        queue.extend(required_projects(&version));
+        queue.extend(required(&version));
         out.install.push(ResolvedDependency { project, version });
     }
     if !out.unresolved.is_empty() {
         tracing::warn!(missing = ?out.unresolved, "some plugin dependencies have no build for this server");
     }
-    out
+    Ok(out)
 }
 
 fn newest_build(builds: &[VersionSummary]) -> Option<&VersionSummary> {
@@ -1208,15 +1302,21 @@ async fn newest_for_version(
 pub async fn migrate_mods(
     state: &LauncherState,
     server: &LocalServer,
-) -> LauncherResult<(Vec<String>, Vec<ManualDownload>)> {
-    let mut manual = Vec::new();
+) -> LauncherResult<MigrationNotes> {
+    let mut notes = MigrationNotes::default();
     if !server.takes_content() {
-        return Ok((Vec::new(), manual));
+        return Ok(notes);
     }
     let dir = server.dir()?;
     let folder = server.content_folder();
-    let mut disabled = Vec::new();
+    if let Err(err) = identify_mods(state, &dir, folder).await {
+        tracing::warn!(%err, "could not identify the server's existing mods");
+    }
     let mut found = newest_for_version(state, server, true).await?;
+    notes.unchecked = unchecked(
+        &list_mods(&dir, folder).await,
+        &found.iter().map(|(file, ..)| file.as_str()).collect(),
+    );
     found.sort_by_key(|(_, _, newest)| newest.is_some());
     for (file_name, source, newest) in found {
         let keep = match newest {
@@ -1233,7 +1333,16 @@ pub async fn migrate_mods(
                 .await
                 {
                     Ok(left) => {
-                        manual.extend(left);
+                        for item in left.manual {
+                            if !notes.manual.contains(&item) {
+                                notes.manual.push(item);
+                            }
+                        }
+                        for name in left.missing {
+                            if !notes.missing.contains(&name) {
+                                notes.missing.push(name);
+                            }
+                        }
                         !sourced_mods(server, true)
                             .await?
                             .iter()
@@ -1251,12 +1360,19 @@ pub async fn migrate_mods(
             continue;
         }
         match set_mod_enabled(&dir, folder, &file_name, false).await {
-            Ok(()) => disabled.push(file_name),
+            Ok(()) => notes.disabled.push(file_name),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
     }
-    Ok((disabled, manual))
+    Ok(notes)
+}
+
+fn unchecked(mods: &[ServerMod], checked: &HashSet<&str>) -> Vec<String> {
+    mods.iter()
+        .filter(|m| m.enabled && !checked.contains(m.file_name.as_str()))
+        .map(|m| m.file_name.clone())
+        .collect()
 }
 
 async fn remove_if_present(path: &Path) -> std::io::Result<()> {
@@ -1523,12 +1639,68 @@ mod tests {
         assert!(!all_disabled(&mods, |m| from_project(m, ProviderId::CurseForge, "a")));
         assert!(!all_disabled(&mods, |m| from_project(m, ProviderId::Modrinth, "b")));
         assert!(!all_disabled(&mods, |m| from_project(m, ProviderId::Modrinth, "new")));
+        assert_eq!(
+            super::enabled_projects(&mods, ProviderId::Modrinth),
+            ["b".to_string()].into()
+        );
+        assert!(super::enabled_projects(&mods, ProviderId::CurseForge).is_empty());
+        assert_eq!(super::unchecked(&mods, &[].into()), ["b.jar"]);
+        assert!(super::unchecked(&mods, &["b.jar"].into()).is_empty());
         let ids = enabled_ids(&dir.join("mods")).await;
         assert_eq!(ids, ["bbb".to_string(), "ccc".to_string()].into());
 
         assert_eq!(parse_meta("plugin.yml", b"name: Vault\n").meta.ids, ["Vault"]);
         let old_forge = br#"[{"modid":"one"},{"modid":"examplemod"}]"#;
         assert_eq!(parse_meta("mcmod.info", old_forge).meta.ids, ["one"]);
+    }
+
+    #[test]
+    fn every_required_dependency_is_kept_and_only_unmet_ones_are_reported() {
+        use oneclient_content::packages::{DependencyKind, VersionDependency, VersionDetail};
+        let dep = |project: Option<&str>, version: Option<&str>, name: Option<&str>, kind| {
+            VersionDependency {
+                project_id: project.map(Into::into),
+                version_id: version.map(Into::into),
+                kind,
+                name: name.map(Into::into),
+            }
+        };
+        let root = VersionDetail {
+            version_id: "v".into(),
+            project_id: "root".into(),
+            name: String::new(),
+            version_number: String::new(),
+            changelog: None,
+            dependencies: vec![
+                dep(Some("p"), Some("pin"), None, DependencyKind::Required),
+                dep(None, Some("pin"), None, DependencyKind::Required),
+                dep(None, None, Some("External"), DependencyKind::Required),
+                dep(Some("extra"), None, None, DependencyKind::Optional),
+            ],
+            game_versions: Vec::new(),
+            loaders: Vec::new(),
+            published: chrono::Utc::now(),
+            downloads: 0,
+            files: Vec::new(),
+        };
+        use super::Wanted::{Name, Project, Version};
+        match super::required(&root).as_slice() {
+            [Project(p), Version(v), Name(n)] => {
+                assert_eq!([p.as_str(), v, n], ["p", "pin", "External"]);
+            }
+            _ => panic!("a required dependency was dropped"),
+        }
+
+        let pair = |slug: &str, name: &str| (slug.to_string(), name.to_string());
+        let wanted = vec![
+            pair("fabric-api", "Fabric API"),
+            pair("External", "External"),
+            pair("cloth-config", "Cloth Config API"),
+            pair("gone", "Gone"),
+            pair("gone", "Gone"),
+        ];
+        let found = ["fabric-api", "external", "cloth config api"].map(String::from);
+        assert_eq!(super::unmet(wanted, &found.into()), ["Gone"]);
     }
 
     #[test]

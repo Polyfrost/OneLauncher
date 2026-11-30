@@ -1,6 +1,8 @@
 //! Local server processes. Output is read on tokio and folded into the radio state on the UI thread
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -605,12 +607,13 @@ pub fn start(station: Station, id: String) {
                     );
                 }
                 servers::ensure_lists(&dir, &server.mc_version).await?;
-                let port = servers::Properties::read(&dir)
-                    .await
+                let props = servers::Properties::read(&dir).await;
+                let any_address = props.get_or("server-ip", "").trim().is_empty();
+                let port = props
                     .get("server-port")
                     .and_then(|port| port.trim().parse().ok())
                     .unwrap_or(servers::DEFAULT_PORT);
-                if std::net::TcpListener::bind(("0.0.0.0", port)).is_err() {
+                if any_address && std::net::TcpListener::bind(("0.0.0.0", port)).is_err() {
                     return Err(oneclient_core::LauncherError::Server(format!(
                         "port {port} is already in use, change it in the server's settings"
                     )));
@@ -663,7 +666,9 @@ pub fn start(station: Station, id: String) {
             .lock()
             .unwrap()
             .insert(id.clone(), server.backup_hours);
-        let mut last_backup = backed_up.unwrap_or(server.created_at);
+        let auto_backup = Rc::new(RefCell::new(AutoBackup::since(
+            backed_up.unwrap_or(server.created_at),
+        )));
         let mut held = None;
         let mut boot_failed = false;
         loop {
@@ -709,10 +714,16 @@ pub fn start(station: Station, id: String) {
                     let hours = BACKUP_HOURS.lock().unwrap().get(&id).copied().unwrap_or(0);
                     let now = chrono::Utc::now();
                     if station.peek().servers.get(&id).booted
-                        && backup_due(hours, last_backup, now)
+                        && auto_backup.borrow().due(hours, now)
                     {
-                        last_backup = now;
-                        backup(id.clone(), true);
+                        auto_backup.borrow_mut().running = true;
+                        let (id, auto_backup) = (id.clone(), auto_backup.clone());
+                        spawn_global(async move {
+                            let made = run_backup(id, true).await;
+                            auto_backup
+                                .borrow_mut()
+                                .finish(now, made, chrono::Utc::now());
+                        });
                     }
                 }
                 Output::Exit(code) => {
@@ -756,12 +767,44 @@ pub fn start(station: Station, id: String) {
     });
 }
 
-fn backup_due(
-    hours: u32,
+const BACKUP_RETRY: chrono::Duration = chrono::Duration::minutes(10);
+
+struct AutoBackup {
     last: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    hours > 0 && now - last >= chrono::Duration::hours(i64::from(hours))
+    retry_at: Option<chrono::DateTime<chrono::Utc>>,
+    running: bool,
+}
+
+impl AutoBackup {
+    fn since(last: chrono::DateTime<chrono::Utc>) -> Self {
+        Self {
+            last,
+            retry_at: None,
+            running: false,
+        }
+    }
+
+    fn due(&self, hours: u32, now: chrono::DateTime<chrono::Utc>) -> bool {
+        !self.running
+            && hours > 0
+            && now - self.last >= chrono::Duration::hours(i64::from(hours))
+            && self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    fn finish(
+        &mut self,
+        started: chrono::DateTime<chrono::Utc>,
+        made: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        self.running = false;
+        if made {
+            self.last = started;
+            self.retry_at = None;
+        } else {
+            self.retry_at = Some(now + BACKUP_RETRY);
+        }
+    }
 }
 
 fn is_boot_failure(line: &str) -> bool {
@@ -1138,51 +1181,57 @@ pub fn restart(station: Station, id: String) {
 /// While running, saving is paused so the copy is not torn mid-write
 pub fn backup(id: String, quiet: bool) {
     spawn_global(async move {
-        let result = off_ui({
-            let id = id.clone();
-            async move {
-                let _turn = hold(&BACKUPS, &id).await?;
-                let pid = PIDS.lock().unwrap().get(&id).copied();
-                let saved = saved_signal(&id);
-                let mut confirmed = std::pin::pin!(saved.notified());
-                confirmed.as_mut().enable();
-                let running = send_command(&id, "save-off");
-                let flushed = !running || {
-                    send_command(&id, "save-all flush");
-                    save_confirmed(confirmed, || {
-                        same_process(&id, pid) && !STOPPING.lock().unwrap().contains(&id)
-                    })
-                    .await
-                };
-                let result = if flushed {
-                    back_up_world(&id, pid).await
-                } else {
-                    Err(oneclient_core::LauncherError::Server(
-                        "the server stopped or did not confirm saving the world in time, no backup was made".into(),
-                    ))
-                };
-                if running {
-                    send_command(&id, "save-on");
-                }
-                result
-            }
-        })
-        .await;
-        match result {
-            Ok(_) if !quiet => {
-                if let Ok(state) = launcher::state() {
-                    state
-                        .services
-                        .events
-                        .notify(t("oneclient.servers.backup.done"))
-                        .send();
-                }
-            }
-            Ok(_) => {}
-            Err(err) => notify_error(t("oneclient.servers.backup.failed"), err),
-        }
-        invalidate_server(&id).await;
+        run_backup(id, quiet).await;
     });
+}
+
+async fn run_backup(id: String, quiet: bool) -> bool {
+    let result = off_ui({
+        let id = id.clone();
+        async move {
+            let _turn = hold(&BACKUPS, &id).await?;
+            let pid = PIDS.lock().unwrap().get(&id).copied();
+            let saved = saved_signal(&id);
+            let mut confirmed = std::pin::pin!(saved.notified());
+            confirmed.as_mut().enable();
+            let running = send_command(&id, "save-off");
+            let flushed = !running || {
+                send_command(&id, "save-all flush");
+                save_confirmed(confirmed, || {
+                    same_process(&id, pid) && !STOPPING.lock().unwrap().contains(&id)
+                })
+                .await
+            };
+            let result = if flushed {
+                back_up_world(&id, pid).await
+            } else {
+                Err(oneclient_core::LauncherError::Server(
+                    "the server stopped or did not confirm saving the world in time, no backup was made".into(),
+                ))
+            };
+            if running {
+                send_command(&id, "save-on");
+            }
+            result
+        }
+    })
+    .await;
+    let made = result.is_ok();
+    match result {
+        Ok(_) if !quiet => {
+            if let Ok(state) = launcher::state() {
+                state
+                    .services
+                    .events
+                    .notify(t("oneclient.servers.backup.done"))
+                    .send();
+            }
+        }
+        Ok(_) => {}
+        Err(err) => notify_error(t("oneclient.servers.backup.failed"), err),
+    }
+    invalidate_server(&id).await;
+    made
 }
 
 async fn back_up_world(
@@ -1386,33 +1435,37 @@ pub fn update_software(station: Station, id: String, mc_version: Option<String>)
                 }
                 server.loader_version = None;
                 server.java_major = None;
-                let disabled = if moved {
+                let migrated = if moved {
                     servers::save_server(&server).await?;
                     let _mods = hold(&MODS, &id).await?;
                     servers::migrate_mods(&*launcher::state()?, &server).await
                 } else {
-                    Ok((Vec::new(), Vec::new()))
+                    Ok(servers::MigrationNotes::default())
                 };
-                Ok::<_, oneclient_core::LauncherError>((server, disabled, files))
+                Ok::<_, oneclient_core::LauncherError>((server, migrated, files))
             }
         })
         .await;
         match prepared {
-            Ok((server, disabled, files)) => {
-                match disabled {
-                    Ok((disabled, manual)) => {
-                        notify_manual(manual);
-                        if !disabled.is_empty()
-                            && let Some(actions) = actions()
-                        {
-                            actions
-                                .notify(t("oneclient.servers.settings.version.mods_disabled.title"))
-                                .body(tf(
-                                    "oneclient.servers.settings.version.mods_disabled.body",
-                                    &[&disabled.join(", ")],
-                                ))
-                                .send();
-                        }
+            Ok((server, migrated, files)) => {
+                match migrated {
+                    Ok(notes) => {
+                        notify_manual(notes.manual);
+                        notify_list(
+                            t("oneclient.servers.mods.missing.title"),
+                            "oneclient.servers.mods.missing.body",
+                            &notes.missing,
+                        );
+                        notify_list(
+                            t("oneclient.servers.settings.version.mods_disabled.title"),
+                            "oneclient.servers.settings.version.mods_disabled.body",
+                            &notes.disabled,
+                        );
+                        notify_list(
+                            t("oneclient.servers.settings.version.mods_unchecked.title"),
+                            "oneclient.servers.settings.version.mods_unchecked.body",
+                            &notes.unchecked,
+                        );
                     }
                     Err(err) => notify_error(t("oneclient.servers.settings.version.mods_failed"), err),
                 }
@@ -1786,6 +1839,18 @@ pub fn delete_mod(id: String, file_name: String) {
     );
 }
 
+fn notify_list(title: &'static str, body: &'static str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    if let Some(actions) = actions() {
+        actions
+            .notify(title)
+            .body(tf(body, &[&items.join(", ")]))
+            .send();
+    }
+}
+
 fn notify_manual(items: Vec<servers::ManualDownload>) {
     let Some(actions) = actions() else {
         return;
@@ -1869,7 +1934,14 @@ pub fn install_mod(
             live.installing.retain(|p| *p != project_id)
         });
         match result {
-            Ok(manual) => notify_manual(manual),
+            Ok(notes) => {
+                notify_manual(notes.manual);
+                notify_list(
+                    t("oneclient.servers.mods.missing.title"),
+                    "oneclient.servers.mods.missing.body",
+                    &notes.missing,
+                );
+            }
             Err(err) => notify_error(t("oneclient.servers.mods.install_failed"), err),
         }
         invalidate_server(&id).await;
@@ -1912,7 +1984,12 @@ pub fn add_player(id: String, name: String, op: bool) {
                     name,
                 )
             };
-            let _files = hold(&FILES, &id).await?;
+            let files = hold(&FILES, &id).await?;
+            if send_command(&id, &format!("{command} {name}")) {
+                drop(files);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                return Ok(());
+            }
             servers::add_to_list(
                 &servers::server_dir(&id)?,
                 servers::list_file(&mc_version, op),
@@ -1934,7 +2011,12 @@ pub fn remove_player(id: String, name: String, op: bool) {
         t("oneclient.servers.players.remove_failed"),
         async move {
             let mc_version = servers::load_server(&id).await?.mc_version;
-            let _files = hold(&FILES, &id).await?;
+            let files = hold(&FILES, &id).await?;
+            if send_command(&id, &format!("{command} {name}")) {
+                drop(files);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                return Ok(());
+            }
             servers::remove_from_list(
                 &servers::server_dir(&id)?,
                 servers::list_file(&mc_version, op),
@@ -1948,7 +2030,7 @@ pub fn remove_player(id: String, name: String, op: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        backup_due, client_mod_culprit, import_excludes, is_boot_failure, is_saved_line,
+        AutoBackup, client_mod_culprit, import_excludes, is_boot_failure, is_saved_line,
         missing_client_class_culprits, player_event, player_uuid,
     };
 
@@ -2009,10 +2091,27 @@ mod tests {
     fn automatic_backups_count_from_the_last_one_across_sessions() {
         let now = chrono::Utc::now();
         let ago = |hours| now - chrono::Duration::hours(hours);
-        assert!(backup_due(6, ago(6), now));
-        assert!(!backup_due(6, ago(5), now));
-        assert!(!backup_due(0, ago(100), now));
-        assert!(!backup_due(6, ago(-1), now));
+        let due = |hours, last| AutoBackup::since(last).due(hours, now);
+        assert!(due(6, ago(6)));
+        assert!(!due(6, ago(5)));
+        assert!(!due(0, ago(100)));
+        assert!(!due(6, ago(-1)));
+    }
+
+    #[test]
+    fn a_failed_automatic_backup_is_retried_soon_and_never_twice_at_once() {
+        let start = chrono::Utc::now();
+        let later = |minutes| start + chrono::Duration::minutes(minutes);
+        let mut auto = AutoBackup::since(start - chrono::Duration::hours(6));
+        assert!(auto.due(6, start));
+        auto.running = true;
+        assert!(!auto.due(6, later(60)));
+        auto.finish(start, false, later(2));
+        assert!(!auto.due(6, later(11)));
+        assert!(auto.due(6, later(12)));
+        auto.finish(later(12), true, later(13));
+        assert!(!auto.due(6, later(371)));
+        assert!(auto.due(6, later(372)));
     }
 
     #[test]

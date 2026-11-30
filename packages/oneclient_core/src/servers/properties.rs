@@ -13,13 +13,13 @@ impl Properties {
     #[must_use]
     pub fn parse(text: &str) -> Self {
         Self {
-            lines: text.lines().map(str::to_string).collect(),
+            lines: logical_lines(text),
             latin1: false,
         }
     }
 
     pub fn replace_text(&mut self, text: &str) {
-        self.lines = text.lines().map(str::to_string).collect();
+        self.lines = logical_lines(text);
     }
 
     pub async fn read(dir: &Path) -> Self {
@@ -124,6 +124,26 @@ impl std::fmt::Display for Properties {
     }
 }
 
+fn logical_lines(text: &str) -> Vec<String> {
+    const BLANK: [char; 3] = [' ', '\t', '\x0c'];
+    let mut out: Vec<String> = Vec::new();
+    let mut continues = false;
+    for line in text.lines() {
+        let bare = line.trim_start_matches(BLANK);
+        let comment = !continues && bare.starts_with(['#', '!']);
+        let slashes = line.len() - line.trim_end_matches('\\').len();
+        let continued = !comment && slashes % 2 == 1;
+        let keep = if continues { bare } else { line };
+        let keep = if continued { &keep[..keep.len() - 1] } else { keep };
+        match out.last_mut().filter(|_| continues) {
+            Some(last) => last.push_str(keep),
+            None => out.push(keep.to_string()),
+        }
+        continues = continued;
+    }
+    out
+}
+
 fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for (i, ch) in value.chars().enumerate() {
@@ -204,6 +224,24 @@ mod tests {
                 .starts_with("#Minecraft server properties\n")
         );
         assert_eq!(Properties::parse(&props.to_string()), props);
+    }
+
+    #[test]
+    fn continued_lines_are_read_and_replaced_as_one_value() {
+        let mut props = Properties::parse(
+            "# note \\\nlevel-name=foo\\\r\n  \tbar\\\n  baz\npvp=a\\\\\nmotd=x\\\\\\\n y\nend=1\\\n",
+        );
+        assert_eq!(props.get("level-name").as_deref(), Some("foobarbaz"));
+        assert_eq!(props.get("pvp").as_deref(), Some("a\\"));
+        assert_eq!(props.get("motd").as_deref(), Some("x\\y"));
+        assert_eq!(props.get("end").as_deref(), Some("1"));
+        props.set("level-name", "world");
+        props.set("added", "2");
+        assert_eq!(props.get("bar"), None);
+        let saved = Properties::parse(&props.to_string());
+        assert!(props.to_string().starts_with("# note \\\nlevel-name=world\npvp="));
+        assert_eq!(saved.get("added").as_deref(), Some("2"));
+        assert_eq!(saved, props);
     }
 
     #[test]

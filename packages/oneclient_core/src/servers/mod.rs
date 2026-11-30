@@ -19,7 +19,7 @@ pub use install::{
     supports_loader, unpack_pack, use_custom_jar,
 };
 pub use mods::{
-    ManualDownload, ModSource, ModUpdate, ServerMod, add_mods, check_mod_updates, find_sources, install_mod, list_mods,
+    InstallNotes, ManualDownload, MigrationNotes, ModSource, ModUpdate, ServerMod, add_mods, check_mod_updates, find_sources, install_mod, list_mods,
     migrate_mods, plugin_builds, record_found, record_sources, set_mod_enabled,
 };
 pub use players::{

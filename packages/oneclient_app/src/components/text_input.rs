@@ -278,6 +278,8 @@ fn trailing_button(
                 .tooltip(tooltip)
                 .on_press(move |e: Event<PressEventData>| {
                     e.stop_propagation();
+                    // The global pointer up would unfocus the input
+                    e.prevent_default();
                     on_press(e);
                 })
                 .child(Icon::new(icon).size(14.).color(colors::fg_secondary())),

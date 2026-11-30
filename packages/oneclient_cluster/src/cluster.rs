@@ -97,6 +97,14 @@ mod serde_duration_secs {
 }
 
 impl Cluster {
+    pub fn default_name(&self) -> String {
+        format!("{} {}", self.mc_version, self.mc_loader)
+    }
+
+    pub fn has_own_name(&self) -> bool {
+        self.user_created || self.name != self.default_name()
+    }
+
     pub fn try_from_row(row: ClusterRow) -> Result<Self, ClusterError> {
         let mc_loader = GameLoader::from_repr(row.mc_loader as u8)
             .ok_or(ClusterError::InvalidLoader(row.mc_loader))?;

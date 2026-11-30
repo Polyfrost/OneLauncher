@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::StreamExt;
 use tokio::sync::OnceCell;
@@ -309,7 +309,7 @@ impl DependencyCache {
         Arc::clone(
             self.entries
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .entry((provider_id, key))
                 .or_default(),
         )

@@ -11,7 +11,8 @@ mod external_import;
 pub use external_import::{AlternativePick, ExternalImportJob};
 mod modpacks;
 
-pub(crate) use modpacks::{listed, modpack_job_in_shared_dir};
+pub(crate) use crate::utils::listed;
+pub(crate) use modpacks::modpack_job_in_shared_dir;
 pub use modpacks::{modpack_job_running, remember_reviewed_pack};
 mod release_migration;
 mod share;
@@ -22,7 +23,7 @@ pub use share::{
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use freya::prelude::spawn_global;
@@ -144,6 +145,13 @@ pub enum PumpSignal {
     JoinInvite(i32),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackageCheck {
+    pub hash: String,
+    pub name: String,
+    pub modpack: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Actions {
     station: RadioStation<AppState, AppChannel>,
@@ -185,13 +193,16 @@ impl Actions {
     fn bundle_check_due(&self, cluster_id: ClusterId) -> bool {
         self.bundle_checks
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .due(cluster_id, Instant::now())
     }
 
     fn record_bundle_checks(&self, cluster_ids: impl IntoIterator<Item = ClusterId>) {
         let now = Instant::now();
-        let mut log = self.bundle_checks.lock().unwrap();
+        let mut log = self
+            .bundle_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for cluster_id in cluster_ids {
             log.record(cluster_id, now);
         }
@@ -1303,7 +1314,7 @@ impl Actions {
         });
     }
 
-    pub fn check_package_updates(&self, cluster_id: ClusterId, packages: Vec<(String, String)>) {
+    pub fn check_package_updates(&self, cluster_id: ClusterId, packages: Vec<PackageCheck>) {
         if packages.is_empty() {
             return;
         }
@@ -1328,9 +1339,12 @@ impl Actions {
         });
     }
 
-    async fn run_package_check(&self, cluster_id: ClusterId, packages: Vec<(String, String)>) {
+    async fn run_package_check(&self, cluster_id: ClusterId, packages: Vec<PackageCheck>) {
         let Ok(state) = launcher::state() else { return };
-        let hashes: Vec<String> = packages.iter().map(|(hash, _)| hash.clone()).collect();
+        let hashes: Vec<String> = packages
+            .iter()
+            .map(|package| package.hash.clone())
+            .collect();
         let content = state.services.content();
         let check = off_ui(async move {
             oneclient_core::refresh_browser_package_updates_for(cluster_id, &hashes, &content).await
@@ -1350,14 +1364,45 @@ impl Actions {
             }
         };
 
+        let managed = check.managed.len();
+        if managed > 0 {
+            let managed_package = match check.managed.as_slice() {
+                [hash] => packages.iter().find(|package| &package.hash == hash),
+                _ => None,
+            };
+            let body = match managed_package {
+                Some(package) => match &package.modpack {
+                    Some(pack) => tf(
+                        "oneclient.actions.package_check.managed.body.one",
+                        &[&package.name, pack],
+                    ),
+                    None => tf(
+                        "oneclient.actions.package_check.managed.body.bundle",
+                        &[&package.name],
+                    ),
+                },
+                None => tf(
+                    "oneclient.actions.package_check.managed.body.other",
+                    &[&managed],
+                ),
+            };
+            self.notify(t("oneclient.actions.package_check.managed.title"))
+                .body(body)
+                .send();
+        }
+
         let unchecked = check.unchecked.len();
         if unchecked > 0 {
-            let body = match packages.as_slice() {
-                [(_, name)] => tf(
+            let unchecked_package = match check.unchecked.as_slice() {
+                [hash] => packages.iter().find(|package| &package.hash == hash),
+                _ => None,
+            };
+            let body = match unchecked_package {
+                Some(package) => tf(
                     "oneclient.actions.package_check.unchecked.body.one",
-                    &[name],
+                    &[&package.name],
                 ),
-                _ => tf(
+                None => tf(
                     "oneclient.actions.package_check.unchecked.body.other",
                     &[&unchecked],
                 ),
@@ -1366,18 +1411,16 @@ impl Actions {
                 .body(body)
                 .send();
         }
-        if unchecked == packages.len() {
+        let checked = packages.len().saturating_sub(unchecked + managed);
+        if checked == 0 {
             return;
         }
 
         let updates = check.updates;
         if updates.is_empty() {
             let body = match packages.as_slice() {
-                [(_, name)] => tf("oneclient.actions.package_check.none.one", &[name]),
-                _ => tf(
-                    "oneclient.actions.package_check.none.other",
-                    &[&(packages.len() - unchecked)],
-                ),
+                [package] => tf("oneclient.actions.package_check.none.one", &[&package.name]),
+                _ => tf("oneclient.actions.package_check.none.other", &[&checked]),
             };
             self.notify(t("oneclient.actions.update_check.none.title"))
                 .body(body)
@@ -1603,7 +1646,9 @@ impl Actions {
                     });
                     // Set before the refetch so the mods list sees it when the new copies arrive
                     if copied {
-                        *COPIES_REQUEST.lock().unwrap() = Some((cluster_id, imported));
+                        *COPIES_REQUEST
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some((cluster_id, imported));
                     }
                     super::invalidate_cluster_queries().await;
                     if copied {
@@ -2846,14 +2891,20 @@ struct UpdateCheckClaim(ClusterId);
 
 impl UpdateCheckClaim {
     fn take(cluster_id: ClusterId) -> Self {
-        UPDATE_CHECKS.lock().unwrap().insert(cluster_id);
+        UPDATE_CHECKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_id);
         Self(cluster_id)
     }
 }
 
 impl Drop for UpdateCheckClaim {
     fn drop(&mut self) {
-        UPDATE_CHECKS.lock().unwrap().remove(&self.0);
+        UPDATE_CHECKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
@@ -2865,7 +2916,7 @@ impl ClusterWrite {
     fn take(cluster_id: ClusterId) -> Self {
         *CLUSTER_WRITES
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(cluster_id)
             .or_default() += 1;
         Self(cluster_id)
@@ -2874,7 +2925,9 @@ impl ClusterWrite {
 
 impl Drop for ClusterWrite {
     fn drop(&mut self) {
-        let mut writes = CLUSTER_WRITES.lock().unwrap();
+        let mut writes = CLUSTER_WRITES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(count) = writes.get_mut(&self.0) {
             *count -= 1;
             if *count == 0 {
@@ -2885,12 +2938,18 @@ impl Drop for ClusterWrite {
 }
 
 fn cluster_writing(cluster_id: ClusterId) -> bool {
-    CLUSTER_WRITES.lock().unwrap().contains_key(&cluster_id)
+    CLUSTER_WRITES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&cluster_id)
 }
 
 #[must_use]
 pub fn update_check_running(cluster_id: ClusterId) -> bool {
-    UPDATE_CHECKS.lock().unwrap().contains(&cluster_id)
+    UPDATE_CHECKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&cluster_id)
 }
 
 async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<String>) {

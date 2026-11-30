@@ -202,6 +202,9 @@ async fn start(
         )
         .await
     {
+        if err.is_cancelled() {
+            return Err(err);
+        }
         tracing::warn!(cluster_id, error = %err, "failed to apply bundle java override");
     }
 
@@ -310,14 +313,18 @@ async fn start(
     }
 
     let native_ok = crate::game::natives::native_java_ok(&version_info);
-    let required_major = version_info.java_version.as_ref().map(|v| v.major_version);
+    let required_major =
+        crate::clusters::java_override::effective_java_major(state, &cluster, &version_info).await;
     let pinned = state
         .java
         .runtime_for_profile(profile.java_path.as_deref())
         .await?;
     let java = match pinned {
         Some(runtime) if !oneclient_java::wrong_arch_for_game(&runtime.os_arch, native_ok) => {
-            runtime
+            state
+                .java
+                .replace_below_floor(runtime, native_ok, search_for_java, Some(&progress))
+                .await
         }
         pinned => {
             let major = match &pinned {
@@ -530,7 +537,8 @@ async fn start(
     );
     tracing::debug!(cluster_id, ?jvm_args, main_class = %version_info.main_class, "jvm arguments");
 
-    let (mut command, wrapper) = base_command(&profile, &java.absolute_path);
+    let java_exe = oneclient_java::legacy_gl_executable(Path::new(&java.absolute_path)).await;
+    let (mut command, wrapper) = base_command(&profile, &java_exe.to_string_lossy());
 
     if let Some(gpu) = profile.gpu().or(crate::game::gpu::DEFAULT) {
         crate::game::gpu::select(&mut command, &java.absolute_path, gpu).await;
@@ -583,15 +591,8 @@ async fn start(
     // so stdout and stderr interleave instead of overwriting
     let handles = match tokio::fs::File::create(&log_path).await {
         Ok(mut out) => {
-            // The file starts with the command line so it must not be readable
-            // by other local users even for the moment before the header is in
-            #[cfg(unix)]
-            if let Err(err) = set_owner_only(&log_path) {
-                tracing::warn!(
-                    cluster_id,
-                    error = %err,
-                    "failed to restrict the game log permissions"
-                );
+            if let Err(err) = polyio::set_owner_only(&log_path) {
+                tracing::warn!(cluster_id, error = %err, "failed to restrict the game log permissions");
             }
             if let Err(err) = out.write_all(header.as_bytes()).await {
                 tracing::warn!(cluster_id, error = %err, "failed to write the launch header");
@@ -865,6 +866,10 @@ pub(crate) async fn finalize_session(
         }
         crate::game::unlink_cluster_logs(cwd).await;
     }
+    state
+        .services
+        .events
+        .signal(oneclient_events::Signal::ClustersChanged);
 
     let name = &cluster.name;
     let reported = end.watch.as_ref().is_some_and(CrashWatch::reported_crash);
@@ -1116,17 +1121,6 @@ fn gamemode_wrapper(profile: &GameSettingsProfile, wrapper: Option<&str>) -> Opt
     })
 }
 
-/// Arguments that carry a credential in the argument after them so the pair
-/// has to be redacted together rather than one argument at a time
-const SECRET_FLAGS: &[&str] = &["--accessToken", "--session", "--sessionId"];
-
-fn is_secret_flag(arg: &str) -> bool {
-    let arg = arg.split_once('=').map_or(arg, |(flag, _)| flag);
-    SECRET_FLAGS.iter().any(|flag| flag.eq_ignore_ascii_case(arg))
-}
-
-/// Environment keys the launch profile is allowed to set that hold something
-/// that must not end up in a log file
 fn is_secret_key(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     [
@@ -1136,7 +1130,6 @@ fn is_secret_key(key: &str) -> bool {
         "PASSWD",
         "APIKEY",
         "API_KEY",
-        "SESSION",
         "CREDENTIAL",
     ]
     .iter()
@@ -1149,11 +1142,10 @@ fn command_line(command: &std::process::Command) -> String {
         let (key, Some(value)) = (key.to_string_lossy(), value) else {
             continue;
         };
-        let value = value.to_string_lossy();
         let value = if is_secret_key(&key) {
             "[censored]".to_string()
         } else {
-            shell_quote(&oneclient_cluster::logs::censor(&value))
+            shell_quote(&value.to_string_lossy())
         };
         #[cfg(not(windows))]
         let _ = write!(out, "{key}={value} ");
@@ -1167,28 +1159,13 @@ fn command_line(command: &std::process::Command) -> String {
     }
     out += &shell_quote(&command.get_program().to_string_lossy());
 
-    let mut hide_next = false;
     for arg in command.get_args() {
-        let arg = arg.to_string_lossy();
         out += " ";
-        if hide_next {
-            out += "[censored]";
-            hide_next = false;
-            continue;
-        }
-        if let Some((flag, _)) = arg.split_once('=')
-            && is_secret_flag(flag)
-        {
-            let _ = write!(out, "{flag}=[censored]");
-            continue;
-        }
-        if is_secret_flag(&arg) {
-            hide_next = true;
-        }
-        out += &shell_quote(&oneclient_cluster::logs::censor(&arg));
+        out += &shell_quote(&arg.to_string_lossy());
     }
 
-    out
+    // A flag and its token are separate arguments, so only the joined line can be censored
+    oneclient_cluster::logs::censor(&out).into_owned()
 }
 
 #[cfg(not(windows))]
@@ -1386,52 +1363,19 @@ mod tests {
         assert!(counts_as_crash(&Exit::Inferred, None, true));
         assert!(!counts_as_crash(&Exit::Inferred, None, false));
     }
-}
-
-#[cfg(unix)]
-fn set_owner_only(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(test)]
-mod command_line_tests {
-    use super::command_line;
 
     #[test]
-    fn a_secret_argument_pair_is_never_written_down() {
+    fn the_command_line_never_holds_a_secret() {
         let mut command = std::process::Command::new("java");
-        command.args(["--accessToken", "abc123OPAQUE", "--uuid", "1234"]);
+        command
+            .env("GITHUB_TOKEN", "OPAQUE1")
+            .args(["--accessToken", "OPAQUE2", "--session=OPAQUE3"])
+            .args(["--width", "854"]);
 
         let line = command_line(&command);
 
-        assert!(!line.contains("abc123OPAQUE"), "{line}");
-        assert!(line.contains("--uuid"), "{line}");
-        assert!(line.contains("1234"), "{line}");
-    }
-
-    #[test]
-    fn a_secret_flag_with_an_equals_sign_is_never_written_down() {
-        let mut command = std::process::Command::new("java");
-        command.args(["--session=abc123OPAQUE", "-Xmx2G"]);
-
-        let line = command_line(&command);
-
-        assert!(!line.contains("abc123OPAQUE"), "{line}");
-        assert!(line.contains("-Xmx2G"), "{line}");
-    }
-
-    #[test]
-    fn a_secret_environment_value_is_never_written_down() {
-        let mut command = std::process::Command::new("java");
-        command.env("ONECLIENT_SESSION_TOKEN", "abc123OPAQUE");
-        command.env("ONECLIENT_GAME_DIR", "games");
-
-        let line = command_line(&command);
-
-        assert!(!line.contains("abc123OPAQUE"), "{line}");
-        assert!(line.contains("games"), "{line}");
+        assert!(!line.contains("OPAQUE"), "{line}");
+        assert!(line.contains("854"), "{line}");
     }
 }
 

@@ -322,6 +322,18 @@ pub fn temp_sibling(path: &Path) -> PathBuf {
     }
 }
 
+/// Windows files inherit the private ACL of the user's own directory
+pub fn set_owner_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 // Time for a file to be flagged as abandoned
 const STALE_TEMP_AGE: Duration = Duration::from_secs(15 * 60);
 

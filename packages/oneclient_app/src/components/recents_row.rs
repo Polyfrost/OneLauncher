@@ -151,17 +151,18 @@ impl Component for ClusterCard {
         let mut active_id = use_active_cluster_id();
         let active = *active_id.read() == Some(self.cluster.id);
         let mut hovering = use_state(|| false);
+        let mut opened_by_touch = use_state(|| false);
         let menu = use_state(|| None);
 
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
         let focused = focus().is_focused();
+        let hovered = *hovering.read();
 
         let eased = stagger_eased(self.progress, self.index, self.items);
         let rise = (1.0 - eased) * CARD_RISE_PX;
 
-        let art_scale =
-            super::art_zoom::use_art_scale(*hovering.read() || focus() == Focus::Keyboard);
+        let art_scale = super::art_zoom::use_art_scale(hovered || focus() == Focus::Keyboard);
         let branded_title = builtin_oneclient_title(&self.cluster);
         let branded = branded_title.is_some();
         let title = branded_title.unwrap_or_else(|| cluster_title(&self.cluster));
@@ -174,8 +175,15 @@ impl Component for ClusterCard {
             .cluster
             .modpack_icon_file()
             .filter(|icon| icon.is_file());
-        let on_press = move |_| {
+        let on_press = move |event: Event<PressEventData>| {
+            opened_by_touch.set_if_modified(matches!(event.data(), PressEventData::Touch(_)));
             *active_id.write() = Some(cluster_id);
+        };
+        let on_hover = move |event: Event<PointerEventData>| {
+            if matches!(event.data(), PointerEventData::Mouse(_)) {
+                opened_by_touch.set_if_modified(false);
+                hovering.set_if_modified(true);
+            }
         };
 
         rect()
@@ -195,7 +203,7 @@ impl Component for ClusterCard {
                     .border(
                         if active || focused {
                             border_all_color(2., colors::brand())
-                        } else if *hovering.read() {
+                        } else if hovered {
                             border_all_color(1., colors::component_border_hover())
                         } else {
                             border_all(1.)
@@ -206,13 +214,10 @@ impl Component for ClusterCard {
                     .a11y_focusable(true)
                     .a11y_role(AccessibilityRole::Button)
                     .a11y_alt(title.clone())
-                    .on_pointer_over(move |_| {
-                        if !*hovering.peek() {
-                            *hovering.write() = true;
-                        }
-                    })
-                    .on_pointer_out(move |_| {
-                        *hovering.write() = false;
+                    .on_pointer_over(on_hover)
+                    .on_pointer_move(on_hover)
+                    .on_pointer_leave(move |_| {
+                        hovering.set_if_modified(false);
                     })
                     .shadow(
                         Shadow::new()
@@ -255,12 +260,7 @@ impl Component for ClusterCard {
                                     .child(modpack_badge(icon))
                                     .into_element()
                             }))
-                            .child(recent_card_title(
-                                title.clone(),
-                                modpack,
-                                *hovering.read(),
-                                branded,
-                            ))
+                            .child(recent_card_title(title.clone(), modpack, hovered, branded))
                             .child(
                                 rect()
                                     .position(Position::new_absolute().right(8.).top(7.))
@@ -268,7 +268,7 @@ impl Component for ClusterCard {
                                     .child(InstanceOverviewButton {
                                         position: menu,
                                         surface: InstanceOverviewSurface::Artwork {
-                                            reveal: *hovering.read() || focus() == Focus::Keyboard,
+                                            reveal: hovered || focus() == Focus::Keyboard,
                                         },
                                         name: title.clone(),
                                     }),
@@ -282,6 +282,9 @@ impl Component for ClusterCard {
                                         uses_bundles: self.cluster.uses_bundles(),
                                         name: title,
                                         list: false,
+                                        reveal: hovered
+                                            || focus() == Focus::Keyboard
+                                            || (active && opened_by_touch()),
                                     }),
                             ),
                     ),

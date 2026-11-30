@@ -14,9 +14,12 @@ use crate::i18n::t;
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::utils::{builtin_oneclient_title, sort_clusters_for_home};
-use crate::view::app::{
-    launch_button_label, launch_button_state, launch_syncing, shared_dir_taken,
-};
+use crate::view::app::{launch_button_state, launch_syncing, shared_dir_taken};
+
+const HOME_LAUNCH_WIDTH: f32 = 120.;
+const HOME_LAUNCH_INSET: f32 = 10.;
+const HOME_LAUNCH_ICON: f32 = 16.;
+const HOME_LAUNCH_GAP: f32 = 4.;
 
 #[derive(PartialEq)]
 pub struct ActiveClusterPanel;
@@ -175,21 +178,47 @@ fn launch_button(
     state: (&'static str, bool),
 ) -> impl IntoElement {
     let (label, enabled) = state;
-    let button = Button::new()
+    home_launch_control(label, enabled).on_press(move |_| {
+        if enabled {
+            dispatch.launch_cluster(cluster_id);
+        }
+    })
+}
+
+fn home_launch_control(text: &'static str, enabled: bool) -> Button {
+    let show_icon = text == t("oneclient.app.launch.launch");
+    let icon_space = if show_icon {
+        HOME_LAUNCH_ICON + HOME_LAUNCH_GAP
+    } else {
+        0.
+    };
+    Button::new()
         .primary()
         .medium()
         .font_size(text_size(16.))
         .font_weight(FontWeight::from(450))
         .enabled(enabled)
-        .padding(Gaps::new_symmetric(8., 24.))
-        // Wide enough for every launch stage, so the settings button beside it stays put
-        .width(Size::px(160.))
-        .on_press(move |_| {
-            if enabled {
-                dispatch.launch_cluster(cluster_id);
-            }
-        });
-    launch_button_label(button, label)
+        .alt(text)
+        .tooltip(text)
+        .padding(Gaps::new_symmetric(6., HOME_LAUNCH_INSET))
+        // Reserve the same space for every stage so the adjacent settings button stays put.
+        .width(Size::px(HOME_LAUNCH_WIDTH))
+        .child(
+            rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(HOME_LAUNCH_GAP)
+                .maybe_child(show_icon.then(|| Icon::new(IconType::Play).size(HOME_LAUNCH_ICON)))
+                .child(
+                    label()
+                        .text(text)
+                        .max_width(Size::px(
+                            HOME_LAUNCH_WIDTH - 2. * HOME_LAUNCH_INSET - icon_space,
+                        ))
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis),
+                ),
+        )
 }
 
 fn cluster_settings_button(cluster_id: i64) -> impl IntoElement {
@@ -206,4 +235,51 @@ fn cluster_settings_button(cluster_id: i64) -> impl IntoElement {
                 .size(20.)
                 .color(colors::on_art()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freya_testing::TestingRunner;
+    use std::time::Duration;
+
+    #[test]
+    fn home_launch_keeps_settings_in_place_when_the_label_changes() {
+        let (mut runner, ()) = TestingRunner::new(
+            || {
+                rect().vertical().children(
+                    [
+                        t("oneclient.app.launch.launch"),
+                        t("oneclient.app.launch.downloading"),
+                        "An intentionally long translated launch status",
+                    ]
+                    .into_iter()
+                    .map(|stage| {
+                        rect()
+                            .horizontal()
+                            .spacing(8.)
+                            .child(home_launch_control(
+                                stage,
+                                stage == t("oneclient.app.launch.launch"),
+                            ))
+                            .child(rect().width(Size::px(32.)).a11y_alt("Settings"))
+                    }),
+                )
+            },
+            (350., 200.).into(),
+            |_| (),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 4);
+
+        let leading_edges = runner.find_many(|node, element| {
+            let mut access = element.accessibility().builder.clone();
+            element.finish_accessibility(&mut access);
+            (access.label() == Some("Settings")).then(|| node.layout().area.min_x())
+        });
+        assert_eq!(leading_edges.len(), 3);
+        for edge in leading_edges {
+            assert!((edge - (HOME_LAUNCH_WIDTH + 8.)).abs() < 0.5, "{edge}");
+        }
+    }
 }

@@ -30,6 +30,17 @@ pub(crate) struct InstancePlay {
     pub name: String,
     /// List rows: a quiet brand tint instead of the solid fill the artwork cards use
     pub list: bool,
+    /// Home cards only show this shortcut while hovered. It always appears on focus.
+    pub reveal: bool,
+}
+
+fn play_visibility(button: Rect, visible: bool) -> Rect {
+    if visible {
+        button
+    } else {
+        // Keep keyboard and screen-reader access without a hidden pointer target.
+        button.opacity(0.).interactive(false)
+    }
 }
 
 fn direct_play(
@@ -73,6 +84,7 @@ impl Component for InstancePlay {
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
         let keyboard = focus() == Focus::Keyboard;
+        let visible = self.reveal || focus().is_focused();
 
         let dispatch = use_dispatch();
         let launcher = use_launcher();
@@ -153,6 +165,7 @@ impl Component for InstancePlay {
             } else {
                 colors::page_elevated()
             }),
+            Look::Glass if !visible => face.corner_radius(radius),
             Look::Glass => {
                 let tint = Color::from_rgb(14, 17, 22);
                 let alpha = match (pressed, hovered) {
@@ -273,15 +286,15 @@ impl Component for InstancePlay {
                     .child(Icon::new(IconType::Play).size(icon_px).color(ink)),
             );
 
-        tooltip.attach(button)
+        tooltip.attach(play_visibility(button, visible))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freya_testing::TestingRunner;
-    use std::{cell::Cell, rc::Rc};
+    use freya_testing::{TestingRunner, launch_test};
+    use std::{cell::Cell, rc::Rc, time::Duration};
 
     #[derive(Default)]
     struct Probe {
@@ -331,5 +344,50 @@ mod tests {
         runner.click_cursor((95., 40.));
         runner.sync_and_update();
         assert!(probe.selected.get());
+    }
+
+    #[test]
+    fn hidden_play_appears_on_card_hover_and_keyboard_focus() {
+        let id = AccessibilityId(42);
+        let mut runner = launch_test(move || {
+            let mut hovered = use_state(|| false);
+            let focused = use_focus(id)().is_focused();
+            let visible = hovered() || focused;
+            rect().expanded().background(Color::BLUE).child(
+                rect()
+                    .width(Size::px(120.))
+                    .height(Size::px(60.))
+                    .on_pointer_enter(move |_| hovered.set_if_modified(true))
+                    .on_pointer_leave(move |_| hovered.set_if_modified(false))
+                    .child(play_visibility(
+                        rect()
+                            .width(Size::px(32.))
+                            .height(Size::px(32.))
+                            .background(Color::RED)
+                            .a11y_id(id)
+                            .a11y_role(AccessibilityRole::Button)
+                            .a11y_focusable(true),
+                        visible,
+                    )),
+            )
+        });
+        let pixel = |runner: &mut TestingRunner| {
+            let image = skia_safe::Image::from_encoded(runner.render()).unwrap();
+            let raster = image.make_raster_image(None, None).unwrap();
+            raster.peek_pixels().unwrap().get_color((8, 14))
+        };
+
+        runner.move_cursor((160., 40.));
+        assert_eq!(pixel(&mut runner), skia_safe::Color::BLUE);
+        runner.move_cursor((80., 40.));
+        assert_eq!(pixel(&mut runner), skia_safe::Color::RED);
+        runner.move_cursor((16., 16.));
+        assert_eq!(pixel(&mut runner), skia_safe::Color::RED);
+        runner.move_cursor((160., 40.));
+        assert_eq!(pixel(&mut runner), skia_safe::Color::BLUE);
+
+        runner.run_in(|| id.request_focus());
+        runner.poll_n(Duration::ZERO, 3);
+        assert_eq!(pixel(&mut runner), skia_safe::Color::RED);
     }
 }

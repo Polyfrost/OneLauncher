@@ -250,6 +250,7 @@ impl Component for InstanceRow {
                                 uses_bundles: self.uses_bundles,
                                 name: self.title.clone(),
                                 list: true,
+                                reveal: true,
                             }),
                     ),
             )

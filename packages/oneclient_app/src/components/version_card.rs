@@ -253,6 +253,7 @@ impl Component for VersionCard {
                                                 uses_bundles: self.uses_bundles,
                                                 name: self.title.clone(),
                                                 list: false,
+                                                reveal: true,
                                             })
                                     })),
                             ),

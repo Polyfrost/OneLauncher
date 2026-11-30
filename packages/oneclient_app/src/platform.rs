@@ -154,6 +154,7 @@ pub fn follow_game(
 }
 
 pub fn open_url(url: &str) {
+    let url = url.trim();
     if !has_allowed_scheme(url) {
         tracing::warn!("refused to open url with a disallowed scheme: {url}");
         return;
@@ -265,14 +266,17 @@ fn scheme_is_dark(value: &zbus::zvariant::Value<'_>) -> Option<bool> {
     }
 }
 
+/// Some url handlers split arguments on control characters, so those are refused
 fn has_allowed_scheme(url: &str) -> bool {
-    let Some((scheme, _)) = url.split_once(':') else {
+    if url != url.trim() || url.chars().any(char::is_control) {
+        return false;
+    }
+
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
 
-    ALLOWED_URL_SCHEMES
-        .iter()
-        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    ALLOWED_URL_SCHEMES.contains(&parsed.scheme())
 }
 
 #[cfg(target_os = "linux")]
@@ -811,6 +815,33 @@ pub mod macos {
                 should_handle_reopen as *const core::ffi::c_void,
                 c"c@:@c".as_ptr(),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_allowed_scheme;
+
+    #[test]
+    fn only_well_formed_links_with_an_allowed_scheme_open() {
+        for url in [
+            "https://polyfrost.org",
+            "HTTP://localhost:8000/icon.png",
+            "mailto:someone@example.com",
+        ] {
+            assert!(has_allowed_scheme(url), "{url}");
+        }
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            r"C:\Windows\System32",
+            "https:",
+            " https://polyfrost.org",
+            "https://polyfrost.org\n--flag",
+            "http://example.com\u{0}",
+        ] {
+            assert!(!has_allowed_scheme(url), "{url:?}");
         }
     }
 }

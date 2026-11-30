@@ -83,6 +83,7 @@ const ZGC_MIN_HEAP_MB: u32 = 8192;
 
 const ZGC_RAM_PER_HEAP: u32 = 3;
 
+/// Matches the limit in Poly+'s JvmAdvisor
 const ZGC_MIN_CORES: u32 = 12;
 
 const INITIAL_HEAP_MB: u32 = 512;
@@ -100,9 +101,6 @@ pub fn performance_flags(
 
     let collector_chosen = custom_args.iter().any(|arg| is_collector_flag(arg));
 
-    // Poly+ advises against ZGC under 12 cores; the auto pick follows the same
-    // rule so the launcher never switches it on for a machine the client would
-    // ask to turn it off on again (#1343)
     let use_zgc = !collector_chosen
         && java_major >= 21
         && is_64_bit(java_arch)
@@ -700,16 +698,6 @@ mod tests {
         performance_flags(java_major, java_arch, mem_max, 65536, 16, &[])
     }
 
-    fn flags_on(
-        java_major: u32,
-        java_arch: &str,
-        mem_max: u32,
-        total_ram_mb: u32,
-        cpu_cores: u32,
-    ) -> Vec<String> {
-        performance_flags(java_major, java_arch, mem_max, total_ram_mb, cpu_cores, &[])
-    }
-
     fn custom(args: &str) -> Vec<String> {
         split_custom_args(args)
     }
@@ -791,11 +779,11 @@ mod tests {
 
     #[test]
     fn a_low_core_machine_gets_g1_rather_than_zgc() {
-        let flags = flags_on(21, "amd64", 16384, 65536, ZGC_MIN_CORES - 1);
+        let flags = performance_flags(21, "amd64", 16384, 65536, ZGC_MIN_CORES - 1, &[]);
         assert!(!flags.iter().any(|f| f.contains("UseZGC")));
         assert!(flags.contains(&"-XX:+UseG1GC".to_string()));
 
-        let flags = flags_on(21, "amd64", 16384, 65536, ZGC_MIN_CORES);
+        let flags = performance_flags(21, "amd64", 16384, 65536, ZGC_MIN_CORES, &[]);
         assert!(flags.contains(&"-XX:+UseZGC".to_string()));
     }
 

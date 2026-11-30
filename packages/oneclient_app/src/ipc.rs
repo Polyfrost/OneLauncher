@@ -43,8 +43,7 @@ impl IpcCommand {
     fn decode(line: &str) -> Option<Self> {
         let line = line.trim_end_matches(['\r', '\n']);
         if let Some(folder) = line.strip_prefix("LAUNCH ") {
-            let folder = folder.trim();
-            return (!folder.is_empty()).then(|| Self::Launch(folder.to_string()));
+            return crate::protocol::launch_folder(folder).map(Self::Launch);
         }
         if let Some(code) = line.strip_prefix("SHARE ") {
             return oneclient_core::sharing::ShareCode::parse(code)
@@ -348,6 +347,7 @@ mod tests {
         assert_eq!(IpcCommand::decode(""), None);
         assert_eq!(IpcCommand::decode("LAUNCH"), None);
         assert_eq!(IpcCommand::decode("LAUNCH   "), None);
+        assert_eq!(IpcCommand::decode("LAUNCH ../pack"), None);
         assert_eq!(IpcCommand::decode("RESTART"), None);
     }
 

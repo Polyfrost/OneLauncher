@@ -106,7 +106,12 @@ impl Component for PlaytimeChart {
                     .collect();
                 let readout: Vec<String> = months
                     .iter()
-                    .map(|(m, _)| format!("{} {}", month_abbr(m.month0()), m.year()))
+                    .map(|(m, _)| {
+                        tf(
+                            "oneclient.components.date_range_picker.month_year",
+                            &[&month_abbr(m.month0()), &m.year()],
+                        )
+                    })
                     .collect();
                 let best = values
                     .iter()

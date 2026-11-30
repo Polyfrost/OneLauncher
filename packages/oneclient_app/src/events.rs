@@ -583,8 +583,7 @@ pub async fn start_launcher(
 
     oneclient_net::status::start(state.services.requester.clone());
     crate::translations::start(state.services.requester.clone());
-    // the language may have installed before the launcher state existed, in
-    // which case the Discord worker is still on the English defaults
+    // The language may have been installed before the launcher state existed
     crate::translations::sync_discord_strings();
     oneclient_polyplus::start(
         std::sync::Arc::clone(&state.auth),

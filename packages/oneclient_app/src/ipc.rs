@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -98,7 +98,7 @@ static INBOX: Mutex<Option<UnboundedReceiver<IpcCommand>>> = Mutex::new(None);
 fn queue() -> &'static UnboundedSender<IpcCommand> {
     QUEUE.get_or_init(|| {
         let (commands, incoming) = unbounded_channel();
-        *INBOX.lock().unwrap() = Some(incoming);
+        *INBOX.lock().unwrap_or_else(PoisonError::into_inner) = Some(incoming);
         commands
     })
 }
@@ -116,7 +116,7 @@ pub fn listen(listener: Listener) {
 #[must_use]
 pub fn take_inbox() -> Option<UnboundedReceiver<IpcCommand>> {
     queue();
-    INBOX.lock().unwrap().take()
+    INBOX.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 enum BindError {

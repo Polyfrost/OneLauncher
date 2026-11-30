@@ -41,9 +41,17 @@ pub async fn apply_bundle_java_override(
     let profile = get_profile_or_default(db, &global, Some(profile_name)).await?;
 
     if profile.java_path.is_none() {
+        let info = super::prepare::cluster_version_info(state, cluster_id).await?;
+        let native_ok = crate::game::natives::native_java_ok(&info);
         let runtime = state
             .java
-            .prepare(major, false, search_for_java, auto_install_java, progress)
+            .prepare(
+                major,
+                native_ok,
+                search_for_java,
+                auto_install_java,
+                progress,
+            )
             .await?;
 
         state

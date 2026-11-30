@@ -551,6 +551,14 @@ fn query_score(p: &PackageEntry, query: &SearchQuery) -> Option<MatchScore> {
     query.best_score([p.name.as_str(), p.file_name.as_str()])
 }
 
+fn search_hidden_filter(saved: HiddenFilter, query: &SearchQuery) -> HiddenFilter {
+    if query.is_empty() {
+        saved
+    } else {
+        HiddenFilter::Show
+    }
+}
+
 /// Search is scoped to the active tab a package must match the tab *and* the query
 /// `Tab::All` searches the whole cluster
 fn visible_packages(
@@ -729,36 +737,7 @@ impl Component for PackageManager {
         let layout = view.layout;
         let query = SearchQuery::new(&search.read());
 
-        let searching = !query.is_empty();
         let filters = view.filters;
-        // A search has to surface hidden packages or a query could never reach
-        // them. Whatever the user picked before the search is remembered and
-        // resumes afterwards - resetting straight to Hide also wiped their
-        // choice every time the page was opened fresh (#957).
-        let chosen_hidden = use_state(|| None::<HiddenFilter>);
-        use_side_effect_with_deps(&searching, move |&searching| {
-            let mut filters = filters;
-            let mut chosen_hidden = chosen_hidden;
-            let current = filters
-                .peek()
-                .get(HiddenFilter::STORAGE_KEY)
-                .and_then(|key| HiddenFilter::from_key(key));
-            if searching {
-                chosen_hidden.set(current);
-                if current != Some(HiddenFilter::Show) {
-                    filters
-                        .write()
-                        .insert(HiddenFilter::STORAGE_KEY.into(), HiddenFilter::Show.key().into());
-                }
-            } else {
-                let restored = (*chosen_hidden.read()).or(current).unwrap_or(HiddenFilter::Hide);
-                if current != Some(restored) {
-                    filters
-                        .write()
-                        .insert(HiddenFilter::STORAGE_KEY.into(), restored.key().into());
-                }
-            }
-        });
         let sort_mode = sort
             .read()
             .as_deref()
@@ -770,11 +749,12 @@ impl Component for PackageManager {
             .get(EnabledFilter::STORAGE_KEY)
             .and_then(|key| EnabledFilter::from_key(key))
             .unwrap_or(EnabledFilter::All);
-        let hidden = filters
+        let saved_hidden = filters
             .read()
             .get(HiddenFilter::STORAGE_KEY)
             .and_then(|key| HiddenFilter::from_key(key))
             .unwrap_or(HiddenFilter::Hide);
+        let hidden = search_hidden_filter(saved_hidden, &query);
         let card_layout = CardLayout::from(*layout.read());
 
         let bisecting = self.bisecting;
@@ -877,7 +857,7 @@ impl Component for PackageManager {
                     chosen.iter().filter(|p| p.enabled != enabled).collect();
                 let actions: Vec<ClusterAction> = targets
                     .iter()
-                    .filter_map(|p| toggle_action(p, cluster_id, enabled))
+                    .filter_map(|p| toggle_action(p, cluster_id, content_type, enabled))
                     .collect();
                 if actions.is_empty() {
                     return;
@@ -888,13 +868,13 @@ impl Component for PackageManager {
                 }
                 let (folders, targets): (Vec<&PackageEntry>, Vec<&PackageEntry>) = targets
                     .into_iter()
-                    .filter(|p| toggle_action(p, cluster_id, false).is_some())
+                    .filter(|p| toggle_action(p, cluster_id, content_type, false).is_some())
                     .partition(|p| p.folder_pack().is_some());
                 if !folders.is_empty() {
                     mutation.mutate(ClusterAction::Batch(
                         folders
                             .iter()
-                            .filter_map(|p| toggle_action(p, cluster_id, false))
+                            .filter_map(|p| toggle_action(p, cluster_id, content_type, false))
                             .collect(),
                     ));
                 }
@@ -990,6 +970,7 @@ impl Component for PackageManager {
                             .chain(folder_deletable.iter().map(|(name, enabled)| {
                                 ClusterAction::RemoveFolderPack {
                                     cluster_id,
+                                    content_type,
                                     name: name.clone(),
                                     enabled: *enabled,
                                 }
@@ -1034,7 +1015,7 @@ impl Component for PackageManager {
                 sort_mode,
                 filters,
                 show,
-                hidden,
+                saved_hidden,
                 layout,
                 cluster_id,
                 package_type,
@@ -1274,6 +1255,14 @@ mod tests {
             bundled_delete_action(installed, 1),
             Some(ClusterAction::SetBundlePackageRemoved { removed: true, .. })
         ));
+    }
+
+    #[test]
+    fn search_shows_hidden_packages_without_changing_the_choice() {
+        for saved in [HiddenFilter::Hide, HiddenFilter::Show] {
+            assert!(search_hidden_filter(saved, &SearchQuery::new("")) == saved);
+            assert!(search_hidden_filter(saved, &SearchQuery::new("a")) == HiddenFilter::Show);
+        }
     }
 
     #[test]

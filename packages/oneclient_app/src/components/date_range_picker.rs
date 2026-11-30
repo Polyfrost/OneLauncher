@@ -195,7 +195,10 @@ fn month_header(
         .child(arrow(IconType::ChevronsLeft, can_prev, back, -1))
         .child(
             label()
-                .text(format!("{} {}", month_name(shown.month0()), shown.year()))
+                .text(tf(
+                    "oneclient.components.date_range_picker.month_year",
+                    &[&month_name(shown.month0()), &shown.year()],
+                ))
                 .font_size(text_size(13.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .width(Size::flex(1.0))

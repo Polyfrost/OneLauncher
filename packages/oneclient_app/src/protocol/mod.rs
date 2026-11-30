@@ -52,20 +52,14 @@ pub fn parse_launch_url(raw: &str) -> Option<String> {
     }
 
     let folder = percent_decode_str(path).decode_utf8().ok()?;
-    let folder = folder.trim();
-    is_cluster_folder(folder).then(|| folder.to_string())
+    launch_folder(&folder)
 }
 
-/// Whether `folder` can only ever name one folder inside the clusters
-/// directory. Cluster folders are made through `ClusterManager::sanitize_name`,
-/// but a launch link arrives from outside the launcher, so it is checked here
-/// instead of being trusted to be well formed
+/// Accepts a single folder name, never a path
 #[must_use]
-pub fn is_cluster_folder(folder: &str) -> bool {
-    !folder.is_empty()
-        && folder != "."
-        && folder != ".."
-        && !folder.contains(['/', '\\', '\0'])
+pub fn launch_folder(value: &str) -> Option<String> {
+    let folder = value.trim();
+    oneclient_common::paths::is_shared_group_name(folder).then(|| folder.to_string())
 }
 
 #[must_use]

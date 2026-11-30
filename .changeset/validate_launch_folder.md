@@ -2,4 +2,4 @@
 default: patch
 ---
 
-A launch link can no longer name a folder outside the clusters directory
+Launch requests that name a path instead of an instance are ignored

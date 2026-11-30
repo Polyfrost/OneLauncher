@@ -450,6 +450,7 @@ pub fn viewer_controls(
 
     let search_input = {
         let base = TextInput::new(search)
+            .clearable()
             .a11y_id(search_id)
             .enabled(has_log)
             .leading(
@@ -632,6 +633,7 @@ impl Component for LogPicker {
                             )
                             .child(
                                 TextInput::new(filter)
+                                    .clearable()
                                     .auto_focus(true)
                                     .placeholder(t("oneclient.cluster.logs.picker.search"))
                                     .leading(

@@ -622,6 +622,7 @@ fn header(
         )
         .child(
             TextInput::new(query)
+                .clearable()
                 .width(Size::px(search_width))
                 .placeholder(t("oneclient.browser.index.search"))
                 .leading(
@@ -658,6 +659,7 @@ fn target_pill(verb: &'static str, name: &str) -> impl IntoElement {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn results_toolbar(
     total: usize,
     current_page: usize,
@@ -796,7 +798,7 @@ impl Component for SidePicker {
 /// Falls back to the bare version while the manifest hasn't arrived or doesn't cover it
 fn version_name(metadata: &[VersionMetadata], cluster: &Cluster) -> String {
     if cluster.user_created {
-        return format!("{} {}", cluster.mc_version, cluster.mc_loader);
+        return cluster.default_name();
     }
     parse_mc_version(&cluster.mc_version)
         .and_then(|parsed| {

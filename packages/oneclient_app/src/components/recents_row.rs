@@ -154,11 +154,7 @@ impl Component for ClusterCard {
         let eased = stagger_eased(self.progress, self.index, self.items);
         let rise = (1.0 - eased) * CARD_RISE_PX;
 
-        let title = if self.cluster.user_created {
-            self.cluster.name.clone()
-        } else {
-            format!("{} {}", self.cluster.mc_version, self.cluster.mc_loader)
-        };
+        let title = self.cluster.name.clone();
 
         let cluster_id = self.cluster.id;
         let mod_tabs = !self.cluster.lacks_mod_loader();

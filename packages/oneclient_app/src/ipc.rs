@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -98,7 +98,7 @@ static INBOX: Mutex<Option<UnboundedReceiver<IpcCommand>>> = Mutex::new(None);
 fn queue() -> &'static UnboundedSender<IpcCommand> {
     QUEUE.get_or_init(|| {
         let (commands, incoming) = unbounded_channel();
-        *INBOX.lock().unwrap() = Some(incoming);
+        *INBOX.lock().unwrap_or_else(PoisonError::into_inner) = Some(incoming);
         commands
     })
 }
@@ -116,7 +116,7 @@ pub fn listen(listener: Listener) {
 #[must_use]
 pub fn take_inbox() -> Option<UnboundedReceiver<IpcCommand>> {
     queue();
-    INBOX.lock().unwrap().take()
+    INBOX.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 enum BindError {
@@ -241,7 +241,6 @@ mod imp {
 #[cfg(unix)]
 mod imp {
     use super::{BindError, IpcCommand, exchange, handle};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::mpsc::UnboundedSender;
@@ -285,7 +284,7 @@ mod imp {
     /// keep other local users from sending a launch of their choosing
     fn bound(path: &Path) -> std::io::Result<Listener> {
         let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        polyio::set_owner_only(path)?;
 
         Ok(Listener {
             listener,

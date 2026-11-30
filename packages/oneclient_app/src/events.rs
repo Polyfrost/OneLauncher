@@ -388,6 +388,7 @@ impl EventPump {
             let station = self.station;
             spawn_global(async move { crate::hooks::resync_chat(station).await });
             spawn_global(async move { crate::hooks::load_self_status(station).await });
+            spawn_global(crate::hooks::wardrobe::invalidate_colors());
         }
         for toast in toasts {
             let actions = self.actions.clone();

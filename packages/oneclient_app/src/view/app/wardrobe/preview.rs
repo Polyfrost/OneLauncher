@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use freya::prelude::*;
 use oneclient_polyplus::api::{self, SkinModel};
+use oneclient_polyplus::colors::{AURA_SLOT, SavedColors};
 use uuid::Uuid;
 
 use super::page::{
@@ -11,9 +12,12 @@ use super::page::{
 };
 use super::parts::{BACK_YAW, CapeSource, CoverThumb, FRONT_YAW, LookThumb, money, price_label};
 use crate::components::{
-    Button, ColorPicker, Icon, IconType, ScrollArea, Segment, SegmentedControl, TextInput,
+    Button, ColorPicker, ColorSlot, Icon, IconType, ScrollArea, Segment, SegmentedControl,
+    TextInput,
 };
-use crate::hooks::wardrobe::{WardrobeAction, use_transactions};
+use crate::hooks::wardrobe::{
+    ColorEdit, CosmeticBundleKeys, WardrobeAction, use_cosmetic_bundle, use_transactions,
+};
 use crate::hooks::{query_error, query_is_loading, settled_or_loading};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
@@ -355,7 +359,7 @@ impl Component for PreviewPanel {
                 let chips: Vec<Element> = options
                     .into_iter()
                     .map(|(text, pick)| {
-                        let group_id = group.id;
+                        let group_key = group.key();
                         let mut picks = shared.variant_picks;
                         let mut trying_on = shared.trying_on;
                         VariantChip {
@@ -363,7 +367,7 @@ impl Component for PreviewPanel {
                             text,
                             // Picking only previews; the Equip button below applies it
                             on_press: EventHandler::new(move |()| {
-                                picks.write().insert(group_id, pick.clone());
+                                picks.write().insert(group_key, pick.clone());
                                 trying_on.set(true);
                             }),
                         }
@@ -471,7 +475,29 @@ impl Component for PreviewPanel {
                     )
                     .into_element()
             });
-        let footer: Vec<Element> = variants.into_iter().chain(particles).collect();
+        let colors = owned.map(|group| {
+            let cosmetics = data
+                .resolved_pick(group)
+                .into_iter()
+                .filter_map(|(_, id)| Some((id, CosmeticBundleKeys::of(data.variant(id)?.1)?)))
+                .collect();
+            ColorEditor {
+                account: data.account,
+                name: group.name.clone(),
+                aura: group.kind == api::CosmeticType::Aura,
+                cosmetics,
+                saved: data.colors.clone(),
+                error: data.colors_error.clone(),
+                busy: data.busy,
+                shared,
+            }
+            .into_element()
+        });
+        let footer: Vec<Element> = variants
+            .into_iter()
+            .chain(particles)
+            .chain(colors)
+            .collect();
 
         let mut overlay = rect()
             .position(Position::new_absolute().top(0.).left(0.))
@@ -528,7 +554,7 @@ impl Component for PreviewPanel {
                     None,
                     owned
                         .and_then(|group| data.selected_variant(group))
-                        .and_then(|variant| variant.url.clone())
+                        .and_then(|variant| data.bundle_keys(variant))
                         .map(CapeSource::Plus),
                 )
             }
@@ -549,7 +575,7 @@ impl Component for PreviewPanel {
             equipped.retain(|_, id| group.variants.iter().all(|variant| variant.id != *id));
             data.resolved_pick(group)
                 .into_iter()
-                .filter_map(|(slot, id)| Some((slot, data.variant(id)?.1.url.clone()?)))
+                .filter_map(|(slot, id)| Some((slot, data.bundle_keys(data.variant(id)?.1)?)))
                 .collect()
         });
         let cosmetics = data.look_cosmetics(&equipped, try_on);
@@ -565,12 +591,25 @@ impl Component for PreviewPanel {
         panel_box()
             .width(Size::fill())
             .height(Size::fill())
-            .center()
+            .vertical()
+            .content(Content::Flex)
+            .main_align(Alignment::Center)
+            .cross_align(Alignment::Center)
             .child(
                 rect()
                     .width(Size::fill())
-                    .height(Size::percent(80.))
-                    .min_height(Size::px(330.))
+                    // Beside a footer the model shrinks, clear of it and of the heading
+                    .padding(Gaps::new(
+                        if footer.is_empty() { 0. } else { 64. },
+                        0.,
+                        0.,
+                        0.,
+                    ))
+                    .height(if footer.is_empty() {
+                        Size::percent(80.)
+                    } else {
+                        Size::flex(1.)
+                    })
                     .child(LookThumb {
                         uuid: data.uuid.clone(),
                         skin,
@@ -586,14 +625,191 @@ impl Component for PreviewPanel {
             .child(overlay)
             .maybe_child((!footer.is_empty()).then(|| {
                 rect()
-                    .position(Position::new_absolute().bottom(0.).left(0.))
-                    .layer(Layer::Relative(1))
                     .vertical()
                     .width(Size::fill())
                     .padding(Gaps::new_all(12.))
                     .spacing(8.)
                     .children(footer)
             }))
+    }
+}
+
+const COLOR_ROWS: f32 = 3.;
+const COLOR_ROW_HEIGHT: f32 = 44.;
+
+/// Pickers for the palette slots the picked cosmetics let players recolor
+#[derive(PartialEq)]
+struct ColorEditor {
+    account: Uuid,
+    name: String,
+    aura: bool,
+    cosmetics: Vec<(i32, CosmeticBundleKeys)>,
+    saved: Option<SavedColors>,
+    error: Option<String>,
+    busy: bool,
+    shared: Shared,
+}
+
+impl Component for ColorEditor {
+    fn render(&self) -> impl IntoElement {
+        // A pick is one cosmetic, or one for each hand
+        let keys = |index: usize| self.cosmetics.get(index).map(|(_, keys)| keys.clone());
+        let bundles = [use_cosmetic_bundle(keys(0)), use_cosmetic_bundle(keys(1))];
+        let cosmetics: Vec<(i32, Vec<ColorSlot>)> = self
+            .cosmetics
+            .iter()
+            .zip(&bundles)
+            .filter_map(|((id, _), query)| {
+                let mut slots = settled_or_loading(query)?.engine?.color_slots();
+                // The particle color picker covers it
+                slots.retain(|slot| !self.aura || slot.id != AURA_SLOT);
+                Some((*id, slots))
+            })
+            .filter(|(_, slots)| !slots.is_empty())
+            .collect();
+        let Some((first, _)) = cosmetics.first() else {
+            return rect().into_element();
+        };
+
+        let panel = rect()
+            .vertical()
+            .width(Size::fill())
+            .padding(Gaps::new_all(10.))
+            .spacing(8.)
+            .corner_radius(rounded(12.))
+            .background(colors::component_bg())
+            .border(border_all_color(1., colors::component_border()));
+        let note = |text: String| {
+            label()
+                .text(text)
+                .font_size(text_size(12.))
+                .color(colors::fg_secondary())
+        };
+        let Some(saved) = &self.saved else {
+            let text = self.error.clone();
+            return panel
+                .child(note(text.unwrap_or_else(|| {
+                    t("oneclient.wardrobe.colors.loading").into()
+                })))
+                .into_element();
+        };
+
+        let targets: Vec<(i32, Vec<String>)> = cosmetics
+            .iter()
+            .map(|(id, slots)| (*id, slots.iter().map(|slot| slot.id.clone()).collect()))
+            .collect();
+        let has_saved = targets.iter().any(|(id, slots)| {
+            let palette = saved.palettes.get(id);
+            palette.is_some_and(|palette| palette.keys().any(|slot| slots.contains(slot)))
+        });
+        let active = saved.active.contains(first);
+        let apply = {
+            let (account, aura, name) = (self.account, self.aura, self.name.clone());
+            let shared = self.shared;
+            EventHandler::new(move |edit: ColorEdit| {
+                let action = WardrobeAction::CosmeticColors {
+                    account,
+                    cosmetics: targets.clone(),
+                    aura,
+                    edit,
+                    name: name.clone(),
+                };
+                perform(shared.action, shared.status, action);
+            })
+        };
+
+        let mut rows: Vec<(i32, &ColorSlot)> = Vec::new();
+        for (id, slots) in &cosmetics {
+            for slot in slots {
+                if rows.iter().all(|(_, other)| other.id != slot.id) {
+                    rows.push((*id, slot));
+                }
+            }
+        }
+        let height = (rows.len() as f32).min(COLOR_ROWS) * COLOR_ROW_HEIGHT;
+        // Room for the scrollbar
+        let gutter = if rows.len() as f32 > COLOR_ROWS {
+            14.
+        } else {
+            0.
+        };
+        let rows = rows.into_iter().map(|(id, slot)| {
+            let custom = saved.worn(id).get(&slot.id).map(|rgb| *rgb as u32);
+            let rgb = custom.unwrap_or(slot.rgb);
+            let shown = Color::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+            let (apply, slot_id, busy) = (apply.clone(), slot.id.clone(), self.busy);
+            rect()
+                .key((id, slot.id.clone()))
+                .horizontal()
+                .width(Size::fill())
+                .height(Size::px(COLOR_ROW_HEIGHT))
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(8.)
+                .child(
+                    note(slot.name.clone())
+                        .width(Size::flex(1.))
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis),
+                )
+                .child(
+                    ColorPicker::new(shown, |_| {}).on_close(move |picked: Color| {
+                        let picked = (u32::from(picked.r()) << 16)
+                            | (u32::from(picked.g()) << 8)
+                            | u32::from(picked.b());
+                        if picked != rgb && !busy {
+                            apply.call(ColorEdit::Slot(slot_id.clone(), picked as i32));
+                        }
+                    }),
+                )
+                .into_element()
+        });
+
+        let (toggle, reset) = (apply.clone(), apply.clone());
+        panel
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .child(note(t("oneclient.wardrobe.colors.title").into()).width(Size::flex(1.)))
+                    // Hiding an aura's palette would hide its particle color too
+                    .maybe_child((has_saved && !self.aura).then(|| {
+                        Button::new()
+                            .ghost()
+                            .small()
+                            .enabled(!self.busy)
+                            .on_press(move |_| toggle.call(ColorEdit::Active(!active)))
+                            .text(if active {
+                                t("oneclient.wardrobe.colors.use_original")
+                            } else {
+                                t("oneclient.wardrobe.colors.use_custom")
+                            })
+                    }))
+                    .maybe_child(has_saved.then(|| {
+                        Button::new()
+                            .ghost()
+                            .small()
+                            .enabled(!self.busy)
+                            .on_press(move |_| reset.call(ColorEdit::Reset))
+                            .text(t("oneclient.common.reset"))
+                    })),
+            )
+            .child(
+                ScrollArea::new()
+                    .width(Size::fill())
+                    .height(Size::px(height))
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::fill())
+                            .padding(Gaps::new(0., gutter, 0., 0.))
+                            .children(rows),
+                    ),
+            )
+            .into_element()
     }
 }
 

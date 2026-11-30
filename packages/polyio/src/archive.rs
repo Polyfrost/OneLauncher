@@ -1,7 +1,7 @@
 #![allow(deprecated)]
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_zip::StoredZipEntry;
 use async_zip::base::read::seek::ZipFileReader;
@@ -61,6 +61,7 @@ pub async fn unzip_bytes_filtered(
         filter_entries,
         None::<fn(&str) -> String>,
         None,
+        false,
     )
     .await
 }
@@ -90,6 +91,54 @@ pub async fn extract_zip(
         .await
     })
     .await
+}
+
+#[tracing::instrument(
+    level = "debug",
+    skip(zip_path, dest_path),
+    fields(
+        zip_path = %zip_path.as_ref().display(),
+        dest_path = %dest_path.as_ref().display()
+    )
+)]
+pub async fn extract_zip_exact(
+    zip_path: impl AsRef<std::path::Path>,
+    dest_path: impl AsRef<std::path::Path>,
+) -> PolyIOResult<()> {
+    let zip_path = zip_path.as_ref().to_path_buf();
+    let dest_path = dest_path.as_ref().to_path_buf();
+
+    off_caller_thread(move || async move {
+        let reader = open_zip_file(&zip_path).await?;
+        extract_entries(
+            reader,
+            &dest_path,
+            None::<fn(&str) -> bool>,
+            None::<fn(&str) -> String>,
+            None,
+            true,
+        )
+        .await
+    })
+    .await
+}
+
+fn exact_path(name: &str) -> PolyIOResult<PathBuf> {
+    let parts = name.strip_suffix('/').unwrap_or(name).split('/');
+    let mut path = PathBuf::new();
+    for part in parts {
+        let unsafe_part = matches!(part, "" | "." | "..")
+            || part.contains('\0')
+            || cfg!(windows) && sanitize_filename::sanitize(part) != part;
+        if unsafe_part {
+            return Err(IOError::IOError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the archive holds an unsafe path {name:?}"),
+            )));
+        }
+        path.push(part);
+    }
+    Ok(path)
 }
 
 /// Inflating an archive is CPU work sitting between short async writes, and
@@ -129,6 +178,7 @@ pub async fn extract_zip_filtered(
         filter_entries,
         modify_entry_name,
         None,
+        false,
     )
     .await
 }
@@ -164,6 +214,7 @@ pub async fn extract_zip_limited(
             Some(filter),
             None::<fn(&str) -> String>,
             Some(max_bytes),
+            false,
         )
         .await
     })
@@ -176,8 +227,11 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
     filter_entries: Option<impl Fn(&str) -> bool>,
     modify_entry_name: Option<impl Fn(&str) -> String>,
     max_bytes: Option<u64>,
+    exact: bool,
 ) -> PolyIOResult<()> {
     let entries = reader.file().entries().to_vec();
+    #[cfg(unix)]
+    let mut dir_modes = Vec::new();
     let mut written = 0u64;
 
     for (index, entry) in entries.iter().enumerate() {
@@ -193,10 +247,23 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
             .as_ref()
             .map_or_else(|| old_name.to_string(), |modify| modify(&old_name));
 
-        let path = dest_path.join(crate::sanitize_path(name));
+        let path = dest_path.join(if exact {
+            exact_path(&name)?
+        } else {
+            crate::sanitize_path(name)
+        });
 
         if old_name.ends_with('/') {
             crate::create_dir_all(&path).await?;
+            #[cfg(unix)]
+            if exact
+                && let Some(mode) = entry
+                    .unix_permissions()
+                    .map(u32::from)
+                    .filter(|mode| mode & 0o777 != 0)
+            {
+                dir_modes.push((path, (mode & 0o777) | 0o700));
+            }
         } else {
             if let Some(parent) = path.parent() {
                 crate::create_dir_all(parent).await?;
@@ -230,10 +297,17 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
             {
                 use std::os::unix::fs::PermissionsExt;
 
-                let mode = (mode & 0o777) | 0o600;
+                let mode = (mode & 0o777) | if exact { 0 } else { 0o600 };
                 tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).await?;
             }
         }
+    }
+
+    #[cfg(unix)]
+    for (path, mode) in dir_modes.into_iter().rev() {
+        use std::os::unix::fs::PermissionsExt;
+
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).await?;
     }
 
     Ok(())
@@ -538,6 +612,25 @@ pub async fn extract_tar_gz(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_paths_keep_names_and_stay_inside_the_target() {
+        assert_eq!(
+            exact_path("world/region/").unwrap(),
+            Path::new("world").join("region")
+        );
+        for bad in ["", "/", "/etc/passwd", "../a", "a/../b", "a//b", "a/./b", "a\0b"] {
+            assert!(exact_path(bad).is_err(), "{bad:?}");
+        }
+        for name in ["a\\b", "a:b", "a?b", "C:\\x"] {
+            let path = exact_path(name);
+            if cfg!(windows) {
+                assert!(path.is_err(), "{name:?}");
+            } else {
+                assert_eq!(path.unwrap(), Path::new(name));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn an_oversized_entry_is_refused_instead_of_read() {

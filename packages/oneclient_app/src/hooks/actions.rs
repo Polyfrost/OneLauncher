@@ -1659,7 +1659,7 @@ impl Actions {
                             && router.full_route_string().parse::<crate::routes::Route>().ok()
                                 != Some(mods.clone())
                         {
-                            let _ = router.push(mods);
+                            let _ = router.push(mods.target());
                         }
                     }
                 }

@@ -29,7 +29,7 @@ impl App for OneClientApp {
     fn render(&self) -> impl IntoElement {
         let needs_location = self.needs_location;
 
-        // Radio state is `!Send` so every writer runs on the UI thread `spawn_in_window`
+        // Radio state is `!Send` so every writer runs on the UI thread `spawn_global`
         let station = use_provide_station(move || AppState {
             launcher: LauncherInit {
                 needs_location,
@@ -45,6 +45,8 @@ impl App for OneClientApp {
             platform::register_main_window(Platform::window_id());
             #[cfg(target_os = "macos")]
             platform::macos::handle_dock_reopen();
+            #[cfg(target_os = "macos")]
+            platform::macos::handle_quit();
         });
 
         let actions = use_hook(move || {
@@ -234,6 +236,9 @@ fn main() {
     }
     .expect("Failed to initialize logger");
 
+    #[cfg(unix)]
+    oneclient_app::servers::quit_on_signals();
+
     match adopted {
         Ok(Some(from)) => {
             tracing::info!(from = %from.display(), "moved out of the old launcher folder")
@@ -324,6 +329,7 @@ fn main() {
     }
 
     launch(launch_config);
+    oneclient_app::servers::stop_all_blocking();
 }
 
 fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig {

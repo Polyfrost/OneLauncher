@@ -17,7 +17,7 @@ pub use chat::{
     start_invite_join,
 };
 
-pub use debounce::use_debounced;
+pub use debounce::{SaveGuard, settle_saves, use_debounced, use_debounced_save};
 pub use hold_countdown::use_hold_countdown;
 pub use overlay_claims::{
     EnclosingOverlays, OverlayClaims, use_enclosing_overlays, use_overlay_claim,
@@ -88,7 +88,7 @@ pub use queries::{
     use_add_offline_account, use_available_bundles, use_begin_microsoft_login,
     use_bundle_overrides, use_bundle_updates, use_bundles_with_status, use_cached_image,
     use_cancel_microsoft_login, use_changelog, use_cluster, use_cluster_analytics,
-    use_cluster_content, use_cluster_logs, use_cluster_mutation, use_cluster_profile,
+    run_cluster_action, use_cluster_content, use_cluster_logs, use_cluster_mutation, use_cluster_profile,
     use_cluster_screenshots, use_cluster_settings, use_clusters, use_current_account,
     use_default_account, use_disable_warnings, use_discard_leftovers, use_finish_microsoft_login,
     use_folder_packs, use_game_profile, use_game_versions, use_global_analytics,
@@ -111,6 +111,12 @@ pub use queries::{
 pub use queries::{GraphicsBackendQuery, use_graphics_backend, use_has_game_options};
 pub(crate) use queries::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,
+};
+pub use queries::{
+    ServerFiles, ServerIcon, ServerRun, invalidate_server, invalidate_server_settings, use_server,
+    use_platform_available, use_plugin_versions, use_server_files, use_server_mod_updates,
+    use_server_logs, use_server_mods, use_server_run,
+    use_servers,
 };
 pub use queries::{
     add_world_datapacks, delete_world, delete_world_datapack, invalidate_world_contents,
@@ -236,6 +242,22 @@ pub fn use_social_tab() -> crate::state::SocialTab {
 
 pub fn use_social_popped_notice() -> bool {
     use_radio(AppChannel::Social).read().social_popped_notice
+}
+
+pub fn use_server_hub() -> crate::servers::ServerHub {
+    use_radio(AppChannel::Servers).read().servers.clone()
+}
+
+pub fn use_server_console(id: &str) -> std::sync::Arc<Vec<std::sync::Arc<str>>> {
+    use_radio(AppChannel::ServerConsole)
+        .read()
+        .servers
+        .get(id)
+        .lines
+}
+
+pub fn use_live_server_count() -> usize {
+    use_radio(AppChannel::ServerCount).read().servers.live_count()
 }
 
 pub fn use_game_snapshot() -> GameState {

@@ -992,6 +992,23 @@ fn notify_reset(
     }
 }
 
+pub async fn run_cluster_action(action: ClusterAction) {
+    let result = ClusterMutation.run(&action).await;
+    ClusterMutation.on_settled(&action, &result).await;
+}
+
 pub fn use_cluster_mutation() -> UseMutation<ClusterMutation> {
     use_mutation(Mutation::new(ClusterMutation))
+}
+
+#[cfg(test)]
+mod context_free_tests {
+    #[tokio::test]
+    async fn cluster_actions_run_without_a_freya_context() {
+        let _contexts = freya::prelude::GlobalContexts::register();
+        super::run_cluster_action(super::ClusterAction::DeleteSharedGroup {
+            name: "missing".into(),
+        })
+        .await;
+    }
 }

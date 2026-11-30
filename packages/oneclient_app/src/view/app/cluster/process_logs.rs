@@ -93,7 +93,7 @@ impl Component for ProcessLogs {
 /// Original line numbers of the visible lines, `None` when unfiltered
 type Numbers = Option<Arc<Vec<usize>>>;
 
-struct LiveLogFilter {
+pub(crate) struct LiveLogFilter {
     search: String,
     level: LevelFilter,
     processed: usize,
@@ -104,7 +104,7 @@ struct LiveLogFilter {
 }
 
 impl LiveLogFilter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             search: String::new(),
             level: LevelFilter::All,
@@ -116,7 +116,7 @@ impl LiveLogFilter {
         }
     }
 
-    fn update(
+    pub(crate) fn update(
         &mut self,
         lines: &Arc<Vec<Arc<str>>>,
         search: &str,

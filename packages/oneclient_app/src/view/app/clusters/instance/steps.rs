@@ -25,7 +25,7 @@ use crate::components::{
     TextInput, centered_spinner,
 };
 use crate::hooks::{
-    ClusterAction, settled_or_loading, shared_mod_keys, toggle_keys, use_cluster_mutation,
+    ClusterAction, run_cluster_action, settled_or_loading, shared_mod_keys, toggle_keys,
     use_clusters, use_dispatch, use_shared_groups,
 };
 use crate::i18n::{t, tf};
@@ -325,7 +325,6 @@ impl Component for FolderStep {
     fn render(&self) -> impl IntoElement {
         let groups = settled_or_loading(&use_shared_groups()).unwrap_or_default();
         let clusters = settled_or_loading(&use_clusters()).unwrap_or_default();
-        let mutation = use_cluster_mutation();
         let dispatch = use_dispatch();
         let cards = [
             (
@@ -423,7 +422,7 @@ impl Component for FolderStep {
                         let group = group.clone();
                         let mut folder = folder;
                         let picked = selected == FolderChoice::Custom(group.clone());
-                        spawn_in_window(async move {
+                        spawn_global(async move {
                             let linked = match oneclient_common::paths::shared_group_dir(Some(&group)) {
                                 Ok(dir) => polyio::symlink_metadata(dir)
                                     .await
@@ -451,10 +450,13 @@ impl Component for FolderStep {
                             if !matches!(dispatch.events().ask(prompt).await, Ok(Some(_))) {
                                 return;
                             }
-                            if picked {
-                                folder.set(FolderChoice::Shared);
+                            if picked
+                                && let Some(mut folder) = folder.try_write()
+                            {
+                                *folder = FolderChoice::Shared;
                             }
-                            mutation.mutate(ClusterAction::DeleteSharedGroup { name: group });
+                            run_cluster_action(ClusterAction::DeleteSharedGroup { name: group })
+                                .await;
                         });
                     })
                     .child(Icon::new(IconType::Trash01).size(16.));

@@ -49,7 +49,7 @@ pub fn use_ipc_commands() {
                         if let Some(cluster_id) = running {
                             match ROUTER.get() {
                                 Some(router) => {
-                                    let _ = router.push(Route::ProcessLogs { cluster_id });
+                                    let _ = router.push(Route::ProcessLogs { cluster_id }.target());
                                 }
                                 None => PENDING_LOGS.set(Some(cluster_id)),
                             }

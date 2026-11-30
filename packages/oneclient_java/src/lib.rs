@@ -13,7 +13,7 @@ mod store;
 
 pub mod vendors;
 
-pub use checker::{JavaCheckInfo, check_java_runtime};
+pub use checker::{JavaCheckInfo, check_headless_java_runtime, check_java_runtime};
 pub use data::{JavaPackage, JavaRuntime, PackageArchive, java_executable_relative_path};
 pub use error::{JavaError, JavaResult};
 pub use install::{install_package, is_launcher_managed};

@@ -43,6 +43,7 @@ async fn reinstalling_a_disabled_mod_switches_it_on() {
             primary: true,
             size: bytes.len() as u64,
             fingerprint: None,
+            sha256: None,
         }],
         dependencies: Vec::new(),
     };

@@ -188,6 +188,7 @@ SectionEnd
 """
 
 [package.metadata.packager.deb]
+depends = ["libdecor-0-plugin-1-cairo"]
 desktop-template = "distribution/linux/org.polyfrost.oneclient.template"
 
 [package.metadata.packager.appimage]

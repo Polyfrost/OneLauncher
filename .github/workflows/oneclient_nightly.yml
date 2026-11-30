@@ -55,6 +55,11 @@ jobs:
             os_key: windows
             arch: x86_64
             formats: nsis
+          - platform: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            os_key: windows
+            arch: aarch64
+            formats: nsis
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -93,9 +98,25 @@ jobs:
           tool: cargo-packager
           version: 0.11.8
 
+      - name: (Windows ARM) Set up Skia build environment
+        if: matrix.platform == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          if (-not $vs) { Write-Error 'no Visual Studio installation found'; exit 1 }
+          if (-not (Test-Path "$env:ProgramFiles\LLVM\bin\clang-cl.exe")) { Write-Error 'LLVM is not installed'; exit 1 }
+          New-Item -ItemType Junction -Force -Path "$env:ProgramFiles\Microsoft Visual Studio\2022\BuildTools" -Target $vs -ErrorAction Stop
+          "LLVM_HOME=$env:ProgramFiles\LLVM" >> $env:GITHUB_ENV
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+
       - name: Build release binary
         shell: bash
         run: |
+          if [ "${{ matrix.platform }}" = windows-11-arm ]; then
+            subst T: "$(cygpath -w "$GITHUB_WORKSPACE")"
+            export CARGO_TARGET_DIR=T:/target
+          fi
           if [ -n "${{ matrix.target }}" ]; then
             cargo build --release --bin oneclient_app --target ${{ matrix.target }}
           else
@@ -133,12 +154,12 @@ jobs:
           test -f "$out/Assets.car" || { echo "::error::actool produced no Assets.car"; exit 1; }
 
       - name: (Windows) Stage app-local VC++ runtime
-        if: matrix.platform == 'windows-latest'
+        if: matrix.os_key == 'windows'
         shell: bash
-        run: python3 distribution/windows/bundle-crt.py
+        run: python distribution/windows/bundle-crt.py --arch ${{ matrix.arch == 'aarch64' && 'arm64' || 'x64' }}
 
       - name: (Windows) Verify staged runtime is Microsoft-signed
-        if: matrix.platform == 'windows-latest'
+        if: matrix.os_key == 'windows'
         shell: pwsh
         run: |
           $dlls = @(Get-ChildItem 'target/crt/*.dll')
@@ -195,7 +216,7 @@ jobs:
           cp target/generate-rpm/*.rpm "${{ steps.outdir.outputs.dir }}/"
 
       - name: (Windows) Smoke-test installer layout
-        if: matrix.platform == 'windows-latest'
+        if: matrix.os_key == 'windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

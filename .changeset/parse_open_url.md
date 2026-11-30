@@ -2,4 +2,4 @@
 default: patch
 ---
 
-Links are only opened when they parse as a url with an allowed scheme, instead of matching the scheme by prefix
+Links only open when they are valid and use an allowed scheme

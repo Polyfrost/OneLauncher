@@ -2,4 +2,4 @@
 default: minor
 ---
 
-# Added emoji search and full emoji browsing to the chat picker
+Added emoji search and full emoji browsing to the chat picker

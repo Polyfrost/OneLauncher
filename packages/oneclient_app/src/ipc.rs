@@ -179,10 +179,13 @@ mod imp {
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
     use tokio::sync::mpsc::UnboundedSender;
 
+    // This fork's endpoint is its own: sharing Polyfrost OneClient's pipe made a
+    // running Polyfrost OneClient swallow the launch (the second process forwards
+    // Focus to it and exits before ever showing a window).
     #[cfg(not(debug_assertions))]
-    const ENDPOINT: &str = r"\\.\pipe\org.polyfrost.OneClient.ipc";
+    const ENDPOINT: &str = r"\\.\pipe\org.abasing.OneClient.ipc";
     #[cfg(debug_assertions)]
-    const ENDPOINT: &str = r"\\.\pipe\org.polyfrost.OneClient-dev.ipc";
+    const ENDPOINT: &str = r"\\.\pipe\org.abasing.OneClient-dev.ipc";
 
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_PIPE_BUSY: i32 = 231;
@@ -249,7 +252,9 @@ mod imp {
     fn endpoint() -> Option<PathBuf> {
         oneclient_common::paths::config_dir()
             .ok()
-            .map(|dir| dir.join("ipc.sock"))
+            // The shared config dir also serves Polyfrost OneClient, so the socket
+            // name has to be this fork's own
+            .map(|dir| dir.join("ipc-abasing-edition.sock"))
     }
 
     pub struct Listener {

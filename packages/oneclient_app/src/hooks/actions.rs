@@ -23,8 +23,8 @@ pub use share::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
+use oneclient_common::MutexExt;
 use freya::prelude::spawn_global;
 use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
@@ -198,7 +198,7 @@ impl Actions {
 
     fn record_bundle_checks(&self, cluster_ids: impl IntoIterator<Item = ClusterId>) {
         let now = Instant::now();
-        let mut log = self.bundle_checks.lock().unwrap();
+        let mut log = self.bundle_checks.lock_safe();
         for cluster_id in cluster_ids {
             log.record(cluster_id, now);
         }
@@ -1642,7 +1642,7 @@ impl Actions {
                     });
                     // Set before the refetch so the mods list sees it when the new copies arrive
                     if copied {
-                        *COPIES_REQUEST.lock().unwrap() = Some((cluster_id, imported));
+                        *COPIES_REQUEST.lock_safe() = Some((cluster_id, imported));
                     }
                     super::invalidate_cluster_queries().await;
                     if copied {
@@ -2885,14 +2885,14 @@ struct UpdateCheckClaim(ClusterId);
 
 impl UpdateCheckClaim {
     fn take(cluster_id: ClusterId) -> Self {
-        UPDATE_CHECKS.lock().unwrap().insert(cluster_id);
+        UPDATE_CHECKS.lock_safe().insert(cluster_id);
         Self(cluster_id)
     }
 }
 
 impl Drop for UpdateCheckClaim {
     fn drop(&mut self) {
-        UPDATE_CHECKS.lock().unwrap().remove(&self.0);
+        UPDATE_CHECKS.lock_safe().remove(&self.0);
     }
 }
 
@@ -2903,8 +2903,7 @@ struct ClusterWrite(ClusterId);
 impl ClusterWrite {
     fn take(cluster_id: ClusterId) -> Self {
         *CLUSTER_WRITES
-            .lock()
-            .unwrap()
+            .lock_safe()
             .entry(cluster_id)
             .or_default() += 1;
         Self(cluster_id)
@@ -2913,7 +2912,7 @@ impl ClusterWrite {
 
 impl Drop for ClusterWrite {
     fn drop(&mut self) {
-        let mut writes = CLUSTER_WRITES.lock().unwrap();
+        let mut writes = CLUSTER_WRITES.lock_safe();
         if let Some(count) = writes.get_mut(&self.0) {
             *count -= 1;
             if *count == 0 {
@@ -2924,12 +2923,12 @@ impl Drop for ClusterWrite {
 }
 
 fn cluster_writing(cluster_id: ClusterId) -> bool {
-    CLUSTER_WRITES.lock().unwrap().contains_key(&cluster_id)
+    CLUSTER_WRITES.lock_safe().contains_key(&cluster_id)
 }
 
 #[must_use]
 pub fn update_check_running(cluster_id: ClusterId) -> bool {
-    UPDATE_CHECKS.lock().unwrap().contains(&cluster_id)
+    UPDATE_CHECKS.lock_safe().contains(&cluster_id)
 }
 
 async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<String>) {

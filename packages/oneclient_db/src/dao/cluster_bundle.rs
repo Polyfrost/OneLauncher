@@ -394,3 +394,66 @@ pub async fn copy_bundle_choices(
     .await?;
     Ok(())
 }
+
+/// Fetches all bundle-related data for a cluster in a single transaction
+/// to avoid multiple round trips.
+#[derive(Debug)]
+pub struct BundleInstallData {
+    pub choices: Vec<(String, bool)>,
+    pub tracked: Vec<BundleTrackedArtifactRow>,
+    pub overrides: Vec<ClusterBundleOverrideRow>,
+}
+
+pub async fn fetch_bundle_install_data(
+    pool: &SqlitePool,
+    cluster_id: i64,
+) -> Result<BundleInstallData, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    let choices = sqlx::query!(
+        r#"
+        SELECT bundle_name, accepted
+        FROM cluster_bundle_choices
+        WHERE cluster_id = ?
+        "#,
+        cluster_id
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|r| (r.bundle_name, r.accepted != 0))
+    .collect();
+
+    let tracked = sqlx::query_as::<_, BundleTrackedArtifactRow>(
+        r#"
+        SELECT
+            cluster_id, hash, cluster_file_name, enabled,
+            bundle_name, bundle_version_id, package_id, installed_at
+        FROM cluster_artifacts
+        WHERE cluster_id = ? AND bundle_name IS NOT NULL
+        "#,
+    )
+    .bind(cluster_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let overrides = sqlx::query_as::<_, ClusterBundleOverrideRow>(
+        r#"
+        SELECT
+            cluster_id, bundle_name, package_id, override_type
+        FROM cluster_bundle_overrides
+        WHERE cluster_id = ?
+        "#,
+    )
+    .bind(cluster_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(BundleInstallData {
+        choices,
+        tracked,
+        overrides,
+    })
+}

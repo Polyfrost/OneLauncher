@@ -1,12 +1,31 @@
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+use oneclient_common::MutexExt;
 use sysinfo::{Pid, ProcessesToUpdate, Signal, System};
 use tokio::sync::oneshot;
 
 use oneclient_events::LaunchStage;
+
+/// Attempts to create a lock file atomically. Returns true if the lock was
+/// acquired, false if it already exists (held by another process).
+fn try_acquire_lock_file(dir: &Path) -> bool {
+    let lock_path = dir.join(".oneclient.lock");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .is_ok()
+}
+
+/// Releases the lock file if it exists and was created by us.
+fn release_lock_file(dir: &Path) {
+    let lock_path = dir.join(".oneclient.lock");
+    let _ = std::fs::remove_file(&lock_path);
+}
 
 fn probe(pid: u32) -> Option<(System, Pid)> {
     let pid = Pid::from_u32(pid);
@@ -119,12 +138,12 @@ impl GameProcessManager {
     }
 
     pub fn register_kill(&self, cluster_id: i64, tx: oneshot::Sender<()>) {
-        self.kills.lock().unwrap().insert(cluster_id, tx);
+        self.kills.lock_safe().insert(cluster_id, tx);
     }
 
     #[tracing::instrument(skip(self), level = "debug")]
     pub fn kill(&self, cluster_id: i64) -> bool {
-        match self.kills.lock().unwrap().remove(&cluster_id) {
+        match self.kills.lock_safe().remove(&cluster_id) {
             Some(tx) => {
                 tracing::debug!(cluster_id, "signalling kill to running game");
                 tx.send(()).is_ok()
@@ -134,7 +153,7 @@ impl GameProcessManager {
     }
 
     pub fn set_stage(&self, cluster_id: i64, stage: LaunchStage) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock_safe();
         if stage == LaunchStage::Exited {
             map.remove(&cluster_id);
             return;
@@ -149,33 +168,35 @@ impl GameProcessManager {
     }
 
     pub fn set_pid(&self, cluster_id: i64, pid: Option<u32>) {
-        if let Some(p) = self.inner.lock().unwrap().get_mut(&cluster_id) {
+        if let Some(p) = self.inner.lock_safe().get_mut(&cluster_id) {
             p.pid = pid;
         }
     }
 
     pub fn remove(&self, cluster_id: i64) {
-        self.inner.lock().unwrap().remove(&cluster_id);
-        self.kills.lock().unwrap().remove(&cluster_id);
-        self.dirs.lock().unwrap().remove(&cluster_id);
-        self.natives.lock().unwrap().remove(&cluster_id);
+        let dir = self.dirs.lock_safe().remove(&cluster_id);
+        if let Some(dir) = dir {
+            release_lock_file(&dir);
+        }
+        self.inner.lock_safe().remove(&cluster_id);
+        self.kills.lock_safe().remove(&cluster_id);
+        self.natives.lock_safe().remove(&cluster_id);
     }
 
     pub fn set_natives(&self, cluster_id: i64, dir: PathBuf) {
-        self.natives.lock().unwrap().insert(cluster_id, dir);
+        self.natives.lock_safe().insert(cluster_id, dir);
     }
 
     pub fn natives_in_use_by(&self, dir: &Path, exclude: Option<i64>) -> Option<i64> {
         self.natives
-            .lock()
-            .unwrap()
+            .lock_safe()
             .iter()
             .find(|(id, d)| Some(**id) != exclude && d.as_path() == dir)
             .map(|(id, _)| *id)
     }
 
     pub fn set_dir(&self, cluster_id: i64, dir: PathBuf) {
-        self.dirs.lock().unwrap().insert(cluster_id, dir);
+        self.dirs.lock_safe().insert(cluster_id, dir);
     }
 
     /// Check and record under one lock so two launches racing on separate
@@ -184,12 +205,11 @@ impl GameProcessManager {
     /// time whoever it belongs to counting the cluster's own session too
     /// Returns the cluster already holding `dir`
     pub fn claim_dir(&self, cluster_id: i64, dir: &Path, exclusive: bool) -> Result<(), DirBusy> {
-        let mut dirs = self.dirs.lock().unwrap();
+        let mut dirs = self.dirs.lock_safe();
 
         let syncing = self
             .syncs
-            .lock()
-            .unwrap()
+            .lock_safe()
             .iter()
             .find(|(id, synced)| **id == cluster_id || synced.iter().any(|d| d == dir))
             .map(|(id, _)| *id);
@@ -205,6 +225,10 @@ impl GameProcessManager {
             return Err(DirBusy::Game(holder));
         }
 
+        if !try_acquire_lock_file(dir) {
+            return Err(DirBusy::Game(0));
+        }
+
         dirs.insert(cluster_id, dir.to_path_buf());
         Ok(())
     }
@@ -215,8 +239,8 @@ impl GameProcessManager {
         source: &Path,
         dest: &Path,
     ) -> Result<SyncGuard<'_>, SyncBlock> {
-        let dirs = self.dirs.lock().unwrap();
-        let mut syncs = self.syncs.lock().unwrap();
+        let dirs = self.dirs.lock_safe();
+        let mut syncs = self.syncs.lock_safe();
 
         if self.is_active(cluster_id) {
             return Err(SyncBlock::Running);
@@ -242,25 +266,23 @@ impl GameProcessManager {
     }
 
     pub fn is_syncing(&self, cluster_id: i64) -> bool {
-        self.syncs.lock().unwrap().contains_key(&cluster_id)
+        self.syncs.lock_safe().contains_key(&cluster_id)
     }
 
     pub fn is_dir_syncing(&self, dir: &Path) -> bool {
         self.syncs
-            .lock()
-            .unwrap()
+            .lock_safe()
             .values()
             .any(|synced| synced.iter().any(|d| d == dir))
     }
 
     pub fn any_syncing(&self) -> bool {
-        !self.syncs.lock().unwrap().is_empty()
+        !self.syncs.lock_safe().is_empty()
     }
 
     pub fn dir_in_use_by(&self, dir: &Path, exclude: Option<i64>) -> Option<i64> {
         self.dirs
-            .lock()
-            .unwrap()
+            .lock_safe()
             .iter()
             .find(|(id, d)| Some(**id) != exclude && d.as_path() == dir)
             .map(|(id, _)| *id)
@@ -268,26 +290,24 @@ impl GameProcessManager {
 
     pub fn pid(&self, cluster_id: i64) -> Option<u32> {
         self.inner
-            .lock()
-            .unwrap()
+            .lock_safe()
             .get(&cluster_id)
             .and_then(|p| p.pid)
     }
 
     pub fn is_running(&self, cluster_id: i64) -> bool {
         self.inner
-            .lock()
-            .unwrap()
+            .lock_safe()
             .get(&cluster_id)
             .is_some_and(|p| p.stage == LaunchStage::Running)
     }
 
     pub fn is_active(&self, cluster_id: i64) -> bool {
-        self.inner.lock().unwrap().contains_key(&cluster_id)
+        self.inner.lock_safe().contains_key(&cluster_id)
     }
 
     pub fn stage(&self, cluster_id: i64) -> Option<LaunchStage> {
-        self.inner.lock().unwrap().get(&cluster_id).map(|p| p.stage)
+        self.inner.lock_safe().get(&cluster_id).map(|p| p.stage)
     }
 
     /// Every cluster the manager knows about not just the ones already running

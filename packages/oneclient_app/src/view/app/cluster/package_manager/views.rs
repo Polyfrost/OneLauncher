@@ -988,7 +988,7 @@ impl Component for ContentBox {
             })
             .collect();
         use_side_effect_with_deps(&copy_groups, move |groups| {
-            let mut request = crate::hooks::COPIES_REQUEST.lock().unwrap();
+            let mut request = crate::hooks::COPIES_REQUEST.lock_safe();
             let Some((_, wanted)) = request.as_ref().filter(|(cluster, _)| *cluster == cluster_id)
             else {
                 return;

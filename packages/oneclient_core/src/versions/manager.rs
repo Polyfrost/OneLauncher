@@ -7,7 +7,7 @@ use crate::versions::arts::{ArtsManifest, VersionArts};
 use crate::versions::manifest::{
     ReleaseTarget, RemoteMigration, VersionMetadata, VersionsManifest, added_release_targets,
 };
-use oneclient_common::paths;
+use oneclient_common::{paths, MutexExt};
 use oneclient_net::{EtagPolicy, fetch_cached};
 
 pub struct VersionsManager {
@@ -95,7 +95,7 @@ impl VersionsManager {
 
         if !added.is_empty() {
             tracing::info!(added = ?added, "versions manifest gained new versions");
-            let mut pending = self.added.lock().unwrap();
+            let mut pending = self.added.lock_safe();
             for target in added {
                 if !pending.contains(&target) {
                     pending.push(target);
@@ -123,7 +123,7 @@ impl VersionsManager {
     }
 
     pub fn take_added_versions(&self) -> Vec<ReleaseTarget> {
-        std::mem::take(&mut *self.added.lock().unwrap())
+        std::mem::take(&mut *self.added.lock_safe())
     }
 
     #[tracing::instrument(level = "debug", skip(services))]

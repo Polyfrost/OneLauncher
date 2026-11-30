@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use oneclient_common::MutexExt;
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::bundle as bundle_catalog_dao;
 use oneclient_db::dao::cluster as cluster_dao;
@@ -79,7 +80,7 @@ fn shared_prefetch(
     ctx: &ContentCtx,
 ) -> SharedPrefetch {
     let key = prefetch_key(file);
-    let mut running = ctx.prefetches.running.lock().unwrap();
+    let mut running = ctx.prefetches.running.lock_safe();
     if let Some((task, source)) = running.get(&key) {
         if let Some(child) = child {
             source.mirror_into(child.clone());
@@ -99,7 +100,7 @@ fn shared_prefetch(
         async move {
             let _permit = ctx.prefetches.permits.acquire().await;
             let fetched = prefetch_bundle_file(&file, Some(&source), &ctx).await;
-            ctx.prefetches.running.lock().unwrap().remove(&key);
+            ctx.prefetches.running.lock_safe().remove(&key);
             fetched.map_err(|err| format!("{err:#}"))
         }
     });
@@ -139,7 +140,7 @@ pub(crate) async fn prefetch_until(
 
 fn cluster_lock(cluster_id: i64) -> Arc<AsyncMutex<()>> {
     let locks = CLUSTER_UPDATE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = locks.lock().unwrap();
+    let mut map = locks.lock_safe();
     map.entry(cluster_id)
         .or_insert_with(|| Arc::new(AsyncMutex::new(())))
         .clone()
@@ -1706,10 +1707,10 @@ mod tests {
         let file = unreachable_file();
 
         assert!(shared_prefetch(&file, None, &ctx).await.is_err());
-        assert!(ctx.prefetches.running.lock().unwrap().is_empty());
+        assert!(ctx.prefetches.running.lock_safe().is_empty());
 
         let retry = shared_prefetch(&file, None, &ctx);
-        assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 1);
+        assert_eq!(ctx.prefetches.running.lock_safe().len(), 1);
         assert!(retry.await.is_err());
     }
 
@@ -1766,7 +1767,7 @@ mod tests {
             drop(shared_prefetch(&file, None, &ctx));
         }
 
-        assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 7);
+        assert_eq!(ctx.prefetches.running.lock_safe().len(), 7);
     }
 
     #[tokio::test]
@@ -1779,7 +1780,7 @@ mod tests {
 
         let _started = shared_prefetch(&file, None, &ctx);
         let _joined = shared_prefetch(&file, Some(&joiner), &ctx);
-        let source = ctx.prefetches.running.lock().unwrap()[&prefetch_key(&file)]
+        let source = ctx.prefetches.running.lock_safe()[&prefetch_key(&file)]
             .1
             .clone();
         source.set_progress(5, Some(10));

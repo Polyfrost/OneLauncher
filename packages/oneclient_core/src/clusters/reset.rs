@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use oneclient_cluster::{Cluster, ClusterError, ClusterKind, ClusterUpdate};
-use oneclient_common::domain::ContentType;
-use oneclient_common::patch::Patch;
+use oneclient_common::{domain::ContentType, MutexExt, patch::Patch};
 use oneclient_common::paths;
 use oneclient_content::packages::store::manifest::{self, MaterializedManifest};
 use oneclient_db::dao::cluster as cluster_dao;
@@ -41,8 +40,7 @@ impl ResetClaim {
     #[must_use]
     pub fn take(cluster_id: i64) -> Option<Self> {
         RESETTING
-            .lock()
-            .unwrap()
+            .lock_safe()
             .insert(cluster_id)
             .then_some(Self(cluster_id))
     }
@@ -55,13 +53,13 @@ impl ResetClaim {
 
 impl Drop for ResetClaim {
     fn drop(&mut self) {
-        RESETTING.lock().unwrap().remove(&self.0);
+        RESETTING.lock_safe().remove(&self.0);
     }
 }
 
 #[must_use]
 pub fn is_resetting(cluster_id: i64) -> bool {
-    RESETTING.lock().unwrap().contains(&cluster_id)
+    RESETTING.lock_safe().contains(&cluster_id)
 }
 
 pub async fn reset_unfinished(state: &LauncherState, cluster_id: i64) -> LauncherResult<bool> {

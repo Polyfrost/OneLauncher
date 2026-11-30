@@ -5,6 +5,7 @@ pub mod consent;
 pub mod constants;
 pub mod domain;
 pub mod memory;
+pub mod mutex;
 pub mod os_ext;
 pub mod patch;
 pub mod paths;
@@ -19,6 +20,7 @@ pub use domain::{
 };
 pub use error::{PathsError, PathsResult};
 pub use memory::{MEMORY_HEADROOM_GB, default_mem_max, default_mem_max_for_total, total_ram_mb};
+pub use mutex::{MutexExt, RwLockExt};
 pub use os_ext::OsExt;
 pub use patch::Patch;
 pub use search::{MatchScore, SearchQuery, normalize_query};

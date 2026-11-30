@@ -300,12 +300,45 @@ fn file_name_of(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_lowercase()
 }
 
+fn is_reserved_windows_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" |
+        "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" |
+        "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
 pub(crate) fn is_safe_relative_path(path: &str) -> bool {
     if path.is_empty() || path.starts_with('/') || path.starts_with('\\') || path.contains(':') {
         return false;
     }
     path.split(['/', '\\'])
-        .all(|segment| !segment.is_empty() && !segment.ends_with(['.', ' ']))
+        .all(|segment| {
+            if segment.is_empty() || segment.ends_with(['.', ' ']) {
+                return false;
+            }
+            if is_reserved_windows_name(segment.split('.').next().unwrap_or("")) {
+                return false;
+            }
+            true
+        })
+}
+
+pub(crate) fn is_safe_relative_path_with_base(path: &str, base: &std::path::Path) -> bool {
+    if !is_safe_relative_path(path) {
+        return false;
+    }
+    let full = match dunce::canonicalize(base.join(path)) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let base_canonical = match dunce::canonicalize(base) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    full.starts_with(base_canonical)
 }
 
 fn tracked_folder(folder: &str) -> Option<ContentType> {
@@ -396,5 +429,26 @@ mod tests {
             tracked_content_type("mods/fine-1.0+mc.jar"),
             Some(ContentType::Mod)
         );
+    }
+
+    #[test]
+    fn reserved_windows_names_are_rejected() {
+        assert!(!is_safe_relative_path("mods/CON.jar"));
+        assert!(!is_safe_relative_path("mods/PRN.txt"));
+        assert!(!is_safe_relative_path("mods/AUX.log"));
+        assert!(!is_safe_relative_path("mods/NUL.dat"));
+        assert!(!is_safe_relative_path("mods/COM1.jar"));
+        assert!(!is_safe_relative_path("mods/LPT1.bin"));
+        assert!(!is_safe_relative_path("mods/con.jar"));
+        assert!(!is_safe_relative_path("mods/prn.txt"));
+        assert!(is_safe_relative_path("mods/normal.jar"));
+    }
+
+    #[test]
+    fn canonicalization_blocks_traversal() {
+        let base = std::path::Path::new("/tmp/base");
+        assert!(is_safe_relative_path_with_base("mods/file.jar", base));
+        assert!(!is_safe_relative_path_with_base("../evil.jar", base));
+        assert!(!is_safe_relative_path_with_base("mods/../../evil.jar", base));
     }
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use oneclient_common::domain::ContentType;
+use oneclient_common::{domain::ContentType, MutexExt};
 use oneclient_content::packages::store::artifact_absolute_path;
 use oneclient_content::packages::types::DependencyKind;
 use oneclient_content::packages::{
@@ -1435,20 +1435,20 @@ struct Switching(i64);
 
 impl Drop for Switching {
     fn drop(&mut self) {
-        SWITCHING.lock().unwrap().remove(&self.0);
+        SWITCHING.lock_safe().remove(&self.0);
     }
 }
 
 /// Whether a search is changing this cluster's mods right now
 #[must_use]
 pub fn is_switching(cluster_id: i64) -> bool {
-    SWITCHING.lock().unwrap().contains(&cluster_id)
+    SWITCHING.lock_safe().contains(&cluster_id)
 }
 
 /// Claims the cluster before checking for a game, while a launch marks itself active before
 /// checking `is_switching`, so the two can't both go ahead
 fn ensure_idle(state: &Arc<LauncherState>, cluster_id: i64) -> Result<Switching, BisectError> {
-    SWITCHING.lock().unwrap().insert(cluster_id);
+    SWITCHING.lock_safe().insert(cluster_id);
     let claim = Switching(cluster_id);
     if state.games.is_active(cluster_id) {
         Err(BisectError::GameRunning)

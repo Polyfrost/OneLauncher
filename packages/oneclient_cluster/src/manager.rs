@@ -1067,7 +1067,7 @@ mod tests {
 
         let steps = std::sync::Mutex::new(Vec::new());
         let report = copy_from_shared(shared, dest, true, |_, done, total| {
-            steps.lock().unwrap().push((done, total))
+            steps.lock_safe().push((done, total))
         })
         .await
         .unwrap();

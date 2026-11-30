@@ -25,3 +25,4 @@ thiserror.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 dunce.workspace = true
+oneclient_common = { path = "../oneclient_common" }

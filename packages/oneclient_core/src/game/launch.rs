@@ -184,7 +184,10 @@ async fn start(
 
     match state.clusters.mark_played(cluster_id).await {
         Ok(()) => events.signal(oneclient_events::Signal::ClustersChanged),
-        Err(err) => tracing::debug!(cluster_id, error = %err, "could not record the launch time"),
+        Err(err) => {
+            tracing::warn!(cluster_id, error = %err, "could not record the launch time");
+            events.notify("Launch time not recorded").body(err.to_string()).error().send();
+        }
     }
 
     let progress = GroupedProgressSession::start(
@@ -283,7 +286,7 @@ async fn start(
         (version, updated, loader_version, version_info)
     };
 
-    let version_info = match version_info {
+let version_info = match version_info {
         Ok(info) => info,
         Err(err) => {
             progress.finish();
@@ -291,6 +294,8 @@ async fn start(
             return Err(err.into());
         }
     };
+
+    let version_info_arc = std::sync::Arc::new(version_info);
 
     let version_name = loader_version.as_ref().map_or_else(
         || version.id.clone(),
@@ -303,8 +308,8 @@ async fn start(
         loader = %cluster.mc_loader,
         loader_version = loader_version.as_ref().map(|lv| lv.id.as_str()).unwrap_or("none"),
         version_name = %version_name,
-        libraries = version_info.libraries.len(),
-        main_class = %version_info.main_class,
+        libraries = version_info_arc.libraries.len(),
+        main_class = %version_info_arc.main_class,
         "resolved launch metadata"
     );
 
@@ -312,9 +317,9 @@ async fn start(
         state.games.set_natives(cluster_id, dir);
     }
 
-    let native_ok = crate::game::natives::native_java_ok(&version_info);
+    let native_ok = crate::game::natives::native_java_ok(&version_info_arc);
     let required_major =
-        crate::clusters::java_override::effective_java_major(state, &cluster, &version_info).await;
+        crate::clusters::java_override::effective_java_major(state, &cluster, &version_info_arc).await;
     let pinned = state
         .java
         .runtime_for_profile(profile.java_path.as_deref())
@@ -353,10 +358,15 @@ async fn start(
         .await?;
 
     // Stats every library and the asset tree, the same work `plan_downloads`
-    // already keeps off the runtime threads. `block_in_place` because
-    // `VersionInfo` is not `Clone` and the sweep only reads it
-    let missing =
-        tokio::task::block_in_place(|| game_files_missing(&version_info, &java.os_arch, updated));
+    // already keeps off the runtime threads. Use `spawn_blocking` to avoid
+    // blocking the runtime. `VersionInfo` is `Sync` so a shared reference is `Send`.
+    let version_info_for_blocking = version_info_arc.clone();
+    let os_arch = java.os_arch.clone();
+    let missing = tokio::task::spawn_blocking(move || {
+        game_files_missing(&version_info_for_blocking, &os_arch, updated)
+    })
+    .await
+    .expect("blocking task panicked");
     match missing {
         Ok(true) => {
             tracing::info!(cluster_id, "missing game files; repairing");
@@ -370,7 +380,7 @@ async fn start(
             if let Err(err) = download_minecraft(
                 &state.services.mc(),
                 &progress,
-                &version_info,
+                &version_info_arc,
                 &java.os_arch,
                 updated,
                 false,
@@ -439,7 +449,7 @@ async fn start(
         crate::game::fabric::drop_stale_remapped_jars(
             &cwd,
             &cluster.mc_version,
-            version_info.libraries.iter().map(|lib| lib.name.as_str()),
+            version_info_arc.libraries.iter().map(|lib| lib.name.as_str()),
         )
         .await;
     }
@@ -452,11 +462,11 @@ async fn start(
     let libraries = paths::libraries_dir()?;
     let assets = paths::assets_dir()?;
 
-    let arg_map = version_info.arguments.clone().unwrap_or_default();
+    let arg_map = version_info_arc.arguments.clone().unwrap_or_default();
 
     let classpaths = arguments::classpaths(
         &libraries,
-        &version_info.libraries,
+        &version_info_arc.libraries,
         &client_jar,
         &java.os_arch,
         updated,
@@ -499,12 +509,12 @@ async fn start(
 
     let mut mc_args = arguments::minecraft_arguments(
         arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
-        version_info.minecraft_arguments.as_deref(),
+        version_info_arc.minecraft_arguments.as_deref(),
         &account.access_token,
         &account.username,
         account.id,
         &version.id,
-        &version_info.asset_index.id,
+        &version_info_arc.asset_index.id,
         &cwd,
         &assets,
         version.type_,
@@ -535,7 +545,7 @@ async fn start(
         cwd = %cwd.display(),
         "spawning minecraft process"
     );
-    tracing::debug!(cluster_id, ?jvm_args, main_class = %version_info.main_class, "jvm arguments");
+    tracing::debug!(cluster_id, ?jvm_args, main_class = %version_info_arc.main_class, "jvm arguments");
 
     let java_exe = oneclient_java::legacy_gl_executable(Path::new(&java.absolute_path)).await;
     let (mut command, wrapper) = base_command(&profile, &java_exe.to_string_lossy());
@@ -548,7 +558,7 @@ async fn start(
 
     command
         .args(jvm_args)
-        .arg(&version_info.main_class)
+        .arg(&version_info_arc.main_class)
         .args(mc_args)
         .current_dir(&cwd);
 
@@ -1073,6 +1083,31 @@ pub async fn repair_cluster(state: &Arc<LauncherState>, cluster_id: i64) {
     }
 }
 
+fn parse_command_string(s: &str) -> Option<(String, Vec<String>)> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = s.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts.first().map(|p| (p.clone(), parts[1..].to_vec()))
+}
+
 fn base_command(profile: &GameSettingsProfile, java_path: &str) -> (Command, Option<String>) {
     let wrapper = profile
         .hook_wrapper
@@ -1080,22 +1115,29 @@ fn base_command(profile: &GameSettingsProfile, java_path: &str) -> (Command, Opt
         .map(str::trim)
         .filter(|hook| !hook.is_empty());
     #[cfg(target_os = "linux")]
-    let gamemode = gamemode_wrapper(profile, wrapper);
-    #[cfg(target_os = "linux")]
-    let wrapper = gamemode.as_deref().or(wrapper);
+    let wrapper = {
+        let gamemode = gamemode_wrapper(profile, wrapper);
+        gamemode.as_deref().or(wrapper)
+    };
     let Some(wrapper) = wrapper else {
         return (Command::new(java_path), None);
     };
 
-    let mut split = wrapper.split_whitespace();
-    let Some(program) = split.next() else {
-        return (Command::new(java_path), None);
-    };
+    let (program, args) = parse_command_string(wrapper).unwrap_or_else(|| {
+        let mut split = wrapper.split_whitespace();
+        let program = split.next().unwrap_or("").to_string();
+        let args = split.map(|s| s.to_string()).collect();
+        (program, args)
+    });
 
-    let mut command = Command::new(program);
-    command.args(split);
+    if program.is_empty() {
+        return (Command::new(java_path), None);
+    }
+
+    let mut command = Command::new(&program);
+    command.args(&args);
     command.arg(java_path);
-    (command, Some(program.to_string()))
+    (command, Some(program))
 }
 
 #[cfg(target_os = "linux")]
@@ -1128,12 +1170,12 @@ fn command_line(command: &std::process::Command) -> String {
         #[cfg(not(windows))]
         let _ = write!(out, "{key}={value} ");
         #[cfg(windows)]
-        let _ = write!(out, "$env:{key} = {value}; ");
+        let _ = write!(out, "set {key}={value} && ");
     }
 
     #[cfg(windows)]
     {
-        out += "& ";
+        out += "";
     }
     out += &shell_quote(&command.get_program().to_string_lossy());
 
@@ -1182,19 +1224,19 @@ fn apply_env(command: &mut Command, profile: &GameSettingsProfile) {
 async fn run_hook(hook: Option<&str>, cwd: &Path) -> Option<String> {
     let hook = hook.map(str::trim).filter(|h| !h.is_empty())?;
 
-    #[cfg(windows)]
-    let mut command = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", hook]);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut c = Command::new("sh");
-        c.args(["-c", hook]);
-        c
-    };
+    let (program, args) = parse_command_string(hook).unwrap_or_else(|| {
+        let mut split = hook.split_whitespace();
+        let program = split.next().unwrap_or("").to_string();
+        let args = split.map(|s| s.to_string()).collect();
+        (program, args)
+    });
 
+    if program.is_empty() {
+        return Some("Empty hook command".to_string());
+    }
+
+    let mut command = Command::new(&program);
+    command.args(&args);
     command.current_dir(cwd);
     command.stderr(Stdio::piped());
     command.stdin(Stdio::null());
@@ -1205,7 +1247,7 @@ async fn run_hook(hook: Option<&str>, cwd: &Path) -> Option<String> {
         Ok(child) => child,
         Err(err) => {
             tracing::warn!("hook '{hook}' could not start: {err}");
-            return Some(format!("The command shell could not be started: {err}"));
+            return Some(format!("The command could not be started: {err}"));
         }
     };
 

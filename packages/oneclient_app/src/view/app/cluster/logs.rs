@@ -255,8 +255,8 @@ impl Component for LogBrowser {
     fn render(&self) -> impl IntoElement {
         let upload = use_upload_log();
         let action = use_log_action();
-        let search = use_state(String::new);
-        let level = use_state(|| LevelFilter::All);
+        let mut search = use_state(String::new);
+        let mut level = use_state(|| LevelFilter::All);
         let search_id = use_a11y();
         let confirm = self.confirm;
 
@@ -279,13 +279,22 @@ impl Component for LogBrowser {
             .find(|f| f.path == selected_path)
             .cloned();
         let upload_path = selected_info.as_ref().map(|info| info.path.clone());
-        let lines: Arc<Vec<Arc<str>>> = Arc::new(
-            try_log_content(&content_query)
-                .unwrap_or_default()
+        let lines = try_log_content(&content_query).unwrap_or_default();
+        let viewer_lines: Arc<Vec<Arc<str>>> = Arc::new(
+            lines
                 .iter()
                 .map(|line| Arc::<str>::from(line.text.as_str()))
                 .collect(),
         );
+        let viewer_numbers: Arc<Vec<usize>> =
+            Arc::new(lines.iter().map(|line| line.number).collect());
+        let filtered = !search.read().trim().is_empty() || *level.read() != LevelFilter::All;
+        let on_jump = filtered.then(|| {
+            EventHandler::from(move |()| {
+                search.set(String::new());
+                level.set(LevelFilter::All);
+            })
+        });
 
         rect()
             .vertical()
@@ -302,14 +311,17 @@ impl Component for LogBrowser {
                 self.extra.clone(),
             ))
             .child(rect().width(Size::fill()).height(Size::flex(1.0)).child(
-                LogViewer::new("", lines).header(viewer_header(
-                    search,
-                    level,
-                    confirm,
-                    has_log,
-                    upload_path,
-                    search_id,
-                )),
+                LogViewer::new("", viewer_lines)
+                    .numbers(viewer_numbers)
+                    .on_jump(on_jump)
+                    .header(viewer_header(
+                        search,
+                        level,
+                        confirm,
+                        has_log,
+                        upload_path,
+                        search_id,
+                    )),
             ))
             .maybe_child((*confirm.read()).map(move |kind| {
                 confirm_overlay(kind, confirm, action, upload, selected_path.clone())

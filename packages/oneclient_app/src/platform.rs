@@ -1,9 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use freya::prelude::{Platform, WindowConfig, WinitPlatformExt, spawn_global};
+use freya::prelude::{
+    Code, Key, Modifiers, Platform, RendererContext, WindowConfig, WinitPlatformExt, spawn_global,
+};
 use freya::radio::RadioStation;
 use freya::winit::window::WindowId;
+use freya_core::integration::{KeyboardEventName, PlatformEvent};
+use freya_winit::plugins::PluginHandle;
 use oneclient_core::settings::LaunchBehaviour;
 
 use crate::state::{AppChannel, AppState};
@@ -31,6 +35,29 @@ pub fn register_main_window(id: WindowId) {
 #[must_use]
 pub fn main_window() -> Option<WindowId> {
     MAIN_WINDOW.get()
+}
+
+#[must_use]
+pub fn type_line_break() -> bool {
+    if MAIN_WINDOW_CONFIG.with_borrow(Option::is_none) {
+        return false;
+    }
+
+    let window = Platform::window_id();
+    drop(
+        Platform::get().post_callback(move |ctx: &mut RendererContext| {
+            PluginHandle::new(ctx.proxy).send_platform_event(
+                PlatformEvent::Keyboard {
+                    name: KeyboardEventName::KeyDown,
+                    key: Key::Character("\n".into()),
+                    code: Code::Unidentified,
+                    modifiers: Modifiers::empty(),
+                },
+                window,
+            );
+        }),
+    );
+    true
 }
 
 pub fn focus_window() {

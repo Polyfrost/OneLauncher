@@ -38,8 +38,8 @@ impl Component for ConsolePanel {
     fn render(&self) -> impl IntoElement {
         let hub = use_server_hub();
         let live = hub.get(&self.server_id);
-        let search = use_state(String::new);
-        let level = use_state(|| LevelFilter::All);
+        let mut search = use_state(String::new);
+        let mut level = use_state(|| LevelFilter::All);
         let confirm = use_state(|| None::<Confirm>);
         let search_id = use_a11y();
         let filter = use_hook(|| Rc::new(RefCell::new(LiveLogFilter::new())));
@@ -51,9 +51,15 @@ impl Component for ConsolePanel {
 
         let all = use_server_console(&self.server_id);
         let has_log = !all.is_empty();
-        let lines = filter
+        let (lines, numbers) = filter
             .borrow_mut()
             .update(&all, &search.read(), *level.read());
+        let on_jump = numbers.is_some().then(|| {
+            EventHandler::from(move |()| {
+                search.set(String::new());
+                level.set(LevelFilter::All);
+            })
+        });
         let log_path = has_log.then(|| log_file(&self.server_id)).flatten();
 
         let subtitle = match live.status {
@@ -144,6 +150,8 @@ impl Component for ConsolePanel {
                     .height(self.height.map_or_else(|| Size::flex(1.0), Size::px))
                     .child(
                         LogViewer::new("", lines)
+                            .numbers(numbers)
+                            .on_jump(on_jump)
                             .streaming(true)
                             .header(viewer_header_inset(
                                 search,

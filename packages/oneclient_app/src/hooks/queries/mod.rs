@@ -71,7 +71,7 @@ pub use changelog::{
 };
 pub use cluster_content::{
     cluster_content_items, use_cluster_content, use_folder_packs, use_is_migration_source,
-    use_migratable_routes, use_mods_folder_sync, use_shadowed_mods,
+    use_migratable_routes, use_mods_folder_sync, use_packs_folder_watch, use_shadowed_mods,
 };
 pub use clusters::{
     GraphicsBackendQuery, use_cluster, use_clusters, use_graphics_backend, use_has_game_options,
@@ -94,7 +94,7 @@ pub use logs::{
     use_log_action, use_log_content, use_server_logs, use_upload_log,
 };
 pub use migration::{MigrationQuery, has_migration_data, migration_detection, use_migration};
-pub(crate) use mutations::take_bundles;
+pub(crate) use mutations::{take_bundles, turn_on_bundles};
 pub use mutations::{
     ClusterAction, ClusterMutation, invalidate_cluster_content_queries, invalidate_cluster_queries,
     invalidate_profile_queries, run_cluster_action, use_cluster_mutation,

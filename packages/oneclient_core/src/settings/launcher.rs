@@ -39,6 +39,20 @@ impl LaunchBehaviour {
     }
 }
 
+/// The Dock, taskbar and window icon while open
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppIcon {
+    #[default]
+    #[serde(alias = "default")]
+    Light,
+    Dark,
+}
+
+impl AppIcon {
+    pub const ALL: [Self; 2] = [Self::Light, Self::Dark];
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct ViewState {
@@ -76,6 +90,7 @@ pub struct LauncherSettings {
     pub animations_enabled: bool,
     pub theme: String,
     pub accent_color: Option<String>,
+    pub app_icon: AppIcon,
     pub language: Option<String>,
     pub view_states: BTreeMap<String, ViewState>,
     pub seen_onboarding: bool,
@@ -152,6 +167,7 @@ impl Default for LauncherSettings {
             animations_enabled: true,
             theme: "dark".to_string(),
             accent_color: None,
+            app_icon: AppIcon::default(),
             language: None,
             view_states: BTreeMap::new(),
             seen_onboarding: false,
@@ -192,5 +208,12 @@ mod tests {
         assert_eq!(migrated(Some(4096), 3072), None);
         assert_eq!(migrated(Some(3072), 3072), None);
         assert_eq!(migrated(Some(6144), 3072), Some(6144));
+    }
+
+    #[test]
+    fn legacy_default_app_icon_loads_as_light() {
+        let parsed: LauncherSettings =
+            serde_json::from_str(r#"{"app_icon":"default"}"#).expect("valid legacy app_icon");
+        assert_eq!(parsed.app_icon, AppIcon::Light);
     }
 }

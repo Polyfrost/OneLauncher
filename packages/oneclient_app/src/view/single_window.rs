@@ -61,6 +61,14 @@ impl SingleWindow {
     pub fn is_open(&self) -> bool {
         matches!(*self.state(), WindowState::Open(_))
     }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn window_id(&self) -> Option<WindowId> {
+        match *self.state() {
+            WindowState::Open(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 pub struct OpeningGuard(&'static SingleWindow);

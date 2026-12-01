@@ -22,8 +22,8 @@ use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{
-    Edge, border_all_color, columns_for, edge_line, fixed_grid, grid_columns_for_width,
-    last_played_label, window_logical_size,
+    border_all_color, columns_for, fixed_grid, grid_columns_for_width, last_played_label,
+    window_logical_size,
 };
 use crate::utils::{
     ClusterGroups, GridSelection, ReleaseLine, default_line, default_loader, default_version_key,
@@ -583,7 +583,7 @@ pub(crate) fn toolbar(
     tabs: impl IntoIterator<Item = TabItem>,
     query: State<String>,
     inline_filters: Option<Element>,
-) -> impl IntoElement {
+) -> Rect {
     rect()
         .horizontal()
         .width(Size::fill())
@@ -591,11 +591,6 @@ pub(crate) fn toolbar(
         .cross_align(Alignment::Center)
         .content(Content::Flex)
         .spacing(12.)
-        .child(edge_line(
-            Edge::Bottom,
-            colors::component_border(),
-            Gaps::default(),
-        ))
         .maybe_child(
             inline_filters
                 .as_ref()

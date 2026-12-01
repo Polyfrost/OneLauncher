@@ -301,9 +301,14 @@ impl Component for AnimatedAppOutlet {
         // Home's scroll stack fades the regular page backdrop in as the versions page rises
         let overlay = if is_home {
             let stacked = home_stack.map_or(0., |stack| *stack.progress.read());
-            (stacked > 0.001).then(|| appshell_overlay(stacked))
+            (stacked > 0.001).then(|| appshell_overlay(stacked, true))
         } else {
-            show_overlay.then(|| appshell_overlay(if fullscreen { 1. } else { chrome_opacity }))
+            show_overlay.then(|| {
+                appshell_overlay(
+                    if fullscreen { 1. } else { chrome_opacity },
+                    matches!(page, Route::Clusters {}),
+                )
+            })
         };
 
         let back = (!is_home).then(|| {

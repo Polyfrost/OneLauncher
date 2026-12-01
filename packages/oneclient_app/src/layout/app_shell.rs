@@ -261,7 +261,7 @@ impl Component for LaunchErrorDialog {
     }
 }
 
-pub(crate) fn appshell_overlay(alpha: f32) -> Rect {
+pub(crate) fn appshell_overlay(alpha: f32, versions: bool) -> Rect {
     let alpha = alpha.clamp(0., 1.);
     let overlay = rect()
         .width(Size::fill())
@@ -270,6 +270,13 @@ pub(crate) fn appshell_overlay(alpha: f32) -> Rect {
         .interactive(false)
         .layer(Layer::Relative(2));
     let theme = colors::active_theme();
+    if versions && theme.liquid_glass {
+        // Frost the artwork behind Versions without adding a rim around the whole window.
+        let tint = if theme.colors.light { 198. } else { 188. };
+        return overlay
+            .backdrop_blur(8. * alpha)
+            .background(colors::page().with_a((tint * alpha).round() as u8));
+    }
     if theme.colors.light || theme.liquid_glass {
         return overlay.background(colors::page().with_a((255. * alpha).round() as u8));
     }

@@ -92,8 +92,6 @@ async fn copy_resources(index: AssetsIndex, store: PathBuf, resources: PathBuf) 
                 if matches_expected_size(&dest, size) {
                     return None;
                 }
-                // The store is shared with the 1.6 `legacy` index, which has
-                // different files under the same names
                 let src = asset_object_path(&store, &name, &asset.hash, true);
                 if !matches_expected_size(&src, size) {
                     tracing::warn!(path = %src.display(), "legacy resource is missing or belongs to another index");

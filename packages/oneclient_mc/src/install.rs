@@ -19,6 +19,7 @@ use oneclient_common::domain::GameLoader;
 use oneclient_common::os_ext::OsExt;
 use oneclient_common::paths;
 use oneclient_events::{Choice, GroupedProgressSession, Prompt, TaskCategory, TaskPhase};
+use oneclient_net::NetworkFailure;
 
 /// Asset objects are tiny (median ~10 KiB) and latency-bound so throughput
 /// scales with how many are in flight not with bandwidth
@@ -722,7 +723,14 @@ pub async fn download_minecraft(
         download_libraries(ctx, progress, version.id.clone(), libraries, java_arch,),
     )?;
 
-    confirm_incomplete_install(ctx, failed_assets, failed_libraries).await?;
+    if failed_assets.count > 0 {
+        return Err(McError::AssetsUnavailable {
+            failed: failed_assets.count,
+            network: failed_assets.network,
+        });
+    }
+
+    confirm_incomplete_install(ctx, 0, failed_libraries).await?;
 
     tracing::info!(
         version = %version.id,
@@ -1009,15 +1017,40 @@ pub async fn download_assets_index(
     polyio::read_json(&path).await.map_err(Into::into)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FailedAssets {
+    pub count: usize,
+    /// Most specific network cause seen so the error can name intercepted TLS
+    pub network: Option<NetworkFailure>,
+}
+
+impl FailedAssets {
+    fn record(&mut self, err: &McError) {
+        self.count += 1;
+        let Some(failure) = err.network_failure() else {
+            return;
+        };
+        let rank = |failure| match failure {
+            NetworkFailure::Certificate => 3,
+            NetworkFailure::Handshake => 2,
+            NetworkFailure::Dns => 1,
+            NetworkFailure::Generic => 0,
+        };
+        if self.network.is_none_or(|seen| rank(failure) > rank(seen)) {
+            self.network = Some(failure);
+        }
+    }
+}
+
 #[tracing::instrument(skip_all, level = "debug")]
 pub async fn download_assets(
     ctx: &McCtx,
     progress: &GroupedProgressSession,
     legacy: bool,
     assets: Vec<(String, Asset)>,
-) -> McResult<usize> {
+) -> McResult<FailedAssets> {
     if assets.is_empty() {
-        return Ok(0);
+        return Ok(FailedAssets::default());
     }
 
     let dir = if legacy {
@@ -1075,17 +1108,18 @@ pub async fn download_assets(
     .buffer_unordered(ASSET_DOWNLOAD_CONCURRENCY)
     .collect::<Vec<_>>();
 
-    let mut failed = 0;
+    let mut failed = FailedAssets::default();
     for res in requests.await {
         if let Err(err) = res {
             tracing::error!("failed to download asset: {err:?}");
-            failed += 1;
+            failed.record(&err);
         }
     }
 
     tracing::info!(
         count,
-        failed,
+        failed = failed.count,
+        network = ?failed.network,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "assets ready"
     );
@@ -1254,7 +1288,9 @@ pub fn libraries_missing(
 
 /// Takes its paths rather than resolving them so it can be tested without the
 /// process-global launcher directory
-fn assets_tree_missing(index: &Path, objects: &Path) -> bool {
+/// Size only like `plan_downloads` a missing object fails vanilla's first
+/// resource reload and leaves the game on a black screen
+fn assets_tree_missing(index: &Path, objects: &Path, legacy: bool) -> bool {
     if !index.is_file() {
         tracing::warn!(path = %index.display(), "assets index is missing; will repair");
         return true;
@@ -1265,12 +1301,42 @@ fn assets_tree_missing(index: &Path, objects: &Path) -> bool {
         return true;
     }
 
+    let parsed = std::fs::File::open(index)
+        .map_err(|err| err.to_string())
+        .and_then(|file| {
+            serde_json::from_reader::<_, AssetsIndex>(std::io::BufReader::new(file))
+                .map_err(|err| err.to_string())
+        });
+    let assets_index = match parsed {
+        Ok(assets_index) => assets_index,
+        Err(err) => {
+            tracing::warn!(path = %index.display(), "assets index is unreadable; will repair: {err}");
+            return true;
+        }
+    };
+
+    let missing = assets_index
+        .objects
+        .iter()
+        .filter(|(name, asset)| {
+            let path = asset_object_path(objects, name, &asset.hash, legacy);
+            !matches_expected_size(&path, u64::from(asset.size))
+        })
+        .count();
+    if missing > 0 {
+        tracing::warn!(
+            missing,
+            "asset objects are missing or truncated; will repair"
+        );
+        return true;
+    }
+
     false
 }
 
 /// A `Ready` cluster skips preparation so nothing else re-checks its files
-/// this turns a deleted assets tree into an automatic repair
-/// Coarse checks only per-object verification belongs to `download_minecraft`'s plan
+/// this turns a deleted assets tree or a lost asset object into an automatic repair
+/// Size checks only hashing belongs to `verify_game_files`
 #[tracing::instrument(skip(version_info), level = "debug")]
 pub fn game_files_missing(
     version_info: &VersionInfo,
@@ -1278,13 +1344,14 @@ pub fn game_files_missing(
     minecraft_updated: bool,
 ) -> McResult<bool> {
     let index = paths::assets_index_dir()?.join(format!("{}.json", version_info.asset_index.id));
-    let objects = if uses_legacy_assets(&version_info.assets) {
+    let legacy = uses_legacy_assets(&version_info.assets);
+    let objects = if legacy {
         paths::legacy_assets_dir()?
     } else {
         paths::assets_object_dir()?
     };
 
-    if assets_tree_missing(&index, &objects) {
+    if assets_tree_missing(&index, &objects, legacy) {
         return Ok(true);
     }
 
@@ -1998,7 +2065,7 @@ mod tests {
         std::fs::create_dir_all(&objects).unwrap();
 
         let index = indexes.join("17.json");
-        std::fs::write(&index, b"{}").unwrap();
+        std::fs::write(&index, br#"{"objects":{}}"#).unwrap();
 
         (index, objects)
     }
@@ -2114,9 +2181,59 @@ mod tests {
         let dir = scratch("assets-ok");
         let (index, objects) = install_assets(&dir);
 
-        assert!(!assets_tree_missing(&index, &objects));
+        assert!(!assets_tree_missing(&index, &objects, false));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lost_or_truncated_asset_object_asks_for_a_repair() {
+        let dir = scratch("assets-lost-object");
+        let (index, objects) = install_assets(&dir);
+        let hash = "79795659716b1f0ad2b2b3078933acb7c86327d9";
+        std::fs::write(
+            &index,
+            format!(r#"{{"objects":{{"minecraft/textures/gui/title/background/panorama_0.png":{{"hash":"{hash}","size":4}}}}}}"#),
+        )
+        .unwrap();
+
+        assert!(assets_tree_missing(&index, &objects, false));
+
+        let object = objects.join(&hash[0..2]).join(hash);
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(&object, b"abc").unwrap();
+        assert!(assets_tree_missing(&index, &objects, false));
+
+        std::fs::write(&object, b"abcd").unwrap();
+        assert!(!assets_tree_missing(&index, &objects, false));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn undownloadable_assets_name_intercepted_tls() {
+        let err = McError::AssetsUnavailable {
+            failed: 3,
+            network: Some(NetworkFailure::Certificate),
+        };
+        let message = err.to_string();
+
+        assert!(message.starts_with("3 Minecraft game assets"), "{message}");
+        assert!(
+            message.contains("intercepting secure connections"),
+            "{message}"
+        );
+        assert!(err.is_transient());
+
+        let offline = McError::AssetsUnavailable {
+            failed: 1,
+            network: None,
+        };
+        assert!(
+            offline
+                .to_string()
+                .contains("Check your internet connection")
+        );
     }
 
     #[test]
@@ -2125,7 +2242,7 @@ mod tests {
         let (index, objects) = install_assets(&dir);
         std::fs::remove_dir_all(&objects).unwrap();
 
-        assert!(assets_tree_missing(&index, &objects));
+        assert!(assets_tree_missing(&index, &objects, false));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2136,7 +2253,7 @@ mod tests {
         let (index, objects) = install_assets(&dir);
         std::fs::remove_file(&index).unwrap();
 
-        assert!(assets_tree_missing(&index, &objects));
+        assert!(assets_tree_missing(&index, &objects, false));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2150,7 +2267,7 @@ mod tests {
         std::fs::remove_file(&index).unwrap();
         std::fs::create_dir(&index).unwrap();
 
-        assert!(assets_tree_missing(&index, &objects));
+        assert!(assets_tree_missing(&index, &objects, false));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

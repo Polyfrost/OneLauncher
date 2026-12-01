@@ -1,4 +1,9 @@
 {
+  "oneclient.account_prompt.body": "You last played %s as %s, but you're now using %s. Would you like to switch back?",
+  "oneclient.account_prompt.cancel": "Cancel",
+  "oneclient.account_prompt.keep": "Continue as %s",
+  "oneclient.account_prompt.switch": "Switch to %s",
+  "oneclient.account_prompt.title": "Switch account?",
   "oneclient.actions.bundle_added": "Added %s",
   "oneclient.actions.bundle_update.some_failed": "Some mods failed to update",
   "oneclient.actions.cloud_sync.added.body": "%s came from your other computers. Mods download from Modrinth or CurseForge the first time you play.",

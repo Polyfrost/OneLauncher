@@ -315,10 +315,6 @@ pub fn append_profile_game_arguments(
 const LAUNCHWRAPPER_MAIN_CLASS: &str = "net.minecraft.launchwrapper.Launch";
 const APPLET_TWEAKER: &str = "net.minecraft.launchwrapper.AlphaVanillaTweaker";
 
-/// launchwrapper's default tweaker points a pre-1.6 game at its game dir only
-/// after `Minecraft.main` has started the game thread, which often resolves
-/// `%APPDATA%/.minecraft` first and keeps `options.txt` and saves there.
-/// The applet tweaker sets the dir before the game starts
 pub fn add_legacy_applet_tweak(args: &mut Vec<String>, main_class: &str, assets: &str) {
     if main_class == LAUNCHWRAPPER_MAIN_CLASS
         && assets == PRE_1_6_ASSETS

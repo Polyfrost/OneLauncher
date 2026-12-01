@@ -63,11 +63,8 @@ pub fn uses_legacy_assets(assets: &str) -> bool {
     matches!(assets, "legacy" | "pre-1.6")
 }
 
-/// The one Mojang index flagged `map_to_resources`
 pub(crate) const PRE_1_6_ASSETS: &str = "pre-1.6";
 
-/// Pre-1.6 games ignore `--assetsDir` and only load sounds and music from
-/// `<game dir>/resources`
 #[tracing::instrument(skip(version), fields(version_id = %version.id), level = "debug")]
 pub async fn map_legacy_resources(version: &VersionInfo, game_dir: &Path) -> McResult<usize> {
     if version.assets != PRE_1_6_ASSETS {
@@ -99,20 +96,31 @@ async fn link_resources(index: AssetsIndex, store: PathBuf, resources: PathBuf) 
     .await
     .map_err(std::io::Error::other)?;
 
+    let mut linked = 0;
     for (src, dest) in &missing {
-        if let Some(parent) = dest.parent() {
-            polyio::create_dir_all(parent).await?;
-        }
-        // A dangling link or truncated copy from an earlier run blocks the new link
-        if polyio::symlink_metadata(dest).await.is_ok() {
-            polyio::remove_file(dest).await?;
-        }
-        if polyio::symlink_file(src, dest).await.is_err() {
-            polyio::copy(src, dest).await?;
+        match link_resource(src, dest).await {
+            Ok(()) => linked += 1,
+            Err(err) => {
+                tracing::warn!(path = %dest.display(), error = %err, "failed to map a legacy resource");
+            }
         }
     }
 
-    Ok(missing.len())
+    Ok(linked)
+}
+
+async fn link_resource(src: &Path, dest: &Path) -> McResult<()> {
+    polyio::stat(src).await?;
+    if let Some(parent) = dest.parent() {
+        polyio::create_dir_all(parent).await?;
+    }
+    if polyio::symlink_metadata(dest).await.is_ok() {
+        polyio::remove_file(dest).await?;
+    }
+    if polyio::symlink_file(src, dest).await.is_err() {
+        polyio::copy(src, dest).await?;
+    }
+    Ok(())
 }
 
 fn asset_object_path(dir: &Path, name: &str, hash: &str, legacy: bool) -> PathBuf {
@@ -2386,6 +2394,26 @@ mod tests {
             1
         );
         assert_eq!(std::fs::read(&linked).unwrap(), b"ogg");
+
+        let missing = AssetsIndex {
+            objects: [(
+                "newsound/step/gone.ogg".to_string(),
+                Asset {
+                    hash: "1".repeat(40),
+                    size: 3,
+                },
+            )]
+            .into(),
+        };
+        let store = dir.join("store");
+        assert_eq!(
+            link_resources(missing, store, game.join("resources"))
+                .await
+                .unwrap(),
+            0,
+            "an object missing from the store is skipped"
+        );
+        assert!(std::fs::symlink_metadata(game.join("resources/newsound/step/gone.ogg")).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

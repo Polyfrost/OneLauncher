@@ -5,8 +5,8 @@ use freya::query::{Query, QueryCapability, UseQuery, use_query};
 use oneclient_common::domain::GameLoader;
 use oneclient_core::clusters::{Cluster, ImportedModpack};
 use oneclient_core::{
-    BundleArchive, BundleFile, BundleUpdateCheckResult, BundleWithUpdateStatus, LauncherError,
-    get_bundles_with_update_status, list_cluster_bundle_overrides,
+    BundleArchive, BundleFile, BundleUpdateCheckResult, BundleWithUpdateStatus, CatalogStatus,
+    LauncherError, get_bundles_with_update_status, list_cluster_bundle_overrides,
 };
 use oneclient_db::models::{ClusterId, OverrideType};
 
@@ -271,22 +271,33 @@ pub struct AvailableBundlesKeys {
     pub loader: GameLoader,
 }
 
+#[derive(Clone, Debug)]
+pub struct AvailableBundles {
+    pub archives: Arc<[BundleArchive]>,
+    pub catalog: CatalogStatus,
+}
+
 impl QueryCapability for AvailableBundlesQuery {
-    type Ok = Arc<[BundleArchive]>;
+    type Ok = AvailableBundles;
     type Err = LauncherError;
     type Keys = AvailableBundlesKeys;
 
     async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
         if keys.mc_version.is_empty() {
-            return Ok(Arc::from([]));
+            return Ok(AvailableBundles {
+                archives: Arc::from([]),
+                catalog: CatalogStatus::Ready,
+            });
         }
         let state = crate::launcher::state()?;
-        Ok(state
+        let catalog = state.bundles.catalog_status();
+        let archives = state
             .bundles
             .archives_for(&state.services.content(), &keys.mc_version, keys.loader)
             .await
             .unwrap_or_default()
-            .into())
+            .into();
+        Ok(AvailableBundles { archives, catalog })
     }
 }
 
@@ -300,7 +311,7 @@ pub fn use_available_bundles(
     ))
 }
 
-pub fn available_bundles(query: &UseQuery<AvailableBundlesQuery>) -> Option<Arc<[BundleArchive]>> {
+pub fn available_bundles(query: &UseQuery<AvailableBundlesQuery>) -> Option<AvailableBundles> {
     super::state::settled_or_loading(query)
 }
 

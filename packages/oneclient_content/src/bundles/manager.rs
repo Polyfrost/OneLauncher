@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use chrono::Utc;
 use oneclient_db::dao::bundle as bundle_dao;
@@ -58,12 +58,36 @@ impl Bundle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CatalogStatus {
+    Pending,
+    Ready,
+    Incomplete,
+}
+
+impl CatalogStatus {
+    fn from_repr(value: u8) -> Self {
+        match value {
+            1 => Self::Ready,
+            2 => Self::Incomplete,
+            _ => Self::Pending,
+        }
+    }
+}
+
 pub struct BundlesManager {
     manifest: RwLock<RemoteBundleManifest>,
     pub(crate) archive_cache: RwLock<HashMap<PathBuf, crate::bundles::types::BundleManifest>>,
     catalog: RwLock<()>,
     catalog_revision: AtomicU64,
+    catalog_status: AtomicU8,
     syncing: Arc<Mutex<()>>,
+}
+
+struct Synced {
+    changed: bool,
+    complete: bool,
 }
 
 struct StagedBundle {
@@ -82,6 +106,7 @@ impl BundlesManager {
             archive_cache: RwLock::new(HashMap::new()),
             catalog: RwLock::new(()),
             catalog_revision: AtomicU64::new(0),
+            catalog_status: AtomicU8::new(CatalogStatus::Pending as u8),
             syncing: Arc::new(Mutex::new(())),
         }
     }
@@ -90,27 +115,48 @@ impl BundlesManager {
         self.catalog_revision.load(Ordering::Acquire)
     }
 
+    pub fn catalog_status(&self) -> CatalogStatus {
+        CatalogStatus::from_repr(self.catalog_status.load(Ordering::Acquire))
+    }
+
     #[tracing::instrument(skip_all)]
     pub async fn sync(self: &Arc<Self>, ctx: &ContentCtx) -> ContentResult<bool> {
+        let synced = self.sync_catalog(ctx).await;
+        let status = match &synced {
+            Ok(Synced { complete: true, .. }) => CatalogStatus::Ready,
+            _ => CatalogStatus::Incomplete,
+        };
+        self.catalog_status.store(status as u8, Ordering::Release);
+        synced.map(|synced| synced.changed)
+    }
+
+    async fn sync_catalog(self: &Arc<Self>, ctx: &ContentCtx) -> ContentResult<Synced> {
         let syncing = Arc::clone(&self.syncing).lock_owned().await;
 
         let Some(fetched) = Self::fetch_manifest(ctx).await? else {
             tracing::debug!(
                 "skipping bundle sync because no remote or cached manifest is available"
             );
-            return Ok(false);
+            return Ok(Synced {
+                changed: false,
+                complete: false,
+            });
         };
         let FetchedManifest {
             manifest,
             changed: manifest_changed,
             etag,
+            committed,
         } = fetched;
         *self.manifest.write().await = manifest.clone();
         self.archive_cache.write().await.clear();
 
         if !manifest_changed {
             tracing::debug!("bundles manifest unchanged; skipping per-bundle remote checks");
-            return Ok(false);
+            return Ok(Synced {
+                changed: false,
+                complete: committed,
+            });
         }
 
         let entries: Vec<RemoteBundleRef> = manifest
@@ -135,7 +181,10 @@ impl BundlesManager {
 
         if remote_paths.is_empty() {
             tracing::error!("bundle catalog listed no bundles; keeping the previous catalog");
-            return Ok(false);
+            return Ok(Synced {
+                changed: false,
+                complete: false,
+            });
         }
 
         let bundles_root = paths::bundles_dir()?;
@@ -163,7 +212,10 @@ impl BundlesManager {
                 "bundle catalog incomplete; keeping the previous catalog and not caching \
                  the manifest etag so the next sync retries"
             );
-            return Ok(false);
+            return Ok(Synced {
+                changed: false,
+                complete: false,
+            });
         }
 
         let bundles = Arc::clone(self);
@@ -189,7 +241,10 @@ impl BundlesManager {
             );
         }
 
-        Ok(true)
+        Ok(Synced {
+            changed: true,
+            complete: published_all,
+        })
     }
 
     pub async fn cache_archive_manifest(
@@ -375,10 +430,12 @@ impl BundlesManager {
             return Ok(None);
         };
 
+        let committed = !fetched.changed && oneclient_net::has_committed_etag(&manifest_path).await;
         Ok(Some(FetchedManifest {
             manifest: fetched.json()?,
             changed: fetched.changed,
             etag: fetched.etag,
+            committed,
         }))
     }
 }
@@ -443,6 +500,7 @@ struct FetchedManifest {
     manifest: RemoteBundleManifest,
     changed: bool,
     etag: Option<String>,
+    committed: bool,
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]

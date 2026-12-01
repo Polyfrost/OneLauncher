@@ -6,8 +6,8 @@ use oneclient_db::models::{ClusterId, ClusterKind};
 use std::path::PathBuf;
 
 use super::bundles::{
-    BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery, ImportedModpacksQuery,
-    ModpackSourcesQuery, UNCREATED_CLUSTER, bundle_plan,
+    AvailableBundlesQuery, BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery,
+    ImportedModpacksQuery, ModpackSourcesQuery, UNCREATED_CLUSTER, bundle_plan,
 };
 use super::cluster_content::{
     ClusterContentQuery, FolderPacksQuery, MigratableRoutesQuery, ShadowedModsQuery,
@@ -75,6 +75,11 @@ pub async fn invalidate_cluster_queries() {
     timed(
         "bundle_updates",
         QueriesStorage::<BundleUpdatesQuery>::invalidate_all(),
+    )
+    .await;
+    timed(
+        "available_bundles",
+        QueriesStorage::<AvailableBundlesQuery>::invalidate_all(),
     )
     .await;
     timed(

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use freya::prelude::*;
 use oneclient_cluster::naming::{MAX_NAME_CHARS, validate_instance_name};
 use oneclient_core::clusters::DirTarget;
-use oneclient_core::{BundleArchive, BundleFile};
+use oneclient_core::{BundleArchive, BundleFile, CatalogStatus};
 
 use super::cards::{
     BUNDLE_CARD_H, BUNDLE_COLUMNS, CARD_RADIUS, CellCard, LOADER_CARD_H, LOADER_COLUMNS,
@@ -959,10 +959,14 @@ fn bundles_step(mut wizard: Wizard, picks: &Picks) -> Element {
         };
     }
     if picks.bundles.archives.is_empty() {
-        return centered_note(if picks.bundles.loaded {
-            t("oneclient.clusters.instance.steps.bundles.none")
-        } else {
-            t("oneclient.clusters.instance.steps.bundles.loading")
+        return centered_note(match (picks.bundles.loaded, picks.bundles.catalog) {
+            (false, _) | (true, CatalogStatus::Pending) => {
+                t("oneclient.clusters.instance.steps.bundles.loading")
+            }
+            (true, CatalogStatus::Incomplete) => {
+                t("oneclient.clusters.instance.steps.bundles.unavailable")
+            }
+            (true, CatalogStatus::Ready) => t("oneclient.clusters.instance.steps.bundles.none"),
         });
     }
 

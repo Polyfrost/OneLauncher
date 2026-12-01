@@ -48,6 +48,10 @@ fn etag_path(cache_path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+pub async fn has_committed_etag(cache_path: &Path) -> bool {
+    read_sidecar_etag(cache_path).await.is_some()
+}
+
 async fn read_sidecar_etag(cache_path: &Path) -> Option<String> {
     polyio::read(etag_path(cache_path))
         .await

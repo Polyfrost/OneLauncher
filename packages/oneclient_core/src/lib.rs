@@ -76,7 +76,7 @@ pub use oneclient_cluster::worlds::{
 pub use oneclient_content::bundles::{
     ApplyBundleUpdatesResult, BUNDLE_APPLY_BUDGET, Bundle, BundleArchive, BundleError, BundleFile,
     BundleFileKind, BundleFileType, BundleManifest, BundleOptionalPackage, BundleUpdateCheckResult,
-    BundleWithUpdateStatus, BundlesManager, FileUpdateStatus, PendingOptionalMod,
+    BundleWithUpdateStatus, BundlesManager, CatalogStatus, FileUpdateStatus, PendingOptionalMod,
     apply_bundle_updates, apply_bundle_updates_with, check_bundle_updates,
     cluster_has_bundle_content, clusters_sharing_artifact, clusters_sharing_global_folders,
     delete_artifact, effective_enabled, get_bundles_with_update_status, install_bundle,

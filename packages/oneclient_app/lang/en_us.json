@@ -1238,6 +1238,7 @@
   "oneclient.clusters.instance.steps.bundle.packages.other": "%s packages",
   "oneclient.clusters.instance.steps.bundles.loading": "Loading bundles...",
   "oneclient.clusters.instance.steps.bundles.none": "No bundles ship for this version yet.",
+  "oneclient.clusters.instance.steps.bundles.unavailable": "Bundles couldn't be downloaded. Check your connection and restart OneClient to try again.",
   "oneclient.clusters.instance.steps.bundles.none_improve": "OneClient has no bundles for this version. Mods with a better OneClient option are still swapped automatically.",
   "oneclient.clusters.instance.steps.folder.custom.blurb": "Shares worlds, settings and packs only with the instances in this folder.",
   "oneclient.clusters.instance.steps.folder.custom.delete": "Delete %s",

@@ -223,11 +223,18 @@ pub async fn materialize_content(
     } else {
         &[ContentType::Mod]
     };
-    let (mods, mut rest): (Vec<Desired>, Vec<Desired>) =
-        desired_linked(services, cluster, &mut unrestored, wanted)
-            .await?
-            .into_iter()
-            .partition(|desired| mods_in_cluster && desired.content_type == ContentType::Mod);
+    let (mods, mut rest): (Vec<Desired>, Vec<Desired>) = desired_linked(
+        services,
+        cluster,
+        &mut unrestored,
+        wanted,
+        mods_in_cluster
+            .then(|| cluster_dir.join(ContentType::Mod.folder_name()))
+            .as_deref(),
+    )
+    .await?
+    .into_iter()
+    .partition(|desired| mods_in_cluster && desired.content_type == ContentType::Mod);
 
     // read across every cluster rather than this one so a pack installed anywhere is present here too
     let mut packs = if own_packs {
@@ -1173,10 +1180,31 @@ async fn sync_mods_folder(services: &LauncherServices, cluster: &Cluster) -> boo
             None => Vec::new(),
         }
     };
-    let disabled = disable_removed(services, cluster, ContentType::Mod, removed).await;
-    if !disabled.is_empty() {
-        changed = true;
-        let (title, body) = removal_notice(&disabled, cluster.shares_content(ContentType::Mod));
+    let disabled = disable_removed(services, cluster, ContentType::Mod, removed.clone()).await;
+    changed |= !disabled.is_empty();
+    // A jar renamed to `<name>.disabled` was switched off in game, not removed;
+    // tracking the renamed copy lets the next launch clear or replace it
+    let mut parked = Vec::new();
+    let mut gone = Vec::new();
+    for (name, hash) in removed {
+        if !disabled.contains(&name) {
+            continue;
+        }
+        let twin = format!("{name}.disabled");
+        if polyio::sha1_file(dir.join(&twin))
+            .await
+            .is_ok_and(|disk| polyio::normalize_hash(&disk) == hash)
+        {
+            parked.push(ManifestEntry {
+                path: manifest::entry_path(ContentType::Mod.folder_name(), &twin),
+                hash,
+            });
+        } else {
+            gone.push(name);
+        }
+    }
+    if !gone.is_empty() {
+        let (title, body) = removal_notice(&gone, cluster.shares_content(ContentType::Mod));
         services.events.notify(title).body(body).send();
     }
 
@@ -1184,12 +1212,15 @@ async fn sync_mods_folder(services: &LauncherServices, cluster: &Cluster) -> boo
         return changed;
     };
     let mut current = next_mods_manifest(&previous, on_disk, &linked);
-    for entry in &previous.entries {
+    for entry in parked.iter().chain(&previous.entries) {
         let path = cluster_dir.join(&entry.path);
-        if !current.contains(&entry.path)
-            && polyio::symlink_metadata(&path).await.is_ok()
-            && !polyio::try_exists(&path).await.unwrap_or(true)
-        {
+        let kept = if entry.path.ends_with(".disabled") {
+            still_parked(&path, &entry.hash).await
+        } else {
+            polyio::symlink_metadata(&path).await.is_ok()
+                && !polyio::try_exists(&path).await.unwrap_or(true)
+        };
+        if kept && !current.contains(&entry.path) {
             current.entries.push(entry.clone());
         }
     }
@@ -1527,12 +1558,22 @@ async fn desired_linked(
     cluster: &Cluster,
     unrestored: &mut Vec<Unrestored>,
     wanted: &[ContentType],
+    parked_in: Option<&Path>,
 ) -> LauncherResult<Vec<Desired>> {
-    let linked = PackageStore::list_linked_artifacts(cluster.id, &services.content()).await?;
+    let (linked, disabled): (Vec<_>, Vec<_>) =
+        PackageStore::list_linked_artifacts(cluster.id, &services.content())
+            .await?
+            .into_iter()
+            .partition(|link| link.enabled);
+    let live_projects: HashSet<String> = linked
+        .iter()
+        .filter(|link| link.content_type == ContentType::Mod)
+        .filter_map(|link| link.project_id.clone())
+        .collect();
     let mut desired = Vec::with_capacity(linked.len());
 
     for link in linked {
-        if !link.enabled || !wanted.contains(&link.content_type) {
+        if !wanted.contains(&link.content_type) {
             continue;
         }
 
@@ -1560,7 +1601,100 @@ async fn desired_linked(
         });
     }
 
-    Ok(skip_shadowed_bundle_mods(services, cluster, desired).await)
+    let mut desired = skip_shadowed_bundle_mods(services, cluster, desired).await;
+    if let Some(mods_dir) = parked_in
+        && wanted.contains(&ContentType::Mod)
+    {
+        let parked = parked_mods(services, mods_dir, disabled, live_projects, &desired).await?;
+        desired.extend(parked);
+    }
+    Ok(desired)
+}
+
+/// In-game mod managers list `<name>.disabled` as switched off, so disabled mods
+/// sit in the folder under that name. Only one copy per mod, and none for a mod
+/// that is already live, so switching one on in game never loads a mod twice.
+async fn parked_mods(
+    services: &LauncherServices,
+    mods_dir: &Path,
+    disabled: Vec<oneclient_content::packages::LinkedArtifactInfo>,
+    mut projects: HashSet<String>,
+    live: &[Desired],
+) -> LauncherResult<Vec<Desired>> {
+    let live = live
+        .iter()
+        .filter(|item| item.content_type == ContentType::Mod);
+    let mut names: HashSet<String> = live.clone().map(|item| item.file_name.clone()).collect();
+    let mut ids: HashSet<String> =
+        futures_util::future::join_all(live.map(|item| cached_mod_id(&item.hash, &item.src)))
+            .await
+            .into_iter()
+            .flatten()
+            .map(|id| id.id)
+            .collect();
+    let mut parked = Vec::new();
+
+    for link in disabled {
+        if link.content_type != ContentType::Mod
+            || names.contains(&link.cluster_file_name)
+            || link
+                .project_id
+                .as_ref()
+                .is_some_and(|project| projects.contains(project))
+        {
+            continue;
+        }
+        let Some(artifact) = artifact_dao::get_artifact_by_hash(&services.db, &link.hash).await?
+        else {
+            continue;
+        };
+        let Ok(src) = artifact_absolute_path(&artifact.path) else {
+            continue;
+        };
+        let file_name = format!("{}.disabled", link.cluster_file_name);
+        if !cache_intact(&src, &link.hash, artifact.size_bytes).await
+            || !ours_or_free(&mods_dir.join(&file_name), &src, &link.hash).await
+        {
+            continue;
+        }
+        let id = cached_mod_id(&link.hash, &src).await.map(|id| id.id);
+        if id.as_ref().is_some_and(|id| ids.contains(id)) {
+            continue;
+        }
+
+        names.insert(link.cluster_file_name.clone());
+        projects.extend(link.project_id);
+        ids.extend(id);
+        parked.push(Desired {
+            content_type: ContentType::Mod,
+            file_name,
+            hash: link.hash,
+            src,
+        });
+    }
+
+    Ok(parked)
+}
+
+/// A jar the user put under a parked name is theirs, and untracked so no launch prunes it
+async fn still_parked(path: &Path, hash: &str) -> bool {
+    polyio::read_link(path).await.is_ok()
+        || polyio::sha1_file(path)
+            .await
+            .is_ok_and(|disk| polyio::normalize_hash(&disk) == hash)
+}
+
+async fn ours_or_free(dest: &Path, src: &Path, hash: &str) -> bool {
+    if polyio::read_link(dest)
+        .await
+        .is_ok_and(|target| target == src)
+    {
+        return true;
+    }
+    match polyio::sha1_file(dest).await {
+        Ok(disk) => polyio::normalize_hash(&disk) == hash,
+        Err(_) => polyio::symlink_metadata(dest).await.is_err(),
+    }
 }
 
 async fn skip_shadowed_bundle_mods(
@@ -2173,6 +2307,26 @@ async fn clear_disabled_mod_files(services: &LauncherServices, cluster: &Cluster
             Err(err) => {
                 tracing::warn!(file = %name, error = %err, "failed to clear a switched-off mod")
             }
+        }
+    }
+
+    // A live mod's `.disabled` twin would list it twice in game; only our own
+    // copies go, a different jar parked under that name is the user's
+    for link in linked
+        .iter()
+        .filter(|link| link.enabled && link.content_type == ContentType::Mod)
+    {
+        let path = mods_dir.join(format!("{}.disabled", link.cluster_file_name));
+        let Ok(disk) = polyio::sha1_file(&path).await else {
+            continue;
+        };
+        let disk = polyio::normalize_hash(&disk);
+        if linked
+            .iter()
+            .any(|other| other.cluster_file_name == link.cluster_file_name && other.hash == disk)
+            && let Err(err) = remove_entry(&path).await
+        {
+            tracing::warn!(file = %path.display(), error = %err, "failed to clear a live mod's disabled twin");
         }
     }
 }

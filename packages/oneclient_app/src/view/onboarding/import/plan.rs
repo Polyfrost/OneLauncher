@@ -102,8 +102,6 @@ pub(crate) struct SourcePlan {
     /// with "Everything we found": only then does its size stop setting the
     /// default. Other tiles never count
     pub(crate) terrain_touched: bool,
-    /// The client's HUD settings profiles to bring; `None` for all
-    pub(crate) settings_profiles: Option<Vec<String>>,
     /// Walked to the end (or skipped with nothing picked)
     pub(crate) done: bool,
     /// The page it was picked on
@@ -549,7 +547,6 @@ pub(crate) fn default_source_plan(
         picks,
         parts: PartSet::all(),
         terrain_touched: false,
-        settings_profiles: None,
         done: false,
         picked_on,
         found: None,
@@ -589,7 +586,6 @@ pub(crate) struct PlannedImport<'a> {
     /// The features were asked for and are known to be available; when
     /// asked for but not confirmed, only setup will tell
     pub(crate) features_confirmed: bool,
-    pub(crate) settings_profiles: Option<Vec<String>>,
 }
 
 /// Every picked instance with where it goes and what comes along. New
@@ -633,7 +629,6 @@ pub(crate) fn planned_imports<'a>(
                 parts,
                 features: requested.then_some(BundleSelection::Defaults),
                 features_confirmed: requested && features_confirmed(support.as_ref()),
-                settings_profiles: source.settings_profiles.clone(),
             });
         }
     }
@@ -1241,7 +1236,6 @@ mod tests {
             picks: HashMap::new(),
             parts: PartSet::default(),
             terrain_touched: false,
-            settings_profiles: None,
             done: true,
             picked_on: Stage::Source,
             found: None,

@@ -127,7 +127,6 @@ impl Component for OnboardingSummary {
                 let mut job = ExternalImportJob::as_is(planned.instance.clone());
                 job.choices.into_cluster = planned.into.map(|cb| cb.cluster.id);
                 job.choices.parts = planned.parts;
-                job.choices.settings_profiles = planned.settings_profiles.clone();
                 job.features = planned.features.clone();
                 job
             })
@@ -215,8 +214,8 @@ impl Component for OnboardingSummary {
 
 /// What the summary lists under "Coming with you", source by source in
 /// the order they were brought over, so each one's story is in one place:
-/// its main versions, "From Prism Launcher" with its new instances, its
-/// HUD, and what it left behind
+/// its main versions, "From Prism Launcher" with its new instances, and
+/// what it left behind
 pub(super) fn import_rows(
     planned: &[PlannedImport<'_>],
     plan: &ImportPlan,
@@ -291,20 +290,6 @@ pub(super) fn import_rows(
                     t("oneclient.onboarding.summary.imports.features_unconfirmed").to_string(),
                 ));
             }
-        }
-        // The client's HUD is set up in game, once, from the instance that
-        // hands it over
-        for job in jobs
-            .iter()
-            .filter(|j| j.parts.contains(oneclient_core::Part::ClientSettings))
-        {
-            rows.push((
-                tf(
-                    "oneclient.onboarding.summary.imports.hud",
-                    &[&job.instance.launcher.display_name()],
-                ),
-                t("oneclient.onboarding.summary.imports.hud_value").to_string(),
-            ));
         }
         if let Some((_, parts)) = left_out.iter().find(|(id, _)| *id == source.id) {
             rows.push((

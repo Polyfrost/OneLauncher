@@ -756,21 +756,6 @@ fn notify_summary(actions: &Actions, imported: &[ExternalImportReport], unavaila
         body.push(' ');
         body.push_str(t("oneclient.actions.external_import.summary.blocked"));
     }
-    // Every profile poured from one client writes the same settings, so
-    // the last one says it all
-    if let Some(settings) = imported.iter().rev().find_map(|r| r.settings.as_ref())
-        && !settings.profiles.is_empty()
-    {
-        body.push(' ');
-        body.push_str(&if settings.profiles.len() == 1 {
-            t("oneclient.actions.external_import.summary.settings.one").to_string()
-        } else {
-            tf(
-                "oneclient.actions.external_import.summary.settings.other",
-                &[&settings.profiles.len(), &settings.active],
-            )
-        });
-    }
     for report in imported {
         if !report.parts_skipped.is_empty() {
             body.push(' ');

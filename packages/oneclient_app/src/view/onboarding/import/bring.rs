@@ -14,7 +14,7 @@ use crate::components::{Button, Icon, IconType, TooltipPlacement, use_tooltip_an
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::view::onboarding::{onboarding_compact, onboarding_dense};
+use crate::view::onboarding::onboarding_compact;
 
 pub(crate) fn part_label(part: Part, launcher: ExternalLauncher) -> String {
     match part {
@@ -115,16 +115,29 @@ pub(crate) fn settled(ctx: &ImportCtx, source: &SourcePlan) -> bool {
     )
 }
 
-/// The parts found that apply, in screen order
+/// The parts found that apply, in screen order. A client's HUD is not one
+/// of them: it is handed to the game, whose own setup asks about it
 pub(crate) fn shown_parts(survey: &ImportSurvey, source: &SourcePlan) -> Vec<Part> {
     survey
         .parts()
-        .filter(|part| applicable(*part, source))
+        .filter(|part| *part != Part::ClientSettings && applicable(*part, source))
         .collect()
 }
 
-/// `(chosen, all)` of the client's HUD layouts
-fn count_line(finding: &PartFinding, source: &SourcePlan, layouts: (usize, usize)) -> String {
+/// What an import is worth doing for: the parts shown or, when there are
+/// none, the HUD the game is handed
+pub(crate) fn carried_parts(survey: &ImportSurvey, source: &SourcePlan) -> Vec<Part> {
+    let shown = shown_parts(survey, source);
+    if shown.is_empty()
+        && survey.get(Part::ClientSettings).is_some()
+        && applicable(Part::ClientSettings, source)
+    {
+        return vec![Part::ClientSettings];
+    }
+    shown
+}
+
+fn count_line(finding: &PartFinding, source: &SourcePlan) -> String {
     let n = finding.count;
     let mains = source.selected().filter(|(_, p)| p.main.is_some()).count();
     let own = source.selected_count() - mains;
@@ -206,15 +219,8 @@ fn count_line(finding: &PartFinding, source: &SourcePlan, layouts: (usize, usize
             "oneclient.onboarding.import.bring.for_instances.one",
             "oneclient.onboarding.import.bring.for_instances.other",
         ),
-        Part::ClientSettings if layouts.0 < layouts.1 => tf(
-            "oneclient.onboarding.import.bring.layouts.some",
-            &[&layouts.0, &layouts.1],
-        ),
-        Part::ClientSettings => count_text(
-            layouts.1.max(1),
-            "oneclient.onboarding.import.bring.layouts.one",
-            "oneclient.onboarding.import.bring.layouts.other",
-        ),
+        // Never listed: the game's own setup asks about it
+        Part::ClientSettings => String::new(),
         Part::Other => count_text(
             n,
             "oneclient.onboarding.import.bring.items.one",
@@ -232,7 +238,7 @@ pub(crate) fn copies_nothing_now(ctx: &ImportCtx, source: &SourcePlan) -> bool {
     if source.selected_count() == 0 || source.selected().any(|(_, p)| p.main.is_none()) {
         return false;
     }
-    !shown_parts(survey, source)
+    !carried_parts(survey, source)
         .iter()
         .any(|p| p.fits_main() && source.parts.contains(*p))
 }
@@ -256,11 +262,7 @@ fn lower_first(text: &str) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn bring_body(
-    ctx: &ImportCtx,
-    source: &SourcePlan,
-    settings_layouts: Vec<String>,
-) -> Element {
+pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
     let Some(survey) = ctx.counts.clone() else {
         return placeholder(t("oneclient.onboarding.import.bring.looking").to_string());
     };
@@ -275,18 +277,7 @@ pub(crate) fn bring_body(
         .filter(|p| source.parts.contains(*p))
         .collect();
     let total = ctx.bytes_to_copy(source);
-    let layouts_all = settings_layouts.len();
-    let layouts_on = source
-        .settings_profiles
-        .as_ref()
-        .map_or(layouts_all, |c| c.len().min(layouts_all));
-    let size_of = |part: Part| {
-        // The HUD handoff is a few small files; its size says nothing
-        sizes
-            .and_then(|s| s.get(part))
-            .and_then(|f| f.bytes)
-            .filter(|_| part != Part::ClientSettings)
-    };
+    let size_of = |part: Part| sizes.and_then(|s| s.get(part)).and_then(|f| f.bytes);
     let large: Vec<Part> = on
         .iter()
         .copied()
@@ -336,20 +327,6 @@ pub(crate) fn bring_body(
         on_large: set_parts(large, false),
     };
 
-    let layouts = (shown.contains(&Part::ClientSettings)
-        && source.parts.contains(Part::ClientSettings)
-        && settings_layouts.len() > 1)
-        .then(|| {
-            LayoutPicker {
-                source: source.id.clone(),
-                launcher: source.launcher,
-                names: settings_layouts.clone(),
-                chosen: source.settings_profiles.clone(),
-                plan: ctx.plan,
-            }
-            .into_element()
-        });
-    let open = *ctx.bring_open.read();
     let most = shown
         .iter()
         .filter_map(|p| size_of(*p))
@@ -363,12 +340,7 @@ pub(crate) fn bring_body(
             _ if part == Part::FarTerrain && bytes.is_some_and(|b| b > LARGE_TERRAIN_BYTES) => {
                 t("oneclient.onboarding.import.bring.large").to_string()
             }
-            _ if part == Part::ClientSettings => count_text(
-                layouts_on.max(1),
-                "oneclient.onboarding.import.bring.layouts_short.one",
-                "oneclient.onboarding.import.bring.layouts_short.other",
-            ),
-            Some(f) => count_line(f, source, (layouts_on, layouts_all)),
+            Some(f) => count_line(f, source),
             None => String::new(),
         };
         lines.push(
@@ -387,18 +359,14 @@ pub(crate) fn bring_body(
                     Some(b) if most > 0 => b as f32 / most as f32,
                     _ => 0.,
                 },
-                measuring: sizes.is_none() && part != Part::ClientSettings,
+                measuring: sizes.is_none(),
                 on: source.parts.contains(part),
                 names: finding.map(|f| f.names).unwrap_or_default(),
                 source: source.id.clone(),
                 plan: ctx.plan,
-                fold: (part == Part::ClientSettings && layouts.is_some()).then_some(ctx.bring_open),
             }
             .into_element(),
         );
-        if part == Part::ClientSettings && open {
-            lines.extend(layouts.clone());
-        }
     }
     let list = FadedScroll {
         content: rect()
@@ -419,7 +387,6 @@ pub(crate) fn bring_body(
                     )
                     .children(lines),
             )
-            .maybe_child(no_hud_slot(source))
             .into_element(),
     };
     let side = rect()
@@ -475,7 +442,7 @@ const SUMMARY_WIDTH: f32 = 316.;
 /// The parts found, the ones that tend to be largest first. Never sorted by
 /// the sizes themselves: those arrive late, and rows would move
 fn list_order(shown: &[Part]) -> Vec<Part> {
-    const ORDER: [Part; 14] = [
+    const ORDER: [Part; 13] = [
         Part::Worlds,
         Part::Replays,
         Part::Screenshots,
@@ -487,7 +454,6 @@ fn list_order(shown: &[Part]) -> Vec<Part> {
         Part::Schematics,
         Part::Servers,
         Part::Settings,
-        Part::ClientSettings,
         Part::ModSettings,
         Part::Other,
     ];
@@ -671,169 +637,6 @@ fn warning_line(text: String) -> Element {
         .into_element()
 }
 
-/// Which of the client's HUD layouts are set up in game: all by default
-#[derive(PartialEq)]
-struct LayoutPicker {
-    source: String,
-    launcher: ExternalLauncher,
-    names: Vec<String>,
-    /// `None` for all of them
-    chosen: Option<Vec<String>>,
-    plan: State<ImportPlan>,
-}
-
-impl Component for LayoutPicker {
-    fn render(&self) -> impl IntoElement {
-        let chips: Vec<Element> = self
-            .names
-            .iter()
-            .map(|name| {
-                let on = self.chosen.as_ref().is_none_or(|c| c.contains(name));
-                let mut plan = self.plan;
-                let source = self.source.clone();
-                let all = self.names.clone();
-                let name_owned = name.clone();
-                LayoutChip {
-                    name: name.clone(),
-                    on,
-                    on_press: EventHandler::new(move |()| {
-                        let mut plan = plan.write();
-                        let Some(source) = plan.source_mut(&source) else {
-                            return;
-                        };
-                        let mut chosen = source
-                            .settings_profiles
-                            .clone()
-                            .unwrap_or_else(|| all.clone());
-                        if on {
-                            // One layout always stays: none at all is the
-                            // row's own tick
-                            if chosen.len() > 1 {
-                                chosen.retain(|n| *n != name_owned);
-                            }
-                        } else {
-                            chosen.push(name_owned.clone());
-                        }
-                        source.settings_profiles = (chosen.len() < all.len()).then_some(chosen);
-                    }),
-                }
-                .into_element()
-            })
-            .collect();
-        rect()
-            .vertical()
-            .width(Size::fill())
-            .spacing(10.)
-            .padding(Gaps::new(4., 10., 10., 68.))
-            .child(
-                label()
-                    .text(tf(
-                        "oneclient.onboarding.import.bring.layouts_title",
-                        &[&self.launcher.display_name()],
-                    ))
-                    .font_size(text_size(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .color(colors::fg_secondary_readable()),
-            )
-            .child(
-                rect()
-                    .horizontal()
-                    .width(Size::fill())
-                    .content(Content::wrap_spacing(8.))
-                    .spacing(8.)
-                    .children(chips),
-            )
-    }
-}
-
-#[derive(PartialEq)]
-struct LayoutChip {
-    name: String,
-    on: bool,
-    on_press: EventHandler<()>,
-}
-
-impl Component for LayoutChip {
-    fn render(&self) -> impl IntoElement {
-        let mut hovering = use_state(|| false);
-        let a11y_id = use_a11y();
-        let focus = use_focus(a11y_id);
-        let on_press = self.on_press.clone();
-        rect()
-            .horizontal()
-            .cross_align(Alignment::Center)
-            .spacing(8.)
-            .padding(Gaps::new_symmetric(6., 10.))
-            .corner_radius(rounded(999.))
-            .background(if *hovering.read() {
-                colors::component_bg_hover()
-            } else {
-                colors::component_bg()
-            })
-            .border(
-                border_all_color(
-                    1.,
-                    if self.on {
-                        colors::brand()
-                    } else {
-                        colors::component_border()
-                    },
-                )
-                .alignment(BorderAlignment::Inner),
-            )
-            .border(keyboard_ring(focus()))
-            .a11y_id(a11y_id)
-            .a11y_focusable(true)
-            .a11y_role(AccessibilityRole::CheckBox)
-            .cursor(CursorIcon::Pointer)
-            .on_pointer_enter(move |_| hovering.set(true))
-            .on_pointer_leave(move |_| hovering.set(false))
-            .on_press(move |_| on_press.call(()))
-            .child(check_box(self.on))
-            .child(
-                label()
-                    .text(self.name.clone())
-                    .font_size(text_size(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .max_lines(1)
-                    .color(colors::fg_primary()),
-            )
-    }
-}
-
-/// Badlion's HUD has no converter yet: said where its tile would be,
-/// never left out silently
-fn no_hud_slot(source: &SourcePlan) -> Option<Element> {
-    let mains = source.selected().any(|(_, p)| p.main.is_some());
-    (source.launcher == ExternalLauncher::Badlion && mains).then(|| {
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .height(Size::px(if onboarding_dense() { 44. } else { 52. }))
-            .content(Content::Flex)
-            .cross_align(Alignment::Center)
-            .spacing(12.)
-            .padding(Gaps::new_symmetric(0., 16.))
-            .corner_radius(rounded(12.))
-            .border(
-                border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner),
-            )
-            .child(
-                Icon::new(IconType::LayoutTop)
-                    .size(16.)
-                    .color(colors::fg_secondary()),
-            )
-            .child(
-                label()
-                    .text(t("oneclient.onboarding.import.bring.badlion_hud"))
-                    .font_size(text_size(12.5))
-                    .width(Size::flex(1.))
-                    .color(colors::fg_secondary()),
-            )
-            .into_element()
-    })
-}
-
 fn placeholder(text: String) -> Element {
     rect()
         .horizontal()
@@ -864,8 +667,6 @@ struct PartRow {
     names: Vec<String>,
     source: String,
     plan: State<ImportPlan>,
-    /// Whether what it holds is unfolded under it, when it can be
-    fold: Option<State<bool>>,
 }
 
 impl Component for PartRow {
@@ -934,21 +735,15 @@ impl Component for PartRow {
                     .horizontal()
                     .width(Size::flex(1.))
                     .cross_align(Alignment::Center)
-                    .child(match self.fold {
-                        Some(open) => FoldButton {
-                            text: self.meta.clone(),
-                            open,
-                        }
-                        .into_element(),
-                        None => label()
+                    .child(
+                        label()
                             .text(self.meta.clone())
                             .font_size(text_size(12.))
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
-                            .color(quiet)
-                            .into_element(),
-                    }),
+                            .color(quiet),
+                    ),
             )
             .child(
                 rect()
@@ -990,60 +785,6 @@ impl Component for PartRow {
 
 /// How wide the largest part's bar is
 const BAR: f32 = 96.;
-
-/// "7 layouts" on a row that unfolds, without ticking the row
-#[derive(PartialEq)]
-struct FoldButton {
-    text: String,
-    open: State<bool>,
-}
-
-impl Component for FoldButton {
-    fn render(&self) -> impl IntoElement {
-        let mut open = self.open;
-        let mut hovering = use_state(|| false);
-        let a11y_id = use_a11y();
-        let focus = use_focus(a11y_id);
-        let color = if *hovering.read() {
-            colors::fg_primary()
-        } else {
-            colors::fg_secondary_readable()
-        };
-        rect()
-            .horizontal()
-            .cross_align(Alignment::Center)
-            .spacing(4.)
-            .padding(Gaps::new_symmetric(4., 8.))
-            .corner_radius(rounded(6.))
-            .border(keyboard_ring(focus()))
-            .a11y_id(a11y_id)
-            .a11y_focusable(true)
-            .a11y_role(AccessibilityRole::Button)
-            .cursor(CursorIcon::Pointer)
-            .on_pointer_enter(move |_| hovering.set(true))
-            .on_pointer_leave(move |_| hovering.set(false))
-            .on_press(move |e: Event<PressEventData>| {
-                e.stop_propagation();
-                open.toggle();
-            })
-            .child(
-                label()
-                    .text(self.text.clone())
-                    .font_size(text_size(12.))
-                    .max_lines(1)
-                    .color(color),
-            )
-            .child(
-                Icon::new(if *open.read() {
-                    IconType::ChevronDown
-                } else {
-                    IconType::ChevronRight
-                })
-                .size(13.)
-                .color(color),
-            )
-    }
-}
 
 /// The reassurance under the parts, and what a client's main versions
 /// leave behind
@@ -1107,11 +848,26 @@ mod tests {
             picks,
             parts: PartSet::all(),
             terrain_touched: false,
-            settings_profiles: None,
             done: false,
             picked_on: Stage::Source,
             found: None,
         }
+    }
+
+    #[test]
+    fn a_hud_is_never_offered_and_still_comes() {
+        let both = survey(vec![
+            finding(Part::Worlds, 9, 100),
+            finding(Part::ClientSettings, 1, 0),
+        ]);
+        assert_eq!(shown_parts(&both, &source(1, 0)), [Part::Worlds]);
+        assert_eq!(carried_parts(&both, &source(1, 0)), [Part::Worlds]);
+        assert!(source(1, 0).parts.contains(Part::ClientSettings));
+
+        // All there is: worth the import, unless it has nowhere to go
+        let only = survey(vec![finding(Part::ClientSettings, 1, 0)]);
+        assert_eq!(carried_parts(&only, &source(1, 0)), [Part::ClientSettings]);
+        assert!(carried_parts(&only, &source(0, 1)).is_empty());
     }
 
     #[test]

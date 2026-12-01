@@ -40,7 +40,6 @@ pub(crate) struct Starter {
     pub(crate) search: State<String>,
     pub(crate) menu: State<Option<ImportKey>>,
     pub(crate) show_unsupported: State<bool>,
-    pub(crate) bring_open: State<bool>,
 }
 
 impl Starter {
@@ -70,16 +69,14 @@ impl Starter {
     /// Search, an open menu and the "can't be brought over" list belong to
     /// the source they were used on
     pub(crate) fn forget_screen_state(&self) {
-        let (mut search, mut menu, mut unsupported, mut bring_open) = (
+        let (mut search, mut menu, mut unsupported) = (
             self.search,
             self.menu,
             self.show_unsupported,
-            self.bring_open,
         );
         search.set_if_modified(String::new());
         menu.set_if_modified(None);
         unsupported.set_if_modified(false);
-        bring_open.set_if_modified(false);
     }
 }
 

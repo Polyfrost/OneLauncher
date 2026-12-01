@@ -34,7 +34,6 @@ pub struct Navbar;
 
 impl Component for Navbar {
     fn render(&self) -> impl IntoElement {
-        let mut navbar_width = use_state(|| 0f32);
         let mut compact_room = use_state(|| 0f32);
         let intro = use_animation(|conf| {
             conf.on_creation(OnCreation::Run);
@@ -60,7 +59,7 @@ impl Component for Navbar {
         let light_band = theme.colors.light && !theme.liquid_glass;
         let over_art = (!theme.liquid_glass && !theme.colors.light && home_visible)
             || (light_band && dialog_open);
-        let measured = *navbar_width.read();
+        let measured = Platform::get().current_window().root_size.read().width;
         let show_logo = measured <= 0. || measured > LOGO_HIDE_NAVBAR_W;
 
         rect()
@@ -90,12 +89,6 @@ impl Component for Navbar {
                     })
                     .offset_y(slide)
                     .opacity(eased)
-                    .on_sized(move |event: Event<SizedEventData>| {
-                        let next = event.data().area.width();
-                        if (*navbar_width.peek() - next).abs() > 0.5 {
-                            navbar_width.set(next);
-                        }
-                    })
                     .child(navbar_left(
                         show_logo,
                         over_art || (theme.liquid_glass && home_visible),
@@ -419,7 +412,8 @@ fn navbar_center(
     ];
     // The origin remains visible through the glass, but the menu owns the page.
     let active = links.iter().position(|(active, _, _)| *active);
-    let indicator = (theme.liquid_glass && !full_page_menu).then(|| track.indicator(active));
+    let indicator =
+        (theme.liquid_glass && !full_page_menu).then(|| track.indicator_following_layout(active));
     let routes = links.each_ref().map(|(_, route, _)| route.clone());
     let mut natural_width = use_state(|| 0f32);
     let room = if theme.liquid_glass {

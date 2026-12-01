@@ -18,6 +18,11 @@ impl Slot {
     }
 }
 
+struct SlotLayout {
+    slots: Vec<Slot>,
+    revision: u64,
+}
+
 fn edges_at(slots: &[Slot], x: f32) -> (f32, f32) {
     if slots.len() == 1 {
         return (slots[0].start, slots[0].end);
@@ -45,7 +50,7 @@ struct Drag {
 /// Measure the real tab bounds in window coordinates, including alignment and display scaling.
 #[derive(Clone, Copy, PartialEq)]
 pub struct PillTrack {
-    slots: State<Vec<Slot>>,
+    layout: State<SlotLayout>,
     vertical: bool,
     viewport: State<Option<(f32, f32)>>,
     hover: State<Option<(usize, f32, f32)>>,
@@ -64,12 +69,17 @@ pub fn use_vertical_pill_track(count: usize) -> PillTrack {
 }
 
 fn use_track(count: usize, vertical: bool) -> PillTrack {
-    let mut slots = use_state(|| vec![Slot::default(); count]);
-    if slots.peek().len() != count {
-        slots.write().resize(count, Slot::default());
+    let mut layout = use_state(|| SlotLayout {
+        slots: vec![Slot::default(); count],
+        revision: 0,
+    });
+    if layout.peek().slots.len() != count {
+        let mut layout = layout.write();
+        layout.slots.resize(count, Slot::default());
+        layout.revision = layout.revision.wrapping_add(1);
     }
     PillTrack {
-        slots,
+        layout,
         vertical,
         viewport: use_state(|| None),
         hover: use_state(|| None),
@@ -119,11 +129,11 @@ impl PillTrack {
     }
 
     pub(crate) fn indicator_ready(self) -> bool {
-        slots_ready(&self.slots.read())
+        slots_ready(&self.layout.read().slots)
     }
 
     pub fn option(self, rect: Rect, index: usize, enabled: bool) -> Rect {
-        let mut slots = self.slots;
+        let mut layout = self.layout;
         let vertical = self.vertical;
         let mut drag = self.drag;
         let mut hover = self.hover;
@@ -144,8 +154,15 @@ impl PillTrack {
                     cross_end: area.max_y(),
                 }
             };
-            if slots.peek().get(index).is_some_and(|old| *old != slot) {
-                slots.write()[index] = slot;
+            if layout
+                .peek()
+                .slots
+                .get(index)
+                .is_some_and(|old| *old != slot)
+            {
+                let mut layout = layout.write();
+                layout.slots[index] = slot;
+                layout.revision = layout.revision.wrapping_add(1);
             }
         })
         .maybe(enabled, |el| {
@@ -187,7 +204,7 @@ impl PillTrack {
     pub fn events(self, rect: Rect, mut select: impl FnMut(usize) + 'static) -> Rect {
         let mut drag = self.drag;
         let mut over = self.over;
-        let slots = self.slots;
+        let layout = self.layout;
         let viewport = self.viewport;
         let vertical = self.vertical;
         rect.on_capture_global_pointer_move(move |event: Event<PointerEventData>| {
@@ -206,10 +223,11 @@ impl PillTrack {
                 held.delta = Some(delta);
                 held.pointer_cross = cross;
                 drag.set(Some(held));
-                let slots = slots.peek();
+                let layout = layout.peek();
+                let slots = &layout.slots;
                 let under = slots
                     .get(held.option)
-                    .and_then(|start| nearest(&slots, start.center() + delta, *viewport.peek()));
+                    .and_then(|start| nearest(slots, start.center() + delta, *viewport.peek()));
                 if *over.peek() != under {
                     over.set(under);
                 }
@@ -230,7 +248,8 @@ impl PillTrack {
             if over.peek().is_some() {
                 over.set(None);
             }
-            let slots = slots.peek();
+            let layout = layout.peek();
+            let slots = &layout.slots;
             let point = event.global_location();
             let (along, cross) = axis_coords(vertical, point.x as f32, point.y as f32);
             let Some(start) = slots.get(held.option) else {
@@ -246,8 +265,7 @@ impl PillTrack {
                 return;
             }
             if held.delta.is_some() {
-                if let Some(index) = nearest(&slots, start.center() + along - held.start, viewport)
-                {
+                if let Some(index) = nearest(slots, start.center() + along - held.start, viewport) {
                     select(index);
                 }
             } else if (start.start..=start.end).contains(&along) {
@@ -260,6 +278,16 @@ impl PillTrack {
         PillIndicator {
             track: self,
             active,
+            snap_on_layout_change: false,
+        }
+        .into_element()
+    }
+
+    pub(crate) fn indicator_following_layout(self, active: Option<usize>) -> Element {
+        PillIndicator {
+            track: self,
+            active,
+            snap_on_layout_change: true,
         }
         .into_element()
     }
@@ -275,31 +303,39 @@ fn axis_coords(vertical: bool, x: f32, y: f32) -> (f32, f32) {
 struct PillIndicator {
     track: PillTrack,
     active: Option<usize>,
+    snap_on_layout_change: bool,
 }
 
 impl Component for PillIndicator {
     fn render(&self) -> impl IntoElement {
         let theme = crate::theme::colors::active_theme();
         let animate = crate::motion::use_animations_enabled();
-        let slots = self.track.slots.read();
+        let layout = self.track.layout.read();
+        let slots = &layout.slots;
+        let layout_revision = self.snap_on_layout_change.then_some(layout.revision);
         let active = self.active;
         let selected = slots.get(active.unwrap_or(0)).copied().unwrap_or_default();
         let cross_size = selected.cross_end - selected.cross_start;
         let held = (*self.track.drag.read()).filter(|drag| drag.option < slots.len());
-        let ready = slots_ready(&slots);
+        let ready = slots_ready(slots);
         let dragged = held.and_then(|held| {
             let delta = held.delta.filter(|_| ready)?;
-            Some(edges_at(&slots, slots[held.option].center() + delta))
+            Some(edges_at(slots, slots[held.option].center() + delta))
         });
         let target = dragged.unwrap_or((selected.start, selected.end));
         // Pressing the lens itself lifts it at once; pressing another option only moves it.
         let raised = dragged.is_some() || held.is_some_and(|held| Some(held.option) == active);
-        let (left, right, lift) =
-            use_spring_edges(target, animate && ready, dragged.is_some(), raised);
+        let (left, right, lift) = use_spring_edges(
+            target,
+            animate && ready,
+            dragged.is_some(),
+            raised,
+            layout_revision,
+        );
         if ready && (active.is_some() || held.is_some()) {
             let center = (left + right) * 0.5;
             // Unequal labels resize naturally along the row; only elastic strain changes height.
-            let (base_start, base_end) = edges_at(&slots, center);
+            let (base_start, base_end) = edges_at(slots, center);
             let resting_size = base_end - base_start;
             let size = (right - left).clamp(resting_size * 0.73, resting_size * 1.38);
             let start = (center - size * 0.5).max(slots[0].start - 2.);
@@ -313,7 +349,15 @@ impl Component for PillIndicator {
                 (1. - strain) * (1. + 0.05 * lift)
             };
             let cross_start = selected.cross_start + cross_size * (1. - cross_scale) * 0.5;
-            let (x, y) = axis_coords(vertical, start, cross_start);
+            let position = if self.snap_on_layout_change {
+                // The navbar starts at its first tab and can move before its new bounds arrive.
+                Position::new_absolute()
+                    .left(start - slots[0].start)
+                    .top(cross_start - slots[0].cross_start)
+            } else {
+                let (x, y) = axis_coords(vertical, start, cross_start);
+                Position::new_global().left(x).top(y)
+            };
             let (width, height) =
                 axis_coords(vertical, (end - start).max(1.), cross_size * cross_scale);
             let finger = held.and_then(|held| {
@@ -333,7 +377,7 @@ impl Component for PillIndicator {
             };
             render_panel(
                 rect()
-                    .position(Position::new_global().left(x).top(y))
+                    .position(position)
                     .width(Size::px(width))
                     .height(Size::px(height))
                     .interactive(false),
@@ -415,6 +459,13 @@ struct Goal {
     forward: bool,
     holding: bool,
     animate: bool,
+    layout_revision: Option<u64>,
+}
+
+impl Goal {
+    fn can_animate_to(self, animate: bool, layout_revision: Option<u64>) -> bool {
+        animate && self.layout_revision == layout_revision
+    }
 }
 
 fn level(raised: bool) -> f32 {
@@ -432,6 +483,7 @@ fn use_spring_edges(
     animate: bool,
     holding: bool,
     raised: bool,
+    layout_revision: Option<u64>,
 ) -> (f32, f32, f32) {
     let ticker = use_hook(RenderingTicker::get);
     let mut pose = use_state(|| (Edge::at(target.0), Edge::at(target.1)));
@@ -442,12 +494,13 @@ fn use_spring_edges(
         forward: true,
         holding,
         animate,
+        layout_revision,
     });
     let mut running = use_state(|| false);
 
     use_side_effect_with_deps(
-        &(target, holding, animate, raised),
-        move |&(target, holding, animate, raised)| {
+        &(target, holding, animate, raised, layout_revision),
+        move |&(target, holding, animate, raised, layout_revision)| {
             let previous = *current.peek();
             let shift = target.0 + target.1 - previous.edges.0 - previous.edges.1;
             let forward = if shift.abs() > 0.01 {
@@ -460,12 +513,15 @@ fn use_spring_edges(
                 forward,
                 holding,
                 animate,
+                layout_revision,
             });
             let raise = level(raised);
             if *lift_goal.peek() != raise {
                 lift_goal.set(raise);
             }
-            if !animate || pose.peek().1.position <= pose.peek().0.position {
+            if !previous.can_animate_to(animate, layout_revision)
+                || pose.peek().1.position <= pose.peek().0.position
+            {
                 pose.set((Edge::at(target.0), Edge::at(target.1)));
                 lift.set(Edge::at(raise));
                 return;
@@ -510,7 +566,9 @@ fn use_spring_edges(
     );
 
     let (left, right) = *pose.read();
-    if animate && right.position > left.position {
+    // Fresh measurements are already in the new coordinate space. Draw them
+    // immediately, before the side effect resets the spring's stored pose.
+    if current.peek().can_animate_to(animate, layout_revision) && right.position > left.position {
         (left.position, right.position, lift.read().position)
     } else {
         (target.0, target.1, level(raised))
@@ -520,6 +578,20 @@ fn use_spring_edges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navbar_geometry_changes_snap_but_selection_changes_animate() {
+        let previous = Goal {
+            edges: (10., 50.),
+            forward: true,
+            holding: false,
+            animate: true,
+            layout_revision: Some(7),
+        };
+        assert!(previous.can_animate_to(true, Some(7)));
+        assert!(!previous.can_animate_to(true, Some(8)));
+        assert!(!previous.can_animate_to(false, Some(7)));
+    }
 
     #[test]
     fn a_single_remaining_option_has_fixed_edges() {
@@ -559,6 +631,7 @@ mod tests {
                     forward: travel > 0.,
                     holding,
                     animate: true,
+                    layout_revision: None,
                 };
                 let mut strain = 0_f32;
                 for _ in 0..8 {

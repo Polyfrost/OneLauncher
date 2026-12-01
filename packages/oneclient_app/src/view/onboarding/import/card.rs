@@ -1214,28 +1214,6 @@ pub(crate) fn check_box(checked: bool) -> Element {
         .into_element()
 }
 
-/// A three-way check: everything, some, nothing
-pub(crate) fn tri_check(all: bool, some: bool) -> Element {
-    if all || !some {
-        return check_box(all);
-    }
-    rect()
-        .center()
-        .width(Size::px(18.))
-        .height(Size::px(18.))
-        .corner_radius(rounded(5.))
-        .background(colors::brand())
-        .border(border_all_color(1.5, colors::brand()))
-        .child(
-            rect()
-                .width(Size::px(8.))
-                .height(Size::px(2.))
-                .corner_radius(rounded(1.))
-                .background(colors::on_brand()),
-        )
-        .into_element()
-}
-
 /// The instance's own picture: its icon from the other launcher, one of the
 /// launcher's built-in icons, or its modpack's icon online
 #[derive(PartialEq)]

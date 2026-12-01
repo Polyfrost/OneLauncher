@@ -1020,7 +1020,6 @@ pub async fn download_assets_index(
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FailedAssets {
     pub count: usize,
-    /// Most specific network cause seen so the error can name intercepted TLS
     pub network: Option<NetworkFailure>,
 }
 
@@ -1288,8 +1287,6 @@ pub fn libraries_missing(
 
 /// Takes its paths rather than resolving them so it can be tested without the
 /// process-global launcher directory
-/// Size only like `plan_downloads` a missing object fails vanilla's first
-/// resource reload and leaves the game on a black screen
 fn assets_tree_missing(index: &Path, objects: &Path, legacy: bool) -> bool {
     if !index.is_file() {
         tracing::warn!(path = %index.display(), "assets index is missing; will repair");
@@ -1335,8 +1332,6 @@ fn assets_tree_missing(index: &Path, objects: &Path, legacy: bool) -> bool {
 }
 
 /// A `Ready` cluster skips preparation so nothing else re-checks its files
-/// this turns a deleted assets tree or a lost asset object into an automatic repair
-/// Size checks only hashing belongs to `verify_game_files`
 #[tracing::instrument(skip(version_info), level = "debug")]
 pub fn game_files_missing(
     version_info: &VersionInfo,

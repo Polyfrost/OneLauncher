@@ -68,7 +68,7 @@ async fn dispatch(
         Command::Account(command) => account::run(state, command, out).await,
         Command::Java(command) => system::java(state, command, out).await,
         Command::Versions(args) => system::versions(state, args, out).await,
-        Command::Settings(command) => settings::run(state, command, out).await,
+        Command::Settings(command) => settings::run(host, state, command, out).await,
         Command::GameSettings(command) => settings::global(state, command, out).await,
         Command::Storage(command) => storage::run(host, state, command, out).await,
         Command::Recovery(_) => {

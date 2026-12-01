@@ -14,6 +14,9 @@ use macos as imp;
 #[cfg(windows)]
 use windows as imp;
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use linux::refresh_gnome_icons;
+
 use std::path::Path;
 
 pub fn register(exe: &Path) -> anyhow::Result<()> {

@@ -6,10 +6,10 @@ use freya::prelude::{
     WindowConfig, WinitPlatformExt, spawn_global,
 };
 use freya::radio::RadioStation;
-use freya::winit::window::WindowId;
+use freya::winit::window::{Window, WindowId};
 use freya_core::integration::{KeyboardEventName, PlatformEvent};
 use freya_winit::plugins::PluginHandle;
-use oneclient_core::settings::LaunchBehaviour;
+use oneclient_core::settings::{AppIcon, LaunchBehaviour};
 
 use crate::state::{AppChannel, AppState};
 
@@ -72,6 +72,82 @@ pub fn type_line_break() -> bool {
     true
 }
 
+fn current_app_icon() -> AppIcon {
+    crate::launcher::state()
+        .map(|state| state.settings.read().app_icon)
+        .unwrap_or_default()
+}
+
+#[must_use]
+pub fn app_icon_png(icon: AppIcon) -> &'static [u8] {
+    match icon {
+        AppIcon::Light => include_bytes!("../icons/128x128.png"),
+        AppIcon::Dark => include_bytes!("../icons/app-icon-dark-256.png"),
+    }
+}
+
+#[must_use]
+pub fn app_icon_needs_restart() -> bool {
+    #[cfg(target_os = "macos")]
+    return false;
+    #[cfg(not(target_os = "macos"))]
+    oneclient_protocol::app_icon::needs_restart()
+}
+
+static LAUNCH_APP_ICON: std::sync::OnceLock<AppIcon> = std::sync::OnceLock::new();
+
+pub fn set_launch_app_icon(icon: AppIcon) {
+    let _ = LAUNCH_APP_ICON.set(icon);
+}
+
+#[must_use]
+pub fn launch_app_icon() -> AppIcon {
+    LAUNCH_APP_ICON.get().copied().unwrap_or_default()
+}
+
+pub fn set_current_window_icon(window: &Window) {
+    set_window_icon(window, current_app_icon());
+}
+
+#[cfg_attr(target_os = "macos", allow(unused_variables))]
+pub fn set_window_icon(window: &Window, icon: AppIcon) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let icon = freya::prelude::LaunchConfig::window_icon(app_icon_png(icon));
+        #[cfg(target_os = "windows")]
+        {
+            use freya::winit::platform::windows::WindowExtWindows;
+            window.set_taskbar_icon(Some(icon.clone()));
+        }
+        window.set_window_icon(Some(icon));
+    }
+}
+
+pub fn apply_app_icon(icon: AppIcon) {
+    #[cfg(target_os = "macos")]
+    macos::set_app_icon(match icon {
+        AppIcon::Light => None,
+        AppIcon::Dark => Some(include_bytes!("../icons/app-icon-dark.png")),
+    });
+    #[cfg(not(target_os = "macos"))]
+    {
+        let windows = [
+            MAIN_WINDOW.get(),
+            crate::view::console::window_id(),
+            crate::view::chat::chat_window_id(),
+        ];
+        for id in windows.into_iter().flatten() {
+            Platform::get().with_window(id, move |window| set_window_icon(window, icon));
+        }
+        tokio::task::spawn_blocking(|| {
+            let dark = current_app_icon() == AppIcon::Dark;
+            if let Err(err) = oneclient_protocol::app_icon::apply(dark, None) {
+                tracing::warn!("could not update the installed app icon: {err:#}");
+            }
+        });
+    }
+}
+
 pub fn focus_window() {
     let Some(id) = MAIN_WINDOW.get() else {
         reopen_main_window();
@@ -122,6 +198,14 @@ pub fn close() {
 }
 
 pub fn quit() {
+    exit(false);
+}
+
+pub fn restart() {
+    exit(true);
+}
+
+fn exit(restart: bool) {
     let platform = Platform::get();
     spawn_global(async move {
         oneclient_cli::ipc::release().await;
@@ -132,6 +216,13 @@ pub fn quit() {
         .await;
         if let Ok(state) = crate::launcher::state() {
             oneclient_core::shutdown(&state).await;
+        }
+        if restart {
+            let relaunched = oneclient_protocol::shortcut::launcher_exe()
+                .and_then(|exe| Ok(std::process::Command::new(exe).spawn()?));
+            if let Err(err) = relaunched {
+                tracing::warn!("couldn't restart OneClient: {err:#}");
+            }
         }
         drop(platform.post_callback(|ctx| ctx.exit()));
     });
@@ -771,6 +862,59 @@ pub mod macos {
                 should_handle_reopen as *const core::ffi::c_void,
                 c"c@:@c".as_ptr(),
             );
+        }
+    }
+
+    pub fn set_app_icon(bytes: Option<&[u8]>) {
+        type Id = *mut core::ffi::c_void;
+        type Msg0 = unsafe extern "C" fn(Id, Id) -> Id;
+        type MsgBytes = unsafe extern "C" fn(Id, Id, *const core::ffi::c_void, usize) -> Id;
+        type Msg1 = unsafe extern "C" fn(Id, Id, Id) -> Id;
+        type MsgVoid1 = unsafe extern "C" fn(Id, Id, Id);
+        type MsgVoid = unsafe extern "C" fn(Id, Id);
+
+        unsafe {
+            unsafe extern "C" {
+                fn objc_getClass(name: *const core::ffi::c_char) -> Id;
+                fn sel_registerName(name: *const core::ffi::c_char) -> Id;
+                fn objc_msgSend();
+            }
+
+            let app_cls = objc_getClass(c"NSApplication".as_ptr());
+            let data_cls = objc_getClass(c"NSData".as_ptr());
+            let image_cls = objc_getClass(c"NSImage".as_ptr());
+            if app_cls.is_null() || data_cls.is_null() || image_cls.is_null() {
+                return;
+            }
+
+            let msg0: Msg0 = core::mem::transmute(objc_msgSend as *const ());
+            let msg_bytes: MsgBytes = core::mem::transmute(objc_msgSend as *const ());
+            let msg1: Msg1 = core::mem::transmute(objc_msgSend as *const ());
+            let msg_void1: MsgVoid1 = core::mem::transmute(objc_msgSend as *const ());
+            let msg_void: MsgVoid = core::mem::transmute(objc_msgSend as *const ());
+
+            let app = msg0(app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            let set_icon = sel_registerName(c"setApplicationIconImage:".as_ptr());
+            let Some(bytes) = bytes else {
+                msg_void1(app, set_icon, core::ptr::null_mut());
+                return;
+            };
+            let data = msg_bytes(
+                data_cls,
+                sel_registerName(c"dataWithBytes:length:".as_ptr()),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+            );
+            if app.is_null() || data.is_null() {
+                return;
+            }
+            let alloc = msg0(image_cls, sel_registerName(c"alloc".as_ptr()));
+            let image = msg1(alloc, sel_registerName(c"initWithData:".as_ptr()), data);
+            if image.is_null() {
+                return;
+            }
+            msg_void1(app, set_icon, image);
+            msg_void(image, sel_registerName(c"release".as_ptr()));
         }
     }
 }

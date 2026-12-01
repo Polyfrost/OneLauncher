@@ -39,6 +39,18 @@ impl LaunchBehaviour {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppIcon {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl AppIcon {
+    pub const ALL: [Self; 2] = [Self::Light, Self::Dark];
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct ViewState {
@@ -104,6 +116,7 @@ pub struct LauncherSettings {
     pub cloud_sync: Option<bool>,
     pub data_dir: Option<PathBuf>,
     pub previous_data_dir: Option<PathBuf>,
+    pub app_icon: AppIcon,
 }
 
 impl LauncherSettings {
@@ -188,6 +201,7 @@ impl Default for LauncherSettings {
             cloud_sync: None,
             data_dir: None,
             previous_data_dir: None,
+            app_icon: AppIcon::default(),
         }
     }
 }

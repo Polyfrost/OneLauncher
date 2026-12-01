@@ -352,9 +352,33 @@ fn masked(key: &str, value: &Value) -> Value {
     }
 }
 
-async fn resync_bundles(state: &Arc<LauncherState>, key: &str, out: &Output) -> anyhow::Result<()> {
-    if key == "nightly_bundles" {
-        super::bundle::run(state, super::bundle::BundleCommand::Sync, out).await?;
+#[cfg_attr(target_os = "macos", allow(unused_variables))]
+async fn apply_change(
+    host: super::Host,
+    state: &Arc<LauncherState>,
+    key: &str,
+    out: &Output,
+) -> anyhow::Result<()> {
+    match key {
+        "nightly_bundles" => {
+            super::bundle::run(state, super::bundle::BundleCommand::Sync, out).await?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        "app_icon" => {
+            let dark = state.settings.read().app_icon == oneclient_core::settings::AppIcon::Dark;
+            let launcher = match host {
+                super::Host::Headless if cfg!(windows) => super::cluster::app_exe().ok(),
+                _ => None,
+            };
+            tokio::task::spawn_blocking(move || {
+                oneclient_protocol::app_icon::apply(dark, launcher.as_deref())
+            })
+            .await??;
+            if host == super::Host::Gui && oneclient_protocol::app_icon::needs_restart() {
+                out.line(dim("Requires restart."));
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -368,6 +392,7 @@ fn render(value: &Value) -> String {
 }
 
 pub(super) async fn run(
+    host: super::Host,
     state: &Arc<LauncherState>,
     command: SettingsCommand,
     out: &Output,
@@ -420,7 +445,7 @@ pub(super) async fn run(
             let shown = render(&masked(&key, &Value::String(value.clone())));
             change(state, &fields, &key, parsed, &shown).await?;
             out.line(format!("Set {} to {}", bold(&key), accent(&shown)));
-            resync_bundles(state, &key, out).await
+            apply_change(host, state, &key, out).await
         }
         SettingsCommand::Reset { key } => {
             let key = normalize(&key);
@@ -429,7 +454,7 @@ pub(super) async fn run(
             let shown = render(&default);
             change(state, &fields, &key, default, &shown).await?;
             out.line(format!("Reset {} to {shown}", bold(&key)));
-            resync_bundles(state, &key, out).await
+            apply_change(host, state, &key, out).await
         }
     }
 }

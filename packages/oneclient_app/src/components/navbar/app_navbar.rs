@@ -50,8 +50,9 @@ impl Component for Navbar {
         let route = crate::layout::use_app_page();
         let workspace_open = use_route::<Route>() != route;
         let fullscreen = crate::hooks::use_fullscreen_workspaces();
+        let full_page_menu = fullscreen && workspace_open;
         let stack = use_home_stack();
-        let home_visible = !(fullscreen && workspace_open) && home_page_in_view(&route, stack);
+        let home_visible = !full_page_menu && home_page_in_view(&route, stack);
         // While a workspace dialog is open the page stays mounted under it, so the routed page
         // and the app page differ. The light band would show through above the dialog then, so
         // the bar drops it and draws its controls in the on-art ink over the dimmed page.
@@ -99,6 +100,7 @@ impl Component for Navbar {
                         show_logo,
                         over_art || (theme.liquid_glass && home_visible),
                         theme.liquid_glass,
+                        full_page_menu,
                     ))
                     .child(
                         rect()
@@ -114,7 +116,12 @@ impl Component for Navbar {
                             })
                             .child(navbar_group(
                                 &theme,
-                                navbar_center(!show_logo, over_art, *compact_room.read()),
+                                navbar_center(
+                                    !show_logo,
+                                    over_art,
+                                    *compact_room.read(),
+                                    full_page_menu,
+                                ),
                                 false,
                                 Alignment::Center,
                                 GLASS_NAV_INSET,
@@ -179,10 +186,15 @@ fn navbar_group(
         .into_element()
 }
 
-fn navbar_left(show_logo: bool, over_art: bool, glass: bool) -> impl IntoElement {
+fn navbar_left(
+    show_logo: bool,
+    over_art: bool,
+    glass: bool,
+    full_page_menu: bool,
+) -> impl IntoElement {
     let mut brand = crate::layout::ArtworkBrand::get();
     let stack = use_home_stack();
-    let at_home = matches!(use_route::<Route>(), Route::Home {});
+    let page = crate::layout::use_app_page();
     let id = use_a11y();
     let keyboard = use_focus(id)() == Focus::Keyboard;
     let on_art = over_art && glass;
@@ -209,7 +221,7 @@ fn navbar_left(show_logo: bool, over_art: bool, glass: bool) -> impl IntoElement
         .on_press(move |event: Event<PressEventData>| {
             event.prevent_default();
             event.stop_propagation();
-            NavTarget::Home.activate(false, stack, at_home);
+            NavTarget::Home.activate(false, stack, &page, full_page_menu);
         })
         .maybe(on_art, |el| {
             el.on_sized(move |event: Event<SizedEventData>| {
@@ -365,7 +377,12 @@ impl Component for NavbarLogo {
     }
 }
 
-fn navbar_center(is_small: bool, over_art: bool, room: f32) -> impl IntoElement {
+fn navbar_center(
+    is_small: bool,
+    over_art: bool,
+    room: f32,
+    full_page_menu: bool,
+) -> impl IntoElement {
     let route = crate::layout::use_app_page();
     let stack = use_home_stack();
     let at_home = route == Route::Home {};
@@ -400,8 +417,9 @@ fn navbar_center(is_small: bool, over_art: bool, room: f32) -> impl IntoElement 
             t("oneclient.components.navbar.wardrobe"),
         ),
     ];
+    // The origin remains visible through the glass, but the menu owns the page.
     let active = links.iter().position(|(active, _, _)| *active);
-    let indicator = theme.liquid_glass.then(|| track.indicator(active));
+    let indicator = (theme.liquid_glass && !full_page_menu).then(|| track.indicator(active));
     let routes = links.each_ref().map(|(_, route, _)| route.clone());
     let mut natural_width = use_state(|| 0f32);
     let room = if theme.liquid_glass {
@@ -429,7 +447,7 @@ fn navbar_center(is_small: bool, over_art: bool, room: f32) -> impl IntoElement 
         .spacing(NAV_PILL_GAP)
         .maybe(theme.liquid_glass, |el| {
             track.events(el, move |index| {
-                routes[index].activate(Some(index) == active, stack, at_home);
+                routes[index].activate(Some(index) == active, stack, &route, full_page_menu);
             })
         })
         .maybe_child(indicator)
@@ -458,6 +476,7 @@ fn navbar_center(is_small: bool, over_art: bool, room: f32) -> impl IntoElement 
                 .map(|(index, (active, target, nav_label))| {
                     NavLink {
                         active,
+                        full_page_menu,
                         target,
                         nav_label,
                         over_art,
@@ -499,30 +518,35 @@ enum NavTarget {
 }
 
 impl NavTarget {
-    fn activate(&self, active: bool, stack: Option<HomeStack>, at_home: bool) {
+    fn activate(&self, active: bool, stack: Option<HomeStack>, page: &Route, full_page_menu: bool) {
+        if full_page_menu {
+            crate::layout::dismiss_workspace(page);
+        }
+        let router = RouterContext::get();
+        let at_home = matches!(router.current::<Route>(), Route::Home {});
         match self {
             Self::Versions if active && !at_home => {}
             Self::Versions => match stack {
                 Some(stack) => {
                     stack.set_open(true);
                     if !at_home {
-                        let _ = RouterContext::get().push(Route::Home {});
+                        let _ = router.push(Route::Home {});
                     }
                 }
                 None => {
-                    let _ = RouterContext::get().push(Route::Clusters {});
+                    let _ = router.push(Route::Clusters {});
                 }
             },
             Self::Route(_) if active => {}
             Self::Route(route) => {
-                let _ = RouterContext::get().push(route.clone());
+                let _ = router.push(route.clone());
             }
             Self::Home => {
                 if let Some(stack) = stack {
                     stack.set_open(false);
                 }
                 if !at_home {
-                    let _ = RouterContext::get().push(Route::Home {});
+                    let _ = router.push(Route::Home {});
                 }
             }
         }
@@ -532,6 +556,7 @@ impl NavTarget {
 #[derive(PartialEq)]
 struct NavLink {
     active: bool,
+    full_page_menu: bool,
     target: NavTarget,
     nav_label: &'static str,
     over_art: bool,
@@ -547,10 +572,12 @@ impl Component for NavLink {
         let a11y_id = use_a11y();
         let focused = use_focus(a11y_id);
 
-        let active = self.active;
+        let origin_active = self.active;
+        let full_page_menu = self.full_page_menu;
+        let active = origin_active && !full_page_menu;
         let target = self.target.clone();
         let stack = use_home_stack();
-        let at_home = matches!(use_route::<Route>(), Route::Home {});
+        let page = crate::layout::use_app_page();
         let nav_label = self.nav_label;
         let over_art = self.over_art;
         // The label under a dragged lens takes the selected look as the lens arrives
@@ -625,7 +652,7 @@ impl Component for NavLink {
                     return;
                 }
                 e.prevent_default();
-                target.activate(active, stack, at_home);
+                target.activate(origin_active, stack, &page, full_page_menu);
             })
             .map(self.pill, |el, (track, index)| {
                 track.option(el, index, true)

@@ -395,7 +395,7 @@ pub(super) struct WorkspacePopup {
     pub(super) presentation: Option<f32>,
 }
 
-pub(super) fn dismiss(origin: &Route) {
+pub(crate) fn dismiss(origin: &Route) {
     let router = RouterContext::get();
     let mut steps = 0;
     while WorkspaceDialog::for_route(&router.current::<Route>()).is_some() && router.can_go_back() {

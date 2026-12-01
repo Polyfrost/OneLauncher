@@ -84,12 +84,15 @@ mimalloc = "=0.1.52"
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(windows)'.dependencies]
+webview2-com.workspace = true
+wry.workspace = true
 windows = { version = "=0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_System_Registry",
   "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
@@ -164,6 +167,21 @@ Section "-OneClientTauriMigration"
   ; Old Tauri main binary (renamed OneClient.exe -> oneclient_app.exe). Locked while
   ; the outdated app is running during an auto-update, so fall back to reboot removal.
   Delete /REBOOTOK "$INSTDIR\\OneClient.exe"
+SectionEnd
+
+Section "-WebView2"
+  ReadRegStr $R0 HKLM "SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${If} $R0 == ""
+  ${OrIf} $R0 == "0.0.0.0"
+    ReadRegStr $R0 HKCU "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${EndIf}
+  ${If} $R0 == ""
+  ${OrIf} $R0 == "0.0.0.0"
+    DetailPrint "Installing the Microsoft Edge WebView2 runtime"
+    InitPluginsDir
+    nsExec::ExecToLog /TIMEOUT=240000 `powershell.exe -NoProfile -NonInteractive -Command "$$ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $$f = '$PLUGINSDIR\\webview2.exe'; Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $$f; $$s = Get-AuthenticodeSignature $$f; if ($$s.Status -eq 'Valid' -and $$s.SignerCertificate.Subject -match 'O=Microsoft Corporation') { $$p = Start-Process -PassThru $$f '/silent /install'; [void]$$p.WaitForExit(150000) }"`
+    Pop $R0
+  ${EndIf}
 SectionEnd
 
 ; >>> VC_REDIST_SECTION >>>

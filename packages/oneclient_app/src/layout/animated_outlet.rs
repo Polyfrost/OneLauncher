@@ -113,6 +113,7 @@ impl Component for AnimatedAppOutlet {
         let home_stack = crate::components::use_home_stack();
 
         let route = use_route::<Route>();
+        let current_route = route.clone();
         let at_home = matches!(&route, Route::Home {});
         let escape = escape_action(&route);
         let search_targets = use_search_targets();
@@ -233,6 +234,10 @@ impl Component for AnimatedAppOutlet {
             AnimatedRouterContext::FromTo(from, to) => enter_kind(from, to),
             AnimatedRouterContext::In(_) => Enter::None,
         };
+
+        crate::ads::use_ad_hold_when(
+            current_route != to || (is_transition && !anim_finished),
+        );
 
         let is_home = matches!(to, Route::Home {});
         let show_overlay = !hides_overlay(&to);

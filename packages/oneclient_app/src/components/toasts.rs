@@ -79,6 +79,7 @@ impl Component for Toasts {
             .filter_map(|id| snapshot.inbox.iter().find(|e| e.id == *id).cloned())
             .collect();
 
+        crate::ads::use_ad_hold_when(!entries.is_empty());
         if entries.is_empty() {
             return rect().into_element();
         }

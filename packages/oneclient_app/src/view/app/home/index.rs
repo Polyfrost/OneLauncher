@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use freya::prelude::*;
 
+use crate::ads::{AdSlot, SLOT_HEIGHT, SLOT_WIDTH, use_ad_status};
 use crate::components::{
     ActiveClusterPanel, HomeStack, RecentsRow, WheelEdgeChain, normalize_wheel_delta,
 };
@@ -9,6 +10,8 @@ use crate::hooks::use_overlay_claims;
 use crate::motion::use_animations_enabled;
 use crate::theme;
 use crate::view::app::Clusters;
+
+const HERO_MIN_WIDTH: f32 = 380.;
 
 // --- Home <-> versions scroll tuning ---
 /// Multiplier on wheel distance while scrolling between the two pages.
@@ -78,6 +81,7 @@ impl Component for Home {
 
         // Tile / keyboard flips go through `open`
         let is_open = *open.read();
+        crate::ads::use_ad_hold_when(*pos.read() > 0.5 || is_open);
         {
             let mover = mover.clone();
             use_side_effect_with_deps(&is_open, move |&open_now| {
@@ -339,6 +343,43 @@ fn sync_pass(mut pass_all: State<bool>, pos: f32, vh: f32) {
     }
 }
 
+fn home_hero() -> impl IntoElement {
+    rect()
+        .width(Size::fill())
+        .height(Size::flex(1.0))
+        .child(HomeHero)
+}
+
+#[derive(PartialEq)]
+struct HomeHero;
+
+impl Component for HomeHero {
+    fn render(&self) -> impl IntoElement {
+        let status = use_ad_status();
+        let mut area = use_state(Area::default);
+        let fits = area.read().height() >= SLOT_HEIGHT
+            && area.read().width() >= SLOT_WIDTH + HERO_MIN_WIDTH;
+
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .on_sized(move |e: Event<SizedEventData>| {
+                area.set_if_modified(e.area);
+            })
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::flex(1.0))
+                    .main_align(Alignment::Center)
+                    .child(ActiveClusterPanel),
+            )
+            .maybe_child((status.slot && fits).then_some(AdSlot))
+    }
+}
+
 fn home_page(show: bool) -> Element {
     rect()
         .vertical()
@@ -349,14 +390,7 @@ fn home_page(show: bool) -> Element {
         .padding(theme::HOME_PADDING_PX)
         .main_align(Alignment::Center)
         .maybe(show, |page| {
-            page.child(
-                rect()
-                    .vertical()
-                    .width(Size::fill())
-                    .height(Size::flex(1.0))
-                    .main_align(Alignment::Center)
-                    .child(ActiveClusterPanel),
-            )
+            page.child(home_hero())
             .child(RecentsRow)
         })
         .into_element()

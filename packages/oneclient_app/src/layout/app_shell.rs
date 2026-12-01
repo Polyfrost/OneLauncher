@@ -59,6 +59,7 @@ impl Component for AppShell {
         use_provide_datapack_world(DataPackWorldState(datapack_world));
 
         use_mclogs_feedback(use_upload_log());
+        crate::ads::use_ads(use_launcher().ready && !*use_splash().active.read());
 
         let dispatch = use_dispatch();
         if let Some(account) = settled_or_loading(&use_current_account()) {

@@ -66,6 +66,7 @@ impl Component for RootLayout {
             .child(StatusBar)
             .child(TooltipHost)
             .child(SplashCurtain)
+            .child(crate::ads::ConsentBar)
             .child(AnimationClockDriver)
             .child(HomeArtPrefetch)
             .child(PendingLaunchDriver)

@@ -7,6 +7,7 @@ use oneclient_core::settings::{LaunchBehaviour, LauncherSettings, data_dir};
 use oneclient_core::storage::format_bytes;
 
 use super::{resettable, section_header, settings_page, settings_row};
+use crate::ads::Regulation;
 use crate::Route;
 use crate::components::{
     Button, Dropdown, Icon, IconType, OverlayPopup, onedrive_warning, open_folder_button, toggle,
@@ -102,6 +103,23 @@ impl Component for SettingsLauncher {
             })
             .text(t("oneclient.settings.launcher.terms.review"));
 
+        let regulation = crate::ads::use_ad_status().regulation;
+        let choices_title = if regulation == Regulation::Gpp {
+            t("oneclient.settings.launcher.privacy_choices.us_title")
+        } else {
+            t("oneclient.settings.launcher.privacy_choices.title")
+        };
+        let choices_summary = if regulation == Regulation::None {
+            t("oneclient.settings.launcher.privacy_choices.unavailable")
+        } else {
+            t("oneclient.settings.launcher.privacy_choices.description")
+        };
+        let privacy_choices = Button::new()
+            .secondary()
+            .small()
+            .on_press(|_| crate::ads::open_privacy_choices())
+            .text(t("oneclient.settings.launcher.privacy_choices.open"));
+
         settings_page()
             .child(section_header(t(
                 "oneclient.settings.launcher.section.general",
@@ -138,6 +156,14 @@ impl Component for SettingsLauncher {
                 consent_summary,
                 review_terms,
             ))
+            .maybe_child(cfg!(windows).then(|| {
+                settings_row(
+                    IconType::Eye,
+                    choices_title,
+                    choices_summary,
+                    privacy_choices,
+                )
+            }))
             .child(section_header(t(
                 "oneclient.settings.launcher.section.system",
             )))
@@ -579,6 +605,18 @@ inventory::submit! {
         title: "oneclient.settings.launcher.terms.title",
         description: "oneclient.layout.search.launcher.terms.description",
         keywords: &["terms", "privacy", "tos", "policy", "consent"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+#[cfg(windows)]
+inventory::submit! {
+    SearchItem {
+        id: "launcher.privacy_choices",
+        icon: IconType::Eye,
+        title: "oneclient.settings.launcher.privacy_choices.title",
+        description: "oneclient.settings.launcher.privacy_choices.description",
+        keywords: &["privacy", "ads", "consent", "cookies", "do not sell"],
         route: Route::SettingsLauncher {},
     }
 }

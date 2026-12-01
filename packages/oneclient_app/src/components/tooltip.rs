@@ -189,6 +189,14 @@ impl Component for TooltipHost {
 
         let state = tooltips.active;
         let active = (*state.read()).clone();
+        crate::ads::use_ad_hold_when(active.as_ref().is_some_and(|active| {
+            let anchor = active.anchor;
+            crate::ads::near_slot(
+                anchor.x + anchor.width / 2.,
+                anchor.y + anchor.height / 2.,
+                MAX_WIDTH + anchor.width.max(anchor.height) / 2.,
+            )
+        }));
 
         let mut host = rect()
             .layer(Layer::OverlayLevel(OVERLAY_MAX_LEVEL))

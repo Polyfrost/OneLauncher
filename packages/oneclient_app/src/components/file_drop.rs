@@ -199,6 +199,7 @@ impl Component for DropVeil {
                 .function(Function::Cubic)
         });
         let progress = intro.read().value();
+        crate::ads::use_ad_hold_when(true);
 
         rect()
             .layer(Layer::Overlay)

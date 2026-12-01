@@ -116,6 +116,16 @@ pub fn logs_dir() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("logs"))
 }
 
+pub fn ads_webview_dir() -> PathsResult<PathBuf> {
+    if let Some(dir) = CONFIG_DIR_OVERRIDE.get() {
+        return Ok(dir.join("ads-webview"));
+    }
+
+    BaseDirs::new()
+        .map(|dirs| dirs.data_local_dir().join(ORGANIZATION).join(APPLICATION).join("ads-webview"))
+        .ok_or(PathsError::DataDirUnavailable)
+}
+
 pub fn java_dir() -> PathsResult<PathBuf> {
     Ok(data_dir()?.join("metadata").join("java"))
 }

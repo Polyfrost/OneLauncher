@@ -1891,7 +1891,9 @@ async fn cache_intact(src: &Path, hash: &str, size_bytes: Option<i64>) -> bool {
     };
 
     let len = meta.len();
-    let suspect = len == 0 || size_bytes.is_some_and(|expected| expected as u64 != len);
+    let suspect = len == 0
+        || size_bytes.is_some_and(|expected| expected as u64 != len)
+        || (is_archive(src) && !polyio::has_zip_end(src).await);
     if !suspect {
         return true;
     }
@@ -1912,6 +1914,12 @@ async fn cache_intact(src: &Path, hash: &str, size_bytes: Option<i64>) -> bool {
     intact
 }
 
+fn is_archive(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar") || ext.eq_ignore_ascii_case("zip"))
+}
+
 async fn held_in_place(
     unrestored: &[Unrestored],
     cluster_dir: &Path,
@@ -1926,10 +1934,22 @@ async fn held_in_place(
         let root = if in_cluster { cluster_dir } else { game_dir };
         let path = item.relative_path();
 
-        if !polyio::symlink_metadata(root.join(&path))
+        let placed = root.join(&path);
+        if !polyio::symlink_metadata(&placed)
             .await
             .is_ok_and(|meta| meta.file_type().is_file())
         {
+            continue;
+        }
+
+        if !polyio::sha1_file(&placed)
+            .await
+            .is_ok_and(|disk| polyio::normalize_hash(&disk) == item.hash)
+        {
+            tracing::warn!(
+                file = %item.file_name,
+                "the instance's own copy is damaged too; not keeping it"
+            );
             continue;
         }
 
@@ -3096,6 +3116,29 @@ async fn sync_fabric_dep_overrides(cluster: &Cluster, game_dir: &Path) -> Launch
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_cached_jar_with_a_zeroed_tail_is_damaged_despite_its_size() {
+        use super::*;
+
+        let root = polyio::testing::ScratchDir::new("zeroed_tail");
+        let src = root.join("polyplus.jar");
+        let mut whole = vec![0x42u8; 4096];
+        whole.extend_from_slice(b"PK\x05\x06");
+        whole.extend_from_slice(&[0u8; 18]);
+        polyio::write(&src, whole.clone()).await.unwrap();
+        let hash = polyio::normalize_hash(&polyio::sha1_file(&src).await.unwrap());
+        let size = Some(whole.len() as i64);
+
+        assert!(cache_intact(&src, &hash, size).await);
+
+        let mut zeroed = whole;
+        let tail = zeroed.len() - 512;
+        zeroed[tail..].fill(0);
+        polyio::write(&src, zeroed).await.unwrap();
+
+        assert!(!cache_intact(&src, &hash, size).await);
+    }
+
     #[tokio::test]
     async fn copy_mode_copies_only_mods_and_keeps_an_unchanged_copy() {
         use super::*;

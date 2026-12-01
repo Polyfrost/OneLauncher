@@ -313,15 +313,35 @@ pub fn append_profile_game_arguments(
 }
 
 const LAUNCHWRAPPER_MAIN_CLASS: &str = "net.minecraft.launchwrapper.Launch";
-const APPLET_TWEAKER: &str = "net.minecraft.launchwrapper.AlphaVanillaTweaker";
+const LEGACY_LAUNCH_CLASS: &str = "LegacyLaunch";
+const LEGACY_LAUNCH_BYTES: &[u8] = include_bytes!("../assets/java/LegacyLaunch.class");
 
-pub fn add_legacy_applet_tweak(args: &mut Vec<String>, main_class: &str, assets: &str) {
-    if main_class == LAUNCHWRAPPER_MAIN_CLASS
+fn uses_legacy_launch(main_class: &str, assets: &str, game_args: &[String]) -> bool {
+    main_class == LAUNCHWRAPPER_MAIN_CLASS
         && assets == PRE_1_6_ASSETS
-        && !args.iter().any(|arg| arg == "--tweakClass")
-    {
-        args.extend(["--tweakClass".to_owned(), APPLET_TWEAKER.to_owned()]);
+        && !game_args.iter().any(|arg| arg.starts_with("--tweakClass"))
+}
+
+pub async fn legacy_main_class<'a>(
+    main_class: &'a str,
+    assets: &str,
+    game_args: &[String],
+    classpath: &mut String,
+) -> McResult<&'a str> {
+    if !uses_legacy_launch(main_class, assets, game_args) {
+        return Ok(main_class);
     }
+
+    let dir = paths::caches_dir()?.join("legacy-launch");
+    let file = dir.join(format!("{LEGACY_LAUNCH_CLASS}.class"));
+    if polyio::read(&file).await.ok().as_deref() != Some(LEGACY_LAUNCH_BYTES) {
+        polyio::create_dir_all(&dir).await?;
+        polyio::write(&file, LEGACY_LAUNCH_BYTES).await?;
+    }
+
+    classpath.push_str(constants::CLASSPATH_SEPARATOR);
+    classpath.push_str(&dir.to_string_lossy());
+    Ok(LEGACY_LAUNCH_CLASS)
 }
 
 pub fn processor_arguments<T: AsRef<str>, S: std::hash::BuildHasher>(
@@ -648,9 +668,9 @@ where
 mod tests {
     use super::{
         HashMap, Library, Path, SidedDataEntry, ZGC_MIN_CORES, ZGC_MIN_HEAP_MB,
-        add_legacy_applet_tweak, append_profile_game_arguments, classpaths,
-        drop_repeated_arguments, get_library, is_collector_flag, java_arguments,
-        minecraft_arguments, performance_flags, processor_arguments, split_custom_args,
+        append_profile_game_arguments, classpaths, drop_repeated_arguments, get_library,
+        is_collector_flag, java_arguments, minecraft_arguments, performance_flags,
+        processor_arguments, split_custom_args, uses_legacy_launch,
     };
     use oneclient_common::Resolution;
 
@@ -1359,31 +1379,26 @@ mod tests {
     }
 
     #[test]
-    fn pre_1_6_vanilla_launches_through_the_applet_tweaker() {
+    fn only_vanilla_pre_1_6_uses_legacy_launch() {
         let launch = "net.minecraft.launchwrapper.Launch";
-        let mut args = vec!["Player".to_string(), "-".to_string()];
-        add_legacy_applet_tweak(&mut args, launch, "pre-1.6");
-        assert_eq!(
-            args[2..],
-            [
-                "--tweakClass",
-                "net.minecraft.launchwrapper.AlphaVanillaTweaker"
-            ]
-        );
-
-        add_legacy_applet_tweak(&mut args, launch, "pre-1.6");
-        assert_eq!(args.len(), 4, "a tweak already present is kept as is");
-
-        let mut forge = vec![
-            "--tweakClass".to_string(),
-            "net.minecraftforge.fml.common.launcher.FMLTweaker".to_string(),
-        ];
-        add_legacy_applet_tweak(&mut forge, launch, "1.12");
-        add_legacy_applet_tweak(&mut forge, launch, "pre-1.6");
-        assert_eq!(forge.len(), 2);
-
-        let mut modern = Vec::new();
-        add_legacy_applet_tweak(&mut modern, "net.minecraft.client.main.Main", "pre-1.6");
-        assert!(modern.is_empty(), "1.6 snapshots run their own main class");
+        let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let vanilla = args("Player token --gameDir /game");
+        assert!(uses_legacy_launch(launch, "pre-1.6", &vanilla));
+        assert!(!uses_legacy_launch(
+            launch,
+            "pre-1.6",
+            &args("--tweakClass net.minecraft.launchwrapper.AlphaVanillaTweaker")
+        ));
+        assert!(!uses_legacy_launch(
+            launch,
+            "pre-1.6",
+            &args("Player token --gameDir /game --tweakClass custom.Tweaker")
+        ));
+        assert!(!uses_legacy_launch(launch, "legacy", &vanilla));
+        assert!(!uses_legacy_launch(
+            "net.minecraft.client.main.Main",
+            "pre-1.6",
+            &[]
+        ));
     }
 }

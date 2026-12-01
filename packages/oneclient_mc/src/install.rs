@@ -66,14 +66,14 @@ pub fn uses_legacy_assets(assets: &str) -> bool {
 pub(crate) const PRE_1_6_ASSETS: &str = "pre-1.6";
 
 #[tracing::instrument(skip(version), fields(version_id = %version.id), level = "debug")]
-pub async fn map_legacy_resources(version: &VersionInfo, game_dir: &Path) -> McResult<usize> {
+pub async fn copy_legacy_resources(version: &VersionInfo, game_dir: &Path) -> McResult<usize> {
     if version.assets != PRE_1_6_ASSETS {
         return Ok(0);
     }
 
     let index_path = paths::assets_index_dir()?.join(format!("{}.json", version.asset_index.id));
     let index: AssetsIndex = polyio::read_json(&index_path).await?;
-    link_resources(
+    copy_resources(
         index,
         paths::legacy_assets_dir()?,
         game_dir.join("resources"),
@@ -81,45 +81,49 @@ pub async fn map_legacy_resources(version: &VersionInfo, game_dir: &Path) -> McR
     .await
 }
 
-async fn link_resources(index: AssetsIndex, store: PathBuf, resources: PathBuf) -> McResult<usize> {
+async fn copy_resources(index: AssetsIndex, store: PathBuf, resources: PathBuf) -> McResult<usize> {
     let missing = tokio::task::spawn_blocking(move || {
         index
             .objects
             .into_iter()
             .filter_map(|(name, asset)| {
+                let size = u64::from(asset.size);
                 let dest = asset_object_path(&resources, &name, &asset.hash, true);
-                (!matches_expected_size(&dest, u64::from(asset.size)))
-                    .then(|| (asset_object_path(&store, &name, &asset.hash, true), dest))
+                if matches_expected_size(&dest, size) {
+                    return None;
+                }
+                // The store is shared with the 1.6 `legacy` index, which has
+                // different files under the same names
+                let src = asset_object_path(&store, &name, &asset.hash, true);
+                if !matches_expected_size(&src, size) {
+                    tracing::warn!(path = %src.display(), "legacy resource is missing or belongs to another index");
+                    return None;
+                }
+                Some((src, dest))
             })
             .collect::<Vec<_>>()
     })
     .await
     .map_err(std::io::Error::other)?;
 
-    let mut linked = 0;
+    let mut copied = 0;
     for (src, dest) in &missing {
-        match link_resource(src, dest).await {
-            Ok(()) => linked += 1,
+        match copy_resource(src, dest).await {
+            Ok(()) => copied += 1,
             Err(err) => {
-                tracing::warn!(path = %dest.display(), error = %err, "failed to map a legacy resource");
+                tracing::warn!(path = %dest.display(), error = %err, "failed to copy a legacy resource");
             }
         }
     }
 
-    Ok(linked)
+    Ok(copied)
 }
 
-async fn link_resource(src: &Path, dest: &Path) -> McResult<()> {
-    polyio::stat(src).await?;
+async fn copy_resource(src: &Path, dest: &Path) -> McResult<()> {
     if let Some(parent) = dest.parent() {
         polyio::create_dir_all(parent).await?;
     }
-    if polyio::symlink_metadata(dest).await.is_ok() {
-        polyio::remove_file(dest).await?;
-    }
-    if polyio::symlink_file(src, dest).await.is_err() {
-        polyio::copy(src, dest).await?;
-    }
+    polyio::copy(src, dest).await?;
     Ok(())
 }
 
@@ -2363,37 +2367,69 @@ mod tests {
             )]
             .into(),
         };
-        let linked = game
+        let copied = game
             .join("resources")
             .join("newsound")
             .join("step")
             .join("grass1.ogg");
 
         assert_eq!(
-            link_resources(index(), store.clone(), game.join("resources"))
+            copy_resources(index(), store.clone(), game.join("resources"))
                 .await
                 .unwrap(),
             1
         );
-        assert_eq!(std::fs::read(&linked).unwrap(), b"ogg");
+        assert_eq!(std::fs::read(&copied).unwrap(), b"ogg");
+        assert!(
+            !std::fs::symlink_metadata(&copied)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
 
         assert_eq!(
-            link_resources(index(), store.clone(), game.join("resources"))
+            copy_resources(index(), store.clone(), game.join("resources"))
                 .await
                 .unwrap(),
             0,
-            "a second launch leaves the mapped files alone"
+            "a second launch leaves the copied files alone"
         );
 
-        std::fs::remove_file(&linked).unwrap();
-        std::fs::write(&linked, b"x").unwrap();
+        std::fs::remove_file(&copied).unwrap();
+        std::fs::write(&copied, b"x").unwrap();
         assert_eq!(
-            link_resources(index(), store, game.join("resources"))
+            copy_resources(index(), store.clone(), game.join("resources"))
                 .await
                 .unwrap(),
             1
         );
-        assert_eq!(std::fs::read(&linked).unwrap(), b"ogg");
+        assert_eq!(std::fs::read(&copied).unwrap(), b"ogg");
+
+        std::fs::write(
+            store.join("newsound").join("step").join("grass2.ogg"),
+            b"1.6 sound",
+        )
+        .unwrap();
+        let stale = AssetsIndex {
+            objects: [(
+                "newsound/step/grass2.ogg".to_string(),
+                Asset {
+                    hash: "1".repeat(40),
+                    size: 3,
+                },
+            )]
+            .into(),
+        };
+        assert_eq!(
+            copy_resources(stale, store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            0,
+            "a source sized for another index is skipped"
+        );
+        assert!(
+            std::fs::symlink_metadata(game.join("resources/newsound/step/grass2.ogg")).is_err()
+        );
 
         let missing = AssetsIndex {
             objects: [(
@@ -2405,9 +2441,8 @@ mod tests {
             )]
             .into(),
         };
-        let store = dir.join("store");
         assert_eq!(
-            link_resources(missing, store, game.join("resources"))
+            copy_resources(missing, store, game.join("resources"))
                 .await
                 .unwrap(),
             0,

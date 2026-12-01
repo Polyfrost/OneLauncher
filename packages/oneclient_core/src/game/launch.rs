@@ -29,8 +29,8 @@ use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
-    self as arguments, download_minecraft, download_version_info, game_files_missing,
-    get_loader_version, map_legacy_resources, resolve_minecraft_version,
+    self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
+    game_files_missing, get_loader_version, resolve_minecraft_version,
 };
 
 pub fn is_running(state: &LauncherState, cluster_id: i64) -> bool {
@@ -444,8 +444,8 @@ async fn start(
         .await;
     }
 
-    if let Err(err) = map_legacy_resources(&version_info, &cwd).await {
-        tracing::warn!(cluster_id, error = %err, "failed to map legacy resources into the game dir");
+    if let Err(err) = copy_legacy_resources(&version_info, &cwd).await {
+        tracing::warn!(cluster_id, error = %err, "failed to copy legacy resources into the game dir");
     }
 
     let client_jar = paths::versions_dir()?
@@ -458,13 +458,42 @@ async fn start(
 
     let arg_map = version_info.arguments.clone().unwrap_or_default();
 
-    let classpaths = arguments::classpaths(
+    oneclient_cluster::logs::censor_username(&account.username);
+
+    let mut mc_args = arguments::minecraft_arguments(
+        arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
+        version_info.minecraft_arguments.as_deref(),
+        &account.access_token,
+        &account.username,
+        account.id,
+        &version.id,
+        &version_info.asset_index.id,
+        &cwd,
+        &assets,
+        version.type_,
+        profile.resolution.unwrap_or_default(),
+        &java.os_arch,
+    )?;
+    arguments::append_profile_game_arguments(
+        &mut mc_args,
+        profile.force_fullscreen,
+        profile.game_args.as_deref(),
+    );
+
+    let mut classpaths = arguments::classpaths(
         &libraries,
         &version_info.libraries,
         &client_jar,
         &java.os_arch,
         updated,
     )?;
+    let main_class = arguments::legacy_main_class(
+        &version_info.main_class,
+        &version_info.assets,
+        &mc_args,
+        &mut classpaths,
+    )
+    .await?;
 
     let mut jvm_args = arguments::java_arguments(
         arg_map.get(&ArgumentType::Jvm).map(Vec::as_slice),
@@ -499,33 +528,6 @@ async fn start(
         format!("-XX:ErrorFile={}%p.log", error_file.replace('%', "%%")),
     );
 
-    oneclient_cluster::logs::censor_username(&account.username);
-
-    let mut mc_args = arguments::minecraft_arguments(
-        arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
-        version_info.minecraft_arguments.as_deref(),
-        &account.access_token,
-        &account.username,
-        account.id,
-        &version.id,
-        &version_info.asset_index.id,
-        &cwd,
-        &assets,
-        version.type_,
-        profile.resolution.unwrap_or_default(),
-        &java.os_arch,
-    )?;
-    arguments::append_profile_game_arguments(
-        &mut mc_args,
-        profile.force_fullscreen,
-        profile.game_args.as_deref(),
-    );
-    arguments::add_legacy_applet_tweak(
-        &mut mc_args,
-        &version_info.main_class,
-        &version_info.assets,
-    );
-
     drop(launch_slot);
 
     if let Some(reason) = run_hook(profile.hook_pre.as_deref(), &cwd).await {
@@ -544,7 +546,7 @@ async fn start(
         cwd = %cwd.display(),
         "spawning minecraft process"
     );
-    tracing::debug!(cluster_id, ?jvm_args, main_class = %version_info.main_class, "jvm arguments");
+    tracing::debug!(cluster_id, ?jvm_args, %main_class, "jvm arguments");
 
     let java_exe = oneclient_java::legacy_gl_executable(Path::new(&java.absolute_path)).await;
     let (mut command, wrapper) = base_command(&profile, &java_exe.to_string_lossy());
@@ -557,7 +559,7 @@ async fn start(
 
     command
         .args(jvm_args)
-        .arg(&version_info.main_class)
+        .arg(main_class)
         .args(mc_args)
         .current_dir(&cwd);
 

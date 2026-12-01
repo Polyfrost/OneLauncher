@@ -723,14 +723,7 @@ pub async fn download_minecraft(
         download_libraries(ctx, progress, version.id.clone(), libraries, java_arch,),
     )?;
 
-    if failed_assets.count > 0 {
-        return Err(McError::AssetsUnavailable {
-            failed: failed_assets.count,
-            network: failed_assets.network,
-        });
-    }
-
-    confirm_incomplete_install(ctx, 0, failed_libraries).await?;
+    confirm_incomplete_install(ctx, failed_assets, failed_libraries).await?;
 
     tracing::info!(
         version = %version.id,
@@ -752,48 +745,33 @@ enum IncompleteInstall {
 #[tracing::instrument(skip(ctx), level = "debug")]
 pub async fn confirm_incomplete_install(
     ctx: &McCtx,
-    failed_assets: usize,
+    failed_assets: FailedAssets,
     failed_libraries: usize,
 ) -> McResult<()> {
-    let failed = failed_assets + failed_libraries;
+    let failed = failed_assets.count + failed_libraries;
     if failed == 0 {
         return Ok(());
     }
 
     tracing::warn!(
-        failed_assets,
+        failed_assets = failed_assets.count,
+        network = ?failed_assets.network,
         failed_libraries,
         "some files could not be downloaded; asking the user how to proceed"
     );
 
-    let body = match (failed_assets, failed_libraries) {
-        (0, libraries) => format!(
-            "{libraries} librar{} could not be downloaded after several attempts. \
-             The game will most likely fail to start without {}.",
-            if libraries == 1 { "y" } else { "ies" },
-            if libraries == 1 { "it" } else { "them" },
-        ),
-        (assets, 0) => format!(
-            "{assets} game asset{} could not be downloaded after several attempts. \
-             Sounds or textures may be missing.",
-            if assets == 1 { "" } else { "s" },
-        ),
-        (assets, libraries) => format!(
-            "{assets} asset(s) and {libraries} librar{} could not be downloaded after \
-             several attempts. The game may fail to start or be missing content.",
-            if libraries == 1 { "y" } else { "ies" },
-        ),
-    };
-
     let answer = ctx
         .events
         .ask(
-            Prompt::new("Some files could not be downloaded", body)
-                .option(
-                    Choice::new("launch", "Launch anyway"),
-                    IncompleteInstall::LaunchAnyway,
-                )
-                .dismiss("Cancel"),
+            Prompt::new(
+                "Some files could not be downloaded",
+                incomplete_install_body(failed_assets, failed_libraries),
+            )
+            .option(
+                Choice::new("launch", "Launch anyway"),
+                IncompleteInstall::LaunchAnyway,
+            )
+            .dismiss("Cancel"),
         )
         .await;
 
@@ -812,6 +790,38 @@ pub async fn confirm_incomplete_install(
             Err(McError::IncompleteInstallCancelled { failed })
         }
     }
+}
+
+fn incomplete_install_body(failed_assets: FailedAssets, failed_libraries: usize) -> String {
+    let mut body = match (failed_assets.count, failed_libraries) {
+        (0, libraries) => format!(
+            "{libraries} librar{} could not be downloaded after several attempts. \
+             The game will most likely fail to start without {}.",
+            if libraries == 1 { "y" } else { "ies" },
+            if libraries == 1 { "it" } else { "them" },
+        ),
+        (assets, 0) => format!(
+            "{assets} game asset{} could not be downloaded after several attempts. \
+             Without them the game may load to a black screen.",
+            if assets == 1 { "" } else { "s" },
+        ),
+        (assets, libraries) => format!(
+            "{assets} asset(s) and {libraries} librar{} could not be downloaded after \
+             several attempts. The game may fail to start or be missing content.",
+            if libraries == 1 { "y" } else { "ies" },
+        ),
+    };
+
+    if failed_assets.count > 0 {
+        body.push(' ');
+        body.push_str(failed_assets.network.map_or(
+            "Try again later. If it keeps failing, check your free disk space and any \
+             antivirus or firewall that could be blocking OneClient.",
+            NetworkFailure::user_message,
+        ));
+    }
+
+    body
 }
 
 static VERSION_INFO_REFRESHED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
@@ -1026,7 +1036,10 @@ pub struct FailedAssets {
 impl FailedAssets {
     fn record(&mut self, err: &McError) {
         self.count += 1;
-        let Some(failure) = err.network_failure() else {
+        let McError::Request(source) = err else {
+            return;
+        };
+        let Some(failure) = source.network_failure() else {
             return;
         };
         let rank = |failure| match failure {
@@ -1287,7 +1300,7 @@ pub fn libraries_missing(
 
 /// Takes its paths rather than resolving them so it can be tested without the
 /// process-global launcher directory
-fn assets_tree_missing(index: &Path, objects: &Path, legacy: bool) -> bool {
+fn assets_tree_missing(index: &Path, objects: &Path) -> bool {
     if !index.is_file() {
         tracing::warn!(path = %index.display(), "assets index is missing; will repair");
         return true;
@@ -1298,6 +1311,10 @@ fn assets_tree_missing(index: &Path, objects: &Path, legacy: bool) -> bool {
         return true;
     }
 
+    false
+}
+
+fn asset_objects_missing(index: &Path, objects: &Path, legacy: bool) -> bool {
     let parsed = std::fs::File::open(index)
         .map_err(|err| err.to_string())
         .and_then(|file| {
@@ -1337,6 +1354,7 @@ pub fn game_files_missing(
     version_info: &VersionInfo,
     java_arch: &str,
     minecraft_updated: bool,
+    verify_asset_objects: bool,
 ) -> McResult<bool> {
     let index = paths::assets_index_dir()?.join(format!("{}.json", version_info.asset_index.id));
     let legacy = uses_legacy_assets(&version_info.assets);
@@ -1346,7 +1364,9 @@ pub fn game_files_missing(
         paths::assets_object_dir()?
     };
 
-    if assets_tree_missing(&index, &objects, legacy) {
+    if assets_tree_missing(&index, &objects)
+        || (verify_asset_objects && asset_objects_missing(&index, &objects, legacy))
+    {
         return Ok(true);
     }
 
@@ -2060,7 +2080,7 @@ mod tests {
         std::fs::create_dir_all(&objects).unwrap();
 
         let index = indexes.join("17.json");
-        std::fs::write(&index, br#"{"objects":{}}"#).unwrap();
+        std::fs::write(&index, b"{}").unwrap();
 
         (index, objects)
     }
@@ -2176,7 +2196,7 @@ mod tests {
         let dir = scratch("assets-ok");
         let (index, objects) = install_assets(&dir);
 
-        assert!(!assets_tree_missing(&index, &objects, false));
+        assert!(!assets_tree_missing(&index, &objects));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2192,43 +2212,41 @@ mod tests {
         )
         .unwrap();
 
-        assert!(assets_tree_missing(&index, &objects, false));
+        assert!(asset_objects_missing(&index, &objects, false));
 
         let object = objects.join(&hash[0..2]).join(hash);
         std::fs::create_dir_all(object.parent().unwrap()).unwrap();
         std::fs::write(&object, b"abc").unwrap();
-        assert!(assets_tree_missing(&index, &objects, false));
+        assert!(asset_objects_missing(&index, &objects, false));
 
         std::fs::write(&object, b"abcd").unwrap();
-        assert!(!assets_tree_missing(&index, &objects, false));
+        assert!(!asset_objects_missing(&index, &objects, false));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn undownloadable_assets_name_intercepted_tls() {
-        let err = McError::AssetsUnavailable {
-            failed: 3,
-            network: Some(NetworkFailure::Certificate),
-        };
-        let message = err.to_string();
-
-        assert!(message.starts_with("3 Minecraft game assets"), "{message}");
-        assert!(
-            message.contains("intercepting secure connections"),
-            "{message}"
+    fn asset_failures_explain_their_cause() {
+        let tls = incomplete_install_body(
+            FailedAssets {
+                count: 3,
+                network: Some(NetworkFailure::Certificate),
+            },
+            0,
         );
-        assert!(err.is_transient());
+        assert!(tls.starts_with("3 game assets"), "{tls}");
+        assert!(tls.contains("black screen"), "{tls}");
+        assert!(tls.contains("intercepting secure connections"), "{tls}");
 
-        let offline = McError::AssetsUnavailable {
-            failed: 1,
-            network: None,
-        };
-        assert!(
-            offline
-                .to_string()
-                .contains("Check your internet connection")
+        let local = incomplete_install_body(
+            FailedAssets {
+                count: 1,
+                network: None,
+            },
+            0,
         );
+        assert!(local.contains("free disk space"), "{local}");
+        assert!(!local.contains("internet"), "{local}");
     }
 
     #[test]
@@ -2237,7 +2255,7 @@ mod tests {
         let (index, objects) = install_assets(&dir);
         std::fs::remove_dir_all(&objects).unwrap();
 
-        assert!(assets_tree_missing(&index, &objects, false));
+        assert!(assets_tree_missing(&index, &objects));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2248,7 +2266,7 @@ mod tests {
         let (index, objects) = install_assets(&dir);
         std::fs::remove_file(&index).unwrap();
 
-        assert!(assets_tree_missing(&index, &objects, false));
+        assert!(assets_tree_missing(&index, &objects));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2262,7 +2280,7 @@ mod tests {
         std::fs::remove_file(&index).unwrap();
         std::fs::create_dir(&index).unwrap();
 
-        assert!(assets_tree_missing(&index, &objects, false));
+        assert!(assets_tree_missing(&index, &objects));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2314,7 +2332,7 @@ mod tests {
     async fn a_complete_install_asks_nothing() {
         let (ctx, mut rx) = test_ctx();
 
-        confirm_incomplete_install(&ctx, 0, 0)
+        confirm_incomplete_install(&ctx, FailedAssets::default(), 0)
             .await
             .expect("nothing failed, so nothing to confirm");
 
@@ -2328,7 +2346,17 @@ mod tests {
     async fn launching_anyway_is_allowed() {
         let (ctx, mut rx) = test_ctx();
 
-        let asking = tokio::spawn(async move { confirm_incomplete_install(&ctx, 3, 0).await });
+        let asking = tokio::spawn(async move {
+            confirm_incomplete_install(
+                &ctx,
+                FailedAssets {
+                    count: 3,
+                    network: None,
+                },
+                0,
+            )
+            .await
+        });
 
         let Some(oneclient_events::Event::Notification(oneclient_events::Notification::Prompt(
             request,
@@ -2349,7 +2377,9 @@ mod tests {
     async fn dismissing_the_prompt_cancels_the_launch() {
         let (ctx, mut rx) = test_ctx();
 
-        let asking = tokio::spawn(async move { confirm_incomplete_install(&ctx, 0, 2).await });
+        let asking = tokio::spawn(async move {
+            confirm_incomplete_install(&ctx, FailedAssets::default(), 2).await
+        });
 
         let Some(oneclient_events::Event::Notification(oneclient_events::Notification::Prompt(
             request,
@@ -2372,9 +2402,16 @@ mod tests {
         let (ctx, rx) = test_ctx();
         drop(rx);
 
-        let err = confirm_incomplete_install(&ctx, 1, 1)
-            .await
-            .expect_err("an unanswerable prompt must not launch the game");
+        let err = confirm_incomplete_install(
+            &ctx,
+            FailedAssets {
+                count: 1,
+                network: None,
+            },
+            1,
+        )
+        .await
+        .expect_err("an unanswerable prompt must not launch the game");
         assert!(
             matches!(err, McError::IncompleteInstallCancelled { failed: 2 }),
             "{err:?}"

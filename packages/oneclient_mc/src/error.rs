@@ -1,5 +1,4 @@
 use oneclient_common::domain::GameLoader;
-use oneclient_net::NetworkFailure;
 use thiserror::Error;
 
 pub type McResult<T> = Result<T, McError>;
@@ -44,12 +43,6 @@ pub enum McError {
     )]
     NoNativesForPlatform { version: String, platform: String },
 
-    #[error("{}", assets_unavailable_message(*.failed, *.network))]
-    AssetsUnavailable {
-        failed: usize,
-        network: Option<NetworkFailure>,
-    },
-
     #[error("cancelled: {failed} file(s) could not be downloaded")]
     IncompleteInstallCancelled { failed: usize },
 
@@ -79,35 +72,12 @@ pub enum McError {
     Url(#[from] url::ParseError),
 }
 
-fn assets_unavailable_message(failed: usize, network: Option<NetworkFailure>) -> String {
-    let guidance = network.map_or(
-        "Check your internet connection and try again.",
-        NetworkFailure::user_message,
-    );
-    format!(
-        "{failed} Minecraft game asset{} could not be downloaded, so the game was not started: \
-         without {} it loads to a black screen. {guidance}",
-        if failed == 1 { "" } else { "s" },
-        if failed == 1 { "it" } else { "them" },
-    )
-}
-
 impl McError {
-    #[must_use]
-    pub fn network_failure(&self) -> Option<NetworkFailure> {
-        match self {
-            Self::Request(source) => source.network_failure(),
-            Self::AssetsUnavailable { network, .. } => *network,
-            _ => None,
-        }
-    }
-
     /// Environment fault rather than a launcher bug drives Sentry policy upstream
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Request(source) => source.is_transient(),
-            Self::AssetsUnavailable { network, .. } => network.is_some(),
             Self::Io(polyio::IOError::IOError(source))
             | Self::Io(polyio::IOError::PathIOError { source, .. })
             | Self::StdIo(source) => {

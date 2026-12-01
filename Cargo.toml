@@ -205,3 +205,23 @@ codegen-units = 16
 debug = true
 lto = false
 strip = false
+
+[patch.crates-io]
+freya = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-android = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-animation = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-borderless-plugin = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-clipboard = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-components = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-core = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-edit = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-engine = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-markdown = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-metrics-plugin = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-query = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-radio = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-router = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-router-macro = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-sdk = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-testing = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }
+freya-winit = { git = "https://github.com/Polyfrost/freya", branch = "support/vulkan-acquire-sync" }

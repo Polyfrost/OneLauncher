@@ -332,6 +332,7 @@ impl Component for ListRow {
                     .child(
                         rect()
                             .horizontal()
+                            .width(Size::fill())
                             .cross_align(Alignment::Center)
                             .spacing(6.)
                             .child(
@@ -341,6 +342,7 @@ impl Component for ListRow {
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis)
+                                    .max_width(Size::percent(60.))
                                     .color(colors::fg_primary()),
                             )
                             .child(

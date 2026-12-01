@@ -9,7 +9,8 @@ mod modpack_prompt;
 mod world_prompt;
 use modpack_prompt::{
     ModpackInstancePrompt, ModpackLoaderPrompt, ModpackVersionPrompt, cluster_version,
-    cluster_versions, instance_choices, loader_options, minecraft_choices,
+    cluster_versions, install_pick, instance_choices, loader_options, loader_versions,
+    minecraft_choices,
 };
 use world_prompt::WorldInstallPrompt;
 
@@ -29,10 +30,18 @@ fn preferred_version(
 }
 pub use package::BrowserPackage;
 
-pub(crate) fn use_saved_override(cluster_id: i64, package_type: &str) -> Option<SearchOverride> {
+pub(crate) const fn uses_loader(content_type: ContentType) -> bool {
+    matches!(content_type, ContentType::Mod | ContentType::Modpack)
+}
+
+pub(crate) fn use_saved_override(
+    cluster_id: i64,
+    package_type: &str,
+    pick_cluster: bool,
+) -> Option<SearchOverride> {
     use_browser_state_store()
         .read()
-        .get(&state_key(cluster_id, package_type, false))
+        .get(&state_key(cluster_id, package_type, pick_cluster))
         .and_then(|saved| saved.search_override.clone())
 }
 
@@ -43,10 +52,14 @@ pub(crate) fn use_version_filter(
 ) -> (Option<String>, Option<GameLoader>, IncompatibleMode) {
     let compat = *use_browser_compat().read();
     let cluster = use_cluster(cluster_id);
-    let uses_loader = content_type == ContentType::Mod;
+    let uses_loader = uses_loader(content_type);
 
     if content_type == ContentType::Modpack {
-        return (None, None, IncompatibleMode::Refuse);
+        return (
+            search_override.as_ref().and_then(|o| o.version.clone()),
+            search_override.and_then(|o| o.loader),
+            IncompatibleMode::Refuse,
+        );
     }
     if let Some(o) = search_override {
         return (
@@ -594,6 +607,13 @@ mod tests {
     use crate::view::onboarding::test_support::archive;
     use oneclient_content::packages::ContentType;
     use oneclient_core::{BundleFile, FileUpdateStatus};
+
+    #[test]
+    fn the_modpack_browser_shares_one_state_across_clusters() {
+        let standalone = state_key(1, "modpack", true);
+        assert_eq!(standalone, state_key(2, "modpack", true));
+        assert_ne!(standalone, state_key(1, "modpack", false));
+    }
 
     fn linked(project_id: &str, version_id: Option<&str>, hash: &str) -> LinkedArtifactInfo {
         disabled_linked(project_id, version_id, hash, true)

@@ -10,7 +10,8 @@ use oneclient_core::clusters::ModpackSource;
 use crate::components::{Button, Icon, IconType};
 use crate::hooks::{
     ALL_VERSIONS, ClusterAction, SearchOverride, VERSIONS_PAGE_SIZE, content_type_for_slug,
-    use_cluster, use_dispatch, use_installs_snapshot, use_package_versions_when, version_list,
+    settled_or_loading, use_cluster, use_dispatch, use_installs_snapshot,
+    use_package_versions_when,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -22,6 +23,8 @@ type InstalledMap = HashMap<(ProviderId, String), Installed>;
 
 /// Height of the install control, matched by the installed pill that replaces it
 const INSTALL_BUTTON_H: f32 = 28.;
+
+const CURSEFORGE_MODPACK_VERSIONS: usize = 50;
 
 #[derive(Clone, PartialEq)]
 struct CardInstalled {
@@ -373,6 +376,37 @@ impl Component for ListRow {
     }
 }
 
+fn versions_request(
+    content_type: ContentType,
+    provider: ProviderId,
+    game_version: Option<String>,
+    loader: Option<GameLoader>,
+    add_to: Option<(String, GameLoader)>,
+) -> (Option<String>, Option<GameLoader>, usize) {
+    if content_type != ContentType::Modpack {
+        return (game_version, loader, VERSIONS_PAGE_SIZE);
+    }
+    match add_to {
+        Some((version, loader)) => (
+            Some(version),
+            Some(loader).filter(|l| l.is_modded()),
+            ALL_VERSIONS,
+        ),
+        None if provider == ProviderId::CurseForge => {
+            (game_version, None, CURSEFORGE_MODPACK_VERSIONS)
+        }
+        None => (game_version, None, ALL_VERSIONS),
+    }
+}
+
+fn needs_package_page(
+    loader: Option<GameLoader>,
+    found: bool,
+    page: Option<(usize, usize)>,
+) -> bool {
+    loader.is_some() && page.is_some_and(|(received, total)| !found || received < total)
+}
+
 #[derive(PartialEq)]
 struct InstallButton {
     provider: ProviderId,
@@ -421,20 +455,33 @@ impl Component for InstallButton {
         let (game_version, loader, incompatible_mode) =
             use_version_filter(cluster_id, self.content_type, self.search_override.clone());
 
-        let versions = version_list(&use_package_versions_when(
+        let target_version = game_version.clone().filter(|_| is_modpack);
+        let add_to_cluster = self.add_to_cluster;
+        let (query_version, query_loader, query_limit) = versions_request(
+            self.content_type,
+            provider,
+            game_version,
+            loader,
+            cluster
+                .as_ref()
+                .filter(|_| add_to_cluster)
+                .map(|c| (c.mc_version.clone(), c.mc_loader)),
+        );
+        let versions_query = use_package_versions_when(
             self.installed.is_none(),
             provider,
             project_id.clone(),
-            game_version,
-            loader,
+            query_version,
+            query_loader,
             0,
-            if is_modpack {
-                ALL_VERSIONS
-            } else {
-                VERSIONS_PAGE_SIZE
-            },
-        ));
-        let add_to_cluster = self.add_to_cluster;
+            query_limit,
+        );
+        let versions_page = settled_or_loading(&versions_query);
+        let page_size = versions_page.as_ref().map(|p| (p.items.len(), p.total));
+        let versions = loader_versions(
+            versions_page.map(|p| p.items).unwrap_or_default(),
+            loader.filter(|_| is_modpack),
+        );
         let latest = if add_to_cluster {
             cluster.as_ref().and_then(|c| cluster_version(&versions, c))
         } else {
@@ -483,7 +530,8 @@ impl Component for InstallButton {
                 .into_element();
         }
 
-        let incompatible = add_to_cluster && latest.is_none() && !versions.is_empty();
+        let incompatible = add_to_cluster && latest.is_none() && page_size.is_some();
+        let opens_page = is_modpack && needs_package_page(loader, latest.is_some(), page_size);
 
         rect()
             // The card behind is one big press target stop here so the package page doesn't open on top of the install
@@ -494,10 +542,14 @@ impl Component for InstallButton {
                     .small()
                     .height(Size::px(INSTALL_BUTTON_H))
                     .padding(Gaps::new_symmetric(0., 11.))
-                    .enabled(latest.is_some() && !installing && !waiting)
+                    .enabled((latest.is_some() || opens_page) && !installing && !waiting)
                     .on_press({
                         let project_id = project_id.clone();
                         move |_| {
+                            if opens_page {
+                                open_package(cluster_id, "modpack", provider, &project_id, false);
+                                return;
+                            }
                             let Some(version_id) = latest.clone() else {
                                 return;
                             };
@@ -513,11 +565,12 @@ impl Component for InstallButton {
                             } else if is_datapack {
                                 world_prompt.set(Some(version_id));
                             } else if is_modpack {
-                                let picks = minecraft_choices(&versions);
+                                let picks = minecraft_choices(&versions, target_version.as_deref());
                                 if picks.len() > 1 {
                                     choices.set(picks);
                                     modpack_prompt.set(true);
                                 } else {
+                                    let version_id = install_pick(&picks, version_id);
                                     dispatch.install_modpack(ModpackSource::Provider {
                                         provider,
                                         project_id: project_id.clone(),
@@ -539,6 +592,8 @@ impl Component for InstallButton {
                     .child(
                         Icon::new(if installing {
                             IconType::Loading02
+                        } else if opens_page {
+                            IconType::ArrowRight
                         } else {
                             IconType::Plus
                         })
@@ -554,6 +609,7 @@ impl Component for InstallButton {
                                     t("oneclient.browser.index.card.incompatible")
                                 }
                                 (false, true) => t("oneclient.common.add"),
+                                (false, false) if opens_page => t("oneclient.common.open"),
                                 (false, false) => t("oneclient.common.install"),
                             })
                             .font_size(text_size(11.))
@@ -608,4 +664,57 @@ pub(super) fn empty_state() -> impl IntoElement {
                 .font_size(text_size(14.))
                 .color(colors::fg_secondary()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_opens_the_page_when_its_loader_pick_may_be_incomplete() {
+        let fabric = Some(GameLoader::Fabric);
+        assert!(needs_package_page(fabric, true, Some((50, 80))));
+        assert!(needs_package_page(fabric, false, Some((50, 50))));
+        assert!(!needs_package_page(fabric, true, Some((50, 50))));
+        assert!(!needs_package_page(fabric, false, None));
+        assert!(!needs_package_page(None, true, Some((50, 80))));
+    }
+
+    #[test]
+    fn a_card_asks_for_the_versions_its_button_installs() {
+        let version = || Some("1.21.1".to_string());
+        let fabric = Some(GameLoader::Fabric);
+        let request = |content_type, provider, add_to: Option<GameLoader>| {
+            versions_request(
+                content_type,
+                provider,
+                version(),
+                fabric,
+                add_to.map(|loader| ("1.20.1".to_string(), loader)),
+            )
+        };
+        let (pack, curseforge) = (ContentType::Modpack, ProviderId::CurseForge);
+        let target = Some("1.20.1".to_string());
+
+        assert_eq!(
+            request(pack, curseforge, Some(GameLoader::Forge)),
+            (target.clone(), Some(GameLoader::Forge), ALL_VERSIONS)
+        );
+        assert_eq!(
+            request(pack, curseforge, Some(GameLoader::Vanilla)),
+            (target, None, ALL_VERSIONS)
+        );
+        assert_eq!(
+            request(pack, curseforge, None),
+            (version(), None, CURSEFORGE_MODPACK_VERSIONS)
+        );
+        assert_eq!(
+            request(pack, ProviderId::Modrinth, None),
+            (version(), None, ALL_VERSIONS)
+        );
+        assert_eq!(
+            request(ContentType::Mod, curseforge, None),
+            (version(), fabric, VERSIONS_PAGE_SIZE)
+        );
+    }
 }

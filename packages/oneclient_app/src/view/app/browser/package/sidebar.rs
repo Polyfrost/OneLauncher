@@ -158,12 +158,20 @@ pub(super) fn sidebar(
                 .into_element(),
         })
         .maybe_child(import_prompt.map(|mut prompt| {
+            let loading = *prompt.read();
             Button::new()
                 .secondary()
                 .width(Size::fill())
-                .enabled(!installing && !waiting)
+                .enabled(!installing && !waiting && !loading)
                 .on_press(move |_| prompt.set(true))
-                .child(Icon::new(IconType::Plus).size(14.))
+                .child(
+                    Icon::new(if loading {
+                        IconType::Loading02
+                    } else {
+                        IconType::Plus
+                    })
+                    .size(14.),
+                )
                 .text(t("oneclient.browser.package.sidebar.add_to_instance"))
                 .into_element()
         }))

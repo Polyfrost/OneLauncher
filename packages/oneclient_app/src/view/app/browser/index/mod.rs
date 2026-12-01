@@ -37,7 +37,8 @@ use crate::view::app::clusters::ClusterPickerButton;
 
 use super::{
     EnableButton, EnableVariant, InstallSource, Installed, ModpackVersionPrompt, PackageBanner,
-    Thumbnail, WorldInstallPrompt, installed_map, minecraft_choices, preferred_version,
+    Thumbnail, WorldInstallPrompt, install_pick, installed_map, loader_versions, minecraft_choices,
+    preferred_version, uses_loader,
 };
 use crate::utils::abbreviate_number;
 
@@ -269,7 +270,7 @@ impl Component for BrowserBody {
         let cats = selected_categories.read().clone();
 
         let targets_cluster = content_type != ContentType::Modpack;
-        let overridden = search_override.read().clone().filter(|_| targets_cluster);
+        let overridden = search_override.read().clone().filter(|_| !cluster_modpacks);
         let compat_cluster = cluster
             .as_ref()
             .filter(|_| compat && (targets_cluster || cluster_modpacks) && overridden.is_none());
@@ -283,13 +284,12 @@ impl Component for BrowserBody {
             || compat_cluster.is_some_and(|c| {
                 content_type == ContentType::Mod || (cluster_modpacks && c.mc_loader.is_modded())
             });
-        let loader_filterable =
-            matches!(content_type, ContentType::Mod | ContentType::Modpack) && !loader_fixed;
+        let loader_filterable = uses_loader(content_type) && !loader_fixed;
         let picked_loader = (*loader.read()).filter(|_| loader_filterable);
         let loaders = match (&overridden, compat_cluster) {
             (Some(o), _) => o
                 .loader
-                .filter(|_| content_type == ContentType::Mod)
+                .filter(|_| uses_loader(content_type))
                 .into_iter()
                 .collect(),
             (None, Some(c)) if loader_fixed => vec![c.mc_loader],
@@ -462,11 +462,13 @@ impl Component for BrowserBody {
                     package_type: package_type.clone(),
                     disabled: !targets_cluster,
                 }),
-                targets_cluster.then(|| OverrideButton {
+                (!cluster_modpacks).then(|| OverrideButton {
                     content_type,
                     search_override,
+                    picked_loader,
                     cluster: cluster
                         .as_ref()
+                        .filter(|_| targets_cluster)
                         .map(|c| (c.mc_loader, c.mc_version.clone())),
                 }),
                 provider,

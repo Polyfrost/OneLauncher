@@ -123,7 +123,11 @@ pub(crate) fn loader_options(versions: &[VersionSummary], only: Option<&str>) ->
     loaders
         .into_iter()
         .map(|loader| {
-            let fitting = loader_versions(versions.to_vec(), Some(loader));
+            let fitting: Vec<VersionSummary> = versions
+                .iter()
+                .filter(|v| v.loaders.contains(&loader) || v.loaders.iter().all(|l| !l.is_modded()))
+                .cloned()
+                .collect();
             LoaderOption {
                 loader,
                 choices: minecraft_choices(&fitting, only),
@@ -638,6 +642,26 @@ mod tests {
                 ),
                 (GameLoader::NeoForge, vec!["neo-26".to_string()]),
             ]
+        );
+    }
+
+    #[test]
+    fn the_loader_prompt_still_offers_vanilla_versions() {
+        let with = |id, mc: &[&str], loader| VersionSummary {
+            loaders: vec![loader],
+            ..version(id, mc, ReleaseType::Release)
+        };
+        let versions = [
+            with("fabric", &["1.21.1"], GameLoader::Fabric),
+            with("forge", &["1.21.1"], GameLoader::Forge),
+            with("vanilla", &["1.20.1"], GameLoader::Vanilla),
+        ];
+        let options = loader_options(&versions, None);
+        assert_eq!(options.len(), 2);
+        assert!(
+            options
+                .iter()
+                .all(|o| o.choices.iter().any(|c| c.version_id == "vanilla"))
         );
     }
 

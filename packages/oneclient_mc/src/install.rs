@@ -63,6 +63,58 @@ pub fn uses_legacy_assets(assets: &str) -> bool {
     matches!(assets, "legacy" | "pre-1.6")
 }
 
+/// The one Mojang index flagged `map_to_resources`
+pub(crate) const PRE_1_6_ASSETS: &str = "pre-1.6";
+
+/// Pre-1.6 games ignore `--assetsDir` and only load sounds and music from
+/// `<game dir>/resources`
+#[tracing::instrument(skip(version), fields(version_id = %version.id), level = "debug")]
+pub async fn map_legacy_resources(version: &VersionInfo, game_dir: &Path) -> McResult<usize> {
+    if version.assets != PRE_1_6_ASSETS {
+        return Ok(0);
+    }
+
+    let index_path = paths::assets_index_dir()?.join(format!("{}.json", version.asset_index.id));
+    let index: AssetsIndex = polyio::read_json(&index_path).await?;
+    link_resources(
+        index,
+        paths::legacy_assets_dir()?,
+        game_dir.join("resources"),
+    )
+    .await
+}
+
+async fn link_resources(index: AssetsIndex, store: PathBuf, resources: PathBuf) -> McResult<usize> {
+    let missing = tokio::task::spawn_blocking(move || {
+        index
+            .objects
+            .into_iter()
+            .filter_map(|(name, asset)| {
+                let dest = asset_object_path(&resources, &name, &asset.hash, true);
+                (!matches_expected_size(&dest, u64::from(asset.size)))
+                    .then(|| (asset_object_path(&store, &name, &asset.hash, true), dest))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+
+    for (src, dest) in &missing {
+        if let Some(parent) = dest.parent() {
+            polyio::create_dir_all(parent).await?;
+        }
+        // A dangling link or truncated copy from an earlier run blocks the new link
+        if polyio::symlink_metadata(dest).await.is_ok() {
+            polyio::remove_file(dest).await?;
+        }
+        if polyio::symlink_file(src, dest).await.is_err() {
+            polyio::copy(src, dest).await?;
+        }
+    }
+
+    Ok(missing.len())
+}
+
 fn asset_object_path(dir: &Path, name: &str, hash: &str, legacy: bool) -> PathBuf {
     if legacy {
         dir.join(name.replace('/', std::path::MAIN_SEPARATOR_STR))
@@ -2278,6 +2330,62 @@ mod tests {
         // Maven-coordinate libraries carry no artifact metadata
         assert!(matches_expected_size(&file, 0));
         assert!(!matches_expected_size(&dir.join("nope.bin"), 0));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_1_6_sounds_land_in_the_game_resources_folder() {
+        let dir = scratch("legacy-resources");
+        let store = dir.join("store");
+        let game = dir.join("game");
+        std::fs::create_dir_all(store.join("newsound").join("step")).unwrap();
+        std::fs::write(
+            store.join("newsound").join("step").join("grass1.ogg"),
+            b"ogg",
+        )
+        .unwrap();
+        let index = || AssetsIndex {
+            objects: [(
+                "newsound/step/grass1.ogg".to_string(),
+                Asset {
+                    hash: "0".repeat(40),
+                    size: 3,
+                },
+            )]
+            .into(),
+        };
+        let linked = game
+            .join("resources")
+            .join("newsound")
+            .join("step")
+            .join("grass1.ogg");
+
+        assert_eq!(
+            link_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read(&linked).unwrap(), b"ogg");
+
+        assert_eq!(
+            link_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            0,
+            "a second launch leaves the mapped files alone"
+        );
+
+        std::fs::remove_file(&linked).unwrap();
+        std::fs::write(&linked, b"x").unwrap();
+        assert_eq!(
+            link_resources(index(), store, game.join("resources"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read(&linked).unwrap(), b"ogg");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

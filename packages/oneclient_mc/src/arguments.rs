@@ -7,6 +7,7 @@ use interfrost::utils::get_path_from_artifact;
 
 use crate::error::McError;
 use crate::error::McResult;
+use crate::install::PRE_1_6_ASSETS;
 use crate::rules::validate_rules;
 use oneclient_common::Resolution;
 use oneclient_common::constants::{self, DUMMY_REPLACE_NEWLINE};
@@ -309,6 +310,22 @@ pub fn append_profile_game_arguments(
         option == "--tweakClass" || !extra.iter().any(|arg| arg == option)
     });
     args.extend(extra);
+}
+
+const LAUNCHWRAPPER_MAIN_CLASS: &str = "net.minecraft.launchwrapper.Launch";
+const APPLET_TWEAKER: &str = "net.minecraft.launchwrapper.AlphaVanillaTweaker";
+
+/// launchwrapper's default tweaker points a pre-1.6 game at its game dir only
+/// after `Minecraft.main` has started the game thread, which often resolves
+/// `%APPDATA%/.minecraft` first and keeps `options.txt` and saves there.
+/// The applet tweaker sets the dir before the game starts
+pub fn add_legacy_applet_tweak(args: &mut Vec<String>, main_class: &str, assets: &str) {
+    if main_class == LAUNCHWRAPPER_MAIN_CLASS
+        && assets == PRE_1_6_ASSETS
+        && !args.iter().any(|arg| arg == "--tweakClass")
+    {
+        args.extend(["--tweakClass".to_owned(), APPLET_TWEAKER.to_owned()]);
+    }
 }
 
 pub fn processor_arguments<T: AsRef<str>, S: std::hash::BuildHasher>(
@@ -635,9 +652,9 @@ where
 mod tests {
     use super::{
         HashMap, Library, Path, SidedDataEntry, ZGC_MIN_CORES, ZGC_MIN_HEAP_MB,
-        append_profile_game_arguments, classpaths, drop_repeated_arguments, get_library,
-        is_collector_flag, java_arguments, minecraft_arguments, performance_flags,
-        processor_arguments, split_custom_args,
+        add_legacy_applet_tweak, append_profile_game_arguments, classpaths,
+        drop_repeated_arguments, get_library, is_collector_flag, java_arguments,
+        minecraft_arguments, performance_flags, processor_arguments, split_custom_args,
     };
     use oneclient_common::Resolution;
 
@@ -1343,5 +1360,34 @@ mod tests {
 
         assert_eq!(args.iter().filter(|a| *a == "--tweakClass").count(), 2);
         assert_eq!(args.iter().filter(|a| *a == "--gameDir").count(), 1);
+    }
+
+    #[test]
+    fn pre_1_6_vanilla_launches_through_the_applet_tweaker() {
+        let launch = "net.minecraft.launchwrapper.Launch";
+        let mut args = vec!["Player".to_string(), "-".to_string()];
+        add_legacy_applet_tweak(&mut args, launch, "pre-1.6");
+        assert_eq!(
+            args[2..],
+            [
+                "--tweakClass",
+                "net.minecraft.launchwrapper.AlphaVanillaTweaker"
+            ]
+        );
+
+        add_legacy_applet_tweak(&mut args, launch, "pre-1.6");
+        assert_eq!(args.len(), 4, "a tweak already present is kept as is");
+
+        let mut forge = vec![
+            "--tweakClass".to_string(),
+            "net.minecraftforge.fml.common.launcher.FMLTweaker".to_string(),
+        ];
+        add_legacy_applet_tweak(&mut forge, launch, "1.12");
+        add_legacy_applet_tweak(&mut forge, launch, "pre-1.6");
+        assert_eq!(forge.len(), 2);
+
+        let mut modern = Vec::new();
+        add_legacy_applet_tweak(&mut modern, "net.minecraft.client.main.Main", "pre-1.6");
+        assert!(modern.is_empty(), "1.6 snapshots run their own main class");
     }
 }

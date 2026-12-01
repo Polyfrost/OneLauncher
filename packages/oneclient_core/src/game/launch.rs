@@ -30,7 +30,7 @@ use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
     self as arguments, download_minecraft, download_version_info, game_files_missing,
-    get_loader_version, resolve_minecraft_version,
+    get_loader_version, map_legacy_resources, resolve_minecraft_version,
 };
 
 pub fn is_running(state: &LauncherState, cluster_id: i64) -> bool {
@@ -444,6 +444,10 @@ async fn start(
         .await;
     }
 
+    if let Err(err) = map_legacy_resources(&version_info, &cwd).await {
+        tracing::warn!(cluster_id, error = %err, "failed to map legacy resources into the game dir");
+    }
+
     let client_jar = paths::versions_dir()?
         .join(&version_name)
         .join(format!("{version_name}.jar"));
@@ -515,6 +519,11 @@ async fn start(
         &mut mc_args,
         profile.force_fullscreen,
         profile.game_args.as_deref(),
+    );
+    arguments::add_legacy_applet_tweak(
+        &mut mc_args,
+        &version_info.main_class,
+        &version_info.assets,
     );
 
     drop(launch_slot);

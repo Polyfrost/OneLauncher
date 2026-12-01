@@ -1201,6 +1201,23 @@ fn apply_env(command: &mut Command, profile: &GameSettingsProfile) {
     }
 }
 
+#[cfg(test)]
+mod launch_env_tests {
+    use super::{Command, GameSettingsProfile, apply_env};
+
+    #[test]
+    fn each_key_value_pair_reaches_the_game_process() {
+        let mut profile = GameSettingsProfile::default_global_profile();
+        profile.launch_env = Some("FOO=1  BAR=two NOT_A_PAIR".into());
+        let mut command = Command::new("java");
+        apply_env(&mut command, &profile);
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        assert!(envs.contains(&("FOO".as_ref(), Some("1".as_ref()))));
+        assert!(envs.contains(&("BAR".as_ref(), Some("two".as_ref()))));
+        assert!(!envs.iter().any(|(key, _)| *key == "NOT_A_PAIR"));
+    }
+}
+
 #[tracing::instrument(skip(cwd), fields(hook), level = "debug")]
 async fn run_hook(hook: Option<&str>, cwd: &Path) -> Option<String> {
     let hook = hook.map(str::trim).filter(|h| !h.is_empty())?;

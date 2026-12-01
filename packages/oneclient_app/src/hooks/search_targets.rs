@@ -5,7 +5,7 @@ use freya::prelude::*;
 
 use super::{EnclosingOverlays, OverlayClaims, use_enclosing_overlays};
 
-/// The search fields on screen, so Ctrl/Cmd+F and Ctrl/Cmd+L can focus one from
+/// The search fields on screen, so Ctrl/Cmd+F, Ctrl/Cmd+K and Ctrl/Cmd+L can focus one from
 /// anywhere. The newest wins: a page's search mounts after the shell's, a
 /// popup's after the page's.
 #[derive(Clone, Default)]

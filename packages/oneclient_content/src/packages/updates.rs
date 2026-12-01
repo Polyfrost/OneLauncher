@@ -15,11 +15,14 @@ use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::browser_package_update as update_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
 use oneclient_db::models::{BrowserPackageUpdateRow, ClusterRow, SeenStatus};
-use oneclient_events::GroupedProgressChild;
+use oneclient_events::{GroupedProgressChild, VersionRange};
 
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::dependencies::{pick_version, resolve_required, resolves_dependencies};
+use crate::packages::dependencies::{
+    InstalledCopy, OutdatedDependency, cached_fabric_facts, pick_version, resolve_outdated,
+    resolve_required, resolves_dependencies, stale_copies,
+};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -481,9 +484,110 @@ pub async fn apply_browser_package_update(
     )
     .await?;
 
+    if enabled_before != Some(false) && resolves_dependencies(project.content_type) {
+        raise_outdated_dependencies(update.provider, update.cluster_id, &installed.hash, ctx).await;
+    }
+
     update_dao::delete(&ctx.db, update.cluster_id, &update.hash).await?;
 
     Ok(installed.hash)
+}
+
+/// Installs the newer builds `root_hash` needs of dependencies the cluster
+/// already has, returning their names
+#[tracing::instrument(level = "debug", skip(ctx))]
+pub async fn raise_outdated_dependencies(
+    provider: ProviderId,
+    cluster_id: i64,
+    root_hash: &str,
+    ctx: &ContentCtx,
+) -> Vec<String> {
+    let check = match resolve_outdated(provider, root_hash, cluster_id, ctx).await {
+        Ok(check) => check,
+        Err(err) => {
+            tracing::warn!(%err, "could not check installed dependencies against the new version");
+            return Vec::new();
+        }
+    };
+
+    let mut raised = Vec::new();
+    for OutdatedDependency { dependency, range } in check.raise {
+        let artifact = match PackageStore::install_to_cluster(
+            provider,
+            &dependency.project,
+            &dependency.version,
+            cluster_id,
+            false,
+            false,
+            None,
+            ctx,
+        )
+        .await
+        {
+            Ok((artifact, _)) => artifact,
+            Err(err) => {
+                tracing::warn!(
+                    dependency = %dependency.project.name,
+                    %err,
+                    "failed to update a dependency the new version needs"
+                );
+                continue;
+            }
+        };
+
+        tracing::info!(
+            dependency = %dependency.project.name,
+            version = %dependency.version.version_number,
+            "updated a dependency the new version needs a newer build of"
+        );
+        if let Err(err) =
+            artifact_dao::set_seen_status(&ctx.db, cluster_id, &artifact.hash, SeenStatus::Updated)
+                .await
+        {
+            tracing::debug!(%err, "could not mark an updated dependency as updated");
+        }
+        raised.push(dependency.project.name);
+
+        switch_off_stale_copies(cluster_id, &artifact.hash, &range, &check.copies, ctx).await;
+    }
+    raised
+}
+
+async fn switch_off_stale_copies(
+    cluster_id: i64,
+    raised_hash: &str,
+    range: &VersionRange,
+    copies: &[InstalledCopy],
+    ctx: &ContentCtx,
+) {
+    let raised_enabled = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, raised_hash)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|link| link.enabled != 0);
+    if !raised_enabled {
+        return;
+    }
+    let Some(raised) = cached_fabric_facts(raised_hash, ctx).await else {
+        return;
+    };
+    let Some(raised_id) = raised.provided.ids.first() else {
+        return;
+    };
+
+    let stale = stale_copies(copies, raised_hash, raised_id, range);
+    if stale.is_empty() {
+        return;
+    }
+    tracing::info!(
+        cluster_id,
+        mod_id = %raised_id,
+        ?stale,
+        "switching off older copies the updated dependency replaces"
+    );
+    if let Err(err) = PackageStore::disable_artifacts(cluster_id, &stale, &[], ctx).await {
+        tracing::warn!(%err, "could not switch off older copies of an updated dependency");
+    }
 }
 
 #[tracing::instrument(level = "debug", skip(project, version, ctx))]

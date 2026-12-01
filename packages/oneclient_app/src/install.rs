@@ -513,6 +513,17 @@ pub async fn install_package(
 
     if let Ok((artifact, _)) = &result {
         mark_new(cluster_id, &artifact.hash, state).await;
+        if oneclient_content::packages::resolves_dependencies(project.content_type) {
+            installed_dependencies.extend(
+                oneclient_content::packages::raise_outdated_dependencies(
+                    provider,
+                    cluster_id,
+                    &artifact.hash,
+                    &content,
+                )
+                .await,
+            );
+        }
     }
 
     Ok(PackageInstall {

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use oneclient_common::domain::GameLoader;
+use oneclient_events::VersionRange;
 use serde::Deserialize;
 
 const MAX_DESCRIPTION: usize = 600;
@@ -513,6 +514,115 @@ fn entry_path(raw: String) -> Option<String> {
     Some(path)
 }
 
+/// The ids a Fabric jar answers to at the top level: its own and the ones it `provides`
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProvidedMod {
+    pub ids: Vec<String>,
+    pub version: Option<String>,
+}
+
+/// What a Fabric jar's fabric.mod.json says about itself and the versions it needs
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FabricFacts {
+    pub provided: ProvidedMod,
+    /// Lower bounds on the mods it depends on. Exact pins and any-of lists are
+    /// left out, a newer build would not be known to satisfy them.
+    pub minimums: Vec<(String, VersionRange)>,
+}
+
+pub(crate) async fn read_jar_fabric_facts(jar: &Path) -> Option<FabricFacts> {
+    let text = read_fabric_manifest(jar).await?;
+    Some(FabricFacts {
+        provided: parse_fabric_provided(&text)?,
+        minimums: parse_fabric_minimums(&text),
+    })
+}
+
+async fn read_fabric_manifest(jar: &Path) -> Option<String> {
+    let entries = polyio::read_zip_file_entries(jar, |name| name == FABRIC)
+        .await
+        .inspect_err(|err| tracing::debug!("could not read {}: {err}", jar.display()))
+        .ok()?;
+    let (_, bytes) = entries.into_iter().next()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn parse_fabric_provided(text: &str) -> Option<ProvidedMod> {
+    let json: serde_json::Value = serde_json::from_str(text).ok()?;
+    let id = clean(json.get("id")?.as_str().map(str::to_owned))?;
+    let mut ids = vec![id];
+    if let Some(provides) = json.get("provides").and_then(serde_json::Value::as_array) {
+        ids.extend(
+            provides
+                .iter()
+                .filter_map(|id| clean(id.as_str().map(str::to_owned))),
+        );
+    }
+    Some(ProvidedMod {
+        ids,
+        version: real_version(json.get("version")?.as_str().map(str::to_owned)),
+    })
+}
+
+fn parse_fabric_minimums(text: &str) -> Vec<(String, VersionRange)> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(depends) = json.get("depends").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+
+    depends
+        .iter()
+        .filter(|(id, _)| !matches!(id.as_str(), "minecraft" | "java" | "fabricloader"))
+        .filter_map(|(id, predicate)| Some((id.clone(), predicate_range(predicate.as_str()?)?)))
+        .collect()
+}
+
+/// Only predicates with a lower bound and no term this can't read, so a raise
+/// never picks a build the predicate would turn down
+fn predicate_range(predicate: &str) -> Option<VersionRange> {
+    let mut range = VersionRange::default();
+    for term in predicate.split_whitespace() {
+        let (op, version) = ["<=", ">=", "<", ">", "~", "^"]
+            .into_iter()
+            .find_map(|op| Some((op, term.strip_prefix(op)?)))?;
+        if version.is_empty() || version.contains(['x', 'X', '*']) {
+            return None;
+        }
+        let version = version.to_owned();
+        match op {
+            ">=" | ">" => {
+                range.min = Some(version);
+                range.min_inclusive = op == ">=";
+            }
+            "<=" | "<" => {
+                range.max = Some(version);
+                range.max_inclusive = op == "<=";
+            }
+            _ => {
+                range.max = Some(next_breaking(&version, op == "^")?);
+                range.max_inclusive = false;
+                range.min = Some(version);
+                range.min_inclusive = true;
+            }
+        }
+    }
+    range.min.is_some().then_some(range)
+}
+
+/// The first version `~version` (next minor) or `^version` (next major) turns down
+fn next_breaking(version: &str, caret: bool) -> Option<String> {
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(str::parse::<u64>);
+    let major = parts.next()?.ok()?;
+    if caret {
+        return Some(format!("{}.0.0", major + 1));
+    }
+    let minor = parts.next().unwrap_or(Ok(0)).ok()?;
+    Some(format!("{major}.{}.0", minor + 1))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JarDependencies {
     /// The jar's own mod ids
@@ -774,6 +884,66 @@ fn normalize_ids(ids: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lower_bounds_are_read_from_fabric_depends() {
+        let text = r#"{
+            "id": "polyplus",
+            "depends": {
+                "minecraft": "1.21.11",
+                "fabric-api": "*",
+                "fabricloader": ">=0.16.0",
+                "oneconfigv1": ">=1.10.0",
+                "polycompose": ">3.0.10 <4",
+                "kotlin": "~1.14.1+kotlin.2.4.20",
+                "caret": "^1.2.0",
+                "capped_only": "<2.0",
+                "pinned": "1.2.3",
+                "either": [">=1.0", ">=2.0"],
+                "wild": ">=1.x"
+            }
+        }"#;
+
+        let mut found = parse_fabric_minimums(text);
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let found: Vec<_> = found
+            .iter()
+            .map(|(id, range)| {
+                (
+                    id.as_str(),
+                    range.min.as_deref(),
+                    range.min_inclusive,
+                    range.max.as_deref(),
+                    range.max_inclusive,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("caret", Some("1.2.0"), true, Some("2.0.0"), false),
+                ("kotlin", Some("1.14.1+kotlin.2.4.20"), true, Some("1.15.0"), false),
+                ("oneconfigv1", Some("1.10.0"), true, None, false),
+                ("polycompose", Some("3.0.10"), false, Some("4"), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn provided_ids_include_the_jars_own_id() {
+        let text = r#"{"id": "oneconfig", "version": "1.9.5", "provides": ["oneconfigv1", "oneconfigbootstrap"]}"#;
+        assert_eq!(
+            parse_fabric_provided(text),
+            Some(ProvidedMod {
+                ids: vec![
+                    "oneconfig".to_string(),
+                    "oneconfigv1".to_string(),
+                    "oneconfigbootstrap".to_string()
+                ],
+                version: Some("1.9.5".to_string()),
+            })
+        );
+    }
 
     fn parse_mod_id(manifest: &str, text: &str) -> Option<String> {
         parse_mod(manifest, text).map(|parsed| parsed.id)

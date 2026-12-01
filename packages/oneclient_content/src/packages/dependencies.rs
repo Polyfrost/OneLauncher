@@ -1,19 +1,23 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_db::dao::artifact as artifact_dao;
+use oneclient_db::dao::cluster_bundle as bundle_dao;
 use oneclient_db::models::ClusterRow;
 use oneclient_events::VersionRange;
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::local_manifest::read_jar_mod_id;
+use crate::packages::local_manifest::{FabricFacts, read_jar_fabric_facts, read_jar_mod_id};
 use crate::packages::provider::PackageProvider;
 use crate::packages::store::{PackageStore, artifact_absolute_path};
 use crate::packages::types::{
     DependencyKind, ProjectDetail, ReleaseType, SearchFilters, VersionDependency, VersionDetail,
     VersionSummary,
 };
+use tokio::sync::Semaphore;
 
 /// Caps the transitive walk so a provider serving a cycle can't spin forever
 const MAX_DEPTH: usize = 4;
@@ -120,6 +124,217 @@ pub async fn resolve_required(
     }
 
     Ok(resolution)
+}
+
+/// Lookups run before a launch when updates apply there, so a slow provider
+/// gives up the raise instead of holding the game back
+const RAISE_LOOKUP_BUDGET: Duration = Duration::from_secs(20);
+
+/// An enabled mod in the cluster and what its fabric.mod.json says
+#[derive(Debug, Clone)]
+pub struct InstalledCopy {
+    pub hash: String,
+    pub provider: Option<ProviderId>,
+    pub project_id: Option<String>,
+    pub bundled: bool,
+    pub facts: FabricFacts,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutdatedDependency {
+    pub dependency: ResolvedDependency,
+    pub range: VersionRange,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OutdatedCheck {
+    pub raise: Vec<OutdatedDependency>,
+    pub copies: Vec<InstalledCopy>,
+}
+
+/// Installed mods older than the lower bounds `root_hash`'s fabric.mod.json puts
+/// on them, each paired with a build that meets the bound. Provider dependency
+/// lists name projects but not versions, so [`resolve_required`] counts any
+/// installed copy as enough, and the bounds are only known once the root jar is
+/// downloaded.
+#[tracing::instrument(level = "debug", skip(ctx))]
+pub async fn resolve_outdated(
+    provider_id: ProviderId,
+    root_hash: &str,
+    cluster_id: i64,
+    ctx: &ContentCtx,
+) -> ContentResult<OutdatedCheck> {
+    let Some(root) = cached_fabric_facts(root_hash, ctx).await else {
+        return Ok(OutdatedCheck::default());
+    };
+    if root.minimums.is_empty() {
+        return Ok(OutdatedCheck::default());
+    }
+
+    let provider = ctx.providers.get(provider_id)?;
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let bundled: HashSet<String> = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .map(|row| row.hash)
+        .collect();
+
+    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+    let copies: Vec<InstalledCopy> = futures_util::future::join_all(
+        linked
+            .into_iter()
+            .filter(|info| {
+                info.enabled && info.content_type == ContentType::Mod && info.hash != root_hash
+            })
+            .map(async |info| {
+                Some(InstalledCopy {
+                    facts: cached_fabric_facts(&info.hash, ctx).await?,
+                    bundled: bundled.contains(&info.hash),
+                    hash: info.hash,
+                    provider: info.provider,
+                    project_id: info.project_id,
+                })
+            }),
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let mut raise: Vec<OutdatedDependency> = Vec::new();
+    let lookups = async {
+        for (mod_id, range) in &root.minimums {
+            if !needs_raise(&copies, mod_id, range) {
+                continue;
+            }
+
+            let project_id = copies
+                .iter()
+                .filter(|copy| copy.facts.provided.ids.contains(mod_id))
+                .find_map(|copy| {
+                    (copy.provider == Some(provider_id))
+                        .then(|| copy.project_id.clone())
+                        .flatten()
+                });
+            let resolved = async {
+                let target = match project_id {
+                    Some(project_id) => {
+                        pick_mod_version(provider, &project_id, Some(range), &cluster, ctx)
+                            .await?
+                            .map(|version| (project_id, version.version_id))
+                    }
+                    None => {
+                        find_mod_for_cluster(provider, mod_id, None, Some(range), cluster_id, ctx)
+                            .await?
+                            .map(|target| (target.project_id, target.version_id))
+                    }
+                };
+                let Some((project_id, version_id)) = target else {
+                    return Ok(None);
+                };
+                let version = provider.get_version(&project_id, &version_id, ctx).await?;
+                let project = provider.get_project(&version.project_id, ctx).await?;
+                ContentResult::Ok(Some(ResolvedDependency { project, version }))
+            }
+            .await;
+
+            match resolved {
+                Ok(Some(dependency)) => {
+                    if !raise
+                        .iter()
+                        .any(|known| known.dependency.project.id == dependency.project.id)
+                    {
+                        raise.push(OutdatedDependency {
+                            dependency,
+                            range: range.clone(),
+                        });
+                    }
+                }
+                Ok(None) => tracing::warn!(
+                    mod_id,
+                    ?range,
+                    "no build of an outdated dependency meets the bound"
+                ),
+                Err(err) => {
+                    tracing::warn!(mod_id, %err, "could not look up a newer build of an outdated dependency")
+                }
+            }
+        }
+    };
+    if tokio::time::timeout(RAISE_LOOKUP_BUDGET, lookups)
+        .await
+        .is_err()
+    {
+        tracing::warn!("gave up looking up newer builds of outdated dependencies");
+    }
+
+    Ok(OutdatedCheck { raise, copies })
+}
+
+/// True when the cluster has `mod_id` and every enabled copy of it is under `range`
+fn needs_raise(copies: &[InstalledCopy], mod_id: &str, range: &VersionRange) -> bool {
+    let mut providing = copies
+        .iter()
+        .filter(|copy| copy.facts.provided.ids.iter().any(|id| id == mod_id))
+        .peekable();
+    providing.peek().is_some()
+        && providing.all(|copy| below_minimum(copy.facts.provided.version.as_deref(), range))
+}
+
+/// Copies Fabric would load next to the raised build as a duplicate: the same
+/// mod id and under the bound. Bundle copies are left to the launch, which
+/// already skips a bundle copy the user has their own build of.
+pub fn stale_copies(
+    copies: &[InstalledCopy],
+    raised_hash: &str,
+    raised_id: &str,
+    range: &VersionRange,
+) -> Vec<String> {
+    copies
+        .iter()
+        .filter(|copy| !copy.bundled && copy.hash != raised_hash)
+        .filter(|copy| copy.facts.provided.ids.first().map(String::as_str) == Some(raised_id))
+        .filter(|copy| below_minimum(copy.facts.provided.version.as_deref(), range))
+        .map(|copy| copy.hash.clone())
+        .collect()
+}
+
+/// Artifacts are stored by content hash, so a jar's facts never change
+pub async fn cached_fabric_facts(hash: &str, ctx: &ContentCtx) -> Option<FabricFacts> {
+    static FACTS: Mutex<BTreeMap<String, Option<FabricFacts>>> = Mutex::new(BTreeMap::new());
+    static READS: Semaphore = Semaphore::const_new(16);
+
+    if let Some(facts) = FACTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(hash)
+    {
+        return facts.clone();
+    }
+
+    let jar = artifact_path(hash, ctx).await?;
+    let facts = {
+        let _permit = READS.acquire().await;
+        read_jar_fabric_facts(&jar).await
+    };
+    if facts.is_some() || polyio::try_exists(&jar).await.unwrap_or(false) {
+        FACTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(hash.to_owned(), facts.clone());
+    }
+    facts
+}
+
+fn below_minimum(version: Option<&str>, range: &VersionRange) -> bool {
+    let (Some(version), Some(min)) = (version, range.min.as_deref()) else {
+        return false;
+    };
+    match crate::packages::fabric_version::compare(version, min) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => !range.min_inclusive,
+        std::cmp::Ordering::Greater => false,
+    }
 }
 
 fn is_required(dep: &VersionDependency) -> bool {
@@ -598,6 +813,7 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     use super::*;
+    use crate::packages::local_manifest::ProvidedMod;
 
     #[test]
     fn a_version_is_offered_only_for_the_game_version_it_names() {
@@ -841,6 +1057,77 @@ mod tests {
         }
 
         assert_eq!(release_number("beta", "26.3"), None);
+    }
+
+    #[test]
+    fn only_a_version_under_the_bound_is_outdated() {
+        let at_least = VersionRange::at_least("1.10.0");
+        assert!(below_minimum(Some("1.9.5"), &at_least));
+        assert!(!below_minimum(Some("1.10.0"), &at_least));
+        assert!(!below_minimum(Some("1.10.1+1.21.11"), &at_least));
+        assert!(!below_minimum(None, &at_least));
+
+        let above = VersionRange {
+            min: Some("3.1.0".to_string()),
+            min_inclusive: false,
+            ..VersionRange::default()
+        };
+        assert!(below_minimum(Some("3.1.0"), &above));
+        assert!(below_minimum(Some("3.0.10"), &above));
+    }
+
+    fn copy(hash: &str, bundled: bool, ids: &[&str], version: &str) -> InstalledCopy {
+        InstalledCopy {
+            hash: hash.to_string(),
+            provider: None,
+            project_id: None,
+            bundled,
+            facts: FabricFacts {
+                provided: ProvidedMod {
+                    ids: ids.iter().map(|id| (*id).to_string()).collect(),
+                    version: Some(version.to_string()),
+                },
+                minimums: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_dependency_is_raised_only_when_every_copy_is_under_the_bound() {
+        let bound = VersionRange::at_least("1.10.0");
+        let old = copy("old", false, &["oneconfig", "oneconfigv1"], "1.9.5");
+        let new = copy("new", true, &["oneconfig", "oneconfigv1"], "1.10.0");
+
+        assert!(needs_raise(
+            std::slice::from_ref(&old),
+            "oneconfigv1",
+            &bound
+        ));
+        assert!(!needs_raise(&[old, new], "oneconfigv1", &bound));
+        assert!(!needs_raise(&[], "oneconfigv1", &bound));
+    }
+
+    #[test]
+    fn only_older_user_copies_of_the_raised_mod_are_switched_off() {
+        let bound = VersionRange::at_least("1.10.0");
+        let copies = [
+            copy("local-old", false, &["oneconfig", "oneconfigv1"], "1.9.5"),
+            copy("curseforge-old", false, &["oneconfig"], "1.9.0"),
+            copy("bundle-old", true, &["oneconfig", "oneconfigv1"], "1.9.5"),
+            copy(
+                "other-mod-providing-alias",
+                false,
+                &["compat", "oneconfigv1"],
+                "1.0.0",
+            ),
+            copy("unrelated", false, &["polycompose"], "3.0.10"),
+            copy("raised", false, &["oneconfig", "oneconfigv1"], "1.10.0"),
+        ];
+
+        assert_eq!(
+            stale_copies(&copies, "raised", "oneconfig", &bound),
+            ["local-old", "curseforge-old"]
+        );
     }
 
     #[test]

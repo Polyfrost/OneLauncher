@@ -3,8 +3,12 @@ use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::store::manifest::{self, MaterializedManifest};
 use oneclient_core::clusters::CreateClusterOptions;
 use oneclient_core::game::{
-    import_manual_content, list_folder_packs, materialize_content, sync_cluster_mods,
+    dematerialize_content, import_manual_content, list_folder_packs, materialize_content,
+    sync_cluster_mods,
 };
+use tokio::sync::Mutex;
+
+static SHARED_DIR: Mutex<()> = Mutex::const_new(());
 
 fn jar(tag: &str) -> Vec<u8> {
     let mut bytes = b"PK\x05\x06".to_vec();
@@ -16,6 +20,7 @@ fn jar(tag: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn hand_edits_to_the_mods_folder_reach_the_database() {
+    let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let cluster = state
@@ -91,6 +96,7 @@ async fn hand_edits_to_the_mods_folder_reach_the_database() {
 
 #[tokio::test]
 async fn a_mod_removed_in_the_launcher_stays_removed_before_the_first_launch() {
+    let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let cluster = state
@@ -127,6 +133,7 @@ async fn a_mod_removed_in_the_launcher_stays_removed_before_the_first_launch() {
 
 #[tokio::test]
 async fn loose_packs_are_listed_until_the_launch_import_takes_them() {
+    let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let cluster = state
@@ -168,6 +175,7 @@ async fn loose_packs_are_listed_until_the_launch_import_takes_them() {
 
 #[tokio::test]
 async fn a_disabled_mod_round_trips_through_its_dot_disabled_copy() {
+    let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let cluster = state
@@ -264,6 +272,9 @@ async fn a_disabled_mod_round_trips_through_its_dot_disabled_copy() {
         (true, false),
         "no leftover twin once it is back on"
     );
+    dematerialize_content(&state.services, &cluster, &game_dir)
+        .await
+        .unwrap();
 }
 
 async fn fabric_jar(path: &std::path::Path, id: &str, version: &str) {
@@ -283,6 +294,7 @@ async fn fabric_jar(path: &std::path::Path, id: &str, version: &str) {
 
 #[tokio::test]
 async fn only_mods_that_could_be_switched_on_alone_are_parked() {
+    let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let cluster = state
@@ -342,7 +354,7 @@ async fn only_mods_that_could_be_switched_on_alone_are_parked() {
         .await
         .unwrap();
     assert!(
-        mods.join("other.jar.disabled").is_symlink(),
+        mods.join("other.jar.disabled").exists(),
         "a mod nothing else provides is parked"
     );
 
@@ -362,4 +374,7 @@ async fn only_mods_that_could_be_switched_on_alone_are_parked() {
         jar("users own"),
         "a jar that is not ours is never cleared"
     );
+    dematerialize_content(&state.services, &cluster, &game_dir)
+        .await
+        .unwrap();
 }

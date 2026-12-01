@@ -865,6 +865,7 @@ async fn hand_removed_content(
 
     let prefix = format!("{}/", content_type.folder_name());
     let mut considered = 0usize;
+    let mut renamed = Vec::new();
     let mut removed = Vec::new();
 
     for entry in &previous.entries {
@@ -877,18 +878,27 @@ async fn hand_removed_content(
             continue;
         }
 
-        removed.push((name.to_owned(), entry.hash.clone()));
+        let twin = polyio::sha1_file(dir.join(format!("{name}.disabled"))).await;
+        if twin.is_ok_and(|disk| polyio::normalize_hash(&disk) == entry.hash) {
+            renamed.push((name.to_owned(), entry.hash.clone()));
+        } else {
+            removed.push((name.to_owned(), entry.hash.clone()));
+        }
     }
 
-    if removed.len() == considered && considered >= MASS_REMOVAL_FLOOR {
+    if !removed.is_empty()
+        && removed.len() + renamed.len() == considered
+        && considered >= MASS_REMOVAL_FLOOR
+    {
         tracing::warn!(
-            count = considered,
+            count = removed.len(),
             dir = %dir.display(),
             "everything materialized here is missing; reading that as a folder problem, not as deletions"
         );
-        return Vec::new();
+        return renamed;
     }
 
+    removed.extend(renamed);
     removed
 }
 
@@ -1913,7 +1923,11 @@ async fn cached_mod_id(hash: &str, jar: &Path) -> Option<JarModId> {
         return id.clone();
     }
 
-    let id = oneclient_content::packages::local_manifest::read_jar_mod_id(jar).await;
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let id = {
+        let _permit = READS.acquire().await;
+        oneclient_content::packages::local_manifest::read_jar_mod_id(jar).await
+    };
     if id.is_some() || polyio::try_exists(jar).await.unwrap_or(false) {
         IDS.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2095,7 +2109,7 @@ fn mods_copied(failed: &[String]) -> LauncherResult<()> {
     Err(GameError::ModCopyFailed(removal_summary(failed)).into())
 }
 
-/// Mods that couldn't be copied are added to `failed_copies`
+/// Enabled mods that couldn't be copied are added to `failed_copies`
 async fn link_desired(
     root: &Path,
     desired: &[Desired],
@@ -2127,7 +2141,7 @@ async fn link_desired(
                     error = %err,
                     "failed to materialize content into the game directory"
                 );
-                if copy {
+                if copy && !item.file_name.ends_with(".disabled") {
                     failed_copies.push(item.file_name.clone());
                 }
             }
@@ -2276,6 +2290,9 @@ async fn prune_previous(
         }
 
         let path = root.join(&entry.path);
+        if entry.path.ends_with(".disabled") && !still_parked(&path, &entry.hash).await {
+            continue;
+        }
         if let Err(err) = remove_entry(&path).await {
             tracing::warn!(
                 file = %entry.path,
@@ -3518,6 +3535,25 @@ mod tests {
         std::fs::remove_dir_all(root.path()).ok();
     }
 
+    #[tokio::test]
+    async fn a_jar_the_user_put_under_a_parked_name_survives_a_prune() {
+        let root = polyio::testing::ScratchDir::new("prune_replaced_parked");
+        polyio::create_dir_all(root.join("mods")).await.unwrap();
+        let parked = root.join("mods").join("a.jar.disabled");
+        polyio::write(&parked, b"theirs".as_slice()).await.unwrap();
+
+        prune_previous(
+            root.path(),
+            Some(&manifest_of(1, &["mods/a.jar.disabled"])),
+            &HashSet::new(),
+        )
+        .await;
+
+        assert!(polyio::symlink_metadata(&parked).await.is_ok());
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
     /// Whatever a previous cluster materialized in the shared dir is ours to
     /// clear not the user's to keep
     #[tokio::test]
@@ -3904,6 +3940,41 @@ mod tests {
 
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].0, "sodium.jar");
+
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[tokio::test]
+    async fn switching_every_mod_off_in_game_is_not_a_folder_problem() {
+        let dir = mods_scratch(
+            "all_switched_off",
+            &["a.jar.disabled", "b.jar.disabled", "c.jar.disabled"],
+        )
+        .await;
+        let jar_hash =
+            polyio::normalize_hash(&polyio::sha1_file(dir.join("a.jar.disabled")).await.unwrap());
+        let mut manifest = mods_manifest(&["a.jar", "b.jar", "c.jar"]);
+        for entry in &mut manifest.entries {
+            entry.hash.clone_from(&jar_hash);
+        }
+
+        let removed = hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest)).await;
+        assert_eq!(removed.len(), 3);
+
+        polyio::remove_file(dir.join("b.jar.disabled"))
+            .await
+            .unwrap();
+        polyio::remove_file(dir.join("c.jar.disabled"))
+            .await
+            .unwrap();
+        let removed = hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest)).await;
+        assert_eq!(removed, [("a.jar".to_owned(), jar_hash)]);
+
+        polyio::write(dir.join("a.jar.disabled"), b"other".as_slice())
+            .await
+            .unwrap();
+        let removed = hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest)).await;
+        assert!(removed.is_empty());
 
         std::fs::remove_dir_all(dir.path()).ok();
     }

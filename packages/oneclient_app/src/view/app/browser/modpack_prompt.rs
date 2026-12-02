@@ -25,11 +25,15 @@ pub(crate) struct MinecraftChoice {
     detail: String,
 }
 
-pub(crate) fn minecraft_choices(versions: &[VersionSummary]) -> Vec<MinecraftChoice> {
+pub(crate) fn minecraft_choices(
+    versions: &[VersionSummary],
+    only: Option<&str>,
+) -> Vec<MinecraftChoice> {
     let mut seen = HashSet::new();
     let mut order: Vec<_> = versions
         .iter()
         .flat_map(|v| &v.game_versions)
+        .filter(|mc| only.is_none_or(|only| only == mc.as_str()))
         .filter(|mc| seen.insert(mc.as_str()))
         .filter(|mc| mc.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
         .filter_map(|mc| parse_mc_version(mc).map(|p| (mc.clone(), (p.major, p.minor, p.patch))))
@@ -60,6 +64,12 @@ pub(crate) fn minecraft_choices(versions: &[VersionSummary]) -> Vec<MinecraftCho
         }
     }
     choices
+}
+
+pub(crate) fn install_pick(choices: &[MinecraftChoice], latest: String) -> String {
+    choices
+        .first()
+        .map_or(latest, |choice| choice.version_id.clone())
 }
 
 fn push_choice(choices: &mut Vec<MinecraftChoice>, mc: &str, pick: &VersionSummary) {
@@ -93,7 +103,7 @@ pub(crate) struct LoaderOption {
     pub choices: Vec<MinecraftChoice>,
 }
 
-pub(crate) fn loader_options(versions: &[VersionSummary]) -> Vec<LoaderOption> {
+pub(crate) fn loader_options(versions: &[VersionSummary], only: Option<&str>) -> Vec<LoaderOption> {
     let mut loaders: Vec<GameLoader> = Vec::new();
     for loader in versions.iter().flat_map(|v| &v.loaders) {
         if loader.is_modded() && !loaders.contains(loader) {
@@ -110,7 +120,7 @@ pub(crate) fn loader_options(versions: &[VersionSummary]) -> Vec<LoaderOption> {
                 .collect();
             LoaderOption {
                 loader,
-                choices: minecraft_choices(&fitting),
+                choices: minecraft_choices(&fitting, only),
             }
         })
         .filter(|option| !option.choices.is_empty())
@@ -266,6 +276,7 @@ pub(crate) struct ModpackInstancePrompt {
     pub provider: ProviderId,
     pub project_id: String,
     pub choices: Vec<InstanceChoice>,
+    pub error: Option<String>,
     pub open: State<bool>,
 }
 
@@ -330,15 +341,20 @@ impl Component for ModpackInstancePrompt {
             open.set(false);
         };
 
-        let body = if can_add {
-            t("oneclient.browser.modpack_prompt.instance.description")
-        } else {
-            t("oneclient.browser.modpack_prompt.instance.none")
+        let body = match &self.error {
+            Some(error) => tf(
+                "oneclient.browser.modpack_prompt.instance.load_failed",
+                &[error],
+            ),
+            None if can_add => {
+                t("oneclient.browser.modpack_prompt.instance.description").to_string()
+            }
+            None => t("oneclient.browser.modpack_prompt.instance.none").to_string(),
         };
 
         dialog(
             t("oneclient.browser.modpack_prompt.instance.title").to_string(),
-            body.to_string(),
+            body,
             control,
             move || open.set(false),
             [
@@ -535,7 +551,7 @@ mod tests {
                 ReleaseType::Release,
             ),
         ];
-        let picks: Vec<(String, String)> = minecraft_choices(&versions)
+        let picks: Vec<(String, String)> = minecraft_choices(&versions, None)
             .into_iter()
             .map(|c| (c.mc, c.version_id))
             .collect();
@@ -544,6 +560,32 @@ mod tests {
             picks,
             expect.map(|(a, b)| (a.to_string(), b.to_string())).to_vec()
         );
+    }
+
+    #[test]
+    fn an_override_offers_only_its_minecraft_version() {
+        let versions = [
+            version("new", &["1.21.1"], ReleaseType::Release),
+            version("old", &["1.21", "1.21.1"], ReleaseType::Release),
+            version("other", &["1.20.1"], ReleaseType::Release),
+        ];
+        let picks: Vec<(String, String)> = minecraft_choices(&versions, Some("1.21.1"))
+            .into_iter()
+            .map(|c| (c.mc, c.version_id))
+            .collect();
+        assert_eq!(picks, [("1.21.1".to_string(), "new".to_string())]);
+    }
+
+    #[test]
+    fn a_single_choice_installs_the_release_over_a_newer_beta() {
+        let versions = [
+            version("beta", &["1.21.1"], ReleaseType::Beta),
+            version("release", &["1.21.1"], ReleaseType::Release),
+        ];
+        let choices = minecraft_choices(&versions, Some("1.21.1"));
+        assert_eq!(choices.len(), 1);
+        assert_eq!(install_pick(&choices, "beta".to_string()), "release");
+        assert_eq!(install_pick(&[], "beta".to_string()), "beta");
     }
 
     #[test]
@@ -557,7 +599,7 @@ mod tests {
             with("neo-26", &["26.3"], vec![GameLoader::NeoForge]),
             with("fabric-21", &["1.21.1"], vec![GameLoader::Fabric]),
         ];
-        let options = loader_options(&versions);
+        let options = loader_options(&versions, None);
         let summary: Vec<(GameLoader, Vec<String>)> = options
             .iter()
             .map(|o| {
@@ -580,6 +622,26 @@ mod tests {
     }
 
     #[test]
+    fn the_loader_prompt_still_offers_vanilla_versions() {
+        let with = |id, mc: &[&str], loader| VersionSummary {
+            loaders: vec![loader],
+            ..version(id, mc, ReleaseType::Release)
+        };
+        let versions = [
+            with("fabric", &["1.21.1"], GameLoader::Fabric),
+            with("forge", &["1.21.1"], GameLoader::Forge),
+            with("vanilla", &["1.20.1"], GameLoader::Vanilla),
+        ];
+        let options = loader_options(&versions, None);
+        assert_eq!(options.len(), 2);
+        assert!(
+            options
+                .iter()
+                .all(|o| o.choices.iter().any(|c| c.version_id == "vanilla"))
+        );
+    }
+
+    #[test]
     fn one_choice_per_loader_on_the_same_minecraft_version() {
         use oneclient_common::domain::GameLoader;
         let with = |id, loader, release_type| VersionSummary {
@@ -592,7 +654,7 @@ mod tests {
             with("fabric-old", GameLoader::Fabric, ReleaseType::Release),
             with("forge-rel", GameLoader::Forge, ReleaseType::Release),
         ];
-        let ids: Vec<String> = minecraft_choices(&versions)
+        let ids: Vec<String> = minecraft_choices(&versions, None)
             .into_iter()
             .map(|c| c.version_id)
             .collect();

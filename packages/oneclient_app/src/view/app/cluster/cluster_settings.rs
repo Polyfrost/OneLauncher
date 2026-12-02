@@ -748,7 +748,7 @@ impl Component for TakeBundlesRow {
         let busy = use_installs_snapshot().modpack_busy;
         let enabled = !active && !busy;
         let bundles = use_available_bundles(self.mc_version.clone(), self.loader);
-        if available_bundles(&bundles).is_none_or(|bundles| bundles.archives.is_empty()) {
+        if available_bundles(&bundles).is_none_or(|bundles| bundles.is_empty()) {
             return rect().into_element();
         }
 

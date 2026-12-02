@@ -7,8 +7,7 @@ use oneclient_common::domain::GameLoader;
 use oneclient_content::packages::ProviderId;
 use oneclient_core::clusters::{ClusterKind, PackChoices};
 use oneclient_core::{
-    BundleArchive, CatalogStatus, ExternalInstance, GameVersionKind, ImportAlternative,
-    ScreenedInstance,
+    BundleArchive, ExternalInstance, GameVersionKind, ImportAlternative, ScreenedInstance,
 };
 
 use super::model::*;
@@ -44,7 +43,6 @@ pub struct LoaderPicks {
 pub struct BundlePicks {
     pub archives: Arc<[BundleArchive]>,
     pub loaded: bool,
-    pub catalog: CatalogStatus,
     pub names: HashMap<String, String>,
     pub meta: PackageMetaMap,
     pub picked: HashSet<String>,
@@ -236,7 +234,6 @@ fn use_catalogue(choice: TypeChoice) -> Catalogue {
 struct BundleContext {
     archives: Arc<[BundleArchive]>,
     settled: bool,
-    catalog: CatalogStatus,
     names: HashMap<String, String>,
     meta: PackageMetaMap,
 }
@@ -254,12 +251,7 @@ fn use_bundle_context(
 
     let query = use_available_bundles(key, loader.unwrap_or(GameLoader::Vanilla));
     let bundles = available_bundles(&query);
-    let catalog = bundles
-        .as_ref()
-        .map_or(CatalogStatus::Pending, |bundles| bundles.catalog);
-    let archives = bundles
-        .as_ref()
-        .map_or_else(|| Arc::from([]), |bundles| bundles.archives.clone());
+    let archives = bundles.clone().unwrap_or_else(|| Arc::from([]));
 
     let mut modrinth_ids = Vec::new();
     let mut curseforge_ids = Vec::new();
@@ -297,7 +289,6 @@ fn use_bundle_context(
         meta,
         archives,
         settled: bundles.is_some(),
-        catalog,
     }
 }
 
@@ -596,7 +587,6 @@ pub fn resolve(w: Wizard) -> Picks {
         bundles: BundlePicks {
             archives: bundles.archives,
             loaded: bundles.settled,
-            catalog: bundles.catalog,
             names: bundles.names,
             meta: bundles.meta,
             picked,

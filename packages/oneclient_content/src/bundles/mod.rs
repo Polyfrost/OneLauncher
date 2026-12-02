@@ -21,7 +21,7 @@ pub use install::{
     set_bundle_package_overrides, set_bundle_package_removed, taken_bundle_names,
     wanted_bundle_files,
 };
-pub use manager::{Bundle, BundlesManager, CatalogStatus};
+pub use manager::{Bundle, BundlesManager};
 pub use manifest::BundleManifest as RemoteBundleManifest;
 pub use optional::{
     PendingOptionalMod, pending_optional_mods, resolve_optional_mods, skip_optional_mods,

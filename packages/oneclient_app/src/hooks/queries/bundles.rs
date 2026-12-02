@@ -5,8 +5,8 @@ use freya::query::{Query, QueryCapability, UseQuery, use_query};
 use oneclient_common::domain::GameLoader;
 use oneclient_core::clusters::{Cluster, ImportedModpack};
 use oneclient_core::{
-    BundleArchive, BundleFile, BundleUpdateCheckResult, BundleWithUpdateStatus, CatalogStatus,
-    LauncherError, get_bundles_with_update_status, list_cluster_bundle_overrides,
+    BundleArchive, BundleFile, BundleUpdateCheckResult, BundleWithUpdateStatus, LauncherError,
+    get_bundles_with_update_status, list_cluster_bundle_overrides,
 };
 use oneclient_db::models::{ClusterId, OverrideType};
 
@@ -46,8 +46,7 @@ impl QueryCapability for OnboardingBundlesQuery {
                         &cluster.mc_version,
                         cluster.mc_loader,
                     )
-                    .await
-                    .unwrap_or_default();
+                    .await?;
                 out.push(ClusterBundles { cluster, archives });
             }
             Ok(out)
@@ -271,33 +270,21 @@ pub struct AvailableBundlesKeys {
     pub loader: GameLoader,
 }
 
-#[derive(Clone, Debug)]
-pub struct AvailableBundles {
-    pub archives: Arc<[BundleArchive]>,
-    pub catalog: CatalogStatus,
-}
-
 impl QueryCapability for AvailableBundlesQuery {
-    type Ok = AvailableBundles;
+    type Ok = Arc<[BundleArchive]>;
     type Err = LauncherError;
     type Keys = AvailableBundlesKeys;
 
     async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
         if keys.mc_version.is_empty() {
-            return Ok(AvailableBundles {
-                archives: Arc::from([]),
-                catalog: CatalogStatus::Ready,
-            });
+            return Ok(Arc::from([]));
         }
         let state = crate::launcher::state()?;
-        let catalog = state.bundles.catalog_status();
-        let archives = state
+        Ok(state
             .bundles
             .archives_for(&state.services.content(), &keys.mc_version, keys.loader)
-            .await
-            .unwrap_or_default()
-            .into();
-        Ok(AvailableBundles { archives, catalog })
+            .await?
+            .into())
     }
 }
 
@@ -311,7 +298,7 @@ pub fn use_available_bundles(
     ))
 }
 
-pub fn available_bundles(query: &UseQuery<AvailableBundlesQuery>) -> Option<AvailableBundles> {
+pub fn available_bundles(query: &UseQuery<AvailableBundlesQuery>) -> Option<Arc<[BundleArchive]>> {
     super::state::settled_or_loading(query)
 }
 

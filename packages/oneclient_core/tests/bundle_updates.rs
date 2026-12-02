@@ -13,7 +13,7 @@ use oneclient_content::bundles::{
     on_user_enable_artifact, on_user_remove_artifact, set_bundle_package_enabled,
     set_bundle_package_removed, wanted_bundle_files,
 };
-use oneclient_core::{CatalogStatus, LauncherState};
+use oneclient_core::LauncherState;
 use oneclient_core::clusters::CreateClusterOptions;
 use oneclient_db::dao::cluster::ClusterMigration;
 use oneclient_db::dao::{
@@ -3185,25 +3185,23 @@ async fn an_archive_that_fails_to_stage_keeps_the_previous_catalog() {
     .await;
 
     let before = state.bundles.catalog_revision();
-    assert_eq!(state.bundles.catalog_status(), CatalogStatus::Pending);
-    assert!(!state.bundles.sync(&content).await.unwrap());
+    assert!(state.bundles.sync(&content).await.is_err());
 
     let root = oneclient_common::paths::bundles_dir().unwrap();
-    assert_eq!(state.bundles.catalog_status(), CatalogStatus::Incomplete);
     assert_eq!(state.bundles.catalog_revision(), before);
     assert_eq!(listed_bundles(&state, &content).await, [BUNDLE]);
     assert!(!root.join("bundles/stages-fine.mrpack").exists());
 }
 
 #[tokio::test]
-async fn a_cached_catalog_that_never_finished_stays_incomplete_offline() {
+async fn an_offline_retry_of_a_failed_catalog_still_fails() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let mut content = content_serving(
         &state,
         vec![("fabric", "/not-a-zip.mrpack", b"junk".to_vec())],
     )
     .await;
-    assert!(!state.bundles.sync(&content).await.unwrap());
+    assert!(state.bundles.sync(&content).await.is_err());
 
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = closed.local_addr().unwrap().port();
@@ -3214,8 +3212,7 @@ async fn a_cached_catalog_that_never_finished_stays_incomplete_offline() {
     })
     .unwrap();
 
-    assert!(!state.bundles.sync(&content).await.unwrap());
-    assert_eq!(state.bundles.catalog_status(), CatalogStatus::Incomplete);
+    assert!(state.bundles.sync(&content).await.is_err());
 }
 
 #[tokio::test]
@@ -3232,7 +3229,6 @@ async fn an_unknown_loader_does_not_hold_the_catalog_back() {
 
     assert!(state.bundles.sync(&content).await.unwrap());
     assert_eq!(listed_bundles(&state, &content).await, ["Served"]);
-    assert_eq!(state.bundles.catalog_status(), CatalogStatus::Ready);
 }
 
 #[tokio::test]

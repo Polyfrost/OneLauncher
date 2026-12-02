@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::path::Path;
+use std::time::SystemTime;
 
 use uuid::Uuid;
 
@@ -12,35 +14,67 @@ use crate::offline::{offline_account, validate_offline_username};
 pub struct CredentialsStore {
     pub users: HashMap<Uuid, MinecraftAccount>,
     pub default_user: Option<Uuid>,
+    #[serde(skip)]
+    disk_backed: bool,
+    #[serde(skip)]
+    disk_modified: Option<SystemTime>,
 }
 
 impl CredentialsStore {
     #[tracing::instrument(level = "debug")]
     pub async fn load() -> AuthResult<Self> {
         let path = paths::auth_file()?;
+        let mut store = Self::read(&path).await.unwrap_or_default();
+        store.disk_backed = true;
+        store.disk_modified = modified(&path);
+        Ok(store)
+    }
+
+    async fn read(path: &Path) -> Option<Self> {
         if !path.exists() {
-            return Ok(Self::default());
+            return Some(Self::default());
         }
 
         // Older builds left the file readable by everyone
-        if let Err(err) = polyio::set_owner_only(&path) {
+        if let Err(err) = polyio::set_owner_only(path) {
             tracing::warn!("failed to restrict the auth file to its owner: {err}");
         }
 
-        match polyio::read_json(&path).await {
-            Ok(store) => Ok(store),
+        match polyio::read_json(path).await {
+            Ok(store) => Some(store),
             Err(err) => {
                 tracing::warn!("failed to read auth file: {err}");
-                Ok(Self::default())
+                None
             }
         }
     }
 
+    pub async fn reload_if_changed(&mut self) {
+        if !self.disk_backed {
+            return;
+        }
+        let Ok(path) = paths::auth_file() else {
+            return;
+        };
+        let modified = modified(&path);
+        if modified.is_none() || modified == self.disk_modified {
+            return;
+        }
+
+        tracing::debug!("auth file changed on disk, reloading");
+        if let Some(fresh) = Self::read(&path).await {
+            self.disk_modified = modified;
+            self.users = fresh.users;
+            self.default_user = fresh.default_user;
+        }
+    }
+
     #[tracing::instrument(level = "debug", skip_all)]
-    pub async fn save(&self) -> AuthResult<()> {
+    pub async fn save(&mut self) -> AuthResult<()> {
         let path = paths::auth_file()?;
 
-        polyio::write_json_atomic_private(&path, self).await?;
+        polyio::write_json_atomic_private(&path, &*self).await?;
+        self.disk_modified = modified(&path);
         Ok(())
     }
 
@@ -59,7 +93,10 @@ impl CredentialsStore {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(username = %account.username))]
-    pub async fn commit_account(&mut self, account: MinecraftAccount) -> AuthResult<MinecraftAccount> {
+    pub async fn commit_account(
+        &mut self,
+        account: MinecraftAccount,
+    ) -> AuthResult<MinecraftAccount> {
         self.users.insert(account.id, account.clone());
 
         if self.default_user.is_none() {
@@ -217,4 +254,10 @@ pub(crate) fn is_transient_auth_error(err: &AuthError) -> bool {
         AuthError::Minecraft(crate::error::MinecraftAuthError::RequestError { source, .. })
             if source.is_connect() || source.is_timeout()
     )
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
 }

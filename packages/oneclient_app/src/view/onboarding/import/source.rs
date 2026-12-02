@@ -81,18 +81,13 @@ pub(crate) fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// The source the first page's Next goes into: the one picked before; the
-/// one played last until the player has answered; none after "Start fresh"
+/// The source the first page's Next goes into: the one picked before, or
+/// none, "Start fresh", until the player picks one. The one played last is
+/// only marked, never chosen for them
 pub(crate) fn highlighted(sources: &[ExternalDetection], plan: &ImportPlan) -> Option<SourceId> {
-    if let Some(first) = &plan.first
-        && sources.iter().any(|d| source_id(d) == *first)
-    {
-        return Some(first.clone());
-    }
-    if plan.fresh {
-        return None;
-    }
-    played_last(sources).map(source_id)
+    plan.first
+        .clone()
+        .filter(|first| sources.iter().any(|d| source_id(d) == *first))
 }
 
 /// The readable install played most recently, featured or not

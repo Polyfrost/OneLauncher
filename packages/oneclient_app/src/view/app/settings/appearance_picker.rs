@@ -8,7 +8,7 @@ use freya::prelude::*;
 
 use super::appearance::{KEBAB_SIZE, ThemeFileMenu};
 use crate::AppAssets;
-use crate::components::{ART_PREVIEW_EDGE, DynamicArt, Icon, IconType, open_menu_at};
+use crate::components::{Icon, IconType, open_menu_at};
 use crate::hooks::{Actions, use_dispatch};
 use crate::i18n::t;
 use crate::theme::{
@@ -734,40 +734,33 @@ fn miniature(theme: &Theme, pixel: bool, dense: bool, manage: bool) -> Element {
         )
         .child(play_button(theme, pixel, dense));
 
-    // Home's own artwork under every style, as in the launcher: solid panels cover it and
-    // glass shows it through, which a flat page behind both could never tell apart
-    let height = if dense {
-        // The taller header must not squeeze the panel around Play
-        PREVIEW_HEIGHT_DENSE + if manage { 6. } else { 0. }
-    } else {
-        PREVIEW_HEIGHT
-    };
-    // Laid over the art, which stays in the flow: placed layers paint above it in order
-    let over = || {
-        rect()
-            .position(Position::new_absolute())
-            .width(Size::fill())
-            .height(Size::px(height))
-    };
-
+    // A soft glow of the style's own accent behind the panel: solid panels cover it and glass
+    // shows it through, which a flat page behind both could never tell apart
+    let page = palette.page.0;
+    let glow = palette
+        .accent
+        .0
+        .with_a(if theme.colors.light { 90 } else { 110 });
     rect()
-        .background(palette.page.0)
-        .width(Size::fill())
-        .height(Size::px(height))
-        .overflow(Overflow::Clip)
-        .child(DynamicArt::fallback().max_edge(ART_PREVIEW_EDGE))
-        // Quiets the art enough that the header and panel still read over it
-        .child(
-            over().background(
-                palette
-                    .page
-                    .0
-                    .with_a(if theme.colors.light { 200 } else { 185 }),
-            ),
+        .background(
+            LinearGradient::new()
+                .angle(120.)
+                .stop((page, 0.))
+                .stop((glow, 55.))
+                .stop((page, 100.)),
         )
+        .width(Size::fill())
+        .height(Size::px(if dense {
+            // The taller header must not squeeze the panel around Play
+            PREVIEW_HEIGHT_DENSE + if manage { 6. } else { 0. }
+        } else {
+            PREVIEW_HEIGHT
+        }))
         .child(
-            over()
+            rect()
                 .vertical()
+                .width(Size::fill())
+                .height(Size::fill())
                 .content(Content::Flex)
                 .padding(preview_padding(dense))
                 .spacing(if dense { 6. } else { 8. })

@@ -19,7 +19,6 @@ use crate::components::{
     Dropdown, Icon, IconType, Pagination, ScrollArea, Segment, SegmentedControl, TabBar, TabItem,
     TextInput,
 };
-use crate::hooks::use_cluster;
 use crate::hooks::{
     BROWSE_PAGE_SIZE, BrowserUiState, bundle_overrides_map, bundles_with_status_items,
     category_list, cluster_content_items, content_type_for_slug, pick_version_metadata,
@@ -28,6 +27,7 @@ use crate::hooks::{
     use_cluster_content, use_clusters, use_debounced, use_package_categories, use_package_search,
     use_versions, use_view_state, versions_metadata,
 };
+use crate::hooks::{SearchOverride, use_cluster};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
@@ -37,8 +37,8 @@ use crate::view::app::clusters::ClusterPickerButton;
 
 use super::{
     EnableButton, EnableVariant, InstallSource, Installed, ModpackVersionPrompt, PackageBanner,
-    Thumbnail, WorldInstallPrompt, install_pick, installed_map, loader_versions, minecraft_choices,
-    preferred_version, uses_loader,
+    Thumbnail, WorldInstallPrompt, install_pick, installed_map, minecraft_choices,
+    preferred_version, uses_loader, versions_request,
 };
 use crate::utils::abbreviate_number;
 
@@ -388,7 +388,14 @@ impl Component for BrowserBody {
             .padding(Gaps::new(0., SCROLLBAR_GUTTER, 0., 0.));
 
         let pkg = package_type.clone();
-        let ovr = overridden.clone();
+        let ovr = overridden.clone().or_else(|| {
+            picked_loader
+                .filter(|_| content_type == ContentType::Modpack)
+                .map(|loader| SearchOverride {
+                    loader: Some(loader),
+                    version: None,
+                })
+        });
         let results = if !packages.is_empty() {
             match mode {
                 ViewLayout::Grid => {

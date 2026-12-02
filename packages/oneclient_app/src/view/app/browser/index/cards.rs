@@ -9,9 +9,8 @@ use oneclient_core::clusters::ModpackSource;
 
 use crate::components::{Button, Icon, IconType};
 use crate::hooks::{
-    ALL_VERSIONS, ClusterAction, SearchOverride, VERSIONS_PAGE_SIZE, content_type_for_slug,
-    settled_or_loading, use_cluster, use_dispatch, use_installs_snapshot,
-    use_package_versions_when,
+    ClusterAction, SearchOverride, content_type_for_slug, query_is_loading, settled_or_loading,
+    use_cluster, use_dispatch, use_installs_snapshot, use_package_versions_when,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -23,8 +22,6 @@ type InstalledMap = HashMap<(ProviderId, String), Installed>;
 
 /// Height of the install control, matched by the installed pill that replaces it
 const INSTALL_BUTTON_H: f32 = 28.;
-
-const CURSEFORGE_MODPACK_VERSIONS: usize = 50;
 
 #[derive(Clone, PartialEq)]
 struct CardInstalled {
@@ -376,37 +373,6 @@ impl Component for ListRow {
     }
 }
 
-fn versions_request(
-    content_type: ContentType,
-    provider: ProviderId,
-    game_version: Option<String>,
-    loader: Option<GameLoader>,
-    add_to: Option<(String, GameLoader)>,
-) -> (Option<String>, Option<GameLoader>, usize) {
-    if content_type != ContentType::Modpack {
-        return (game_version, loader, VERSIONS_PAGE_SIZE);
-    }
-    match add_to {
-        Some((version, loader)) => (
-            Some(version),
-            Some(loader).filter(|l| l.is_modded()),
-            ALL_VERSIONS,
-        ),
-        None if provider == ProviderId::CurseForge => {
-            (game_version, None, CURSEFORGE_MODPACK_VERSIONS)
-        }
-        None => (game_version, None, ALL_VERSIONS),
-    }
-}
-
-fn needs_package_page(
-    loader: Option<GameLoader>,
-    found: bool,
-    page: Option<(usize, usize)>,
-) -> bool {
-    loader.is_some() && page.is_some_and(|(received, total)| !found || received < total)
-}
-
 #[derive(PartialEq)]
 struct InstallButton {
     provider: ProviderId,
@@ -468,7 +434,7 @@ impl Component for InstallButton {
                 .map(|c| (c.mc_version.clone(), c.mc_loader)),
         );
         let versions_query = use_package_versions_when(
-            self.installed.is_none(),
+            self.installed.is_none() && (!add_to_cluster || cluster.is_some()),
             provider,
             project_id.clone(),
             query_version,
@@ -477,11 +443,8 @@ impl Component for InstallButton {
             query_limit,
         );
         let versions_page = settled_or_loading(&versions_query);
-        let page_size = versions_page.as_ref().map(|p| (p.items.len(), p.total));
-        let versions = loader_versions(
-            versions_page.map(|p| p.items).unwrap_or_default(),
-            loader.filter(|_| is_modpack),
-        );
+        let loaded = versions_page.is_some();
+        let versions = versions_page.map(|p| p.items).unwrap_or_default();
         let latest = if add_to_cluster {
             cluster.as_ref().and_then(|c| cluster_version(&versions, c))
         } else {
@@ -530,8 +493,8 @@ impl Component for InstallButton {
                 .into_element();
         }
 
-        let incompatible = add_to_cluster && latest.is_none() && page_size.is_some();
-        let opens_page = is_modpack && needs_package_page(loader, latest.is_some(), page_size);
+        let incompatible = (add_to_cluster || is_modpack) && latest.is_none() && loaded;
+        let checking = add_to_cluster && (cluster.is_none() || query_is_loading(&versions_query));
 
         rect()
             // The card behind is one big press target stop here so the package page doesn't open on top of the install
@@ -542,14 +505,10 @@ impl Component for InstallButton {
                     .small()
                     .height(Size::px(INSTALL_BUTTON_H))
                     .padding(Gaps::new_symmetric(0., 11.))
-                    .enabled((latest.is_some() || opens_page) && !installing && !waiting)
+                    .enabled(latest.is_some() && !installing && !waiting)
                     .on_press({
                         let project_id = project_id.clone();
                         move |_| {
-                            if opens_page {
-                                open_package(cluster_id, "modpack", provider, &project_id, false);
-                                return;
-                            }
                             let Some(version_id) = latest.clone() else {
                                 return;
                             };
@@ -592,8 +551,6 @@ impl Component for InstallButton {
                     .child(
                         Icon::new(if installing {
                             IconType::Loading02
-                        } else if opens_page {
-                            IconType::ArrowRight
                         } else {
                             IconType::Plus
                         })
@@ -605,11 +562,13 @@ impl Component for InstallButton {
                             .text(match (installing, add_to_cluster) {
                                 (true, true) => t("oneclient.browser.index.card.adding"),
                                 (true, false) => t("oneclient.browser.index.card.installing"),
-                                (false, true) if incompatible => {
+                                (false, true) if checking => {
+                                    t("oneclient.browser.index.card.checking")
+                                }
+                                (false, _) if incompatible => {
                                     t("oneclient.browser.index.card.incompatible")
                                 }
                                 (false, true) => t("oneclient.common.add"),
-                                (false, false) if opens_page => t("oneclient.common.open"),
                                 (false, false) => t("oneclient.common.install"),
                             })
                             .font_size(text_size(11.))
@@ -664,57 +623,4 @@ pub(super) fn empty_state() -> impl IntoElement {
                 .font_size(text_size(14.))
                 .color(colors::fg_secondary()),
         )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_card_opens_the_page_when_its_loader_pick_may_be_incomplete() {
-        let fabric = Some(GameLoader::Fabric);
-        assert!(needs_package_page(fabric, true, Some((50, 80))));
-        assert!(needs_package_page(fabric, false, Some((50, 50))));
-        assert!(!needs_package_page(fabric, true, Some((50, 50))));
-        assert!(!needs_package_page(fabric, false, None));
-        assert!(!needs_package_page(None, true, Some((50, 80))));
-    }
-
-    #[test]
-    fn a_card_asks_for_the_versions_its_button_installs() {
-        let version = || Some("1.21.1".to_string());
-        let fabric = Some(GameLoader::Fabric);
-        let request = |content_type, provider, add_to: Option<GameLoader>| {
-            versions_request(
-                content_type,
-                provider,
-                version(),
-                fabric,
-                add_to.map(|loader| ("1.20.1".to_string(), loader)),
-            )
-        };
-        let (pack, curseforge) = (ContentType::Modpack, ProviderId::CurseForge);
-        let target = Some("1.20.1".to_string());
-
-        assert_eq!(
-            request(pack, curseforge, Some(GameLoader::Forge)),
-            (target.clone(), Some(GameLoader::Forge), ALL_VERSIONS)
-        );
-        assert_eq!(
-            request(pack, curseforge, Some(GameLoader::Vanilla)),
-            (target, None, ALL_VERSIONS)
-        );
-        assert_eq!(
-            request(pack, curseforge, None),
-            (version(), None, CURSEFORGE_MODPACK_VERSIONS)
-        );
-        assert_eq!(
-            request(pack, ProviderId::Modrinth, None),
-            (version(), None, ALL_VERSIONS)
-        );
-        assert_eq!(
-            request(ContentType::Mod, curseforge, None),
-            (version(), fabric, VERSIONS_PAGE_SIZE)
-        );
-    }
 }

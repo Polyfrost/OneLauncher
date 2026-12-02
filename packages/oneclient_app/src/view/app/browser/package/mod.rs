@@ -26,8 +26,8 @@ use super::{
     EnableButton, EnableVariant, Installed, InstalledVersion, ModpackInstancePrompt,
     ModpackLoaderPrompt, ModpackVersionPrompt, PackageBanner, Thumbnail, WorldInstallPrompt,
     activity_badge, cluster_version, cluster_versions, installed_badge, installed_map,
-    instance_choices, loader_options, loader_versions, minecraft_choices, preferred_version,
-    use_saved_override, use_version_filter, uses_loader,
+    instance_choices, loader_options, minecraft_choices, preferred_version, use_saved_override,
+    use_version_filter, uses_loader, versions_request,
 };
 use crate::utils::abbreviate_number;
 
@@ -235,8 +235,19 @@ impl Component for BrowserPackage {
         let project_query = use_package_project(provider, project_id.clone());
         let is_modpack = content_type == ContentType::Modpack;
         let target_version = game_version.clone().filter(|_| is_modpack);
+        let paged_modpack = is_modpack && !add_to_cluster && provider == ProviderId::CurseForge;
+        let (project_version, project_loader, project_limit) = versions_request(
+            content_type,
+            provider,
+            target_version.clone(),
+            loader,
+            cluster
+                .as_ref()
+                .filter(|_| add_to_cluster)
+                .map(|c| (c.mc_version.clone(), c.mc_loader)),
+        );
         let versions_query = use_package_versions_when(
-            !is_modpack,
+            !is_modpack || paged_modpack,
             provider,
             project_id.clone(),
             game_version,
@@ -244,13 +255,6 @@ impl Component for BrowserPackage {
             *versions_page.read(),
             VERSIONS_PAGE_SIZE,
         );
-        let (project_version, project_loader) = match cluster.as_ref().filter(|_| add_to_cluster) {
-            Some(c) => (
-                Some(c.mc_version.clone()),
-                Some(c.mc_loader).filter(|l| l.is_modded()),
-            ),
-            None => (target_version.clone(), None),
-        };
         let project_versions = version_list(&use_package_versions_when(
             is_modpack && (!add_to_cluster || cluster.is_some()),
             provider,
@@ -258,7 +262,7 @@ impl Component for BrowserPackage {
             project_version,
             project_loader,
             0,
-            ALL_VERSIONS,
+            project_limit,
         ));
         let instance_versions_query = use_package_versions_when(
             *import_prompt.read(),
@@ -271,7 +275,7 @@ impl Component for BrowserPackage {
         );
         let all_versions = match (add_to_cluster, &cluster) {
             (true, Some(c)) => cluster_versions(&project_versions, c),
-            _ => loader_versions(project_versions.clone(), loader),
+            _ => project_versions.clone(),
         };
         let instances = import_prompt
             .read()
@@ -331,7 +335,7 @@ impl Component for BrowserPackage {
             }
         });
 
-        let (versions, total_versions) = if is_modpack {
+        let (versions, total_versions) = if is_modpack && !paged_modpack {
             let page = all_versions
                 .iter()
                 .skip(versions_page.read().saturating_mul(VERSIONS_PAGE_SIZE))

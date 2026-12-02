@@ -103,16 +103,6 @@ pub(crate) struct LoaderOption {
     pub choices: Vec<MinecraftChoice>,
 }
 
-pub(crate) fn loader_versions(
-    mut versions: Vec<VersionSummary>,
-    loader: Option<GameLoader>,
-) -> Vec<VersionSummary> {
-    if let Some(loader) = loader {
-        versions.retain(|v| v.loaders.is_empty() || v.loaders.contains(&loader));
-    }
-    versions
-}
-
 pub(crate) fn loader_options(versions: &[VersionSummary], only: Option<&str>) -> Vec<LoaderOption> {
     let mut loaders: Vec<GameLoader> = Vec::new();
     for loader in versions.iter().flat_map(|v| &v.loaders) {
@@ -352,8 +342,13 @@ impl Component for ModpackInstancePrompt {
         };
 
         let body = match &self.error {
-            _ if can_add => t("oneclient.browser.modpack_prompt.instance.description").to_string(),
-            Some(error) => error.clone(),
+            Some(error) => tf(
+                "oneclient.browser.modpack_prompt.instance.load_failed",
+                &[error],
+            ),
+            None if can_add => {
+                t("oneclient.browser.modpack_prompt.instance.description").to_string()
+            }
             None => t("oneclient.browser.modpack_prompt.instance.none").to_string(),
         };
 
@@ -579,25 +574,6 @@ mod tests {
             .map(|c| (c.mc, c.version_id))
             .collect();
         assert_eq!(picks, [("1.21.1".to_string(), "new".to_string())]);
-    }
-
-    #[test]
-    fn a_loader_override_keeps_matching_and_untagged_versions() {
-        let with = |id, loaders: Vec<GameLoader>| VersionSummary {
-            loaders,
-            ..version(id, &["1.21.1"], ReleaseType::Release)
-        };
-        let versions = [
-            with("fabric", vec![GameLoader::Fabric]),
-            with("forge", vec![GameLoader::Forge]),
-            with("vanilla", vec![GameLoader::Vanilla]),
-            with("untagged", Vec::new()),
-        ];
-        let ids: Vec<String> = loader_versions(versions.to_vec(), Some(GameLoader::Fabric))
-            .into_iter()
-            .map(|v| v.version_id)
-            .collect();
-        assert_eq!(ids, ["fabric", "untagged"]);
     }
 
     #[test]

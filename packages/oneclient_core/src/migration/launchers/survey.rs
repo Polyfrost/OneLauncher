@@ -9,6 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 pub use tokio_util::sync::CancellationToken;
 
@@ -82,19 +85,26 @@ fn survey_blocking(
     instances: &[ExternalInstance],
     cancel: Option<&CancellationToken>,
 ) -> ImportSurvey {
-    let mut sizes = SizeCache::default();
-    let mut findings = Vec::new();
+    let mut findings: Vec<PartFinding> = Part::ALL
+        .into_iter()
+        .filter_map(|part| count_part(part, instances))
+        .collect();
     let mut measured = cancel.is_some();
 
-    for part in Part::ALL {
-        let Some(mut finding) = count_part(part, instances) else {
-            continue;
-        };
-        if let Some(cancel) = cancel {
-            finding.bytes = part_bytes(part, instances, &mut sizes, cancel);
+    if let Some(cancel) = cancel {
+        // Every folder any part copies, walked together
+        let folders: Vec<PathBuf> = findings
+            .iter()
+            .filter(|f| walked(f.part))
+            .flat_map(|f| instances.iter().flat_map(|i| f.part.locations(i)))
+            .collect();
+        let sizes = measure(&folders, cancel);
+        for finding in &mut findings {
+            finding.bytes = sizes
+                .as_ref()
+                .map(|sizes| part_bytes(finding.part, instances, sizes));
             measured &= finding.bytes.is_some();
         }
-        findings.push(finding);
     }
 
     let total_bytes = measured.then(|| findings.iter().filter_map(|f| f.bytes).sum());
@@ -128,7 +138,16 @@ fn has_entries(path: &Path) -> bool {
 
 /// The things one location of a part holds, as keys to count once each
 fn items_in(part: Part, location: &Path) -> Vec<String> {
-    let path_key = |p: &Path| key(p).to_string_lossy().into_owned();
+    // Resolving every file's real path is slow on Windows: the location's
+    // is resolved once and what is under it is named from there
+    let real = key(location);
+    let path_key = |p: &Path| {
+        p.strip_prefix(location)
+            .map(|rest| real.join(rest))
+            .unwrap_or_else(|_| key(p))
+            .to_string_lossy()
+            .into_owned()
+    };
     match part {
         Part::Worlds => entries(location)
             .into_iter()
@@ -331,59 +350,164 @@ fn count_part(part: Part, instances: &[ExternalInstance]) -> Option<PartFinding>
     (finding.count > 0 || !finding.counted).then_some(finding)
 }
 
-#[derive(Default)]
-struct SizeCache(HashMap<PathBuf, u64>);
-
-impl SizeCache {
-    /// `None` once `cancel` fires
-    fn size(&mut self, path: &Path, cancel: &CancellationToken) -> Option<u64> {
-        let real = key(path);
-        if let Some(size) = self.0.get(&real) {
-            return Some(*size);
-        }
-        let size = walk_size(path, cancel)?;
-        self.0.insert(real, size);
-        Some(size)
-    }
+/// Parts whose size is their folders' size
+fn walked(part: Part) -> bool {
+    !matches!(part, Part::Mods | Part::ClientSettings)
 }
 
-/// Bytes under `path`; links are not followed, so nothing is counted twice
-/// and a link loop cannot hang the walk
-fn walk_size(path: &Path, cancel: &CancellationToken) -> Option<u64> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return Some(0);
-    };
-    if !meta.is_dir() {
-        return Some(if meta.is_file() { meta.len() } else { 0 });
-    }
-    let mut total = 0u64;
-    let mut pending = vec![path.to_path_buf()];
-    let mut seen = 0usize;
-    while let Some(dir) = pending.pop() {
-        for entry in entries(&dir) {
-            seen += 1;
-            if seen.is_multiple_of(256) && cancel.is_cancelled() {
-                return None;
+/// How long a folder's size is trusted. Only other launchers' folders are
+/// measured, and they don't change while the player is in onboarding;
+/// going Back and Next, or picking one more instance, walks only what is
+/// new
+const SIZE_FRESH: Duration = Duration::from_secs(10 * 60);
+
+/// Folder sizes this session, by the path they were measured at
+static SIZES: LazyLock<Mutex<HashMap<PathBuf, (Instant, u64)>>> = LazyLock::new(Default::default);
+
+/// One walk at a time: the screen measures every pick and the ones that
+/// stay instances at once, and the second finds the first's sizes kept
+static WALKING: Mutex<()> = Mutex::new(());
+
+/// The size of each folder, by its path; `None` once `cancel` fires
+fn measure(folders: &[PathBuf], cancel: &CancellationToken) -> Option<HashMap<PathBuf, u64>> {
+    let _walking = WALKING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut known: HashMap<PathBuf, u64> = HashMap::new();
+    let mut wanted: Vec<PathBuf> = Vec::new();
+    {
+        let kept = SIZES.lock().unwrap_or_else(PoisonError::into_inner);
+        for folder in folders {
+            let real = folder.clone();
+            if known.contains_key(&real) || wanted.contains(&real) {
+                continue;
             }
+            match kept.get(&real) {
+                Some((at, size)) if at.elapsed() < SIZE_FRESH => {
+                    known.insert(real, *size);
+                }
+                _ => wanted.push(real),
+            }
+        }
+    }
+    let walked = walk_sizes(&wanted, cancel)?;
+    let now = Instant::now();
+    let mut kept = SIZES.lock().unwrap_or_else(PoisonError::into_inner);
+    for (real, size) in wanted.into_iter().zip(walked) {
+        kept.insert(real.clone(), (now, size));
+        known.insert(real, size);
+    }
+    Some(known)
+}
+
+/// Folders still to be read, each with the root it counts towards
+struct Walk {
+    pending: Vec<(PathBuf, usize)>,
+    /// Workers reading a folder now, which may add more
+    busy: usize,
+    /// The real folders a link led to, per root, so a link back up the
+    /// tree is not walked again and again
+    linked: HashSet<(usize, PathBuf)>,
+}
+
+/// Bytes under each of `roots`, read on several threads at once: a folder
+/// of worlds is thousands of small folders, each a wait on the disk. Links
+/// are followed, as the import's copy follows them, each real folder once
+/// per root so a loop cannot hang it
+fn walk_sizes(roots: &[PathBuf], cancel: &CancellationToken) -> Option<Vec<u64>> {
+    let totals: Vec<AtomicU64> = roots.iter().map(|_| AtomicU64::new(0)).collect();
+    let mut walk = Walk {
+        pending: Vec::new(),
+        busy: 0,
+        linked: HashSet::new(),
+    };
+    for (i, root) in roots.iter().enumerate() {
+        match std::fs::metadata(root) {
+            Ok(meta) if meta.is_dir() => {
+                walk.linked.insert((i, key(root)));
+                walk.pending.push((root.clone(), i));
+            }
+            Ok(meta) if meta.is_file() => {
+                totals[i].store(meta.len(), Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(2, 8)
+        .min(walk.pending.len().max(1));
+    let walk = Mutex::new(walk);
+    let more = Condvar::new();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| walk_worker(&walk, &more, &totals, cancel));
+        }
+    });
+    (!cancel.is_cancelled()).then(|| totals.iter().map(|t| t.load(Ordering::Relaxed)).collect())
+}
+
+fn walk_worker(
+    walk: &Mutex<Walk>,
+    more: &Condvar,
+    totals: &[AtomicU64],
+    cancel: &CancellationToken,
+) {
+    let lock = || walk.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let (dir, root) = {
+            let mut state = lock();
+            loop {
+                if cancel.is_cancelled() {
+                    more.notify_all();
+                    return;
+                }
+                if let Some(next) = state.pending.pop() {
+                    state.busy += 1;
+                    break next;
+                }
+                if state.busy == 0 {
+                    more.notify_all();
+                    return;
+                }
+                state = more.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let mut found = Vec::new();
+        let mut links = Vec::new();
+        let mut bytes = 0u64;
+        for entry in entries(&dir) {
+            // On Windows this comes with the listing, without opening it
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.is_dir() {
-                pending.push(entry.path());
+                found.push((entry.path(), root));
             } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
+                bytes = bytes.saturating_add(meta.len());
+            } else {
+                // A link or junction: what it points at
+                match std::fs::metadata(entry.path()) {
+                    Ok(target) if target.is_file() => bytes = bytes.saturating_add(target.len()),
+                    Ok(target) if target.is_dir() => links.push((entry.path(), key(&entry.path()))),
+                    _ => {}
+                }
             }
         }
+        totals[root].fetch_add(bytes, Ordering::Relaxed);
+        let mut state = lock();
+        for (path, real) in links {
+            if state.linked.insert((root, real)) {
+                found.push((path, root));
+            }
+        }
+        state.pending.extend(found);
+        state.busy -= 1;
+        more.notify_all();
     }
-    (!cancel.is_cancelled()).then_some(total)
 }
 
-fn part_bytes(
-    part: Part,
-    instances: &[ExternalInstance],
-    sizes: &mut SizeCache,
-    cancel: &CancellationToken,
-) -> Option<u64> {
+/// What a part copies: every instance's folders, a folder two instances
+/// share counted for each, as it is copied for each
+fn part_bytes(part: Part, instances: &[ExternalInstance], sizes: &HashMap<PathBuf, u64>) -> u64 {
     let mut total = 0u64;
     for instance in instances {
         for location in part.locations(instance) {
@@ -394,15 +518,12 @@ fn part_bytes(
                     .sum(),
                 // The handoff is a few small files, read where they sit
                 Part::ClientSettings => 0,
-                _ => sizes.size(&location, cancel)?,
+                _ => sizes.get(&location).copied().unwrap_or(0),
             };
             total = total.saturating_add(size);
         }
-        if cancel.is_cancelled() {
-            return None;
-        }
     }
-    Some(total)
+    total
 }
 
 #[cfg(test)]
@@ -518,6 +639,54 @@ mod tests {
         let servers = survey.get(Part::Servers).unwrap();
         assert!(!servers.counted);
         assert_eq!(servers.instances, 1);
+    }
+
+    #[test]
+    fn folders_are_walked_together_and_kept() {
+        let tmp = tempfile_dir();
+        let root = tmp.path();
+        let mut roots = Vec::new();
+        for r in 0..5 {
+            let dir = root.join(format!("r{r}"));
+            for i in 0..40 {
+                let file = dir.join(format!("a/b{}/c{}/f{i}", i % 3, i % 7));
+                touch(file.clone());
+                std::fs::write(&file, vec![0u8; r * 10 + i]).unwrap();
+            }
+            roots.push(dir);
+        }
+        let lone = root.join("lone.txt");
+        std::fs::write(&lone, b"12345").unwrap();
+        roots.push(lone);
+        roots.push(root.join("missing"));
+
+        let cancel = CancellationToken::new();
+        let sizes = walk_sizes(&roots, &cancel).unwrap();
+        let expected: Vec<u64> = (0..5)
+            .map(|r| (0..40).map(|i| (r * 10 + i) as u64).sum())
+            .chain([5, 0])
+            .collect();
+        assert_eq!(sizes, expected);
+
+        // Kept: a second look finds the size even after the folder grew
+        let first = measure(&roots[..1], &cancel).unwrap();
+        std::fs::write(roots[0].join("new"), vec![0u8; 1000]).unwrap();
+        assert_eq!(measure(&roots[..1], &cancel).unwrap(), first);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_followed_as_the_copy_follows_them() {
+        let tmp = tempfile_dir();
+        let real = tmp.path().join("real");
+        touch(real.join("big"));
+        std::fs::write(real.join("big"), vec![0u8; 100]).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // A loop back up the tree is walked once at most
+        std::os::unix::fs::symlink(&real, real.join("loop")).unwrap();
+        let cancel = CancellationToken::new();
+        assert_eq!(walk_sizes(&[real, link], &cancel).unwrap(), [100, 100]);
     }
 
     #[test]

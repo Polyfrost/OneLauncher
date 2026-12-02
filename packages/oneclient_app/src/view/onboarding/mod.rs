@@ -222,7 +222,7 @@ pub(crate) fn onboarding_page_capped(
     // Below this width the illustration would squeeze the step into a sliver, so it drops out
     // and the step takes the whole width, scrolling if it is still too tall
     let size = *Platform::get().current_window().root_size.read();
-    let compact = size.width < COMPACT_PAGE_WIDTH;
+    let compact = onboarding_compact();
     let scrollable = onboarding_needs_scroll(size.width, size.height);
 
     let body = if compact {

@@ -24,9 +24,9 @@ use crate::view::{
         },
     },
     onboarding::{
-        OnboardingAccount, OnboardingBundlePicker, OnboardingBundles, OnboardingLanguage, OnboardingLocation,
-        OnboardingMigration, OnboardingPreferences, OnboardingSummary, OnboardingTerms,
-        OnboardingWelcome,
+        OnboardingAccount, OnboardingAds, OnboardingBundlePicker, OnboardingBundles,
+        OnboardingLanguage, OnboardingLocation, OnboardingMigration, OnboardingPreferences,
+        OnboardingSummary, OnboardingTerms, OnboardingWelcome,
     },
 };
 
@@ -46,6 +46,8 @@ pub enum Route {
             OnboardingLocation {},
             #[route("/onboarding/terms")]
             OnboardingTerms {},
+            #[route("/onboarding/ads")]
+            OnboardingAds {},
             #[route("/onboarding/migration")]
             OnboardingMigration {},
             #[route("/onboarding/language")]
@@ -147,13 +149,12 @@ impl Route {
             Route::OnboardingWelcome { .. } => t("oneclient.routes.onboarding_welcome"),
             Route::OnboardingLocation { .. } => t("oneclient.routes.onboarding_location"),
             Route::OnboardingTerms { .. } => t("oneclient.routes.onboarding_terms"),
+            Route::OnboardingAds { .. } => t("oneclient.routes.onboarding_ads"),
             Route::OnboardingMigration { .. } => t("oneclient.routes.onboarding_migration"),
             Route::OnboardingLanguage { .. } => t("oneclient.routes.onboarding_language"),
             Route::OnboardingAccount { .. } => t("oneclient.routes.onboarding_account"),
             Route::OnboardingPreferences { .. } => t("oneclient.routes.onboarding_preferences"),
-            Route::OnboardingBundlePicker { .. } => {
-                t("oneclient.routes.onboarding_bundle_picker")
-            }
+            Route::OnboardingBundlePicker { .. } => t("oneclient.routes.onboarding_bundle_picker"),
             Route::OnboardingBundles { .. } => t("oneclient.routes.onboarding_bundles"),
             Route::OnboardingSummary { .. } => t("oneclient.routes.onboarding_summary"),
             Route::Home { .. } => t("oneclient.routes.home"),

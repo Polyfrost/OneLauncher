@@ -41,6 +41,7 @@ pub enum Regulation {
 pub struct AdStatus {
     pub slot: bool,
     pub consent: bool,
+    pub decided: bool,
     pub regulation: Regulation,
 }
 
@@ -108,13 +109,18 @@ pub fn regulation() -> Regulation {
     STATUS.borrow().regulation
 }
 
+pub fn consent_open() -> bool {
+    STATUS.borrow().consent
+}
+
 pub fn use_ads(ready: bool) {
     let terms = use_terms();
     let settings = use_settings_snapshot().settings;
-    let accepted = terms_document(&terms).is_some_and(|document| {
-        settings.accepted_tos_version >= document.version
-            && settings.accepted_privacy_version >= document.privacy_version()
-    });
+    let accepted = settings.accepted_ads
+        && terms_document(&terms).is_some_and(|document| {
+            settings.accepted_tos_version >= document.version
+                && settings.accepted_privacy_version >= document.privacy_version()
+        });
 
     use_hook(|| {
         spawn(async {
@@ -176,6 +182,7 @@ pub struct ConsentBar;
 impl Component for ConsentBar {
     fn render(&self) -> impl IntoElement {
         let status = use_ad_status();
+        let onboarded = use_settings_snapshot().settings.seen_onboarding;
         let _ = Platform::get().current_window().root_size.read();
         if !status.consent {
             return rect().into_element();
@@ -203,13 +210,14 @@ impl Component for ConsentBar {
                     .font_size(text_size(18.))
                     .color(colors::fg_primary()),
             )
-            .child(
+            .maybe_child(onboarded.then(|| {
                 Button::new()
                     .secondary()
                     .small()
                     .on_press(|_| dismiss_consent())
-                    .text(t("oneclient.common.close")),
-            )
+                    .text(t("oneclient.common.close"))
+                    .into_element()
+            }))
             .into_element()
     }
 }

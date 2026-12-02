@@ -452,6 +452,9 @@ fn handle(event: Event) -> Option<Kind> {
                             STATUS.send_modify(|status| status.consent = false);
                         }
                         RESTARTS.set(0);
+                        STATUS.send_if_modified(|status| {
+                            !std::mem::replace(&mut status.decided, true)
+                        });
                         let first = !std::mem::replace(&mut c.consent_done, true);
                         return first.then_some(Kind::Ad);
                     }

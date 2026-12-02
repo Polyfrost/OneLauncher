@@ -7,10 +7,11 @@ use oneclient_core::settings::{LaunchBehaviour, LauncherSettings, data_dir};
 use oneclient_core::storage::format_bytes;
 
 use super::{resettable, section_header, settings_page, settings_row};
-use crate::ads::Regulation;
 use crate::Route;
+use crate::ads::Regulation;
 use crate::components::{
     Button, Dropdown, Icon, IconType, OverlayPopup, onedrive_warning, open_folder_button, toggle,
+    toggle_controlled,
 };
 use crate::hooks::{
     Actions, DiscardLeftoversKeys, mutation_error, mutation_is_running, try_leftovers,
@@ -29,6 +30,7 @@ impl Component for SettingsLauncher {
         let settings = use_settings_snapshot().settings;
         let defaults = LauncherSettings::default();
         let dispatch = use_dispatch();
+        let ads_dispatch = dispatch.clone();
 
         let discord_rpc = use_state({
             let v = settings.discord_enabled;
@@ -119,6 +121,15 @@ impl Component for SettingsLauncher {
             .small()
             .on_press(|_| crate::ads::open_privacy_choices())
             .text(t("oneclient.settings.launcher.privacy_choices.open"));
+        let accepted_ads = settings.accepted_ads;
+        let ads_toggle = toggle_controlled(
+            accepted_ads,
+            (move |()| {
+                ads_dispatch.edit_settings(|next| next.accepted_ads = !accepted_ads);
+            })
+            .into(),
+        )
+        .disabled(settings.accepted_tos_version == 0);
 
         settings_page()
             .child(section_header(t(
@@ -156,6 +167,14 @@ impl Component for SettingsLauncher {
                 consent_summary,
                 review_terms,
             ))
+            .maybe_child(cfg!(windows).then(|| {
+                settings_row(
+                    IconType::Eye,
+                    t("oneclient.settings.launcher.ads.title"),
+                    t("oneclient.settings.launcher.ads.description"),
+                    ads_toggle,
+                )
+            }))
             .maybe_child(cfg!(windows).then(|| {
                 settings_row(
                     IconType::Eye,
@@ -235,7 +254,11 @@ fn launch_behaviour_field(mut selected: State<LaunchBehaviour>) -> impl IntoElem
 fn close_behaviour_field(mut background: State<bool>) -> impl IntoElement {
     let exit = t("oneclient.settings.launcher.close_behaviour.exit");
     let to_background = t("oneclient.settings.launcher.close_behaviour.background");
-    let current = if *background.read() { to_background } else { exit };
+    let current = if *background.read() {
+        to_background
+    } else {
+        exit
+    };
 
     Dropdown::new(current, vec![exit.to_string(), to_background.to_string()])
         .width(Size::px(220.))
@@ -605,6 +628,18 @@ inventory::submit! {
         title: "oneclient.settings.launcher.terms.title",
         description: "oneclient.layout.search.launcher.terms.description",
         keywords: &["terms", "privacy", "tos", "policy", "consent"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+#[cfg(windows)]
+inventory::submit! {
+    SearchItem {
+        id: "launcher.ads",
+        icon: IconType::Eye,
+        title: "oneclient.settings.launcher.ads.title",
+        description: "oneclient.settings.launcher.ads.description",
+        keywords: &["ads", "advertising", "consent", "privacy"],
         route: Route::SettingsLauncher {},
     }
 }

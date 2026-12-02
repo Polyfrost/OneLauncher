@@ -15,7 +15,9 @@ use crate::platform::open_url;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::view::onboarding::{onboarding_illustration, onboarding_page, step_heading};
+use crate::view::onboarding::{
+    asks_ad_consent, onboarding_illustration, onboarding_page, step_heading,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum LegalTab {
@@ -43,6 +45,8 @@ impl Component for OnboardingTerms {
         let returning = settings.seen_onboarding;
         let next = if returning {
             Route::Home {}
+        } else if asks_ad_consent() {
+            Route::OnboardingAds {}
         } else if has_migration_data(&migration_query) {
             Route::OnboardingMigration {}
         } else {
@@ -276,7 +280,7 @@ fn external_link_button(text: &'static str, url: String) -> impl IntoElement {
         .child(Icon::new(IconType::LinkExternal01).size(14.))
 }
 
-fn terms_nav(
+pub(crate) fn terms_nav(
     back: Option<Route>,
     accept_enabled: bool,
     on_accept: impl FnMut() + 'static,

@@ -703,12 +703,7 @@ fn miniature(theme: &Theme, pixel: bool, dense: bool, manage: bool) -> Element {
             rect().corner_radius(radius(8.)),
             theme,
             8. * theme.radius_scale,
-            // Solid styles stay solid over the art; only glass lets it through
-            if theme.liquid_glass {
-                palette.card.0
-            } else {
-                palette.card.0.with_a(255)
-            },
+            palette.card.0,
         )
         .horizontal()
         .width(Size::fill())
@@ -734,21 +729,8 @@ fn miniature(theme: &Theme, pixel: bool, dense: bool, manage: bool) -> Element {
         )
         .child(play_button(theme, pixel, dense));
 
-    // A soft glow of the style's own accent behind the panel: solid panels cover it and glass
-    // shows it through, which a flat page behind both could never tell apart
-    let page = palette.page.0;
-    let glow = palette
-        .accent
-        .0
-        .with_a(if theme.colors.light { 90 } else { 110 });
     rect()
-        .background(
-            LinearGradient::new()
-                .angle(120.)
-                .stop((page, 0.))
-                .stop((glow, 55.))
-                .stop((page, 100.)),
-        )
+        .background(palette.page.0)
         .width(Size::fill())
         .height(Size::px(if dense {
             // The taller header must not squeeze the panel around Play

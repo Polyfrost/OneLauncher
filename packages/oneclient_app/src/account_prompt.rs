@@ -44,7 +44,7 @@ pub async fn choose_before_launch(
     let account = match actions.events().ask(prompt).await {
         Ok(Some(chosen)) => match chosen.value {
             AccountAnswer::Switch => last.clone(),
-            AccountAnswer::Keep => current,
+            AccountAnswer::Keep => return Ok(Some(current)),
         },
         Ok(None) => return Ok(None),
         Err(err) => {

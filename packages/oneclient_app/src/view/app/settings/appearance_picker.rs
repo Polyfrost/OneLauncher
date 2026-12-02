@@ -8,7 +8,7 @@ use freya::prelude::*;
 
 use super::appearance::{KEBAB_SIZE, ThemeFileMenu};
 use crate::AppAssets;
-use crate::components::{Icon, IconType, open_menu_at};
+use crate::components::{ART_PREVIEW_EDGE, DynamicArt, Icon, IconType, open_menu_at};
 use crate::hooks::{Actions, use_dispatch};
 use crate::i18n::t;
 use crate::theme::{
@@ -274,7 +274,8 @@ pub(crate) fn style_picker(
     let columns = if manage {
         style_columns(*width.read(), gap)
     } else {
-        style_count.clamp(1, 2)
+        // All side by side, so none is left alone on a row of its own
+        style_count.clamp(1, 3)
     };
     let rows = std::iter::from_fn(move || {
         let row: Vec<Element> = tiles.by_ref().take(columns).collect();
@@ -702,7 +703,12 @@ fn miniature(theme: &Theme, pixel: bool, dense: bool, manage: bool) -> Element {
             rect().corner_radius(radius(8.)),
             theme,
             8. * theme.radius_scale,
-            palette.card.0,
+            // Solid styles stay solid over the art; only glass lets it through
+            if theme.liquid_glass {
+                palette.card.0
+            } else {
+                palette.card.0.with_a(255)
+            },
         )
         .horizontal()
         .width(Size::fill())
@@ -728,20 +734,40 @@ fn miniature(theme: &Theme, pixel: bool, dense: bool, manage: bool) -> Element {
         )
         .child(play_button(theme, pixel, dense));
 
+    // Home's own artwork under every style, as in the launcher: solid panels cover it and
+    // glass shows it through, which a flat page behind both could never tell apart
+    let height = if dense {
+        // The taller header must not squeeze the panel around Play
+        PREVIEW_HEIGHT_DENSE + if manage { 6. } else { 0. }
+    } else {
+        PREVIEW_HEIGHT
+    };
+    // Laid over the art, which stays in the flow: placed layers paint above it in order
+    let over = || {
+        rect()
+            .position(Position::new_absolute())
+            .width(Size::fill())
+            .height(Size::px(height))
+    };
+
     rect()
         .background(palette.page.0)
         .width(Size::fill())
-        .height(Size::px(if dense {
-            // The taller header must not squeeze the panel around Play
-            PREVIEW_HEIGHT_DENSE + if manage { 6. } else { 0. }
-        } else {
-            PREVIEW_HEIGHT
-        }))
+        .height(Size::px(height))
+        .overflow(Overflow::Clip)
+        .child(DynamicArt::fallback().max_edge(ART_PREVIEW_EDGE))
+        // Quiets the art enough that the header and panel still read over it
         .child(
-            rect()
+            over().background(
+                palette
+                    .page
+                    .0
+                    .with_a(if theme.colors.light { 200 } else { 185 }),
+            ),
+        )
+        .child(
+            over()
                 .vertical()
-                .width(Size::fill())
-                .height(Size::fill())
                 .content(Content::Flex)
                 .padding(preview_padding(dense))
                 .spacing(if dense { 6. } else { 8. })

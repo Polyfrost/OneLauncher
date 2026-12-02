@@ -23,12 +23,25 @@
       const href = link.getAttribute("href").trim();
       if (href === "") {
         e.preventDefault();
+        // Top frame only: that is where the CMP draws; a creative's own handlers still run.
+        if (top) e.stopPropagation();
+        return;
+      }
+      let url;
+      try {
+        url = new URL(href, document.baseURI).href;
+      } catch {
+        e.preventDefault();
+        return;
+      }
+      // A link to this same document (href="#" plus an onclick is common in creatives) is not an
+      // open: reporting it would spend the click on the frame's own URL before window.open runs.
+      if (url.split("#")[0] === location.href.split("#")[0]) {
+        if (!url.includes("#")) e.preventDefault();
         return;
       }
       e.preventDefault();
-      try {
-        report({ type: "open", url: new URL(href, document.baseURI).href });
-      } catch {}
+      report({ type: "open", url });
     },
     true
   );

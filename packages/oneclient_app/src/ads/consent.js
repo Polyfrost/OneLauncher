@@ -26,7 +26,14 @@
   let gppVisible = false;
   let tcfVisible = false;
   let tcf = false;
+  let finished = false;
   let watching = null;
+  const CONTAINER = ".qc-cmp2-container, #qc-cmp2-container";
+  const clearStale = () => {
+    try {
+      localStorage.removeItem("displayConsentUi");
+    } catch {}
+  };
   const stopWatching = () => {
     if (!watching) return;
     watching.observer.disconnect();
@@ -36,14 +43,22 @@
   const regulation = () => (gpp ? "gpp" : tcf ? "tcf" : "none");
   const done = () => {
     stopWatching();
+    finished = true;
+    // The CMP leaves both of these behind; either one breaks the next session or the next open.
+    clearStale();
+    document.querySelectorAll(CONTAINER).forEach((n) => n.remove());
     send("done", regulation());
   };
   const present = () => {
     if (watching) return;
     const until = Date.now() + 5000;
     const check = () => {
-      if (Date.now() > until) return stopWatching();
-      if (!document.querySelector(".qc-cmp2-container")) return;
+      if (Date.now() > until) {
+        stopWatching();
+        // Before the first choice this restarts the flow; afterwards it only tells the user.
+        return send(finished ? "unavailable" : "failed", regulation());
+      }
+      if (!document.querySelector(CONTAINER)) return;
       stopWatching();
       send("show", regulation());
     };
@@ -108,10 +123,10 @@
     value: async () => {
       const [t, g] = await Promise.all([tcfPing(), gppPing()]);
       if ((t && t.displayStatus === "visible") || (g && g.cmpDisplayStatus === "visible")) return present();
-      document.querySelectorAll(".qc-cmp2-container").forEach((n) => n.remove());
+      document.querySelectorAll(CONTAINER).forEach((n) => n.remove());
       if (gpp && typeof window.__uspapi === "function") window.__uspapi("displayUspUi", 1, () => {});
       else if (tcf) {
-        localStorage.removeItem("displayConsentUi");
+        clearStale();
         window.__tcfapi("displayConsentUi", 2, () => {});
       } else return send("unavailable", regulation());
       present();

@@ -3614,9 +3614,16 @@ async fn deleting_a_bundled_mod_removes_its_file_and_restoring_reinstalls_it() {
     let game_dir =
         oneclient_common::paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated())
             .unwrap();
-    oneclient_core::game::materialize_content(&state.services, &cluster, &game_dir, false, false)
-        .await
-        .unwrap();
+    oneclient_core::game::materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &game_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     let name = artifact_dao::get_cluster_artifact(&state.services.db, cluster_id, &sha1)
         .await
         .unwrap()
@@ -3630,9 +3637,16 @@ async fn deleting_a_bundled_mod_removes_its_file_and_restoring_reinstalls_it() {
         .unwrap();
     assert!(!linked(&state, cluster_id, &sha1).await);
     // The shared folder is last claimed by this cluster so the jar goes at the next launch
-    oneclient_core::game::materialize_content(&state.services, &cluster, &game_dir, false, false)
-        .await
-        .unwrap();
+    oneclient_core::game::materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &game_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(!jar.exists(), "{} left behind", jar.display());
     install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
         .await

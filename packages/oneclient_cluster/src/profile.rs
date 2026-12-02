@@ -58,7 +58,7 @@ impl GameSettingsProfile {
             java_path: None,
             resolution: None,
             force_fullscreen: Some(false),
-            mem_max: Some(oneclient_common::default_mem_max()),
+            mem_max: None,
             launch_args: None,
             game_args: None,
             launch_env: None,

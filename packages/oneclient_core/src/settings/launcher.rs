@@ -49,7 +49,9 @@ pub struct ViewState {
     pub filters: BTreeMap<String, String>,
 }
 
-pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+pub const CURRENT_SETTINGS_VERSION: u32 = 3;
+
+const LEGACY_DEFAULT_MEM_MAX: u32 = 4096;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -114,7 +116,17 @@ impl LauncherSettings {
             // dedicated clusters plus one shared cluster may now run together
             self.allow_parallel_running_clusters = true;
         }
+        if self.settings_version < 3 {
+            self.forget_stored_default_memory(oneclient_common::default_mem_max());
+        }
         self.settings_version = CURRENT_SETTINGS_VERSION;
+    }
+
+    fn forget_stored_default_memory(&mut self, default_mb: u32) {
+        let mem_max = &mut self.global_game_settings.mem_max;
+        if matches!(*mem_max, Some(mb) if mb == LEGACY_DEFAULT_MEM_MAX || mb == default_mb) {
+            *mem_max = None;
+        }
     }
 }
 
@@ -161,5 +173,48 @@ impl Default for LauncherSettings {
             data_dir: None,
             previous_data_dir: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn migrated(mem_max: Option<u32>, default_mb: u32) -> Option<u32> {
+        let mut settings = LauncherSettings::default();
+        settings.global_game_settings.mem_max = mem_max;
+        settings.forget_stored_default_memory(default_mb);
+        settings.global_game_settings.mem_max
+    }
+
+    #[test]
+    fn a_stored_default_heap_follows_the_machine_again() {
+        assert_eq!(migrated(Some(4096), 3072), None);
+        assert_eq!(migrated(Some(4096), 2048), None);
+        assert_eq!(migrated(Some(4096), 4096), None);
+        assert_eq!(migrated(Some(3072), 3072), None);
+    }
+
+    #[test]
+    fn a_chosen_heap_is_kept() {
+        assert_eq!(migrated(Some(6144), 3072), Some(6144));
+        assert_eq!(migrated(Some(2048), 3072), Some(2048));
+        assert_eq!(migrated(None, 3072), None);
+    }
+
+    #[test]
+    fn the_migration_runs_once() {
+        let mut settings = LauncherSettings::default();
+        settings.global_game_settings.mem_max = Some(4096);
+        settings.migrate();
+        assert_eq!(settings.global_game_settings.mem_max, Some(4096));
+    }
+
+    #[test]
+    fn a_new_global_profile_leaves_the_heap_to_the_machine() {
+        assert_eq!(
+            LauncherSettings::default().global_game_settings.mem_max,
+            None
+        );
     }
 }

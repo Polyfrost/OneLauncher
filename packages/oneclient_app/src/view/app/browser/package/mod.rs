@@ -366,7 +366,7 @@ impl Component for BrowserPackage {
                 .as_ref()
                 .and_then(|c| cluster_version(latest_source, c))
         } else {
-            preferred_version(latest_source, content_type)
+            preferred_version(latest_source, content_type, installed.as_ref())
         }
         .cloned();
         let loaders = if is_modpack && !add_to_cluster && loader.is_none() {

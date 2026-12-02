@@ -14,20 +14,26 @@ use modpack_prompt::{
 use world_prompt::WorldInstallPrompt;
 
 /// Projects shipping both a mod and a data pack tag the mod files with a loader
-fn preferred_version(
-    versions: &[oneclient_content::packages::types::VersionSummary],
+fn preferred_version<'a>(
+    versions: &'a [oneclient_content::packages::types::VersionSummary],
     content_type: oneclient_content::packages::ContentType,
-) -> Option<&oneclient_content::packages::types::VersionSummary> {
+    installed: Option<&Installed>,
+) -> Option<&'a oneclient_content::packages::types::VersionSummary> {
     let loaderless = content_type == oneclient_content::packages::ContentType::DataPack
         && versions.iter().any(|v| v.loaders.is_empty());
-    let pool = || {
-        versions
-            .iter()
-            .filter(move |v| !loaderless || v.loaders.is_empty())
-    };
-    pool()
+    let pool = versions
+        .iter()
+        .filter(move |v| !loaderless || v.loaders.is_empty());
+    let prerelease_installed = pool.clone().any(|v| {
+        !matches!(v.release_type, ReleaseType::Release)
+            && installed.is_some_and(|i| i.is_version(&v.version_id))
+    });
+    if prerelease_installed {
+        return pool.clone().next();
+    }
+    pool.clone()
         .find(|v| matches!(v.release_type, ReleaseType::Release))
-        .or_else(|| pool().next())
+        .or_else(|| pool.clone().next())
 }
 pub use package::BrowserPackage;
 
@@ -656,7 +662,7 @@ mod tests {
             blocked: false,
         };
         let pick = |versions: &[VersionSummary], content_type| {
-            preferred_version(versions, content_type).map(|v| v.version_id.clone())
+            preferred_version(versions, content_type, None).map(|v| v.version_id.clone())
         };
         let fabric = || vec![GameLoader::Fabric];
 
@@ -680,6 +686,29 @@ mod tests {
             pick(&datapack, ContentType::DataPack),
             Some("pack-beta".into())
         );
+
+        let installed = Installed {
+            source: InstallSource::Manual,
+            bundled_version: None,
+            versions: vec![InstalledVersion {
+                version_id: "0.9.4-beta.1".to_string(),
+                display_version: None,
+                hash: None,
+                enabled: true,
+                source: InstallSource::Manual,
+                bundle: None,
+            }],
+        };
+        let kept = preferred_version(&sodium, ContentType::Mod, Some(&installed));
+        assert_eq!(kept.map(|v| v.version_id.as_str()), Some("0.9.4-beta.1"));
+
+        let newer_beta = [
+            version("0.9.4-beta.3", ReleaseType::Beta, fabric()),
+            version("0.9.4-beta.1", ReleaseType::Beta, fabric()),
+            version("0.9.2", ReleaseType::Release, fabric()),
+        ];
+        let offered = preferred_version(&newer_beta, ContentType::Mod, Some(&installed));
+        assert_eq!(offered.map(|v| v.version_id.as_str()), Some("0.9.4-beta.3"));
     }
 
     #[test]

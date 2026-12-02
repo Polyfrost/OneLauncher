@@ -859,16 +859,13 @@ struct SharedPacksRow {
 impl Component for SharedPacksRow {
     fn render(&self) -> impl IntoElement {
         let cluster_id = self.cluster_id;
+        let enabled = self.enabled;
         let mutation = use_cluster_mutation();
-        let initial = self.enabled;
-        let mut enabled = use_state(move || initial);
 
         let on_toggle: EventHandler<()> = (move |()| {
-            let next = !*enabled.peek();
-            enabled.set(next);
             mutation.mutate(ClusterAction::SetSharedPacks {
                 cluster_id,
-                enabled: next,
+                enabled: !enabled,
             });
         })
         .into();
@@ -877,7 +874,7 @@ impl Component for SharedPacksRow {
             IconType::PaintPour,
             t("oneclient.cluster.settings.shared_packs.title"),
             t("oneclient.cluster.settings.shared_packs.description"),
-            toggle_controlled(*enabled.read(), on_toggle),
+            toggle_controlled(enabled, on_toggle),
         )
     }
 }

@@ -428,6 +428,7 @@ async fn desired_global(
 
 struct SharedPacks {
     wanted: Vec<Desired>,
+    unrestored: HashSet<String>,
     linked_paths: HashSet<String>,
     linked_hashes: HashSet<String>,
 }
@@ -439,6 +440,7 @@ async fn shared_packs_wanted(
     if !cluster.uses_shared_packs() {
         return Some(SharedPacks {
             wanted: Vec::new(),
+            unrestored: HashSet::new(),
             linked_paths: HashSet::new(),
             linked_hashes: HashSet::new(),
         });
@@ -451,7 +453,8 @@ async fn shared_packs_wanted(
             return None;
         }
     };
-    let wanted = match desired_global(services, cluster, &mut Vec::new()).await {
+    let mut unrestored = Vec::new();
+    let wanted = match desired_global(services, cluster, &mut unrestored).await {
         Ok(desired) => desired,
         Err(err) => {
             tracing::warn!(error = %err, "cannot list the shared packs; leaving them as they are");
@@ -462,6 +465,7 @@ async fn shared_packs_wanted(
     let own = linked.iter().filter(|link| link.content_type.is_global());
     Some(SharedPacks {
         wanted,
+        unrestored: unrestored.iter().map(Unrestored::relative_path).collect(),
         linked_paths: own
             .clone()
             .map(|link| {
@@ -480,22 +484,28 @@ async fn link_shared_packs(
 ) {
     let SharedPacks {
         wanted,
+        unrestored,
         mut linked_paths,
         mut linked_hashes,
     } = shared_packs;
-    linked_paths.extend(own.iter().map(|entry| entry.path.clone()));
+    let placed: HashSet<String> = own.iter().map(|entry| entry.path.clone()).collect();
+    linked_paths.extend(placed.iter().cloned());
     linked_hashes.extend(own.iter().map(|entry| polyio::normalize_hash(&entry.hash)));
     let wanted: Vec<Desired> = wanted
         .into_iter()
         .filter(|item| !linked_hashes.contains(&polyio::normalize_hash(&item.hash)))
         .collect();
-    let Ok(store) = paths::packages_cache_dir() else {
-        return;
-    };
 
     let previous = manifest::load(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await;
-    let entries =
-        place_shared_packs(game_dir, &wanted, previous.as_ref(), &linked_paths, &store).await;
+    let entries = place_shared_packs(
+        game_dir,
+        &wanted,
+        previous.as_ref(),
+        &linked_paths,
+        &placed,
+        &unrestored,
+    )
+    .await;
     if entries.is_empty() {
         manifest::clear(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await;
     } else {
@@ -512,13 +522,12 @@ async fn place_shared_packs(
     game_dir: &Path,
     wanted: &[Desired],
     previous: Option<&MaterializedManifest>,
-    own_paths: &HashSet<String>,
-    store: &Path,
+    taken: &HashSet<String>,
+    placed: &HashSet<String>,
+    unrestored: &HashSet<String>,
 ) -> Vec<ManifestEntry> {
-    let placed_before = |path: &str| {
-        previous.and_then(|previous| previous.entries.iter().find(|entry| entry.path == path))
-    };
-    let mut seen = own_paths.clone();
+    let previous_entries = previous.into_iter().flat_map(|previous| &previous.entries);
+    let mut seen = taken.clone();
     let mut entries = Vec::new();
 
     for item in wanted {
@@ -528,71 +537,85 @@ async fn place_shared_packs(
         }
 
         let dest = game_dir.join(&path);
-        let free = polyio::symlink_metadata(&dest).await.is_err()
-            || match placed_before(&path) {
-                Some(entry) => is_shared_link(&dest, &entry.hash, Some(&item.src), store).await,
-                None => false,
-            };
-        if !free {
+        let ours = match previous_entries.clone().find(|entry| entry.path == path) {
+            Some(entry) if is_shared_copy(&dest, &entry.hash).await => Some(&entry.hash),
+            _ => None,
+        };
+        if ours.is_none() && polyio::symlink_metadata(&dest).await.is_ok() {
             continue;
         }
 
-        match link_or_copy(&item.src, &dest).await {
+        let current = ours
+            .is_some_and(|hash| polyio::normalize_hash(hash) == polyio::normalize_hash(&item.hash));
+        if current {
+            entries.push(ManifestEntry {
+                path,
+                hash: item.hash.clone(),
+            });
+            continue;
+        }
+
+        match materialize_file(&item.src, &dest, true).await {
             Ok(()) => entries.push(ManifestEntry {
                 path,
                 hash: item.hash.clone(),
             }),
-            Err(err) => tracing::warn!(
-                file = %item.file_name,
-                error = %err,
-                "failed to link a shared pack into the instance"
-            ),
+            Err(err) => {
+                tracing::warn!(
+                    file = %item.file_name,
+                    error = %err,
+                    "failed to copy a shared pack into the instance"
+                );
+                if let Some(hash) = ours {
+                    entries.push(ManifestEntry {
+                        path,
+                        hash: hash.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    for entry in previous_entries.clone() {
+        if unrestored.contains(&entry.path)
+            && !seen.contains(&entry.path)
+            && is_shared_copy(&game_dir.join(&entry.path), &entry.hash).await
+        {
+            entries.push(entry.clone());
         }
     }
 
     let kept: HashSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
-    let stale = previous
-        .into_iter()
-        .flat_map(|previous| &previous.entries)
-        .filter(|entry| !kept.contains(entry.path.as_str()) && !own_paths.contains(&entry.path));
+    let stale: Vec<&ManifestEntry> = previous_entries
+        .filter(|entry| !kept.contains(entry.path.as_str()) && !placed.contains(&entry.path))
+        .collect();
     for entry in stale {
-        unlink_shared_pack(game_dir, entry, store).await;
+        if !unlink_shared_pack(game_dir, entry).await {
+            entries.push(entry.clone());
+        }
     }
 
     entries
 }
 
-async fn unlink_shared_pack(game_dir: &Path, entry: &ManifestEntry, store: &Path) {
+async fn unlink_shared_pack(game_dir: &Path, entry: &ManifestEntry) -> bool {
     let path = game_dir.join(&entry.path);
-    if !is_shared_link(&path, &entry.hash, None, store).await {
-        return;
+    if !is_shared_copy(&path, &entry.hash).await {
+        return true;
     }
     if let Err(err) = remove_entry(&path).await {
-        tracing::warn!(file = %entry.path, error = %err, "failed to clear a shared pack link");
+        tracing::warn!(file = %entry.path, error = %err, "failed to clear a shared pack copy");
+        return false;
     }
+    true
 }
 
-async fn is_shared_link(path: &Path, hash: &str, src: Option<&Path>, store: &Path) -> bool {
-    let Ok(meta) = polyio::symlink_metadata(path).await else {
-        return false;
-    };
-    if meta.file_type().is_symlink() {
-        let Ok(target) = polyio::read_link(path).await else {
-            return false;
-        };
-        return target.starts_with(store)
-            || polyio::canonicalize(store).is_ok_and(|store| target.starts_with(store));
-    }
-    if !meta.is_file() {
-        return false;
-    }
-    if let Some(src) = src
-        && matches!(
-            (polyio::file_id(path).await, polyio::file_id(src).await),
-            (Ok(placed), Ok(cached)) if placed == cached
-        )
+async fn is_shared_copy(path: &Path, hash: &str) -> bool {
+    if !polyio::symlink_metadata(path)
+        .await
+        .is_ok_and(|meta| meta.is_file())
     {
-        return true;
+        return false;
     }
     polyio::sha1_file(path)
         .await
@@ -604,13 +627,22 @@ pub(crate) async fn unlink_shared_packs(game_dir: &Path) {
     else {
         return;
     };
-    let Ok(store) = paths::packages_cache_dir() else {
-        return;
-    };
+    let mut left = Vec::new();
     for entry in &previous.entries {
-        unlink_shared_pack(game_dir, entry, &store).await;
+        if !unlink_shared_pack(game_dir, entry).await {
+            left.push(entry.clone());
+        }
     }
-    manifest::clear(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await;
+    if left.is_empty() {
+        manifest::clear(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await;
+    } else {
+        manifest::save(
+            game_dir,
+            manifest::SHARED_PACKS_MANIFEST_NAME,
+            &MaterializedManifest::new(previous.cluster_id, left),
+        )
+        .await;
+    }
 }
 
 fn without_global_entries(mut manifest: MaterializedManifest) -> MaterializedManifest {
@@ -3475,12 +3507,22 @@ mod tests {
             .unwrap();
         let own_paths = HashSet::from(["resourcepacks/own.zip".to_owned()]);
 
-        let entries = place_shared_packs(&game_dir, &wanted, None, &own_paths, &cache).await;
+        let none = HashSet::new();
+        let entries =
+            place_shared_packs(&game_dir, &wanted, None, &own_paths, &own_paths, &none).await;
         let placed: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
         assert_eq!(placed, ["resourcepacks/shared.zip"]);
         assert_eq!(
             polyio::read(packs.join("shared.zip")).await.unwrap(),
             b"shared.zip"
+        );
+        assert!(
+            !polyio::symlink_metadata(packs.join("shared.zip"))
+                .await
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "an edit in the instance never reaches the cache"
         );
         assert_eq!(
             polyio::read(packs.join("clash.zip")).await.unwrap(),
@@ -3489,11 +3531,57 @@ mod tests {
         assert!(!packs.join("own.zip").exists());
 
         let previous = MaterializedManifest::new(1, entries);
-        let again =
-            place_shared_packs(&game_dir, &wanted, Some(&previous), &own_paths, &cache).await;
-        assert_eq!(again.len(), 1, "its own link is refreshed in place");
+        let again = place_shared_packs(
+            &game_dir,
+            &wanted,
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &none,
+        )
+        .await;
+        assert_eq!(again.len(), 1, "its own copy is kept in place");
 
-        let gone = place_shared_packs(&game_dir, &[], Some(&previous), &own_paths, &cache).await;
+        let unrestored = HashSet::from(["resourcepacks/shared.zip".to_owned()]);
+        let held = place_shared_packs(
+            &game_dir,
+            &[],
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &unrestored,
+        )
+        .await;
+        assert_eq!(held.len(), 1, "a pack the cache cannot restore stays");
+        assert!(packs.join("shared.zip").exists());
+
+        let disabled_twin = place_shared_packs(
+            &game_dir,
+            &[],
+            Some(&previous),
+            &HashSet::from(["resourcepacks/shared.zip".to_owned()]),
+            &none,
+            &none,
+        )
+        .await;
+        assert!(disabled_twin.is_empty());
+        assert!(
+            !packs.join("shared.zip").exists(),
+            "an unplaced instance pack of the same name does not keep the stale copy"
+        );
+        let entries =
+            place_shared_packs(&game_dir, &wanted, None, &own_paths, &own_paths, &none).await;
+        let previous = MaterializedManifest::new(1, entries);
+
+        let gone = place_shared_packs(
+            &game_dir,
+            &[],
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &none,
+        )
+        .await;
         assert!(gone.is_empty());
         assert!(
             polyio::symlink_metadata(packs.join("shared.zip"))
@@ -3504,10 +3592,25 @@ mod tests {
         polyio::write(packs.join("shared.zip"), b"replaced".as_slice())
             .await
             .unwrap();
-        let kept =
-            place_shared_packs(&game_dir, &wanted, Some(&previous), &own_paths, &cache).await;
+        let kept = place_shared_packs(
+            &game_dir,
+            &wanted,
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &none,
+        )
+        .await;
         assert!(kept.is_empty());
-        place_shared_packs(&game_dir, &[], Some(&previous), &own_paths, &cache).await;
+        place_shared_packs(
+            &game_dir,
+            &[],
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &none,
+        )
+        .await;
         assert_eq!(
             polyio::read(packs.join("shared.zip")).await.unwrap(),
             b"replaced",
@@ -3522,12 +3625,20 @@ mod tests {
         polyio::symlink_file(&elsewhere, packs.join("shared.zip"))
             .await
             .unwrap();
-        place_shared_packs(&game_dir, &[], Some(&previous), &own_paths, &cache).await;
+        place_shared_packs(
+            &game_dir,
+            &[],
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &none,
+        )
+        .await;
         assert!(
             polyio::symlink_metadata(packs.join("shared.zip"))
                 .await
                 .is_ok(),
-            "a link the user made to somewhere outside the store is theirs"
+            "a link the user made is theirs"
         );
 
         std::fs::remove_dir_all(root.path()).ok();

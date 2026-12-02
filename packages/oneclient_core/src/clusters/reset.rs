@@ -224,6 +224,7 @@ async fn move_cluster_files(cluster: &Cluster, report: &mut ResetReport) -> Laun
 
     {
         let _manifest = manifest::lock().await;
+        crate::game::unlink_shared_packs(&cluster_dir).await;
         manifest::clear(&cluster_dir, manifest::MANIFEST_NAME).await;
         if manifest::mods_live_in_cluster(&cluster_dir).await {
             manifest::save(

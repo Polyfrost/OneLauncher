@@ -191,6 +191,18 @@ impl Component for ClusterSettings {
             Vec::new()
         };
 
+        let shared_packs_row: Vec<Element> = if cluster.is_isolated() {
+            vec![
+                SharedPacksRow {
+                    cluster_id,
+                    enabled: cluster.uses_shared_packs(),
+                }
+                .into_element(),
+            ]
+        } else {
+            Vec::new()
+        };
+
         let sync_row: Vec<Element> = if cluster.is_isolated() {
             Vec::new()
         } else {
@@ -271,6 +283,7 @@ impl Component for ClusterSettings {
                         }
                         .into_element(),
                     ))
+                    .append_children(shared_packs_row)
                     .append_children(take_bundles_row)
                     .append_children(copy_mod_files_row)
                     .append_children(migrate_row)
@@ -834,6 +847,38 @@ impl Component for ResetInstanceRow {
                 )
                 .into_element()
             }))
+    }
+}
+
+#[derive(PartialEq)]
+struct SharedPacksRow {
+    cluster_id: i64,
+    enabled: bool,
+}
+
+impl Component for SharedPacksRow {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let mutation = use_cluster_mutation();
+        let initial = self.enabled;
+        let mut enabled = use_state(move || initial);
+
+        let on_toggle: EventHandler<()> = (move |()| {
+            let next = !*enabled.peek();
+            enabled.set(next);
+            mutation.mutate(ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled: next,
+            });
+        })
+        .into();
+
+        settings_row(
+            IconType::PaintPour,
+            t("oneclient.cluster.settings.shared_packs.title"),
+            t("oneclient.cluster.settings.shared_packs.description"),
+            toggle_controlled(*enabled.read(), on_toggle),
+        )
     }
 }
 

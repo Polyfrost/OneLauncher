@@ -5,10 +5,10 @@ use oneclient_common::paths;
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::store::manifest;
 use oneclient_core::clusters::{
-    CreateClusterOptions, ExportMode, ModpackSource, create_modpack_instance, export_cluster,
-    install_modpack_instance, prepare_modpack,
+    ClusterKind, CreateClusterOptions, ExportMode, ModpackSource, create_modpack_instance,
+    export_cluster, install_modpack_instance, prepare_modpack,
 };
-use oneclient_core::game::materialize_content;
+use oneclient_core::game::{list_folder_packs, materialize_content};
 use tokio::sync::Mutex;
 
 static SHARED_DIR: Mutex<()> = Mutex::const_new(());
@@ -523,4 +523,120 @@ async fn a_dropped_copy_of_a_switched_off_pack_is_left_alone() {
         "the copy stays a plain file the launcher does not manage"
     );
     std::fs::remove_file(packs.join("dropped (2).zip")).unwrap();
+}
+
+#[tokio::test]
+async fn custom_instances_can_use_the_shared_packs() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+    let own_links = |cluster_id: i64| {
+        let ctx = ctx.clone();
+        async move {
+            let mut names: Vec<String> = PackageStore::list_linked_artifacts(cluster_id, &ctx)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|link| link.content_type == ContentType::ResourcePack)
+                .map(|link| link.cluster_file_name)
+                .collect();
+            names.sort();
+            names
+        }
+    };
+
+    let shared = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Shared", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    let source = shared.dir().unwrap().join("shared.zip");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, pack("shared")).unwrap();
+    PackageStore::import_local_file(&source, None, ContentType::ResourcePack, shared.id, &ctx)
+        .await
+        .unwrap();
+    std::fs::remove_file(&source).unwrap();
+    materialize_content(
+        &state.services,
+        &shared,
+        &paths::shared_minecraft_dir().unwrap(),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let custom = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Custom", "1.21.1", GameLoader::Fabric)
+                .kind(ClusterKind::Modded),
+        )
+        .await
+        .unwrap();
+    let game_dir = custom.game_dir().unwrap();
+    let packs = game_dir.join("resourcepacks");
+    std::fs::create_dir_all(&packs).unwrap();
+    std::fs::write(packs.join("mine.zip"), pack("mine")).unwrap();
+
+    materialize_content(&state.services, &custom, &game_dir, false, false)
+        .await
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(packs.join("shared.zip")).is_err(),
+        "nothing is shared until the instance opts in"
+    );
+
+    state
+        .clusters
+        .set_shared_packs(custom.id, true)
+        .await
+        .unwrap();
+    let custom = state.clusters.get(custom.id).await.unwrap();
+    assert!(custom.uses_shared_packs());
+    materialize_content(&state.services, &custom, &game_dir, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(packs.join("shared.zip")).unwrap(),
+        pack("shared")
+    );
+    assert_eq!(std::fs::read(packs.join("mine.zip")).unwrap(), pack("mine"));
+
+    oneclient_core::game::import_manual_content(&state.services, &custom, &game_dir).await;
+    assert_eq!(
+        own_links(custom.id).await,
+        vec!["mine.zip".to_owned()],
+        "the shared pack is not adopted as the instance's own"
+    );
+    let listed: Vec<String> =
+        list_folder_packs(&state.services, &custom, ContentType::ResourcePack)
+            .await
+            .into_iter()
+            .map(|pack| pack.name)
+            .collect();
+    assert!(!listed.contains(&"shared.zip".to_owned()));
+
+    state
+        .clusters
+        .set_shared_packs(custom.id, false)
+        .await
+        .unwrap();
+    let custom = state.clusters.get(custom.id).await.unwrap();
+    materialize_content(&state.services, &custom, &game_dir, false, false)
+        .await
+        .unwrap();
+    assert!(std::fs::symlink_metadata(packs.join("shared.zip")).is_err());
+    assert_eq!(std::fs::read(packs.join("mine.zip")).unwrap(), pack("mine"));
+    assert!(
+        manifest::load(&game_dir, manifest::SHARED_PACKS_MANIFEST_NAME)
+            .await
+            .is_none()
+    );
 }

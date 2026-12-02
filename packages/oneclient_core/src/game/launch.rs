@@ -625,6 +625,9 @@ async fn start(
 
     stage(LaunchStage::Running);
     state.games.set_pid(cluster_id, pid);
+    if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
+        tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
+    }
     state.discord.set_presence(Presence::Playing {
         cluster: cluster.name.clone(),
         mc_version: cluster.mc_version.clone(),

@@ -35,6 +35,9 @@ pub struct PartFinding {
     pub instances: usize,
     /// For [`Part::Other`], the names of what it holds, a few at most
     pub names: Vec<String>,
+    /// For [`Part::Other`] once measured, what takes the most room, largest
+    /// first, a few at most
+    pub largest: Vec<(String, u64)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -104,6 +107,11 @@ fn survey_blocking(
                 .as_ref()
                 .map(|sizes| part_bytes(finding.part, instances, sizes));
             measured &= finding.bytes.is_some();
+            if finding.part == Part::Other
+                && let Some(sizes) = &sizes
+            {
+                finding.largest = largest_other(instances, sizes);
+            }
         }
     }
 
@@ -264,6 +272,7 @@ fn count_part(part: Part, instances: &[ExternalInstance]) -> Option<PartFinding>
         bytes: None,
         instances: 0,
         names: Vec::new(),
+        largest: Vec::new(),
     };
 
     match part {
@@ -348,6 +357,34 @@ fn count_part(part: Part, instances: &[ExternalInstance]) -> Option<PartFinding>
     }
 
     (finding.count > 0 || !finding.counted).then_some(finding)
+}
+
+/// What "Other files" holds that takes the most room: each name once,
+/// every instance's copy of it counted, as each is copied
+fn largest_other(
+    instances: &[ExternalInstance],
+    sizes: &HashMap<PathBuf, u64>,
+) -> Vec<(String, u64)> {
+    let mut by_name: Vec<(String, u64)> = Vec::new();
+    for location in instances.iter().flat_map(|i| Part::Other.locations(i)) {
+        let Some(name) = location
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let size = sizes.get(&key(&location)).copied().unwrap_or(0);
+        match by_name
+            .iter_mut()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+        {
+            Some((_, total)) => *total = total.saturating_add(size),
+            None => by_name.push((name, size)),
+        }
+    }
+    by_name.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    by_name.truncate(NAMES_SHOWN);
+    by_name
 }
 
 /// Parts whose size is their folders' size

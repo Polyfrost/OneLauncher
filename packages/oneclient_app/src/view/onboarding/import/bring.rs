@@ -229,6 +229,57 @@ fn count_line(finding: &PartFinding, source: &SourcePlan) -> String {
     }
 }
 
+/// How many it holds and what takes the most room ("72 items · mostly
+/// journeymap, .fabric"); `None` until measured, or for any other part
+fn other_line(finding: &PartFinding) -> Option<String> {
+    if finding.part != Part::Other {
+        return None;
+    }
+    let big: Vec<&str> = finding
+        .largest
+        .iter()
+        .filter(|(_, bytes)| *bytes >= MEGABYTE)
+        .take(OTHER_NAMED)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if big.is_empty() {
+        return None;
+    }
+    let count = count_text(
+        finding.count,
+        "oneclient.onboarding.import.bring.items.one",
+        "oneclient.onboarding.import.bring.items.other",
+    );
+    Some(tf(
+        "oneclient.onboarding.import.bring.other_mostly",
+        &[&count, &big.join(", ")],
+    ))
+}
+
+/// Named on the "Other files" row itself; the rest are in its tooltip
+const OTHER_NAMED: usize = 3;
+
+/// The "Other files" tooltip: each with its size once measured
+fn other_names(finding: PartFinding) -> Vec<String> {
+    if finding.largest.is_empty() {
+        return finding.names;
+    }
+    finding
+        .largest
+        .iter()
+        .map(|(name, bytes)| {
+            if *bytes >= MEGABYTE {
+                format!("{name}  {}", size_text(*bytes))
+            } else {
+                format!(
+                    "{name}  {}",
+                    t("oneclient.onboarding.import.bring.under_mb")
+                )
+            }
+        })
+        .collect()
+}
+
 /// Every pick goes into one of OneClient's versions and nothing found that
 /// such a version takes is left on: going on would copy nothing at all
 pub(crate) fn copies_nothing_now(ctx: &ImportCtx, source: &SourcePlan) -> bool {
@@ -340,7 +391,7 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
             _ if part == Part::FarTerrain && bytes.is_some_and(|b| b > LARGE_TERRAIN_BYTES) => {
                 t("oneclient.onboarding.import.bring.large").to_string()
             }
-            Some(f) => count_line(f, source),
+            Some(f) => other_line(f).unwrap_or_else(|| count_line(f, source)),
             None => String::new(),
         };
         lines.push(
@@ -361,7 +412,7 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
                 },
                 measuring: sizes.is_none(),
                 on: source.parts.contains(part),
-                names: finding.map(|f| f.names).unwrap_or_default(),
+                names: finding.map(other_names).unwrap_or_default(),
                 source: source.id.clone(),
                 plan: ctx.plan,
             }
@@ -663,7 +714,7 @@ struct PartRow {
     share: f32,
     measuring: bool,
     on: bool,
-    /// What "Other files" holds, for its tooltip
+    /// What "Other files" holds, for its tooltip, one per line
     names: Vec<String>,
     source: String,
     plan: State<ImportPlan>,
@@ -674,7 +725,7 @@ impl Component for PartRow {
         let mut hovering = use_state(|| false);
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        let tip = (!self.names.is_empty()).then(|| self.names.join(", ").into_boxed_str());
+        let tip = (!self.names.is_empty()).then(|| self.names.join("\n").into_boxed_str());
         let tooltip = use_tooltip_anchor(tip, TooltipPlacement::Top);
         let mut plan = self.plan;
         let source = self.source.clone();
@@ -818,7 +869,26 @@ mod tests {
             bytes: Some(mb * MB),
             instances: 1,
             names: Vec::new(),
+            largest: Vec::new(),
         }
+    }
+
+    #[test]
+    fn other_files_name_what_takes_the_room() {
+        let mut other = finding(Part::Other, 72, 4000);
+        assert_eq!(other_line(&other), None, "not measured yet");
+        other.largest = vec![
+            ("journeymap".into(), 2000 * MB),
+            (".fabric".into(), 900 * MB),
+            ("logs".into(), 300 * MB),
+            ("crash-reports".into(), 200 * MB),
+            ("tiny.txt".into(), 10),
+        ];
+        let line = other_line(&other).unwrap();
+        assert!(line.contains("journeymap, .fabric, logs"), "{line}");
+        assert!(!line.contains("crash-reports"), "{line}");
+        assert_eq!(other_names(other).len(), 5);
+        assert_eq!(other_line(&finding(Part::Worlds, 3, 10)), None);
     }
 
     fn survey(findings: Vec<PartFinding>) -> ImportSurvey {

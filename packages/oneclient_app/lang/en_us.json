@@ -2219,6 +2219,7 @@
   "oneclient.onboarding.import.bring.for_new.other": "For %s new instances",
   "oneclient.onboarding.import.bring.items.one": "1 item",
   "oneclient.onboarding.import.bring.items.other": "%s items",
+  "oneclient.onboarding.import.bring.other_mostly": "%s · mostly %s",
   "oneclient.onboarding.import.bring.large": "Large · fills in again as you play",
   "oneclient.onboarding.import.bring.looking": "Looking through your instances…",
   "oneclient.onboarding.import.bring.measuring": "Measuring…",

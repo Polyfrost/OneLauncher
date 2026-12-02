@@ -944,6 +944,7 @@ async fn spare_hidden_libraries(
     services: &LauncherServices,
     bundles: &BundlesManager,
     cluster: &Cluster,
+    dir: &Path,
     removed: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
     if removed.is_empty() {
@@ -961,20 +962,22 @@ async fn spare_hidden_libraries(
         }
     };
 
-    removed
-        .into_iter()
-        .filter(|(name, hash)| {
-            let library = hidden.contains(hash);
-            if library {
-                tracing::info!(
-                    cluster_id = cluster.id,
-                    file = %name,
-                    "a hidden bundle library is gone from the mods folder; restoring it on launch"
-                );
-            }
-            !library
-        })
-        .collect()
+    let mut kept = Vec::new();
+    for (name, hash) in removed {
+        let renamed_off = polyio::try_exists(&dir.join(format!("{name}.disabled")))
+            .await
+            .unwrap_or(false);
+        if hidden.contains(&hash) && !renamed_off {
+            tracing::info!(
+                cluster_id = cluster.id,
+                file = %name,
+                "a hidden bundle library is gone from the mods folder; restoring it on launch"
+            );
+        } else {
+            kept.push((name, hash));
+        }
+    }
+    kept
 }
 
 pub(crate) async fn lock_mods_sync(cluster_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
@@ -1216,7 +1219,7 @@ async fn sync_mods_folder(
             None => Vec::new(),
         }
     };
-    let removed = spare_hidden_libraries(services, bundles, cluster, removed).await;
+    let removed = spare_hidden_libraries(services, bundles, cluster, &dir, removed).await;
     let disabled = disable_removed(services, cluster, ContentType::Mod, removed).await;
     if !disabled.is_empty() {
         changed = true;

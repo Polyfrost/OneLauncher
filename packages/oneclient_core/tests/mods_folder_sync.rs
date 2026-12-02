@@ -244,6 +244,11 @@ async fn library_cluster(
         .await
         .unwrap();
     let cluster_dir = cluster.dir().unwrap();
+    std::fs::write(
+        cluster_dir.join(oneclient_common::paths::SHARED_GROUP_MARKER),
+        name,
+    )
+    .unwrap();
     let mods = cluster_dir.join("mods");
     std::fs::create_dir_all(&mods).unwrap();
     manifest::save(
@@ -343,6 +348,27 @@ async fn a_hidden_library_missing_from_disk_comes_back_instead_of_being_switched
 }
 
 #[tokio::test]
+async fn a_hidden_library_renamed_to_disabled_by_hand_stays_off() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = library_cluster(
+        &state,
+        "Renamed Library",
+        &[("library", true, &[]), ("feature", false, &[])],
+    )
+    .await;
+    let mods = cluster.dir().unwrap().join("mods");
+
+    std::fs::rename(mods.join("library.jar"), mods.join("library.jar.disabled")).unwrap();
+    sync_cluster_mods(&state, cluster.id).await;
+
+    assert!(!linked(&state, cluster.id, "library.jar").await.enabled);
+    assert_eq!(
+        override_ids(&state, cluster.id).await,
+        vec!["library".to_string()]
+    );
+}
+
+#[tokio::test]
 async fn bundle_files_stay_on_when_the_bundle_catalog_cannot_be_read() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let cluster = library_cluster(
@@ -395,6 +421,7 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
             ("library", true, &["base"]),
             ("orphan", true, &[]),
             ("feature", false, &["library"]),
+            ("late", false, &["orphan"]),
         ],
     )
     .await;
@@ -405,7 +432,7 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
     .await
     .unwrap();
     let ctx = state.services.content();
-    for project in ["base", "library", "orphan"] {
+    for project in ["base", "library", "orphan", "late"] {
         let link = linked(&state, cluster.id, &format!("{project}.jar")).await;
         PackageStore::set_artifact_enabled_to(cluster.id, &link.hash, false, &ctx)
             .await
@@ -442,5 +469,22 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
         !linked(&state, cluster.id, "orphan.jar").await.enabled,
         "nothing enabled needs it, so the disable may have been the user's"
     );
-    assert_eq!(override_ids(&state, cluster.id).await, vec!["orphan".to_string()]);
+    assert_eq!(override_ids(&state, cluster.id).await, vec!["late", "orphan"]);
+
+    bundle_dao::clear_disabled_overrides(&state.services.db, cluster.id, "late")
+        .await
+        .unwrap();
+    let late = linked(&state, cluster.id, "late.jar").await;
+    PackageStore::set_artifact_enabled_to(cluster.id, &late.hash, true, &ctx)
+        .await
+        .unwrap();
+    oneclient_content::bundles::heal_bundle_activity(cluster.id, &archives, &ctx)
+        .await
+        .unwrap();
+
+    assert!(
+        linked(&state, cluster.id, "orphan.jar").await.enabled,
+        "a mod switched on later needs it"
+    );
+    assert!(override_ids(&state, cluster.id).await.is_empty());
 }

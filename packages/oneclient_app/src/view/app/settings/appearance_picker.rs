@@ -274,7 +274,8 @@ pub(crate) fn style_picker(
     let columns = if manage {
         style_columns(*width.read(), gap)
     } else {
-        style_count.clamp(1, 2)
+        // All side by side, so none is left alone on a row of its own
+        style_count.clamp(1, 3)
     };
     let rows = std::iter::from_fn(move || {
         let row: Vec<Element> = tiles.by_ref().take(columns).collect();

@@ -24,9 +24,13 @@ impl CredentialsStore {
     #[tracing::instrument(level = "debug")]
     pub async fn load() -> AuthResult<Self> {
         let path = paths::auth_file()?;
-        let mut store = Self::read(&path).await.unwrap_or_default();
+        let disk_modified = modified(&path);
+        let (mut store, disk_modified) = match Self::read(&path).await {
+            Some(store) => (store, disk_modified),
+            None => (Self::default(), None),
+        };
         store.disk_backed = true;
-        store.disk_modified = modified(&path);
+        store.disk_modified = disk_modified;
         Ok(store)
     }
 

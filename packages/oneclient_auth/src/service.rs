@@ -307,8 +307,18 @@ impl AuthService {
                 Ok(refreshed)
             }
             Err(MinecraftAuthError::RefreshTokenRevoked { .. }) => {
+                let mut store = self.store().await;
+                if let Some(current) = store
+                    .get_account(id)
+                    .filter(|current| {
+                        current.refresh_token != existing.refresh_token && !current.needs_sign_in()
+                    })
+                    .cloned()
+                {
+                    return Ok(current);
+                }
                 tracing::warn!(username = %existing.username, "refresh token rejected, marking account signed out");
-                self.store().await.mark_signed_out(id).await?;
+                store.mark_signed_out(id).await?;
                 Err(AuthError::SessionExpired {
                     username: existing.username,
                 })

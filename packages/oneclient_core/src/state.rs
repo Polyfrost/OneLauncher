@@ -226,8 +226,15 @@ async fn retry_bundle_sync(state: Arc<LauncherState>) {
         }
         delay = (delay * 2).min(Duration::from_secs(600));
     }
-    if let Err(err) = crate::clusters::ensure_from_bundles(&state).await {
-        tracing::error!("bundle cluster provisioning failed: {err:#}");
+    if state.games.running_ids().is_empty() {
+        if let Err(err) = crate::clusters::apply_remote_migrations(&state).await {
+            tracing::error!("cluster migrations failed: {err:#}");
+        }
+        if let Err(err) = crate::clusters::ensure_from_bundles(&state).await {
+            tracing::error!("bundle cluster provisioning failed: {err:#}");
+        }
+    } else {
+        tracing::info!("game running; skipping cluster migrations and provisioning");
     }
     state
         .services

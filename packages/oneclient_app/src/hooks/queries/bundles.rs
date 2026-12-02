@@ -46,7 +46,8 @@ impl QueryCapability for OnboardingBundlesQuery {
                         &cluster.mc_version,
                         cluster.mc_loader,
                     )
-                    .await?;
+                    .await
+                    .unwrap_or_default();
                 out.push(ClusterBundles { cluster, archives });
             }
             Ok(out)
@@ -283,7 +284,8 @@ impl QueryCapability for AvailableBundlesQuery {
         Ok(state
             .bundles
             .archives_for(&state.services.content(), &keys.mc_version, keys.loader)
-            .await?
+            .await
+            .unwrap_or_default()
             .into())
     }
 }

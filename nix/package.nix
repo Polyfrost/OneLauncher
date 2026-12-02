@@ -7,11 +7,11 @@
 
 let
   pname = "oneclient";
-  version = "2.13.1";
+  version = "2.14.0";
 
   src = fetchurl {
     url = "https://github.com/Polyfrost/OneLauncher/releases/download/oneclient-${version}/OneClient_${version}_linux_x86_64.AppImage";
-    hash = "sha256-+yAjv7U2T/CNjnhjEmqHiLBW6ifjd2XENSgBe8eGJAg=";
+    hash = "sha256-xhvYTSOFgfzFkhK7JNJJb/zSzAquceDRjwUiQmPQkdA=";
   };
 
   extracted = appimageTools.extract { inherit pname version src; };

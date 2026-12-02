@@ -18,14 +18,16 @@ fn preferred_version(
     versions: &[oneclient_content::packages::types::VersionSummary],
     content_type: oneclient_content::packages::ContentType,
 ) -> Option<&oneclient_content::packages::types::VersionSummary> {
-    if content_type == oneclient_content::packages::ContentType::DataPack {
+    let loaderless = content_type == oneclient_content::packages::ContentType::DataPack
+        && versions.iter().any(|v| v.loaders.is_empty());
+    let pool = || {
         versions
             .iter()
-            .find(|v| v.loaders.is_empty())
-            .or_else(|| versions.first())
-    } else {
-        versions.first()
-    }
+            .filter(move |v| !loaderless || v.loaders.is_empty())
+    };
+    pool()
+        .find(|v| matches!(v.release_type, ReleaseType::Release))
+        .or_else(|| pool().next())
 }
 pub use package::BrowserPackage;
 
@@ -107,6 +109,7 @@ use std::collections::HashMap;
 
 use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
+use oneclient_content::packages::types::ReleaseType;
 use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::{BundleFileKind, BundleWithUpdateStatus, LinkedArtifactInfo};
 use oneclient_db::models::OverrideType;
@@ -633,6 +636,51 @@ mod tests {
     use crate::view::onboarding::test_support::archive;
     use oneclient_content::packages::ContentType;
     use oneclient_core::{BundleFile, FileUpdateStatus};
+
+    #[test]
+    fn the_latest_install_skips_a_newer_beta_for_a_release() {
+        use oneclient_content::packages::types::VersionSummary;
+
+        let version = |id: &str, release_type, loaders: Vec<GameLoader>| VersionSummary {
+            version_id: id.to_string(),
+            project_id: String::new(),
+            name: String::new(),
+            version_number: String::new(),
+            published: Default::default(),
+            release_type,
+            game_versions: vec!["26.2".to_string()],
+            loaders,
+            downloads: 0,
+            file_size: 0,
+            dependencies: Vec::new(),
+            blocked: false,
+        };
+        let pick = |versions: &[VersionSummary], content_type| {
+            preferred_version(versions, content_type).map(|v| v.version_id.clone())
+        };
+        let fabric = || vec![GameLoader::Fabric];
+
+        let sodium = [
+            version("0.9.4-beta.1", ReleaseType::Beta, fabric()),
+            version("0.9.2", ReleaseType::Release, fabric()),
+        ];
+        assert_eq!(pick(&sodium, ContentType::Mod), Some("0.9.2".into()));
+
+        let betas = [
+            version("b2", ReleaseType::Beta, fabric()),
+            version("a1", ReleaseType::Alpha, fabric()),
+        ];
+        assert_eq!(pick(&betas, ContentType::Mod), Some("b2".into()));
+
+        let datapack = [
+            version("mod", ReleaseType::Release, fabric()),
+            version("pack-beta", ReleaseType::Beta, Vec::new()),
+        ];
+        assert_eq!(
+            pick(&datapack, ContentType::DataPack),
+            Some("pack-beta".into())
+        );
+    }
 
     #[test]
     fn a_card_asks_for_the_versions_its_button_installs() {

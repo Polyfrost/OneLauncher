@@ -7,11 +7,8 @@ use oneclient_core::{ExternalDetection, ExternalLauncher, Part};
 use super::ImportCtx;
 use super::bring::part_label;
 use super::frame::keyboard_ring;
-use super::plan::{SourcePlan, Stage};
-use super::source::{
-    GRID_GAP, PickCard, PickLogo, card_rows, folder_action, logo_tile, pick_launcher_folder,
-    supported_section,
-};
+use super::plan::{Screen, SourcePlan, Stage};
+use super::source::{GRID_GAP, PickCard, PickLogo, card_rows, logo_tile};
 use super::sources::{
     install_folder, install_folder_of, instances_text, launcher_logo, newest_of, played_ago,
     source_id, with_folder,
@@ -159,26 +156,27 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
             .into_element()
         })
         .collect();
-    // The same ways in as the first screen: point at a folder, or name the
-    // launcher first, from every one OneClient reads
-    let pick_for: EventHandler<Option<ExternalLauncher>> = {
-        let listed = ctx.sources.clone();
-        let extra = ctx.extra;
-        let starter = ctx.starter();
-        (move |wanted: Option<ExternalLauncher>| {
-            pick_launcher_folder(
-                extra,
-                listed.clone(),
-                starter.clone(),
-                Stage::Another,
-                wanted,
-            );
-        })
-        .into()
-    };
-    let pick_folder: EventHandler<()> = {
-        let pick_for = pick_for.clone();
-        EventHandler::new(move |()| pick_for.call(None))
+    // Every other launcher OneClient reads, and a folder of one, are a
+    // page of their own: the one the first screen opens
+    let mut find_plan = ctx.plan;
+    let mut direction = ctx.direction;
+    let find = PickCard {
+        logo: PickLogo::Icon(IconType::SearchMd),
+        title: t("oneclient.onboarding.import.another.find.title").to_string(),
+        meta: t("oneclient.onboarding.import.another.find.description").to_string(),
+        active: false,
+        badge: None,
+        ghost: true,
+        disabled: false,
+        on_press: EventHandler::new(move |()| {
+            direction.set(Some(1.));
+            let mut plan = find_plan.write();
+            let here = plan.screen();
+            plan.go(Screen {
+                stage: Stage::More,
+                ..here
+            });
+        }),
     };
 
     let mut body = rect()
@@ -199,6 +197,7 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
                 .children(rows)
                 .into_element()
         }));
+    let found_any = !cards.is_empty();
     if !cards.is_empty() {
         body = body
             .child(
@@ -212,13 +211,11 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
     }
     body.child(
         rect()
-            .padding(Gaps::new(10., 0., 0., 0.))
-            .child(section_header(t(
-                "oneclient.onboarding.import.another.not_listed",
-            ))),
+            .width(Size::fill())
+            .height(Size::px(if onboarding_dense() { 64. } else { 72. }))
+            .margin(Gaps::new(if found_any { 6. } else { 0. }, 0., 0., 0.))
+            .child(find.slim()),
     )
-    .child(folder_action(pick_folder, ctx.folder_error.read().clone()))
-    .maybe_child(supported_section(&ctx.sources, pick_for))
     .into_element()
 }
 

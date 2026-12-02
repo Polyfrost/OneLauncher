@@ -69,11 +69,8 @@ impl Starter {
     /// Search, an open menu and the "can't be brought over" list belong to
     /// the source they were used on
     pub(crate) fn forget_screen_state(&self) {
-        let (mut search, mut menu, mut unsupported) = (
-            self.search,
-            self.menu,
-            self.show_unsupported,
-        );
+        let (mut search, mut menu, mut unsupported) =
+            (self.search, self.menu, self.show_unsupported);
         search.set_if_modified(String::new());
         menu.set_if_modified(None);
         unsupported.set_if_modified(false);
@@ -292,6 +289,15 @@ pub(crate) fn more_page(
     starter: Starter,
 ) -> Element {
     let first = plan.read().first.clone();
+    // Opened from "Any other launchers?", which lists every launcher found
+    // itself: here only the ways to the ones that weren't, and what is
+    // picked joins the import instead of starting it over
+    let from_another = plan.read().screen().source.is_some();
+    let on = if from_another {
+        Stage::Another
+    } else {
+        Stage::More
+    };
     let lit = highlighted(sources, &plan.read());
     let on_first_page: Vec<SourceId> = shown_sources(sources, lit.as_deref())
         .into_iter()
@@ -299,7 +305,7 @@ pub(crate) fn more_page(
         .collect();
     let cards: Vec<Element> = sources
         .iter()
-        .filter(|d| !on_first_page.contains(&source_id(d)))
+        .filter(|d| !from_another && !on_first_page.contains(&source_id(d)))
         .map(|d| {
             let starter = starter.clone();
             let detection = d.clone();
@@ -308,7 +314,7 @@ pub(crate) fn more_page(
                 install_folder(d, sources),
                 first.as_deref() == Some(source_id(d).as_str()),
                 false,
-                move |()| starter.start(&detection, Stage::More),
+                move |()| starter.start(&detection, on),
             )
         })
         .collect();
@@ -316,7 +322,7 @@ pub(crate) fn more_page(
     let pick_folder: EventHandler<Option<ExternalLauncher>> = {
         let listed = sources.to_vec();
         (move |wanted: Option<ExternalLauncher>| {
-            pick_launcher_folder(extra, listed.clone(), starter.clone(), Stage::More, wanted);
+            pick_launcher_folder(extra, listed.clone(), starter.clone(), on, wanted);
         })
         .into()
     };

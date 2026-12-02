@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use oneclient_common::paths;
-use oneclient_events::EventBus;
 
 use crate::data::{AccountKind, MinecraftAccount};
 use crate::error::{AuthError, AuthResult};
@@ -23,6 +22,11 @@ impl CredentialsStore {
             return Ok(Self::default());
         }
 
+        // Older builds left the file readable by everyone
+        if let Err(err) = polyio::set_owner_only(&path) {
+            tracing::warn!("failed to restrict the auth file to its owner: {err}");
+        }
+
         match polyio::read_json(&path).await {
             Ok(store) => Ok(store),
             Err(err) => {
@@ -36,7 +40,7 @@ impl CredentialsStore {
     pub async fn save(&self) -> AuthResult<()> {
         let path = paths::auth_file()?;
 
-        polyio::write_json_atomic(&path, self).await?;
+        polyio::write_json_atomic_private(&path, self).await?;
         Ok(())
     }
 
@@ -55,11 +59,7 @@ impl CredentialsStore {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(username = %account.username))]
-    pub async fn commit_account(
-        &mut self,
-        account: MinecraftAccount,
-        events: &EventBus,
-    ) -> AuthResult<MinecraftAccount> {
+    pub async fn commit_account(&mut self, account: MinecraftAccount) -> AuthResult<MinecraftAccount> {
         self.users.insert(account.id, account.clone());
 
         if self.default_user.is_none() {
@@ -68,10 +68,6 @@ impl CredentialsStore {
 
         self.save().await?;
         tracing::debug!("committed account to credentials store");
-        events
-            .notify("Account added")
-            .body(format!("Signed in as {}", account.username))
-            .send();
         Ok(account)
     }
 

@@ -181,7 +181,7 @@ pub async fn required_java_major(
 }
 
 pub(crate) async fn cluster_version_info(
-    state: &Arc<LauncherState>,
+    state: &LauncherState,
     cluster_id: i64,
 ) -> LauncherResult<VersionInfo> {
     let cluster = state.clusters.get(cluster_id).await?;

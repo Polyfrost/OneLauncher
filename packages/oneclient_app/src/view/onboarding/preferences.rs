@@ -77,7 +77,7 @@ impl Component for OnboardingPreferences {
             ))
             .child(section(
                 t("oneclient.onboarding.preferences.style"),
-                style_picker(&settings.theme, dense, false),
+                style_picker(&settings.theme, dense, None),
             ))
             .child(section(
                 t("oneclient.onboarding.preferences.motion"),

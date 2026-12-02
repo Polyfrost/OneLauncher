@@ -1,5 +1,6 @@
 use std::process::Command;
 
+use oneclient_auth::LoginPageCopy;
 use oneclient_core::{LauncherResult, dev, logger};
 
 #[tokio::main]
@@ -7,7 +8,15 @@ async fn main() -> LauncherResult<()> {
     logger::init_debug()?;
     let state = dev::initialize().await?;
 
-    let session = state.auth.begin_microsoft_login().await?;
+    let page_copy = LoginPageCopy {
+        waiting_heading: "Waiting".into(),
+        waiting_body: "Finish signing in".into(),
+        success_heading: "Signed in".into(),
+        success_body: "Return to the terminal".into(),
+        failed_heading: "Failed".into(),
+        failed_body: "Run the example again".into(),
+    };
+    let session = state.auth.begin_microsoft_login(page_copy).await?;
 
     println!("Sign in with EITHER method:\n");
     println!("  Browser: opening {}", session.browser.auth_url);

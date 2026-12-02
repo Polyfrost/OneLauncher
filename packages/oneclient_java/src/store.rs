@@ -1,7 +1,7 @@
 //! A port rather than a concrete database handle so this crate does not depend
 //! on the launcher's schema
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use crate::data::JavaRuntime;
 
@@ -46,14 +46,14 @@ impl MemoryJavaStore {
 #[async_trait::async_trait]
 impl JavaStore for MemoryJavaStore {
     async fn upsert(&self, runtime: &JavaRuntime) -> StoreResult<JavaRuntime> {
-        let mut runtimes = self.runtimes.lock().expect("java store poisoned");
+        let mut runtimes = self.runtimes.lock().unwrap_or_else(PoisonError::into_inner);
         runtimes.retain(|existing| existing.absolute_path != runtime.absolute_path);
         runtimes.push(runtime.clone());
         Ok(runtime.clone())
     }
 
     async fn get_by_path(&self, absolute_path: &str) -> StoreResult<Option<JavaRuntime>> {
-        let runtimes = self.runtimes.lock().expect("java store poisoned");
+        let runtimes = self.runtimes.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(runtimes
             .iter()
             .find(|runtime| runtime.absolute_path == absolute_path)
@@ -61,7 +61,7 @@ impl JavaStore for MemoryJavaStore {
     }
 
     async fn latest_by_major(&self, major: u32) -> StoreResult<Option<JavaRuntime>> {
-        let runtimes = self.runtimes.lock().expect("java store poisoned");
+        let runtimes = self.runtimes.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(runtimes
             .iter()
             .filter(|runtime| runtime.major == major)
@@ -70,13 +70,13 @@ impl JavaStore for MemoryJavaStore {
     }
 
     async fn delete_by_path(&self, absolute_path: &str) -> StoreResult<()> {
-        let mut runtimes = self.runtimes.lock().expect("java store poisoned");
+        let mut runtimes = self.runtimes.lock().unwrap_or_else(PoisonError::into_inner);
         runtimes.retain(|runtime| runtime.absolute_path != absolute_path);
         Ok(())
     }
 
     async fn list(&self) -> StoreResult<Vec<JavaRuntime>> {
-        let runtimes = self.runtimes.lock().expect("java store poisoned");
+        let runtimes = self.runtimes.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = runtimes.clone();
         out.sort_by(|a, b| {
             b.major

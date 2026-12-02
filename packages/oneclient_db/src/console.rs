@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Column, Row, ValueRef};
@@ -11,7 +11,7 @@ use crate::{DbError, DbPool};
 fn intern(sql: &str) -> &'static str {
     static CACHE: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
 
-    let mut guard = CACHE.lock().unwrap();
+    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let cache = guard.get_or_insert_with(HashSet::new);
 
     if let Some(existing) = cache.get(sql) {

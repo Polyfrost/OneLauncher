@@ -388,6 +388,7 @@ impl EventPump {
             let station = self.station;
             spawn_global(async move { crate::hooks::resync_chat(station).await });
             spawn_global(async move { crate::hooks::load_self_status(station).await });
+            spawn_global(crate::hooks::wardrobe::invalidate_colors());
         }
         for toast in toasts {
             let actions = self.actions.clone();
@@ -583,6 +584,8 @@ pub async fn start_launcher(
 
     oneclient_net::status::start(state.services.requester.clone());
     crate::translations::start(state.services.requester.clone());
+    // The language may have been installed before the launcher state existed
+    crate::translations::sync_discord_strings();
     oneclient_polyplus::start(
         std::sync::Arc::clone(&state.auth),
         state.services.events.clone(),

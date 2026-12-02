@@ -7,7 +7,7 @@ use super::LogLevel;
 
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(--accessToken|--session(?:Id)?)([\s,=]+)[^\s,\[\]'"]+|(\(Session ID is )[^)\s]+|(token:)[^:\s]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"#,
+        r#"(--accessToken|--session(?:Id)?)(['"]?[\s,=]+['"]?)[^\s,\[\]'"]+|(\(Session ID is )[^)\s]+|(token:)[^:\s]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"#,
     )
     .expect("secret pattern")
 });
@@ -93,6 +93,18 @@ mod tests {
         assert_eq!(
             censor_names(redacted, &names),
             "--accessToken [censored] [censored] [censored]123 [censored]"
+        );
+    }
+
+    #[test]
+    fn quoted_tokens_are_censored() {
+        assert_eq!(
+            censor("'--accessToken' 'SYNTHETIC' --uuid '1234'"),
+            "'--accessToken' '[censored]' --uuid '1234'"
+        );
+        assert_eq!(
+            censor("\"--session\" \"SYNTHETIC\""),
+            "\"--session\" \"[censored]\""
         );
     }
 }

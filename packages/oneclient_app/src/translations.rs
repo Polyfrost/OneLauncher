@@ -10,6 +10,7 @@ use oneclient_net::RequestClient;
 use tokio::sync::{Notify, watch};
 
 use crate::i18n;
+use crate::launcher;
 
 const DISTRIBUTION_URL: &str = "https://translations.r2.polyfrost.org/oneclient/v1";
 const FILE_NAME: &str = "oneclient.json";
@@ -228,6 +229,19 @@ fn install_cached(code: Option<&str>) {
         .and_then(|bytes| parse_translations(&bytes));
     i18n::install(table);
     notify_changed();
+    sync_discord_strings();
+}
+
+pub fn sync_discord_strings() {
+    let Ok(state) = launcher::state() else {
+        return;
+    };
+    state.discord.set_strings(oneclient_core::RpcStrings {
+        idle_details: i18n::t("oneclient.discord.presence.idle_details").to_owned(),
+        playing_details: i18n::t("oneclient.discord.presence.playing_details").to_owned(),
+        idle_state: i18n::t("oneclient.discord.presence.idle_state").to_owned(),
+        website_button: i18n::t("oneclient.discord.presence.website_button").to_owned(),
+    });
 }
 
 fn valid_code(code: &str) -> bool {

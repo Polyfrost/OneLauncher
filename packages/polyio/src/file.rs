@@ -322,6 +322,18 @@ pub fn temp_sibling(path: &Path) -> PathBuf {
     }
 }
 
+/// Windows files inherit the private ACL of the user's own directory
+pub fn set_owner_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 // Time for a file to be flagged as abandoned
 const STALE_TEMP_AGE: Duration = Duration::from_secs(15 * 60);
 
@@ -416,8 +428,24 @@ pub async fn sweep_temp_files(dir: impl AsRef<Path>) -> PolyIOResult<u64> {
     fields(path = %path.as_ref().display())
 )]
 pub async fn write_atomic(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> PolyIOResult<()> {
-    let path = path.as_ref();
+    write_atomic_inner(path.as_ref(), data.as_ref(), false).await
+}
 
+/// The scratch file is owner only before it holds any bytes
+#[tracing::instrument(
+    level = "debug",
+    skip(path, data),
+    fields(path = %path.as_ref().display())
+)]
+pub async fn write_json_atomic_private<T: Serialize>(
+    path: impl AsRef<Path>,
+    data: T,
+) -> PolyIOResult<()> {
+    let bytes = json_bytes(path.as_ref(), &data)?;
+    write_atomic_inner(path.as_ref(), &bytes, true).await
+}
+
+async fn write_atomic_inner(path: &Path, data: &[u8], private: bool) -> PolyIOResult<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -431,8 +459,17 @@ pub async fn write_atomic(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> Pol
     };
 
     let write = async {
-        let mut file = tokio::fs::File::create(&tmp).await.map_err(ctx)?;
-        tokio::io::AsyncWriteExt::write_all(&mut file, data.as_ref())
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if private {
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).await.map_err(ctx)?;
+        if private {
+            set_owner_only(&tmp).map_err(ctx)?;
+        }
+        tokio::io::AsyncWriteExt::write_all(&mut file, data)
             .await
             .map_err(ctx)?;
         file.sync_all().await.map_err(ctx)?;
@@ -459,12 +496,15 @@ pub async fn write_atomic(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> Pol
     fields(path = %path.as_ref().display())
 )]
 pub async fn write_json_atomic<T: Serialize>(path: impl AsRef<Path>, data: T) -> PolyIOResult<()> {
-    let bytes = serde_json::to_vec(&data).map_err(|err| IOError::JsonFileWrite {
-        source: err,
-        file: path.as_ref().to_path_buf(),
-    })?;
-
+    let bytes = json_bytes(path.as_ref(), &data)?;
     write_atomic(path, bytes).await
+}
+
+fn json_bytes<T: Serialize>(path: &Path, data: &T) -> PolyIOResult<Vec<u8>> {
+    serde_json::to_vec(data).map_err(|err| IOError::JsonFileWrite {
+        source: err,
+        file: path.to_path_buf(),
+    })
 }
 
 #[tracing::instrument(
@@ -1044,6 +1084,22 @@ mod tests {
         let file = std::fs::File::options().write(true).open(path).unwrap();
         file.set_times(std::fs::FileTimes::new().set_modified(stale))
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_private_write_replaces_a_readable_file_with_an_owner_only_one() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("atomic-private");
+        let target = dir.join("auth.json");
+
+        write_atomic(&target, b"{}").await.unwrap();
+        write_json_atomic_private(&target, 1).await.unwrap();
+
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

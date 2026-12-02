@@ -7,12 +7,18 @@ use crate::hooks::use_dispatch;
 use crate::ipc::{self, IpcCommand};
 use crate::platform;
 use crate::routes::Route;
+use crate::theme;
 
 thread_local! {
     /// The open main window's router, `None` while it's closed to the background
     static ROUTER: Cell<Option<RouterContext>> = const { Cell::new(None) };
     /// Logs asked for while the window was closed, opened once it's back
     static PENDING_LOGS: Cell<Option<i64>> = const { Cell::new(None) };
+}
+
+/// The open window's router, `None` while the launcher is closed to the background
+pub fn window_router() -> Option<RouterContext> {
+    ROUTER.get()
 }
 
 pub fn use_ipc_commands() {
@@ -43,14 +49,20 @@ pub fn use_ipc_commands() {
                         platform::focus_window();
                         dispatch.request_share_import(code);
                     }
+                    IpcCommand::Theme(id) => {
+                        if theme::is_known(&id) {
+                            dispatch.edit_settings(|settings| settings.theme = id);
+                        }
+                    }
                     IpcCommand::Logs => {
                         platform::focus_window();
                         let running = dispatch.station().peek().game.running_clusters().min();
                         if let Some(cluster_id) = running {
                             match ROUTER.get() {
-                                Some(router) => {
-                                    let _ = router.push(Route::ProcessLogs { cluster_id });
-                                }
+                                Some(router) => crate::routes::push_from_global_task(
+                                    &router,
+                                    &Route::ProcessLogs { cluster_id },
+                                ),
                                 None => PENDING_LOGS.set(Some(cluster_id)),
                             }
                         }

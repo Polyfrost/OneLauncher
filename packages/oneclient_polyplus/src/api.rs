@@ -38,6 +38,10 @@ pub enum BodySlot {
     Boots,
     Shoulder,
     Pet,
+    Tail,
+    Nameplate,
+    EffectA,
+    EffectB,
     #[serde(other)]
     Unknown,
 }
@@ -56,6 +60,8 @@ pub enum CosmeticType {
     Boots,
     Shoulder,
     Pet,
+    Nameplate,
+    Effect,
     #[serde(other)]
     Unknown,
 }
@@ -73,6 +79,9 @@ impl CosmeticType {
             Self::Boots => Some(BodySlot::Boots),
             Self::Shoulder => Some(BodySlot::Shoulder),
             Self::Pet => Some(BodySlot::Pet),
+            Self::Nameplate => Some(BodySlot::Nameplate),
+            // Moments only allow `effect_b`, which their `allowed_slots` say
+            Self::Effect => Some(BodySlot::EffectA),
             Self::Emote | Self::Unknown => None,
         }
     }
@@ -90,13 +99,21 @@ pub struct CosmeticVariant {
     pub url: Option<String>,
     #[serde(default)]
     pub cover_url: Option<String>,
+    /// The colorway or nameplate variant this picks from a shared bundle
+    #[serde(default)]
+    pub variant_key: Option<String>,
     #[serde(default)]
     pub hash: String,
 }
 
+/// Group ids and ungrouped cosmetic ids overlap, so an id alone is ambiguous
+pub type GroupKey = (i32, bool);
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CosmeticGroup {
     pub id: i32,
+    #[serde(default)]
+    pub grouped: bool,
     #[serde(rename = "type")]
     pub kind: CosmeticType,
     pub name: String,
@@ -107,6 +124,10 @@ pub struct CosmeticGroup {
 }
 
 impl CosmeticGroup {
+    pub fn key(&self) -> GroupKey {
+        (self.id, self.grouped)
+    }
+
     pub fn ui_variants(&self) -> Vec<&CosmeticVariant> {
         let mut seen: Vec<&str> = Vec::new();
         let mut out = Vec::new();
@@ -434,7 +455,8 @@ pub async fn cape_texture(url: &str) -> Result<Bytes, PlusError> {
         let file = name.rsplit('/').next().unwrap_or(name);
         let texture = !name.contains("__MACOSX")
             && !file.starts_with("._")
-            && file.to_ascii_lowercase().ends_with(".png");
+            && file.to_ascii_lowercase().ends_with(".png")
+            && !file.to_ascii_lowercase().ends_with(".idx.png");
         let preferred = name.starts_with("textures/") || name.contains("/textures/");
         texture.then_some(u8::from(!preferred))
     })
@@ -820,7 +842,7 @@ pub async fn swatch_art(url: &str, cape: bool) -> Result<SwatchArt, PlusError> {
         .map_err(|err| PlusError::Asset(err.to_string()))?
 }
 
-fn build_swatch(bytes: &[u8], cape: bool) -> Result<SwatchArt, PlusError> {
+pub fn build_swatch(bytes: &[u8], cape: bool) -> Result<SwatchArt, PlusError> {
     let image = image::load_from_memory(bytes)
         .map_err(|err| PlusError::Asset(err.to_string()))?
         .to_rgba8();
@@ -901,7 +923,7 @@ mod tests {
                 "variants": [{"id": 9, "name": "Blue", "allowed_slots": ["cape"], "hash": "x",
                     "cover_url": "https://example.com/c.png"}]
             }, {
-                "id": 5, "type": "future_thing", "name": "New", "allowed_slots": ["tail"], "variants": []
+                "id": 5, "type": "future_thing", "name": "New", "allowed_slots": ["future_slot"], "variants": []
             }],
             "emotes": [{"id": 30, "name": "Wave", "hash": "y"}],
             "equipped": {"cape": 9},
@@ -917,6 +939,27 @@ mod tests {
             player.cosmetics[0].variants[0].cover_url.as_deref(),
             Some("https://example.com/c.png")
         );
+    }
+
+    #[test]
+    fn parses_nameplates_and_effects() {
+        let json = r#"{"cosmetics": [
+            {"id": 4, "grouped": true, "type": "nameplate", "name": "Plate", "allowed_slots": ["nameplate"],
+             "variants": [{"id": 9, "name": "Gold", "allowed_slots": ["nameplate"], "variant_key": "gold"}]},
+            {"id": 4, "grouped": false, "type": "effect", "name": "Moment", "allowed_slots": ["effect_b"],
+             "variants": [{"id": 4, "name": "Moment", "allowed_slots": ["effect_b"]}]}
+        ], "equipped": {"nameplate": 9, "effect_a": 1, "effect_b": 4, "tail": 2}}"#;
+        let player: PlayerCosmetics = serde_json::from_str(json).unwrap();
+        let [plate, moment] = &player.cosmetics[..] else {
+            panic!("expected two groups");
+        };
+        assert_ne!(plate.key(), moment.key());
+        assert_eq!(plate.kind, CosmeticType::Nameplate);
+        assert_eq!(plate.variants[0].variant_key.as_deref(), Some("gold"));
+        assert_eq!(moment.kind, CosmeticType::Effect);
+        assert_eq!(player.equipped.len(), 4);
+        assert_eq!(player.equipped.get(&BodySlot::EffectB), Some(&4));
+        assert_eq!(player.equipped.get(&BodySlot::Tail), Some(&2));
     }
 
     #[test]

@@ -970,7 +970,7 @@ pub(crate) async fn apply_existing(
         }
         _ => Patch::Unchanged,
     };
-    let name = (cluster.user_created && cluster.name != share.name).then(|| share.name.clone());
+    let name = (cluster.name != share.name).then(|| share.name.clone());
     let tags = (cluster.tags != share.tags).then(|| share.tags.clone());
     state
         .clusters

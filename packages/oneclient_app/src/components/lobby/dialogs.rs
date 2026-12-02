@@ -358,6 +358,8 @@ impl Component for InviteDialog {
                 ))
                 .child(
                     TextInput::new(query)
+                        .search()
+                        .clearable()
                         .auto_focus(true)
                         .placeholder(t("oneclient.components.lobby.invite.search"))
                         .leading(

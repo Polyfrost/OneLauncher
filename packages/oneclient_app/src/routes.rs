@@ -94,14 +94,15 @@ pub enum Route {
                 ClusterSettings { cluster_id: i64 },
             #[end_layout]
 
-            #[route("/app/browser/:cluster_id/:package_type?:pick_cluster")]
-            Browser { cluster_id: i64, package_type: String, pick_cluster: bool },
-            #[route("/app/browser/:cluster_id/:package_type/package/:package_id?:add_to_cluster")]
+            #[route("/app/browser/:cluster_id/:package_type?:pick_cluster&:in_instance")]
+            Browser { cluster_id: i64, package_type: String, pick_cluster: bool, in_instance: bool },
+            #[route("/app/browser/:cluster_id/:package_type/package/:package_id?:add_to_cluster&:in_instance")]
             BrowserPackage {
                 cluster_id: i64,
                 package_type: String,
                 package_id: String,
                 add_to_cluster: bool,
+                in_instance: bool,
             },
             #[route("/app/wardrobe")]
             Wardrobe {},
@@ -197,4 +198,13 @@ impl Route {
 
 pub fn router() -> impl IntoElement {
     Router::<Route>::new(|| RouterConfig::default().with_initial_path(Route::Startup {}))
+}
+
+/// `RouterContext::current` and pushing a `Route` both read a component context, which global
+/// tasks don't have, so this only passes route strings
+pub fn push_from_global_task(router: &freya::router::RouterContext, route: &Route) {
+    let target = route.to_string();
+    if router.full_route_string() != target {
+        let _ = router.push(freya::router::NavigationTarget::<String>::Internal(target));
+    }
 }

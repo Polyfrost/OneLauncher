@@ -3,6 +3,13 @@ use oneclient_core::clusters::CreateClusterOptions;
 use oneclient_core::{BisectAnswer, BisectChoice, LauncherState};
 use oneclient_db::dao::artifact as artifact_dao;
 
+// The search ops serialize on one process-global mutex, and the status read
+// only joins mods that arrived mid-search when a try-lock on it happens to
+// win, so tests running in parallel can deny each other that join. The guard
+// is held across await points, so it is a tokio mutex - a std one trips
+// `await_holding_lock`
+static TEST_OPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const FOUND: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEPT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const WAS_OFF: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -44,6 +51,7 @@ async fn enabled(state: &LauncherState, cluster_id: i64, hash: &str) -> bool {
 
 #[tokio::test]
 async fn finishing_puts_every_mod_back_the_way_it_was() {
+    let _ops = TEST_OPS.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let cluster_id = cluster_with_mods(&state, "Bisect Cluster").await;
 
@@ -92,6 +100,7 @@ async fn finishing_puts_every_mod_back_the_way_it_was() {
 
 #[tokio::test]
 async fn a_problem_from_an_earlier_round_stays_off_after_finishing() {
+    let _ops = TEST_OPS.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let cluster_id = cluster_with_mods(&state, "Two Rounds").await;
     oneclient_core::start_bisect(&state, cluster_id, |_, _, _| {})
@@ -122,6 +131,7 @@ async fn a_problem_from_an_earlier_round_stays_off_after_finishing() {
 
 #[tokio::test]
 async fn a_second_search_names_the_cluster_already_searching() {
+    let _ops = TEST_OPS.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let first = cluster_with_mods(&state, "First Pack").await;
     let second = cluster_with_mods(&state, "Second Pack").await;
@@ -138,6 +148,7 @@ async fn a_second_search_names_the_cluster_already_searching() {
 
 #[tokio::test]
 async fn a_mod_added_during_the_search_stays_on_and_joins_the_search() {
+    let _ops = TEST_OPS.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let cluster_id = cluster_with_mods(&state, "Joined Cluster").await;
     oneclient_core::start_bisect(&state, cluster_id, |_, _, _| {})
@@ -169,6 +180,7 @@ async fn a_mod_added_during_the_search_stays_on_and_joins_the_search() {
 
 #[tokio::test]
 async fn a_search_from_before_the_upgrade_restarts_and_still_restores_mods() {
+    let _ops = TEST_OPS.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let cluster_id = cluster_with_mods(&state, "Old Search").await;
     let db = &state.services.db;
@@ -216,6 +228,7 @@ async fn a_search_from_before_the_upgrade_restarts_and_still_restores_mods() {
 
 #[tokio::test]
 async fn a_first_round_that_cannot_be_saved_puts_the_mods_back() {
+    let _ops = TEST_OPS.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let cluster_id = cluster_with_mods(&state, "Unsaved Round").await;
     sqlx::query(

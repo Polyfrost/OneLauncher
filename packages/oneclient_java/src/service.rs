@@ -720,12 +720,12 @@ fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
     }
 }
 
-/// A located runtime displaces a recorded one by being a fixed build
-/// first, a native one second and a JDK third
 fn recorded_by_other_os(runtime: &JavaRuntime) -> bool {
     !Path::new(&runtime.absolute_path).is_absolute()
 }
 
+/// A located runtime displaces a recorded one by being a fixed build
+/// first, a native one second and a JDK third
 fn displaces(info: &JavaCheckInfo, runtime: &JavaRuntime) -> bool {
     (
         !below_patch_floor(&info.version),

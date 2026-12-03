@@ -210,6 +210,8 @@ impl Component for PackageCard {
                                     .font_size(text_size(14.))
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .width(Size::fill())
                                     .color(colors::fg_primary()),
                             )
                             .child(
@@ -330,6 +332,7 @@ impl Component for ListRow {
                     .child(
                         rect()
                             .horizontal()
+                            .width(Size::fill())
                             .cross_align(Alignment::Center)
                             .spacing(6.)
                             .child(
@@ -338,6 +341,8 @@ impl Component for ListRow {
                                     .font_size(text_size(15.))
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .max_width(Size::percent(60.))
                                     .color(colors::fg_primary()),
                             )
                             .child(

@@ -17,20 +17,17 @@ pub struct CredentialsStore {
     #[serde(skip)]
     disk_backed: bool,
     #[serde(skip)]
-    disk_modified: Option<SystemTime>,
+    disk_stamp: Option<(SystemTime, u64)>,
 }
 
 impl CredentialsStore {
     #[tracing::instrument(level = "debug")]
     pub async fn load() -> AuthResult<Self> {
         let path = paths::auth_file()?;
-        let disk_modified = modified(&path);
-        let (mut store, disk_modified) = match Self::read(&path).await {
-            Some(store) => (store, disk_modified),
-            None => (Self::default(), None),
-        };
+        let disk_stamp = stamp(&path);
+        let mut store = Self::read(&path).await.unwrap_or_default();
         store.disk_backed = true;
-        store.disk_modified = disk_modified;
+        store.disk_stamp = disk_stamp;
         Ok(store)
     }
 
@@ -60,14 +57,14 @@ impl CredentialsStore {
         let Ok(path) = paths::auth_file() else {
             return;
         };
-        let modified = modified(&path);
-        if modified.is_none() || modified == self.disk_modified {
+        let disk_stamp = stamp(&path);
+        if disk_stamp.is_none() || disk_stamp == self.disk_stamp {
             return;
         }
 
         tracing::debug!("auth file changed on disk, reloading");
+        self.disk_stamp = disk_stamp;
         if let Some(fresh) = Self::read(&path).await {
-            self.disk_modified = modified;
             self.users = fresh.users;
             self.default_user = fresh.default_user;
         }
@@ -78,7 +75,7 @@ impl CredentialsStore {
         let path = paths::auth_file()?;
 
         polyio::write_json_atomic_private(&path, &*self).await?;
-        self.disk_modified = modified(&path);
+        self.disk_stamp = stamp(&path);
         Ok(())
     }
 
@@ -260,8 +257,7 @@ pub(crate) fn is_transient_auth_error(err: &AuthError) -> bool {
     )
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }

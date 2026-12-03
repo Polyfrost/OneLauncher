@@ -10,6 +10,7 @@ mod world_prompt;
 use modpack_prompt::{
     ModpackInstancePrompt, ModpackLoaderPrompt, ModpackVersionPrompt, cluster_version,
     cluster_versions, install_pick, instance_choices, loader_options, minecraft_choices,
+    prefer_release,
 };
 use world_prompt::WorldInstallPrompt;
 
@@ -31,9 +32,7 @@ fn preferred_version<'a>(
     if prerelease_installed {
         return pool.clone().next();
     }
-    pool.clone()
-        .find(|v| matches!(v.release_type, ReleaseType::Release))
-        .or_else(|| pool.clone().next())
+    prefer_release(pool)
 }
 pub use package::BrowserPackage;
 

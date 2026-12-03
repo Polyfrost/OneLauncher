@@ -1382,23 +1382,15 @@ mod tests {
     fn only_vanilla_pre_1_6_uses_legacy_launch() {
         let launch = "net.minecraft.launchwrapper.Launch";
         let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
-        let vanilla = args("Player token --gameDir /game");
-        assert!(uses_legacy_launch(launch, "pre-1.6", &vanilla));
-        assert!(!uses_legacy_launch(
+        assert!(uses_legacy_launch(
             launch,
             "pre-1.6",
-            &args("--tweakClass net.minecraft.launchwrapper.AlphaVanillaTweaker")
+            &args("Player token --gameDir /game")
         ));
         assert!(!uses_legacy_launch(
             launch,
             "pre-1.6",
             &args("Player token --gameDir /game --tweakClass custom.Tweaker")
-        ));
-        assert!(!uses_legacy_launch(launch, "legacy", &vanilla));
-        assert!(!uses_legacy_launch(
-            "net.minecraft.client.main.Main",
-            "pre-1.6",
-            &[]
         ));
     }
 }

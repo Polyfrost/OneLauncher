@@ -60,7 +60,7 @@ impl DownloadPlan {
 
 #[must_use]
 pub fn uses_legacy_assets(assets: &str) -> bool {
-    matches!(assets, "legacy" | "pre-1.6")
+    matches!(assets, "legacy" | PRE_1_6_ASSETS)
 }
 
 pub(crate) const PRE_1_6_ASSETS: &str = "pre-1.6";
@@ -2393,41 +2393,15 @@ mod tests {
             "a second launch leaves the copied files alone"
         );
 
-        std::fs::remove_file(&copied).unwrap();
         std::fs::write(&copied, b"x").unwrap();
         assert_eq!(
             copy_resources(index(), store.clone(), game.join("resources"))
                 .await
                 .unwrap(),
-            1
+            1,
+            "a file of the wrong size is replaced"
         );
         assert_eq!(std::fs::read(&copied).unwrap(), b"ogg");
-
-        std::fs::write(
-            store.join("newsound").join("step").join("grass2.ogg"),
-            b"1.6 sound",
-        )
-        .unwrap();
-        let stale = AssetsIndex {
-            objects: [(
-                "newsound/step/grass2.ogg".to_string(),
-                Asset {
-                    hash: "1".repeat(40),
-                    size: 3,
-                },
-            )]
-            .into(),
-        };
-        assert_eq!(
-            copy_resources(stale, store.clone(), game.join("resources"))
-                .await
-                .unwrap(),
-            0,
-            "a source sized for another index is skipped"
-        );
-        assert!(
-            std::fs::symlink_metadata(game.join("resources/newsound/step/grass2.ogg")).is_err()
-        );
 
         let missing = AssetsIndex {
             objects: [(

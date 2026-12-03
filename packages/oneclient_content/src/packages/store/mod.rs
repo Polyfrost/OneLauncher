@@ -89,14 +89,30 @@ impl PackageStore {
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
-        let file = version.primary_file().ok_or(PackageError::NoPrimaryFile)?;
+        let mut file = version
+            .primary_file()
+            .ok_or(PackageError::NoPrimaryFile)?
+            .clone();
+
+        if file.url.trim().is_empty() {
+            let provider = ctx.providers.get(provider_id)?;
+            if let Some(url) = provider
+                .download_url(&project.id, &version.version_id, ctx)
+                .await?
+            {
+                file.url = url;
+            }
+        }
+        if file.url.trim().is_empty() {
+            return Err(PackageError::NoDownloadUrl.into());
+        }
 
         download::download_version_file(
             provider_id,
             &project.id,
             version,
             project.content_type,
-            file,
+            &file,
             force,
             child,
             ctx,

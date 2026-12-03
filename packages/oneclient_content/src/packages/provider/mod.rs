@@ -83,6 +83,15 @@ pub trait PackageProvider: Send + Sync {
         ctx: &ContentCtx,
     ) -> ContentResult<std::collections::HashMap<String, VersionDetail>>;
 
+    async fn download_url(
+        &self,
+        _project_id: &str,
+        _file_id: &str,
+        _ctx: &ContentCtx,
+    ) -> ContentResult<Option<String>> {
+        Ok(None)
+    }
+
     async fn list_categories(
         &self,
         _content_type: oneclient_common::domain::ContentType,

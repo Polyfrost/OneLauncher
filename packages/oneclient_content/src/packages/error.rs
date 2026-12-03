@@ -7,6 +7,8 @@ use oneclient_common::domain::ProviderId;
 pub enum PackageError {
     #[error("no primary download file on version")]
     NoPrimaryFile,
+    #[error("the file has no download url, the author may have turned off third party downloads")]
+    NoDownloadUrl,
     #[error("package is not a modpack")]
     NotModpack,
     #[error("unsupported modpack format")]

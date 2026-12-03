@@ -48,6 +48,32 @@ impl PackageProvider for CurseForgeProvider {
         ProviderId::CurseForge
     }
 
+    #[tracing::instrument(level = "debug", skip(self, ctx))]
+    async fn download_url(
+        &self,
+        project_id: &str,
+        file_id: &str,
+        ctx: &ContentCtx,
+    ) -> ContentResult<Option<String>> {
+        let Ok(project_id) = project_id.parse::<u32>() else {
+            return Ok(None);
+        };
+
+        let url = api_url(&format!("/mods/{project_id}/files/{file_id}/download-url"));
+        let response: CfData<String> = match fetch_json(&ctx.net, Method::GET, &url, None).await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "curseforge will not hand out a download url for this file"
+                );
+                return Ok(None);
+            }
+        };
+
+        Ok(Some(response.data).filter(|url| !url.trim().is_empty()))
+    }
+
     #[tracing::instrument(level = "debug", skip(self, filters, ctx))]
     async fn search(
         &self,

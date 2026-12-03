@@ -157,8 +157,7 @@ pub async fn apply(picked: Option<PathBuf>) -> Result<(), String> {
             .await
             .map_err(|err| format!("Couldn't create {}: {err}", checked.path.display()))?;
 
-        adopt(&checked.path).await?;
-
+        settings.data_dir_adopted = holds_game_data(&checked.path);
         settings.data_dir = Some(checked.path.clone());
         chosen = Some(checked.path);
     }
@@ -168,6 +167,9 @@ pub async fn apply(picked: Option<PathBuf>) -> Result<(), String> {
         .map_err(|err| format!("Couldn't save your settings: {err}"))?;
 
     if let Some(chosen) = chosen {
+        if let Err(err) = adopt(&chosen).await {
+            tracing::warn!(%err, "could not claim the data folder; the next launch retries");
+        }
         paths::set_data_dir(chosen);
     }
 

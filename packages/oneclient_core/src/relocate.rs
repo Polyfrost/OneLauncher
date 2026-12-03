@@ -9,6 +9,7 @@ use sqlx::Acquire;
 use oneclient_common::paths;
 
 use crate::LauncherState;
+use crate::settings::LauncherSettings;
 use crate::settings::data_dir;
 use crate::settings::store::save_current_settings;
 use crate::storage::{dir_size, format_bytes};
@@ -301,10 +302,14 @@ async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<Relocati
     let already_claimed = holds_claim(&plan.to, &id).await;
     claim(&plan.to, &id).await?;
 
-    let settled = state.settings.write().data_dir.replace(plan.to.clone());
+    let (settled, was_adopted) = settle_switch(&mut state.settings.write(), &plan.to);
 
     if let Err(err) = save_current_settings(&state.settings).await {
-        state.settings.write().data_dir = settled;
+        {
+            let mut settings = state.settings.write();
+            settings.data_dir = settled;
+            settings.data_dir_adopted = was_adopted;
+        }
         if !already_claimed {
             release(&plan.to, &id).await;
         }
@@ -891,11 +896,7 @@ async fn swap_java_prefix(
 }
 
 async fn commit(state: &LauncherState, from: &Path, to: &Path) -> Result<(), String> {
-    {
-        let mut settings = state.settings.write();
-        settings.data_dir = Some(to.to_path_buf());
-        settings.previous_data_dir = Some(from.to_path_buf());
-    }
+    let fresh_leftover = settle_move(&mut state.settings.write(), from, to);
 
     save_current_settings(&state.settings)
         .await
@@ -904,11 +905,27 @@ async fn commit(state: &LauncherState, from: &Path, to: &Path) -> Result<(), Str
         })?;
 
     match install_id().await {
-        Ok(id) => leave(from, to, &id, true).await,
+        Ok(id) => leave(from, to, &id, fresh_leftover).await,
         Err(err) => tracing::warn!(%err, "could not mark the old folder as moved"),
     }
 
     Ok(())
+}
+
+fn settle_switch(settings: &mut LauncherSettings, to: &Path) -> (Option<PathBuf>, bool) {
+    (
+        settings.data_dir.replace(to.to_path_buf()),
+        std::mem::replace(&mut settings.data_dir_adopted, true),
+    )
+}
+
+fn settle_move(settings: &mut LauncherSettings, from: &Path, to: &Path) -> bool {
+    settings.data_dir = Some(to.to_path_buf());
+    let adopted = std::mem::take(&mut settings.data_dir_adopted);
+    if !adopted {
+        settings.previous_data_dir = Some(from.to_path_buf());
+    }
+    !adopted
 }
 
 async fn existing_install_id() -> Result<Option<String>, String> {
@@ -1010,7 +1027,7 @@ pub(crate) async fn moved_away(dir: &Path) -> Option<String> {
     let target = polyio::read_to_string(dir.join(MOVED_MARKER)).await.ok()?;
 
     Some(format!(
-        "{} is the old copy left behind when OneClient moved its data to {}. Pick that folder instead.",
+        "{} is the old copy left behind when OneClient moved its data to {} (as that install sees it). Pick that folder instead.",
         dir.display(),
         target.trim()
     ))
@@ -1041,15 +1058,6 @@ async fn claim_on_launch(dir: &Path) -> Option<String> {
         return None;
     }
 
-    if let Ok(target) = polyio::read_to_string(dir.join(MOVED_MARKER)).await {
-        return Some(format!(
-            "OneClient's game data was moved from {} to {} by another install sharing this folder. \
-             Pick the new folder in Launcher Settings to keep playing with the same data.",
-            dir.display(),
-            target.trim()
-        ));
-    }
-
     match install_id().await {
         Ok(id) if !holds_claim(dir, &id).await => {
             if let Err(err) = claim(dir, &id).await {
@@ -1060,7 +1068,13 @@ async fn claim_on_launch(dir: &Path) -> Option<String> {
         Err(err) => tracing::warn!(%err, "could not claim the data folder"),
     }
 
-    None
+    let target = polyio::read_to_string(dir.join(MOVED_MARKER)).await.ok()?;
+    Some(format!(
+        "Another OneClient install sharing {} moved its game data to {} (as that install sees it). \
+         Pick the new folder in Launcher Settings to keep playing with the same data.",
+        dir.display(),
+        target.trim()
+    ))
 }
 
 async fn abandon(to: &Path) {
@@ -1335,7 +1349,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_launch_claims_its_data_folder_unless_it_was_moved_away() {
+    async fn a_launch_claims_its_data_folder_even_when_it_was_moved_away() {
         let _state = crate::dev::ephemeral_state().await.unwrap();
         let root = polyio::testing::ScratchDir::new("relocate_claim_launch");
         let id = install_id().await.unwrap();
@@ -1351,7 +1365,10 @@ mod tests {
             claim_on_launch(&data).await.is_none(),
             "claiming twice is a no-op"
         );
-        assert_eq!(names_in(&data.join(CLAIMS_DIR)).await, [id]);
+        assert_eq!(
+            names_in(&data.join(CLAIMS_DIR)).await,
+            std::slice::from_ref(&id)
+        );
 
         let moved = root.join("Moved");
         game_data(&moved).await;
@@ -1362,13 +1379,67 @@ mod tests {
         assert!(warning.contains("/mnt/games/OneClient"), "{warning}");
         assert_eq!(
             names_in(&moved).await,
-            [MOVED_MARKER, "clusters", paths::DATABASE_FILE]
+            [CLAIMS_DIR, MOVED_MARKER, "clusters", paths::DATABASE_FILE]
+        );
+        assert_eq!(names_in(&moved.join(CLAIMS_DIR)).await, [id]);
+        assert!(
+            claim_on_launch(&moved).await.is_some(),
+            "the warning repeats every launch"
         );
 
         let fresh = root.join("Fresh");
         polyio::create_dir_all(&fresh).await.unwrap();
         assert!(claim_on_launch(&fresh).await.is_none());
         assert_eq!(names_in(&fresh).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_folder_switched_into_is_never_left_behind_as_a_leftover() {
+        let root = polyio::testing::ScratchDir::new("relocate_adopted");
+        let ours = root.join("Ours");
+        let shared = root.join("Shared");
+        let next = root.join("Next");
+        let later = root.join("Later");
+        for dir in [&ours, &shared, &next, &later] {
+            game_data(dir).await;
+        }
+        claim(&ours, "linux-install").await.unwrap();
+
+        let mut settings = LauncherSettings {
+            data_dir: Some(ours.clone()),
+            ..LauncherSettings::default()
+        };
+        let (settled, was_adopted) = settle_switch(&mut settings, &shared);
+        assert_eq!(settled.as_deref(), Some(ours.as_path()));
+        assert!(!was_adopted);
+        assert!(settings.data_dir_adopted);
+        assert_eq!(settings.previous_data_dir, None);
+        leave(&ours, &shared, "linux-install", false).await;
+
+        let mark = settle_move(&mut settings, &shared, &next);
+        assert!(!mark);
+        assert_eq!(settings.data_dir.as_deref(), Some(next.as_path()));
+        assert_eq!(settings.previous_data_dir, None);
+        assert!(!settings.data_dir_adopted);
+        leave(&shared, &next, "linux-install", mark).await;
+        assert_eq!(
+            names_in(&shared).await,
+            ["clusters", paths::DATABASE_FILE],
+            "the other install may still play from here unclaimed, so it is not marked moved"
+        );
+        assert_eq!(names_in(&next.join(CLAIMS_DIR)).await, ["linux-install"]);
+
+        let mark = settle_move(&mut settings, &next, &later);
+        assert!(
+            mark,
+            "a folder this install filled itself is still a leftover"
+        );
+        assert_eq!(settings.previous_data_dir.as_deref(), Some(next.as_path()));
+        leave(&next, &later, "linux-install", mark).await;
+        assert_eq!(
+            names_in(&next).await,
+            [MOVED_MARKER, "clusters", paths::DATABASE_FILE]
+        );
     }
 
     #[tokio::test]

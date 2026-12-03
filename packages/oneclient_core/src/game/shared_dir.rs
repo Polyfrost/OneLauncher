@@ -2289,6 +2289,7 @@ async fn import_manual_content_with(
         &mods_dir,
         ContentType::Mod,
         &names_linked_here(&linked, ContentType::Mod),
+        HashSet::new(),
         mods_manifest,
         discard_originals,
     )
@@ -2330,13 +2331,23 @@ async fn import_manual_content_with(
 
     for content_type in GLOBAL_TYPES {
         let dir = global_root.join(content_type.folder_name());
-        let known = if own_packs {
-            names_linked_here(&linked, content_type)
+        let (known, linked_hashes) = if own_packs {
+            (
+                names_linked_here(&linked, content_type),
+                hashes_linked_here(&linked, content_type),
+            )
         } else {
             match artifact_dao::list_global_artifacts(&services.db, content_type as i64, &sharing)
                 .await
             {
-                Ok(rows) => rows.into_iter().map(|row| row.file_name).collect(),
+                Ok(rows) => {
+                    let hashes = rows
+                        .iter()
+                        .filter(|row| row.enabled != 0)
+                        .map(|row| row.hash.clone())
+                        .collect();
+                    (rows.into_iter().map(|row| row.file_name).collect(), hashes)
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "cannot list global content; skipping its import");
                     continue;
@@ -2350,6 +2361,7 @@ async fn import_manual_content_with(
             &dir,
             content_type,
             &known,
+            linked_hashes,
             global_manifest.as_ref(),
             discard_originals,
         )
@@ -2403,12 +2415,24 @@ fn names_linked_here(
         .collect()
 }
 
+fn hashes_linked_here(
+    linked: &[oneclient_content::packages::LinkedArtifactInfo],
+    content_type: ContentType,
+) -> HashSet<String> {
+    linked
+        .iter()
+        .filter(|link| link.content_type == content_type && link.enabled)
+        .map(|link| link.hash.clone())
+        .collect()
+}
+
 async fn import_from_dir(
     services: &LauncherServices,
     cluster: &Cluster,
     dir: &Path,
     content_type: ContentType,
     known: &HashSet<String>,
+    mut linked_hashes: HashSet<String>,
     manifest: Option<&MaterializedManifest>,
     discard_originals: bool,
 ) -> HashSet<String> {
@@ -2450,6 +2474,17 @@ async fn import_from_dir(
             if matches_disabled_link(services, cluster, &path, &sha1).await {
                 continue;
             }
+            if linked_hashes.contains(&sha1)
+                && mod_jar_path(services, &sha1)
+                    .await
+                    .is_some_and(|cached| cached.exists())
+            {
+                tracing::debug!(
+                    file = name,
+                    "leaving a renamed copy of linked content in place"
+                );
+                continue;
+            }
             hash = Some(sha1);
         }
 
@@ -2465,6 +2500,7 @@ async fn import_from_dir(
         {
             Some(Ok(row)) => {
                 tracing::debug!(file = name, "registered manually-added content");
+                linked_hashes.insert(row.hash.clone());
                 if discard_originals {
                     discard_adopted_original(&row, &path, name).await;
                 }

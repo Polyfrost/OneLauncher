@@ -616,6 +616,7 @@ struct Watched {
     suspects: Vec<String>,
     problems: Vec<ModProblem>,
     diagnosis: Option<CrashDiagnosis>,
+    load_failed: bool,
     excerpt: Option<Vec<String>>,
     pending_after: usize,
     lines: VecDeque<String>,
@@ -758,6 +759,7 @@ impl Watched {
         let Some(diagnosis) = diagnose(line) else {
             return;
         };
+        self.load_failed |= diagnosis.is_fatal();
 
         let damage_behind_load_failure = self.problems.is_empty()
             && matches!(diagnosis, CrashDiagnosis::CorruptArchive { .. })
@@ -840,6 +842,10 @@ impl CrashWatch {
 
     pub(crate) fn reported_crash(&self) -> bool {
         self.with(|watched| watched.crash_report).unwrap_or(false)
+    }
+
+    pub(crate) fn load_failed(&self) -> bool {
+        self.with(|watched| watched.load_failed).unwrap_or(false)
     }
 
     pub(crate) fn suspects(&self) -> Vec<String> {
@@ -968,6 +974,7 @@ mod tests {
             watch.observe(line);
         }
 
+        assert!(watch.load_failed());
         let diagnosis = watch.take();
         assert_eq!(
             diagnosis,
@@ -979,6 +986,20 @@ mod tests {
             diagnosis.and_then(|diagnosis| diagnosis.remedy()),
             Some(CrashRemedy::VerifyFiles)
         );
+    }
+
+    #[test]
+    fn a_zip_error_before_the_loader_failure_still_counts_as_a_failed_load() {
+        let watch = CrashWatch::new();
+
+        watch.observe("java.util.zip.ZipException: zip END header not found");
+        watch.observe("[13:00:59] [main/ERROR]: Incompatible mods found!");
+
+        assert!(watch.load_failed());
+        assert!(matches!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { .. })
+        ));
     }
 
     #[test]

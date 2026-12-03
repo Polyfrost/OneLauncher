@@ -1328,7 +1328,7 @@ async fn cache_link_hash(
             continue;
         };
         if artifact_absolute_path(&artifact.path).is_ok_and(|cached| cached == target) {
-            return cache_intact(&target, &link.hash, artifact.size_bytes)
+            return cache_intact(&target, &link.hash, artifact.size_bytes, false)
                 .await
                 .then(|| link.hash.clone());
         }
@@ -1854,10 +1854,17 @@ async fn cached_file(
     size_bytes: Option<i64>,
 ) -> Option<PathBuf> {
     let src = artifact_absolute_path(stored_path).ok()?;
-    if cache_intact(&src, hash, size_bytes).await {
+    if cache_intact(&src, hash, size_bytes, true).await {
         return Some(src);
     }
+    let fallback = cache_intact(&src, hash, size_bytes, false)
+        .await
+        .then(|| src.clone());
 
+    restored_file(services, hash).await.or(fallback)
+}
+
+async fn restored_file(services: &LauncherServices, hash: &str) -> Option<PathBuf> {
     let release = artifact_dao::get_release_by_hash(&services.db, hash)
         .await
         .ok()
@@ -1885,7 +1892,12 @@ async fn cached_file(
         .then_some(path)
 }
 
-async fn cache_intact(src: &Path, hash: &str, size_bytes: Option<i64>) -> bool {
+async fn cache_intact(
+    src: &Path,
+    hash: &str,
+    size_bytes: Option<i64>,
+    check_zip_end: bool,
+) -> bool {
     let Ok(meta) = polyio::stat(src).await else {
         return false;
     };
@@ -1893,7 +1905,7 @@ async fn cache_intact(src: &Path, hash: &str, size_bytes: Option<i64>) -> bool {
     let len = meta.len();
     let suspect = len == 0
         || size_bytes.is_some_and(|expected| expected as u64 != len)
-        || (is_archive(src) && !polyio::has_zip_end(src).await);
+        || (check_zip_end && is_archive(src) && !polyio::has_zip_end(src).await);
     if !suspect {
         return true;
     }
@@ -1934,22 +1946,10 @@ async fn held_in_place(
         let root = if in_cluster { cluster_dir } else { game_dir };
         let path = item.relative_path();
 
-        let placed = root.join(&path);
-        if !polyio::symlink_metadata(&placed)
+        if !polyio::symlink_metadata(root.join(&path))
             .await
             .is_ok_and(|meta| meta.file_type().is_file())
         {
-            continue;
-        }
-
-        if !polyio::sha1_file(&placed)
-            .await
-            .is_ok_and(|disk| polyio::normalize_hash(&disk) == item.hash)
-        {
-            tracing::warn!(
-                file = %item.file_name,
-                "the instance's own copy is damaged too; not keeping it"
-            );
             continue;
         }
 
@@ -3129,14 +3129,15 @@ mod tests {
         let hash = polyio::normalize_hash(&polyio::sha1_file(&src).await.unwrap());
         let size = Some(whole.len() as i64);
 
-        assert!(cache_intact(&src, &hash, size).await);
+        assert!(cache_intact(&src, &hash, size, true).await);
 
         let mut zeroed = whole;
         let tail = zeroed.len() - 512;
         zeroed[tail..].fill(0);
         polyio::write(&src, zeroed).await.unwrap();
 
-        assert!(!cache_intact(&src, &hash, size).await);
+        assert!(!cache_intact(&src, &hash, size, true).await);
+        assert!(cache_intact(&src, &hash, size, false).await);
     }
 
     #[tokio::test]

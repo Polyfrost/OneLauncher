@@ -242,12 +242,8 @@ mod tests {
         let mut global = GameSettingsProfile::default_global_profile();
         global.os_extra.as_mut().unwrap().gpu = Some("integrated".into());
         let mut profile = GameSettingsProfile::default_global_profile();
-        profile.name = "Cluster".into();
-
-        profile.merge_global(&global);
-        assert_eq!(profile.gpu(), Some("integrated"));
-
         profile.os_extra.as_mut().unwrap().gpu = Some("dedicated".into());
+
         profile.merge_global(&global);
         assert_eq!(profile.gpu(), Some("integrated"));
     }

@@ -14,6 +14,7 @@ use crate::state::{LauncherServices, LauncherState};
 use oneclient_cluster::remove_mods_link;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
+use oneclient_content::bundles::{BundlesManager, hidden_bundle_hashes};
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::fabric_version;
 use oneclient_content::packages::local_manifest::JarModId;
@@ -60,9 +61,10 @@ impl Unrestored {
     }
 }
 
-#[tracing::instrument(skip(services, cluster), fields(cluster_id = cluster.id, game_dir = %game_dir.display()), level = "debug")]
+#[tracing::instrument(skip(services, bundles, cluster), fields(cluster_id = cluster.id, game_dir = %game_dir.display()), level = "debug")]
 pub async fn materialize_content(
     services: &LauncherServices,
+    bundles: &BundlesManager,
     cluster: &Cluster,
     game_dir: &Path,
     mods_in_cluster: bool,
@@ -136,7 +138,7 @@ pub async fn materialize_content(
     }
 
     if mods_in_cluster {
-        sync_mods_folder(services, cluster).await;
+        sync_mods_folder(services, bundles, cluster).await;
     }
     drop(mods_sync);
     let previous_mods = manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME).await;
@@ -960,6 +962,43 @@ async fn disable_removed(
     disabled
 }
 
+async fn spare_hidden_libraries(
+    services: &LauncherServices,
+    bundles: &BundlesManager,
+    cluster: &Cluster,
+    dir: &Path,
+    removed: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    if removed.is_empty() {
+        return removed;
+    }
+
+    let hidden = match hidden_bundle_hashes(cluster.id, bundles, &services.content()).await {
+        Ok(hidden) => hidden,
+        Err(err) => {
+            tracing::warn!(cluster_id = cluster.id, error = %err, "cannot list the bundle files, so none are kept on");
+            return removed;
+        }
+    };
+
+    let mut kept = Vec::new();
+    for (name, hash) in removed {
+        let renamed_off = polyio::try_exists(&dir.join(format!("{name}.disabled")))
+            .await
+            .unwrap_or(false);
+        if hidden.contains(&hash) && !renamed_off {
+            tracing::info!(
+                cluster_id = cluster.id,
+                file = %name,
+                "a hidden bundle library is gone from the mods folder, restoring it on launch"
+            );
+        } else {
+            kept.push((name, hash));
+        }
+    }
+    kept
+}
+
 pub(crate) async fn lock_mods_sync(cluster_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
     static LOCKS: std::sync::Mutex<
         std::collections::BTreeMap<i64, std::sync::Arc<tokio::sync::Mutex<()>>>,
@@ -1001,7 +1040,7 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
     }
 
     if manifest::mods_live_in_cluster(&cluster_dir).await {
-        return sync_mods_folder(&state.services, &cluster).await;
+        return sync_mods_folder(&state.services, &state.bundles, &cluster).await;
     }
 
     let dir = cluster_dir.join(ContentType::Mod.folder_name());
@@ -1084,7 +1123,11 @@ fn merge_live_writes(
     current
 }
 
-async fn sync_mods_folder(services: &LauncherServices, cluster: &Cluster) -> bool {
+async fn sync_mods_folder(
+    services: &LauncherServices,
+    bundles: &BundlesManager,
+    cluster: &Cluster,
+) -> bool {
     let Ok(cluster_dir) = cluster.dir() else {
         return false;
     };
@@ -1195,6 +1238,7 @@ async fn sync_mods_folder(services: &LauncherServices, cluster: &Cluster) -> boo
             None => Default::default(),
         }
     };
+    let removed = spare_hidden_libraries(services, bundles, cluster, &dir, removed).await;
     let disabled = disable_removed(
         services,
         cluster,
@@ -2464,6 +2508,7 @@ async fn import_manual_content_with(
         &mods_dir,
         ContentType::Mod,
         &names_linked_here(&linked, ContentType::Mod),
+        HashSet::new(),
         mods_manifest,
         discard_originals,
     )
@@ -2505,13 +2550,23 @@ async fn import_manual_content_with(
 
     for content_type in GLOBAL_TYPES {
         let dir = global_root.join(content_type.folder_name());
-        let known = if own_packs {
-            names_linked_here(&linked, content_type)
+        let (known, linked_hashes) = if own_packs {
+            (
+                names_linked_here(&linked, content_type),
+                hashes_linked_here(&linked, content_type),
+            )
         } else {
             match artifact_dao::list_global_artifacts(&services.db, content_type as i64, &sharing)
                 .await
             {
-                Ok(rows) => rows.into_iter().map(|row| row.file_name).collect(),
+                Ok(rows) => {
+                    let hashes = rows
+                        .iter()
+                        .filter(|row| row.enabled != 0)
+                        .map(|row| row.hash.clone())
+                        .collect();
+                    (rows.into_iter().map(|row| row.file_name).collect(), hashes)
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "cannot list global content; skipping its import");
                     continue;
@@ -2525,6 +2580,7 @@ async fn import_manual_content_with(
             &dir,
             content_type,
             &known,
+            linked_hashes,
             global_manifest.as_ref(),
             discard_originals,
         )
@@ -2578,12 +2634,24 @@ fn names_linked_here(
         .collect()
 }
 
+fn hashes_linked_here(
+    linked: &[oneclient_content::packages::LinkedArtifactInfo],
+    content_type: ContentType,
+) -> HashSet<String> {
+    linked
+        .iter()
+        .filter(|link| link.content_type == content_type && link.enabled)
+        .map(|link| link.hash.clone())
+        .collect()
+}
+
 async fn import_from_dir(
     services: &LauncherServices,
     cluster: &Cluster,
     dir: &Path,
     content_type: ContentType,
     known: &HashSet<String>,
+    mut linked_hashes: HashSet<String>,
     manifest: Option<&MaterializedManifest>,
     discard_originals: bool,
 ) -> HashSet<String> {
@@ -2625,6 +2693,17 @@ async fn import_from_dir(
             if matches_disabled_link(services, cluster, &path, &sha1).await {
                 continue;
             }
+            if linked_hashes.contains(&sha1)
+                && mod_jar_path(services, &sha1)
+                    .await
+                    .is_some_and(|cached| cached.exists())
+            {
+                tracing::debug!(
+                    file = name,
+                    "leaving a renamed copy of linked content in place"
+                );
+                continue;
+            }
             hash = Some(sha1);
         }
 
@@ -2640,6 +2719,7 @@ async fn import_from_dir(
         {
             Some(Ok(row)) => {
                 tracing::debug!(file = name, "registered manually-added content");
+                linked_hashes.insert(row.hash.clone());
                 if discard_originals {
                     discard_adopted_original(&row, &path, name).await;
                 }

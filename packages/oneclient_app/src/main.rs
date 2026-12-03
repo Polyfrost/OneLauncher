@@ -329,6 +329,7 @@ fn main() {
 fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig {
     let window_config = WindowConfig::new_app(app)
     .with_title(constants::WINDOW_TITLE)
+    .with_renderer(platform::renderer())
     .with_app_id(constants::WINDOW_APP_ID)
     .with_icon(LaunchConfig::window_icon(include_bytes!(
         "../icons/128x128.png"

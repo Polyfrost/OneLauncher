@@ -45,6 +45,7 @@ pub fn open_log_console() {
 fn window_config() -> WindowConfig {
     WindowConfig::new_app(LogConsoleApp)
         .with_title(t("oneclient.console.window_title"))
+        .with_renderer(crate::platform::renderer())
         .with_app_id(crate::constants::WINDOW_APP_ID)
         .with_icon(LaunchConfig::window_icon(include_bytes!(
             "../../icons/128x128.png"

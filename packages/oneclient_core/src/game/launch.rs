@@ -415,6 +415,7 @@ async fn start(
 
     match crate::game::materialize_content(
         &state.services,
+        &state.bundles,
         &cluster,
         &cwd,
         mods_in_cluster,
@@ -486,6 +487,8 @@ async fn start(
         tracing::debug!(cluster_id, mods_dir = %mods_dir.display(), "redirecting fabric mods folder");
         jvm_args.push(arg);
     }
+
+    jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
 
     let crash_dir = cluster.dir()?.join("crash-reports");
     polyio::create_dir_all(&crash_dir).await.ok();
@@ -625,6 +628,9 @@ async fn start(
 
     stage(LaunchStage::Running);
     state.games.set_pid(cluster_id, pid);
+    if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
+        tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
+    }
     state.discord.set_presence(Presence::Playing {
         cluster: cluster.name.clone(),
         mc_version: cluster.mc_version.clone(),

@@ -48,6 +48,7 @@ pub struct RelocationPlan {
     pub bytes: u64,
     pub available: Option<u64>,
     pub warning: Option<String>,
+    pub switch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +56,7 @@ pub struct RelocationOutcome {
     pub to: PathBuf,
     pub bytes: u64,
     pub skipped_links: usize,
+    pub switched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,12 +107,13 @@ async fn weigh(
     settled: &[OsString],
 ) -> Result<RelocationPlan, String> {
     let to = checked.path;
+    let (real_to, real_from) = (real_path(&to), real_path(&from));
 
-    if to == from {
+    if real_to == real_from {
         return Err("Your game data is already there.".to_string());
     }
 
-    if to.starts_with(&from) || from.starts_with(&to) {
+    if real_to.starts_with(&real_from) || real_from.starts_with(&real_to) {
         return Err(format!(
             "Pick a folder outside {} (one cannot hold the other).",
             from.display()
@@ -130,6 +133,17 @@ async fn weigh(
             format_bytes(old.bytes),
             old.path.display()
         ));
+    }
+
+    if data_dir::holds_game_data(&to) {
+        return Ok(RelocationPlan {
+            from,
+            to,
+            bytes: 0,
+            available: None,
+            warning: checked.warning,
+            switch: true,
+        });
     }
 
     if !data_dir::looks_empty(&to, settled).await {
@@ -159,7 +173,12 @@ async fn weigh(
         bytes,
         available,
         warning: checked.warning,
+        switch: false,
     })
+}
+
+fn real_path(path: &Path) -> PathBuf {
+    polyio::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `on_copied` is handed the bytes written and the total to write, throttled to
@@ -180,6 +199,10 @@ pub async fn relocate(
 
     if let Some(reason) = restart_pending(state, &plan.from) {
         return Err(reason);
+    }
+
+    if plan.switch {
+        return switch(state, plan).await;
     }
 
     let _in_progress = InProgress::begin();
@@ -225,6 +248,35 @@ pub async fn relocate(
         to: plan.to.clone(),
         bytes: copied,
         skipped_links: found.links.len(),
+        switched: false,
+    })
+}
+
+async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<RelocationOutcome, String> {
+    if !data_dir::holds_game_data(&plan.to) || incomplete(&plan.to) {
+        return Err(format!(
+            "{} no longer holds OneClient game data.",
+            plan.to.display()
+        ));
+    }
+
+    let settled = state.settings.write().data_dir.replace(plan.to.clone());
+
+    if let Err(err) = save_current_settings(&state.settings).await {
+        state.settings.write().data_dir = settled;
+        return Err(format!("Your settings could not be saved: {err}"));
+    }
+
+    tracing::info!(
+        path = %plan.to.display(),
+        "switched to an existing data folder; a restart picks it up"
+    );
+
+    Ok(RelocationOutcome {
+        to: plan.to.clone(),
+        bytes: 0,
+        skipped_links: 0,
+        switched: true,
     })
 }
 
@@ -875,6 +927,39 @@ mod tests {
             manifest::load(&dir, manifest::GLOBAL_MANIFEST_NAME)
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_already_holding_game_data_is_switched_to_rather_than_filled() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_switch");
+
+        let shared = root.join("Shared Games");
+        polyio::create_dir_all(shared.join("clusters"))
+            .await
+            .unwrap();
+        polyio::write(shared.join(paths::DATABASE_FILE), b"db".as_slice())
+            .await
+            .unwrap();
+
+        let planned = plan(&state, &shared).await.unwrap();
+        assert!(
+            planned.switch,
+            "another install's data folder is used as it stands"
+        );
+        assert_eq!(planned.to, shared);
+        assert_eq!(planned.bytes, 0, "nothing is copied into it");
+
+        let unrelated = root.join(crate::settings::data_dir::FOLDER_NAME);
+        polyio::create_dir_all(&unrelated).await.unwrap();
+        polyio::write(unrelated.join("holiday.jpg"), b"mine".as_slice())
+            .await
+            .unwrap();
+
+        assert!(
+            plan(&state, &unrelated).await.is_err(),
+            "a folder with someone else's files in it is still refused"
         );
     }
 

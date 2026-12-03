@@ -41,7 +41,7 @@ impl Bundle {
             .ok_or(BundleError::InvalidLoader(row.mc_loader))?;
 
         let launcher_dir = paths::data_dir()?;
-        let path = launcher_dir.join(&row.disk_path);
+        let path = launcher_dir.join(row.disk_path.replace('\\', "/"));
 
         Ok(Self {
             remote_path: row.remote_path,
@@ -334,7 +334,7 @@ impl BundlesManager {
 
         let relative_disk_path = disk_path
             .strip_prefix(paths::data_dir()?)
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| disk_path.to_string_lossy().into_owned());
 
         let synced_at = Utc::now().to_rfc3339();

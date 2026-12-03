@@ -7,6 +7,7 @@ use interfrost::utils::get_path_from_artifact;
 
 use crate::error::McError;
 use crate::error::McResult;
+use crate::install::PRE_1_6_ASSETS;
 use crate::rules::validate_rules;
 use oneclient_common::Resolution;
 use oneclient_common::constants::{self, DUMMY_REPLACE_NEWLINE};
@@ -309,6 +310,38 @@ pub fn append_profile_game_arguments(
         option == "--tweakClass" || !extra.iter().any(|arg| arg == option)
     });
     args.extend(extra);
+}
+
+const LAUNCHWRAPPER_MAIN_CLASS: &str = "net.minecraft.launchwrapper.Launch";
+const LEGACY_LAUNCH_CLASS: &str = "LegacyLaunch";
+const LEGACY_LAUNCH_BYTES: &[u8] = include_bytes!("../assets/java/LegacyLaunch.class");
+
+fn uses_legacy_launch(main_class: &str, assets: &str, game_args: &[String]) -> bool {
+    main_class == LAUNCHWRAPPER_MAIN_CLASS
+        && assets == PRE_1_6_ASSETS
+        && !game_args.iter().any(|arg| arg.starts_with("--tweakClass"))
+}
+
+pub async fn legacy_main_class<'a>(
+    main_class: &'a str,
+    assets: &str,
+    game_args: &[String],
+    classpath: &mut String,
+) -> McResult<&'a str> {
+    if !uses_legacy_launch(main_class, assets, game_args) {
+        return Ok(main_class);
+    }
+
+    let dir = paths::caches_dir()?.join("legacy-launch");
+    let file = dir.join(format!("{LEGACY_LAUNCH_CLASS}.class"));
+    if polyio::read(&file).await.ok().as_deref() != Some(LEGACY_LAUNCH_BYTES) {
+        polyio::create_dir_all(&dir).await?;
+        polyio::write(&file, LEGACY_LAUNCH_BYTES).await?;
+    }
+
+    classpath.push_str(constants::CLASSPATH_SEPARATOR);
+    classpath.push_str(&dir.to_string_lossy());
+    Ok(LEGACY_LAUNCH_CLASS)
 }
 
 pub fn processor_arguments<T: AsRef<str>, S: std::hash::BuildHasher>(
@@ -637,7 +670,7 @@ mod tests {
         HashMap, Library, Path, SidedDataEntry, ZGC_MIN_CORES, ZGC_MIN_HEAP_MB,
         append_profile_game_arguments, classpaths, drop_repeated_arguments, get_library,
         is_collector_flag, java_arguments, minecraft_arguments, performance_flags,
-        processor_arguments, split_custom_args,
+        processor_arguments, split_custom_args, uses_legacy_launch,
     };
     use oneclient_common::Resolution;
 
@@ -1343,5 +1376,21 @@ mod tests {
 
         assert_eq!(args.iter().filter(|a| *a == "--tweakClass").count(), 2);
         assert_eq!(args.iter().filter(|a| *a == "--gameDir").count(), 1);
+    }
+
+    #[test]
+    fn only_vanilla_pre_1_6_uses_legacy_launch() {
+        let launch = "net.minecraft.launchwrapper.Launch";
+        let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(uses_legacy_launch(
+            launch,
+            "pre-1.6",
+            &args("Player token --gameDir /game")
+        ));
+        assert!(!uses_legacy_launch(
+            launch,
+            "pre-1.6",
+            &args("Player token --gameDir /game --tweakClass custom.Tweaker")
+        ));
     }
 }

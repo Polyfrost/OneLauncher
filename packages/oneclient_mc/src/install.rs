@@ -60,7 +60,69 @@ impl DownloadPlan {
 
 #[must_use]
 pub fn uses_legacy_assets(assets: &str) -> bool {
-    matches!(assets, "legacy" | "pre-1.6")
+    matches!(assets, "legacy" | PRE_1_6_ASSETS)
+}
+
+pub(crate) const PRE_1_6_ASSETS: &str = "pre-1.6";
+
+#[tracing::instrument(skip(version), fields(version_id = %version.id), level = "debug")]
+pub async fn copy_legacy_resources(version: &VersionInfo, game_dir: &Path) -> McResult<usize> {
+    if version.assets != PRE_1_6_ASSETS {
+        return Ok(0);
+    }
+
+    let index_path = paths::assets_index_dir()?.join(format!("{}.json", version.asset_index.id));
+    let index: AssetsIndex = polyio::read_json(&index_path).await?;
+    copy_resources(
+        index,
+        paths::legacy_assets_dir()?,
+        game_dir.join("resources"),
+    )
+    .await
+}
+
+async fn copy_resources(index: AssetsIndex, store: PathBuf, resources: PathBuf) -> McResult<usize> {
+    let missing = tokio::task::spawn_blocking(move || {
+        index
+            .objects
+            .into_iter()
+            .filter_map(|(name, asset)| {
+                let size = u64::from(asset.size);
+                let dest = asset_object_path(&resources, &name, &asset.hash, true);
+                if matches_expected_size(&dest, size) {
+                    return None;
+                }
+                let src = asset_object_path(&store, &name, &asset.hash, true);
+                if !matches_expected_size(&src, size) {
+                    tracing::warn!(path = %src.display(), "legacy resource is missing or belongs to another index");
+                    return None;
+                }
+                Some((src, dest))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+
+    let mut copied = 0;
+    for (src, dest) in &missing {
+        match copy_resource(src, dest).await {
+            Ok(()) => copied += 1,
+            Err(err) => {
+                tracing::warn!(path = %dest.display(), error = %err, "failed to copy a legacy resource");
+            }
+        }
+    }
+
+    Ok(copied)
+}
+
+async fn copy_resource(src: &Path, dest: &Path) -> McResult<()> {
+    if let Some(parent) = dest.parent() {
+        polyio::create_dir_all(parent).await?;
+    }
+    polyio::copy(src, dest).await?;
+    Ok(())
 }
 
 fn asset_object_path(dir: &Path, name: &str, hash: &str, legacy: bool) -> PathBuf {
@@ -2278,6 +2340,87 @@ mod tests {
         // Maven-coordinate libraries carry no artifact metadata
         assert!(matches_expected_size(&file, 0));
         assert!(!matches_expected_size(&dir.join("nope.bin"), 0));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_1_6_sounds_land_in_the_game_resources_folder() {
+        let dir = scratch("legacy-resources");
+        let store = dir.join("store");
+        let game = dir.join("game");
+        std::fs::create_dir_all(store.join("newsound").join("step")).unwrap();
+        std::fs::write(
+            store.join("newsound").join("step").join("grass1.ogg"),
+            b"ogg",
+        )
+        .unwrap();
+        let index = || AssetsIndex {
+            objects: [(
+                "newsound/step/grass1.ogg".to_string(),
+                Asset {
+                    hash: "0".repeat(40),
+                    size: 3,
+                },
+            )]
+            .into(),
+        };
+        let copied = game
+            .join("resources")
+            .join("newsound")
+            .join("step")
+            .join("grass1.ogg");
+
+        assert_eq!(
+            copy_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read(&copied).unwrap(), b"ogg");
+        assert!(
+            !std::fs::symlink_metadata(&copied)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        assert_eq!(
+            copy_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            0,
+            "a second launch leaves the copied files alone"
+        );
+
+        std::fs::write(&copied, b"x").unwrap();
+        assert_eq!(
+            copy_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            1,
+            "a file of the wrong size is replaced"
+        );
+        assert_eq!(std::fs::read(&copied).unwrap(), b"ogg");
+
+        let missing = AssetsIndex {
+            objects: [(
+                "newsound/step/gone.ogg".to_string(),
+                Asset {
+                    hash: "1".repeat(40),
+                    size: 3,
+                },
+            )]
+            .into(),
+        };
+        assert_eq!(
+            copy_resources(missing, store, game.join("resources"))
+                .await
+                .unwrap(),
+            0,
+            "an object missing from the store is skipped"
+        );
+        assert!(std::fs::symlink_metadata(game.join("resources/newsound/step/gone.ogg")).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -845,14 +845,24 @@ async fn edited_by_hand(services: &LauncherServices, path: &Path, hash: &str) ->
 
 const MASS_REMOVAL_FLOOR: usize = 3;
 
-// names in a manifest whose file is no longer on disk paired with the hash that identifies the row to disable
 async fn hand_removed_content(
     dir: &Path,
     content_type: ContentType,
     previous: Option<&MaterializedManifest>,
 ) -> Vec<(String, String)> {
+    let (mut removed, renamed) = hand_removed_or_renamed(dir, content_type, previous).await;
+    removed.extend(renamed);
+    removed
+}
+
+// names in a manifest whose file is no longer on disk paired with the hash that identifies the row to disable
+async fn hand_removed_or_renamed(
+    dir: &Path,
+    content_type: ContentType,
+    previous: Option<&MaterializedManifest>,
+) -> (Vec<(String, String)>, Vec<(String, String)>) {
     let Some(previous) = previous else {
-        return Vec::new();
+        return Default::default();
     };
 
     if polyio::read_dir(dir).await.is_err() {
@@ -860,7 +870,7 @@ async fn hand_removed_content(
             dir = %dir.display(),
             "cannot read the content folder; leaving activity alone"
         );
-        return Vec::new();
+        return Default::default();
     }
 
     let prefix = format!("{}/", content_type.folder_name());
@@ -878,28 +888,23 @@ async fn hand_removed_content(
             continue;
         }
 
-        let twin = polyio::sha1_file(dir.join(format!("{name}.disabled"))).await;
-        if twin.is_ok_and(|disk| polyio::normalize_hash(&disk) == entry.hash) {
+        if hash_matches(&dir.join(format!("{name}.disabled")), &entry.hash).await {
             renamed.push((name.to_owned(), entry.hash.clone()));
         } else {
             removed.push((name.to_owned(), entry.hash.clone()));
         }
     }
 
-    if !removed.is_empty()
-        && removed.len() + renamed.len() == considered
-        && considered >= MASS_REMOVAL_FLOOR
-    {
+    if renamed.is_empty() && removed.len() == considered && considered >= MASS_REMOVAL_FLOOR {
         tracing::warn!(
-            count = removed.len(),
+            count = considered,
             dir = %dir.display(),
             "everything materialized here is missing; reading that as a folder problem, not as deletions"
         );
-        return renamed;
+        return Default::default();
     }
 
-    removed.extend(renamed);
-    removed
+    (removed, renamed)
 }
 
 // turns hand-removed content off so the next launch stops putting it back
@@ -1179,40 +1184,38 @@ async fn sync_mods_folder(services: &LauncherServices, cluster: &Cluster) -> boo
         }
     }
 
-    let removed = {
+    let (removed, renamed) = {
         let _guard = manifest::lock().await;
         match manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME).await {
             Some(fresh) => {
                 let mut live = live_mod_entries(&previous, &linked);
                 live.entries.retain(|entry| fresh.entries.contains(entry));
-                hand_removed_content(&dir, ContentType::Mod, Some(&live)).await
+                hand_removed_or_renamed(&dir, ContentType::Mod, Some(&live)).await
             }
-            None => Vec::new(),
+            None => Default::default(),
         }
     };
-    let disabled = disable_removed(services, cluster, ContentType::Mod, removed.clone()).await;
+    let disabled = disable_removed(
+        services,
+        cluster,
+        ContentType::Mod,
+        removed.iter().chain(&renamed).cloned().collect(),
+    )
+    .await;
     changed |= !disabled.is_empty();
-    // A jar renamed to `<name>.disabled` was switched off in game, not removed;
-    // tracking the renamed copy lets the next launch clear or replace it
-    let mut parked = Vec::new();
-    let mut gone = Vec::new();
-    for (name, hash) in removed {
-        if !disabled.contains(&name) {
-            continue;
-        }
-        let twin = format!("{name}.disabled");
-        if polyio::sha1_file(dir.join(&twin))
-            .await
-            .is_ok_and(|disk| polyio::normalize_hash(&disk) == hash)
-        {
-            parked.push(ManifestEntry {
-                path: manifest::entry_path(ContentType::Mod.folder_name(), &twin),
-                hash,
-            });
-        } else {
-            gone.push(name);
-        }
-    }
+    let parked: Vec<ManifestEntry> = renamed
+        .into_iter()
+        .filter(|(name, _)| disabled.contains(name))
+        .map(|(name, hash)| ManifestEntry {
+            path: manifest::entry_path(ContentType::Mod.folder_name(), &format!("{name}.disabled")),
+            hash,
+        })
+        .collect();
+    let gone: Vec<String> = removed
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| disabled.contains(name))
+        .collect();
     if !gone.is_empty() {
         let (title, body) = removal_notice(&gone, cluster.shares_content(ContentType::Mod));
         services.events.notify(title).body(body).send();
@@ -1222,7 +1225,12 @@ async fn sync_mods_folder(services: &LauncherServices, cluster: &Cluster) -> boo
         return changed;
     };
     let mut current = next_mods_manifest(&previous, on_disk, &linked);
-    for entry in parked.iter().chain(&previous.entries) {
+    for entry in parked {
+        if !current.contains(&entry.path) {
+            current.entries.push(entry);
+        }
+    }
+    for entry in &previous.entries {
         let path = cluster_dir.join(&entry.path);
         let kept = if entry.path.ends_with(".disabled") {
             still_parked(&path, &entry.hash).await
@@ -1621,9 +1629,6 @@ async fn desired_linked(
     Ok(desired)
 }
 
-/// In-game mod managers list `<name>.disabled` as switched off, so disabled mods
-/// sit in the folder under that name. Only one copy per mod, and none for a mod
-/// that is already live, so switching one on in game never loads a mod twice.
 async fn parked_mods(
     services: &LauncherServices,
     mods_dir: &Path,
@@ -1686,12 +1691,16 @@ async fn parked_mods(
     Ok(parked)
 }
 
-/// A jar the user put under a parked name is theirs, and untracked so no launch prunes it
 async fn still_parked(path: &Path, hash: &str) -> bool {
-    polyio::read_link(path).await.is_ok()
-        || polyio::sha1_file(path)
-            .await
-            .is_ok_and(|disk| polyio::normalize_hash(&disk) == hash)
+    hash_matches(path, hash).await
+        || (polyio::read_link(path).await.is_ok()
+            && !polyio::try_exists(path).await.unwrap_or(true))
+}
+
+async fn hash_matches(path: &Path, hash: &str) -> bool {
+    polyio::sha1_file(path)
+        .await
+        .is_ok_and(|disk| polyio::normalize_hash(&disk) == hash)
 }
 
 async fn ours_or_free(dest: &Path, src: &Path, hash: &str) -> bool {
@@ -2044,9 +2053,7 @@ async fn cache_intact(src: &Path, hash: &str, size_bytes: Option<i64>) -> bool {
         return true;
     }
 
-    let intact = polyio::sha1_file(src)
-        .await
-        .is_ok_and(|disk| polyio::normalize_hash(&disk) == hash);
+    let intact = hash_matches(src, hash).await;
     if !intact {
         tracing::warn!(
             hash,
@@ -2109,7 +2116,7 @@ fn mods_copied(failed: &[String]) -> LauncherResult<()> {
     Err(GameError::ModCopyFailed(removal_summary(failed)).into())
 }
 
-/// Enabled mods that couldn't be copied are added to `failed_copies`
+/// Mods that couldn't be copied are added to `failed_copies`
 async fn link_desired(
     root: &Path,
     desired: &[Desired],
@@ -2123,7 +2130,9 @@ async fn link_desired(
             .join(item.content_type.folder_name())
             .join(&item.file_name);
 
-        let copy = copy_mod_files && item.content_type == ContentType::Mod;
+        let copy = copy_mod_files
+            && item.content_type == ContentType::Mod
+            && !item.file_name.ends_with(".disabled");
         let placed = if copy && copy_in_place(item, &dest).await {
             Ok(())
         } else {
@@ -2141,7 +2150,7 @@ async fn link_desired(
                     error = %err,
                     "failed to materialize content into the game directory"
                 );
-                if copy && !item.file_name.ends_with(".disabled") {
+                if copy {
                     failed_copies.push(item.file_name.clone());
                 }
             }
@@ -2168,10 +2177,7 @@ async fn copy_in_place(item: &Desired, dest: &Path) -> bool {
         (polyio::file_id(dest).await, polyio::file_id(&item.src).await),
         (Ok(placed), Ok(cached)) if placed == cached
     );
-    !same_file
-        && polyio::sha1_file(dest)
-            .await
-            .is_ok_and(|disk| polyio::normalize_hash(&disk) == polyio::normalize_hash(&item.hash))
+    !same_file && hash_matches(dest, &polyio::normalize_hash(&item.hash)).await
 }
 
 #[tracing::instrument(skip(services, cluster), fields(cluster_id = cluster.id), level = "debug")]
@@ -2327,8 +2333,6 @@ async fn clear_disabled_mod_files(services: &LauncherServices, cluster: &Cluster
         }
     }
 
-    // A live mod's `.disabled` twin would list it twice in game; only our own
-    // copies go, a different jar parked under that name is the user's
     for link in linked
         .iter()
         .filter(|link| link.enabled && link.content_type == ContentType::Mod)
@@ -3968,7 +3972,8 @@ mod tests {
             .await
             .unwrap();
         let removed = hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest)).await;
-        assert_eq!(removed, [("a.jar".to_owned(), jar_hash)]);
+        let names: Vec<&str> = removed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["b.jar", "c.jar", "a.jar"]);
 
         polyio::write(dir.join("a.jar.disabled"), b"other".as_slice())
             .await

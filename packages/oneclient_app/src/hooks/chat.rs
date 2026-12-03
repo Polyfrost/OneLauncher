@@ -4,7 +4,6 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use freya::prelude::spawn_global;
-use freya::query::{MutationStateData, UseMutation};
 use freya::radio::RadioStation;
 use oneclient_auth::MinecraftAccount;
 use oneclient_common::GameLoader;
@@ -1404,7 +1403,6 @@ impl Actions {
 
     pub fn create_cluster_and_join(
         &self,
-        mutation: UseMutation<ClusterMutation>,
         action: ClusterAction,
         invite_id: i32,
     ) {
@@ -1414,11 +1412,7 @@ impl Actions {
         let actions = self.clone();
         let owner = owner_of(self.station());
         spawn_global(async move {
-            let failed = matches!(
-                &*mutation.mutate_async(action).await.state(),
-                MutationStateData::Settled { res: Err(_), .. }
-            );
-            if !failed {
+            if ClusterMutation::run_detached(action).await.is_ok() {
                 finish_invite_join(actions, invite_id, owner, claim).await;
             }
         });

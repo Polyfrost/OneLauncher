@@ -15,6 +15,7 @@ use crate::state::{LauncherServices, LauncherState};
 use oneclient_cluster::remove_mods_link;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
+use oneclient_content::bundles::{BundlesManager, hidden_bundle_hashes};
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::fabric_version;
 use oneclient_content::packages::local_manifest::JarModId;
@@ -63,9 +64,10 @@ impl Unrestored {
     }
 }
 
-#[tracing::instrument(skip(services, cluster), fields(cluster_id = cluster.id, game_dir = %game_dir.display()), level = "debug")]
+#[tracing::instrument(skip(services, bundles, cluster), fields(cluster_id = cluster.id, game_dir = %game_dir.display()), level = "debug")]
 pub async fn materialize_content(
     services: &LauncherServices,
+    bundles: &BundlesManager,
     cluster: &Cluster,
     game_dir: &Path,
     mods_in_cluster: bool,
@@ -139,7 +141,7 @@ pub async fn materialize_content(
     }
 
     if mods_in_cluster {
-        sync_mods_folder(services, cluster).await;
+        sync_mods_folder(services, bundles, cluster).await;
     }
     drop(mods_sync);
     let previous_mods = manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME).await;
@@ -1189,6 +1191,43 @@ async fn disable_removed(
     disabled
 }
 
+async fn spare_hidden_libraries(
+    services: &LauncherServices,
+    bundles: &BundlesManager,
+    cluster: &Cluster,
+    dir: &Path,
+    removed: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    if removed.is_empty() {
+        return removed;
+    }
+
+    let hidden = match hidden_bundle_hashes(cluster.id, bundles, &services.content()).await {
+        Ok(hidden) => hidden,
+        Err(err) => {
+            tracing::warn!(cluster_id = cluster.id, error = %err, "cannot list the bundle files, so none are kept on");
+            return removed;
+        }
+    };
+
+    let mut kept = Vec::new();
+    for (name, hash) in removed {
+        let renamed_off = polyio::try_exists(&dir.join(format!("{name}.disabled")))
+            .await
+            .unwrap_or(false);
+        if hidden.contains(&hash) && !renamed_off {
+            tracing::info!(
+                cluster_id = cluster.id,
+                file = %name,
+                "a hidden bundle library is gone from the mods folder, restoring it on launch"
+            );
+        } else {
+            kept.push((name, hash));
+        }
+    }
+    kept
+}
+
 pub(crate) async fn lock_mods_sync(cluster_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
     static LOCKS: std::sync::Mutex<
         std::collections::BTreeMap<i64, std::sync::Arc<tokio::sync::Mutex<()>>>,
@@ -1230,7 +1269,7 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
     }
 
     if manifest::mods_live_in_cluster(&cluster_dir).await {
-        return sync_mods_folder(&state.services, &cluster).await;
+        return sync_mods_folder(&state.services, &state.bundles, &cluster).await;
     }
 
     let dir = cluster_dir.join(ContentType::Mod.folder_name());
@@ -1313,7 +1352,11 @@ fn merge_live_writes(
     current
 }
 
-async fn sync_mods_folder(services: &LauncherServices, cluster: &Cluster) -> bool {
+async fn sync_mods_folder(
+    services: &LauncherServices,
+    bundles: &BundlesManager,
+    cluster: &Cluster,
+) -> bool {
     let Ok(cluster_dir) = cluster.dir() else {
         return false;
     };
@@ -1424,6 +1467,7 @@ async fn sync_mods_folder(services: &LauncherServices, cluster: &Cluster) -> boo
             None => Vec::new(),
         }
     };
+    let removed = spare_hidden_libraries(services, bundles, cluster, &dir, removed).await;
     let disabled = disable_removed(services, cluster, ContentType::Mod, removed).await;
     if !disabled.is_empty() {
         changed = true;

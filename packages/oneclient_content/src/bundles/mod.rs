@@ -11,8 +11,8 @@ mod updates;
 pub use error::BundleError;
 pub use install::{
     can_undo_artifact, clusters_sharing_artifact, clusters_sharing_global_folders, delete_artifact,
-    detach_undo_artifacts, effective_enabled, enabled_bundle_bytes,
-    enabled_bundle_projects, extract_bundle_overrides_for_cluster, heal_bundle_activity,
+    detach_undo_artifacts, effective_enabled, enabled_bundle_bytes, enabled_bundle_projects,
+    extract_bundle_overrides_for_cluster, heal_bundle_activity, hidden_bundle_hashes,
     inherit_bundle_choices, install_bundle, install_cluster_bundles, install_enabled_bundle_files,
     install_package_from_bundle, list_cluster_bundle_overrides, on_user_disable_artifact,
     on_user_enable_artifact, on_user_remove_artifact, pending_bundle_choices,

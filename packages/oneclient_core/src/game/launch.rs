@@ -487,9 +487,6 @@ async fn start(
         jvm_args.push(arg);
     }
 
-    // Discord's detectable entry for Minecraft (app 1402418491272986635) matches java/javaw
-    // whose command line contains the vanilla main class. Loaders start through their own main
-    // class, so this makes Discord detect the game anyway.
     jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
 
     let crash_dir = cluster.dir()?.join("crash-reports");

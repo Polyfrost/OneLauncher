@@ -488,6 +488,8 @@ async fn start(
         jvm_args.push(arg);
     }
 
+    jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
+
     let crash_dir = cluster.dir()?.join("crash-reports");
     polyio::create_dir_all(&crash_dir).await.ok();
     let error_file = crash_dir.join("hs_err_pid").display().to_string();

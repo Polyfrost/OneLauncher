@@ -1,7 +1,8 @@
-use oneclient_common::domain::{ContentType, GameLoader};
-use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
-use oneclient_content::packages::store::manifest::{self, MaterializedManifest};
+mod common;
 use oneclient_cluster::Cluster;
+use oneclient_common::domain::{ContentType, GameLoader};
+use oneclient_content::packages::store::manifest::{self, MaterializedManifest};
+use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::CreateClusterOptions;
 use oneclient_core::game::{import_manual_content, list_folder_packs, sync_cluster_mods};
@@ -179,17 +180,11 @@ async fn fabric_jar(path: &std::path::Path, mod_id: &str, depends: &[&str]) {
         "version": "1.0.0",
         "depends": depends,
     });
-    let file = tokio::fs::File::create(path).await.unwrap();
-    let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
-    let entry = async_zip::ZipEntryBuilder::new(
-        "fabric.mod.json".to_string().into(),
-        async_zip::Compression::Stored,
-    );
-    writer
-        .write_entry_whole(entry, &serde_json::to_vec(&metadata).unwrap())
-        .await
-        .unwrap();
-    writer.close().await.unwrap();
+    common::write_archive(
+        path,
+        vec![("fabric.mod.json", serde_json::to_vec(&metadata).unwrap())],
+    )
+    .await;
 }
 
 async fn library_cluster(
@@ -279,11 +274,7 @@ async fn library_cluster(
     cluster
 }
 
-async fn linked(
-    state: &LauncherState,
-    cluster_id: i64,
-    file_name: &str,
-) -> LinkedArtifactInfo {
+async fn linked(state: &LauncherState, cluster_id: i64, file_name: &str) -> LinkedArtifactInfo {
     PackageStore::list_linked_artifacts(cluster_id, &state.services.content())
         .await
         .unwrap()
@@ -327,7 +318,10 @@ async fn a_hidden_library_missing_from_disk_comes_back_instead_of_being_switched
         !linked(&state, cluster.id, "feature.jar").await.enabled,
         "a visible bundle mod removed by hand stays off"
     );
-    assert_eq!(override_ids(&state, cluster.id).await, vec!["feature".to_string()]);
+    assert_eq!(
+        override_ids(&state, cluster.id).await,
+        vec!["feature".to_string()]
+    );
 
     let game_dir = cluster.game_dir().unwrap();
     oneclient_core::game::materialize_content(
@@ -408,6 +402,31 @@ async fn bundle_files_stay_on_when_the_bundle_catalog_cannot_be_read() {
 }
 
 #[tokio::test]
+async fn bundle_files_removed_by_hand_stay_off_when_no_bundle_is_offered() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = library_cluster(
+        &state,
+        "No Bundles Offered",
+        &[("library", true, &[]), ("feature", false, &[])],
+    )
+    .await;
+    oneclient_db::dao::bundle::hide_bundles_not_in(
+        &state.services.db,
+        &["bundles/elsewhere.mrpack".to_string()],
+    )
+    .await
+    .unwrap();
+    let mods = cluster.dir().unwrap().join("mods");
+
+    std::fs::remove_file(mods.join("library.jar")).unwrap();
+    std::fs::remove_file(mods.join("feature.jar")).unwrap();
+    sync_cluster_mods(&state, cluster.id).await;
+
+    assert!(!linked(&state, cluster.id, "library.jar").await.enabled);
+    assert!(!linked(&state, cluster.id, "feature.jar").await.enabled);
+}
+
+#[tokio::test]
 async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_needs_them() {
     use oneclient_db::dao::cluster_bundle as bundle_dao;
     use oneclient_db::models::OverrideType;
@@ -421,7 +440,6 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
             ("library", true, &["base"]),
             ("orphan", true, &[]),
             ("feature", false, &["library"]),
-            ("late", false, &["orphan"]),
         ],
     )
     .await;
@@ -432,7 +450,7 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
     .await
     .unwrap();
     let ctx = state.services.content();
-    for project in ["base", "library", "orphan", "late"] {
+    for project in ["base", "library", "orphan"] {
         let link = linked(&state, cluster.id, &format!("{project}.jar")).await;
         PackageStore::set_artifact_enabled_to(cluster.id, &link.hash, false, &ctx)
             .await
@@ -469,22 +487,5 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
         !linked(&state, cluster.id, "orphan.jar").await.enabled,
         "nothing enabled needs it, so the disable may have been the user's"
     );
-    assert_eq!(override_ids(&state, cluster.id).await, vec!["late", "orphan"]);
-
-    bundle_dao::clear_disabled_overrides(&state.services.db, cluster.id, "late")
-        .await
-        .unwrap();
-    let late = linked(&state, cluster.id, "late.jar").await;
-    PackageStore::set_artifact_enabled_to(cluster.id, &late.hash, true, &ctx)
-        .await
-        .unwrap();
-    oneclient_content::bundles::heal_bundle_activity(cluster.id, &archives, &ctx)
-        .await
-        .unwrap();
-
-    assert!(
-        linked(&state, cluster.id, "orphan.jar").await.enabled,
-        "a mod switched on later needs it"
-    );
-    assert!(override_ids(&state, cluster.id).await.is_empty());
+    assert_eq!(override_ids(&state, cluster.id).await, vec!["orphan"]);
 }

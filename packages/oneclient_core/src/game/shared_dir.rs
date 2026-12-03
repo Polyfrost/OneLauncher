@@ -954,11 +954,8 @@ async fn spare_hidden_libraries(
     let hidden = match hidden_bundle_hashes(cluster.id, bundles, &services.content()).await {
         Ok(hidden) => hidden,
         Err(err) => {
-            tracing::warn!(cluster_id = cluster.id, error = %err, "cannot tell which bundle files are hidden; leaving every bundle file on");
-            match bundle_dao::list_bundle_tracked(&services.db, cluster.id).await {
-                Ok(rows) => rows.into_iter().map(|row| row.hash).collect(),
-                Err(_) => return Vec::new(),
-            }
+            tracing::warn!(cluster_id = cluster.id, error = %err, "cannot list the bundle files, so none are kept on");
+            return removed;
         }
     };
 
@@ -971,7 +968,7 @@ async fn spare_hidden_libraries(
             tracing::info!(
                 cluster_id = cluster.id,
                 file = %name,
-                "a hidden bundle library is gone from the mods folder; restoring it on launch"
+                "a hidden bundle library is gone from the mods folder, restoring it on launch"
             );
         } else {
             kept.push((name, hash));

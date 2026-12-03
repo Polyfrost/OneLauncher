@@ -10,22 +10,29 @@ mod world_prompt;
 use modpack_prompt::{
     ModpackInstancePrompt, ModpackLoaderPrompt, ModpackVersionPrompt, cluster_version,
     cluster_versions, install_pick, instance_choices, loader_options, minecraft_choices,
+    prefer_release,
 };
 use world_prompt::WorldInstallPrompt;
 
 /// Projects shipping both a mod and a data pack tag the mod files with a loader
-fn preferred_version(
-    versions: &[oneclient_content::packages::types::VersionSummary],
+fn preferred_version<'a>(
+    versions: &'a [oneclient_content::packages::types::VersionSummary],
     content_type: oneclient_content::packages::ContentType,
-) -> Option<&oneclient_content::packages::types::VersionSummary> {
-    if content_type == oneclient_content::packages::ContentType::DataPack {
-        versions
-            .iter()
-            .find(|v| v.loaders.is_empty())
-            .or_else(|| versions.first())
-    } else {
-        versions.first()
+    installed: Option<&Installed>,
+) -> Option<&'a oneclient_content::packages::types::VersionSummary> {
+    let loaderless = content_type == oneclient_content::packages::ContentType::DataPack
+        && versions.iter().any(|v| v.loaders.is_empty());
+    let pool = versions
+        .iter()
+        .filter(move |v| !loaderless || v.loaders.is_empty());
+    let prerelease_installed = pool.clone().any(|v| {
+        !matches!(v.release_type, ReleaseType::Release)
+            && installed.is_some_and(|i| i.is_version(&v.version_id))
+    });
+    if prerelease_installed {
+        return pool.clone().next();
     }
+    prefer_release(pool)
 }
 pub use package::BrowserPackage;
 
@@ -107,6 +114,7 @@ use std::collections::HashMap;
 
 use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
+use oneclient_content::packages::types::ReleaseType;
 use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::{BundleFileKind, BundleWithUpdateStatus, LinkedArtifactInfo};
 use oneclient_db::models::OverrideType;
@@ -633,6 +641,74 @@ mod tests {
     use crate::view::onboarding::test_support::archive;
     use oneclient_content::packages::ContentType;
     use oneclient_core::{BundleFile, FileUpdateStatus};
+
+    #[test]
+    fn the_latest_install_skips_a_newer_beta_for_a_release() {
+        use oneclient_content::packages::types::VersionSummary;
+
+        let version = |id: &str, release_type, loaders: Vec<GameLoader>| VersionSummary {
+            version_id: id.to_string(),
+            project_id: String::new(),
+            name: String::new(),
+            version_number: String::new(),
+            published: Default::default(),
+            release_type,
+            game_versions: vec!["26.2".to_string()],
+            loaders,
+            downloads: 0,
+            file_size: 0,
+            dependencies: Vec::new(),
+            blocked: false,
+        };
+        let pick = |versions: &[VersionSummary], content_type| {
+            preferred_version(versions, content_type, None).map(|v| v.version_id.clone())
+        };
+        let fabric = || vec![GameLoader::Fabric];
+
+        let sodium = [
+            version("0.9.4-beta.1", ReleaseType::Beta, fabric()),
+            version("0.9.2", ReleaseType::Release, fabric()),
+        ];
+        assert_eq!(pick(&sodium, ContentType::Mod), Some("0.9.2".into()));
+
+        let betas = [
+            version("b2", ReleaseType::Beta, fabric()),
+            version("a1", ReleaseType::Alpha, fabric()),
+        ];
+        assert_eq!(pick(&betas, ContentType::Mod), Some("b2".into()));
+
+        let datapack = [
+            version("mod", ReleaseType::Release, fabric()),
+            version("pack-beta", ReleaseType::Beta, Vec::new()),
+        ];
+        assert_eq!(
+            pick(&datapack, ContentType::DataPack),
+            Some("pack-beta".into())
+        );
+
+        let installed = Installed {
+            source: InstallSource::Manual,
+            bundled_version: None,
+            versions: vec![InstalledVersion {
+                version_id: "0.9.4-beta.1".to_string(),
+                display_version: None,
+                hash: None,
+                enabled: true,
+                source: InstallSource::Manual,
+                bundle: None,
+            }],
+        };
+        let kept = preferred_version(&sodium, ContentType::Mod, Some(&installed));
+        assert_eq!(kept.map(|v| v.version_id.as_str()), Some("0.9.4-beta.1"));
+
+        let newer_beta = [
+            version("0.9.4-beta.3", ReleaseType::Beta, fabric()),
+            version("0.9.4-beta.1", ReleaseType::Beta, fabric()),
+            version("0.9.2", ReleaseType::Release, fabric()),
+        ];
+        let offered = preferred_version(&newer_beta, ContentType::Mod, Some(&installed));
+        assert_eq!(offered.map(|v| v.version_id.as_str()), Some("0.9.4-beta.3"));
+    }
 
     #[test]
     fn a_card_asks_for_the_versions_its_button_installs() {

@@ -453,7 +453,7 @@ impl Component for InstallButton {
         let latest = if add_to_cluster {
             cluster.as_ref().and_then(|c| cluster_version(&versions, c))
         } else {
-            preferred_version(&versions, self.content_type)
+            preferred_version(&versions, self.content_type, None)
         }
         .map(|v| v.version_id.clone());
         let is_datapack = self.content_type == ContentType::DataPack;

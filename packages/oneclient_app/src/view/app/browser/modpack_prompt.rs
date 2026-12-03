@@ -53,10 +53,8 @@ pub(crate) fn minecraft_choices(
             }
         }
         for loaders in loader_sets {
-            let same = || for_mc.iter().filter(|v| &v.loaders == loaders);
-            let Some(pick) = same()
-                .find(|v| matches!(v.release_type, ReleaseType::Release))
-                .or_else(|| same().next())
+            let Some(pick) =
+                prefer_release(for_mc.iter().copied().filter(|v| &v.loaders == loaders))
             else {
                 continue;
             };
@@ -239,10 +237,16 @@ pub(crate) fn cluster_version<'a>(
     versions: &'a [VersionSummary],
     cluster: &Cluster,
 ) -> Option<&'a VersionSummary> {
-    let fitting = || versions.iter().filter(|v| fits_cluster(v, cluster));
-    fitting()
+    prefer_release(versions.iter().filter(|v| fits_cluster(v, cluster)))
+}
+
+pub(crate) fn prefer_release<'a>(
+    versions: impl Iterator<Item = &'a VersionSummary> + Clone,
+) -> Option<&'a VersionSummary> {
+    versions
+        .clone()
         .find(|v| matches!(v.release_type, ReleaseType::Release))
-        .or_else(|| fitting().next())
+        .or_else(|| versions.clone().next())
 }
 
 pub(crate) fn instance_choices(

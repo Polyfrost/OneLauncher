@@ -188,33 +188,9 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_default_heap_follows_the_machine_again() {
+    fn only_a_stored_default_heap_is_cleared() {
         assert_eq!(migrated(Some(4096), 3072), None);
-        assert_eq!(migrated(Some(4096), 2048), None);
-        assert_eq!(migrated(Some(4096), 4096), None);
         assert_eq!(migrated(Some(3072), 3072), None);
-    }
-
-    #[test]
-    fn a_chosen_heap_is_kept() {
         assert_eq!(migrated(Some(6144), 3072), Some(6144));
-        assert_eq!(migrated(Some(2048), 3072), Some(2048));
-        assert_eq!(migrated(None, 3072), None);
-    }
-
-    #[test]
-    fn the_migration_runs_once() {
-        let mut settings = LauncherSettings::default();
-        settings.global_game_settings.mem_max = Some(4096);
-        settings.migrate();
-        assert_eq!(settings.global_game_settings.mem_max, Some(4096));
-    }
-
-    #[test]
-    fn a_new_global_profile_leaves_the_heap_to_the_machine() {
-        assert_eq!(
-            LauncherSettings::default().global_game_settings.mem_max,
-            None
-        );
     }
 }

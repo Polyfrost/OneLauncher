@@ -2334,11 +2334,7 @@ async fn import_manual_content_with(
         let (known, linked_hashes) = if own_packs {
             (
                 names_linked_here(&linked, content_type),
-                linked
-                    .iter()
-                    .filter(|link| link.content_type == content_type && link.enabled)
-                    .map(|link| link.hash.clone())
-                    .collect(),
+                hashes_linked_here(&linked, content_type),
             )
         } else {
             match artifact_dao::list_global_artifacts(&services.db, content_type as i64, &sharing)
@@ -2419,6 +2415,17 @@ fn names_linked_here(
         .collect()
 }
 
+fn hashes_linked_here(
+    linked: &[oneclient_content::packages::LinkedArtifactInfo],
+    content_type: ContentType,
+) -> HashSet<String> {
+    linked
+        .iter()
+        .filter(|link| link.content_type == content_type && link.enabled)
+        .map(|link| link.hash.clone())
+        .collect()
+}
+
 async fn import_from_dir(
     services: &LauncherServices,
     cluster: &Cluster,
@@ -2467,8 +2474,15 @@ async fn import_from_dir(
             if matches_disabled_link(services, cluster, &path, &sha1).await {
                 continue;
             }
-            if linked_hashes.contains(&sha1) {
-                tracing::debug!(file = name, "leaving a renamed copy of linked content in place");
+            if linked_hashes.contains(&sha1)
+                && mod_jar_path(services, &sha1)
+                    .await
+                    .is_some_and(|cached| cached.exists())
+            {
+                tracing::debug!(
+                    file = name,
+                    "leaving a renamed copy of linked content in place"
+                );
                 continue;
             }
             hash = Some(sha1);
@@ -2486,9 +2500,7 @@ async fn import_from_dir(
         {
             Some(Ok(row)) => {
                 tracing::debug!(file = name, "registered manually-added content");
-                if content_type != ContentType::Mod {
-                    linked_hashes.insert(row.hash.clone());
-                }
+                linked_hashes.insert(row.hash.clone());
                 if discard_originals {
                     discard_adopted_original(&row, &path, name).await;
                 }

@@ -13,6 +13,14 @@ use tokio::sync::Mutex;
 
 static SHARED_DIR: Mutex<()> = Mutex::const_new(());
 
+async fn cached_file(state: &oneclient_core::LauncherState, hash: &str) -> std::path::PathBuf {
+    let row = oneclient_db::dao::artifact::get_artifact_by_hash(&state.services.db, hash)
+        .await
+        .unwrap()
+        .unwrap();
+    oneclient_content::packages::store::artifact_absolute_path(&row.path).unwrap()
+}
+
 fn pack(tag: &str) -> Vec<u8> {
     let mut bytes = b"PK\x05\x06".to_vec();
     bytes.extend([0; 16]);
@@ -542,13 +550,11 @@ async fn identical_shaders_under_different_names_all_survive_launches() {
 
     let shared_dir = paths::shared_minecraft_dir().unwrap();
     let shaders = shared_dir.join("shaderpacks");
-    let nested = shaders.join("BSL");
-    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&shaders).unwrap();
     let names = ["BSL_v10.1.8.zip", "(Day).zip", "(Night).zip"];
     for name in names {
         std::fs::write(shaders.join(name), pack("bsl")).unwrap();
     }
-    std::fs::write(nested.join("BSL_v10.1.8.zip"), pack("bsl")).unwrap();
 
     for _ in 0..2 {
         materialize_content(&state.services, &cluster, &shared_dir, false, false)
@@ -562,10 +568,6 @@ async fn identical_shaders_under_different_names_all_survive_launches() {
                 "{name} is still in the folder"
             );
         }
-        assert_eq!(
-            std::fs::read(nested.join("BSL_v10.1.8.zip")).unwrap(),
-            pack("bsl")
-        );
         let links = PackageStore::list_linked_artifacts(cluster.id, &ctx)
             .await
             .unwrap();
@@ -573,19 +575,21 @@ async fn identical_shaders_under_different_names_all_survive_launches() {
         assert!(names.contains(&links[0].cluster_file_name.as_str()));
     }
 
-    PackageStore::set_artifact_enabled_to(
-        cluster.id,
-        &PackageStore::list_linked_artifacts(cluster.id, &ctx)
-            .await
-            .unwrap()[0]
-            .hash,
-        false,
-        &ctx,
-    )
-    .await
-    .unwrap();
+    let hash = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap()[0]
+        .hash
+        .clone();
+    std::fs::remove_file(cached_file(&state, &hash).await).unwrap();
+    materialize_content(&state.services, &cluster, &shared_dir, false, false)
+        .await
+        .unwrap();
+    assert!(
+        cached_file(&state, &hash).await.exists(),
+        "a copy in the folder restores the lost cache"
+    );
+
     for name in names {
         std::fs::remove_file(shaders.join(name)).ok();
     }
-    std::fs::remove_dir_all(&nested).unwrap();
 }

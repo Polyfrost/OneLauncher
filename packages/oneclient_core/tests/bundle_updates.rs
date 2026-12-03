@@ -3185,7 +3185,8 @@ async fn an_archive_that_fails_to_stage_keeps_the_previous_catalog() {
     .await;
 
     let before = state.bundles.catalog_revision();
-    assert!(state.bundles.sync(&content).await.is_err());
+    assert!(!state.bundles.sync(&content).await.unwrap());
+    assert!(state.bundles.is_incomplete());
 
     let root = oneclient_common::paths::bundles_dir().unwrap();
     assert_eq!(state.bundles.catalog_revision(), before);
@@ -3194,14 +3195,15 @@ async fn an_archive_that_fails_to_stage_keeps_the_previous_catalog() {
 }
 
 #[tokio::test]
-async fn an_offline_retry_of_a_failed_catalog_still_fails() {
+async fn an_offline_sync_stays_incomplete_until_the_server_answers() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let mut content = content_serving(
         &state,
-        vec![("fabric", "/not-a-zip.mrpack", b"junk".to_vec())],
+        vec![("fabric", "/reachable-once.mrpack", mrpack("reachable-once").await)],
     )
     .await;
-    assert!(state.bundles.sync(&content).await.is_err());
+    assert!(state.bundles.sync(&content).await.unwrap());
+    assert!(!state.bundles.is_incomplete());
 
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = closed.local_addr().unwrap().port();
@@ -3212,7 +3214,8 @@ async fn an_offline_retry_of_a_failed_catalog_still_fails() {
     })
     .unwrap();
 
-    assert!(state.bundles.sync(&content).await.is_err());
+    assert!(!state.bundles.sync(&content).await.unwrap());
+    assert!(state.bundles.is_incomplete());
 }
 
 #[tokio::test]

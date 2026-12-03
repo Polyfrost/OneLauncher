@@ -92,35 +92,38 @@ impl BundlesManager {
         self.catalog_revision.load(Ordering::Acquire)
     }
 
-    /// Errors while the catalog is incomplete, including when an offline run
-    /// falls back to the cached manifest of a catalog that never finished
     #[tracing::instrument(skip_all)]
     pub async fn sync(self: &Arc<Self>, ctx: &ContentCtx) -> ContentResult<bool> {
         let synced = self.sync_catalog(ctx).await;
-        self.incomplete.store(synced.is_err(), Ordering::Release);
-        synced
+        self.incomplete.store(!matches!(synced, Ok(Some(_))), Ordering::Release);
+        Ok(synced?.unwrap_or(false))
     }
 
-    async fn sync_catalog(self: &Arc<Self>, ctx: &ContentCtx) -> ContentResult<bool> {
+    pub fn is_incomplete(&self) -> bool {
+        self.incomplete.load(Ordering::Acquire)
+    }
+
+    async fn sync_catalog(self: &Arc<Self>, ctx: &ContentCtx) -> ContentResult<Option<bool>> {
         let syncing = Arc::clone(&self.syncing).lock_owned().await;
 
         let Some(fetched) = Self::fetch_manifest(ctx).await? else {
-            return Err(incomplete("no remote or cached manifest is available"));
+            return Ok(incomplete("no remote or cached manifest is available"));
         };
         let FetchedManifest {
             manifest,
             changed: manifest_changed,
             etag,
+            stale,
         } = fetched;
         *self.manifest.write().await = manifest.clone();
         self.archive_cache.write().await.clear();
 
         if !manifest_changed {
-            if self.incomplete.load(Ordering::Acquire) {
-                return Err(incomplete("the manifest is unchanged since a failed sync"));
+            if stale {
+                return Ok(incomplete("the manifest server is unreachable"));
             }
             tracing::debug!("bundles manifest unchanged; skipping per-bundle remote checks");
-            return Ok(false);
+            return Ok(Some(false));
         }
 
         let entries: Vec<RemoteBundleRef> = manifest
@@ -145,7 +148,7 @@ impl BundlesManager {
 
         if remote_paths.is_empty() {
             tracing::error!("bundle catalog listed no bundles; keeping the previous catalog");
-            return Ok(false);
+            return Ok(Some(false));
         }
 
         let bundles_root = paths::bundles_dir()?;
@@ -169,7 +172,7 @@ impl BundlesManager {
         }
 
         if !staged_all {
-            return Err(incomplete(
+            return Ok(incomplete(
                 "some bundles failed to download; keeping the previous catalog",
             ));
         }
@@ -186,14 +189,14 @@ impl BundlesManager {
         })??;
 
         if !published_all {
-            return Err(incomplete("some bundles failed to publish"));
+            return Ok(incomplete("some bundles failed to publish"));
         }
         if let Some(etag) = etag {
             let manifest_path = paths::bundles_dir()?.join("metadata.json");
             oneclient_net::commit_etag(&manifest_path, &etag).await;
         }
 
-        Ok(true)
+        Ok(Some(true))
     }
 
     pub async fn cache_archive_manifest(
@@ -383,6 +386,7 @@ impl BundlesManager {
             manifest: fetched.json()?,
             changed: fetched.changed,
             etag: fetched.etag,
+            stale: fetched.stale,
         }))
     }
 }
@@ -393,10 +397,9 @@ impl Default for BundlesManager {
     }
 }
 
-fn incomplete(reason: &str) -> ContentError {
-    ContentError::InvalidData {
-        reason: format!("bundle catalog incomplete: {reason}"),
-    }
+fn incomplete(reason: &str) -> Option<bool> {
+    tracing::warn!("bundle catalog incomplete: {reason}");
+    None
 }
 
 fn remote_file_name(remote_path: &str) -> &str {
@@ -453,6 +456,7 @@ struct FetchedManifest {
     manifest: RemoteBundleManifest,
     changed: bool,
     etag: Option<String>,
+    stale: bool,
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]

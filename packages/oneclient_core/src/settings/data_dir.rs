@@ -5,6 +5,7 @@ use oneclient_common::paths;
 
 use super::launcher::LauncherSettings;
 use super::store::save_settings;
+use crate::relocate;
 
 pub const FOLDER_NAME: &str = "OneClient";
 const LOW_SPACE_BYTES: u64 = 5 * 1000 * 1000 * 1000;
@@ -29,6 +30,14 @@ pub struct DataDirCheck {
     pub warning: Option<String>,
 }
 
+pub(crate) fn is_os_clutter(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        OS_CLUTTER
+            .iter()
+            .any(|junk| junk.eq_ignore_ascii_case(name))
+    })
+}
+
 pub async fn looks_empty(dir: &Path, ignored: &[OsString]) -> bool {
     let Ok(mut entries) = polyio::read_dir(dir).await else {
         return true;
@@ -45,10 +54,7 @@ pub async fn looks_empty(dir: &Path, ignored: &[OsString]) -> bool {
             return false;
         };
 
-        if !OS_CLUTTER
-            .iter()
-            .any(|junk| junk.eq_ignore_ascii_case(name))
-        {
+        if !is_os_clutter(name.as_ref()) {
             return false;
         }
     }
@@ -84,7 +90,31 @@ pub fn is_default(dir: &Path) -> bool {
 }
 
 pub async fn check(picked: &Path) -> Result<DataDirCheck, String> {
-    check_exact(&resolve(picked).await).await
+    let path = resolve(picked).await;
+
+    if holds_game_data(&path) {
+        if relocate::incomplete(&path) {
+            return Err(format!(
+                "{} holds a move that was interrupted. Pick another folder.",
+                path.display()
+            ));
+        }
+
+        if let Some(reason) = relocate::moved_away(&path).await {
+            return Err(reason);
+        }
+    }
+
+    check_exact(&path).await
+}
+
+pub async fn adopt(path: &Path) -> Result<(), String> {
+    if !holds_game_data(path) {
+        return Ok(());
+    }
+
+    let id = relocate::install_id().await?;
+    relocate::claim(path, &id).await
 }
 
 pub async fn check_exact(path: &Path) -> Result<DataDirCheck, String> {
@@ -126,6 +156,8 @@ pub async fn apply(picked: Option<PathBuf>) -> Result<(), String> {
         polyio::create_dir_all(&checked.path)
             .await
             .map_err(|err| format!("Couldn't create {}: {err}", checked.path.display()))?;
+
+        adopt(&checked.path).await?;
 
         settings.data_dir = Some(checked.path.clone());
         chosen = Some(checked.path);
@@ -260,6 +292,75 @@ mod tests {
         );
 
         std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    async fn game_data(dir: &Path) {
+        polyio::create_dir_all(dir.join("clusters")).await.unwrap();
+        polyio::write(dir.join(paths::DATABASE_FILE), b"db".as_slice())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn onboarding_refuses_a_data_folder_that_moved_or_is_half_copied() {
+        let root = polyio::testing::ScratchDir::new("data_dir_onboarding_refuse");
+
+        let moved = root.join("Moved");
+        game_data(&moved).await;
+        polyio::write(
+            moved.join(relocate::MOVED_MARKER),
+            b"E:\\OneClient".as_slice(),
+        )
+        .await
+        .unwrap();
+        let refused = check(&moved).await.unwrap_err();
+        assert!(refused.contains("E:\\OneClient"), "{refused}");
+
+        let half = root.join("Half");
+        game_data(&half).await;
+        polyio::write(half.join(relocate::IN_PROGRESS_MARKER), b"".as_slice())
+            .await
+            .unwrap();
+        assert!(check(&half).await.is_err());
+
+        let shared = root.join("Shared");
+        game_data(&shared).await;
+        assert_eq!(check(&shared).await.unwrap().path, shared);
+    }
+
+    #[tokio::test]
+    async fn onboarding_into_a_data_folder_only_adds_this_install_s_claim() {
+        let _state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("data_dir_onboarding_claim");
+        let shared = root.join("Shared");
+        game_data(&shared).await;
+
+        adopt(&shared).await.unwrap();
+
+        let id = relocate::install_id().await.unwrap();
+        let mut top: Vec<_> = std::fs::read_dir(&shared)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        top.sort();
+        assert_eq!(
+            top,
+            [
+                OsString::from(relocate::CLAIMS_DIR),
+                OsString::from("clusters"),
+                OsString::from(paths::DATABASE_FILE)
+            ]
+        );
+        let claims: Vec<_> = std::fs::read_dir(shared.join(relocate::CLAIMS_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(claims, [OsString::from(id)]);
+
+        let empty = root.join("Empty");
+        polyio::create_dir_all(&empty).await.unwrap();
+        adopt(&empty).await.unwrap();
+        assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
     }
 
     #[tokio::test]

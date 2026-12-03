@@ -4835,6 +4835,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "reqwest-websocket",
+ "same-file",
  "sanitize-filename",
  "sentry",
  "sentry-tracing",

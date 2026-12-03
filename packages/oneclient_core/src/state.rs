@@ -135,6 +135,17 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
 
     let background = Arc::clone(state);
     tokio::spawn(async move {
+        if let Some(warning) = crate::relocate::claim_current_dir().await {
+            tracing::warn!("{warning}");
+            background
+                .services
+                .events
+                .notify("Your game data moved")
+                .body(warning)
+                .error()
+                .send();
+        }
+
         sweep_java_scratch_files().await;
         crate::migration::launchers::sweep_instance_archives().await;
         background.clusters.sweep_trash().await;

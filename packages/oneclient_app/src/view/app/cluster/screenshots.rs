@@ -6,7 +6,7 @@ use oneclient_core::settings::ViewLayout;
 
 use crate::components::{
     Button, ContextMenu, Icon, IconType, LocalImage, OverlayPopup, ScreenshotViewer, ScrollArea,
-    Segment, SegmentedControl, open_folder_button, screenshot_context_menu,
+    screenshot_context_menu,
 };
 use crate::hooks::{
     ScreenshotAction, Selection, query_is_loading, try_cluster_screenshots,
@@ -20,6 +20,7 @@ use crate::ui::{border_all_color, flow_grid, fmt_date, grid_columns_for_width};
 use crate::utils::{format_res, format_size};
 
 use super::cluster_not_found;
+use super::folder_list::{CONTROL_H, folder_button, layout_toggle};
 use crate::hooks::use_cluster;
 
 const THUMB_EDGE: u32 = 480;
@@ -77,6 +78,7 @@ impl Component for ClusterScreenshots {
         let content: Element = if shots.is_empty() {
             empty_state(query_is_loading(&query)).into_element()
         } else {
+            let covered = viewing.read().is_some() || menu.read().is_some();
             let mut items: Vec<Element> = Vec::new();
             for (idx, info) in shots.iter().enumerate() {
                 let info = info.clone();
@@ -103,6 +105,7 @@ impl Component for ClusterScreenshots {
                         info,
                         selected: is_selected,
                         edit_mode: editing,
+                        covered,
                         on_activate: on_activate.into(),
                         on_context,
                     }
@@ -252,13 +255,7 @@ fn toolbar_row(
     let mut right = rect()
         .horizontal()
         .cross_align(Alignment::Center)
-        .spacing(10.)
-        .maybe_child(
-            (!editing)
-                .then_some(folder)
-                .flatten()
-                .map(open_folder_button),
-        );
+        .spacing(8.);
 
     if editing {
         let every = count > 0 && count == all_paths.len();
@@ -275,7 +272,7 @@ fn toolbar_row(
             .child(
                 Button::new()
                     .secondary()
-                    .small()
+                    .height(Size::px(CONTROL_H))
                     .on_press(move |_| selection.toggle_all(&all_paths))
                     .text(if every {
                         t("oneclient.cluster.package_manager.select.unselect_all")
@@ -286,7 +283,7 @@ fn toolbar_row(
             .maybe_child((count > 0 && !every).then(|| {
                 Button::new()
                     .ghost()
-                    .small()
+                    .height(Size::px(CONTROL_H))
                     .enabled(count > 0)
                     .on_press(move |_| selection.clear())
                     .text(t("oneclient.cluster.screenshots.deselect_all"))
@@ -295,7 +292,7 @@ fn toolbar_row(
             .child(
                 Button::new()
                     .danger()
-                    .small()
+                    .height(Size::px(CONTROL_H))
                     .enabled(count > 0)
                     .on_press(move |_| confirm_delete.set(true))
                     .child(Icon::new(IconType::Trash01).size(14.))
@@ -307,22 +304,18 @@ fn toolbar_row(
             .child(
                 Button::new()
                     .ghost()
-                    .small()
+                    .height(Size::px(CONTROL_H))
                     .on_press(move |_| selection.exit())
                     .text(t("oneclient.common.cancel")),
             );
     } else {
         right = right
-            .child(
-                SegmentedControl::new(view_mode)
-                    .equal_width(40.)
-                    .segment(Segment::new(ViewLayout::Grid).icon(IconType::DotsGrid))
-                    .segment(Segment::new(ViewLayout::List).icon(IconType::ParagraphWrap)),
-            )
+            .child(layout_toggle(view_mode))
+            .maybe_child(folder.map(folder_button))
             .child(
                 Button::new()
                     .secondary()
-                    .small()
+                    .height(Size::px(CONTROL_H))
                     .enabled(!shots.is_empty())
                     .on_press(move |_| selection.enter())
                     .child(Icon::new(IconType::Pencil01).size(14.))
@@ -453,7 +446,47 @@ fn res_badge(res: Option<(u32, u32)>) -> Option<Element> {
     })
 }
 
-fn preview_box(path: PathBuf, height: f32, res: Option<(u32, u32)>) -> impl IntoElement {
+/// Copies the screenshot from the preview's bottom-left corner, mirroring the resolution badge.
+/// Always mounted and only faded in so the tile's hover never flickers as it appears.
+fn copy_chip(
+    visible: bool,
+    mut hovered: State<bool>,
+    mut on_copy: impl FnMut() + 'static,
+) -> Element {
+    rect()
+        .position(Position::new_absolute().bottom(7.).left(7.))
+        .layer(Layer::Relative(3))
+        .width(Size::px(26.))
+        .height(Size::px(26.))
+        .center()
+        .corner_radius(rounded(6.))
+        .background(Color::from_argb(
+            if *hovered.read() { 220 } else { 170 },
+            0,
+            0,
+            0,
+        ))
+        .opacity(if visible { 1. } else { 0. })
+        .cursor(CursorIcon::Pointer)
+        .a11y_role(AccessibilityRole::Button)
+        .a11y_alt(t("oneclient.common.copy"))
+        .on_pointer_enter(move |_| hovered.set(true))
+        .on_pointer_leave(move |_| hovered.set(false))
+        // The tile behind opens the screenshot on press
+        .on_press(move |e: Event<PressEventData>| {
+            e.stop_propagation();
+            on_copy();
+        })
+        .child(Icon::new(IconType::Copy01).size(14.).color(Color::WHITE))
+        .into_element()
+}
+
+fn preview_box(
+    path: PathBuf,
+    height: f32,
+    res: Option<(u32, u32)>,
+    overlay: Option<Element>,
+) -> impl IntoElement {
     rect()
         .width(Size::fill())
         .height(Size::px(height))
@@ -466,6 +499,7 @@ fn preview_box(path: PathBuf, height: f32, res: Option<(u32, u32)>) -> impl Into
                 .retained(true),
         )
         .maybe_child(res_badge(res))
+        .maybe_child(overlay)
         .margin(1.)
         .into_element()
 }
@@ -475,6 +509,8 @@ struct ScreenshotTile {
     info: ScreenshotInfo,
     selected: bool,
     edit_mode: bool,
+    /// The viewer or a menu is on top, so the pointer isn't really over the tile
+    covered: bool,
     on_activate: EventHandler<()>,
     on_context: EventHandler<(f32, f32)>,
 }
@@ -483,6 +519,14 @@ impl Component for ScreenshotTile {
     fn render(&self) -> impl IntoElement {
         let info = self.info.clone();
         let mut hovered = use_state(|| false);
+        let dispatch = use_dispatch();
+        // Tracked by position: enter and leave flicker as the copy button comes and goes
+        let mut area = use_state(Area::default);
+        let mut over = use_state(|| false);
+        let show_copy = *over.read() && !self.covered;
+        let copy_hover = use_state(|| false);
+        let can_copy = !self.edit_mode;
+        let copy_path = info.path.clone();
 
         let selected = self.selected;
         let on_activate = self.on_activate.clone();
@@ -507,6 +551,14 @@ impl Component for ScreenshotTile {
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovered.set(true))
             .on_pointer_leave(move |_| hovered.set(false))
+            .on_sized(move |e: Event<SizedEventData>| area.set_if_modified(e.area))
+            .on_global_pointer_move(move |e: Event<PointerEventData>| {
+                let at = e.global_location();
+                let a = *area.peek();
+                let inside = (a.min_x()..=a.max_x()).contains(&(at.x as f32))
+                    && (a.min_y()..=a.max_y()).contains(&(at.y as f32));
+                over.set_if_modified(inside);
+            })
             .on_press(move |_| on_activate.call(()))
             .on_secondary_down(move |e: Event<PressEventData>| {
                 if let PressEventData::Mouse(m) = e.data() {
@@ -517,6 +569,18 @@ impl Component for ScreenshotTile {
                 info.path.clone(),
                 TILE_PREVIEW_H,
                 info.resolution,
+                can_copy.then(|| {
+                    copy_chip(show_copy, copy_hover, move || {
+                        crate::platform::copy_image_to_clipboard(copy_path.clone());
+                        dispatch
+                            .notify(t("oneclient.components.button.copied"))
+                            .body(t("oneclient.components.screenshot_viewer.copied"))
+                            .info()
+                            .icon(IconType::ClipboardCheck)
+                            .toast_only()
+                            .send();
+                    })
+                }),
             ))
             .child(
                 rect()

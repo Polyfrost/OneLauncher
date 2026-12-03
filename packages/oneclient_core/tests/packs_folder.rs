@@ -753,7 +753,7 @@ async fn identical_shaders_under_different_names_all_survive_launches() {
     }
 
     for _ in 0..2 {
-        materialize_content(&state.services, &cluster, &shared_dir, false, false)
+        materialize_content(&state.services, &state.bundles, &cluster, &shared_dir, false, false)
             .await
             .unwrap();
 
@@ -777,7 +777,7 @@ async fn identical_shaders_under_different_names_all_survive_launches() {
         .hash
         .clone();
     std::fs::remove_file(cached_file(&state, &hash).await).unwrap();
-    materialize_content(&state.services, &cluster, &shared_dir, false, false)
+    materialize_content(&state.services, &state.bundles, &cluster, &shared_dir, false, false)
         .await
         .unwrap();
     assert!(

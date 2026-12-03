@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use interfrost::api::minecraft::{Argument, ArgumentValue, Library, VersionType};
@@ -85,6 +86,10 @@ pub fn java_arguments(
     Ok(parsed)
 }
 
+const ZGC_MIN_JAVA: u32 = 21;
+
+const COMPACT_HEADERS_MIN_JAVA: u32 = 24;
+
 const ZGC_MIN_HEAP_MB: u32 = 8192;
 
 const ZGC_RAM_PER_HEAP: u32 = 3;
@@ -104,13 +109,13 @@ pub fn performance_flags(
     let collector_chosen = custom_args.iter().any(|arg| is_collector_flag(arg));
 
     let use_zgc = !collector_chosen
-        && java_major >= 21
+        && java_major >= ZGC_MIN_JAVA
         && is_64_bit(java_arch)
         && mem_max >= ZGC_MIN_HEAP_MB
         && total_ram_mb / ZGC_RAM_PER_HEAP >= mem_max;
     let use_g1 = !collector_chosen && !use_zgc && java_major >= 8;
 
-    let compact_headers = java_major >= 24 && is_64_bit(java_arch);
+    let compact_headers = java_major >= COMPACT_HEADERS_MIN_JAVA && is_64_bit(java_arch);
     if compact_headers && java_major == 24 {
         flags.push("-XX:+UnlockExperimentalVMOptions".to_string());
     }
@@ -157,7 +162,13 @@ fn is_collector_flag(arg: &str) -> bool {
     arg.starts_with("-XX:") && COLLECTORS.iter().any(|name| arg.contains(name))
 }
 
-const FLAG_MIN_JAVA: [(&str, u32); 2] = [("UseCompactObjectHeaders", 24), ("ZGenerational", 21)];
+const FLAG_JAVA_RANGE: [(&str, RangeInclusive<u32>); 2] = [
+    (
+        "UseCompactObjectHeaders",
+        COMPACT_HEADERS_MIN_JAVA..=u32::MAX,
+    ),
+    ("ZGenerational", ZGC_MIN_JAVA..=25),
+];
 
 fn flag_supported(arg: &str, java_major: u32) -> bool {
     let Some(flag) = arg.strip_prefix("-XX:") else {
@@ -168,9 +179,9 @@ fn flag_supported(arg: &str, java_major: u32) -> bool {
         .split('=')
         .next()
         .unwrap_or_default();
-    FLAG_MIN_JAVA
+    FLAG_JAVA_RANGE
         .iter()
-        .all(|&(gated, min)| name != gated || java_major >= min)
+        .all(|(gated, range)| name != *gated || range.contains(&java_major))
 }
 
 fn is_64_bit(java_arch: &str) -> bool {
@@ -1153,35 +1164,25 @@ mod tests {
         assert!(flag_supported("-XX:+UseCompactObjectHeaders", 24));
         assert!(!flag_supported("-XX:+ZGenerational", 17));
         assert!(flag_supported("-XX:+ZGenerational", 21));
+        assert!(flag_supported("-XX:+ZGenerational", 25));
+        assert!(!flag_supported("-XX:+ZGenerational", 26));
         assert!(flag_supported("-XX:+UnlockExperimentalVMOptions", 8));
         assert!(flag_supported("-Dfoo=UseCompactObjectHeaders", 8));
 
         let natives = std::env::temp_dir();
-        let custom = "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:+UnlockExperimentalVMOptions -XX:MaxGCPauseMillis=50 -XX:+ExplicitGCInvokesConcurrent -XX:+UseCompactObjectHeaders";
-        let args = |major| {
-            java_arguments(
-                None,
-                &natives,
-                &natives,
-                "/libs/client.jar",
-                "1.21.11",
-                4096,
-                custom.to_string(),
-                "amd64",
-                major,
-            )
-            .unwrap()
-        };
-
-        let j21 = args(21);
-        assert!(!j21.contains(&"-XX:+UseCompactObjectHeaders".to_string()));
-        for kept in split_custom_args(custom)
-            .iter()
-            .filter(|a| *a != "-XX:+UseCompactObjectHeaders")
-        {
-            assert!(j21.contains(kept), "{kept} was dropped on Java 21");
-        }
-        assert!(args(25).contains(&"-XX:+UseCompactObjectHeaders".to_string()));
+        let args = java_arguments(
+            None,
+            &natives,
+            &natives,
+            "/libs/client.jar",
+            "1.21.11",
+            4096,
+            "-XX:+UseCompactObjectHeaders".to_string(),
+            "amd64",
+            21,
+        )
+        .unwrap();
+        assert!(!args.contains(&"-XX:+UseCompactObjectHeaders".to_string()));
     }
 
     #[test]

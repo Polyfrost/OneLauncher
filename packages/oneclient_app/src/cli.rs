@@ -1,3 +1,5 @@
+use crate::protocol::launch_folder;
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Cli {
     pub launch: Option<String>,
@@ -11,9 +13,9 @@ impl Cli {
 
         while let Some(arg) = args.next() {
             if let Some(value) = arg.strip_prefix("--launch=") {
-                cli.launch = non_empty(value.to_string());
+                cli.launch = launch_folder(value);
             } else if arg == "--launch" {
-                cli.launch = args.next().and_then(non_empty);
+                cli.launch = args.next().as_deref().and_then(launch_folder);
             } else if let Some(value) = arg.strip_prefix("--share=") {
                 cli.share = share_code(value);
             } else if arg == "--share" {
@@ -31,11 +33,6 @@ impl Cli {
 
 fn share_code(value: &str) -> Option<String> {
     oneclient_core::sharing::ShareCode::parse(value).map(|code| code.as_str().to_string())
-}
-
-fn non_empty(value: String) -> Option<String> {
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[must_use]

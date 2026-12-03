@@ -29,8 +29,8 @@ use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
-    self as arguments, download_minecraft, download_version_info, game_files_missing,
-    get_loader_version, resolve_minecraft_version,
+    self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
+    game_files_missing, get_loader_version, resolve_minecraft_version,
 };
 
 pub fn is_running(state: &LauncherState, cluster_id: i64) -> bool {
@@ -415,6 +415,7 @@ async fn start(
 
     match crate::game::materialize_content(
         &state.services,
+        &state.bundles,
         &cluster,
         &cwd,
         mods_in_cluster,
@@ -444,6 +445,10 @@ async fn start(
         .await;
     }
 
+    if let Err(err) = copy_legacy_resources(&version_info, &cwd).await {
+        tracing::warn!(cluster_id, error = %err, "failed to copy legacy resources into the game dir");
+    }
+
     let client_jar = paths::versions_dir()?
         .join(&version_name)
         .join(format!("{version_name}.jar"));
@@ -454,13 +459,42 @@ async fn start(
 
     let arg_map = version_info.arguments.clone().unwrap_or_default();
 
-    let classpaths = arguments::classpaths(
+    oneclient_cluster::logs::censor_username(&account.username);
+
+    let mut mc_args = arguments::minecraft_arguments(
+        arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
+        version_info.minecraft_arguments.as_deref(),
+        &account.access_token,
+        &account.username,
+        account.id,
+        &version.id,
+        &version_info.asset_index.id,
+        &cwd,
+        &assets,
+        version.type_,
+        profile.resolution.unwrap_or_default(),
+        &java.os_arch,
+    )?;
+    arguments::append_profile_game_arguments(
+        &mut mc_args,
+        profile.force_fullscreen,
+        profile.game_args.as_deref(),
+    );
+
+    let mut classpaths = arguments::classpaths(
         &libraries,
         &version_info.libraries,
         &client_jar,
         &java.os_arch,
         updated,
     )?;
+    let main_class = arguments::legacy_main_class(
+        &version_info.main_class,
+        &version_info.assets,
+        &mc_args,
+        &mut classpaths,
+    )
+    .await?;
 
     let mut jvm_args = arguments::java_arguments(
         arg_map.get(&ArgumentType::Jvm).map(Vec::as_slice),
@@ -487,34 +521,14 @@ async fn start(
         jvm_args.push(arg);
     }
 
+    jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
+
     let crash_dir = cluster.dir()?.join("crash-reports");
     polyio::create_dir_all(&crash_dir).await.ok();
     let error_file = crash_dir.join("hs_err_pid").display().to_string();
     jvm_args.insert(
         0,
         format!("-XX:ErrorFile={}%p.log", error_file.replace('%', "%%")),
-    );
-
-    oneclient_cluster::logs::censor_username(&account.username);
-
-    let mut mc_args = arguments::minecraft_arguments(
-        arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
-        version_info.minecraft_arguments.as_deref(),
-        &account.access_token,
-        &account.username,
-        account.id,
-        &version.id,
-        &version_info.asset_index.id,
-        &cwd,
-        &assets,
-        version.type_,
-        profile.resolution.unwrap_or_default(),
-        &java.os_arch,
-    )?;
-    arguments::append_profile_game_arguments(
-        &mut mc_args,
-        profile.force_fullscreen,
-        profile.game_args.as_deref(),
     );
 
     drop(launch_slot);
@@ -535,7 +549,7 @@ async fn start(
         cwd = %cwd.display(),
         "spawning minecraft process"
     );
-    tracing::debug!(cluster_id, ?jvm_args, main_class = %version_info.main_class, "jvm arguments");
+    tracing::debug!(cluster_id, ?jvm_args, %main_class, "jvm arguments");
 
     let java_exe = oneclient_java::legacy_gl_executable(Path::new(&java.absolute_path)).await;
     let (mut command, wrapper) = base_command(&profile, &java_exe.to_string_lossy());
@@ -548,7 +562,7 @@ async fn start(
 
     command
         .args(jvm_args)
-        .arg(&version_info.main_class)
+        .arg(main_class)
         .args(mc_args)
         .current_dir(&cwd);
 
@@ -591,6 +605,9 @@ async fn start(
     // so stdout and stderr interleave instead of overwriting
     let handles = match tokio::fs::File::create(&log_path).await {
         Ok(mut out) => {
+            if let Err(err) = polyio::set_owner_only(&log_path) {
+                tracing::warn!(cluster_id, error = %err, "failed to restrict the game log permissions");
+            }
             if let Err(err) = out.write_all(header.as_bytes()).await {
                 tracing::warn!(cluster_id, error = %err, "failed to write the launch header");
             }
@@ -622,6 +639,9 @@ async fn start(
 
     stage(LaunchStage::Running);
     state.games.set_pid(cluster_id, pid);
+    if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
+        tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
+    }
     state.discord.set_presence(Presence::Playing {
         cluster: cluster.name.clone(),
         mc_version: cluster.mc_version.clone(),
@@ -1118,13 +1138,32 @@ fn gamemode_wrapper(profile: &GameSettingsProfile, wrapper: Option<&str>) -> Opt
     })
 }
 
+fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "APIKEY",
+        "API_KEY",
+        "CREDENTIAL",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+}
+
 fn command_line(command: &std::process::Command) -> String {
     let mut out = String::new();
     for (key, value) in command.get_envs() {
         let (key, Some(value)) = (key.to_string_lossy(), value) else {
             continue;
         };
-        let value = shell_quote(&value.to_string_lossy());
+        let value = if is_secret_key(&key) {
+            "[censored]".to_string()
+        } else {
+            shell_quote(&value.to_string_lossy())
+        };
         #[cfg(not(windows))]
         let _ = write!(out, "{key}={value} ");
         #[cfg(windows)]
@@ -1139,10 +1178,11 @@ fn command_line(command: &std::process::Command) -> String {
 
     for arg in command.get_args() {
         out += " ";
-        out += &shell_quote(&oneclient_cluster::logs::censor(&arg.to_string_lossy()));
+        out += &shell_quote(&arg.to_string_lossy());
     }
 
-    out
+    // A flag and its token are separate arguments, so only the joined line can be censored
+    oneclient_cluster::logs::censor(&out).into_owned()
 }
 
 #[cfg(not(windows))]
@@ -1339,6 +1379,20 @@ mod tests {
     fn an_unobserved_exit_counts_when_the_game_wrote_a_crash_report() {
         assert!(counts_as_crash(&Exit::Inferred, None, true));
         assert!(!counts_as_crash(&Exit::Inferred, None, false));
+    }
+
+    #[test]
+    fn the_command_line_never_holds_a_secret() {
+        let mut command = std::process::Command::new("java");
+        command
+            .env("GITHUB_TOKEN", "OPAQUE1")
+            .args(["--accessToken", "OPAQUE2", "--session=OPAQUE3"])
+            .args(["--width", "854"]);
+
+        let line = command_line(&command);
+
+        assert!(!line.contains("OPAQUE"), "{line}");
+        assert!(line.contains("854"), "{line}");
     }
 }
 

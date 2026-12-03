@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 pub async fn link_modrinth_cached_jar(
     state: &std::sync::Arc<oneclient_core::LauncherState>,
     cluster_id: i64,
@@ -48,4 +50,15 @@ pub async fn link_modrinth_cached_jar(
     artifact_dao::link_cluster_artifact(db, cluster_id, hash, file_name)
         .await
         .unwrap();
+}
+
+pub async fn write_archive<N: Into<String>>(path: &std::path::Path, entries: Vec<(N, Vec<u8>)>) {
+    let file = tokio::fs::File::create(path).await.unwrap();
+    let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+    for (name, data) in entries {
+        let builder =
+            async_zip::ZipEntryBuilder::new(name.into().into(), async_zip::Compression::Stored);
+        writer.write_entry_whole(builder, &data).await.unwrap();
+    }
+    writer.close().await.unwrap();
 }

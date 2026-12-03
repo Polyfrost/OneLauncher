@@ -54,6 +54,8 @@ done
 
 base="$unique"
 mkdir -p fragments
+PYTHON=python
+python3 -c "" 2>/dev/null && PYTHON=python3
 case "$OS_KEY" in
   darwin) KEYS="darwin-${ARCH} macos-${ARCH}" ;;
   *)      KEYS="${OS_KEY}-${ARCH}" ;;
@@ -63,7 +65,7 @@ URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${base}" \
 FMT="$fmt" \
 KEYS="$KEYS" \
 FRAG_NAME="${OS_KEY}-${ARCH}" \
-python3 - <<'PY'
+"$PYTHON" - <<'PY'
 import json, os
 entry = {
   "signature": os.environ["SIG"],

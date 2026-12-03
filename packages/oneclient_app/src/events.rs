@@ -184,6 +184,7 @@ impl EventPump {
                 Event::Game(GameEvent::Stage { cluster_id, stage }) => {
                     folded.saw_stage = true;
                     if stage == LaunchStage::Exited {
+                        folded.accounts = true;
                         crate::hooks::cloud_sync_signal(crate::hooks::CloudSignal::Exited(
                             cluster_id,
                         ));
@@ -372,6 +373,9 @@ impl EventPump {
         if folded.java {
             spawn_global(async move { crate::hooks::invalidate_java_queries().await });
         }
+        if folded.accounts {
+            spawn_global(async move { crate::hooks::invalidate_auth_queries(None).await });
+        }
         if folded.chat_roster {
             let station = self.station;
             spawn_global(async move { crate::hooks::load_roster(station).await });
@@ -388,6 +392,7 @@ impl EventPump {
             let station = self.station;
             spawn_global(async move { crate::hooks::resync_chat(station).await });
             spawn_global(async move { crate::hooks::load_self_status(station).await });
+            spawn_global(crate::hooks::wardrobe::invalidate_colors());
         }
         for toast in toasts {
             let actions = self.actions.clone();
@@ -498,6 +503,7 @@ struct Folded {
     launched: Vec<i64>,
     clusters: bool,
     java: bool,
+    accounts: bool,
     chat_roster: bool,
     chat_unknown_group: bool,
     chat_invites: bool,
@@ -583,6 +589,8 @@ pub async fn start_launcher(
 
     oneclient_net::status::start(state.services.requester.clone());
     crate::translations::start(state.services.requester.clone());
+    // The language may have been installed before the launcher state existed
+    crate::translations::sync_discord_strings();
     oneclient_polyplus::start(
         std::sync::Arc::clone(&state.auth),
         state.services.events.clone(),

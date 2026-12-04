@@ -75,34 +75,45 @@ pub async fn install_package(
     ));
     let _ = polyio::remove_dir_all(&staging).await;
 
-    match package.archive {
-        PackageArchive::Zip => polyio::extract_zip(&archive_path, &staging).await?,
-        PackageArchive::TarGz => polyio::extract_tar_gz(&archive_path, &staging).await?,
-    }
+    let installed = async {
+        match package.archive {
+            PackageArchive::Zip => polyio::extract_zip(&archive_path, &staging).await?,
+            PackageArchive::TarGz => polyio::extract_tar_gz(&archive_path, &staging).await?,
+        }
 
-    {
-        let staging = staging.clone();
-        tokio::task::spawn_blocking(move || sync_tree(&staging))
-            .await
-            .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?;
-    }
+        {
+            let staging = staging.clone();
+            tokio::task::spawn_blocking(move || sync_tree(&staging))
+                .await
+                .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?;
+        }
 
-    if polyio::try_exists(&extract_root).await.unwrap_or(false) {
-        polyio::remove_dir_all(&extract_root).await?;
-    }
-    polyio::rename(&staging, &extract_root).await?;
+        if polyio::try_exists(&extract_root).await.unwrap_or(false) {
+            polyio::remove_dir_all(&extract_root).await?;
+        }
+        polyio::rename(&staging, &extract_root).await?;
 
-    // Walks the extract root and stats candidates, so it stays off the caller's
-    // executor for the same reason the extraction above does
-    let executable = {
-        let extract_root = extract_root.clone();
-        let package = package.clone();
-        tokio::task::spawn_blocking(move || resolve_installed_executable(&extract_root, &package))
+        // Walks the extract root and stats candidates, so it stays off the caller's
+        // executor for the same reason the extraction above does
+        let executable = {
+            let extract_root = extract_root.clone();
+            let package = package.clone();
+            tokio::task::spawn_blocking(move || {
+                resolve_installed_executable(&extract_root, &package)
+            })
             .await
             .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?
-    };
+        };
 
+        Ok::<_, crate::error::JavaError>(executable)
+    }
+    .await;
+
+    if installed.is_err() {
+        let _ = polyio::remove_dir_all(&staging).await;
+    }
     let _ = polyio::remove_file(&archive_path).await;
+    let executable = installed?;
 
     tracing::info!(vendor = %package.vendor, major, "installed Java runtime");
 

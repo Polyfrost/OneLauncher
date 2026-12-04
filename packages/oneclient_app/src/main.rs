@@ -112,18 +112,6 @@ impl App for OneClientApp {
 
         use_provide_start_maximized(StartMaximizedState(self.start_maximized));
 
-        #[cfg(target_os = "linux")]
-        {
-            let start_maximized = self.start_maximized;
-            use_hook(move || {
-                if start_maximized {
-                    Platform::get().with_window(Platform::window_id(), |win| {
-                        win.set_maximized(true);
-                    });
-                }
-            });
-        }
-
         let mut palette_revision = use_state(|| 0u32);
         theme::colors::bind_revision(palette_revision);
         let appearance = use_settings_snapshot().settings;
@@ -325,6 +313,11 @@ fn main() {
     #[cfg(target_os = "windows")]
     {
         launch_config = launch_config.with_plugin(platform::frame::FramePlugin(settings.window_frame_fix));
+    }
+
+    #[cfg(target_os = "linux")]
+    if start_maximized {
+        launch_config = launch_config.with_plugin(platform::MaximizeOnShowPlugin::default());
     }
 
     if show_tray_icon {

@@ -1487,7 +1487,7 @@ impl Actions {
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             oneclient_core::game::remove_jvm_option(&state, cluster_id, &option).await;
-            actions.mutate_settings(|_| {});
+            actions.refresh_settings_from_core();
             super::invalidate_profile_queries().await;
         });
     }

@@ -1106,13 +1106,13 @@ pub async fn repair_cluster(state: &Arc<LauncherState>, cluster_id: i64) {
 pub async fn remove_jvm_option(state: &Arc<LauncherState>, cluster_id: i64, option: &str) {
     let events = &state.services.events;
     match strip_jvm_option(state, cluster_id, option).await {
-        Ok(true) => events
+        Ok(Some(place)) => events
             .notify("Flag removed")
             .body(format!(
-                "{option} is no longer passed to Java. Launch again to play."
+                "Removed {option} from {place}. Launch again to play."
             ))
             .send(),
-        Ok(false) => events
+        Ok(None) => events
             .notify("Flag not found")
             .body(format!(
                 "{option} is not in this cluster's Java arguments or the global ones."
@@ -1133,7 +1133,7 @@ async fn strip_jvm_option(
     state: &LauncherState,
     cluster_id: i64,
     option: &str,
-) -> LauncherResult<bool> {
+) -> LauncherResult<Option<String>> {
     let cluster = state.clusters.get(cluster_id).await?;
     let db = &state.services.db;
     if let Some(name) = cluster.setting_profile_name.as_deref()
@@ -1141,14 +1141,16 @@ async fn strip_jvm_option(
         && let Some(args) = row.launch_args
     {
         let Some(kept) = oneclient_mc::without_jvm_option(&args, option) else {
-            return Ok(false);
+            return Ok(None);
         };
         let update = ProfileUpdate {
             launch_args: Patch::Set(kept),
             ..ProfileUpdate::default()
         };
         update_named_profile(db, name, update).await?;
-        return Ok(true);
+        return Ok(Some(format!(
+            "the Java arguments of the \"{name}\" profile"
+        )));
     }
 
     let mut global = state.settings.read().global_game_settings.clone();
@@ -1157,11 +1159,11 @@ async fn strip_jvm_option(
         .as_deref()
         .and_then(|args| oneclient_mc::without_jvm_option(args, option))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     global.launch_args = Some(kept);
     crate::settings::store::save_global_profile(&state.settings, global).await?;
-    Ok(true)
+    Ok(Some("the global Java arguments".to_string()))
 }
 
 fn base_command(profile: &GameSettingsProfile, java_path: &str) -> (Command, Option<String>) {

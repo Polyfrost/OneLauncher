@@ -104,8 +104,8 @@ impl CrashDiagnosis {
                  damaged. A large mod set is the usual reason a shutdown runs this long."
                 .to_string(),
             Self::UnknownJvmOption { option } => format!(
-                "The Java arguments include the {option} flag, which the Java version this cluster \
-                 uses does not support, so Java refused to start. Remove it, or pick a newer \
+                "Java refused to start because the Java version this cluster uses does not \
+                 support the {option} flag. Remove it from the Java arguments, or pick a newer \
                  Java version in the cluster's settings."
             ),
         }
@@ -253,9 +253,10 @@ fn unknown_jvm_option(line: &str) -> Option<String> {
         .find(|label| line.starts_with(label))
         .and_then(|label| quoted_after(line, label))
         .or_else(|| {
-            line.contains("is experimental and must be enabled via")
-                .then(|| quoted_after(line, "VM option"))
-                .flatten()
+            (line.starts_with("Error: VM option")
+                && line.contains("is experimental and must be enabled via"))
+            .then(|| quoted_after(line, "VM option"))
+            .flatten()
         })?;
     let name = name.split('=').next().unwrap_or(name);
     let name = name.strip_prefix(['+', '-']).unwrap_or(name);

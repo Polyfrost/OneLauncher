@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use interfrost::api::minecraft::{Argument, ArgumentValue, Library, VersionType};
@@ -7,6 +8,7 @@ use interfrost::utils::get_path_from_artifact;
 
 use crate::error::McError;
 use crate::error::McResult;
+use crate::install::PRE_1_6_ASSETS;
 use crate::rules::validate_rules;
 use oneclient_common::Resolution;
 use oneclient_common::constants::{self, DUMMY_REPLACE_NEWLINE};
@@ -58,13 +60,21 @@ pub fn java_arguments(
         parsed.push(classpaths.to_string());
     }
 
-    let custom = split_custom_args(&custom_args);
+    let mut custom = split_custom_args(&custom_args);
+    custom.retain(|arg| {
+        let supported = flag_supported(arg, java_major);
+        if !supported {
+            tracing::warn!(arg = %arg, java_major, "dropping a JVM argument this Java does not recognise");
+        }
+        supported
+    });
 
     parsed.extend(performance_flags(
         java_major,
         java_arch,
         mem_max,
         oneclient_common::total_ram_mb(),
+        oneclient_common::total_cpu_cores(),
         &custom,
     ));
 
@@ -78,9 +88,16 @@ pub fn java_arguments(
     Ok(parsed)
 }
 
+const ZGC_MIN_JAVA: u32 = 21;
+
+const COMPACT_HEADERS_MIN_JAVA: u32 = 24;
+
 const ZGC_MIN_HEAP_MB: u32 = 8192;
 
 const ZGC_RAM_PER_HEAP: u32 = 3;
+
+/// Matches the limit in Poly+'s JvmAdvisor
+const ZGC_MIN_CORES: u32 = 12;
 
 const INITIAL_HEAP_MB: u32 = 512;
 
@@ -90,6 +107,7 @@ pub fn performance_flags(
     java_arch: &str,
     mem_max: u32,
     total_ram_mb: u32,
+    cpu_cores: u32,
     custom_args: &[String],
 ) -> Vec<String> {
     let mut flags = vec![format!("-Xms{}M", mem_max.min(INITIAL_HEAP_MB))];
@@ -97,13 +115,14 @@ pub fn performance_flags(
     let collector_chosen = custom_args.iter().any(|arg| is_collector_flag(arg));
 
     let use_zgc = !collector_chosen
-        && java_major >= 21
+        && java_major >= ZGC_MIN_JAVA
         && is_64_bit(java_arch)
+        && cpu_cores >= ZGC_MIN_CORES
         && mem_max >= ZGC_MIN_HEAP_MB
         && total_ram_mb / ZGC_RAM_PER_HEAP >= mem_max;
     let use_g1 = !collector_chosen && !use_zgc && java_major >= 8;
 
-    let compact_headers = java_major >= 24 && is_64_bit(java_arch);
+    let compact_headers = java_major >= COMPACT_HEADERS_MIN_JAVA && is_64_bit(java_arch);
     if compact_headers && java_major == 24 {
         flags.push("-XX:+UnlockExperimentalVMOptions".to_string());
     }
@@ -148,6 +167,28 @@ fn is_collector_flag(arg: &str) -> bool {
     ];
 
     arg.starts_with("-XX:") && COLLECTORS.iter().any(|name| arg.contains(name))
+}
+
+const FLAG_JAVA_RANGE: [(&str, RangeInclusive<u32>); 2] = [
+    (
+        "UseCompactObjectHeaders",
+        COMPACT_HEADERS_MIN_JAVA..=u32::MAX,
+    ),
+    ("ZGenerational", ZGC_MIN_JAVA..=25),
+];
+
+fn flag_supported(arg: &str, java_major: u32) -> bool {
+    let Some(flag) = arg.strip_prefix("-XX:") else {
+        return true;
+    };
+    let name = flag
+        .trim_start_matches(['+', '-'])
+        .split('=')
+        .next()
+        .unwrap_or_default();
+    FLAG_JAVA_RANGE
+        .iter()
+        .all(|(gated, range)| name != *gated || range.contains(&java_major))
 }
 
 fn is_64_bit(java_arch: &str) -> bool {
@@ -303,6 +344,38 @@ pub fn append_profile_game_arguments(
         option == "--tweakClass" || !extra.iter().any(|arg| arg == option)
     });
     args.extend(extra);
+}
+
+const LAUNCHWRAPPER_MAIN_CLASS: &str = "net.minecraft.launchwrapper.Launch";
+const LEGACY_LAUNCH_CLASS: &str = "LegacyLaunch";
+const LEGACY_LAUNCH_BYTES: &[u8] = include_bytes!("../assets/java/LegacyLaunch.class");
+
+fn uses_legacy_launch(main_class: &str, assets: &str, game_args: &[String]) -> bool {
+    main_class == LAUNCHWRAPPER_MAIN_CLASS
+        && assets == PRE_1_6_ASSETS
+        && !game_args.iter().any(|arg| arg.starts_with("--tweakClass"))
+}
+
+pub async fn legacy_main_class<'a>(
+    main_class: &'a str,
+    assets: &str,
+    game_args: &[String],
+    classpath: &mut String,
+) -> McResult<&'a str> {
+    if !uses_legacy_launch(main_class, assets, game_args) {
+        return Ok(main_class);
+    }
+
+    let dir = paths::caches_dir()?.join("legacy-launch");
+    let file = dir.join(format!("{LEGACY_LAUNCH_CLASS}.class"));
+    if polyio::read(&file).await.ok().as_deref() != Some(LEGACY_LAUNCH_BYTES) {
+        polyio::create_dir_all(&dir).await?;
+        polyio::write(&file, LEGACY_LAUNCH_BYTES).await?;
+    }
+
+    classpath.push_str(constants::CLASSPATH_SEPARATOR);
+    classpath.push_str(&dir.to_string_lossy());
+    Ok(LEGACY_LAUNCH_CLASS)
 }
 
 pub fn processor_arguments<T: AsRef<str>, S: std::hash::BuildHasher>(
@@ -628,9 +701,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        HashMap, Library, Path, SidedDataEntry, ZGC_MIN_HEAP_MB, append_profile_game_arguments,
-        classpaths, drop_repeated_arguments, get_library, is_collector_flag, java_arguments,
-        minecraft_arguments, performance_flags, processor_arguments, split_custom_args,
+        HashMap, Library, Path, SidedDataEntry, ZGC_MIN_CORES, ZGC_MIN_HEAP_MB,
+        append_profile_game_arguments, classpaths, drop_repeated_arguments, flag_supported,
+        get_library, is_collector_flag, java_arguments, minecraft_arguments, performance_flags,
+        processor_arguments, split_custom_args, uses_legacy_launch,
     };
     use oneclient_common::Resolution;
 
@@ -688,7 +762,7 @@ mod tests {
     }
 
     fn flags(java_major: u32, java_arch: &str, mem_max: u32) -> Vec<String> {
-        performance_flags(java_major, java_arch, mem_max, 65536, &[])
+        performance_flags(java_major, java_arch, mem_max, 65536, 16, &[])
     }
 
     fn custom(args: &str) -> Vec<String> {
@@ -761,13 +835,23 @@ mod tests {
     #[test]
     fn a_large_heap_without_spare_ram_gets_g1() {
         for (mem, total) in [(8192, 16384), (8806, 17408), (12288, 32000)] {
-            let flags = performance_flags(25, "amd64", mem, total, &[]);
+            let flags = performance_flags(25, "amd64", mem, total, 16, &[]);
             assert!(
                 !flags.iter().any(|f| f.contains("UseZGC")),
                 "{mem}M on {total}M"
             );
             assert!(flags.contains(&"-XX:+UseG1GC".to_string()));
         }
+    }
+
+    #[test]
+    fn a_low_core_machine_gets_g1_rather_than_zgc() {
+        let flags = performance_flags(21, "amd64", 16384, 65536, ZGC_MIN_CORES - 1, &[]);
+        assert!(!flags.iter().any(|f| f.contains("UseZGC")));
+        assert!(flags.contains(&"-XX:+UseG1GC".to_string()));
+
+        let flags = performance_flags(21, "amd64", 16384, 65536, ZGC_MIN_CORES, &[]);
+        assert!(flags.contains(&"-XX:+UseZGC".to_string()));
     }
 
     #[test]
@@ -797,7 +881,7 @@ mod tests {
             "-XX:+UseShenandoahGC",
             "-XX:-UseG1GC",
         ] {
-            let flags = performance_flags(21, "amd64", 16384, 65536, &custom(arg));
+            let flags = performance_flags(21, "amd64", 16384, 65536, 16, &custom(arg));
             assert!(
                 !flags.iter().any(|f| is_collector_flag(f)),
                 "{arg} should leave the collector entirely to the user"
@@ -817,7 +901,7 @@ mod tests {
     #[test]
     fn a_custom_heap_limit_drops_our_soft_max() {
         for arg in ["-Xmx2048M", "-XX:MaxHeapSize=2g", "-XX:SoftMaxHeapSize=1g"] {
-            let flags = performance_flags(21, "amd64", 16384, 65536, &custom(arg));
+            let flags = performance_flags(21, "amd64", 16384, 65536, 16, &custom(arg));
             assert!(flags.contains(&"-XX:+UseZGC".to_string()));
             assert!(
                 !flags.iter().any(|f| f.starts_with("-XX:SoftMaxHeapSize")),
@@ -829,7 +913,7 @@ mod tests {
     #[test]
     fn a_custom_collector_keeps_compact_headers() {
         for major in [24, 25] {
-            let flags = performance_flags(major, "amd64", 4096, 65536, &custom("-XX:+UseG1GC"));
+            let flags = performance_flags(major, "amd64", 4096, 65536, 16, &custom("-XX:+UseG1GC"));
             assert!(!flags.contains(&"-XX:+UseG1GC".to_string()));
             assert!(flags.contains(&"-XX:+UseCompactObjectHeaders".to_string()));
             assert_eq!(
@@ -841,7 +925,7 @@ mod tests {
 
     #[test]
     fn unrelated_custom_arguments_leave_the_collector_alone() {
-        let flags = performance_flags(21, "amd64", 4096, 65536, &custom("-Dfoo=bar -Xss1M"));
+        let flags = performance_flags(21, "amd64", 4096, 65536, 16, &custom("-Dfoo=bar -Xss1M"));
         assert!(flags.contains(&"-XX:+UseG1GC".to_string()));
     }
 
@@ -1123,6 +1207,34 @@ mod tests {
     }
 
     #[test]
+    fn custom_flags_newer_than_the_java_are_dropped() {
+        assert!(!flag_supported("-XX:+UseCompactObjectHeaders", 21));
+        assert!(!flag_supported("-XX:-UseCompactObjectHeaders", 23));
+        assert!(flag_supported("-XX:+UseCompactObjectHeaders", 24));
+        assert!(!flag_supported("-XX:+ZGenerational", 17));
+        assert!(flag_supported("-XX:+ZGenerational", 21));
+        assert!(flag_supported("-XX:+ZGenerational", 25));
+        assert!(!flag_supported("-XX:+ZGenerational", 26));
+        assert!(flag_supported("-XX:+UnlockExperimentalVMOptions", 8));
+        assert!(flag_supported("-Dfoo=UseCompactObjectHeaders", 8));
+
+        let natives = std::env::temp_dir();
+        let args = java_arguments(
+            None,
+            &natives,
+            &natives,
+            "/libs/client.jar",
+            "1.21.11",
+            4096,
+            "-XX:+UseCompactObjectHeaders".to_string(),
+            "amd64",
+            21,
+        )
+        .unwrap();
+        assert!(!args.contains(&"-XX:+UseCompactObjectHeaders".to_string()));
+    }
+
+    #[test]
     fn a_loader_on_a_legacy_version_still_gets_a_classpath() {
         // ornithe's manifest declares two -D flags and nothing else
         // 1.8.9 has no `arguments` block to supply -cp or the natives path
@@ -1326,5 +1438,21 @@ mod tests {
 
         assert_eq!(args.iter().filter(|a| *a == "--tweakClass").count(), 2);
         assert_eq!(args.iter().filter(|a| *a == "--gameDir").count(), 1);
+    }
+
+    #[test]
+    fn only_vanilla_pre_1_6_uses_legacy_launch() {
+        let launch = "net.minecraft.launchwrapper.Launch";
+        let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(uses_legacy_launch(
+            launch,
+            "pre-1.6",
+            &args("Player token --gameDir /game")
+        ));
+        assert!(!uses_legacy_launch(
+            launch,
+            "pre-1.6",
+            &args("Player token --gameDir /game --tweakClass custom.Tweaker")
+        ));
     }
 }

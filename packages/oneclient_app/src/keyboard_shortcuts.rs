@@ -1,0 +1,100 @@
+//! App-wide keyboard shortcuts, read the same way in every window.
+
+use freya::prelude::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AppShortcut {
+    /// Ctrl/Cmd+,
+    OpenSettings,
+    /// Ctrl/Cmd+F or Ctrl/Cmd+L
+    FocusSearch,
+}
+
+/// The typed character decides, and the physical key stands in when that character is not plain ASCII.
+pub fn app_shortcut(
+    key: &Key,
+    code: Code,
+    modifiers: Modifiers,
+    primary: Modifiers,
+) -> Option<AppShortcut> {
+    let held =
+        modifiers & (Modifiers::CONTROL | Modifiers::META | Modifiers::ALT | Modifiers::SHIFT);
+    if held != primary {
+        return None;
+    }
+    let typed = match key {
+        Key::Character(c) => {
+            let mut chars = c.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) if ch.is_ascii_graphic() => Some(ch.to_ascii_lowercase()),
+                _ => None,
+            }
+        }
+        _ => return None,
+    };
+    let typed = typed.or(match code {
+        Code::Comma => Some(','),
+        Code::KeyF => Some('f'),
+        Code::KeyL => Some('l'),
+        _ => None,
+    })?;
+    match typed {
+        ',' => Some(AppShortcut::OpenSettings),
+        'f' | 'l' => Some(AppShortcut::FocusSearch),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CMD: Modifiers = Modifiers::META;
+    const CTRL: Modifiers = Modifiers::CONTROL;
+
+    fn ch(c: &str) -> Key {
+        Key::Character(c.into())
+    }
+
+    fn mac(key: Key, code: Code, modifiers: Modifiers) -> Option<AppShortcut> {
+        app_shortcut(&key, code, modifiers, CMD)
+    }
+
+    fn pc(key: Key, code: Code, modifiers: Modifiers) -> Option<AppShortcut> {
+        app_shortcut(&key, code, modifiers, CTRL)
+    }
+
+    #[test]
+    fn only_the_primary_modifier_alone_counts() {
+        for (key, code, shortcut) in [
+            (",", Code::Comma, AppShortcut::OpenSettings),
+            ("f", Code::KeyF, AppShortcut::FocusSearch),
+            ("L", Code::KeyL, AppShortcut::FocusSearch),
+        ] {
+            assert_eq!(mac(ch(key), code, CMD | Modifiers::CAPS_LOCK), Some(shortcut));
+            assert_eq!(pc(ch(key), code, CTRL), Some(shortcut));
+            assert_eq!(mac(ch(key), code, CTRL), None);
+            assert_eq!(pc(ch(key), code, CTRL | Modifiers::ALT), None);
+            assert_eq!(pc(ch(key), code, Modifiers::empty()), None);
+        }
+    }
+
+    #[test]
+    fn the_layout_decides_not_the_physical_key() {
+        assert_eq!(
+            mac(ch(","), Code::KeyM, CMD),
+            Some(AppShortcut::OpenSettings)
+        );
+        assert_eq!(mac(ch("u"), Code::KeyF, CMD), None);
+    }
+
+    #[test]
+    fn unusable_characters_fall_back_to_the_physical_key() {
+        for typed in ["а", "\u{6}"] {
+            assert_eq!(
+                pc(ch(typed), Code::KeyF, CTRL),
+                Some(AppShortcut::FocusSearch)
+            );
+        }
+    }
+}

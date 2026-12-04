@@ -758,24 +758,14 @@ pub async fn list_clusters_linking(pool: &SqlitePool, hash: &str) -> Result<Vec<
         .await
 }
 
-pub async fn is_launcher_owned(
-    pool: &SqlitePool,
-    hash: &str,
-    cluster_id: i64,
-) -> Result<bool, sqlx::Error> {
+pub async fn is_launcher_owned(pool: &SqlitePool, hash: &str) -> Result<bool, sqlx::Error> {
     let owned: i64 = sqlx::query_scalar(
         r#"
 		SELECT EXISTS (
 			SELECT 1 FROM artifacts a
 			WHERE a.hash = ?
-			AND NOT EXISTS (
-				SELECT 1 FROM cluster_artifacts ca WHERE ca.hash = a.hash AND ca.cluster_id = ?
-			)
 			AND (
-				(
-					NOT EXISTS (SELECT 1 FROM cluster_artifacts ca WHERE ca.hash = a.hash)
-					AND EXISTS (SELECT 1 FROM provider_releases pr WHERE pr.hash = a.hash)
-				)
+				NOT EXISTS (SELECT 1 FROM cluster_artifacts ca WHERE ca.hash = a.hash)
 				OR EXISTS (
 					SELECT 1 FROM cluster_artifacts ca
 					LEFT JOIN clusters c ON c.id = ca.cluster_id
@@ -786,7 +776,6 @@ pub async fn is_launcher_owned(
 		"#,
     )
     .bind(hash)
-    .bind(cluster_id)
     .bind(ClusterKind::OneClient.as_i64())
     .fetch_one(pool)
     .await?;
@@ -997,47 +986,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_users_own_jar_is_never_launcher_owned() {
-        let pool = pool().await;
-        let here = seed_cluster(&pool).await;
-        let other = cluster_dao::insert(
-            &pool,
-            &NewCluster {
-                name: "26.2 fabric",
-                folder_name: "26.2 fabric",
-                mc_version: "26.2",
-                mc_loader: 1,
-                mc_loader_version: None,
-                setting_profile_name: None,
-                stage: 0,
-                kind: 0,
-                user_created: 0,
-                description: None,
-                tags: "[]",
-                cover_path: None,
-            },
-        )
-        .await
-        .unwrap()
-        .id;
-
-        insert_artifact(&pool, "local", 0, "local.jar", "local.jar", None).await.unwrap();
-        assert!(!is_launcher_owned(&pool, "local", here).await.unwrap());
-
-        link_cluster_artifact(&pool, here, "local", "local.jar").await.unwrap();
-        assert!(!is_launcher_owned(&pool, "local", here).await.unwrap());
-        assert!(is_launcher_owned(&pool, "local", other).await.unwrap());
-
-        insert_artifact(&pool, "download", 0, "dl.jar", "dl.jar", None).await.unwrap();
-        upsert_provider_release(
-            &pool, 0, "project", "version", "download", "Mod", "1.0", None, "[]", "[]",
-        ).await.unwrap();
-        assert!(is_launcher_owned(&pool, "download", here).await.unwrap());
-
-        assert!(!is_launcher_owned(&pool, "missing", here).await.unwrap());
-    }
-
-    #[tokio::test]
     async fn undo_can_remove_only_the_original_manual_link() {
         let pool = pool().await;
         let cluster_id = seed_cluster(&pool).await;
@@ -1217,7 +1165,8 @@ mod tests {
             .execute(&mut *conn)
             .await
             .expect("disable foreign keys");
-        sqlx::query!("DELETE FROM artifacts WHERE hash = ?", "hash_local")
+        sqlx::query("DELETE FROM artifacts WHERE hash = ?")
+            .bind("hash_local")
             .execute(&mut *conn)
             .await
             .expect("drop artifact row");

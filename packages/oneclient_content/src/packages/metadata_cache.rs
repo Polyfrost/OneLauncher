@@ -187,6 +187,8 @@ async fn cached_version_detail(
     })
 }
 
+const PACKAGE_META_MAX_AGE_DAYS: u32 = 7;
+
 #[tracing::instrument(level = "debug", skip(ctx, project_ids))]
 pub async fn fetch_package_meta(
     ctx: &ContentCtx,
@@ -223,20 +225,50 @@ pub async fn fetch_package_meta(
         .filter(|id| out.get(*id).is_none_or(|m| m.author.is_empty()))
         .cloned()
         .collect();
-    if missing.is_empty() {
+    let stale: Vec<String> = meta_dao::list_stale_package_metadata(
+        &ctx.db,
+        provider_repr,
+        project_ids,
+        PACKAGE_META_MAX_AGE_DAYS,
+    )
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|id| !missing.contains(id))
+    .collect();
+    if missing.is_empty() && stale.is_empty() {
         return Ok(out);
     }
 
     tracing::debug!(
-        count = missing.len(),
-        "fetching missing package metadata from provider"
+        missing = missing.len(),
+        stale = stale.len(),
+        "fetching package metadata from provider"
     );
 
-    let details = ctx
+    let requested: Vec<String> = missing.iter().chain(&stale).cloned().collect();
+    let details = match ctx
         .providers
         .get(provider)?
-        .get_projects(&missing, ctx)
-        .await?;
+        .get_projects(&requested, ctx)
+        .await
+    {
+        Ok(details) => details,
+        Err(err) if missing.is_empty() => {
+            tracing::warn!(error = %err, "failed to refresh stale package metadata");
+            return Ok(out);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let unreturned: Vec<String> = stale
+        .iter()
+        .filter(|id| !details.iter().any(|detail| &detail.id == *id))
+        .cloned()
+        .collect();
+    if let Err(err) = meta_dao::touch_package_metadata(&ctx.db, provider_repr, &unreturned).await {
+        tracing::warn!(error = %err, "failed to mark unreturned package metadata as checked");
+    }
 
     for detail in details {
         let meta = CachedPackageMeta {

@@ -10,7 +10,7 @@ use crate::hooks::{
     use_dispatch, use_game_snapshot, use_launcher, use_version_metadata,
 };
 use crate::i18n::t;
-use crate::keyboard_shortcuts::launch_hint;
+use crate::keyboard_shortcuts::{AppShortcut, launch_hint, with_hint};
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::ui::entrance_motion_layer;
@@ -392,7 +392,10 @@ fn cluster_header(
                             .icon()
                             .width(Size::px(ACTION_HEIGHT))
                             .height(Size::px(ACTION_HEIGHT))
-                            .tooltip(t("oneclient.layout.cluster.stop_game"))
+                            .tooltip(with_hint(
+                                t("oneclient.layout.cluster.stop_game"),
+                                AppShortcut::StopInstance,
+                            ))
                             .on_press(move |_| kill_dispatch.kill_cluster(cluster_id))
                             .child(Icon::new(IconType::Square).size(ACTION_ICON_SIZE)),
                     )

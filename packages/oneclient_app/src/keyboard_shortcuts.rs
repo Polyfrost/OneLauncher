@@ -236,6 +236,29 @@ pub fn launch_hint() -> Option<Element> {
     )
 }
 
+/// A keycap with `shortcut`'s keybind for menu rows.
+pub fn row_hint(shortcut: AppShortcut) -> Option<Element> {
+    let key = keybind_hint(shortcut)?;
+    Some(
+        keycap(key)
+            .background(crate::theme::colors::component_bg())
+            .border(crate::ui::border_all_color(
+                1.,
+                crate::theme::colors::component_border(),
+            ))
+            .color(crate::theme::colors::fg_secondary())
+            .into_element(),
+    )
+}
+
+/// A tooltip with `shortcut`'s keybind after it.
+pub fn with_hint(text: &str, shortcut: AppShortcut) -> String {
+    match keybind_hint(shortcut) {
+        Some(key) => crate::i18n::tf("oneclient.keybinds.hint.with_key", &[&text, &key]),
+        None => text.to_string(),
+    }
+}
+
 pub fn app_shortcut(key: &Key, code: Code, modifiers: Modifiers) -> Option<AppShortcut> {
     find_shortcut(key, code, modifiers, primary())
 }

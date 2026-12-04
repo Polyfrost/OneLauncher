@@ -1947,6 +1947,7 @@
   "oneclient.java.legacy_macos.downgrade": "Use Java %s",
   "oneclient.java.legacy_macos.keep": "Launch anyway",
   "oneclient.java.legacy_macos.title": "Java may crash on this macOS version",
+  "oneclient.keybinds.hint.with_key": "%s (%s)",
   "oneclient.layout.back_to": "Back to %s",
   "oneclient.layout.cluster.share": "Share",
   "oneclient.layout.cluster.stop_game": "Stop game",

@@ -1,5 +1,7 @@
 use freya::{prelude::*, router::RouterContext};
 
+use crate::keyboard_shortcuts::{AppShortcut, row_hint};
+
 use crate::{
     Route,
     components::{
@@ -58,11 +60,13 @@ impl Component for ControlPanel {
                         icon: IconType::BarChartSquare02,
                         row_label: t("oneclient.components.control_center.stats"),
                         target: Route::Stats {},
+                        shortcut: None,
                     })
                     .child(NavRow {
                         icon: IconType::Settings02,
                         row_label: t("oneclient.components.control_center.settings"),
                         target: Route::SettingsLauncher {},
+                        shortcut: Some(AppShortcut::OpenSettings),
                     }),
             )
             .child(section_label(t(
@@ -210,6 +214,7 @@ struct NavRow {
     icon: IconType,
     row_label: &'static str,
     target: Route,
+    shortcut: Option<AppShortcut>,
 }
 
 impl Component for NavRow {
@@ -248,6 +253,11 @@ impl Component for NavRow {
                     .font_size(text_size(15.))
                     .width(Size::flex(1.0))
                     .color(colors::fg_primary()),
+            )
+            .maybe_child(
+                self.shortcut
+                    .filter(|_| *hovered.read())
+                    .and_then(row_hint),
             )
             .child(
                 Icon::new(IconType::ArrowRight)

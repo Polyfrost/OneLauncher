@@ -18,7 +18,7 @@ use crate::hooks::{
     use_launcher, use_version_metadata, use_view_state,
 };
 use crate::i18n::{t, tf};
-use crate::keyboard_shortcuts::launch_hint;
+use crate::keyboard_shortcuts::{AppShortcut, launch_hint, with_hint};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{
@@ -889,7 +889,10 @@ impl Component for Sidebar {
                                 Button::new()
                                     .secondary()
                                     .icon()
-                                    .tooltip(t("oneclient.clusters.page.instance_settings"))
+                                    .tooltip(with_hint(
+                                        t("oneclient.clusters.page.instance_settings"),
+                                        AppShortcut::EditInstance,
+                                    ))
                                     .on_press(move |_| {
                                         *active_id.write() = Some(cluster_id);
                                         let _ = RouterContext::get()

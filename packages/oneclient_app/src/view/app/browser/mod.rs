@@ -9,30 +9,71 @@ mod modpack_prompt;
 mod world_prompt;
 use modpack_prompt::{
     ModpackInstancePrompt, ModpackLoaderPrompt, ModpackVersionPrompt, cluster_version,
-    cluster_versions, instance_choices, loader_options, minecraft_choices,
+    cluster_versions, install_pick, instance_choices, loader_options, minecraft_choices,
+    prefer_release,
 };
 use world_prompt::WorldInstallPrompt;
 
 /// Projects shipping both a mod and a data pack tag the mod files with a loader
-fn preferred_version(
-    versions: &[oneclient_content::packages::types::VersionSummary],
+fn preferred_version<'a>(
+    versions: &'a [oneclient_content::packages::types::VersionSummary],
     content_type: oneclient_content::packages::ContentType,
-) -> Option<&oneclient_content::packages::types::VersionSummary> {
-    if content_type == oneclient_content::packages::ContentType::DataPack {
-        versions
-            .iter()
-            .find(|v| v.loaders.is_empty())
-            .or_else(|| versions.first())
-    } else {
-        versions.first()
+    installed: Option<&Installed>,
+) -> Option<&'a oneclient_content::packages::types::VersionSummary> {
+    let loaderless = content_type == oneclient_content::packages::ContentType::DataPack
+        && versions.iter().any(|v| v.loaders.is_empty());
+    let pool = versions
+        .iter()
+        .filter(move |v| !loaderless || v.loaders.is_empty());
+    let prerelease_installed = pool.clone().any(|v| {
+        !matches!(v.release_type, ReleaseType::Release)
+            && installed.is_some_and(|i| i.is_version(&v.version_id))
+    });
+    if prerelease_installed {
+        return pool.clone().next();
     }
+    prefer_release(pool)
 }
 pub use package::BrowserPackage;
 
-pub(crate) fn use_saved_override(cluster_id: i64, package_type: &str) -> Option<SearchOverride> {
+pub(crate) const fn uses_loader(content_type: ContentType) -> bool {
+    matches!(content_type, ContentType::Mod | ContentType::Modpack)
+}
+
+const CURSEFORGE_MODPACK_VERSIONS: usize = 50;
+
+/// Cards and the package page share one query so both pick the same version
+pub(crate) fn versions_request(
+    content_type: ContentType,
+    provider: ProviderId,
+    game_version: Option<String>,
+    loader: Option<GameLoader>,
+    add_to: Option<(String, GameLoader)>,
+) -> (Option<String>, Option<GameLoader>, usize) {
+    if content_type != ContentType::Modpack {
+        return (game_version, loader, VERSIONS_PAGE_SIZE);
+    }
+    match add_to {
+        Some((version, loader)) => (
+            Some(version),
+            Some(loader).filter(|l| l.is_modded()),
+            ALL_VERSIONS,
+        ),
+        None if provider == ProviderId::CurseForge => {
+            (game_version, loader, CURSEFORGE_MODPACK_VERSIONS)
+        }
+        None => (game_version, loader, ALL_VERSIONS),
+    }
+}
+
+pub(crate) fn use_saved_override(
+    cluster_id: i64,
+    package_type: &str,
+    pick_cluster: bool,
+) -> Option<SearchOverride> {
     use_browser_state_store()
         .read()
-        .get(&state_key(cluster_id, package_type, false))
+        .get(&state_key(cluster_id, package_type, pick_cluster))
         .and_then(|saved| saved.search_override.clone())
 }
 
@@ -43,10 +84,14 @@ pub(crate) fn use_version_filter(
 ) -> (Option<String>, Option<GameLoader>, IncompatibleMode) {
     let compat = *use_browser_compat().read();
     let cluster = use_cluster(cluster_id);
-    let uses_loader = content_type == ContentType::Mod;
+    let uses_loader = uses_loader(content_type);
 
     if content_type == ContentType::Modpack {
-        return (None, None, IncompatibleMode::Refuse);
+        return (
+            search_override.as_ref().and_then(|o| o.version.clone()),
+            search_override.and_then(|o| o.loader),
+            IncompatibleMode::Refuse,
+        );
     }
     if let Some(o) = search_override {
         return (
@@ -69,14 +114,16 @@ use std::collections::HashMap;
 
 use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
+use oneclient_content::packages::types::ReleaseType;
 use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::{BundleFileKind, BundleWithUpdateStatus, LinkedArtifactInfo};
 use oneclient_db::models::OverrideType;
 
 use crate::components::{Button, Icon, IconType, set_enabled_action};
 use crate::hooks::{
-    ClusterAction, SearchOverride, loaded_image, mutation_is_running, use_browser_compat,
-    use_browser_state_store, use_cached_image, use_cluster, use_cluster_mutation,
+    ALL_VERSIONS, ClusterAction, SearchOverride, VERSIONS_PAGE_SIZE, loaded_image,
+    mutation_is_running, use_browser_compat, use_browser_state_store, use_cached_image,
+    use_cluster, use_cluster_mutation,
 };
 use crate::i18n::t;
 use crate::install::IncompatibleMode;
@@ -594,6 +641,119 @@ mod tests {
     use crate::view::onboarding::test_support::archive;
     use oneclient_content::packages::ContentType;
     use oneclient_core::{BundleFile, FileUpdateStatus};
+
+    #[test]
+    fn the_latest_install_skips_a_newer_beta_for_a_release() {
+        use oneclient_content::packages::types::VersionSummary;
+
+        let version = |id: &str, release_type, loaders: Vec<GameLoader>| VersionSummary {
+            version_id: id.to_string(),
+            project_id: String::new(),
+            name: String::new(),
+            version_number: String::new(),
+            published: Default::default(),
+            release_type,
+            game_versions: vec!["26.2".to_string()],
+            loaders,
+            downloads: 0,
+            file_size: 0,
+            dependencies: Vec::new(),
+            blocked: false,
+        };
+        let pick = |versions: &[VersionSummary], content_type| {
+            preferred_version(versions, content_type, None).map(|v| v.version_id.clone())
+        };
+        let fabric = || vec![GameLoader::Fabric];
+
+        let sodium = [
+            version("0.9.4-beta.1", ReleaseType::Beta, fabric()),
+            version("0.9.2", ReleaseType::Release, fabric()),
+        ];
+        assert_eq!(pick(&sodium, ContentType::Mod), Some("0.9.2".into()));
+
+        let betas = [
+            version("b2", ReleaseType::Beta, fabric()),
+            version("a1", ReleaseType::Alpha, fabric()),
+        ];
+        assert_eq!(pick(&betas, ContentType::Mod), Some("b2".into()));
+
+        let datapack = [
+            version("mod", ReleaseType::Release, fabric()),
+            version("pack-beta", ReleaseType::Beta, Vec::new()),
+        ];
+        assert_eq!(
+            pick(&datapack, ContentType::DataPack),
+            Some("pack-beta".into())
+        );
+
+        let installed = Installed {
+            source: InstallSource::Manual,
+            bundled_version: None,
+            versions: vec![InstalledVersion {
+                version_id: "0.9.4-beta.1".to_string(),
+                display_version: None,
+                hash: None,
+                enabled: true,
+                source: InstallSource::Manual,
+                bundle: None,
+            }],
+        };
+        let kept = preferred_version(&sodium, ContentType::Mod, Some(&installed));
+        assert_eq!(kept.map(|v| v.version_id.as_str()), Some("0.9.4-beta.1"));
+
+        let newer_beta = [
+            version("0.9.4-beta.3", ReleaseType::Beta, fabric()),
+            version("0.9.4-beta.1", ReleaseType::Beta, fabric()),
+            version("0.9.2", ReleaseType::Release, fabric()),
+        ];
+        let offered = preferred_version(&newer_beta, ContentType::Mod, Some(&installed));
+        assert_eq!(offered.map(|v| v.version_id.as_str()), Some("0.9.4-beta.3"));
+    }
+
+    #[test]
+    fn a_card_asks_for_the_versions_its_button_installs() {
+        let version = || Some("1.21.1".to_string());
+        let fabric = Some(GameLoader::Fabric);
+        let request = |content_type, provider, add_to: Option<GameLoader>| {
+            versions_request(
+                content_type,
+                provider,
+                version(),
+                fabric,
+                add_to.map(|loader| ("1.20.1".to_string(), loader)),
+            )
+        };
+        let (pack, curseforge) = (ContentType::Modpack, ProviderId::CurseForge);
+        let target = Some("1.20.1".to_string());
+
+        assert_eq!(
+            request(pack, curseforge, Some(GameLoader::Forge)),
+            (target.clone(), Some(GameLoader::Forge), ALL_VERSIONS)
+        );
+        assert_eq!(
+            request(pack, curseforge, Some(GameLoader::Vanilla)),
+            (target, None, ALL_VERSIONS)
+        );
+        assert_eq!(
+            request(pack, curseforge, None),
+            (version(), fabric, CURSEFORGE_MODPACK_VERSIONS)
+        );
+        assert_eq!(
+            request(pack, ProviderId::Modrinth, None),
+            (version(), fabric, ALL_VERSIONS)
+        );
+        assert_eq!(
+            request(ContentType::Mod, curseforge, None),
+            (version(), fabric, VERSIONS_PAGE_SIZE)
+        );
+    }
+
+    #[test]
+    fn the_modpack_browser_shares_one_state_across_clusters() {
+        let standalone = state_key(1, "modpack", true);
+        assert_eq!(standalone, state_key(2, "modpack", true));
+        assert_ne!(standalone, state_key(1, "modpack", false));
+    }
 
     fn linked(project_id: &str, version_id: Option<&str>, hash: &str) -> LinkedArtifactInfo {
         disabled_linked(project_id, version_id, hash, true)

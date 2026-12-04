@@ -2953,28 +2953,46 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
 
     events.game_stage(cluster_id, oneclient_events::LaunchStage::Checking);
 
-    let was_signed_out = state
-        .auth
-        .default_account()
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|a| a.needs_sign_in());
-
-    let account = match state.auth.default_account_for_launch().await {
-        Ok(account) => account,
+    let current = match state.auth.default_account().await {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            events.game_failed(
+                cluster_id,
+                t("oneclient.actions.launch.no_account").to_string(),
+            );
+            return;
+        }
         Err(err) => {
             events.game_failed(cluster_id, format!("{err:#}"));
             return;
         }
     };
 
-    let Some(account) = account else {
-        events.game_failed(
-            cluster_id,
-            t("oneclient.actions.launch.no_account").to_string(),
-        );
-        return;
+    let chosen = if extra_jvm_arg.is_some() {
+        Ok(Some(current))
+    } else {
+        crate::account_prompt::choose_before_launch(actions, &state, cluster_id, current).await
+    };
+    let chosen = match chosen {
+        Ok(Some(chosen)) => chosen,
+        Ok(None) => {
+            events.game_stage(cluster_id, oneclient_events::LaunchStage::Exited);
+            return;
+        }
+        Err(err) => {
+            events.game_failed(cluster_id, format!("{err:#}"));
+            return;
+        }
+    };
+
+    let was_signed_out = chosen.needs_sign_in();
+
+    let account = match state.auth.account_for_launch(chosen.id).await {
+        Ok(account) => account,
+        Err(err) => {
+            events.game_failed(cluster_id, format!("{err:#}"));
+            return;
+        }
     };
 
     // The renewal may have just signed the account out or back in the accounts

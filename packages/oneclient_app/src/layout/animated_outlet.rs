@@ -47,6 +47,7 @@ fn is_cluster_route(route: &Route) -> bool {
             | Route::ClusterTextures { .. }
             | Route::ClusterWorlds { .. }
             | Route::ClusterDataPacks { .. }
+            | Route::ClusterLitematica { .. }
             | Route::ClusterSettings { .. }
     )
 }

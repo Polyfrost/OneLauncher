@@ -164,6 +164,78 @@ fn find_shortcut(
     })
 }
 
+/// The keybind to show for `shortcut`.
+pub fn keybind_hint(shortcut: AppShortcut) -> Option<String> {
+    default_keybind(shortcut, primary()).map(|keybind| keybind_label(&keybind))
+}
+
+/// The keybind as shown to the user, such as "⌘[" on macOS and "Ctrl+[" elsewhere.
+pub fn keybind_label(keybind: &Keybind) -> String {
+    let mac = cfg!(target_os = "macos");
+    let key = match keybind.key.as_str() {
+        "Enter" if mac => "\u{23ce}".to_string(),
+        "ArrowLeft" => "\u{2190}".to_string(),
+        "ArrowRight" => "\u{2192}".to_string(),
+        "ArrowUp" => "\u{2191}".to_string(),
+        "ArrowDown" => "\u{2193}".to_string(),
+        "Backspace" if mac => "\u{232b}".to_string(),
+        "Escape" => "Esc".to_string(),
+        key if key.chars().count() == 1 => key.to_uppercase(),
+        key => key.to_string(),
+    };
+    if mac {
+        let mut out = String::new();
+        for (held, symbol) in [
+            (keybind.ctrl, "\u{2303}"),
+            (keybind.alt, "\u{2325}"),
+            (keybind.shift, "\u{21e7}"),
+            (keybind.meta, "\u{2318}"),
+        ] {
+            if held {
+                out.push_str(symbol);
+            }
+        }
+        out + &key
+    } else {
+        let mut parts = Vec::new();
+        for (held, name) in [
+            (keybind.ctrl, "Ctrl"),
+            (keybind.alt, "Alt"),
+            (keybind.shift, "Shift"),
+            (keybind.meta, "Win"),
+        ] {
+            if held {
+                parts.push(name.to_string());
+            }
+        }
+        parts.push(key);
+        parts.join("+")
+    }
+}
+
+fn keycap(key: String) -> Rect {
+    rect()
+        .padding(Gaps::new_symmetric(2., 6.))
+        .corner_radius(crate::theme::rounded(5.))
+        .child(
+            label()
+                .text(key)
+                .font_size(crate::theme::text_size(12.))
+                .font_weight(FontWeight::MEDIUM),
+        )
+}
+
+/// A keycap with the Start Instance keybind for Launch buttons.
+pub fn launch_hint() -> Option<Element> {
+    let key = keybind_hint(AppShortcut::StartInstance)?;
+    Some(
+        keycap(key)
+            .margin(Gaps::new(0., 0., 0., 6.))
+            .background(Color::from_af32rgb(0.18, 255, 255, 255))
+            .into_element(),
+    )
+}
+
 pub fn app_shortcut(key: &Key, code: Code, modifiers: Modifiers) -> Option<AppShortcut> {
     find_shortcut(key, code, modifiers, primary())
 }

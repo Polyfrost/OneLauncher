@@ -18,6 +18,7 @@ use crate::hooks::{
     use_launcher, use_version_metadata, use_view_state,
 };
 use crate::i18n::{t, tf};
+use crate::keyboard_shortcuts::launch_hint;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{
@@ -999,6 +1000,7 @@ fn play_button(
             }
         })
         .text(label)
+        .maybe_child(launch_hint().filter(|_| enabled))
 }
 
 fn page_header(mut show_create: State<bool>) -> impl IntoElement {

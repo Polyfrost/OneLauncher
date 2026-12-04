@@ -10,6 +10,7 @@ use crate::hooks::{
     use_dispatch, use_game_snapshot, use_launcher, use_version_metadata,
 };
 use crate::i18n::t;
+use crate::keyboard_shortcuts::launch_hint;
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::ui::entrance_motion_layer;
@@ -407,7 +408,8 @@ fn cluster_header(
                                 dispatch.launch_cluster(cluster_id);
                             }
                         })
-                        .text(launch_label),
+                        .text(launch_label)
+                        .maybe_child(launch_hint().filter(|_| launch_enabled)),
                 ),
         )
 }

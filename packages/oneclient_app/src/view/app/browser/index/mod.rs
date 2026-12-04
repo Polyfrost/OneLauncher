@@ -683,7 +683,11 @@ fn results_toolbar(
     // Blank rather than a stale count while a page is in flight
     let summary = match (pending, pages) {
         (false, Some(pages)) => tf(
-            "oneclient.browser.index.summary",
+            if total == 1 {
+                "oneclient.browser.index.summary.one"
+            } else {
+                "oneclient.browser.index.summary"
+            },
             &[
                 &abbreviate_number(total as u64),
                 &(current_page + 1),

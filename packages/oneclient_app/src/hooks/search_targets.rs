@@ -170,7 +170,7 @@ mod tests {
                         }
                     }
                     Some(AppShortcut::OpenSettings) => *settings_opened.write() += 1,
-                    None => {}
+                    _ => {}
                 }
             })
             .child(field(SHELL, true))

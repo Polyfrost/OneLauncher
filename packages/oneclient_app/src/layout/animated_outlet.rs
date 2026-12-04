@@ -161,6 +161,18 @@ impl Component for AnimatedAppOutlet {
                     }
                     return;
                 }
+                Some(_) if key_claims.any() => return,
+                Some(AppShortcut::Back) => {
+                    navigate_back(at_home);
+                    return;
+                }
+                Some(AppShortcut::Forward) => {
+                    let router = RouterContext::get();
+                    if router.can_go_forward() {
+                        router.go_forward();
+                    }
+                    return;
+                }
                 None => {}
             }
 

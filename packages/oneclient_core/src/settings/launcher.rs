@@ -139,7 +139,7 @@ impl Default for LauncherSettings {
             start_maximized: false,
             window_frame_fix: None,
             animations_enabled: true,
-            fullscreen_workspaces: false,
+            fullscreen_workspaces: true,
             theme: "dark".to_string(),
             accent_color: None,
             language: None,

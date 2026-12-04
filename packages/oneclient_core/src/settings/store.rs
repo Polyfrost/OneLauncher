@@ -325,6 +325,18 @@ mod tests {
     }
 
     #[test]
+    fn full_page_menus_default_to_on_and_keep_a_saved_off_choice() {
+        assert!(LauncherSettings::default().fullscreen_workspaces);
+        let mut older_settings = salvage(r#"{"settings_version":1}"#);
+        older_settings.migrate();
+        assert!(older_settings.fullscreen_workspaces);
+
+        let mut saved_choice = salvage(r#"{"fullscreen_workspaces":false}"#);
+        saved_choice.migrate();
+        assert!(!saved_choice.fullscreen_workspaces);
+    }
+
+    #[test]
     fn env_overrides_are_never_saved() {
         let key = || "max_concurrent_requests".to_owned();
         for (saved, env, effective) in [(25, "7", 7), (41, "typo", 41)] {

@@ -1401,11 +1401,7 @@ impl Actions {
         self.nudge(PumpSignal::JoinInvite(invite_id));
     }
 
-    pub fn create_cluster_and_join(
-        &self,
-        action: ClusterAction,
-        invite_id: i32,
-    ) {
+    pub fn create_cluster_and_join(&self, action: ClusterAction, invite_id: i32) {
         let Some(claim) = claim_join(invite_id) else {
             return;
         };

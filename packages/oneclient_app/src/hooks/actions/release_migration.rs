@@ -549,14 +549,13 @@ impl Actions {
         }
     }
 
-    pub fn create_cluster_and_migrate(
-        &self,
-        action: ClusterAction,
-        source_cluster_id: i64,
-    ) {
+    pub fn create_cluster_and_migrate(&self, action: ClusterAction, source_cluster_id: i64) {
+        self.set_release_migration_checking(source_cluster_id, true);
         let actions = self.clone();
         spawn_global(async move {
-            if let Ok(Some(target_cluster_id)) = ClusterMutation::run_detached(action).await {
+            let created = ClusterMutation::run_detached(action).await;
+            actions.set_release_migration_checking(source_cluster_id, false);
+            if let Ok(Some(target_cluster_id)) = created {
                 actions.open_manual_migration(
                     source_cluster_id,
                     MigrationDirection::From,

@@ -1,11 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
-use freya::engine::prelude::{
-    FontCollection, FontMgr, ParagraphBuilder, ParagraphStyle, TextStyle,
-};
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 type CatalogEntry = (&'static str, Vec<&'static str>, Vec<&'static str>);
@@ -43,8 +40,6 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
 
 const MAX_RECENTS: usize = 18;
 const RECENTS_FILE: &str = "emoji_recents.json";
-
-const SPLIT_WIDTH_RATIO: f32 = 1.5;
 
 pub(crate) static SHORTCODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r":([a-z0-9_+-]+):").expect("valid shortcode regex"));
@@ -98,44 +93,10 @@ pub(crate) fn emoji_for_shortcode(alias: &str) -> Option<&'static str> {
     BY_SHORTCODE.get(alias).map(|entry| entry.glyph)
 }
 
-#[must_use]
-pub(crate) fn canonical_shortcodes(text: &str) -> String {
-    SHORTCODE
-        .replace_all(text, |c: &Captures| match BY_SHORTCODE.get(&c[1]) {
-            Some(entry) if entry.extra.contains(&&c[1]) => format!(":{}:", entry.alias()),
-            _ => c[0].to_string(),
-        })
-        .into_owned()
-}
-
-static RENDERABLE: LazyLock<Vec<EmojiEntry>> = LazyLock::new(|| {
-    let mut fonts = FontCollection::new();
-    fonts.set_default_font_manager(FontMgr::default(), None);
-    let measure = |text: &str| {
-        let mut builder = ParagraphBuilder::new(&ParagraphStyle::new(), fonts.clone());
-        let mut style = TextStyle::new();
-        style.set_font_size(20.);
-        builder.push_style(&style);
-        builder.add_text(text);
-        let mut paragraph = builder.build();
-        paragraph.layout(f32::MAX);
-        let resolved = paragraph
-            .unresolved_glyphs()
-            .is_none_or(|missing| missing == 0);
-        resolved.then(|| paragraph.max_intrinsic_width())
-    };
-    let Some(reference) = measure("😀").filter(|width| *width > 0.) else {
-        return Vec::new();
-    };
-    all_entries()
-        .filter(|entry| {
-            measure(entry.glyph).is_some_and(|width| width <= reference * SPLIT_WIDTH_RATIO)
-        })
-        .collect()
-});
+static ENTRIES: LazyLock<Vec<EmojiEntry>> = LazyLock::new(|| all_entries().collect());
 
 pub(crate) fn catalog() -> &'static [EmojiEntry] {
-    &RENDERABLE
+    &ENTRIES
 }
 
 pub(crate) fn search(query: &str) -> Vec<EmojiEntry> {
@@ -143,27 +104,51 @@ pub(crate) fn search(query: &str) -> Vec<EmojiEntry> {
 }
 
 fn search_in(entries: &[EmojiEntry], query: &str) -> Vec<EmojiEntry> {
-    let query = query.trim().to_lowercase();
-    let query = query.trim_start_matches(':').trim_end_matches(':');
-    if query.is_empty() {
+    let spaced = query.trim().to_lowercase();
+    let spaced = spaced.trim_start_matches(':').trim_end_matches(':');
+    if spaced.is_empty() {
         return entries.to_vec();
     }
-    let (prefixed, contained): (Vec<_>, Vec<_>) = entries
+    let query = &spaced.replace(' ', "_");
+    let mut found: Vec<EmojiEntry> = entries
         .iter()
         .filter(|entry| {
-            entry.glyph == query || entry.all_aliases().any(|alias| alias.contains(query))
+            entry.glyph == query
+                || entry.all_aliases().any(|alias| alias.contains(query))
+                || emojis::get(entry.glyph).is_some_and(|emoji| emoji.name().contains(spaced))
         })
-        .partition(|entry| entry.all_aliases().any(|alias| alias.starts_with(query)));
-    prefixed.into_iter().chain(contained).copied().collect()
+        .copied()
+        .collect();
+    found.sort_by_key(|entry| {
+        if entry.glyph == query || entry.all_aliases().any(|alias| alias == query) {
+            0
+        } else if entry.all_aliases().any(|alias| alias.starts_with(query)) {
+            1
+        } else {
+            2
+        }
+    });
+    found
 }
 
+const COMMON: [&str; 16] = [
+    "😂", "😭", "😍", "🤔", "😎", "👍", "👎", "👏", "🙏", "🔥", "✨", "💀", "🎉", "❤️", "👀", "💯",
+];
+
 pub(crate) fn default_entries() -> Vec<EmojiEntry> {
-    let recents = recents();
-    let mut entries = recents.clone();
+    default_entries_after(recents())
+}
+
+fn default_entries_after(recents: Vec<EmojiEntry>) -> Vec<EmojiEntry> {
+    let mut seen: HashSet<&str> = recents.iter().map(|entry| entry.glyph).collect();
+    let common = COMMON
+        .iter()
+        .filter_map(|glyph| catalog().iter().find(|entry| entry.glyph == *glyph));
+    let mut entries = recents;
     entries.extend(
-        catalog()
-            .iter()
-            .filter(|entry| !recents.iter().any(|recent| recent.glyph == entry.glyph)),
+        common
+            .chain(catalog())
+            .filter(|entry| seen.insert(entry.glyph)),
     );
     entries
 }
@@ -280,14 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn extra_shortcodes_are_sent_as_datasource_ones() {
-        assert_eq!(
-            canonical_shortcodes("lol :rofl: :joy: :nope: 12:30:45"),
-            "lol :rolling_on_the_floor_laughing: :joy: :nope: 12:30:45"
-        );
-    }
-
-    #[test]
     fn search_puts_prefix_matches_before_substring_matches() {
         let entries: Vec<_> = all_entries().collect();
         let found = search_in(&entries, ":Fire:");
@@ -305,5 +282,43 @@ mod tests {
             search_in(&entries, "rofl").first().map(|entry| entry.glyph),
             Some("🤣")
         );
+    }
+
+    #[test]
+    fn search_puts_exact_alias_first() {
+        let entries: Vec<_> = all_entries().collect();
+        let found = search_in(&entries, ":heart:");
+        assert!(has(found.first().unwrap(), |alias| alias == "heart"));
+    }
+
+    #[test]
+    fn search_matches_unicode_names() {
+        let entries: Vec<_> = all_entries().collect();
+        let found = search_in(&entries, "Face with tears of joy");
+        assert_eq!(found.first().map(|entry| entry.glyph), Some("😂"));
+        let found = search_in(&entries, "grinning face with big eyes");
+        assert!(found.iter().any(|entry| entry.glyph == "😃"));
+    }
+
+    #[test]
+    fn defaults_put_common_emoji_after_recents() {
+        let fire = catalog()
+            .iter()
+            .find(|entry| entry.glyph == "🔥")
+            .copied()
+            .unwrap();
+        let entries = default_entries_after(vec![fire]);
+        let glyphs: Vec<_> = entries.iter().map(|entry| entry.glyph).collect();
+        let common: Vec<_> = COMMON.into_iter().filter(|glyph| *glyph != "🔥").collect();
+        assert_eq!(glyphs[0], "🔥");
+        assert_eq!(glyphs[1..=common.len()], common);
+        assert_eq!(entries.len(), catalog().len());
+    }
+
+    #[test]
+    fn search_matches_spaced_names() {
+        let entries: Vec<_> = all_entries().collect();
+        let found = search_in(&entries, "red heart");
+        assert!(found.iter().any(|entry| entry.glyph == "\u{2764}\u{fe0f}"));
     }
 }

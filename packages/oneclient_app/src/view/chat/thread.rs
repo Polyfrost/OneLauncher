@@ -1,3 +1,5 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use freya::prelude::*;
 use uuid::Uuid;
 
@@ -930,7 +932,7 @@ fn submit_draft(
     cooling: bool,
     on_sent: &EventHandler<()>,
 ) {
-    let content = emoji::canonical_shortcodes(&draft.read());
+    let content = draft.read().clone();
     if content.trim().is_empty() || content.len() > MAX_MESSAGE_LENGTH {
         return;
     }
@@ -1072,6 +1074,9 @@ impl Component for Composer {
             let show_all = *emoji_show_all.read();
             let results = search_emojis(&emoji_base.read(), &query, show_all);
             let first = results.first().copied();
+            let searching = !query.trim().trim_matches(':').is_empty();
+            let mut query_hash = DefaultHasher::new();
+            query.hash(&mut query_hash);
 
             rect()
                 .position(
@@ -1143,7 +1148,7 @@ impl Component for Composer {
                         )
                         .on_submit(move |_| {
                             if let Some(entry) = first {
-                                pick_emoji(draft, entry);
+                                pick_emoji(draft, emoji_base, searching, entry);
                             }
                         }),
                 )
@@ -1158,6 +1163,7 @@ impl Component for Composer {
                         .width(Size::fill())
                         .height(Size::auto())
                         .max_height(Size::px(EMOJI_GRID_MAX_HEIGHT_PX))
+                        .reset_key(query_hash.finish())
                         .lazy_grid(
                             results.len(),
                             EMOJI_CELL_PX,
@@ -1168,7 +1174,9 @@ impl Component for Composer {
                                 let entry = results[index];
                                 EmojiCell {
                                     entry,
-                                    on_pick: EventHandler::new(move |_| pick_emoji(draft, entry)),
+                                    on_pick: EventHandler::new(move |_| {
+                                        pick_emoji(draft, emoji_base, searching, entry)
+                                    }),
                                 }
                                 .into_element()
                             },
@@ -1318,8 +1326,16 @@ impl Component for Composer {
     }
 }
 
-fn pick_emoji(mut draft: State<String>, entry: EmojiEntry) {
+fn pick_emoji(
+    mut draft: State<String>,
+    mut base: State<Vec<EmojiEntry>>,
+    searching: bool,
+    entry: EmojiEntry,
+) {
     emoji::record_recent(entry);
+    if searching {
+        base.set(emoji::default_entries());
+    }
     draft.write().push_str(entry.glyph);
 }
 

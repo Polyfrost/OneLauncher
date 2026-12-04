@@ -2518,42 +2518,38 @@ async fn link_desired(
             materialize_file(&item.src, &dest, copy).await
         };
 
-        let enabled_mod =
-            item.content_type == ContentType::Mod && !item.file_name.ends_with(".disabled");
-        let placed = match placed {
-            Err(err)
-                if !copy
-                    && enabled_mod
-                    && hash_matches(&dest, &polyio::normalize_hash(&item.hash)).await =>
-            {
-                tracing::warn!(
-                    file = %item.file_name,
-                    error = %err,
-                    "could not relink content, keeping the identical file already in place"
-                );
-                Ok(())
+        let err = match placed {
+            Ok(()) => {
+                entries.push(ManifestEntry {
+                    path: item.relative_path(),
+                    hash: item.hash.clone(),
+                    stamp: None,
+                });
+                continue;
             }
-            placed => placed,
+            Err(err) => err,
         };
+        tracing::warn!(
+            file = %item.file_name,
+            error = %err,
+            "failed to materialize content into the game directory"
+        );
 
-        match placed {
-            Ok(()) => entries.push(ManifestEntry {
+        if copy {
+            failed.copied.push(item.file_name.clone());
+            continue;
+        }
+        let identical = polyio::sha1_file(&dest)
+            .await
+            .is_ok_and(|disk| polyio::normalize_hash(&disk) == polyio::normalize_hash(&item.hash));
+        if identical {
+            entries.push(ManifestEntry {
                 path: item.relative_path(),
                 hash: item.hash.clone(),
                 stamp: None,
-            }),
-            Err(err) => {
-                tracing::warn!(
-                    file = %item.file_name,
-                    error = %err,
-                    "failed to materialize content into the game directory"
-                );
-                if copy {
-                    failed.copied.push(item.file_name.clone());
-                } else if enabled_mod {
-                    failed.linked.push(item.file_name.clone());
-                }
-            }
+            });
+        } else if item.content_type == ContentType::Mod && !item.file_name.ends_with(".disabled") {
+            failed.linked.push(item.file_name.clone());
         }
     }
 
@@ -3880,8 +3876,13 @@ mod tests {
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, desired[0].relative_path());
+        assert_eq!(entries[0].hash, hash);
         assert_eq!(failed.linked, vec!["stale.jar".to_string()]);
-        assert_eq!(polyio::read(mods.join("kept.jar")).await.unwrap(), b"content");
+        assert_eq!(polyio::read(mods.join("stale.jar")).await.unwrap(), b"old");
+        assert_eq!(
+            polyio::read(mods.join("kept.jar")).await.unwrap(),
+            b"content"
+        );
     }
 
     #[test]

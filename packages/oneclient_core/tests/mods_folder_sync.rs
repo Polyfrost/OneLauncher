@@ -1,7 +1,7 @@
 mod common;
 use oneclient_cluster::Cluster;
 use oneclient_common::domain::{ContentType, GameLoader};
-use oneclient_content::packages::store::manifest::{self, MaterializedManifest};
+use oneclient_content::packages::store::manifest::{self, ManifestEntry, MaterializedManifest};
 use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::CreateClusterOptions;
@@ -285,6 +285,202 @@ async fn a_disabled_mod_round_trips_through_its_dot_disabled_copy() {
     dematerialize_content(&state.services, &cluster, &game_dir)
         .await
         .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_copy_leaves_an_unreadable_manual_mod_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Copy failure", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    assert!(!cluster.is_isolated());
+
+    let game_dir = cluster.game_dir().unwrap();
+    let cluster_dir = cluster.dir().unwrap();
+    let mods = cluster_dir.join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    let source = cluster_dir.join("a.jar");
+    std::fs::write(&source, jar("wanted")).unwrap();
+    let ctx = state.services.content();
+    PackageStore::import_local_file(&source, None, ContentType::Mod, cluster.id, &ctx)
+        .await
+        .unwrap();
+    std::fs::remove_file(&source).unwrap();
+    let manual = mods.join("manual.jar");
+    std::fs::write(&manual, jar("manual")).unwrap();
+    std::fs::set_permissions(&manual, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::create_dir_all(mods.join(".a.jar.oneclient-tmp/held")).unwrap();
+
+    let launched = materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &game_dir,
+        true,
+        true,
+    )
+    .await;
+
+    let survived = manual.exists();
+    if survived {
+        std::fs::set_permissions(&manual, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(launched.is_err());
+    assert!(survived);
+    assert_eq!(std::fs::read(&manual).unwrap(), jar("manual"));
+}
+
+#[tokio::test]
+async fn a_failed_placement_keeps_the_requested_mod_on() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Update", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+
+    let game_dir = cluster.game_dir().unwrap();
+    let cluster_dir = cluster.dir().unwrap();
+    let mods = cluster_dir.join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    let source = cluster_dir.join("a.jar");
+    std::fs::write(&source, jar("new")).unwrap();
+    let ctx = state.services.content();
+    let wanted = PackageStore::import_local_file(&source, None, ContentType::Mod, cluster.id, &ctx)
+        .await
+        .unwrap()
+        .hash;
+    std::fs::remove_file(&source).unwrap();
+    let existing = mods.join("a.jar");
+    std::fs::write(&existing, jar("old")).unwrap();
+    let previous = MaterializedManifest::new(
+        cluster.id,
+        vec![ManifestEntry {
+            path: "mods/a.jar".into(),
+            hash: polyio::sha1_file(&existing).await.unwrap(),
+            stamp: None,
+        }],
+    );
+    manifest::save(&cluster_dir, manifest::MODS_MANIFEST_NAME, &previous).await;
+    std::fs::create_dir_all(mods.join(".a.jar.oneclient-tmp/held")).unwrap();
+
+    assert!(
+        materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &game_dir,
+            true,
+            false,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), jar("old"));
+    assert_eq!(
+        manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME)
+            .await
+            .unwrap()
+            .entries,
+        previous.entries
+    );
+
+    sync_cluster_mods(&state, cluster.id).await;
+    let links = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap();
+    assert!(links.iter().any(|link| link.hash == wanted && link.enabled));
+    assert_eq!(links.len(), 1);
+    assert_eq!(std::fs::read(&existing).unwrap(), jar("old"));
+}
+
+#[tokio::test]
+async fn a_failed_placement_leaves_the_existing_mod_alone() {
+    failed_placement_over_an_existing_mod(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_placement_leaves_an_unreadable_mod_alone() {
+    failed_placement_over_an_existing_mod(true).await;
+}
+
+async fn failed_placement_over_an_existing_mod(unreadable: bool) {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Existing", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+
+    let game_dir = cluster.game_dir().unwrap();
+    let cluster_dir = cluster.dir().unwrap();
+    let mods = cluster_dir.join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    let source = cluster_dir.join("a.jar");
+    std::fs::write(&source, jar("new")).unwrap();
+    let ctx = state.services.content();
+    let wanted = PackageStore::import_local_file(&source, None, ContentType::Mod, cluster.id, &ctx)
+        .await
+        .unwrap()
+        .hash;
+    std::fs::remove_file(&source).unwrap();
+    let existing = mods.join("a.jar");
+    std::fs::write(&existing, jar("old")).unwrap();
+    std::fs::create_dir_all(mods.join(".a.jar.oneclient-tmp/held")).unwrap();
+    #[cfg(unix)]
+    if unreadable {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    let launched = materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &game_dir,
+        true,
+        false,
+    )
+    .await;
+
+    #[cfg(unix)]
+    if unreadable {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(launched.is_err());
+    assert_eq!(std::fs::read(&existing).unwrap(), jar("old"));
+    assert!(
+        !manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME)
+            .await
+            .is_some_and(|manifest| manifest.contains("mods/a.jar"))
+    );
+
+    PackageStore::set_artifact_enabled_to(cluster.id, &wanted, false, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&existing).unwrap(), jar("old"));
 }
 
 async fn versioned_jar(path: &std::path::Path, id: &str, version: &str) {

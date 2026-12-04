@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use oneclient_common::escape_markup;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 const BREAK: &str = "\u{e000}";
@@ -233,14 +234,6 @@ fn decode_entities(value: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn encode_entities(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
 /// An absolute `http(s)` url, with protocol-relative ones (`//host/path`) taken as https.
 fn web_url(src: &str) -> Option<String> {
     let src = src.trim();
@@ -265,8 +258,8 @@ fn replace_iframes(html: &str) -> String {
             let label = iframe.title.as_deref().unwrap_or(&iframe.src);
             out.push_str(&format!(
                 "<a href=\"{}\">{}</a>",
-                encode_entities(&iframe.src),
-                encode_entities(label)
+                escape_markup(&iframe.src),
+                escape_markup(label)
             ));
         }
         cursor = found.range.end;

@@ -150,7 +150,9 @@ fn search_in(entries: &[EmojiEntry], query: &str) -> Vec<EmojiEntry> {
     }
     let (prefixed, contained): (Vec<_>, Vec<_>) = entries
         .iter()
-        .filter(|entry| entry.all_aliases().any(|alias| alias.contains(query)))
+        .filter(|entry| {
+            entry.glyph == query || entry.all_aliases().any(|alias| alias.contains(query))
+        })
         .partition(|entry| entry.all_aliases().any(|alias| alias.starts_with(query)));
     prefixed.into_iter().chain(contained).copied().collect()
 }

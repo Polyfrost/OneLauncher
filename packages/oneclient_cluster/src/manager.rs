@@ -215,28 +215,22 @@ impl ClusterManager {
             ensure_profile_exists(&self.db, profile_name).await?;
         }
 
-        if existing.user_created {
-            if let Some(raw) = update.name.as_deref()
-                && raw.trim() != existing.name
-            {
-                let limit = existing
-                    .linked_modpack_hash
-                    .is_none()
-                    .then_some(crate::naming::MAX_NAME_CHARS);
-                crate::naming::validate_name(raw, limit).map_err(ClusterError::InvalidName)?;
-            }
-            for tag in update.tags.iter().flatten() {
-                if !existing.tags.contains(tag) {
-                    crate::naming::validate_tag(tag).map_err(ClusterError::InvalidName)?;
-                }
+        if let Some(raw) = update.name.as_deref()
+            && raw.trim() != existing.name
+        {
+            let limit = existing
+                .linked_modpack_hash
+                .is_none()
+                .then_some(crate::naming::MAX_NAME_CHARS);
+            crate::naming::validate_name(raw, limit).map_err(ClusterError::InvalidName)?;
+        }
+        for tag in update.tags.iter().flatten() {
+            if !existing.tags.contains(tag) {
+                crate::naming::validate_tag(tag).map_err(ClusterError::InvalidName)?;
             }
         }
 
-        let name = match update.name.as_deref() {
-            Some(raw) if existing.user_created => Some(raw.trim().to_string()),
-            Some(raw) => Some(Self::sanitize_name(raw)),
-            None => None,
-        };
+        let name = update.name.as_deref().map(|raw| raw.trim().to_string());
         if name.as_deref().is_some_and(str::is_empty) {
             return Err(ClusterError::EmptyName);
         }

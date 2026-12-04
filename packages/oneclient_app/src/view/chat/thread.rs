@@ -6,7 +6,7 @@ use oneclient_polyplus::{GroupKind, MAX_MESSAGE_LENGTH};
 use crate::chat::{ChatConversation, ChatMessage, MessageInvite, PendingMessage, ThreadStatus};
 use crate::components::{
     Avatar, Button, ContextMenu, Icon, IconType, OVERLAY_MAX_LEVEL, ScrollArea, TextInput,
-    TooltipPlacement, use_tooltip_anchor,
+    TooltipPlacement, submit_on_enter, use_tooltip_anchor,
 };
 use crate::emoji::{self, EmojiEntry};
 use crate::hooks::{
@@ -32,13 +32,24 @@ const ROW_WINDOW_STEP: usize = 100;
 const EMOJI_CELL_PX: f32 = 34.;
 const EMOJI_GAP_PX: f32 = 2.;
 const EMOJI_SIDE_PX: f32 = 14.;
-
-const EMOJI_COLUMNS: usize = 8;
-const EMOJI_VISIBLE_ROWS: f32 = 5.;
+const EMOJI_COLS: usize = 8;
 const EMOJI_GRID_WIDTH_PX: f32 =
-    EMOJI_COLUMNS as f32 * EMOJI_CELL_PX + (EMOJI_COLUMNS - 1) as f32 * EMOJI_GAP_PX;
-const EMOJI_GRID_HEIGHT_PX: f32 =
-    EMOJI_VISIBLE_ROWS * (EMOJI_CELL_PX + EMOJI_GAP_PX) - EMOJI_GAP_PX;
+    EMOJI_COLS as f32 * (EMOJI_CELL_PX + EMOJI_GAP_PX) - EMOJI_GAP_PX;
+const EMOJI_GRID_MAX_HEIGHT_PX: f32 = 280.;
+
+const EMOJI_QUICK_COUNT: usize = 40;
+
+fn search_emojis(base: &[EmojiEntry], query: &str, show_all: bool) -> Vec<EmojiEntry> {
+    if !query.trim().trim_matches(':').is_empty() {
+        return emoji::search(query);
+    }
+    let count = if show_all {
+        base.len()
+    } else {
+        EMOJI_QUICK_COUNT.min(base.len())
+    };
+    base[..count].to_vec()
+}
 
 const EDIT_PAD_X_PX: f32 = 6.;
 const EDIT_PAD_Y_PX: f32 = 2.;
@@ -954,12 +965,13 @@ fn seconds_until(until: Option<chrono::DateTime<chrono::FixedOffset>>) -> i64 {
 
 fn format_cooldown(seconds: i64) -> String {
     let (hours, minutes) = (seconds / 3600, seconds % 3600 / 60);
+    let min = t("oneclient.ui.duration.minutes");
     if hours > 0 {
-        format!("{hours}h {minutes}m")
+        format!("{hours}{} {minutes}{min}", t("oneclient.ui.duration.hours"))
     } else if minutes > 0 {
-        format!("{minutes}m")
+        format!("{minutes}{min}")
     } else {
-        format!("{seconds}s")
+        format!("{seconds}{}", t("oneclient.ui.duration.seconds"))
     }
 }
 
@@ -986,10 +998,12 @@ impl Component for Composer {
         let group_id = self.group_id;
         let mut draft = use_state(|| chat_draft(own_id, group_id));
         let mut emoji_open = use_state(|| false);
-        let mut emoji_query = use_state(String::new);
+        let mut emoji_search = use_state(String::new);
+        let mut emoji_show_all = use_state(|| false);
         let mut emoji_base = use_state(Vec::<EmojiEntry>::new);
         let mut picker_area = use_state(Area::default);
         let mut toggle_area = use_state(Area::default);
+        let mut input_height = use_state(|| 38f32);
         let mut loaded_edit = use_state(|| None::<i64>);
         let mut stashed = use_state(String::new);
         let mut edit_ended = use_state(|| false);
@@ -1054,61 +1068,17 @@ impl Component for Composer {
         let sent_by_press = self.on_sent.clone();
 
         let picker = emoji_open().then(|| {
-            let query = emoji_query.read().clone();
-            let entries = if query.trim().is_empty() {
-                emoji_base.read().clone()
-            } else {
-                emoji::search(&query)
-            };
-            let first = entries.first().copied();
-            let rows = entries.len().div_ceil(EMOJI_COLUMNS);
-
-            let grid = if entries.is_empty() {
-                rect()
-                    .width(Size::px(EMOJI_GRID_WIDTH_PX + EMOJI_SIDE_PX))
-                    .height(Size::px(EMOJI_GRID_HEIGHT_PX))
-                    .padding(Gaps::new(0., EMOJI_SIDE_PX, 0., 0.))
-                    .center()
-                    .child(
-                        label()
-                            .text(t("oneclient.chat.thread.emoji_no_matches"))
-                            .font_size(text_size(12.))
-                            .color(colors::fg_secondary()),
-                    )
-                    .into_element()
-            } else {
-                ScrollArea::new()
-                    .width(Size::px(EMOJI_GRID_WIDTH_PX + EMOJI_SIDE_PX))
-                    .height(Size::px(EMOJI_GRID_HEIGHT_PX))
-                    .padding(Gaps::new(0., EMOJI_SIDE_PX, 0., 0.))
-                    .reset_key(emoji_reset_key(&query))
-                    .lazy(rows, EMOJI_CELL_PX, EMOJI_GAP_PX, move |row| {
-                        let start = row * EMOJI_COLUMNS;
-                        let end = (start + EMOJI_COLUMNS).min(entries.len());
-                        rect()
-                            .horizontal()
-                            .spacing(EMOJI_GAP_PX)
-                            .children(
-                                entries[start..end]
-                                    .iter()
-                                    .map(|&entry| {
-                                        EmojiCell {
-                                            entry,
-                                            on_pick: EventHandler::new(move |_| {
-                                                pick_emoji(draft, entry)
-                                            }),
-                                        }
-                                        .into_element()
-                                    })
-                                    .collect::<Vec<_>>(),
-                            )
-                            .into_element()
-                    })
-                    .into_element()
-            };
+            let query = emoji_search.read().clone();
+            let show_all = *emoji_show_all.read();
+            let results = search_emojis(&emoji_base.read(), &query, show_all);
+            let first = results.first().copied();
 
             rect()
-                .position(Position::new_absolute().left(12.).bottom(56.))
+                .position(
+                    Position::new_absolute()
+                        .left(12.)
+                        .bottom(*input_height.read() + 18.),
+                )
                 .layer(Layer::Overlay)
                 .on_sized(move |e: Event<SizedEventData>| picker_area.set_if_modified(e.area))
                 .on_global_pointer_down(move |e: Event<PointerEventData>| {
@@ -1121,19 +1091,50 @@ impl Component for Composer {
                     }
                 })
                 .vertical()
-                .padding(Gaps::new(10., 0., 10., EMOJI_SIDE_PX))
+                .width(Size::px(EMOJI_GRID_WIDTH_PX + 2. * EMOJI_SIDE_PX))
+                .padding(Gaps::new_symmetric(10., EMOJI_SIDE_PX))
                 .spacing(8.)
                 .corner_radius(rounded(CARD_RADIUS_PX))
                 .background(colors::component_bg())
                 .border(inset_border(colors::component_border()))
                 .shadow(popup_shadow())
                 .child(
-                    TextInput::new(emoji_query)
-                        .width(Size::px(EMOJI_GRID_WIDTH_PX))
-                        .height(Size::px(30.))
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .height(Size::px(28.))
+                        .padding(Gaps::new(2., 0., 0., 0.))
+                        .spacing(8.)
+                        .content(Content::Flex)
+                        .cross_align(Alignment::Center)
+                        .child(
+                            label()
+                                .text(t("oneclient.chat.thread.emoji_heading"))
+                                .font_size(text_size(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .letter_spacing(0.44)
+                                .color(colors::fg_secondary()),
+                        )
+                        .child(rect().width(Size::flex(1.)).height(Size::fill()))
+                        .maybe_child(query.trim().is_empty().then(|| {
+                            Button::new()
+                                .ghost()
+                                .small()
+                                .text(t(if show_all {
+                                    "oneclient.chat.thread.emoji_show_less"
+                                } else {
+                                    "oneclient.chat.thread.emoji_show_all"
+                                }))
+                                .on_press(move |_| emoji_show_all.set(!show_all))
+                        })),
+                )
+                .child(
+                    TextInput::new(emoji_search)
+                        .clearable()
+                        .width(Size::fill())
+                        .height(Size::px(32.))
                         .font_size(text_size(12.))
-                        .auto_focus(true)
-                        .placeholder(t("oneclient.chat.thread.emoji_search"))
+                        .placeholder(t("oneclient.chat.thread.emoji_search_placeholder"))
                         .leading(
                             Icon::new(IconType::SearchMd)
                                 .size(14.)
@@ -1146,7 +1147,33 @@ impl Component for Composer {
                             }
                         }),
                 )
-                .child(grid)
+                .maybe_child(results.is_empty().then(|| {
+                    label()
+                        .text(t("oneclient.chat.thread.emoji_no_results"))
+                        .font_size(text_size(12.))
+                        .color(colors::fg_secondary())
+                }))
+                .child(
+                    ScrollArea::new()
+                        .width(Size::fill())
+                        .height(Size::auto())
+                        .max_height(Size::px(EMOJI_GRID_MAX_HEIGHT_PX))
+                        .lazy_grid(
+                            results.len(),
+                            EMOJI_CELL_PX,
+                            EMOJI_GAP_PX,
+                            EMOJI_CELL_PX,
+                            EMOJI_COLS,
+                            move |index| {
+                                let entry = results[index];
+                                EmojiCell {
+                                    entry,
+                                    on_pick: EventHandler::new(move |_| pick_emoji(draft, entry)),
+                                }
+                                .into_element()
+                            },
+                        ),
+                )
         });
 
         rect()
@@ -1185,9 +1212,11 @@ impl Component for Composer {
             .child(
                 rect()
                     .key("input")
+                    .on_sized(move |e: Event<SizedEventData>| {
+                        input_height.set_if_modified(e.area.height());
+                    })
                     .horizontal()
                     .width(Size::fill())
-                    .height(Size::px(38.))
                     .padding(Gaps::new_all(4.))
                     .spacing(4.)
                     .content(Content::Flex)
@@ -1208,7 +1237,7 @@ impl Component for Composer {
                             })
                             .on_press(move |_| {
                                 if !emoji_open() {
-                                    emoji_query.set(String::new());
+                                    emoji_search.set(String::new());
                                     emoji_base.set(emoji::default_entries());
                                 }
                                 emoji_open.toggle();
@@ -1222,12 +1251,17 @@ impl Component for Composer {
                             .bare()
                             .width(Size::flex(1.0))
                             .font_size(text_size(14.))
+                            .auto_grow(6. * text_size(19.))
                             .auto_focus(*edit_ended.peek())
                             .placeholder(tf("oneclient.chat.thread.message_placeholder", &[&title]))
-                            .on_submit(move |_| {
-                                emoji_open.set(false);
-                                submit_draft(&on_key, draft, editing, group_id, cooling, &sent_by_key);
-                            })
+                            .on_pre_key_down(submit_on_enter(
+                                draft.into(),
+                                EventHandler::new(move |_| {
+                                    emoji_open.set(false);
+                                    submit_draft(&on_key, draft, editing, group_id, cooling, &sent_by_key);
+                                }),
+                                false,
+                            ))
                             .key(edit_id),
                     )
                     .child(
@@ -1289,14 +1323,6 @@ fn pick_emoji(mut draft: State<String>, entry: EmojiEntry) {
     draft.write().push_str(entry.glyph);
 }
 
-fn emoji_reset_key(query: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    query.trim().hash(&mut hasher);
-    hasher.finish()
-}
-
 #[derive(PartialEq)]
 struct EmojiCell {
     entry: EmojiEntry,
@@ -1349,5 +1375,19 @@ mod tests {
         assert_eq!(seconds_until(None), 0);
         assert_eq!(seconds_until(Some(chrono::Utc::now().fixed_offset() - chrono::Duration::hours(1))), 0);
         assert_eq!(seconds_until(Some(chrono::Utc::now().fixed_offset() + chrono::Duration::milliseconds(300))), 1);
+    }
+
+    #[test]
+    fn emoji_search_matches_names_shortcodes_and_characters() {
+        let base = emoji::catalog();
+        for (query, emoji) in [("FIRE", "🔥"), (":fire:", "🔥"), ("🔥", "🔥"), (":thumbsup:", "👍")] {
+            assert!(
+                search_emojis(base, query, false).iter().any(|entry| entry.glyph == emoji),
+                "{query}"
+            );
+        }
+        assert!(search_emojis(base, "not-an-emoji", true).is_empty());
+        assert_eq!(search_emojis(base, ":", false), base[..EMOJI_QUICK_COUNT].to_vec());
+        assert_eq!(search_emojis(base, "", true).len(), base.len());
     }
 }

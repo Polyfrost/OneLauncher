@@ -28,7 +28,6 @@ pub fn expand_shortcodes(text: &str) -> String {
     crate::emoji::SHORTCODE
         .replace_all(text, |c: &Captures| {
             crate::emoji::emoji_for_shortcode(&c[1])
-                .or_else(|| emojis::get_by_shortcode(&c[1]).map(emojis::Emoji::as_str))
                 .map_or_else(|| c[0].to_string(), str::to_string)
         })
         .into_owned()
@@ -932,7 +931,7 @@ mod tests {
             ),
             "🫢 🤣 🤣"
         );
-        assert_eq!(expand_shortcodes(":us:"), "🇺🇸");
+        assert_eq!(expand_shortcodes(":us:"), ":us:");
     }
 
     #[test]

@@ -48,7 +48,6 @@ notify.workspace = true
 
 anyhow.workspace = true
 regex.workspace = true
-emojis.workspace = true
 directories.workspace = true
 dunce.workspace = true
 percent-encoding.workspace = true
@@ -69,6 +68,7 @@ freya-skia-safe.workspace = true
 plusrenderer.workspace = true
 freya.workspace = true
 freya-core.workspace = true
+freya-winit.workspace = true
 pulldown-cmark.workspace = true
 # inlines svg logos embedded in markdown badges as data urls
 base64.workspace = true
@@ -83,7 +83,6 @@ mimalloc = "=0.1.52"
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(windows)'.dependencies]
-freya-winit.workspace = true
 windows = { version = "=0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
@@ -188,6 +187,7 @@ SectionEnd
 """
 
 [package.metadata.packager.deb]
+depends = ["libdecor-0-plugin-1-cairo"]
 desktop-template = "distribution/linux/org.polyfrost.oneclient.template"
 
 [package.metadata.packager.appimage]

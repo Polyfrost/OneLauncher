@@ -17,6 +17,8 @@ use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
+use crate::packages::dependencies::artifact_path;
+use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
     LiveSync, PackageStore, artifact_absolute_path, drop_unmanaged_mod, evict_if_unused,
     try_unlink_materialized,
@@ -520,7 +522,7 @@ pub async fn install_bundle(
         .find(|a| a.manifest.name == bundle_name)
         .ok_or(BundleError::NotFound(bundle_name.to_string()))?;
 
-    install_enabled_bundle_files(
+    let installed = install_enabled_bundle_files(
         archive,
         &archives,
         cluster_id,
@@ -530,7 +532,9 @@ pub async fn install_bundle(
         ctx,
         None,
     )
-    .await
+    .await?;
+    restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
+    Ok(installed)
 }
 
 /// `suppression` comes from [`find_user_suppression`] so a choice filed under a
@@ -579,6 +583,85 @@ async fn clear_reconciler_disables(
     }
 
     migration_dao::mark_applied(&ctx.db, &id).await?;
+    Ok(())
+}
+
+async fn restore_needed_hidden_libraries(
+    cluster_id: i64,
+    archives: &[BundleArchive],
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    if archives.is_empty() || bisect_dao::is_active(&ctx.db, cluster_id).await? {
+        return Ok(());
+    }
+
+    let hidden = hidden_flags(archives);
+    let shown = shown_packages(archives);
+    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    let candidates: Vec<_> = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .filter(|row| row.enabled == 0)
+        .filter_map(|row| {
+            let (Some(bundle), Some(package)) = (row.bundle_name.clone(), row.package_id.clone())
+            else {
+                return None;
+            };
+            let disabled =
+                find_override(&overrides, &bundle, &package) == Some(OverrideType::Disabled);
+            (is_hidden_row(&row, &hidden, &shown) && disabled).then_some((row.hash, package))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let mut required = std::collections::HashSet::new();
+    let mut provided = std::collections::HashSet::new();
+    for link in PackageStore::list_linked_artifacts(cluster_id, ctx).await? {
+        if !link.enabled || link.content_type != ContentType::Mod {
+            continue;
+        }
+        if let Some(jar) = artifact_path(&link.hash, ctx).await {
+            let deps = read_jar_dependencies(&jar).await;
+            required.extend(deps.requires);
+            provided.extend(deps.provides);
+            provided.extend(deps.bundled);
+        }
+    }
+
+    let mut pending = Vec::new();
+    for (hash, package_id) in candidates {
+        if let Some(jar) = artifact_path(&hash, ctx).await {
+            pending.push((hash, package_id, read_jar_dependencies(&jar).await));
+        }
+    }
+
+    while let Some(index) = pending.iter().position(|(_, _, library)| {
+        let needed = library
+            .provides
+            .iter()
+            .chain(&library.bundled)
+            .any(|mod_id| required.contains(mod_id) && !provided.contains(mod_id));
+        needed
+            && !library
+                .provides
+                .iter()
+                .any(|mod_id| provided.contains(mod_id))
+    }) {
+        let (hash, package_id, library) = pending.swap_remove(index);
+        bundle_dao::clear_disabled_overrides(&ctx.db, cluster_id, &package_id).await?;
+        PackageStore::set_artifact_enabled_to(cluster_id, &hash, true, ctx).await?;
+        required.extend(library.requires);
+        provided.extend(library.provides);
+        provided.extend(library.bundled);
+        tracing::info!(
+            cluster_id,
+            package_id,
+            "switched a hidden library other mods need back on"
+        );
+    }
+
     Ok(())
 }
 
@@ -798,7 +881,8 @@ pub async fn heal_bundle_activity(
     archives: &[BundleArchive],
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
-    heal_bundle_activity_among(cluster_id, archives, archives, ctx).await
+    heal_bundle_activity_among(cluster_id, archives, archives, ctx).await?;
+    restore_needed_hidden_libraries(cluster_id, archives, ctx).await
 }
 
 async fn heal_bundle_activity_among(
@@ -880,6 +964,61 @@ pub(crate) fn hidden_flags(
             })
         })
         .collect()
+}
+
+fn shown_packages(archives: &[BundleArchive]) -> std::collections::HashSet<String> {
+    archives
+        .iter()
+        .flat_map(|archive| &archive.manifest.files)
+        .filter(|file| !file.hidden)
+        .map(|file| file.kind.package_id())
+        .collect()
+}
+
+pub async fn hidden_bundle_hashes(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<std::collections::HashSet<String>> {
+    let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
+        return Ok(std::collections::HashSet::new());
+    };
+    let Some(loader) = GameLoader::from_repr(cluster.mc_loader as u8) else {
+        return Ok(std::collections::HashSet::new());
+    };
+
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let archives = match bundles.archives_for(ctx, &cluster.mc_version, loader).await {
+        Ok(archives) => archives,
+        Err(err) => {
+            tracing::warn!(cluster_id, error = %err, "cannot read the bundle catalog, so every bundle file counts as hidden");
+            return Ok(tracked.into_iter().map(|row| row.hash).collect());
+        }
+    };
+
+    let hidden = hidden_flags(&archives);
+    let shown = shown_packages(&archives);
+
+    Ok(tracked
+        .into_iter()
+        .filter(|row| is_hidden_row(row, &hidden, &shown))
+        .map(|row| row.hash)
+        .collect())
+}
+
+fn is_hidden_row(
+    row: &oneclient_db::models::BundleTrackedArtifactRow,
+    hidden: &std::collections::HashMap<(&str, String), bool>,
+    shown: &std::collections::HashSet<String>,
+) -> bool {
+    let (Some(bundle), Some(package)) = (&row.bundle_name, &row.package_id) else {
+        return false;
+    };
+    !shown.contains(package)
+        && hidden
+            .get(&(bundle.as_str(), package.clone()))
+            .copied()
+            .unwrap_or(false)
 }
 
 /// The bundle, package and hidden flag of a copy [`heal_bundle_activity`]
@@ -1480,8 +1619,7 @@ pub async fn install_cluster_bundles(
             "installed bundle files"
         );
     }
-
-    Ok(())
+    restore_needed_hidden_libraries(cluster_id, &archives, ctx).await
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]

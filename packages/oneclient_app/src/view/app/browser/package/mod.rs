@@ -15,7 +15,7 @@ use crate::hooks::{
     use_installs_snapshot, use_link_confirm, use_package_meta_batch, use_package_project,
     use_package_versions_when, version_list, versions_total,
 };
-use crate::hooks::{settled_or_loading, use_cluster, use_clusters};
+use crate::hooks::{query_error, query_is_loading, settled_or_loading, use_cluster, use_clusters};
 use crate::i18n::tf;
 use crate::install::IncompatibleMode;
 use crate::theme::{colors, rounded, text_size};
@@ -27,7 +27,7 @@ use super::{
     ModpackLoaderPrompt, ModpackVersionPrompt, PackageBanner, Thumbnail, WorldInstallPrompt,
     activity_badge, cluster_version, cluster_versions, installed_badge, installed_map,
     instance_choices, loader_options, minecraft_choices, preferred_version, use_saved_override,
-    use_version_filter,
+    use_version_filter, uses_loader, versions_request,
 };
 use crate::utils::abbreviate_number;
 
@@ -201,7 +201,6 @@ impl Component for BrowserPackage {
         let cluster_id = self.cluster_id;
         let (provider, project_id) = decode_package_id(&self.package_id);
         let content_type = content_type_for_slug(&self.package_type);
-        let is_modpack_type = content_type == ContentType::Modpack;
 
         let active_tab = use_state(|| 0usize);
         let versions_page = use_state(|| 0usize);
@@ -219,7 +218,7 @@ impl Component for BrowserPackage {
 
         let cluster = use_cluster(cluster_id);
         let search_override =
-            use_saved_override(cluster_id, &self.package_type).filter(|_| !is_modpack_type);
+            use_saved_override(cluster_id, &self.package_type, !self.add_to_cluster);
         let (game_version, loader, incompatible) =
             use_version_filter(cluster_id, content_type, search_override.clone());
 
@@ -235,8 +234,20 @@ impl Component for BrowserPackage {
 
         let project_query = use_package_project(provider, project_id.clone());
         let is_modpack = content_type == ContentType::Modpack;
+        let target_version = game_version.clone().filter(|_| is_modpack);
+        let paged_modpack = is_modpack && !add_to_cluster && provider == ProviderId::CurseForge;
+        let (project_version, project_loader, project_limit) = versions_request(
+            content_type,
+            provider,
+            target_version.clone(),
+            loader,
+            cluster
+                .as_ref()
+                .filter(|_| add_to_cluster)
+                .map(|c| (c.mc_version.clone(), c.mc_loader)),
+        );
         let versions_query = use_package_versions_when(
-            !is_modpack,
+            !is_modpack || paged_modpack,
             provider,
             project_id.clone(),
             game_version,
@@ -244,19 +255,36 @@ impl Component for BrowserPackage {
             *versions_page.read(),
             VERSIONS_PAGE_SIZE,
         );
-        let all_versions = version_list(&use_package_versions_when(
-            is_modpack,
+        let project_versions = version_list(&use_package_versions_when(
+            is_modpack && (!add_to_cluster || cluster.is_some()),
+            provider,
+            project_id.clone(),
+            project_version,
+            project_loader,
+            0,
+            project_limit,
+        ));
+        let instance_versions_query = use_package_versions_when(
+            *import_prompt.read(),
             provider,
             project_id.clone(),
             None,
             None,
             0,
             ALL_VERSIONS,
-        ));
+        );
         let all_versions = match (add_to_cluster, &cluster) {
-            (true, Some(c)) => cluster_versions(&all_versions, c),
-            _ => all_versions,
+            (true, Some(c)) => cluster_versions(&project_versions, c),
+            _ => project_versions.clone(),
         };
+        let instances = import_prompt
+            .read()
+            .then(|| match settled_or_loading(&instance_versions_query) {
+                Some(page) => Some(instance_choices(&page.items, &clusters)),
+                None if query_is_loading(&instance_versions_query) => None,
+                None => Some(instance_choices(&project_versions, &clusters)),
+            })
+            .flatten();
 
         let (installing, waiting) = use_installs_snapshot().package_busy(
             content_type == ContentType::Modpack,
@@ -307,7 +335,7 @@ impl Component for BrowserPackage {
             }
         });
 
-        let (versions, total_versions) = if is_modpack {
+        let (versions, total_versions) = if is_modpack && !paged_modpack {
             let page = all_versions
                 .iter()
                 .skip(versions_page.read().saturating_mul(VERSIONS_PAGE_SIZE))
@@ -338,11 +366,11 @@ impl Component for BrowserPackage {
                 .as_ref()
                 .and_then(|c| cluster_version(latest_source, c))
         } else {
-            preferred_version(latest_source, content_type)
+            preferred_version(latest_source, content_type, installed.as_ref())
         }
         .cloned();
-        let loaders = if is_modpack && !add_to_cluster {
-            loader_options(&all_versions)
+        let loaders = if is_modpack && !add_to_cluster && loader.is_none() {
+            loader_options(&all_versions, target_version.as_deref())
         } else {
             Vec::new()
         };
@@ -353,7 +381,8 @@ impl Component for BrowserPackage {
                 .map(|option| option.choices.clone()),
             _ => None,
         };
-        let choices = loader_choices.unwrap_or_else(|| minecraft_choices(&all_versions));
+        let choices = loader_choices
+            .unwrap_or_else(|| minecraft_choices(&all_versions, target_version.as_deref()));
         installer.modpack_prompt =
             (is_modpack && !choices.is_empty() && !add_to_cluster).then_some(modpack_prompt);
         installer.loader_prompt = (loaders.len() > 1).then_some(loader_prompt);
@@ -409,7 +438,7 @@ impl Component for BrowserPackage {
                         label()
                             .text(tf(
                                 "oneclient.browser.package.override_active",
-                                &[&override_summary(&o, content_type == ContentType::Mod)],
+                                &[&override_summary(&o, uses_loader(content_type))],
                             ))
                             .font_size(text_size(12.))
                             .color(colors::fg_secondary())
@@ -454,10 +483,11 @@ impl Component for BrowserPackage {
                 choices,
                 open: modpack_prompt,
             }))
-            .maybe_child(import_prompt.read().then(|| ModpackInstancePrompt {
+            .maybe_child(instances.map(|choices| ModpackInstancePrompt {
                 provider,
                 project_id: project_id.clone(),
-                choices: instance_choices(&all_versions, &clusters),
+                choices,
+                error: query_error(&instance_versions_query),
                 open: import_prompt,
             }))
             .into_element()

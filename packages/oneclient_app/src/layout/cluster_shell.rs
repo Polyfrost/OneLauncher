@@ -10,6 +10,7 @@ use crate::hooks::{
     use_dispatch, use_game_snapshot, use_launcher, use_version_metadata,
 };
 use crate::i18n::t;
+use crate::keyboard_shortcuts::{AppShortcut, launch_hint, with_hint};
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::ui::entrance_motion_layer;
@@ -95,7 +96,7 @@ pub fn cluster_content() -> Rect {
     rect().vertical().width(Size::fill()).height(Size::fill())
 }
 
-fn route_cluster(route: &Route) -> Option<(i64, ClusterViewShellTab)> {
+pub(super) fn route_cluster(route: &Route) -> Option<(i64, ClusterViewShellTab)> {
     Some(match route {
         Route::ClusterOverview { cluster_id } => (*cluster_id, ClusterViewShellTab::Overview),
         Route::ClusterLogs { cluster_id } => (*cluster_id, ClusterViewShellTab::Logs),
@@ -391,7 +392,10 @@ fn cluster_header(
                             .icon()
                             .width(Size::px(ACTION_HEIGHT))
                             .height(Size::px(ACTION_HEIGHT))
-                            .tooltip(t("oneclient.layout.cluster.stop_game"))
+                            .tooltip(with_hint(
+                                t("oneclient.layout.cluster.stop_game"),
+                                AppShortcut::StopInstance,
+                            ))
                             .on_press(move |_| kill_dispatch.kill_cluster(cluster_id))
                             .child(Icon::new(IconType::Square).size(ACTION_ICON_SIZE)),
                     )
@@ -407,7 +411,8 @@ fn cluster_header(
                                 dispatch.launch_cluster(cluster_id);
                             }
                         })
-                        .text(launch_label),
+                        .text(launch_label)
+                        .maybe_child(launch_hint().filter(|_| launch_enabled)),
                 ),
         )
 }

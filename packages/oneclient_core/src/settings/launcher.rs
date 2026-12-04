@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -114,6 +114,8 @@ pub struct LauncherSettings {
     /// Keybinds changed from their default, by action
     pub keybinds: BTreeMap<String, Keybind>,
     pub keybind_hints: bool,
+    /// Keybinds turned off, by action, so they keep their keys for later
+    pub keybinds_off: BTreeSet<String>,
 }
 
 impl LauncherSettings {
@@ -192,6 +194,7 @@ impl Default for LauncherSettings {
             previous_data_dir: None,
             keybinds: BTreeMap::new(),
             keybind_hints: true,
+            keybinds_off: BTreeSet::new(),
         }
     }
 }

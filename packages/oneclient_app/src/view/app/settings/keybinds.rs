@@ -11,8 +11,7 @@ use crate::keyboard_shortcuts::{
     AppShortcut, FixedKeys, is_usable, keybind_label, pressed_keybind, set_recording,
 };
 use crate::layout::SearchItem;
-use crate::theme::{colors, rounded, text_size};
-use crate::ui::border_all_color;
+use crate::theme::{colors, text_size};
 
 #[derive(PartialEq)]
 pub struct SettingsKeybinds;
@@ -53,11 +52,42 @@ impl Component for SettingsKeybinds {
                 "oneclient.settings.keybinds.section.keybinds",
             )))
             .children(AppShortcut::LISTED.map(|shortcut| KeybindRow { shortcut }.into_element()))
-            .children(FixedKeys::ALL.map(|keys| {
-                let (icon, title, description) = fixed_text(keys);
-                settings_row(icon, t(title), t(description), keycap(keys.label())).into_element()
-            }))
+            .children(FixedKeys::ALL.map(|keys| FixedRow { keys }.into_element()))
             .into_element()
+    }
+}
+
+/// Turns one keybind off or back on, keeping its keys.
+#[derive(PartialEq)]
+struct EnabledSwitch {
+    id: &'static str,
+}
+
+impl Component for EnabledSwitch {
+    fn render(&self) -> impl IntoElement {
+        let id = self.id;
+        let settings = use_settings_snapshot().settings;
+        let dispatch = use_dispatch();
+        let on = use_state({
+            let v = !settings.keybinds_off.contains(id);
+            move || v
+        });
+        let mut first = use_state(|| true);
+        use_side_effect(move || {
+            let on = *on.read();
+            if *first.peek() {
+                first.set(false);
+                return;
+            }
+            dispatch.edit_settings(|next| {
+                if on {
+                    next.keybinds_off.remove(id);
+                } else {
+                    next.keybinds_off.insert(id.to_string());
+                }
+            });
+        });
+        toggle(on)
     }
 }
 
@@ -193,25 +223,38 @@ impl Component for KeybindRow {
                     .font_size(text_size(12.))
                     .color(colors::danger())
             }))
-            .child(resettable(keycap, custom, None));
+            .child(resettable(keycap, custom, None))
+            .child(EnabledSwitch { id: shortcut.id() });
 
         let (icon, title, description) = shortcut_text(shortcut);
         settings_row(icon, t(title), t(description), trailing)
     }
 }
 
-fn keycap(text: String) -> impl IntoElement {
-    rect()
-        .padding(Gaps::new_symmetric(6., 12.))
-        .corner_radius(rounded(6.))
-        .background(colors::component_bg())
-        .border(border_all_color(1., colors::component_border()))
-        .child(
-            label()
-                .text(text)
-                .font_size(text_size(14.))
-                .color(colors::fg_primary()),
-        )
+/// Keys that stay as they are, shown like the others so the column lines up.
+#[derive(PartialEq)]
+struct FixedRow {
+    keys: FixedKeys,
+}
+
+impl Component for FixedRow {
+    fn render(&self) -> impl IntoElement {
+        let keys = self.keys;
+        let fixed = use_state(|| ());
+        let keycap = Button::new()
+            .secondary()
+            .small()
+            .width(Size::px(104.))
+            .text(keys.label());
+        let trailing = rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(10.)
+            .child(resettable(keycap, fixed, ()))
+            .child(EnabledSwitch { id: keys.id() });
+        let (icon, title, description) = fixed_text(keys);
+        settings_row(icon, t(title), t(description), trailing)
+    }
 }
 
 pub fn shortcut_text(shortcut: AppShortcut) -> (IconType, &'static str, &'static str) {

@@ -1,6 +1,6 @@
 //! App-wide keyboard shortcuts, read the same way in every window.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -30,10 +30,16 @@ pub enum AppShortcut {
 static CUSTOM: RwLock<BTreeMap<String, Keybind>> = RwLock::new(BTreeMap::new());
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static HINTS: AtomicBool = AtomicBool::new(true);
+static OFF: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
 
 /// Uses the keybinds and hint choice saved in settings from now on.
 pub fn apply_keybind_settings(settings: &LauncherSettings) {
     HINTS.store(settings.keybind_hints, Ordering::Relaxed);
+    if let Ok(mut off) = OFF.write()
+        && *off != settings.keybinds_off
+    {
+        *off = settings.keybinds_off.clone();
+    }
     if let Ok(mut current) = CUSTOM.write()
         && *current != settings.keybinds
     {
@@ -66,8 +72,15 @@ impl AppShortcut {
             Self::StartInstance => "start",
             Self::StopInstance => "stop",
             Self::EditInstance => "edit",
-            _ => "",
+            Self::FocusSearch => "search",
+            Self::Navbar(_) => FixedKeys::Navbar.id(),
+            Self::InstanceTab(_) => FixedKeys::InstanceTabs.id(),
+            Self::NextTab | Self::PreviousTab => FixedKeys::CycleTabs.id(),
         }
+    }
+
+    fn is_off(self) -> bool {
+        OFF.read().is_ok_and(|off| off.contains(self.id()))
     }
 
     pub fn default_keybind(self) -> Option<Keybind> {
@@ -228,7 +241,7 @@ pub fn keybind_text(shortcut: AppShortcut) -> Option<String> {
 
 /// The keybind to show for `shortcut` on buttons and tooltips, unless hints are off.
 pub fn keybind_hint(shortcut: AppShortcut) -> Option<String> {
-    if !HINTS.load(Ordering::Relaxed) {
+    if !HINTS.load(Ordering::Relaxed) || shortcut.is_off() {
         return None;
     }
     keybind_text(shortcut)
@@ -267,11 +280,20 @@ impl FixedKeys {
         }
     }
 
+    /// The name the group is turned off under.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Navbar => "navbar",
+            Self::InstanceTabs => "instance_tabs",
+            Self::CycleTabs => "cycle_tabs",
+        }
+    }
+
     pub fn label(self) -> String {
         let primary = primary();
         let keybind = match self {
-            Self::Navbar => with_modifiers("1\u{2013}4", primary),
-            Self::InstanceTabs => with_modifiers("1\u{2013}9", primary | Modifiers::ALT),
+            Self::Navbar => with_modifiers("1-4", primary),
+            Self::InstanceTabs => with_modifiers("1-9", primary | Modifiers::ALT),
             Self::CycleTabs => with_modifiers("Tab", Modifiers::CONTROL),
         };
         keybind_label(&keybind)
@@ -385,7 +407,7 @@ pub fn app_shortcut(key: &Key, code: Code, modifiers: Modifiers) -> Option<AppSh
         return None;
     }
     let custom = CUSTOM.read().ok()?;
-    find_shortcut(key, code, modifiers, primary(), &custom)
+    find_shortcut(key, code, modifiers, primary(), &custom).filter(|shortcut| !shortcut.is_off())
 }
 
 #[cfg(test)]

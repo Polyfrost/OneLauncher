@@ -41,6 +41,16 @@ const SLOW_WINDOW: Duration = if cfg!(test) {
 };
 const SLOW_FLOOR_BYTES_PER_SEC: u64 = 64 * 1024;
 const MAX_SLOW_RECONNECTS: u32 = 3;
+const MAX_PART_RESUMES: u32 = 5;
+
+fn part_resume_delay(drops: u32) -> Duration {
+    let base = if cfg!(test) {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_secs(1)
+    };
+    base * (1 << drops.saturating_sub(1).min(4))
+}
 
 fn file_request(url: &str, range: Option<(u64, u64)>) -> Result<HttpRequest, RequestError> {
     let mut request = reqwest::Request::new(Method::GET, url.parse()?);
@@ -416,14 +426,25 @@ async fn download_part(
     let mut got = 0u64;
     let mut first = first;
     let mut reconnects = 0u32;
+    let mut drops = 0u32;
     let mut last_report = Instant::now();
     while got < wanted {
         let response = match first.take() {
             Some(response) => response,
             None => {
-                let response = client
+                let response = match client
                     .send(file_request(url, Some((start + got, end)))?)
-                    .await?;
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(RequestError::ReqwestError(err)) if drops < MAX_PART_RESUMES => {
+                        drops += 1;
+                        tracing::debug!(%url, start, end, got, drops, "range request failed, retrying: {err}");
+                        tokio::time::sleep(part_resume_delay(drops)).await;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
                 if !serves_range(&response, start + got, length) {
                     return Err(RequestError::IncompleteBody {
                         source_desc: format!(
@@ -443,6 +464,8 @@ async fn download_part(
         let mut window_start = Instant::now();
         let mut window_bytes = 0u64;
         let mut slow = false;
+        let mut dropped = None;
+        let connected_at = got;
         while got < wanted {
             let window_end = window_start + SLOW_WINDOW;
             let next =
@@ -450,8 +473,11 @@ async fn download_part(
                     .await;
             match next {
                 Ok(None) => break,
-                Ok(Some(chunk)) => {
-                    let chunk = chunk?;
+                Ok(Some(Err(err))) => {
+                    dropped = Some(err);
+                    break;
+                }
+                Ok(Some(Ok(chunk))) => {
                     let take = chunk.len().min((wanted - got) as usize);
                     writer
                         .write_all(&chunk[..take])
@@ -484,11 +510,23 @@ async fn download_part(
             break;
         }
         if !slow {
-            return Err(RequestError::IncompleteBody {
-                source_desc: format!("{url} (range {start}-{end})"),
-                expected: wanted,
-                actual: got,
-            });
+            if got > connected_at {
+                drops = 0;
+            }
+            if drops >= MAX_PART_RESUMES {
+                return Err(match dropped {
+                    Some(err) => err.into(),
+                    None => RequestError::IncompleteBody {
+                        source_desc: format!("{url} (range {start}-{end})"),
+                        expected: wanted,
+                        actual: got,
+                    },
+                });
+            }
+            drops += 1;
+            tracing::debug!(%url, start, end, got, drops, ?dropped, "connection dropped, resuming on a new one");
+            tokio::time::sleep(part_resume_delay(drops)).await;
+            continue;
         }
         reconnects += 1;
         tracing::debug!(
@@ -977,6 +1015,86 @@ mod tests {
             "{result:?}"
         );
         assert!(!written);
+    }
+
+    async fn serve_dropping_first_probe(body: Arc<Vec<u8>>, probes: Arc<AtomicUsize>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let body = body.clone();
+                let probes = probes.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(socket);
+                    let mut range = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let line = line.trim_end();
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some(spec) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                        {
+                            let (a, b) = spec.split_once('-').unwrap();
+                            range =
+                                Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                        }
+                    }
+                    let mut socket = reader.into_inner();
+                    match range {
+                        Some((a, b)) => {
+                            let head = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                b + 1 - a,
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            let _ = socket.write_all(&body[a..=b]).await;
+                        }
+                        None => {
+                            probes.fetch_add(1, Ordering::Relaxed);
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            let _ = socket.write_all(&body[..body.len() / 2]).await;
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/big.jar")
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_resumes_instead_of_restarting() {
+        let body: Arc<Vec<u8>> = Arc::new(
+            (0..RESUMABLE_MIN_SIZE as usize * 2)
+                .map(|i| (i % 251) as u8)
+                .collect(),
+        );
+        let probes = Arc::new(AtomicUsize::new(0));
+        let url = serve_dropping_first_probe(body.clone(), probes.clone()).await;
+
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let dest =
+            std::env::temp_dir().join(format!("oneclient-dropped-{}.jar", std::process::id()));
+        let expected = Checksum::sha1(polyio::sha1_bytes(&body));
+
+        let result =
+            download_verified(&client, &events, &url, &dest, Some(&expected), 0, None).await;
+
+        let written = tokio::fs::read(&dest).await;
+        let _ = tokio::fs::remove_file(&dest).await;
+        result.unwrap();
+        assert!(written.unwrap() == *body);
+        assert_eq!(probes.load(Ordering::Relaxed), 1, "the download restarted");
     }
 
     async fn serve_ignoring_ranges(body: Arc<Vec<u8>>) -> String {

@@ -541,44 +541,51 @@ impl JavaService {
         native_ok: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<JavaRuntime> {
-        let prompt = Prompt::new(
-			"Java required",
-			format!(
-				"No Java {major} runtime was found. Download it automatically, choose an existing installation folder, or cancel?"
-			),
-		)
-		.option(
-			Choice::primary(JAVA_CHOICE_DOWNLOAD, "Download").picks_selection(JAVA_VENDOR_HINT),
-			JavaPromptAnswer::Download,
-		)
-		.option(
-			Choice::new(JAVA_CHOICE_FOLDER, "Choose folder")
-				.picks_folder(format!("Select a Java {major} installation folder")),
-			JavaPromptAnswer::PickFolder,
-		)
-		.dismiss("Cancel");
+        let mut failure: Option<String> = None;
+        loop {
+            let chosen = self
+                .events
+                .ask(java_prompt(major, failure.as_deref()))
+                .await?;
+            let Some(chosen) = chosen else {
+                return Err(JavaError::Cancelled);
+            };
 
-        let Some(chosen) = self.events.ask(prompt).await? else {
-            return Err(JavaError::Cancelled);
-        };
+            let (source, result) = match chosen.value {
+                JavaPromptAnswer::Download => match chosen.selection() {
+                    Some(vendor) => {
+                        let vendor = JavaVendor::from_str(vendor)
+                            .unwrap_or_else(|_| JavaVendor::Other(vendor.to_string()));
+                        let result = self
+                            .install_vendor_runtime(&vendor, major, native_ok, progress)
+                            .await;
+                        (vendor.to_string(), result)
+                    }
+                    None => (
+                        "any vendor".to_string(),
+                        self.download_and_register(major, native_ok, progress).await,
+                    ),
+                },
+                JavaPromptAnswer::PickFolder => {
+                    return match chosen.folder() {
+                        Some(folder) => {
+                            let executable = resolve_java_executable(folder)?;
+                            self.register_checked(&executable, Some(major)).await
+                        }
+                        None => Err(JavaError::Cancelled),
+                    };
+                }
+            };
 
-        match chosen.value {
-            JavaPromptAnswer::Download => match chosen.selection() {
-                Some(vendor) => {
-                    let vendor = JavaVendor::from_str(vendor)
-                        .unwrap_or_else(|_| JavaVendor::Other(vendor.to_string()));
-                    self.install_vendor_runtime(&vendor, major, native_ok, progress)
-                        .await
+            match result {
+                Err(err) if !matches!(err, JavaError::Cancelled | JavaError::Events(_)) => {
+                    tracing::warn!(major, %source, "Java install failed, asking again: {err}");
+                    failure = Some(format!(
+                        "Installing Java {major} from {source} failed: {err}"
+                    ));
                 }
-                None => self.download_and_register(major, native_ok, progress).await,
-            },
-            JavaPromptAnswer::PickFolder => match chosen.folder() {
-                Some(folder) => {
-                    let executable = resolve_java_executable(folder)?;
-                    self.register_checked(&executable, Some(major)).await
-                }
-                None => Err(JavaError::Cancelled),
-            },
+                result => return result,
+            }
         }
     }
 
@@ -701,6 +708,34 @@ impl JavaService {
     }
 }
 
+fn java_prompt(major: u32, failure: Option<&str>) -> Prompt<JavaPromptAnswer> {
+    let (title, body) = match failure {
+        Some(failure) => (
+            "Java download failed",
+            format!(
+                "Download again with any vendor, choose an existing installation folder, or cancel. {failure}"
+            ),
+        ),
+        None => (
+            "Java required",
+            format!(
+                "No Java {major} runtime was found. Download it automatically, choose an existing installation folder, or cancel?"
+            ),
+        ),
+    };
+    Prompt::new(title, body)
+        .option(
+            Choice::primary(JAVA_CHOICE_DOWNLOAD, "Download").picks_selection(JAVA_VENDOR_HINT),
+            JavaPromptAnswer::Download,
+        )
+        .option(
+            Choice::new(JAVA_CHOICE_FOLDER, "Choose folder")
+                .picks_folder(format!("Select a Java {major} installation folder")),
+            JavaPromptAnswer::PickFolder,
+        )
+        .dismiss("Cancel")
+}
+
 fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
     if native_ok {
         HostTarget::runtime_arches()
@@ -806,6 +841,44 @@ mod tests {
         let service = JavaService::new(store.clone(), net, events);
 
         assert!(service.revalidate(runtime).await.unwrap().is_none());
+        assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_vendor_install_asks_again_instead_of_switching_vendor() {
+        use oneclient_events::{Answer, Event, Notification};
+
+        let store = crate::store::MemoryJavaStore::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, events);
+
+        let task = tokio::spawn(async move { service.prompt_and_install(21, true, None).await });
+
+        let mut prompts = Vec::new();
+        while let Some(event) = rx.recv().await {
+            let Event::Notification(Notification::Prompt(request)) = event else {
+                continue;
+            };
+            prompts.push((request.title.clone(), request.body.clone()));
+            if prompts.len() == 1 {
+                request
+                    .reply
+                    .send(Some(
+                        Answer::new(JAVA_CHOICE_DOWNLOAD).with_selection("no-such-vendor"),
+                    ))
+                    .unwrap();
+            } else {
+                request.reply.send(None).unwrap();
+                break;
+            }
+        }
+
+        assert!(matches!(task.await.unwrap(), Err(JavaError::Cancelled)));
+        assert_eq!(prompts[0].0, "Java required");
+        assert_eq!(prompts[1].0, "Java download failed");
+        assert!(prompts[1].1.contains("no-such-vendor"), "{}", prompts[1].1);
         assert!(store.list().await.unwrap().is_empty());
     }
 

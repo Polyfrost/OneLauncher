@@ -117,7 +117,15 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync)> {
         Self::install_to_cluster_recording_link(
-            provider_id, project, version, cluster_id, skip_compatibility, force_download, child, ctx,
+            provider_id,
+            project,
+            version,
+            cluster_id,
+            skip_compatibility,
+            force_download,
+            true,
+            child,
+            ctx,
         )
         .await
         .map(|(artifact, live, _)| (artifact, live))
@@ -134,6 +142,7 @@ impl PackageStore {
         cluster_id: i64,
         skip_compatibility: bool,
         force_download: bool,
+        replace_others: bool,
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync, Option<String>)> {
@@ -150,8 +159,10 @@ impl PackageStore {
 
         let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
-        Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
-            .await?;
+        if replace_others {
+            Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
+                .await?;
+        }
 
         let live = if enabled {
             link::try_link_materialized(&cluster, &artifact, &artifact.file_name).await
@@ -463,6 +474,37 @@ impl PackageStore {
         }
 
         Ok(())
+    }
+
+    pub async fn swap_enabled(
+        cluster_id: i64,
+        enable: &str,
+        disable: &[String],
+        package_id: &str,
+        ctx: &ContentCtx,
+    ) -> ContentResult<bool> {
+        let cluster = Self::get_cluster(cluster_id, ctx).await?;
+        let Some(rows) =
+            artifact_dao::swap_cluster_artifacts(&ctx.db, cluster_id, enable, disable, package_id)
+                .await?
+        else {
+            return Ok(false);
+        };
+
+        for row in rows {
+            let Some(artifact) = artifact_dao::get_artifact_by_hash(&ctx.db, &row.hash).await?
+            else {
+                continue;
+            };
+            if row.enabled != 0 {
+                try_link_materialized(&cluster, &artifact, &row.cluster_file_name).await;
+            } else if let Some(content_type) = ContentType::from_repr(artifact.content_type as u8) {
+                try_unlink_materialized(&cluster, content_type, &row.cluster_file_name, &ctx.db)
+                    .await;
+            }
+        }
+
+        Ok(true)
     }
 
     /// `target` of `None` means "the opposite of whatever it is now"

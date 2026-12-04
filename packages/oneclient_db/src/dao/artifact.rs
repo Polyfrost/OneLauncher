@@ -580,6 +580,55 @@ pub async fn disable_cluster_artifacts(
 	Ok(updated)
 }
 
+pub async fn swap_cluster_artifacts(
+	pool: &SqlitePool,
+	cluster_id: i64,
+	enable: &str,
+	disable: &[String],
+	package_id: &str,
+) -> Result<Option<Vec<ClusterArtifactRow>>, sqlx::Error> {
+	let mut tx = pool.begin().await?;
+	let mut updated = Vec::with_capacity(disable.len() + 1);
+
+	for (hash, enabled) in disable.iter().map(|hash| (hash.as_str(), 0)).chain([(enable, 1)]) {
+		let row = sqlx::query_as::<_, ClusterArtifactRow>(
+			r#"
+			UPDATE cluster_artifacts
+			SET enabled = ?, cluster_file_name = CASE
+				WHEN cluster_file_name LIKE '%.disabled'
+				THEN substr(cluster_file_name, 1, length(cluster_file_name) - 9)
+				ELSE cluster_file_name END
+			WHERE cluster_id = ? AND hash = ? AND (? = 1 OR enabled = 1)
+			RETURNING cluster_id, hash, cluster_file_name, enabled, seen_status
+			"#,
+		)
+		.bind(enabled)
+		.bind(cluster_id)
+		.bind(hash)
+		.bind(enabled)
+		.fetch_optional(&mut *tx)
+		.await?;
+		let Some(row) = row else {
+			return Ok(None);
+		};
+		updated.push(row);
+	}
+
+	sqlx::query(
+		r#"
+		DELETE FROM cluster_bundle_overrides
+		WHERE cluster_id = ? AND package_id = ? AND override_type IN ('disabled', 'removed')
+		"#,
+	)
+	.bind(cluster_id)
+	.bind(package_id)
+	.execute(&mut *tx)
+	.await?;
+
+	tx.commit().await?;
+	Ok(Some(updated))
+}
+
 async fn save_override_tx(
 	tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
 	cluster_id: i64,

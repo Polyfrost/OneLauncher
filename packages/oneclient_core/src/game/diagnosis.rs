@@ -34,6 +34,9 @@ pub enum CrashDiagnosis {
     /// Minecraft's own shutdown watchdog gave up waiting for the game to close
     /// and turned a slow shutdown into a crash report
     ShutdownTimeout,
+    UnknownJvmOption {
+        option: String,
+    },
 }
 
 impl CrashDiagnosis {
@@ -49,6 +52,7 @@ impl CrashDiagnosis {
             Self::NativeCrash { frame: Some(frame) } => format!("{frame} crashed the game"),
             Self::NativeCrash { frame: None } => "The game crashed outside Java".to_string(),
             Self::ShutdownTimeout => "The game took too long to close".to_string(),
+            Self::UnknownJvmOption { option } => format!("Java does not accept the {option} flag"),
         }
     }
 
@@ -99,6 +103,11 @@ impl CrashDiagnosis {
                  stopped waiting, so it closed itself and wrote a crash report. Nothing is \
                  damaged. A large mod set is the usual reason a shutdown runs this long."
                 .to_string(),
+            Self::UnknownJvmOption { option } => format!(
+                "The Java arguments include the {option} flag, which the Java version this cluster \
+                 uses does not support, so Java refused to start. Remove it, or pick a newer \
+                 Java version in the cluster's settings."
+            ),
         }
     }
 
@@ -113,6 +122,7 @@ impl CrashDiagnosis {
             }
             // Verifying re-downloads the game and fixes nothing here
             Self::GraphicsDriver | Self::ShutdownTimeout => None,
+            Self::UnknownJvmOption { option } => Some(CrashRemedy::RemoveJvmOption(option.clone())),
         }
     }
 
@@ -185,6 +195,10 @@ const GRAPHICS_MARKERS: [&str; 3] = [
 
 #[must_use]
 pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
+    if let Some(option) = unknown_jvm_option(line) {
+        return Some(CrashDiagnosis::UnknownJvmOption { option });
+    }
+
     let hit = |markers: &[&str]| markers.iter().any(|marker| line.contains(marker));
 
     if hit(&CORRUPT_ARCHIVE_MARKERS) {
@@ -224,6 +238,30 @@ pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
     }
 
     None
+}
+
+fn unknown_jvm_option(line: &str) -> Option<String> {
+    let line = line.trim();
+    if let Some(option) = line.strip_prefix("Unrecognized option: ") {
+        let option = option.trim();
+        return (!option.is_empty() && !option.contains(char::is_whitespace))
+            .then(|| option.to_string());
+    }
+
+    let name = ["Unrecognized VM option", "Improperly specified VM option"]
+        .into_iter()
+        .find(|label| line.starts_with(label))
+        .and_then(|label| quoted_after(line, label))
+        .or_else(|| {
+            line.contains("is experimental and must be enabled via")
+                .then(|| quoted_after(line, "VM option"))
+                .flatten()
+        })?;
+    let name = name.split('=').next().unwrap_or(name);
+    let name = name.strip_prefix(['+', '-']).unwrap_or(name);
+
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then(|| name.to_string())
 }
 
 #[must_use]
@@ -869,6 +907,43 @@ mod tests {
         assert_eq!(
             diagnose("-- Client watchdog shutdown details --"),
             Some(CrashDiagnosis::ShutdownTimeout)
+        );
+    }
+
+    #[test]
+    fn a_flag_java_does_not_know_is_named() {
+        for (line, option) in [
+            (
+                "Unrecognized VM option 'UseCompactObjectHeaders'",
+                "UseCompactObjectHeaders",
+            ),
+            (
+                "Error: VM option 'UseCompactObjectHeaders' is experimental and must be enabled \
+                 via -XX:+UnlockExperimentalVMOptions.",
+                "UseCompactObjectHeaders",
+            ),
+            ("Improperly specified VM option 'MaxRAM=lots'", "MaxRAM"),
+            (
+                "Unrecognized option: --enable-preview-x",
+                "--enable-preview-x",
+            ),
+        ] {
+            let diagnosis = diagnose(line);
+            assert_eq!(
+                diagnosis,
+                Some(CrashDiagnosis::UnknownJvmOption {
+                    option: option.to_string()
+                }),
+                "{line}"
+            );
+            assert_eq!(
+                diagnosis.unwrap().remedy(),
+                Some(CrashRemedy::RemoveJvmOption(option.to_string()))
+            );
+        }
+        assert_eq!(
+            diagnose("[main/INFO]: Unrecognized option in config: foo bar"),
+            None
         );
     }
 

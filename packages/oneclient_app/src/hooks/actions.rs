@@ -1481,6 +1481,17 @@ impl Actions {
         });
     }
 
+    pub fn remove_jvm_option(&self, cluster_id: ClusterId, option: String) {
+        self.dismiss_game_crash(cluster_id);
+        let actions = self.clone();
+        spawn_global(async move {
+            let Ok(state) = launcher::state() else { return };
+            oneclient_core::game::remove_jvm_option(&state, cluster_id, &option).await;
+            actions.mutate_settings(|_| {});
+            super::invalidate_profile_queries().await;
+        });
+    }
+
     pub fn install_missing_mod(
         &self,
         cluster_id: ClusterId,

@@ -214,6 +214,7 @@ pub async fn materialize_content(
     clear_disabled_mod_files(services, cluster, &active_mods_dir).await;
 
     let mut unrestored = Vec::new();
+    let mut damaged = Vec::new();
     let wanted: &[ContentType] = if own_packs {
         &[
             ContentType::Mod,
@@ -224,7 +225,7 @@ pub async fn materialize_content(
         &[ContentType::Mod]
     };
     let (mods, mut rest): (Vec<Desired>, Vec<Desired>) =
-        desired_linked(services, cluster, &mut unrestored, wanted)
+        desired_linked(services, cluster, &mut unrestored, &mut damaged, wanted)
             .await?
             .into_iter()
             .partition(|desired| mods_in_cluster && desired.content_type == ContentType::Mod);
@@ -233,7 +234,7 @@ pub async fn materialize_content(
     let mut packs = if own_packs {
         Vec::new()
     } else {
-        desired_global(services, cluster, &mut unrestored).await?
+        desired_global(services, cluster, &mut unrestored, &mut damaged).await?
     };
     let held_edit_paths: HashSet<String> =
         held_edits.iter().map(|entry| entry.path.clone()).collect();
@@ -246,6 +247,11 @@ pub async fn materialize_content(
             .map(|item| item.file_name.clone())
             .collect();
         let (title, body) = unrestored_notice(&names);
+        services.events.notify(title).body(body).send();
+    }
+
+    if !damaged.is_empty() {
+        let (title, body) = damaged_notice(&damaged);
         services.events.notify(title).body(body).send();
     }
 
@@ -372,6 +378,7 @@ async fn desired_global(
     services: &LauncherServices,
     cluster: &Cluster,
     unrestored: &mut Vec<Unrestored>,
+    damaged: &mut Vec<String>,
 ) -> LauncherResult<Vec<Desired>> {
     let mut desired = Vec::new();
     let sharing = oneclient_content::packages::store::sharing_cluster_ids(
@@ -394,8 +401,15 @@ async fn desired_global(
                 continue;
             };
 
-            let Some(src) =
-                cached_file(services, &row.hash, &artifact.path, artifact.size_bytes).await
+            let Some(src) = cached_file(
+                services,
+                &row.hash,
+                &artifact.path,
+                artifact.size_bytes,
+                &row.file_name,
+                damaged,
+            )
+            .await
             else {
                 unrestored.push(Unrestored {
                     content_type,
@@ -1470,6 +1484,23 @@ fn unrestored_notice(unrestored: &[String]) -> (&'static str, String) {
     )
 }
 
+fn damaged_notice(damaged: &[String]) -> (&'static str, String) {
+    let names = removal_summary(damaged);
+    let (is, it) = if damaged.len() == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+
+    (
+        "Damaged files",
+        format!(
+            "{names} {is} damaged and could not be downloaded again, so the game will likely fail to start. \
+            Connect to the internet and launch again to repair {it}."
+        ),
+    )
+}
+
 // puts a cluster back on the old layout after its loader stopped supporting `fabric.modsFolder` (a downgrade or a switch away from Fabric 0.15.0)
 async fn unwind_cluster_mods(cluster: &Cluster, cluster_dir: &Path) {
     remove_mods_link(&cluster.folder_name).await;
@@ -1526,6 +1557,7 @@ async fn desired_linked(
     services: &LauncherServices,
     cluster: &Cluster,
     unrestored: &mut Vec<Unrestored>,
+    damaged: &mut Vec<String>,
     wanted: &[ContentType],
 ) -> LauncherResult<Vec<Desired>> {
     let linked = PackageStore::list_linked_artifacts(cluster.id, &services.content()).await?;
@@ -1541,8 +1573,15 @@ async fn desired_linked(
             continue;
         };
 
-        let Some(src) =
-            cached_file(services, &link.hash, &artifact.path, artifact.size_bytes).await
+        let Some(src) = cached_file(
+            services,
+            &link.hash,
+            &artifact.path,
+            artifact.size_bytes,
+            &link.cluster_file_name,
+            damaged,
+        )
+        .await
         else {
             unrestored.push(Unrestored {
                 content_type: link.content_type,
@@ -1852,16 +1891,25 @@ async fn cached_file(
     hash: &str,
     stored_path: &str,
     size_bytes: Option<i64>,
+    file_name: &str,
+    damaged: &mut Vec<String>,
 ) -> Option<PathBuf> {
     let src = artifact_absolute_path(stored_path).ok()?;
     if cache_intact(&src, hash, size_bytes, true).await {
         return Some(src);
     }
+
+    if oneclient_net::status::current().online
+        && let Some(restored) = restored_file(services, hash).await
+    {
+        return Some(restored);
+    }
+
     let fallback = cache_intact(&src, hash, size_bytes, false)
         .await
-        .then(|| src.clone());
-
-    restored_file(services, hash).await.or(fallback)
+        .then_some(src)?;
+    damaged.push(file_name.to_string());
+    Some(fallback)
 }
 
 async fn restored_file(services: &LauncherServices, hash: &str) -> Option<PathBuf> {
@@ -1871,7 +1919,10 @@ async fn restored_file(services: &LauncherServices, hash: &str) -> Option<PathBu
         .flatten()?;
     let provider = ProviderId::from_repr(release.provider as u8)?;
 
-    tracing::info!(hash, "cached package file is gone; fetching it again");
+    tracing::info!(
+        hash,
+        "cached package file is missing or damaged; fetching it again"
+    );
 
     let restored = PackageStore::resolve_or_download(
         provider,

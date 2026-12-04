@@ -6,8 +6,8 @@ use super::app_shell::{appshell_overlay, back_button, hides_overlay, navigate_ba
 use super::cluster_shell::route_cluster;
 use crate::Route;
 use crate::hooks::{
-    settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_overlay_claims,
-    use_search_targets,
+    settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_game_snapshot,
+    use_overlay_claims, use_search_targets,
 };
 use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
 use crate::theme;
@@ -122,6 +122,7 @@ impl Component for AnimatedAppOutlet {
         let escape = escape_action(&route);
         let search_targets = use_search_targets();
         let dispatch = use_dispatch();
+        let running: Vec<i64> = use_game_snapshot().running_clusters().collect();
         let clusters = settled_or_loading(&use_clusters()).unwrap_or_default();
         let active_cluster = *use_active_cluster_id().read();
         // The instance on screen, else the one Home would play
@@ -190,6 +191,15 @@ impl Component for AnimatedAppOutlet {
                     }
                     if let Some(cluster_id) = target_cluster {
                         dispatch.launch_cluster(cluster_id);
+                    }
+                    return;
+                }
+                Some(AppShortcut::StopInstance) => {
+                    let stop = target_cluster
+                        .filter(|id| running.contains(id))
+                        .or_else(|| running.first().copied());
+                    if let Some(cluster_id) = stop {
+                        dispatch.kill_cluster(cluster_id);
                     }
                     return;
                 }

@@ -3944,3 +3944,27 @@ async fn turning_a_mod_back_on_does_not_opt_into_a_declined_bundle() {
         .any(|o| o.bundle_name == "Declined" && o.override_type == "enabled");
     assert!(!opted_in);
 }
+
+#[tokio::test]
+async fn bundle_min_loader_version_only_counts_subscribed_bundles() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let mut newer = named_manifest(SHARED_BUNDLE, vec![fabric_api_file()]);
+    newer.loader_version = "0.20.1".to_string();
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(true)]))
+        .await
+        .unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, newer)
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    let min = oneclient_content::bundles::bundle_min_loader_version(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(min.as_deref(), Some("0.16.0"));
+}

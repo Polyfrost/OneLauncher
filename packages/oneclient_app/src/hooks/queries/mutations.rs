@@ -17,6 +17,7 @@ use super::package_updates::PackageUpdatesQuery;
 use super::settings_profiles::{
     ClusterProfileQuery, ClusterSettingsQuery, GameProfileQuery, ListNamedProfilesQuery,
 };
+use super::versions::ClusterLoaderVersionsQuery;
 use crate::i18n::{t, tf};
 
 async fn timed(step: &'static str, fut: impl std::future::Future<Output = ()>) {
@@ -70,6 +71,11 @@ pub async fn invalidate_cluster_queries() {
     timed(
         "clusters",
         QueriesStorage::<ListClustersQuery>::invalidate_all(),
+    )
+    .await;
+    timed(
+        "cluster_loader_versions",
+        QueriesStorage::<ClusterLoaderVersionsQuery>::invalidate_all(),
     )
     .await;
     timed(

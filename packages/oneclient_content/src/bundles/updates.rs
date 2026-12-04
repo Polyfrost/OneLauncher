@@ -966,11 +966,11 @@ async fn reconcile_addition(
 }
 
 #[tracing::instrument(level = "debug", skip(bundles, ctx))]
-async fn sync_cluster_loader_version_from_bundles(
+pub async fn bundle_min_loader_version(
     cluster_id: i64,
     bundles: &BundlesManager,
     ctx: &ContentCtx,
-) -> ContentResult<()> {
+) -> ContentResult<Option<String>> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
     let bundle_packages = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
@@ -990,16 +990,24 @@ async fn sync_cluster_loader_version_from_bundles(
         ))
         .collect();
 
-    let target = select_highest_loader_version(
+    Ok(select_highest_loader_version(
         archives
             .iter()
             .filter(|a| subscribed.contains(&a.manifest.name))
             .map(|a| a.manifest.loader_version.as_str()),
-    );
+    ))
+}
 
-    let Some(target) = target else {
+#[tracing::instrument(level = "debug", skip(bundles, ctx))]
+async fn sync_cluster_loader_version_from_bundles(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    let Some(target) = bundle_min_loader_version(cluster_id, bundles, ctx).await? else {
         return Ok(());
     };
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
 
     if cluster
         .mc_loader_version

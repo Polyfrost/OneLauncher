@@ -143,6 +143,9 @@ pub async fn reset_cluster(
             (None, false) => None,
         };
         if let Some(version) = loader_version {
+            if cluster.kind == ClusterKind::OneClient {
+                flag_dao::clear(&state.services.db, cluster_id, ClusterFlag::LoaderUpdate).await?;
+            }
             let update = ClusterUpdate {
                 mc_loader_version: version.map_or(Patch::Clear, Patch::Set),
                 ..Default::default()

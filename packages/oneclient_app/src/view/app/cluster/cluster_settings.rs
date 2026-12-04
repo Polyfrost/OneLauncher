@@ -17,12 +17,12 @@ use crate::components::{
     toggle_controlled, validate_number,
 };
 use crate::hooks::{
-    ClusterAction, available_bundles, java_runtimes, load_is_shared, load_setting_files,
-    load_sync_left_out, loader_versions, mutation_is_running, query_error, settled_or_loading,
-    try_game_profile, use_available_bundles, use_cloud_sync, use_cluster_mutation, use_clusters,
-    use_dispatch, use_game_profile, use_game_snapshot, use_graphics_backend, use_has_game_options,
-    use_installs_snapshot, use_is_migration_source, use_java_runtimes, use_launcher,
-    use_loader_versions, use_migratable_routes, use_release_migration_checking,
+    ClusterAction, available_bundles, cluster_loader_versions, java_runtimes, load_is_shared,
+    load_setting_files, load_sync_left_out, mutation_is_running, query_error, settled_or_loading,
+    try_game_profile, use_available_bundles, use_cloud_sync, use_cluster_loader_versions,
+    use_cluster_mutation, use_clusters, use_dispatch, use_game_profile, use_game_snapshot,
+    use_graphics_backend, use_has_game_options, use_installs_snapshot, use_is_migration_source,
+    use_java_runtimes, use_launcher, use_migratable_routes, use_release_migration_checking,
     use_settings_snapshot, use_shared_groups,
 };
 use crate::i18n::{t, tf};
@@ -75,7 +75,7 @@ impl Component for ClusterSettings {
             .as_ref()
             .map(|c| c.mc_loader)
             .unwrap_or(GameLoader::Fabric);
-        let versions_query = use_loader_versions(mc_version, loader);
+        let versions_query = use_cluster_loader_versions(cluster_id, mc_version, loader);
         let runtimes_query = use_java_runtimes();
         // The profile rows copy their value into local state when they mount, so a
         // reset bumps this to remount them with the profile it put back
@@ -94,7 +94,7 @@ impl Component for ClusterSettings {
             return cluster_content().child(centered_note(&note)).into_element();
         };
 
-        let versions = loader_versions(&versions_query);
+        let versions = cluster_loader_versions(&versions_query);
         let runtimes = java_runtimes(&runtimes_query);
 
         let instance_row = {

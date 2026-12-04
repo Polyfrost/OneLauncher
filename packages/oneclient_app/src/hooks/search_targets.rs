@@ -21,11 +21,17 @@ struct Target {
     token: u64,
     id: AccessibilityId,
     enclosing: EnclosingOverlays,
+    covered: Option<State<bool>>,
     active: bool,
 }
 
 impl SearchTargets {
-    fn register(&self, id: AccessibilityId, enclosing: EnclosingOverlays) -> u64 {
+    fn register(
+        &self,
+        id: AccessibilityId,
+        enclosing: EnclosingOverlays,
+        covered: Option<State<bool>>,
+    ) -> u64 {
         let mut targets = self.0.borrow_mut();
         targets.next += 1;
         let token = targets.next;
@@ -33,6 +39,7 @@ impl SearchTargets {
             token,
             id,
             enclosing,
+            covered,
             active: true,
         });
         token
@@ -64,7 +71,11 @@ impl SearchTargets {
             .borrow()
             .entries
             .iter()
-            .rfind(|target| target.active && target.enclosing.on_top(claims))
+            .rfind(|target| {
+                target.active
+                    && target.covered.is_none_or(|covered| !*covered.peek())
+                    && target.enclosing.on_top(claims)
+            })
             .map(|target| target.id);
         if let Some(id) = id {
             id.request_focus();
@@ -86,9 +97,10 @@ pub fn use_search_targets() -> SearchTargets {
 pub fn use_search_target(id: AccessibilityId, active: bool) {
     let targets = use_hook(use_search_targets);
     let enclosing = use_enclosing_overlays();
+    let covered = try_consume_context::<crate::layout::CoveredPage>().map(|page| page.0);
     let token = use_hook({
         let targets = targets.clone();
-        move || targets.register(id, enclosing)
+        move || targets.register(id, enclosing, covered)
     });
     targets.set_active(token, active);
     use_drop(move || targets.unregister(token));
@@ -119,6 +131,7 @@ mod tests {
     struct Scene {
         page: State<bool>,
         page_enabled: State<bool>,
+        page_covered: State<bool>,
         popup: State<Popup>,
         settings_opened: State<u32>,
     }
@@ -133,6 +146,7 @@ mod tests {
     impl Component for Page {
         fn render(&self) -> impl IntoElement {
             let scene = use_consume::<Scene>();
+            use_provide_context(|| crate::layout::CoveredPage(scene.page_covered));
             rect()
                 .child(field(PAGE, true).enabled(*scene.page_enabled.read()))
                 .child(field(OTHER, false))
@@ -190,6 +204,7 @@ mod tests {
                 runner.provide_root_context(|| Scene {
                     page: State::create(true),
                     page_enabled: State::create(true),
+                    page_covered: State::create(false),
                     popup: State::create(Popup::Closed),
                     settings_opened: State::create(0),
                 })
@@ -243,6 +258,19 @@ mod tests {
         set(&mut test, scene.page, false);
         chord(&mut test, ",", Code::Comma);
         assert_eq!(test.run_in(|| *scene.settings_opened.peek()), 1);
+    }
+
+    #[test]
+    fn the_search_shortcut_skips_a_covered_page_without_unmounting_it() {
+        let (mut test, scene) = launch();
+        chord(&mut test, "f", Code::KeyF);
+        assert_eq!(focused(&test), PAGE);
+        set(&mut test, scene.page_covered, true);
+        chord(&mut test, "f", Code::KeyF);
+        assert_eq!(focused(&test), SHELL);
+        set(&mut test, scene.page_covered, false);
+        chord(&mut test, "f", Code::KeyF);
+        assert_eq!(focused(&test), PAGE);
     }
 
     #[test]

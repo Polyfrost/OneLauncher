@@ -579,6 +579,29 @@ pub mod tray {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub struct MaximizeOnShowPlugin {
+    done: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl freya_winit::plugins::FreyaPlugin for MaximizeOnShowPlugin {
+    fn plugin_id(&self) -> &'static str {
+        "oneclient-maximize-on-show"
+    }
+
+    fn on_event(&mut self, event: &mut freya_winit::plugins::PluginEvent, _handle: PluginHandle) {
+        let freya_winit::plugins::PluginEvent::WindowCreated { window, .. } = event else {
+            return;
+        };
+        if !self.done {
+            self.done = true;
+            window.set_maximized(true);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub mod frame {
     use std::sync::atomic::{AtomicBool, Ordering};

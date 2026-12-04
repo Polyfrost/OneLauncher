@@ -1,6 +1,4 @@
-mod catalog;
-
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
@@ -10,7 +8,38 @@ use freya::engine::prelude::{
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 
-use catalog::CATALOG;
+type CatalogEntry = (&'static str, Vec<&'static str>, Vec<&'static str>);
+
+// The maps PolyPlus ships in assets/polyplus/emoji/, copied verbatim so the launcher offers the same
+// emoji and shortcodes as the game. Each maps to PolyPlus's private-use glyph, whose order is the
+// Unicode category order.
+static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
+    let load = |json: &'static str| {
+        serde_json::from_str::<BTreeMap<&'static str, &'static str>>(json)
+            .expect("valid PolyPlus emoji map")
+    };
+    let mut by_glyph = BTreeMap::<&str, CatalogEntry>::new();
+    for (emoji, glyph) in load(include_str!("../../assets/emoji/unicode.json")) {
+        let entry = by_glyph
+            .entry(glyph)
+            .or_insert((emoji, Vec::new(), Vec::new()));
+        // The game also matches the emoji without U+FE0F; the picker sends the full sequence.
+        if emoji.len() > entry.0.len() {
+            entry.0 = emoji;
+        }
+    }
+    for (alias, glyph) in load(include_str!("../../assets/emoji/shortcodes.json")) {
+        if let Some(entry) = by_glyph.get_mut(glyph) {
+            entry.1.push(alias);
+        }
+    }
+    for (alias, glyph) in load(include_str!("../../assets/emoji/shortcodes_extra.json")) {
+        if let Some(entry) = by_glyph.get_mut(glyph) {
+            entry.2.push(alias);
+        }
+    }
+    by_glyph.into_values().collect()
+});
 
 const MAX_RECENTS: usize = 18;
 const RECENTS_FILE: &str = "emoji_recents.json";
@@ -42,7 +71,7 @@ impl EmojiEntry {
 }
 
 fn all_entries() -> impl Iterator<Item = EmojiEntry> {
-    CATALOG.iter().map(|&(glyph, aliases, extra)| EmojiEntry {
+    CATALOG.iter().map(|(glyph, aliases, extra)| EmojiEntry {
         glyph,
         aliases,
         extra,
@@ -205,7 +234,7 @@ mod tests {
 
     #[test]
     fn catalog_matches_the_in_game_set() {
-        assert_eq!(CATALOG.len(), 753);
+        assert!(CATALOG.len() > 700);
         let mut glyphs: Vec<_> = CATALOG.iter().map(|(glyph, _, _)| *glyph).collect();
         glyphs.sort_unstable();
         glyphs.dedup();

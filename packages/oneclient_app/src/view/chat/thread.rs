@@ -930,7 +930,7 @@ fn submit_draft(
     cooling: bool,
     on_sent: &EventHandler<()>,
 ) {
-    let content = emoji::canonical_shortcodes(&draft.read());
+    let content = draft.read().clone();
     if content.trim().is_empty() || content.len() > MAX_MESSAGE_LENGTH {
         return;
     }

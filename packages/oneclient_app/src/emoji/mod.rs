@@ -5,7 +5,7 @@ use std::sync::{LazyLock, Mutex};
 use freya::engine::prelude::{
     FontCollection, FontMgr, ParagraphBuilder, ParagraphStyle, TextStyle,
 };
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 type CatalogEntry = (&'static str, Vec<&'static str>, Vec<&'static str>);
@@ -98,16 +98,6 @@ pub(crate) fn emoji_for_shortcode(alias: &str) -> Option<&'static str> {
     BY_SHORTCODE.get(alias).map(|entry| entry.glyph)
 }
 
-#[must_use]
-pub(crate) fn canonical_shortcodes(text: &str) -> String {
-    SHORTCODE
-        .replace_all(text, |c: &Captures| match BY_SHORTCODE.get(&c[1]) {
-            Some(entry) if entry.extra.contains(&&c[1]) => format!(":{}:", entry.alias()),
-            _ => c[0].to_string(),
-        })
-        .into_owned()
-}
-
 static RENDERABLE: LazyLock<Vec<EmojiEntry>> = LazyLock::new(|| {
     let mut fonts = FontCollection::new();
     fonts.set_default_font_manager(FontMgr::default(), None);
@@ -125,7 +115,7 @@ static RENDERABLE: LazyLock<Vec<EmojiEntry>> = LazyLock::new(|| {
         resolved.then(|| paragraph.max_intrinsic_width())
     };
     let Some(reference) = measure("😀").filter(|width| *width > 0.) else {
-        return Vec::new();
+        return all_entries().collect();
     };
     all_entries()
         .filter(|entry| {
@@ -277,14 +267,6 @@ mod tests {
             Some("🫢")
         );
         assert_eq!(emoji_for_shortcode("nope"), None);
-    }
-
-    #[test]
-    fn extra_shortcodes_are_sent_as_datasource_ones() {
-        assert_eq!(
-            canonical_shortcodes("lol :rofl: :joy: :nope: 12:30:45"),
-            "lol :rolling_on_the_floor_laughing: :joy: :nope: 12:30:45"
-        );
     }
 
     #[test]

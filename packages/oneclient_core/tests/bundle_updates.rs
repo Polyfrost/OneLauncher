@@ -4124,3 +4124,159 @@ async fn a_takeover_survives_a_second_tracked_copy_updating() {
     assert!(enabled_in(&state, cluster_id, &shipped).await);
     assert!(!enabled_in(&state, cluster_id, &own_hash).await);
 }
+
+#[tokio::test]
+async fn a_managed_bundle_update_replaces_an_older_copy_the_user_added() {
+    for (case, version, takes_over) in [
+        ("managed-older", "1.0.0", true),
+        ("managed-newer", "1.2.0", false),
+    ] {
+        let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+        let db = &state.services.db;
+        let ctx = state.services.content();
+        let own = Some((GITHUB_MOD_ID, version));
+        let (cluster_id, shipped, own_hash) =
+            switched_off_bundle_mod_updating(&state, case, own, false).await;
+        let path = format!("artifacts/bundle-takeover-{case}/shipped.jar");
+        let size = tokio::fs::metadata(oneclient_common::paths::data_dir().unwrap().join(&path))
+            .await
+            .unwrap()
+            .len();
+        artifact_dao::insert_artifact(
+            db,
+            &shipped,
+            ContentType::Mod as i64,
+            &path,
+            "shipped.jar",
+            Some(size as i64),
+        )
+        .await
+        .unwrap();
+        for (version, hash) in [
+            ("old", GITHUB_OLD_HASH),
+            ("own", own_hash.as_str()),
+            ("new", shipped.as_str()),
+        ] {
+            artifact_dao::upsert_provider_release(
+                db,
+                ProviderId::Modrinth as i64,
+                GITHUB_MOD_ID,
+                version,
+                hash,
+                "Example",
+                version,
+                None,
+                "[]",
+                "[]",
+            )
+            .await
+            .unwrap();
+        }
+        seed_bundle_with_pack(
+            &state,
+            manifest(vec![BundleFile {
+                enabled: true,
+                hidden: false,
+                path: "mods/shipped.jar".into(),
+                size,
+                file_type: BundleFileType::Normal,
+                kind: BundleFileKind::Managed {
+                    provider: ProviderId::Modrinth,
+                    project_id: GITHUB_MOD_ID.into(),
+                    version_id: "new".into(),
+                    sha1: shipped.clone(),
+                },
+            }]),
+        )
+        .await;
+
+        let result = oneclient_content::bundles::apply_bundle_updates(
+            cluster_id,
+            state.bundles.as_ref(),
+            &ctx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.updates_applied.len(), 1, "{result:?}");
+        assert_eq!(
+            enabled_in(&state, cluster_id, &shipped).await,
+            takes_over,
+            "{case}"
+        );
+        assert_eq!(
+            enabled_in(&state, cluster_id, &own_hash).await,
+            !takes_over,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_takeover_leaves_both_copies_as_they_were() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    let ctx = state.services.content();
+    let own = Some((GITHUB_MOD_ID, "1.0.0"));
+    let (cluster_id, shipped, own_hash) =
+        switched_off_bundle_mod_updating(&state, "fails", own, false).await;
+    sqlx::query(
+        "CREATE TRIGGER fail_takeover BEFORE UPDATE OF enabled ON cluster_artifacts \
+         WHEN OLD.enabled = 0 AND NEW.enabled = 1 \
+         BEGIN SELECT RAISE(FAIL, 'injected'); END",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+
+    let result = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &ctx,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.updates_applied.len(), 1, "{result:?}");
+    assert!(!enabled_in(&state, cluster_id, &shipped).await);
+    assert!(enabled_in(&state, cluster_id, &own_hash).await);
+    assert!(
+        bundle_dao::list_overrides(db, cluster_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|o| o.package_id == GITHUB_MOD_ID && o.override_type == "disabled")
+    );
+}
+
+#[tokio::test]
+async fn a_takeover_backs_off_when_the_user_switched_their_copy_off_meanwhile() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    let own = Some((GITHUB_MOD_ID, "1.0.0"));
+    let (cluster_id, _, own_hash) =
+        switched_off_bundle_mod_updating(&state, "raced", own, false).await;
+    artifact_dao::update_cluster_artifact(db, cluster_id, &own_hash, "own.jar", 0)
+        .await
+        .unwrap();
+
+    let swapped = artifact_dao::swap_cluster_artifacts(
+        db,
+        cluster_id,
+        GITHUB_OLD_HASH,
+        std::slice::from_ref(&own_hash),
+        GITHUB_MOD_ID,
+    )
+    .await
+    .unwrap();
+    assert!(swapped.is_none());
+    assert!(!enabled_in(&state, cluster_id, GITHUB_OLD_HASH).await);
+    assert!(!enabled_in(&state, cluster_id, &own_hash).await);
+    assert!(
+        bundle_dao::list_overrides(db, cluster_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|o| o.package_id == GITHUB_MOD_ID && o.override_type == "disabled")
+    );
+}

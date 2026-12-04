@@ -482,19 +482,18 @@ impl Component for UpdateRow {
         };
 
         let versions = match (
-            update.retarget,
             update.installed_version_name.is_empty(),
             update.latest_version_name.is_empty(),
         ) {
-            (true, _, false) => tf(
+            (false, false) if update.retarget => tf(
                 "oneclient.components.package_update_popup.switch_build",
-                &[&update.latest_version_name],
+                &[&update.installed_version_name, &update.latest_version_name],
             ),
-            (false, false, false) => tf(
+            (false, false) => tf(
                 "oneclient.components.package_update_popup.version_change",
                 &[&update.installed_version_name, &update.latest_version_name],
             ),
-            (false, true, false) => tf(
+            (true, false) => tf(
                 "oneclient.components.package_update_popup.new_version",
                 &[&update.latest_version_name],
             ),

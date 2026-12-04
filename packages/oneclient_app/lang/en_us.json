@@ -1803,7 +1803,7 @@
   "oneclient.components.package_update_popup.single.other": "%s packages in %s can be updated. Pick what happens to each, then Proceed.",
   "oneclient.components.package_update_popup.title": "Updates available",
   "oneclient.components.package_update_popup.version_change": "%s to %s",
-  "oneclient.components.package_update_popup.switch_build": "Switch to %s, the build for this instance",
+  "oneclient.components.package_update_popup.switch_build": "%s to %s, the build for this instance",
   "oneclient.components.package_update_popup.view_changelog": "View changelog",
   "oneclient.components.pagination.first": "First page",
   "oneclient.components.pagination.last": "Last page",

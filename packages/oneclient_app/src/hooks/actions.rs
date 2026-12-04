@@ -44,7 +44,7 @@ use oneclient_events::{Answer, Level};
 use tokio::sync::mpsc;
 
 use crate::components::IconType;
-use crate::hooks::{GraphicsBackendQuery, PackageUpdatesQuery};
+use crate::hooks::{ClusterContentQuery, GraphicsBackendQuery, PackageUpdatesQuery};
 use crate::i18n::{t, tf};
 use crate::launcher::off_ui;
 use crate::notifications::{
@@ -109,15 +109,10 @@ fn plan_launch_updates(
     match mode {
         // The cache was already written skipping only affects what is shown
         PackageUpdateMode::Skip => LaunchUpdatePlan::Nothing,
-        PackageUpdateMode::Automatic => {
-            let (retarget, apply): (Vec<_>, Vec<_>) =
-                pending.into_iter().partition(|update| update.retarget);
-            if retarget.is_empty() {
-                LaunchUpdatePlan::Apply(apply)
-            } else {
-                LaunchUpdatePlan::Prompt(retarget.into_iter().chain(apply).collect())
-            }
+        PackageUpdateMode::Automatic if pending.iter().any(|update| update.retarget) => {
+            LaunchUpdatePlan::Prompt(pending)
         }
+        PackageUpdateMode::Automatic => LaunchUpdatePlan::Apply(pending),
         PackageUpdateMode::Prompt => LaunchUpdatePlan::Prompt(pending),
     }
 }
@@ -1359,6 +1354,7 @@ impl Actions {
         })
         .await;
         QueriesStorage::<PackageUpdatesQuery>::invalidate_all().await;
+        QueriesStorage::<ClusterContentQuery>::invalidate_all().await;
 
         let check = match check {
             Ok(check) => check,
@@ -2432,6 +2428,7 @@ impl Actions {
             }
         };
 
+        QueriesStorage::<ClusterContentQuery>::invalidate_all().await;
         let pending = check.pending();
         let mode = match self.cluster_update_mode(state, cluster_id).await {
             PackageUpdateMode::Skip if manual => PackageUpdateMode::Prompt,
@@ -3265,13 +3262,13 @@ mod tests {
     }
 
     #[test]
-    fn automatic_mode_asks_before_swapping_a_build_for_another_game() {
+    fn automatic_mode_asks_before_switching_to_another_build() {
         let mut swap = update("b");
         swap.retarget = true;
-        assert!(matches!(
-            plan_launch_updates(PackageUpdateMode::Automatic, vec![update("a"), swap]),
-            LaunchUpdatePlan::Prompt(updates) if updates.len() == 2 && updates[0].hash == "b"
-        ));
+        assert_eq!(
+            plan_launch_updates(PackageUpdateMode::Automatic, vec![update("a"), swap.clone()]),
+            LaunchUpdatePlan::Prompt(vec![update("a"), swap]),
+        );
     }
 
     #[test]

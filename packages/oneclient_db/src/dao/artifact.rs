@@ -823,8 +823,14 @@ pub async fn list_cluster_artifacts_detailed(
 			pr.display_name AS "display_name?: String",
 			pr.display_version AS "display_version?: String",
 			pr.published_at AS "published_at?: String",
-			pr.mc_versions AS "mc_versions?: String",
-			pr.mc_loaders AS "mc_loaders?: String",
+			(
+				SELECT json_group_array(json_object(
+					'mc_versions', json(CASE WHEN json_valid(r.mc_versions) THEN r.mc_versions ELSE '[]' END),
+					'mc_loaders', json(CASE WHEN json_valid(r.mc_loaders) THEN r.mc_loaders ELSE '[]' END)
+				))
+				FROM provider_releases r
+				WHERE r.hash = ca.hash
+			) AS "targets?: String",
 			ca.added_at AS "added_at?: String"
 		FROM cluster_artifacts ca
 		JOIN artifacts a ON a.hash = ca.hash
@@ -856,6 +862,31 @@ pub async fn fill_cluster_artifact_added_at(
     .bind(added_at)
     .bind(cluster_id)
     .bind(hash)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn refresh_provider_release_targets(
+    pool: &SqlitePool,
+    provider_id: i64,
+    project_id: &str,
+    version_id: &str,
+    published_at: &str,
+    mc_versions: &str,
+    mc_loaders: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE provider_releases \
+         SET mc_versions = ?, mc_loaders = ?, published_at = COALESCE(published_at, ?) \
+         WHERE provider = ? AND project_id = ? AND version_id = ?",
+    )
+    .bind(mc_versions)
+    .bind(mc_loaders)
+    .bind(published_at)
+    .bind(provider_id)
+    .bind(project_id)
+    .bind(version_id)
     .execute(pool)
     .await?;
     Ok(())

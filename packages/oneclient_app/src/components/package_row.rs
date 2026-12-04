@@ -134,7 +134,7 @@ impl PackageEntry {
     }
 
     pub fn wrong_game_badge(&self) -> Option<Element> {
-        (self.wrong_game && self.installed && !self.in_bundle()).then(|| {
+        (self.wrong_game && self.installed).then(|| {
             status_tag(
                 t("oneclient.components.package_row.wrong_version"),
                 colors::code_warn(),

@@ -121,8 +121,7 @@ mod tests {
             display_version: None,
             provider: project_id.map(|_| ProviderId::Modrinth),
             published_at: published_at.map(Into::into),
-            mc_versions: Vec::new(),
-            mc_loaders: Vec::new(),
+            targets: Vec::new(),
             added_at: None,
             seen_status: SeenStatus::Seen,
         }

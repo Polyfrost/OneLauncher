@@ -21,7 +21,7 @@ use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
 use crate::packages::dependencies::{pick_version, resolve_required, resolves_dependencies};
 use crate::packages::store::PackageStore;
-use crate::packages::types::LinkedArtifactInfo;
+use crate::packages::types::{GameTarget, LinkedArtifactInfo};
 
 /// Matches the bundle installer's fan-out
 /// the providers are the bottleneck
@@ -168,7 +168,8 @@ async fn check_updates(
     let bundle_hashes: HashSet<String> = tracked.into_iter().map(|row| row.hash).collect();
 
     let installed = browser_installed_any(&linked, &bundle_hashes, &bundle_projects);
-    let wrong_game = built_for_another_game(&linked, &cluster);
+    let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
+    let (unsure, misfits) = unsure_of_game(&linked, &cluster.mc_version, loader);
     let mut check = BrowserUpdateCheck {
         cluster_id,
         ..Default::default()
@@ -194,9 +195,10 @@ async fn check_updates(
 
     let results = futures_util::stream::iter(candidates.into_iter().map(|candidate| {
         let cluster = &cluster;
-        let fits_game = !wrong_game.contains(&candidate.hash);
+        let unsure = unsure.contains(&candidate.hash);
+        let misfit = misfits.contains(&candidate.hash);
         async move {
-            let outcome = latest_for(&candidate, fits_game, cluster, ctx).await;
+            let outcome = latest_for(&candidate, unsure, misfit, cluster, ctx).await;
             (candidate, outcome)
         }
     }))
@@ -206,9 +208,8 @@ async fn check_updates(
 
     for (candidate, outcome) in results {
         match outcome {
-            Ok(Some((latest_version_id, latest_version_name))) => {
+            Ok(Some((latest_version_id, latest_version_name, retarget))) => {
                 let key = format!("{}:{latest_version_id}", candidate.hash);
-                let candidate_hash = candidate.hash.clone();
                 check.updates.push(BrowserPackageUpdate {
                     cluster_id,
                     hash: candidate.hash,
@@ -220,7 +221,7 @@ async fn check_updates(
                     latest_version_name,
                     display_name: candidate.display_name,
                     skipped: skipped.contains(&key),
-                    retarget: wrong_game.contains(&candidate_hash),
+                    retarget,
                 });
             }
             Ok(None) => {}
@@ -247,13 +248,26 @@ async fn check_updates(
     Ok(check)
 }
 
-fn built_for_another_game(linked: &[LinkedArtifactInfo], cluster: &ClusterRow) -> HashSet<String> {
-    let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
-    linked
-        .iter()
-        .filter(|info| !info.fits_game(&cluster.mc_version, loader))
-        .map(|info| info.hash.clone())
-        .collect()
+fn unsure_of_game(
+    linked: &[LinkedArtifactInfo],
+    mc_version: &str,
+    loader: GameLoader,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut unsure = HashSet::new();
+    let mut misfits = HashSet::new();
+    for info in linked {
+        if info.game_unknown() {
+            unsure.insert(info.hash.clone());
+        } else if !info.fits_game(mc_version, loader) {
+            unsure.insert(info.hash.clone());
+            misfits.insert(info.hash.clone());
+        }
+    }
+    (unsure, misfits)
+}
+
+fn offers_retarget(misfit: bool, pick: &GameTarget, mc_version: &str, loader: GameLoader) -> bool {
+    misfit && pick.surely_fits(mc_version, loader)
 }
 
 fn outside(hashes: impl Iterator<Item = String>, only: &HashSet<String>) -> Vec<String> {
@@ -298,10 +312,11 @@ fn is_upgrade(installed_published: Option<DateTime<Utc>>, latest_published: Date
 
 async fn latest_for(
     candidate: &Candidate,
-    fits_game: bool,
+    unsure: bool,
+    misfit: bool,
     cluster: &ClusterRow,
     ctx: &ContentCtx,
-) -> ContentResult<Option<(String, String)>> {
+) -> ContentResult<Option<(String, String, bool)>> {
     let provider = ctx.providers.get(candidate.provider)?;
     let Some(latest) = pick_version(
         provider,
@@ -314,12 +329,36 @@ async fn latest_for(
     else {
         return Ok(None);
     };
+    let pick = GameTarget {
+        mc_versions: latest.game_versions.clone(),
+        mc_loaders: latest.loaders.clone(),
+    };
 
     if latest.version_id == candidate.version_id {
+        if unsure
+            && let Err(err) = artifact_dao::refresh_provider_release_targets(
+                &ctx.db,
+                candidate.provider as i64,
+                &candidate.project_id,
+                &candidate.version_id,
+                &latest.published.to_rfc3339(),
+                &serde_json::to_string(&pick.mc_versions)?,
+                &serde_json::to_string(&pick.mc_loaders)?,
+            )
+            .await
+        {
+            tracing::warn!(
+                project_id = %candidate.project_id,
+                error = %err,
+                "release targets not refreshed"
+            );
+        }
         return Ok(None);
     }
 
-    if fits_game && !is_upgrade(candidate.published_at, latest.published) {
+    let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
+    let retarget = offers_retarget(misfit, &pick, &cluster.mc_version, loader);
+    if !retarget && !is_upgrade(candidate.published_at, latest.published) {
         tracing::debug!(
             project_id = %candidate.project_id,
             installed = %candidate.version_id,
@@ -335,7 +374,7 @@ async fn latest_for(
         latest.version_number
     };
 
-    Ok(Some((latest.version_id, name)))
+    Ok(Some((latest.version_id, name, retarget)))
 }
 
 /// Unreported rows are dropped except unreachable ones which keep their last
@@ -594,8 +633,7 @@ mod tests {
             display_version: None,
             provider,
             published_at: None,
-            mc_versions: Vec::new(),
-            mc_loaders: Vec::new(),
+            targets: Vec::new(),
             added_at: None,
             seen_status: SeenStatus::Seen,
         }
@@ -802,5 +840,46 @@ mod tests {
 
         let found = browser_installed_any(&[info], &HashSet::new(), &HashSet::new());
         assert_eq!(found[0].published_at, None);
+    }
+
+    #[test]
+    fn only_stored_targets_that_misfit_allow_a_retarget() {
+        let mut misfit = linked("a", Some(ProviderId::Modrinth), Some("sodium"), Some("v1"));
+        misfit.targets = vec![GameTarget {
+            mc_versions: vec!["1.20.1".into()],
+            mc_loaders: vec![GameLoader::Fabric],
+        }];
+        let unknown = linked("b", Some(ProviderId::Modrinth), Some("iris"), Some("v1"));
+
+        let (unsure, misfits) = unsure_of_game(&[misfit, unknown], "1.21.1", GameLoader::Fabric);
+
+        assert_eq!(unsure.len(), 2);
+        assert_eq!(misfits, HashSet::from(["a".to_string()]));
+    }
+
+    #[test]
+    fn retarget_needs_a_known_misfit_and_a_known_fit() {
+        let target = |versions: &[&str], loaders: &[GameLoader]| GameTarget {
+            mc_versions: versions.iter().map(|v| (*v).to_string()).collect(),
+            mc_loaders: loaders.to_vec(),
+        };
+        let fabric = GameLoader::Fabric;
+        let fits = target(&["1.21.1"], &[fabric]);
+
+        assert!(offers_retarget(true, &fits, "1.21.1", fabric));
+        assert!(!offers_retarget(false, &fits, "1.21.1", fabric));
+        assert!(!offers_retarget(
+            true,
+            &target(&["1.21.1"], &[]),
+            "1.21.1",
+            fabric
+        ));
+        assert!(!offers_retarget(
+            true,
+            &target(&[], &[fabric]),
+            "1.21.1",
+            fabric
+        ));
+        assert!(!offers_retarget(true, &fits, "1.21.1", GameLoader::Vanilla));
     }
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n\t\tSELECT\n\t\t\tca.hash AS \"hash!: String\",\n\t\t\tca.cluster_file_name AS \"cluster_file_name!: String\",\n\t\t\tca.enabled AS \"enabled!: i64\",\n\t\t\tca.seen_status AS \"seen_status!: i64\",\n\t\t\ta.content_type AS \"content_type!: i64\",\n\t\t\ta.file_name AS \"file_name!: String\",\n\t\t\ta.size_bytes AS \"size_bytes?: i64\",\n\t\t\tpr.provider AS \"provider?: i64\",\n\t\t\tpr.project_id AS \"project_id?: String\",\n\t\t\tpr.version_id AS \"version_id?: String\",\n\t\t\tpr.display_name AS \"display_name?: String\",\n\t\t\tpr.display_version AS \"display_version?: String\",\n\t\t\tpr.published_at AS \"published_at?: String\",\n\t\t\tpr.mc_versions AS \"mc_versions?: String\",\n\t\t\tpr.mc_loaders AS \"mc_loaders?: String\",\n\t\t\tca.added_at AS \"added_at?: String\"\n\t\tFROM cluster_artifacts ca\n\t\tJOIN artifacts a ON a.hash = ca.hash\n\t\tLEFT JOIN provider_releases pr ON pr.rowid = (\n\t\t\tSELECT rowid\n\t\t\tFROM provider_releases\n\t\t\tWHERE hash = ca.hash\n\t\t\tORDER BY published_at DESC, provider, project_id, version_id\n\t\t\tLIMIT 1\n\t\t)\n\t\tWHERE ca.cluster_id = ?\n\t\t",
+  "query": "\n\t\tSELECT\n\t\t\tca.hash AS \"hash!: String\",\n\t\t\tca.cluster_file_name AS \"cluster_file_name!: String\",\n\t\t\tca.enabled AS \"enabled!: i64\",\n\t\t\tca.seen_status AS \"seen_status!: i64\",\n\t\t\ta.content_type AS \"content_type!: i64\",\n\t\t\ta.file_name AS \"file_name!: String\",\n\t\t\ta.size_bytes AS \"size_bytes?: i64\",\n\t\t\tpr.provider AS \"provider?: i64\",\n\t\t\tpr.project_id AS \"project_id?: String\",\n\t\t\tpr.version_id AS \"version_id?: String\",\n\t\t\tpr.display_name AS \"display_name?: String\",\n\t\t\tpr.display_version AS \"display_version?: String\",\n\t\t\tpr.published_at AS \"published_at?: String\",\n\t\t\t(\n\t\t\t\tSELECT json_group_array(json_object(\n\t\t\t\t\t'mc_versions', json(CASE WHEN json_valid(r.mc_versions) THEN r.mc_versions ELSE '[]' END),\n\t\t\t\t\t'mc_loaders', json(CASE WHEN json_valid(r.mc_loaders) THEN r.mc_loaders ELSE '[]' END)\n\t\t\t\t))\n\t\t\t\tFROM provider_releases r\n\t\t\t\tWHERE r.hash = ca.hash\n\t\t\t) AS \"targets?: String\",\n\t\t\tca.added_at AS \"added_at?: String\"\n\t\tFROM cluster_artifacts ca\n\t\tJOIN artifacts a ON a.hash = ca.hash\n\t\tLEFT JOIN provider_releases pr ON pr.rowid = (\n\t\t\tSELECT rowid\n\t\t\tFROM provider_releases\n\t\t\tWHERE hash = ca.hash\n\t\t\tORDER BY published_at DESC, provider, project_id, version_id\n\t\t\tLIMIT 1\n\t\t)\n\t\tWHERE ca.cluster_id = ?\n\t\t",
   "describe": {
     "columns": [
       {
@@ -147,30 +147,14 @@
         }
       },
       {
-        "name": "mc_versions?: String",
+        "name": "targets?: String",
         "ordinal": 13,
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "provider_releases",
-            "name": "mc_versions"
-          }
-        }
-      },
-      {
-        "name": "mc_loaders?: String",
-        "ordinal": 14,
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "provider_releases",
-            "name": "mc_loaders"
-          }
-        }
+        "type_info": "Null",
+        "origin": "Expression"
       },
       {
         "name": "added_at?: String",
-        "ordinal": 15,
+        "ordinal": 14,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -198,9 +182,8 @@
       true,
       true,
       true,
-      true,
       true
     ]
   },
-  "hash": "9620482ed94cb27839265977456d9dfd2bcc01911440fd5d38df2536227887c3"
+  "hash": "c31d07fc1b92105a112409b4f28e7526dfb22610268db88b0872cbb6b16e4b26"
 }

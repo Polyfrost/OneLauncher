@@ -334,12 +334,8 @@ impl PackageStore {
                 display_version: row.display_version,
                 provider: row.provider.and_then(|p| ProviderId::from_repr(p as u8)),
                 published_at: row.published_at,
-                mc_versions: row
-                    .mc_versions
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default(),
-                mc_loaders: row
-                    .mc_loaders
+                targets: row
+                    .targets
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or_default(),
                 added_at: row.added_at,

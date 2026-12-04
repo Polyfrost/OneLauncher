@@ -430,33 +430,47 @@ fn confirm_panel(
 fn res_badge(res: Option<(u32, u32)>) -> Option<Element> {
     res.map(format_res).map(|text| {
         rect()
-            .position(Position::new_absolute().bottom(6.).right(6.))
-            .padding(Gaps::new_symmetric(2., 6.))
-            .corner_radius(rounded(5.))
+            .position(Position::new_absolute().bottom(7.).right(7.))
+            .height(Size::px(CHIP_H))
+            .padding(Gaps::new_symmetric(0., 8.))
+            .main_align(Alignment::Center)
+            .corner_radius(rounded(6.))
             .background(Color::from_argb(170, 0, 0, 0))
             .layer(Layer::Relative(3))
             .child(
                 label()
                     .text(text)
-                    .font_size(text_size(9.))
+                    .font_size(text_size(11.))
                     .color(Color::WHITE),
             )
             .into_element()
     })
 }
 
-/// Copies the screenshot from the preview's bottom-left corner, mirroring the resolution badge.
-/// Always mounted and only faded in so the tile's hover never flickers as it appears.
-fn copy_chip(
-    visible: bool,
-    mut hovered: State<bool>,
-    mut on_copy: impl FnMut() + 'static,
-) -> Element {
+const CHIP_H: f32 = 26.;
+
+/// The preview's actions in its bottom-left corner, across from the resolution badge.
+/// Always mounted and only faded in so the tile's hover never flickers as they appear.
+fn action_chips(visible: bool, chips: Vec<Element>) -> Element {
     rect()
         .position(Position::new_absolute().bottom(7.).left(7.))
         .layer(Layer::Relative(3))
-        .width(Size::px(26.))
-        .height(Size::px(26.))
+        .horizontal()
+        .spacing(4.)
+        .opacity(if visible { 1. } else { 0. })
+        .children(chips)
+        .into_element()
+}
+
+fn action_chip(
+    icon: IconType,
+    alt: &'static str,
+    mut hovered: State<bool>,
+    mut on_press: impl FnMut() + 'static,
+) -> Element {
+    rect()
+        .width(Size::px(CHIP_H))
+        .height(Size::px(CHIP_H))
         .center()
         .corner_radius(rounded(6.))
         .background(Color::from_argb(
@@ -465,18 +479,17 @@ fn copy_chip(
             0,
             0,
         ))
-        .opacity(if visible { 1. } else { 0. })
         .cursor(CursorIcon::Pointer)
         .a11y_role(AccessibilityRole::Button)
-        .a11y_alt(t("oneclient.common.copy"))
+        .a11y_alt(alt)
         .on_pointer_enter(move |_| hovered.set(true))
         .on_pointer_leave(move |_| hovered.set(false))
         // The tile behind opens the screenshot on press
         .on_press(move |e: Event<PressEventData>| {
             e.stop_propagation();
-            on_copy();
+            on_press();
         })
-        .child(Icon::new(IconType::Copy01).size(14.).color(Color::WHITE))
+        .child(Icon::new(icon).size(14.).color(Color::WHITE))
         .into_element()
 }
 
@@ -524,6 +537,8 @@ impl Component for ScreenshotTile {
         let mut over = use_state(|| false);
         let show_copy = *over.read() && !self.covered;
         let copy_hover = use_state(|| false);
+        let folder_hover = use_state(|| false);
+        let folder_path = info.path.clone();
         let can_copy = !self.edit_mode;
         let copy_path = info.path.clone();
 
@@ -569,16 +584,32 @@ impl Component for ScreenshotTile {
                 TILE_PREVIEW_H,
                 info.resolution,
                 can_copy.then(|| {
-                    copy_chip(show_copy, copy_hover, move || {
-                        crate::platform::copy_image_to_clipboard(copy_path.clone());
-                        dispatch
-                            .notify(t("oneclient.components.button.copied"))
-                            .body(t("oneclient.components.screenshot_viewer.copied"))
-                            .info()
-                            .icon(IconType::ClipboardCheck)
-                            .toast_only()
-                            .send();
-                    })
+                    action_chips(
+                        show_copy,
+                        vec![
+                            action_chip(
+                                IconType::Copy01,
+                                t("oneclient.common.copy"),
+                                copy_hover,
+                                move || {
+                                    crate::platform::copy_image_to_clipboard(copy_path.clone());
+                                    dispatch
+                                        .notify(t("oneclient.components.button.copied"))
+                                        .body(t("oneclient.components.screenshot_viewer.copied"))
+                                        .info()
+                                        .icon(IconType::ClipboardCheck)
+                                        .toast_only()
+                                        .send();
+                                },
+                            ),
+                            action_chip(
+                                IconType::Folder,
+                                t("oneclient.components.screenshot_viewer.open_in_folder"),
+                                folder_hover,
+                                move || crate::platform::reveal_file(folder_path.clone()),
+                            ),
+                        ],
+                    )
                 }),
             ))
             .child(

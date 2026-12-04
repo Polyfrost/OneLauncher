@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use oneclient_common::domain::GameLoader;
+use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::PackageStore;
 use oneclient_core::clusters::CreateClusterOptions;
 use oneclient_core::game::sync_cluster_mods;
@@ -387,4 +387,251 @@ async fn an_unlinked_launcher_copy_is_not_taken_back_as_a_user_mod() {
         "the launch took it back"
     );
     assert!(!mods.join("bundled.jar").exists(), "the launch kept it");
+}
+
+#[tokio::test]
+async fn a_switched_off_mod_dropped_back_in_is_switched_on() {
+    let _dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Switched Off", "26.2", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    let game_dir = cluster.game_dir().unwrap();
+    let ctx = state.services.content();
+    let mods = cluster.dir().unwrap().join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    let launch = || {
+        oneclient_core::game::materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &game_dir,
+            true,
+            false,
+        )
+    };
+
+    std::fs::write(mods.join("own.jar"), jar("switched-off")).unwrap();
+    launch().await.unwrap();
+    let hash = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap()[0]
+        .hash
+        .clone();
+    PackageStore::set_artifact_enabled_to(cluster.id, &hash, false, &ctx)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_file(mods.join("own.jar"));
+    std::fs::remove_file(
+        cluster
+            .dir()
+            .unwrap()
+            .join(oneclient_content::packages::store::manifest::MODS_MANIFEST_NAME),
+    )
+    .unwrap();
+
+    std::fs::write(mods.join("again.jar"), jar("switched-off")).unwrap();
+    launch().await.unwrap();
+
+    let linked = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert!(linked[0].enabled, "the dropped mod stayed off");
+    assert_eq!(linked[0].cluster_file_name, "again.jar");
+    assert!(mods.join("again.jar").exists(), "the launch deleted it");
+}
+
+#[tokio::test]
+async fn a_removed_jar_in_a_legacy_stash_is_not_reimported() {
+    let _dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Legacy Stash", "26.2", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    let game_dir = cluster.game_dir().unwrap();
+    let ctx = state.services.content();
+    let mods = cluster.dir().unwrap().join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+
+    let stashed = mods.join("old.jar");
+    std::fs::write(&stashed, jar("legacy-stash")).unwrap();
+    let row = PackageStore::import_local_file(&stashed, None, ContentType::Mod, cluster.id, &ctx)
+        .await
+        .unwrap();
+    oneclient_db::dao::artifact::unlink_cluster_artifact(&state.services.db, cluster.id, &row.hash)
+        .await
+        .unwrap();
+    oneclient_db::dao::applied_migration::forget(
+        &state.services.db,
+        &oneclient_cluster::unlinked_mods_repair_id(cluster.id),
+    )
+    .await
+    .unwrap();
+
+    assert!(!sync_cluster_mods(&state, cluster.id).await);
+    oneclient_core::game::materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &game_dir,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the removed mod came back"
+    );
+    assert!(!stashed.exists(), "the stale jar stayed in the mods folder");
+}
+
+#[tokio::test]
+async fn an_old_layout_mod_put_back_under_its_name_is_switched_on() {
+    let _dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions {
+                kind: ClusterKind::Modded,
+                ..CreateClusterOptions::new("Old Restore", "26.2", GameLoader::Fabric)
+            },
+        )
+        .await
+        .unwrap();
+    let game_dir = cluster.game_dir().unwrap();
+    let ctx = state.services.content();
+    let mods = game_dir.join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    let launch = || {
+        oneclient_core::game::materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &game_dir,
+            false,
+            false,
+        )
+    };
+
+    std::fs::write(mods.join("own.jar"), jar("old-restore")).unwrap();
+    launch().await.unwrap();
+    let hash = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap()[0]
+        .hash
+        .clone();
+    PackageStore::set_artifact_enabled_to(cluster.id, &hash, false, &ctx)
+        .await
+        .unwrap();
+    launch().await.unwrap();
+    assert!(
+        !mods.join("own.jar").exists(),
+        "the switched-off mod stayed"
+    );
+    assert!(
+        !PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap()[0]
+            .enabled,
+        "the launch switched it back on"
+    );
+
+    std::fs::write(mods.join("own.jar"), jar("old-restore")).unwrap();
+    launch().await.unwrap();
+
+    let linked = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert!(linked[0].enabled, "the put-back mod stayed off");
+    assert!(mods.join("own.jar").exists(), "the launch deleted it");
+}
+
+#[tokio::test]
+async fn a_switched_off_mod_put_back_over_a_damaged_cache_file_is_kept() {
+    let _dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions {
+                kind: ClusterKind::Modded,
+                ..CreateClusterOptions::new("Damaged Restore", "26.2", GameLoader::Fabric)
+            },
+        )
+        .await
+        .unwrap();
+    let game_dir = cluster.game_dir().unwrap();
+    let ctx = state.services.content();
+    let mods = game_dir.join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    let launch = || {
+        oneclient_core::game::materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &game_dir,
+            false,
+            false,
+        )
+    };
+    let good = jar("damaged-restore");
+
+    std::fs::write(mods.join("own.jar"), &good).unwrap();
+    launch().await.unwrap();
+    let hash = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap()[0]
+        .hash
+        .clone();
+    PackageStore::set_artifact_enabled_to(cluster.id, &hash, false, &ctx)
+        .await
+        .unwrap();
+    launch().await.unwrap();
+    assert!(
+        !mods.join("own.jar").exists(),
+        "the switched-off mod stayed"
+    );
+
+    let row = oneclient_db::dao::artifact::get_artifact_by_hash(&state.services.db, &hash)
+        .await
+        .unwrap()
+        .unwrap();
+    flip_last_byte(
+        &oneclient_content::packages::store::artifact_absolute_path(&row.path).unwrap(),
+        &good,
+    );
+
+    std::fs::write(mods.join("own.jar"), &good).unwrap();
+    for pass in ["first launch", "second launch"] {
+        launch().await.unwrap();
+        assert_eq!(
+            std::fs::read(mods.join("own.jar")).ok(),
+            Some(good.clone()),
+            "{pass}"
+        );
+    }
 }

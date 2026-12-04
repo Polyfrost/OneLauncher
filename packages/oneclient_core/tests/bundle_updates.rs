@@ -3944,3 +3944,91 @@ async fn turning_a_mod_back_on_does_not_opt_into_a_declined_bundle() {
         .any(|o| o.bundle_name == "Declined" && o.override_type == "enabled");
     assert!(!opted_in);
 }
+
+async fn update_switched_off_github_mod(case: &str, user_runs_new_file: bool) -> bool {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = format!("github-mod v2 {case}").into_bytes();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body.clone(), None).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let db = &state.services.db;
+
+    artifact_dao::insert_artifact(
+        db,
+        GITHUB_OLD_HASH,
+        ContentType::Mod as i64,
+        "artifacts/github-mod.jar",
+        "github-mod.jar",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(db, cluster_id, GITHUB_OLD_HASH, "github-mod.jar")
+        .await
+        .unwrap();
+    artifact_dao::update_cluster_artifact(db, cluster_id, GITHUB_OLD_HASH, "github-mod.jar", 0)
+        .await
+        .unwrap();
+    bundle_dao::track_bundle_artifact(
+        db,
+        cluster_id,
+        GITHUB_OLD_HASH,
+        BUNDLE,
+        GITHUB_OLD_HASH,
+        GITHUB_MOD_ID,
+    )
+    .await
+    .unwrap();
+    bundle_dao::save_override(db, cluster_id, BUNDLE, GITHUB_MOD_ID, OverrideType::Disabled)
+        .await
+        .unwrap();
+
+    if user_runs_new_file {
+        let relative = format!("artifacts/own-github-mod-{case}.jar");
+        let path = oneclient_common::paths::data_dir().unwrap().join(&relative);
+        tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&path, &body).await.unwrap();
+        artifact_dao::insert_artifact(
+            db,
+            &sha1,
+            ContentType::Mod as i64,
+            &relative,
+            "github-mod-v2.jar",
+            Some(size as i64),
+        )
+        .await
+        .unwrap();
+        artifact_dao::link_cluster_artifact(db, cluster_id, &sha1, "github-mod-v2.jar")
+            .await
+            .unwrap();
+    }
+
+    let result = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.updates_applied.len(), 1, "{case}: {result:?}");
+
+    artifact_dao::get_cluster_artifact(db, cluster_id, &sha1)
+        .await
+        .unwrap()
+        .expect("the bundle's new file is linked")
+        .enabled
+        != 0
+}
+
+#[tokio::test]
+async fn a_bundle_update_keeps_the_copy_the_user_already_runs_on() {
+    assert!(update_switched_off_github_mod("own-copy", true).await);
+}
+
+#[tokio::test]
+async fn a_bundle_update_of_a_switched_off_mod_arrives_off() {
+    assert!(!update_switched_off_github_mod("no-copy", false).await);
+}

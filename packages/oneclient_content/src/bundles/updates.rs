@@ -723,6 +723,17 @@ pub async fn apply_bundle_updates_with(
         return Ok(result);
     }
 
+    let on_before: HashSet<String> = if has_downloads {
+        PackageStore::list_linked_artifacts(cluster_id, ctx)
+            .await?
+            .into_iter()
+            .filter(|artifact| artifact.enabled)
+            .map(|artifact| artifact.hash)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     let wants = match PackageStore::get_cluster(cluster_id, ctx).await {
         Ok(cluster) => crate::modpacks::imported_wants(&cluster).await,
         Err(_) => Vec::new(),
@@ -760,7 +771,7 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(hash) => reconcile_update(&update, &hash, &suppressing, ctx).await,
+            Ok(hash) => reconcile_update(&update, &hash, &suppressing, &on_before, ctx).await,
             Err(err) => Err(err),
         };
         match applied {
@@ -792,7 +803,7 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(hash) => reconcile_addition(&addition, &hash, &suppressing, ctx).await,
+            Ok(hash) => reconcile_addition(&addition, &hash, &suppressing, &on_before, ctx).await,
             Err(err) => Err(err),
         };
         match applied {
@@ -927,16 +938,21 @@ async fn queue_optional_offers(
     }
 }
 
+fn keeps_bundle_file_on(suppression: Option<OverrideType>, already_on: bool) -> bool {
+    already_on || !disable_was_deliberate(suppression)
+}
+
 #[tracing::instrument(level = "debug", skip_all, fields(cluster_id = update.cluster_id, bundle = %update.bundle_name, new_version = %update.new_version_id))]
 async fn reconcile_update(
     update: &BundlePackageUpdate,
     hash: &str,
     overrides: &[ClusterBundleOverrideRow],
+    on_before: &HashSet<String>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     let file_id = update.new_file.kind.package_id();
     let suppression = find_user_suppression(overrides, &file_id);
-    let enabled = !disable_was_deliberate(suppression);
+    let enabled = keeps_bundle_file_on(suppression, on_before.contains(hash));
     set_artifact_enabled_to(update.cluster_id, hash, enabled, ctx).await?;
 
     if hash != update.installed_hash {
@@ -953,11 +969,12 @@ async fn reconcile_addition(
     addition: &BundlePackageAddition,
     hash: &str,
     overrides: &[ClusterBundleOverrideRow],
+    on_before: &HashSet<String>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     let file_id = addition.new_file.kind.package_id();
     let suppression = find_user_suppression(overrides, &file_id);
-    let enabled = !disable_was_deliberate(suppression);
+    let enabled = keeps_bundle_file_on(suppression, on_before.contains(hash));
     set_artifact_enabled_to(addition.cluster_id, hash, enabled, ctx).await?;
 
     artifact_dao::set_seen_status(&ctx.db, addition.cluster_id, hash, SeenStatus::New).await?;
@@ -1682,6 +1699,14 @@ mod tests {
                 meta: None,
             },
         }
+    }
+
+    #[test]
+    fn a_bundle_update_keeps_a_file_the_user_already_runs_on() {
+        assert!(keeps_bundle_file_on(Some(OverrideType::Disabled), true));
+        assert!(keeps_bundle_file_on(Some(OverrideType::Removed), true));
+        assert!(!keeps_bundle_file_on(Some(OverrideType::Disabled), false));
+        assert!(keeps_bundle_file_on(None, false));
     }
 
     #[tokio::test]

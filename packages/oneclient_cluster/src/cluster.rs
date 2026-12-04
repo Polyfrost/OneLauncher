@@ -185,6 +185,10 @@ impl Cluster {
         content_type.is_global() && !self.uses_dedicated_dir()
     }
 
+    pub fn uses_shared_packs(&self) -> bool {
+        self.is_isolated() && paths::cluster_uses_shared_packs(&self.folder_name)
+    }
+
     pub fn modpack_icon_file(&self) -> Option<PathBuf> {
         self.linked_modpack_hash.as_ref()?;
         Some(self.dir().ok()?.join(MODPACK_ICON_FILE))

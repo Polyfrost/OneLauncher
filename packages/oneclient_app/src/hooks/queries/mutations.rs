@@ -310,6 +310,10 @@ pub enum ClusterAction {
     DeleteSharedGroup {
         name: String,
     },
+    SetSharedPacks {
+        cluster_id: ClusterId,
+        enabled: bool,
+    },
     VerifyFiles {
         cluster_id: ClusterId,
     },
@@ -617,6 +621,16 @@ impl MutationCapability for ClusterMutation {
             ClusterAction::DeleteSharedGroup { name } => state
                 .clusters
                 .delete_shared_group(name)
+                .await
+                .map_err(|err| oneclient_content::ContentError::InvalidData {
+                    reason: err.to_string(),
+                }),
+            ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled,
+            } => state
+                .clusters
+                .set_shared_packs(*cluster_id, *enabled)
                 .await
                 .map_err(|err| oneclient_content::ContentError::InvalidData {
                     reason: err.to_string(),

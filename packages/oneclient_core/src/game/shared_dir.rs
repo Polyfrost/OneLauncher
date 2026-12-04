@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::FileType;
+use std::mem;
 use std::path::{Path, PathBuf};
 
 use oneclient_db::dao::applied_migration as migration_dao;
@@ -18,7 +19,9 @@ use oneclient_content::bundles::{BundlesManager, hidden_bundle_hashes};
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::fabric_version;
 use oneclient_content::packages::local_manifest::JarModId;
-use oneclient_content::packages::store::manifest::{self, ManifestEntry, MaterializedManifest};
+use oneclient_content::packages::store::manifest::{
+    self, FileStamp, ManifestEntry, MaterializedManifest,
+};
 use oneclient_content::packages::store::{
     artifact_absolute_path, link_or_copy, materialize_file, remove_entry, sweep_staging_files,
 };
@@ -265,6 +268,12 @@ pub async fn materialize_content(
         services.events.notify(title).body(body).send();
     }
 
+    let shared_packs = if isolated {
+        shared_packs_wanted(services, cluster).await
+    } else {
+        None
+    };
+
     // Held from the database snapshot through the save so a package removed
     // mid-launch is not resurrected by our own write; the two calls above take
     // it themselves so it cannot be taken any earlier
@@ -371,6 +380,9 @@ pub async fn materialize_content(
     let mut entries = link_desired(game_dir, &rest, copy_mod_files, &mut failed_copies).await;
     mods_copied(&failed_copies)?;
     entries.extend(held_rest);
+    if let Some(shared_packs) = shared_packs {
+        link_shared_packs(cluster, game_dir, &entries, shared_packs).await;
+    }
     manifest::save(
         game_dir,
         manifest::MANIFEST_NAME,
@@ -439,6 +451,246 @@ async fn desired_global(
     }
 
     Ok(desired)
+}
+
+struct SharedPacks {
+    wanted: Vec<Desired>,
+    unrestored: HashSet<String>,
+    linked_paths: HashSet<String>,
+    linked_hashes: HashSet<String>,
+}
+
+async fn shared_packs_wanted(
+    services: &LauncherServices,
+    cluster: &Cluster,
+) -> Option<SharedPacks> {
+    if !cluster.uses_shared_packs() {
+        return Some(SharedPacks {
+            wanted: Vec::new(),
+            unrestored: HashSet::new(),
+            linked_paths: HashSet::new(),
+            linked_hashes: HashSet::new(),
+        });
+    }
+
+    let linked = match PackageStore::list_linked_artifacts(cluster.id, &services.content()).await {
+        Ok(linked) => linked,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot list the instance's packs; leaving the shared packs as they are");
+            return None;
+        }
+    };
+    let mut unrestored = Vec::new();
+    let mut damaged = Vec::new();
+    let wanted = match desired_global(services, cluster, &mut unrestored, &mut damaged).await {
+        Ok(desired) => desired,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot list the shared packs; leaving them as they are");
+            return None;
+        }
+    };
+
+    let own = linked.iter().filter(|link| link.content_type.is_global());
+    Some(SharedPacks {
+        wanted,
+        unrestored: unrestored.iter().map(Unrestored::relative_path).collect(),
+        linked_paths: own
+            .clone()
+            .map(|link| {
+                manifest::entry_path(link.content_type.folder_name(), &link.cluster_file_name)
+            })
+            .collect(),
+        linked_hashes: own.map(|link| polyio::normalize_hash(&link.hash)).collect(),
+    })
+}
+
+async fn link_shared_packs(
+    cluster: &Cluster,
+    game_dir: &Path,
+    own: &[ManifestEntry],
+    shared_packs: SharedPacks,
+) {
+    let SharedPacks {
+        wanted,
+        unrestored,
+        mut linked_paths,
+        mut linked_hashes,
+    } = shared_packs;
+    let placed: HashSet<String> = own.iter().map(|entry| entry.path.clone()).collect();
+    linked_paths.extend(placed.iter().cloned());
+    linked_hashes.extend(own.iter().map(|entry| polyio::normalize_hash(&entry.hash)));
+    let wanted: Vec<Desired> = wanted
+        .into_iter()
+        .filter(|item| !linked_hashes.contains(&polyio::normalize_hash(&item.hash)))
+        .collect();
+
+    let previous = manifest::load(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await;
+    let entries = place_shared_packs(
+        game_dir,
+        &wanted,
+        previous.as_ref(),
+        &linked_paths,
+        &placed,
+        &unrestored,
+    )
+    .await;
+    if entries.is_empty() {
+        manifest::clear(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await;
+    } else {
+        manifest::save(
+            game_dir,
+            manifest::SHARED_PACKS_MANIFEST_NAME,
+            &MaterializedManifest::new(cluster.id, entries),
+        )
+        .await;
+    }
+}
+
+async fn place_shared_packs(
+    game_dir: &Path,
+    wanted: &[Desired],
+    previous: Option<&MaterializedManifest>,
+    taken: &HashSet<String>,
+    placed: &HashSet<String>,
+    unrestored: &HashSet<String>,
+) -> Vec<ManifestEntry> {
+    let previous_entries = previous.into_iter().flat_map(|previous| &previous.entries);
+    let mut seen = taken.clone();
+    let mut entries = Vec::new();
+
+    for item in wanted {
+        let path = item.relative_path();
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+
+        let dest = game_dir.join(&path);
+        let ours = match previous_entries.clone().find(|entry| entry.path == path) {
+            Some(entry) => shared_copy_stamp(&dest, entry)
+                .await
+                .map(|stamp| (&entry.hash, stamp)),
+            None => None,
+        };
+        if ours.is_none() && polyio::symlink_metadata(&dest).await.is_ok() {
+            continue;
+        }
+
+        if let Some((hash, stamp)) = ours
+            && polyio::normalize_hash(hash) == polyio::normalize_hash(&item.hash)
+        {
+            entries.push(ManifestEntry {
+                path,
+                hash: item.hash.clone(),
+                stamp,
+            });
+            continue;
+        }
+
+        match materialize_file(&item.src, &dest, true).await {
+            Ok(()) => entries.push(ManifestEntry {
+                path,
+                hash: item.hash.clone(),
+                stamp: polyio::symlink_metadata(&dest)
+                    .await
+                    .ok()
+                    .and_then(|meta| FileStamp::of(&meta)),
+            }),
+            Err(err) => {
+                tracing::warn!(
+                    file = %item.file_name,
+                    error = %err,
+                    "failed to copy a shared pack into the instance"
+                );
+                if let Some((hash, stamp)) = ours {
+                    entries.push(ManifestEntry {
+                        path,
+                        hash: hash.clone(),
+                        stamp,
+                    });
+                }
+            }
+        }
+    }
+
+    for entry in previous_entries.clone() {
+        if unrestored.contains(&entry.path) && !seen.contains(&entry.path) {
+            let path = game_dir.join(&entry.path);
+            if let Some(stamp) = shared_copy_stamp(&path, entry).await {
+                entries.push(ManifestEntry {
+                    stamp,
+                    ..entry.clone()
+                });
+            }
+        }
+    }
+
+    let kept: HashSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    let stale: Vec<&ManifestEntry> = previous_entries
+        .filter(|entry| !kept.contains(entry.path.as_str()) && !placed.contains(&entry.path))
+        .collect();
+    for entry in stale {
+        if !unlink_shared_pack(game_dir, entry).await {
+            entries.push(entry.clone());
+        }
+    }
+
+    entries
+}
+
+async fn unlink_shared_pack(game_dir: &Path, entry: &ManifestEntry) -> bool {
+    let path = game_dir.join(&entry.path);
+    if shared_copy_stamp(&path, entry).await.is_none() {
+        return true;
+    }
+    if let Err(err) = remove_entry(&path).await {
+        tracing::warn!(file = %entry.path, error = %err, "failed to clear a shared pack copy");
+        return false;
+    }
+    true
+}
+
+async fn shared_copy_stamp(path: &Path, entry: &ManifestEntry) -> Option<Option<FileStamp>> {
+    let meta = polyio::symlink_metadata(path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = FileStamp::of(&meta);
+    if stamp.is_some() && stamp == entry.stamp {
+        return Some(stamp);
+    }
+    if entry
+        .stamp
+        .is_some_and(|recorded| recorded.size != meta.len())
+    {
+        return None;
+    }
+    polyio::sha1_file(path)
+        .await
+        .is_ok_and(|disk| polyio::normalize_hash(&disk) == polyio::normalize_hash(&entry.hash))
+        .then_some(stamp)
+}
+
+pub(crate) async fn unlink_shared_packs(game_dir: &Path) {
+    let Some(previous) = manifest::load(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await
+    else {
+        return;
+    };
+    let mut left = Vec::new();
+    for entry in &previous.entries {
+        if !unlink_shared_pack(game_dir, entry).await {
+            left.push(entry.clone());
+        }
+    }
+    if left.is_empty() {
+        manifest::clear(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await;
+    } else {
+        manifest::save(
+            game_dir,
+            manifest::SHARED_PACKS_MANIFEST_NAME,
+            &MaterializedManifest::new(previous.cluster_id, left),
+        )
+        .await;
+    }
 }
 
 fn without_global_entries(mut manifest: MaterializedManifest) -> MaterializedManifest {
@@ -1268,6 +1520,7 @@ async fn sync_mods_folder(
         .map(|(name, hash)| ManifestEntry {
             path: manifest::entry_path(ContentType::Mod.folder_name(), &format!("{name}.disabled")),
             hash,
+            stamp: None,
         })
         .collect();
     let gone: Vec<String> = removed
@@ -1325,6 +1578,7 @@ fn next_mods_manifest(
             .map(|(name, hash)| ManifestEntry {
                 path: manifest::entry_path(ContentType::Mod.folder_name(), &name),
                 hash,
+                stamp: None,
             })
             .collect(),
     );
@@ -2211,6 +2465,7 @@ async fn held_in_place(
         let entry = ManifestEntry {
             path,
             hash: item.hash.clone(),
+            stamp: None,
         };
         if in_cluster {
             mods.push(entry);
@@ -2259,6 +2514,7 @@ async fn link_desired(
             Ok(()) => entries.push(ManifestEntry {
                 path: item.relative_path(),
                 hash: item.hash.clone(),
+                stamp: None,
             }),
             Err(err) => {
                 tracing::warn!(
@@ -2550,10 +2806,25 @@ async fn import_manual_content_with(
     };
 
     // Not held across the import loop below, which is long and does not need it
-    let manifest = {
+    let (manifest, mut shared_packs) = {
         let _guard = manifest::lock().await;
-        manifest::load(game_dir, manifest::MANIFEST_NAME).await
+        (
+            manifest::load(game_dir, manifest::MANIFEST_NAME).await,
+            manifest::load(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await,
+        )
     };
+    if let Some(shared_packs) = shared_packs.as_mut() {
+        let mut unchanged = Vec::with_capacity(shared_packs.entries.len());
+        for entry in mem::take(&mut shared_packs.entries) {
+            if shared_copy_stamp(&game_dir.join(&entry.path), &entry)
+                .await
+                .is_some()
+            {
+                unchanged.push(entry);
+            }
+        }
+        shared_packs.entries = unchanged;
+    }
 
     // under the old layout mods sit in the game directory and are matched
     // against its manifest exactly like resource packs and shaders
@@ -2623,10 +2894,9 @@ async fn import_manual_content_with(
     for content_type in GLOBAL_TYPES {
         let dir = global_root.join(content_type.folder_name());
         let (known, linked_hashes) = if own_packs {
-            (
-                names_linked_here(&linked, content_type),
-                hashes_linked_here(&linked, content_type),
-            )
+            let mut names = names_linked_here(&linked, content_type);
+            names.extend(ours_in_folder(content_type, &[], shared_packs.as_ref()));
+            (names, hashes_linked_here(&linked, content_type))
         } else {
             match artifact_dao::list_global_artifacts(&services.db, content_type as i64, &sharing)
                 .await
@@ -2672,11 +2942,16 @@ pub(super) async fn managed_pack_names(
             .await
             .ok()?;
         let game_dir = cluster.game_dir().ok()?;
-        let manifest = {
+        let (manifest, shared_packs) = {
             let _guard = manifest::lock().await;
-            manifest::load(&game_dir, manifest::MANIFEST_NAME).await
+            (
+                manifest::load(&game_dir, manifest::MANIFEST_NAME).await,
+                manifest::load(&game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await,
+            )
         };
-        return Some(ours_in_folder(content_type, &linked, manifest.as_ref()));
+        let mut names = ours_in_folder(content_type, &linked, manifest.as_ref());
+        names.extend(ours_in_folder(content_type, &[], shared_packs.as_ref()));
+        return Some(names);
     }
 
     let sharing = oneclient_content::packages::store::sharing_cluster_ids(
@@ -3588,9 +3863,214 @@ mod tests {
                 .map(|p| ManifestEntry {
                     path: (*p).to_string(),
                     hash: "hash".into(),
+                    stamp: None,
                 })
                 .collect(),
         )
+    }
+
+    #[tokio::test]
+    async fn shared_copy_stamp_skips_hashing_an_unchanged_copy() {
+        use super::*;
+
+        let root = polyio::testing::ScratchDir::new("shared_packs_stamp");
+        let file = root.join("pack.zip");
+        polyio::write(&file, b"pack".as_slice()).await.unwrap();
+        let stamp = FileStamp::of(&polyio::symlink_metadata(&file).await.unwrap());
+        let entry = |hash: &str, stamp| ManifestEntry {
+            path: "resourcepacks/pack.zip".into(),
+            hash: hash.into(),
+            stamp,
+        };
+
+        assert_eq!(
+            shared_copy_stamp(&file, &entry("not-the-hash", stamp)).await,
+            Some(stamp),
+            "a matching stamp is trusted without reading the file"
+        );
+
+        let real = polyio::sha1_file(&file).await.unwrap();
+        assert_eq!(
+            shared_copy_stamp(&file, &entry(&real, None)).await,
+            Some(stamp),
+            "an entry from an older manifest falls back to the hash"
+        );
+
+        let grown = stamp.map(|s| FileStamp {
+            size: s.size + 1,
+            ..s
+        });
+        assert_eq!(
+            shared_copy_stamp(&file, &entry(&real, grown)).await,
+            None,
+            "a size change means the file was replaced"
+        );
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[tokio::test]
+    async fn shared_packs_never_take_over_the_instance_files() {
+        use super::*;
+
+        let root = polyio::testing::ScratchDir::new("shared_packs_link");
+        let cache = root.join("cache");
+        let game_dir = root.join("game");
+        let packs = game_dir.join("resourcepacks");
+        polyio::create_dir_all(&packs).await.unwrap();
+        polyio::create_dir_all(&cache).await.unwrap();
+
+        let mut wanted = Vec::new();
+        for name in ["shared.zip", "clash.zip", "own.zip"] {
+            let src = cache.join(name);
+            polyio::write(&src, name.as_bytes()).await.unwrap();
+            wanted.push(Desired {
+                content_type: ContentType::ResourcePack,
+                file_name: name.into(),
+                hash: polyio::sha1_file(&src).await.unwrap(),
+                src,
+            });
+        }
+        polyio::write(packs.join("clash.zip"), b"mine".as_slice())
+            .await
+            .unwrap();
+        let own_paths = HashSet::from(["resourcepacks/own.zip".to_owned()]);
+
+        let none = HashSet::new();
+        let entries =
+            place_shared_packs(&game_dir, &wanted, None, &own_paths, &own_paths, &none).await;
+        let placed: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(placed, ["resourcepacks/shared.zip"]);
+        assert_eq!(
+            polyio::read(packs.join("shared.zip")).await.unwrap(),
+            b"shared.zip"
+        );
+        assert!(
+            !polyio::symlink_metadata(packs.join("shared.zip"))
+                .await
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "an edit in the instance never reaches the cache"
+        );
+        assert_eq!(
+            polyio::read(packs.join("clash.zip")).await.unwrap(),
+            b"mine"
+        );
+        assert!(!packs.join("own.zip").exists());
+
+        let previous = MaterializedManifest::new(1, entries);
+        let again = place_shared_packs(
+            &game_dir,
+            &wanted,
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &none,
+        )
+        .await;
+        assert_eq!(again.len(), 1, "its own copy is kept in place");
+
+        let unrestored = HashSet::from(["resourcepacks/shared.zip".to_owned()]);
+        let held = place_shared_packs(
+            &game_dir,
+            &[],
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &unrestored,
+        )
+        .await;
+        assert_eq!(held.len(), 1, "a pack the cache cannot restore stays");
+        assert!(packs.join("shared.zip").exists());
+
+        let disabled_twin = place_shared_packs(
+            &game_dir,
+            &[],
+            Some(&previous),
+            &HashSet::from(["resourcepacks/shared.zip".to_owned()]),
+            &none,
+            &none,
+        )
+        .await;
+        assert!(disabled_twin.is_empty());
+        assert!(
+            !packs.join("shared.zip").exists(),
+            "an unplaced instance pack of the same name does not keep the stale copy"
+        );
+        let entries =
+            place_shared_packs(&game_dir, &wanted, None, &own_paths, &own_paths, &none).await;
+        let previous = MaterializedManifest::new(1, entries);
+
+        let gone = place_shared_packs(
+            &game_dir,
+            &[],
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &none,
+        )
+        .await;
+        assert!(gone.is_empty());
+        assert!(
+            polyio::symlink_metadata(packs.join("shared.zip"))
+                .await
+                .is_err()
+        );
+
+        polyio::write(packs.join("shared.zip"), b"replaced".as_slice())
+            .await
+            .unwrap();
+        let kept = place_shared_packs(
+            &game_dir,
+            &wanted,
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &none,
+        )
+        .await;
+        assert!(kept.is_empty());
+        place_shared_packs(
+            &game_dir,
+            &[],
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &none,
+        )
+        .await;
+        assert_eq!(
+            polyio::read(packs.join("shared.zip")).await.unwrap(),
+            b"replaced",
+            "a file the user put in place of the link is theirs"
+        );
+
+        let elsewhere = root.join("elsewhere.zip");
+        polyio::write(&elsewhere, b"elsewhere".as_slice())
+            .await
+            .unwrap();
+        polyio::remove_file(packs.join("shared.zip")).await.unwrap();
+        polyio::symlink_file(&elsewhere, packs.join("shared.zip"))
+            .await
+            .unwrap();
+        place_shared_packs(
+            &game_dir,
+            &[],
+            Some(&previous),
+            &own_paths,
+            &own_paths,
+            &none,
+        )
+        .await;
+        assert!(
+            polyio::symlink_metadata(packs.join("shared.zip"))
+                .await
+                .is_ok(),
+            "a link the user made is theirs"
+        );
+
+        std::fs::remove_dir_all(root.path()).ok();
     }
 
     /// A shaderpack's settings sidecar has to survive a launch/exit cycle and
@@ -3959,6 +4439,7 @@ mod tests {
                 .map(|name| ManifestEntry {
                     path: manifest::entry_path(ContentType::Mod.folder_name(), name),
                     hash: format!("hash-{name}"),
+                    stamp: None,
                 })
                 .collect(),
         )

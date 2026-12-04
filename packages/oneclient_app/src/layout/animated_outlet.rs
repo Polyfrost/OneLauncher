@@ -209,7 +209,7 @@ impl Component for AnimatedAppOutlet {
                     }
                     return;
                 }
-                None => {}
+                Some(AppShortcut::Navbar(_)) | None => {}
             }
 
             if e.key != Key::Named(NamedKey::Escape) || key_claims.any() {

@@ -18,6 +18,8 @@ pub enum AppShortcut {
     StopInstance,
     /// Ctrl/Cmd+I
     EditInstance,
+    /// Ctrl/Cmd+1 to 4, the navbar's pages from the left
+    Navbar(u8),
 }
 
 /// The typed character decides, and the physical key stands in when that character is not plain ASCII.
@@ -31,6 +33,16 @@ pub fn app_shortcut(
         modifiers & (Modifiers::CONTROL | Modifiers::META | Modifiers::ALT | Modifiers::SHIFT);
     if held != primary {
         return None;
+    }
+    let digit = match code {
+        Code::Digit1 => Some(1),
+        Code::Digit2 => Some(2),
+        Code::Digit3 => Some(3),
+        Code::Digit4 => Some(4),
+        _ => None,
+    };
+    if let Some(n) = digit {
+        return Some(AppShortcut::Navbar(n));
     }
     let typed = match key {
         Key::Character(c) => {
@@ -130,5 +142,14 @@ mod tests {
         );
         assert_eq!(mac(enter.clone(), Code::Enter, Modifiers::empty()), None);
         assert_eq!(mac(enter, Code::Enter, CMD | Modifiers::SHIFT), None);
+    }
+
+    #[test]
+    fn the_number_keys_pick_a_navbar_page_on_any_layout() {
+        assert_eq!(mac(ch("1"), Code::Digit1, CMD), Some(AppShortcut::Navbar(1)));
+        assert_eq!(pc(ch("&"), Code::Digit1, CTRL), Some(AppShortcut::Navbar(1)));
+        assert_eq!(pc(ch("4"), Code::Digit4, CTRL), Some(AppShortcut::Navbar(4)));
+        assert_eq!(pc(ch("5"), Code::Digit5, CTRL), None);
+        assert_eq!(pc(ch("1"), Code::Digit1, Modifiers::empty()), None);
     }
 }

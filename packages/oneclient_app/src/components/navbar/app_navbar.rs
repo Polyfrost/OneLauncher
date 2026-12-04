@@ -11,9 +11,10 @@ use crate::{
     hooks::{
         settled_or_loading, try_default_account, use_active_cluster_id, use_browser_type,
         use_chat_allowed, use_chat_unread, use_clusters, use_current_account, use_dispatch,
-        use_notifications_snapshot,
+        use_notifications_snapshot, use_overlay_claims,
     },
     i18n::t,
+    keyboard_shortcuts::{AppShortcut, app_shortcut},
     theme,
     utils::default_cluster,
 };
@@ -145,9 +146,38 @@ fn navbar_center(is_small: bool) -> impl IntoElement {
     let on_versions = route == Route::Clusters {}
         || (matches!(route, Route::Home {}) && stack.is_some_and(|s| *s.on_versions.read()));
     let browse_target = browse_target();
+    let at_home = matches!(route, Route::Home {});
+    let wardrobe_active = route == Route::Wardrobe {};
+    let browse_active = matches!(
+        route,
+        Route::Browser {
+            pick_cluster: true,
+            ..
+        }
+    );
+    let claims = use_overlay_claims();
+    let keyed_browse = browse_target.clone();
+    let on_key = move |e: Event<KeyboardEventData>| {
+        let Some(AppShortcut::Navbar(n)) =
+            app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta())
+        else {
+            return;
+        };
+        if claims.any() {
+            return;
+        }
+        let (target, active) = match n {
+            1 => (NavTarget::Home, false),
+            2 => (NavTarget::Versions, false),
+            3 => (NavTarget::Route(keyed_browse.clone()), browse_active),
+            _ => (NavTarget::Route(Route::Wardrobe {}), wardrobe_active),
+        };
+        go_to(&target, active, stack, at_home);
+    };
 
     rect()
         .horizontal()
+        .on_global_key_down(on_key)
         .width(Size::flex(1.0))
         .main_align(if is_small {
             Alignment::Start
@@ -169,19 +199,13 @@ fn navbar_center(is_small: bool) -> impl IntoElement {
             over_art,
         })
         .child(NavLink {
-            active: matches!(
-                route,
-                Route::Browser {
-                    pick_cluster: true,
-                    ..
-                }
-            ),
+            active: browse_active,
             target: NavTarget::Route(browse_target),
             nav_label: t("oneclient.components.navbar.browse"),
             over_art,
         })
         .child(NavLink {
-            active: route == Route::Wardrobe {},
+            active: wardrobe_active,
             target: NavTarget::Route(Route::Wardrobe {}),
             nav_label: t("oneclient.components.navbar.wardrobe"),
             over_art,
@@ -201,6 +225,34 @@ fn browse_target() -> Route {
             pick_cluster: true,
         },
         None => Route::Clusters {},
+    }
+}
+
+fn go_to(target: &NavTarget, active: bool, stack: Option<HomeStack>, at_home: bool) {
+    match target {
+        NavTarget::Route(_) if active => {}
+        NavTarget::Route(route) => {
+            let _ = RouterContext::get().push(route.clone());
+        }
+        NavTarget::Home => {
+            if let Some(stack) = stack {
+                stack.set_open(false);
+            }
+            if !at_home {
+                let _ = RouterContext::get().push(Route::Home {});
+            }
+        }
+        NavTarget::Versions => match stack {
+            Some(stack) => {
+                stack.set_open(true);
+                if !at_home {
+                    let _ = RouterContext::get().push(Route::Home {});
+                }
+            }
+            None => {
+                let _ = RouterContext::get().push(Route::Clusters {});
+            }
+        },
     }
 }
 
@@ -268,31 +320,7 @@ impl Component for NavLink {
             .a11y_role(AccessibilityRole::Button)
             .on_press(move |e: Event<PressEventData>| {
                 e.prevent_default();
-                match &target {
-                    NavTarget::Route(_) if active => {}
-                    NavTarget::Route(route) => {
-                        let _ = RouterContext::get().push(route.clone());
-                    }
-                    NavTarget::Home => {
-                        if let Some(stack) = stack {
-                            stack.set_open(false);
-                        }
-                        if !at_home {
-                            let _ = RouterContext::get().push(Route::Home {});
-                        }
-                    }
-                    NavTarget::Versions => match stack {
-                        Some(stack) => {
-                            stack.set_open(true);
-                            if !at_home {
-                                let _ = RouterContext::get().push(Route::Home {});
-                            }
-                        }
-                        None => {
-                            let _ = RouterContext::get().push(Route::Clusters {});
-                        }
-                    },
-                }
+                go_to(&target, active, stack, at_home);
             })
             .on_pointer_over(move |_| hovering.set(true))
             .on_pointer_out(move |_| hovering.set(false))

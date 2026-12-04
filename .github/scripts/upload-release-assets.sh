@@ -34,6 +34,9 @@ deb_matches=("$OUT_DIR"/*.deb)
 if [ -e "${deb_matches[0]:-}" ]; then
   deb_unique="OneClient_${VERSION}_${OS_KEY}_${ARCH}.deb"
   cp "${deb_matches[0]}" "$OUT_DIR/$deb_unique"
+  if [ -e "${deb_matches[0]}.sig" ]; then
+    cp "${deb_matches[0]}.sig" "$OUT_DIR/$deb_unique.sig"
+  fi
 fi
 
 # Same treatment for the .rpm (cargo-generate-rpm names it
@@ -47,7 +50,7 @@ fi
 
 # Upload human-facing installers (dmg/renamed deb/renamed rpm/AppImage/signed exe) +
 # the renamed updater bundle and its .sig. Skip the un-renamed updater bundle to avoid clashes.
-for f in "$OUT_DIR"/*.dmg ${deb_unique:+"$OUT_DIR/$deb_unique"} ${rpm_unique:+"$OUT_DIR/$rpm_unique"} "$OUT_DIR"/*.AppImage "$OUT_DIR"/*-setup.exe "$OUT_DIR/$unique" "$OUT_DIR/$unique.sig"; do
+for f in "$OUT_DIR"/*.dmg ${deb_unique:+"$OUT_DIR/$deb_unique" "$OUT_DIR/$deb_unique.sig"} ${rpm_unique:+"$OUT_DIR/$rpm_unique"} "$OUT_DIR"/*.AppImage "$OUT_DIR"/*-setup.exe "$OUT_DIR/$unique" "$OUT_DIR/$unique.sig"; do
   [ -e "$f" ] || continue
   gh release upload "$TAG" "$f" --clobber
 done

@@ -4,7 +4,6 @@ use std::sync::Arc;
 use freya::query::{Query, QueryCapability, QueryStateData, UseQuery, use_query};
 use oneclient_common::domain::GameLoader;
 use oneclient_core::{GameVersionKind, LauncherError, VersionArts, VersionMetadata};
-use oneclient_db::models::ClusterId;
 
 use crate::launcher::off_ui;
 
@@ -131,52 +130,6 @@ pub fn use_loader_versions(
 }
 
 pub fn loader_versions(query: &UseQuery<LoaderVersionsQuery>) -> Arc<[String]> {
-    super::state::settled_or_loading(query).unwrap_or_else(|| Arc::from([]))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ClusterLoaderVersionsQuery;
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ClusterLoaderVersionsKeys {
-    pub cluster_id: ClusterId,
-    pub mc_version: String,
-    pub loader: GameLoader,
-}
-
-impl QueryCapability for ClusterLoaderVersionsQuery {
-    type Ok = Arc<[String]>;
-    type Err = LauncherError;
-    type Keys = ClusterLoaderVersionsKeys;
-
-    async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
-        let state = crate::launcher::state()?;
-        let cluster_id = keys.cluster_id;
-        Ok(off_ui(async move {
-            let cluster = state.clusters.get(cluster_id).await?;
-            oneclient_core::clusters::selectable_loader_versions(&state, &cluster).await
-        })
-        .await?
-        .into())
-    }
-}
-
-pub fn use_cluster_loader_versions(
-    cluster_id: ClusterId,
-    mc_version: String,
-    loader: GameLoader,
-) -> UseQuery<ClusterLoaderVersionsQuery> {
-    use_query(Query::new(
-        ClusterLoaderVersionsKeys {
-            cluster_id,
-            mc_version,
-            loader,
-        },
-        ClusterLoaderVersionsQuery,
-    ))
-}
-
-pub fn cluster_loader_versions(query: &UseQuery<ClusterLoaderVersionsQuery>) -> Arc<[String]> {
     super::state::settled_or_loading(query).unwrap_or_else(|| Arc::from([]))
 }
 

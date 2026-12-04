@@ -147,29 +147,17 @@ async fn cleared_profile_fields_inherit_from_global() {
     assert_eq!(resolved.force_fullscreen, Some(false));
 }
 
+const NEWEST_LOADER: &str = "0.16.14";
+const OLDER_LOADER: &str = "0.16.10";
+
 async fn loader_cluster(
     state: &oneclient_core::LauncherState,
     kind: oneclient_core::clusters::ClusterKind,
-) -> Option<(oneclient_core::clusters::Cluster, String, String)> {
-    let versions = {
-        let mut metadata = state.metadata.lock().await;
-        oneclient_core::get_loader_versions(
-            &mut metadata,
-            &state.services.mc(),
-            "1.21.1",
-            GameLoader::Fabric,
-        )
-        .await
-        .ok()?
-    };
-    let [newest, older, ..] = versions.as_slice() else {
-        return None;
-    };
+) -> oneclient_core::clusters::Cluster {
     let global = state.settings.read().global_game_settings.clone();
     let mut options = CreateClusterOptions::new("Pinned", "1.21.1", GameLoader::Fabric).kind(kind);
-    options.mc_loader_version = Some(newest.clone());
-    let cluster = state.clusters.create(&global, options).await.unwrap();
-    Some((cluster, newest.clone(), older.clone()))
+    options.mc_loader_version = Some(NEWEST_LOADER.to_string());
+    state.clusters.create(&global, options).await.unwrap()
 }
 
 #[tokio::test]
@@ -181,17 +169,13 @@ async fn picked_loader_version_survives_launch_auto_update() {
     };
 
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    let Some((cluster, newest, older)) = loader_cluster(&state, ClusterKind::OneClient).await
-    else {
-        eprintln!("skipping: Fabric loader metadata is unreachable");
-        return;
-    };
+    let cluster = loader_cluster(&state, ClusterKind::OneClient).await;
     assert_eq!(
         loader_update_policy(&state, &cluster).await.unwrap(),
         PackageUpdateMode::Automatic
     );
 
-    let cluster = set_loader_version(&state, cluster.id, older.clone())
+    let cluster = set_loader_version(&state, cluster.id, OLDER_LOADER.to_string())
         .await
         .unwrap();
     assert_eq!(
@@ -205,14 +189,14 @@ async fn picked_loader_version_survives_launch_auto_update() {
             .is_none()
     );
     let reloaded = state.clusters.get(cluster.id).await.unwrap();
-    assert_eq!(reloaded.mc_loader_version.as_deref(), Some(older.as_str()));
+    assert_eq!(reloaded.mc_loader_version.as_deref(), Some(OLDER_LOADER));
 
-    let cluster = set_loader_version(&state, cluster.id, newest)
+    let cluster = set_loader_version(&state, cluster.id, NEWEST_LOADER.to_string())
         .await
         .unwrap();
     assert_eq!(
         loader_update_policy(&state, &cluster).await.unwrap(),
-        PackageUpdateMode::Automatic
+        PackageUpdateMode::Skip
     );
 
     set_loader_update_policy(&state, cluster.id, PackageUpdateMode::Prompt)
@@ -232,12 +216,11 @@ async fn picking_a_loader_keeps_a_custom_cluster_update_choice() {
     };
 
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    let Some((cluster, newest, older)) = loader_cluster(&state, ClusterKind::Modded).await else {
-        eprintln!("skipping: Fabric loader metadata is unreachable");
-        return;
-    };
+    let cluster = loader_cluster(&state, ClusterKind::Modded).await;
 
-    let cluster = set_loader_version(&state, cluster.id, older).await.unwrap();
+    let cluster = set_loader_version(&state, cluster.id, OLDER_LOADER.to_string())
+        .await
+        .unwrap();
     assert_eq!(
         loader_update_policy(&state, &cluster).await.unwrap(),
         PackageUpdateMode::Prompt
@@ -246,7 +229,7 @@ async fn picking_a_loader_keeps_a_custom_cluster_update_choice() {
     set_loader_update_policy(&state, cluster.id, PackageUpdateMode::Skip)
         .await
         .unwrap();
-    let cluster = set_loader_version(&state, cluster.id, newest)
+    let cluster = set_loader_version(&state, cluster.id, NEWEST_LOADER.to_string())
         .await
         .unwrap();
     assert_eq!(

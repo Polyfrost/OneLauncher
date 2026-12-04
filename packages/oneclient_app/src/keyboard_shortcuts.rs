@@ -164,9 +164,36 @@ fn find_shortcut(
     })
 }
 
-/// The keybind to show for `shortcut`.
-pub fn keybind_hint(shortcut: AppShortcut) -> Option<String> {
+/// `shortcut`'s keybind as shown to the user.
+pub fn keybind_text(shortcut: AppShortcut) -> Option<String> {
     default_keybind(shortcut, primary()).map(|keybind| keybind_label(&keybind))
+}
+
+/// The keybind to show for `shortcut` on buttons and tooltips.
+pub fn keybind_hint(shortcut: AppShortcut) -> Option<String> {
+    keybind_text(shortcut)
+}
+
+/// Shortcuts held to fixed keys, listed under Keybinds in settings by group.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FixedKeys {
+    Navbar,
+    InstanceTabs,
+    CycleTabs,
+}
+
+impl FixedKeys {
+    pub const ALL: [Self; 3] = [Self::Navbar, Self::InstanceTabs, Self::CycleTabs];
+
+    pub fn label(self) -> String {
+        let primary = primary();
+        let keybind = match self {
+            Self::Navbar => with_modifiers("1\u{2013}4", primary),
+            Self::InstanceTabs => with_modifiers("1\u{2013}9", primary | Modifiers::ALT),
+            Self::CycleTabs => with_modifiers("Tab", Modifiers::CONTROL),
+        };
+        keybind_label(&keybind)
+    }
 }
 
 /// The keybind as shown to the user, such as "⌘[" on macOS and "Ctrl+[" elsewhere.

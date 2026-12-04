@@ -591,7 +591,11 @@ async fn start(
     let header = format!(
         "OneClient {} ({})\nOS: {} {}\nGame Version: {}\nGame Loader: {loader}\nJava: {} ({java_name})\nPWD: {}\nCommand: {}\n\n",
         env!("CARGO_PKG_VERSION"),
-        if cfg!(debug_assertions) { "debug" } else { "release" },
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
         sysinfo::System::kernel_long_version(),
         std::env::consts::ARCH,
         cluster.mc_version,

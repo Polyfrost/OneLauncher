@@ -261,22 +261,17 @@ pub async fn fetch_package_meta(
         Err(err) => return Err(err),
     };
 
-    let unreturned: Vec<String> = stale
-        .iter()
-        .filter(|id| !details.iter().any(|detail| &detail.id == *id))
-        .cloned()
-        .collect();
-    if let Err(err) = meta_dao::touch_package_metadata(&ctx.db, provider_repr, &unreturned).await {
-        tracing::warn!(error = %err, "failed to mark unreturned package metadata as checked");
-    }
-
     for detail in details {
+        let author = match (detail.author.is_empty(), out.get(&detail.id)) {
+            (true, Some(cached)) => cached.author.clone(),
+            _ => detail.author,
+        };
         let meta = CachedPackageMeta {
             provider,
             project_id: detail.id,
             name: detail.name,
             summary: detail.summary,
-            author: detail.author,
+            author,
             icon_url: detail.icon_url,
         };
         meta_dao::upsert_package_metadata(

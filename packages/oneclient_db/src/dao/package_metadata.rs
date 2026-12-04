@@ -54,29 +54,6 @@ pub async fn list_stale_package_metadata(
     builder.build_query_scalar().fetch_all(pool).await
 }
 
-pub async fn touch_package_metadata(
-    pool: &SqlitePool,
-    provider: i64,
-    project_ids: &[String],
-) -> Result<u64, sqlx::Error> {
-    if project_ids.is_empty() {
-        return Ok(0);
-    }
-
-    let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new(
-        "UPDATE package_metadata SET updated_at = datetime('now') WHERE provider = ",
-    );
-    builder.push_bind(provider);
-    builder.push(" AND project_id IN (");
-    let mut separated = builder.separated(", ");
-    for id in project_ids {
-        separated.push_bind(id);
-    }
-    separated.push_unseparated(")");
-
-    Ok(builder.build().execute(pool).await?.rows_affected())
-}
-
 pub async fn upsert_package_metadata(
     pool: &SqlitePool,
     provider: i64,
@@ -137,7 +114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_rows_past_the_age_are_stale_and_touching_freshens_them() {
+    async fn only_rows_past_the_age_are_stale_and_upserting_freshens_them() {
         let pool = pool().await;
         for id in ["old", "new"] {
             upsert_package_metadata(&pool, 0, id, id, "", "a", None)
@@ -160,7 +137,9 @@ mod tests {
                 .is_empty()
         );
 
-        assert_eq!(touch_package_metadata(&pool, 0, &ids).await.unwrap(), 2);
+        upsert_package_metadata(&pool, 0, "old", "old", "", "a", None)
+            .await
+            .unwrap();
         assert!(
             list_stale_package_metadata(&pool, 0, &ids, 7)
                 .await

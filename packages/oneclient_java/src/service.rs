@@ -49,8 +49,6 @@ pub struct JavaService {
     store: Arc<dyn JavaStore>,
     net: RequestClient,
     events: EventBus,
-    /// Vendors and majors with no fixed build to download, so a pinned launch
-    /// asks each vendor once per session
     no_fixed_package: Mutex<BTreeSet<(String, u32, String)>>,
 }
 
@@ -287,8 +285,6 @@ impl JavaService {
         self.prompt_and_install(major, native_ok, progress).await
     }
 
-    /// A pin is the user's choice of build, so it is only swapped for a fixed
-    /// build of the same vendor, arch and kind, installed or downloaded
     #[tracing::instrument(level = "debug", skip(self, runtime, progress), fields(path = %runtime.absolute_path))]
     pub async fn replace_below_floor(
         &self,
@@ -768,8 +764,6 @@ impl JavaService {
     }
 }
 
-/// Same vendor, major, arch and kind, so the swap never changes what the user
-/// picked beyond the patch version
 fn fixed_replacement_for(pin: &JavaRuntime, candidate: &JavaRuntime) -> bool {
     candidate.major == pin.major
         && candidate.vendor == pin.vendor
@@ -778,8 +772,6 @@ fn fixed_replacement_for(pin: &JavaRuntime, candidate: &JavaRuntime) -> bool {
         && !below_patch_floor(&candidate.version)
 }
 
-/// Some vendors list only the major, which says nothing about the patch, and
-/// downloading to find out would repeat on every launch
 fn package_above_patch_floor(version: &[u32]) -> bool {
     version.len() > 1 && !numbers_below_patch_floor(version)
 }

@@ -185,6 +185,7 @@ impl PackageProvider for CurseForgeProvider {
         let mut url = Url::parse(&api_url(&format!("/mods/{project_id}/files")))?;
         {
             let mut params = url.query_pairs_mut();
+            params.append_pair("pageSize", &limit.min(MAX_PAGE_SIZE).to_string());
             if let Some(v) = game_version {
                 params.append_pair("gameVersion", v);
             }
@@ -192,29 +193,22 @@ impl PackageProvider for CurseForgeProvider {
                 params.append_pair("modLoaderType", &t.to_string());
             }
         }
-        // CurseForge pages file lists on the server. Fetch in bounded chunks so
-        // both history pages and a wider latest-data-pack lookup reach older files.
-        let mut items = Vec::new();
-        let mut total = 0;
-        let mut index = offset;
-        while items.len() < limit {
-            let size = limit.saturating_sub(items.len()).min(50);
+        let (files, total) = read_files(offset, limit, |index| {
             let mut page_url = url.clone();
-            page_url.query_pairs_mut()
-                .append_pair("index", &index.to_string())
-                .append_pair("pageSize", &size.to_string());
-            let response: CfPaged<Vec<CfFile>> =
-                fetch_json(&ctx.net, Method::GET, page_url.as_str(), None).await?;
-            total = response.pagination.total_count;
-            let received = response.data.len();
-            items.extend(response.data.into_iter().map(VersionSummary::from));
-            let Some(next) = next_file_page(index, received, total) else {
-                break;
-            };
-            index = next;
-        }
+            page_url
+                .query_pairs_mut()
+                .append_pair("index", &index.to_string());
+            fetch_json::<CfPaged<Vec<CfFile>>>(&ctx.net, Method::GET, page_url, None)
+        })
+        .await?;
+        let items = files.into_iter().map(VersionSummary::from).collect();
 
-        Ok(Page { offset, limit, total, items })
+        Ok(Page {
+            offset,
+            limit,
+            total,
+            items,
+        })
     }
 
     #[tracing::instrument(level = "debug", skip(self, ctx))]
@@ -438,14 +432,6 @@ fn pick_file_index(
 #[derive(Deserialize)]
 struct CfData<T> {
     data: T,
-}
-
-fn next_file_page(index: usize, received: usize, total: usize) -> Option<usize> {
-    if received == 0 {
-        return None;
-    }
-    let next = index.saturating_add(received);
-    (next < total && next < usize::MAX).then_some(next)
 }
 
 #[derive(Deserialize)]
@@ -912,17 +898,100 @@ fn cf_loader_type(loader: GameLoader) -> Option<u8> {
     }
 }
 
+const MAX_PAGE_SIZE: usize = 50;
+const MAX_RESULT_WINDOW: usize = 10_000;
+
+async fn read_files<T, E, F>(
+    offset: usize,
+    limit: usize,
+    mut fetch: impl FnMut(usize) -> F,
+) -> Result<(Vec<T>, usize), E>
+where
+    F: Future<Output = Result<CfPaged<Vec<T>>, E>>,
+{
+    let page_size = limit.min(MAX_PAGE_SIZE);
+    let mut files: Vec<T> = Vec::new();
+    let mut index = offset;
+    let total = loop {
+        let page = fetch(index).await?;
+        let total = page.pagination.total_count.min(MAX_RESULT_WINDOW);
+        let received = page.data.len();
+        index += received;
+        files.extend(page.data);
+        if received == 0
+            || index >= total
+            || files.len() >= limit
+            || index + page_size > MAX_RESULT_WINDOW
+        {
+            break total;
+        }
+    };
+    files.truncate(limit);
+    Ok((files, total))
+}
+
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn file_pages_advance_until_the_reported_end() {
-        assert_eq!(super::next_file_page(0, 50, 125), Some(50));
-        assert_eq!(super::next_file_page(50, 50, 125), Some(100));
-        assert_eq!(super::next_file_page(100, 25, 125), None);
-        assert_eq!(super::next_file_page(50, 0, 125), None);
-    }
 
     use super::*;
+
+    async fn read(
+        offset: usize,
+        limit: usize,
+        total_count: usize,
+        fails_at: Option<usize>,
+    ) -> (Result<(Vec<usize>, usize), String>, Vec<usize>) {
+        let page_size = limit.min(MAX_PAGE_SIZE);
+        let mut requested = Vec::new();
+        let result = read_files(offset, limit, |index| {
+            requested.push(index);
+            std::future::ready(if fails_at == Some(index) {
+                Err("timed out".to_string())
+            } else {
+                Ok(CfPaged {
+                    data: (index..total_count.min(index + page_size)).collect(),
+                    pagination: CfPagination {
+                        index,
+                        page_size,
+                        total_count,
+                    },
+                })
+            })
+        })
+        .await;
+        (result, requested)
+    }
+
+    #[tokio::test]
+    async fn file_lists_read_the_pages_the_caller_asked_for() {
+        let (all, requested) = read(0, usize::MAX, 120, None).await;
+        assert_eq!(all, Ok(((0..120).collect(), 120)));
+        assert_eq!(requested, [0, 50, 100]);
+
+        let (page, requested) = read(60, 20, 120, None).await;
+        assert_eq!(page, Ok(((60..80).collect(), 120)));
+        assert_eq!(requested, [60]);
+
+        let (window, requested) = read(0, 75, 120, None).await;
+        assert_eq!(window, Ok(((0..75).collect(), 120)));
+        assert_eq!(requested, [0, 50]);
+
+        let (empty, _) = read(0, 20, 0, None).await;
+        assert_eq!(empty, Ok((Vec::new(), 0)));
+
+        let (capped, requested) = read(0, usize::MAX, 20_000, None).await;
+        assert_eq!(capped, Ok(((0..10_000).collect(), 10_000)));
+        assert_eq!(requested.last(), Some(&9_950));
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_fails_the_whole_list() {
+        let (later, _) = read(0, usize::MAX, 120, Some(100)).await;
+        assert!(later.is_err());
+
+        let (failed, _) = read(0, usize::MAX, 120, Some(0)).await;
+        assert!(failed.is_err());
+    }
 
     #[test]
     fn a_fingerprint_match_needs_the_sha1_to_agree() {

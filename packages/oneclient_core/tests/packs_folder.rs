@@ -13,6 +13,14 @@ use tokio::sync::Mutex;
 
 static SHARED_DIR: Mutex<()> = Mutex::const_new(());
 
+async fn cached_file(state: &oneclient_core::LauncherState, hash: &str) -> std::path::PathBuf {
+    let row = oneclient_db::dao::artifact::get_artifact_by_hash(&state.services.db, hash)
+        .await
+        .unwrap()
+        .unwrap();
+    oneclient_content::packages::store::artifact_absolute_path(&row.path).unwrap()
+}
+
 fn pack(tag: &str) -> Vec<u8> {
     let mut bytes = b"PK\x05\x06".to_vec();
     bytes.extend([0; 16]);
@@ -98,16 +106,30 @@ async fn packs_survive_hand_edits_and_dedicated_clusters_keep_their_own() {
         .unwrap();
     std::fs::remove_file(&source).unwrap();
 
-    materialize_content(&state.services, &shared, &shared_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &shared,
+        &shared_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     let placed = shared_dir.join("resourcepacks/pack.zip");
     assert_eq!(std::fs::read(&placed).unwrap(), pack("one"));
 
     std::fs::write(&placed, pack("edited by hand")).unwrap();
-    materialize_content(&state.services, &shared, &shared_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &shared,
+        &shared_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         std::fs::read(&placed).unwrap(),
         pack("edited by hand"),
@@ -155,9 +177,16 @@ async fn packs_survive_hand_edits_and_dedicated_clusters_keep_their_own() {
         "the startup split hands the shared cluster the pack only the dedicated one had"
     );
 
-    materialize_content(&state.services, &dedicated, &own_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &dedicated,
+        &own_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     let own_packs = own_dir.join("resourcepacks");
     assert!(
         !std::fs::symlink_metadata(&own_packs)
@@ -245,9 +274,16 @@ async fn packs_survive_hand_edits_and_dedicated_clusters_keep_their_own() {
     oneclient_core::game::leave_shared_folder(&state.services, &leaving, &leaving_dir, None)
         .await
         .unwrap();
-    materialize_content(&state.services, &leaving, &leaving_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &leaving,
+        &leaving_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(leaving_dir.join("resourcepacks/leaving.zip").exists());
     assert_eq!(
         links(leaving.id).await,
@@ -270,9 +306,16 @@ async fn packs_survive_hand_edits_and_dedicated_clusters_keep_their_own() {
         "a pack the leaving cluster had off is not handed over"
     );
 
-    materialize_content(&state.services, &shared, &shared_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &shared,
+        &shared_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         std::fs::read(shared_dir.join("resourcepacks/leaving.zip")).unwrap(),
         pack("leaving.zip"),
@@ -342,9 +385,16 @@ async fn packs_survive_hand_edits_and_dedicated_clusters_keep_their_own() {
     );
 
     let rejoined = state.clusters.get(leaving.id).await.unwrap();
-    materialize_content(&state.services, &rejoined, &shared_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &rejoined,
+        &shared_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(
         std::fs::symlink_metadata(shared_dir.join("resourcepacks/leaving.zip")).is_err(),
         "the copy it placed while dedicated does not follow it into the shared folder"
@@ -442,9 +492,16 @@ async fn a_renamed_pack_already_in_the_cache_keeps_its_name() {
     std::fs::create_dir_all(&packs).unwrap();
     std::fs::write(packs.join("renamed (2).zip"), pack("mine")).unwrap();
 
-    materialize_content(&state.services, &cluster, &shared_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &shared_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         std::fs::read(packs.join("renamed (2).zip")).unwrap(),
@@ -490,9 +547,16 @@ async fn a_dropped_copy_of_a_switched_off_pack_is_left_alone() {
     std::fs::create_dir_all(&packs).unwrap();
     std::fs::write(packs.join("dropped (2).zip"), pack("dropped")).unwrap();
 
-    materialize_content(&state.services, &cluster, &shared_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &shared_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         std::fs::read(packs.join("dropped (2).zip")).unwrap(),
@@ -523,4 +587,65 @@ async fn a_dropped_copy_of_a_switched_off_pack_is_left_alone() {
         "the copy stays a plain file the launcher does not manage"
     );
     std::fs::remove_file(packs.join("dropped (2).zip")).unwrap();
+}
+
+#[tokio::test]
+async fn identical_shaders_under_different_names_all_survive_launches() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Identical", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+
+    let shared_dir = paths::shared_minecraft_dir().unwrap();
+    let shaders = shared_dir.join("shaderpacks");
+    std::fs::create_dir_all(&shaders).unwrap();
+    let names = ["BSL_v10.1.8.zip", "(Day).zip", "(Night).zip"];
+    for name in names {
+        std::fs::write(shaders.join(name), pack("bsl")).unwrap();
+    }
+
+    for _ in 0..2 {
+        materialize_content(&state.services, &state.bundles, &cluster, &shared_dir, false, false)
+            .await
+            .unwrap();
+
+        for name in names {
+            assert_eq!(
+                std::fs::read(shaders.join(name)).unwrap(),
+                pack("bsl"),
+                "{name} is still in the folder"
+            );
+        }
+        let links = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(links.len(), 1, "one artifact backs every copy");
+        assert!(names.contains(&links[0].cluster_file_name.as_str()));
+    }
+
+    let hash = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap()[0]
+        .hash
+        .clone();
+    std::fs::remove_file(cached_file(&state, &hash).await).unwrap();
+    materialize_content(&state.services, &state.bundles, &cluster, &shared_dir, false, false)
+        .await
+        .unwrap();
+    assert!(
+        cached_file(&state, &hash).await.exists(),
+        "a copy in the folder restores the lost cache"
+    );
+
+    for name in names {
+        std::fs::remove_file(shaders.join(name)).ok();
+    }
 }

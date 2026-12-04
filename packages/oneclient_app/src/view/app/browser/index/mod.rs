@@ -17,7 +17,6 @@ use crate::components::{
     Dropdown, Icon, IconType, Pagination, ScrollArea, Segment, SegmentedControl, TabBar, TabItem,
     TextInput,
 };
-use crate::hooks::use_cluster;
 use crate::hooks::{
     BROWSE_PAGE_SIZE, BrowserUiState, bundle_overrides_map, bundles_with_status_items,
     category_list, cluster_content_items, content_type_for_slug, pick_version_metadata,
@@ -27,6 +26,7 @@ use crate::hooks::{
     use_debounced, use_package_categories, use_package_search, use_versions, use_view_state,
     versions_metadata,
 };
+use crate::hooks::{SearchOverride, use_cluster};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
@@ -36,8 +36,9 @@ use crate::view::app::clusters::ClusterPickerButton;
 
 use super::{
     EnableButton, EnableVariant, InstallSource, Installed, ListStatus, ModpackVersionPrompt,
-    Thumbnail, WorldInstallPrompt, control_radius, installed_map, load_failed, minecraft_choices,
-    ownership_ready, preferred_version, settled_page,
+    Thumbnail, WorldInstallPrompt, control_radius, install_pick, installed_map, load_failed,
+    minecraft_choices, ownership_ready, preferred_version, settled_page, uses_loader,
+    versions_request,
 };
 use crate::utils::abbreviate_number;
 
@@ -341,7 +342,7 @@ impl Component for BrowserBody {
         let compat = *compatible_only.read();
 
         let targets_cluster = content_type != ContentType::Modpack;
-        let overridden = search_override.read().clone().filter(|_| targets_cluster);
+        let overridden = search_override.read().clone().filter(|_| !cluster_modpacks);
         let compat_cluster = cluster
             .as_ref()
             .filter(|_| compat && (targets_cluster || cluster_modpacks) && overridden.is_none());
@@ -355,13 +356,12 @@ impl Component for BrowserBody {
             || compat_cluster.is_some_and(|c| {
                 content_type == ContentType::Mod || (cluster_modpacks && c.mc_loader.is_modded())
             });
-        let loader_filterable =
-            matches!(content_type, ContentType::Mod | ContentType::Modpack) && !loader_fixed;
+        let loader_filterable = uses_loader(content_type) && !loader_fixed;
         let picked_loader = (*loader.read()).filter(|_| loader_filterable);
         let loaders = match (&overridden, compat_cluster) {
             (Some(o), _) => o
                 .loader
-                .filter(|_| content_type == ContentType::Mod)
+                .filter(|_| uses_loader(content_type))
                 .into_iter()
                 .collect(),
             (None, Some(c)) if loader_fixed => vec![c.mc_loader],
@@ -512,12 +512,14 @@ impl Component for BrowserBody {
                 (verb, c.name.clone())
             });
         let override_button = |height: f32| {
-            targets_cluster.then(|| OverrideButton {
+            (!cluster_modpacks).then(|| OverrideButton {
                 height,
                 content_type,
                 search_override,
+                picked_loader,
                 cluster: cluster
                     .as_ref()
+                    .filter(|_| targets_cluster)
                     .map(|c| (c.mc_loader, c.mc_version.clone())),
             })
         };
@@ -580,7 +582,14 @@ impl Component for BrowserBody {
             .padding(Gaps::new(0., SCROLLBAR_GUTTER, end_inset, 0.));
 
         let pkg = package_type.clone();
-        let ovr = overridden.clone();
+        let ovr = overridden.clone().or_else(|| {
+            picked_loader
+                .filter(|_| content_type == ContentType::Modpack)
+                .map(|loader| SearchOverride {
+                    loader: Some(loader),
+                    version: None,
+                })
+        });
         let results = if !packages.is_empty() {
             match mode {
                 ViewLayout::Grid => {

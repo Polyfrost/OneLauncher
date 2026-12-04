@@ -58,7 +58,7 @@ impl GameSettingsProfile {
             java_path: None,
             resolution: None,
             force_fullscreen: Some(false),
-            mem_max: Some(oneclient_common::default_mem_max()),
+            mem_max: None,
             launch_args: None,
             game_args: None,
             launch_env: None,
@@ -110,8 +110,9 @@ impl GameSettingsProfile {
         if self.hook_post.is_none() {
             self.hook_post = global.hook_post.clone();
         }
-        if self.os_extra.is_none() {
-            self.os_extra = global.os_extra.clone();
+        match self.os_extra.as_mut() {
+            None => self.os_extra = global.os_extra.clone(),
+            Some(own) => own.gpu = global.gpu().map(str::to_owned),
         }
         if self.browser_update_mode.is_none() {
             self.browser_update_mode = global.browser_update_mode;
@@ -234,5 +235,16 @@ mod tests {
         let original: serde_json::Value = serde_json::from_str(stored).unwrap();
 
         assert_eq!(written, original);
+    }
+
+    #[test]
+    fn gpu_always_follows_global() {
+        let mut global = GameSettingsProfile::default_global_profile();
+        global.os_extra.as_mut().unwrap().gpu = Some("integrated".into());
+        let mut profile = GameSettingsProfile::default_global_profile();
+        profile.os_extra.as_mut().unwrap().gpu = Some("dedicated".into());
+
+        profile.merge_global(&global);
+        assert_eq!(profile.gpu(), Some("integrated"));
     }
 }

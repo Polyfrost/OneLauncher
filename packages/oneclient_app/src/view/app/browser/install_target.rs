@@ -185,7 +185,7 @@ impl Component for SelectedInstall {
                     return Some(Err(error));
                 }
                 settled_or_loading(&versions).map(|versions| {
-                    preferred_version(&versions.items, kind)
+                    preferred_version(&versions.items, kind, None)
                         .map(|version| version.version_id.clone())
                         .ok_or_else(|| t("oneclient.browser.package.versions.none").to_string())
                 })

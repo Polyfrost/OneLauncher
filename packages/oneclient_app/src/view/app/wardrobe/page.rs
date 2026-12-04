@@ -38,7 +38,7 @@ use crate::hooks::{
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, centered_note};
-use crate::view::app::cluster::confirm_dialog;
+use crate::view::app::cluster::{confirm_dialog, dialog};
 
 const RIGHT_COLUMN_MIN_WIDTH: f32 = 320.;
 
@@ -1277,11 +1277,23 @@ impl Component for WardrobeBody {
                     .content(Content::Flex)
                     .spacing(16.)
                     .child(
-                        label()
-                            .text(t("oneclient.wardrobe.title"))
-                            .font_size(text_size(24.))
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .color(colors::fg_primary()),
+                        rect()
+                            .horizontal()
+                            .width(Size::fill())
+                            .content(Content::Flex)
+                            .cross_align(Alignment::Center)
+                            .child(
+                                label()
+                                    .text(t("oneclient.wardrobe.title"))
+                                    .width(Size::flex(1.0))
+                                    .font_size(text_size(24.))
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .color(colors::fg_primary()),
+                            )
+                            .maybe_child(
+                                data.plus_available()
+                                    .then(|| RedeemGiftCode { account, shared }),
+                            ),
                     )
                     .child(StoreSearch {
                         data: data.clone(),
@@ -1329,6 +1341,7 @@ impl Component for WardrobeBody {
 }
 
 const SEARCH_WIDTH: f32 = 260.;
+const SEARCH_HEIGHT: f32 = 34.;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// The search box, plus a live dropdown of store matches while typing on the
@@ -1456,8 +1469,8 @@ impl Component for StoreSearch {
                             .search()
                             .clearable()
                             .placeholder(t("oneclient.wardrobe.search"))
-                            .compact()
                             .width(Size::fill())
+                            .height(Size::px(SEARCH_HEIGHT))
                             .on_submit(move |_| open.set(false))
                             .leading(
                                 Icon::new(IconType::SearchMd)
@@ -1468,6 +1481,114 @@ impl Component for StoreSearch {
                     ),
             )
             .maybe_child(panel)
+    }
+}
+
+#[derive(PartialEq)]
+struct RedeemGiftCode {
+    account: Uuid,
+    shared: Shared,
+}
+
+impl Component for RedeemGiftCode {
+    fn render(&self) -> impl IntoElement {
+        let mut open = use_state(|| false);
+        let mut code = use_state(String::new);
+        let mut message = use_state(|| None::<String>);
+        let mut redeemed = use_state(|| false);
+        let account = self.account;
+        let shared = self.shared;
+
+        use_side_effect(move || {
+            let text = message.read().clone();
+            if !open()
+                && let Some(text) = text
+            {
+                let mut status = shared.status;
+                status.set(Some(text));
+                message.set(None);
+                redeemed.set(false);
+            }
+        });
+
+        let mut submit = move || {
+            let entered = code.peek().trim().to_string();
+            if entered.is_empty() {
+                return;
+            }
+            let keys = WardrobeAction::RedeemGiftCode {
+                account,
+                code: entered,
+            };
+            redeemed.set(false);
+            perform_then(shared.action, message, keys, move || {
+                code.set(String::new());
+                redeemed.set(true);
+            });
+        };
+
+        let modal = open().then(|| {
+            let mut close = move || {
+                open.set(false);
+                code.set(String::new());
+                if !redeemed() {
+                    message.set(None);
+                }
+            };
+            let control = rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(8.)
+                .child(
+                    TextInput::new(code)
+                        .auto_focus(true)
+                        .placeholder(t("oneclient.wardrobe.redeem.placeholder"))
+                        .font_family(crate::theme::mono_font())
+                        .font_size(text_size(22.))
+                        .width(Size::fill())
+                        .on_submit(move |_| submit()),
+                )
+                .maybe_child(message.read().clone().map(|text| {
+                    let color = if redeemed() {
+                        colors::success()
+                    } else if text == t("oneclient.wardrobe.pending.redeeming") {
+                        colors::fg_secondary()
+                    } else {
+                        colors::danger()
+                    };
+                    label().text(text).font_size(text_size(12.)).color(color)
+                }));
+            dialog(
+                t("oneclient.wardrobe.redeem.title").into(),
+                t("oneclient.wardrobe.redeem.body").into(),
+                Some(control.into_element()),
+                close,
+                [
+                    Button::new()
+                        .secondary()
+                        .on_press(move |_| close())
+                        .text(t("oneclient.common.cancel"))
+                        .into_element(),
+                    Button::new()
+                        .primary()
+                        .enabled(!code.read().trim().is_empty())
+                        .on_press(move |_| submit())
+                        .text(t("oneclient.wardrobe.redeem"))
+                        .into_element(),
+                ],
+            )
+        });
+
+        rect()
+            .margin(Gaps::new(0., 0., 0., 8.))
+            .child(
+                Button::new()
+                    .primary()
+                    .height(Size::px(SEARCH_HEIGHT))
+                    .on_press(move |_| open.set(true))
+                    .text(t("oneclient.wardrobe.redeem")),
+            )
+            .maybe_child(modal)
     }
 }
 

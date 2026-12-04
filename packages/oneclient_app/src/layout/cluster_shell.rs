@@ -1,10 +1,15 @@
 use freya::prelude::*;
 use freya::router::*;
 
+use oneclient_content::packages::ContentType;
+
 use crate::components::{
     ART_PREVIEW_EDGE, Button, DynamicArt, Icon, IconType, TooltipPlacement, use_tooltip_anchor,
 };
-use crate::hooks::{use_bisect, use_cluster, use_dispatch, use_game_snapshot, use_launcher};
+use crate::hooks::{
+    cluster_content_items, query_is_loading, use_bisect, use_cluster, use_cluster_content,
+    use_dispatch, use_game_snapshot, use_launcher,
+};
 use crate::i18n::t;
 use crate::routes::Route;
 use crate::theme::{colors, glass, rounded, text_size};
@@ -12,6 +17,7 @@ use crate::theme::{colors, glass, rounded, text_size};
 use super::workspace_dialog::{CONTENT_TOP, WorkspaceLayout, close_button, header_divider};
 use super::workspace_rail;
 use crate::view::app::ExportInstanceModal;
+use crate::view::app::cluster::is_litematica;
 use crate::view::app::{
     launch_button_label, launch_button_state, launch_syncing, use_shared_dir_taken,
 };
@@ -31,6 +37,7 @@ pub enum ClusterViewShellTab {
     Textures,
     DataPacks,
     Worlds,
+    Litematica,
     Screenshots,
     Logs,
     GameLog,
@@ -49,6 +56,7 @@ impl ClusterViewShellTab {
             Self::Textures => t("oneclient.layout.cluster.tab.textures"),
             Self::Worlds => t("oneclient.layout.cluster.tab.worlds"),
             Self::DataPacks => t("oneclient.layout.cluster.tab.data_packs"),
+            Self::Litematica => t("oneclient.layout.cluster.tab.litematica"),
             Self::Settings => t("oneclient.layout.cluster.tab.settings"),
         }
     }
@@ -63,6 +71,7 @@ impl ClusterViewShellTab {
             Self::Shaders => Route::ClusterShaders { cluster_id },
             Self::Textures => Route::ClusterTextures { cluster_id },
             Self::Worlds => Route::ClusterWorlds { cluster_id },
+            Self::Litematica => Route::ClusterLitematica { cluster_id },
             Self::DataPacks => Route::ClusterDataPacks { cluster_id },
             Self::Settings => Route::ClusterSettings { cluster_id },
         }
@@ -76,6 +85,7 @@ impl ClusterViewShellTab {
             Self::Textures => IconType::LayersThree01,
             Self::DataPacks => IconType::Database01,
             Self::Worlds => IconType::Globe01,
+            Self::Litematica => IconType::File02,
             Self::Screenshots => IconType::Eye,
             Self::Logs => IconType::File02,
             Self::GameLog => IconType::Terminal,
@@ -99,6 +109,7 @@ fn route_cluster(route: &Route) -> Option<(i64, ClusterViewShellTab)> {
         Route::ClusterTextures { cluster_id } => (*cluster_id, ClusterViewShellTab::Textures),
         Route::ClusterWorlds { cluster_id } => (*cluster_id, ClusterViewShellTab::Worlds),
         Route::ClusterDataPacks { cluster_id } => (*cluster_id, ClusterViewShellTab::DataPacks),
+        Route::ClusterLitematica { cluster_id } => (*cluster_id, ClusterViewShellTab::Litematica),
         Route::ClusterSettings { cluster_id } => (*cluster_id, ClusterViewShellTab::Settings),
         _ => return None,
     })
@@ -169,6 +180,8 @@ impl Component for ClusterShell {
             .as_ref()
             .is_none_or(|c| crate::view::app::cluster::supports_datapacks(&c.mc_version));
         let show_mod_tabs = cluster.as_ref().is_none_or(|c| !c.lacks_mod_loader());
+        let mods_query = use_cluster_content(cluster_id, ContentType::Mod);
+        let show_litematica = is_litematica(&cluster_content_items(&mods_query));
         let bisecting = use_bisect(cluster_id).is_some();
         let mut question_hidden = use_state(|| false);
         let open_game_output = use_state(|| false);
@@ -182,6 +195,7 @@ impl Component for ClusterShell {
         let hidden_tab = match active_tab {
             ClusterViewShellTab::Mods | ClusterViewShellTab::Shaders => !show_mod_tabs,
             ClusterViewShellTab::DataPacks => !show_datapacks,
+            ClusterViewShellTab::Litematica => !show_litematica && !query_is_loading(&mods_query),
             _ => false,
         };
         use_side_effect_with_deps(
@@ -235,6 +249,7 @@ impl Component for ClusterShell {
                             game_log: show_game_log,
                             datapacks: show_datapacks,
                             mod_tabs: show_mod_tabs,
+                            litematica: show_litematica,
                         },
                         game_folder,
                         layout,
@@ -431,6 +446,7 @@ struct TabVisibility {
     game_log: bool,
     datapacks: bool,
     mod_tabs: bool,
+    litematica: bool,
 }
 
 fn cluster_tabs(
@@ -445,22 +461,25 @@ fn cluster_tabs(
         game_log: show_game_log,
         datapacks: show_datapacks,
         mod_tabs: show_mod_tabs,
+        litematica: show_litematica,
     } = visible;
     use ClusterViewShellTab::*;
 
     let groups = [
-        [Some(Overview), None, None, None, None],
+        [Some(Overview), None, None, None, None, None],
         [
             show_mod_tabs.then_some(Mods),
             show_mod_tabs.then_some(Shaders),
             Some(Textures),
             show_datapacks.then_some(DataPacks),
             Some(Worlds),
+            show_litematica.then_some(Litematica),
         ],
         [
             Some(Screenshots),
             Some(Logs),
             (show_game_log || active == GameLog).then_some(GameLog),
+            None,
             None,
             None,
         ],

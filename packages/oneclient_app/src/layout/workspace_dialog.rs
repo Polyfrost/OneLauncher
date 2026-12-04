@@ -323,6 +323,7 @@ impl WorkspaceDialog {
             | Route::ClusterTextures { .. }
             | Route::ClusterWorlds { .. }
             | Route::ClusterDataPacks { .. }
+            | Route::ClusterLitematica { .. }
             | Route::ClusterSettings { .. }
             | Route::Browser {
                 in_instance: true, ..

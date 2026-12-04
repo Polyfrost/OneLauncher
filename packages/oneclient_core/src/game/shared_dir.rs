@@ -339,12 +339,11 @@ pub async fn materialize_content(
         }
     }
 
-    let mut failed_copies = Vec::new();
+    let mut failed = FailedMods::default();
 
     if mods_in_cluster {
-        let mut mod_entries =
-            link_desired(&cluster_dir, &mods, copy_mod_files, &mut failed_copies).await;
-        mods_copied(&failed_copies)?;
+        let mut mod_entries = link_desired(&cluster_dir, &mods, copy_mod_files, &mut failed).await;
+        mods_placed(&failed)?;
         mod_entries.extend(held_mods);
         let spared = if isolated {
             failed_imports
@@ -367,7 +366,7 @@ pub async fn materialize_content(
     }
 
     if !own_packs {
-        let mut pack_entries = link_desired(&global_root, &packs, false, &mut failed_copies).await;
+        let mut pack_entries = link_desired(&global_root, &packs, false, &mut failed).await;
         pack_entries.extend(held_packs);
         manifest::save(
             &global_root,
@@ -377,8 +376,8 @@ pub async fn materialize_content(
         .await;
     }
 
-    let mut entries = link_desired(game_dir, &rest, copy_mod_files, &mut failed_copies).await;
-    mods_copied(&failed_copies)?;
+    let mut entries = link_desired(game_dir, &rest, copy_mod_files, &mut failed).await;
+    mods_placed(&failed)?;
     entries.extend(held_rest);
     if let Some(shared_packs) = shared_packs {
         link_shared_packs(cluster, game_dir, &entries, shared_packs).await;
@@ -2477,22 +2476,31 @@ async fn held_in_place(
     (mods, rest)
 }
 
-/// There's no link to fall back to, and the game would start without the mod.
-/// Called before the cleanup and manifest save, so the previous file stays and
-/// the previous manifest still describes it
-fn mods_copied(failed: &[String]) -> LauncherResult<()> {
-    if failed.is_empty() {
-        return Ok(());
-    }
-    Err(GameError::ModCopyFailed(removal_summary(failed)).into())
+#[derive(Debug, Default)]
+struct FailedMods {
+    copied: Vec<String>,
+    linked: Vec<String>,
 }
 
-/// Mods that couldn't be copied are added to `failed_copies`
+/// The game would start without these mods.
+/// Called before the cleanup and manifest save, so the previous file stays and
+/// the previous manifest still describes it
+fn mods_placed(failed: &FailedMods) -> LauncherResult<()> {
+    if !failed.copied.is_empty() {
+        return Err(GameError::ModCopyFailed(removal_summary(&failed.copied)).into());
+    }
+    if !failed.linked.is_empty() {
+        return Err(GameError::ModLinkFailed(removal_summary(&failed.linked)).into());
+    }
+    Ok(())
+}
+
+/// Enabled mods that couldn't be placed are added to `failed`
 async fn link_desired(
     root: &Path,
     desired: &[Desired],
     copy_mod_files: bool,
-    failed_copies: &mut Vec<String>,
+    failed: &mut FailedMods,
 ) -> Vec<ManifestEntry> {
     let mut entries = Vec::with_capacity(desired.len());
 
@@ -2510,6 +2518,24 @@ async fn link_desired(
             materialize_file(&item.src, &dest, copy).await
         };
 
+        let enabled_mod =
+            item.content_type == ContentType::Mod && !item.file_name.ends_with(".disabled");
+        let placed = match placed {
+            Err(err)
+                if !copy
+                    && enabled_mod
+                    && hash_matches(&dest, &polyio::normalize_hash(&item.hash)).await =>
+            {
+                tracing::warn!(
+                    file = %item.file_name,
+                    error = %err,
+                    "could not relink content, keeping the identical file already in place"
+                );
+                Ok(())
+            }
+            placed => placed,
+        };
+
         match placed {
             Ok(()) => entries.push(ManifestEntry {
                 path: item.relative_path(),
@@ -2523,7 +2549,9 @@ async fn link_desired(
                     "failed to materialize content into the game directory"
                 );
                 if copy {
-                    failed_copies.push(item.file_name.clone());
+                    failed.copied.push(item.file_name.clone());
+                } else if enabled_mod {
+                    failed.linked.push(item.file_name.clone());
                 }
             }
         }
@@ -3747,7 +3775,7 @@ mod tests {
         let game_dir = root.join("game");
         let mod_jar = game_dir.join("mods/mod.jar");
         let cached = polyio::file_id(&src).await.unwrap();
-        let mut failed = Vec::new();
+        let mut failed = FailedMods::default();
 
         link_desired(&game_dir, &desired, true, &mut failed).await;
         let copied = polyio::file_id(&mod_jar).await.unwrap();
@@ -3771,7 +3799,89 @@ mod tests {
 
         link_desired(&game_dir, &desired, false, &mut failed).await;
         assert_eq!(polyio::file_id(&mod_jar).await.unwrap(), cached);
-        assert!(failed.is_empty());
+        assert!(failed.copied.is_empty() && failed.linked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_linked_mod_that_cannot_be_placed_stops_the_launch() {
+        use super::*;
+
+        let root = polyio::testing::ScratchDir::new("materialize_link_fails");
+        let src = root.join("cache.jar");
+        polyio::write(&src, b"content".as_slice()).await.unwrap();
+        let hash = polyio::sha1_file(&src).await.unwrap();
+        let desired = ["mod.jar", "off.jar.disabled"]
+            .into_iter()
+            .map(|name| Desired {
+                content_type: ContentType::Mod,
+                file_name: name.into(),
+                hash: hash.clone(),
+                src: src.clone(),
+            })
+            .chain([Desired {
+                content_type: ContentType::ResourcePack,
+                file_name: "pack.zip".into(),
+                hash: hash.clone(),
+                src: src.clone(),
+            }])
+            .collect::<Vec<_>>();
+        let game_dir = root.join("game");
+        polyio::create_dir_all(&game_dir).await.unwrap();
+        polyio::write(game_dir.join("mods"), b"not a folder".as_slice())
+            .await
+            .unwrap();
+        let mut failed = FailedMods::default();
+
+        let entries = link_desired(&game_dir, &desired, false, &mut failed).await;
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(failed.linked, vec!["mod.jar".to_string()]);
+        assert!(failed.copied.is_empty());
+        assert!(matches!(
+            mods_placed(&failed),
+            Err(crate::LauncherError::GameError(GameError::ModLinkFailed(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_identical_mod_already_in_place_survives_a_failed_relink() {
+        use super::*;
+
+        let root = polyio::testing::ScratchDir::new("materialize_relink_fails");
+        let src = root.join("cache.jar");
+        polyio::write(&src, b"content".as_slice()).await.unwrap();
+        let hash = polyio::sha1_file(&src).await.unwrap();
+        let desired = ["kept.jar", "stale.jar"]
+            .into_iter()
+            .map(|name| Desired {
+                content_type: ContentType::Mod,
+                file_name: name.into(),
+                hash: hash.clone(),
+                src: src.clone(),
+            })
+            .collect::<Vec<_>>();
+        let game_dir = root.join("game");
+        let mods = game_dir.join("mods");
+        polyio::create_dir_all(&mods).await.unwrap();
+        polyio::write(mods.join("kept.jar"), b"content".as_slice())
+            .await
+            .unwrap();
+        polyio::write(mods.join("stale.jar"), b"old".as_slice())
+            .await
+            .unwrap();
+        for name in ["kept.jar", "stale.jar"] {
+            polyio::create_dir_all(mods.join(format!(".{name}.oneclient-tmp/held")))
+                .await
+                .unwrap();
+        }
+        let mut failed = FailedMods::default();
+
+        let entries = link_desired(&game_dir, &desired, false, &mut failed).await;
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, desired[0].relative_path());
+        assert_eq!(failed.linked, vec!["stale.jar".to_string()]);
+        assert_eq!(polyio::read(mods.join("kept.jar")).await.unwrap(), b"content");
     }
 
     #[test]

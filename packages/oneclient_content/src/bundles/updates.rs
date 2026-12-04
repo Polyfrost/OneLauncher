@@ -938,8 +938,20 @@ async fn queue_optional_offers(
     }
 }
 
-fn keeps_bundle_file_on(suppression: Option<OverrideType>, already_on: bool) -> bool {
-    already_on || !disable_was_deliberate(suppression)
+async fn settle_bundle_file(
+    cluster_id: i64,
+    hash: &str,
+    suppression: Option<OverrideType>,
+    on_before: &HashSet<String>,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    if on_before.contains(hash) {
+        PackageStore::set_artifact_enabled_to(cluster_id, hash, true, ctx).await?;
+    } else {
+        set_artifact_enabled_to(cluster_id, hash, !disable_was_deliberate(suppression), ctx)
+            .await?;
+    }
+    Ok(())
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(cluster_id = update.cluster_id, bundle = %update.bundle_name, new_version = %update.new_version_id))]
@@ -952,8 +964,7 @@ async fn reconcile_update(
 ) -> ContentResult<()> {
     let file_id = update.new_file.kind.package_id();
     let suppression = find_user_suppression(overrides, &file_id);
-    let enabled = keeps_bundle_file_on(suppression, on_before.contains(hash));
-    set_artifact_enabled_to(update.cluster_id, hash, enabled, ctx).await?;
+    settle_bundle_file(update.cluster_id, hash, suppression, on_before, ctx).await?;
 
     if hash != update.installed_hash {
         artifact_dao::set_seen_status(&ctx.db, update.cluster_id, hash, SeenStatus::Updated)
@@ -974,8 +985,7 @@ async fn reconcile_addition(
 ) -> ContentResult<()> {
     let file_id = addition.new_file.kind.package_id();
     let suppression = find_user_suppression(overrides, &file_id);
-    let enabled = keeps_bundle_file_on(suppression, on_before.contains(hash));
-    set_artifact_enabled_to(addition.cluster_id, hash, enabled, ctx).await?;
+    settle_bundle_file(addition.cluster_id, hash, suppression, on_before, ctx).await?;
 
     artifact_dao::set_seen_status(&ctx.db, addition.cluster_id, hash, SeenStatus::New).await?;
 
@@ -1699,14 +1709,6 @@ mod tests {
                 meta: None,
             },
         }
-    }
-
-    #[test]
-    fn a_bundle_update_keeps_a_file_the_user_already_runs_on() {
-        assert!(keeps_bundle_file_on(Some(OverrideType::Disabled), true));
-        assert!(keeps_bundle_file_on(Some(OverrideType::Removed), true));
-        assert!(!keeps_bundle_file_on(Some(OverrideType::Disabled), false));
-        assert!(keeps_bundle_file_on(None, false));
     }
 
     #[tokio::test]

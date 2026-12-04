@@ -3945,7 +3945,11 @@ async fn turning_a_mod_back_on_does_not_opt_into_a_declined_bundle() {
     assert!(!opted_in);
 }
 
-async fn update_switched_off_github_mod(case: &str, user_runs_new_file: bool) -> bool {
+async fn update_switched_off_github_mod(
+    case: &str,
+    user_runs_new_file: bool,
+    other_bundle_drops_it: bool,
+) -> (bool, bool) {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let body: Vec<u8> = format!("github-mod v2 {case}").into_bytes();
     let sha1 = polyio::sha1_bytes(&body);
@@ -4005,6 +4009,22 @@ async fn update_switched_off_github_mod(case: &str, user_runs_new_file: bool) ->
             .unwrap();
     }
 
+    if other_bundle_drops_it {
+        let mut other = manifest(vec![]);
+        other.name = "Other Bundle".to_string();
+        seed_bundle_with_pack(&state, other).await;
+        bundle_dao::track_bundle_artifact(
+            db,
+            cluster_id,
+            &sha1,
+            "Other Bundle",
+            &sha1,
+            "old-alias",
+        )
+        .await
+        .unwrap();
+    }
+
     let result = oneclient_content::bundles::apply_bundle_updates(
         cluster_id,
         state.bundles.as_ref(),
@@ -4015,20 +4035,40 @@ async fn update_switched_off_github_mod(case: &str, user_runs_new_file: bool) ->
     .unwrap();
     assert_eq!(result.updates_applied.len(), 1, "{case}: {result:?}");
 
-    artifact_dao::get_cluster_artifact(db, cluster_id, &sha1)
+    let enabled = artifact_dao::get_cluster_artifact(db, cluster_id, &sha1)
         .await
         .unwrap()
         .expect("the bundle's new file is linked")
         .enabled
-        != 0
+        != 0;
+    let opt_out_kept = bundle_dao::list_overrides(db, cluster_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .any(|o| o.package_id == GITHUB_MOD_ID && o.override_type == "disabled");
+    (enabled, opt_out_kept)
 }
 
 #[tokio::test]
 async fn a_bundle_update_keeps_the_copy_the_user_already_runs_on() {
-    assert!(update_switched_off_github_mod("own-copy", true).await);
+    assert_eq!(
+        update_switched_off_github_mod("own-copy", true, false).await,
+        (true, true)
+    );
 }
 
 #[tokio::test]
 async fn a_bundle_update_of_a_switched_off_mod_arrives_off() {
-    assert!(!update_switched_off_github_mod("no-copy", false).await);
+    assert_eq!(
+        update_switched_off_github_mod("no-copy", false, false).await,
+        (false, true)
+    );
+}
+
+#[tokio::test]
+async fn a_bundle_update_keeps_the_running_copy_another_bundle_drops() {
+    assert_eq!(
+        update_switched_off_github_mod("dropped-copy", true, true).await,
+        (true, true)
+    );
 }

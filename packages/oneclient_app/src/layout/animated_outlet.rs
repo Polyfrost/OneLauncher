@@ -7,9 +7,9 @@ use super::cluster_shell::route_cluster;
 use crate::Route;
 use crate::hooks::{
     settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_game_snapshot,
-    use_overlay_claims, use_search_targets,
+    use_overlay_claims, use_search_targets, use_settings_snapshot,
 };
-use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
+use crate::keyboard_shortcuts::{AppShortcut, app_shortcut, apply_keybind_settings};
 use crate::theme;
 use crate::ui::entrance_motion_layer;
 
@@ -123,6 +123,7 @@ impl Component for AnimatedAppOutlet {
         let escape = escape_action(&route);
         let search_targets = use_search_targets();
         let dispatch = use_dispatch();
+        apply_keybind_settings(&use_settings_snapshot().settings);
         let running: Vec<i64> = use_game_snapshot().running_clusters().collect();
         let clusters = settled_or_loading(&use_clusters()).unwrap_or_default();
         let active_cluster = *use_active_cluster_id().read();

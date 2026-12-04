@@ -1,7 +1,11 @@
 //! App-wide keyboard shortcuts, read the same way in every window.
 
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use freya::prelude::*;
-use oneclient_core::settings::Keybind;
+use oneclient_core::settings::{Keybind, LauncherSettings};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AppShortcut {
@@ -23,6 +27,23 @@ pub enum AppShortcut {
     Navbar(u8),
 }
 
+static CUSTOM: RwLock<BTreeMap<String, Keybind>> = RwLock::new(BTreeMap::new());
+static RECORDING: AtomicBool = AtomicBool::new(false);
+
+/// Uses the keybinds saved in settings from now on.
+pub fn apply_keybind_settings(settings: &LauncherSettings) {
+    if let Ok(mut current) = CUSTOM.write()
+        && *current != settings.keybinds
+    {
+        *current = settings.keybinds.clone();
+    }
+}
+
+/// While a keybind is being recorded, no shortcut fires.
+pub fn set_recording(recording: bool) {
+    RECORDING.store(recording, Ordering::Relaxed);
+}
+
 impl AppShortcut {
     /// The shortcuts with one keybind each, in the order settings lists them.
     pub const LISTED: [Self; 6] = [
@@ -33,6 +54,31 @@ impl AppShortcut {
         Self::StopInstance,
         Self::EditInstance,
     ];
+
+    /// The name a changed keybind is saved under.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::OpenSettings => "settings",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::StartInstance => "start",
+            Self::StopInstance => "stop",
+            Self::EditInstance => "edit",
+            _ => "",
+        }
+    }
+
+    pub fn default_keybind(self) -> Option<Keybind> {
+        default_keybind(self, primary())
+    }
+
+    /// The saved keybind, or the default one.
+    pub fn keybind(self, custom: &BTreeMap<String, Keybind>) -> Option<Keybind> {
+        custom
+            .get(self.id())
+            .cloned()
+            .or_else(|| self.default_keybind())
+    }
 }
 
 fn primary() -> Modifiers {
@@ -148,6 +194,7 @@ fn find_shortcut(
     code: Code,
     modifiers: Modifiers,
     primary: Modifiers,
+    custom: &BTreeMap<String, Keybind>,
 ) -> Option<AppShortcut> {
     let held =
         modifiers & (Modifiers::CONTROL | Modifiers::META | Modifiers::ALT | Modifiers::SHIFT);
@@ -155,9 +202,14 @@ fn find_shortcut(
         return Some(fixed);
     }
     let pressed = pressed_keybind(key, code, held)?;
-    let listed = AppShortcut::LISTED
-        .into_iter()
-        .find(|shortcut| default_keybind(*shortcut, primary).as_ref() == Some(&pressed));
+    let listed = AppShortcut::LISTED.into_iter().find(|shortcut| {
+        custom
+            .get(shortcut.id())
+            .cloned()
+            .or_else(|| default_keybind(*shortcut, primary))
+            .as_ref()
+            == Some(&pressed)
+    });
     listed.or_else(|| {
         (pressed == with_modifiers("f", primary) || pressed == with_modifiers("l", primary))
             .then_some(AppShortcut::FocusSearch)
@@ -166,7 +218,10 @@ fn find_shortcut(
 
 /// `shortcut`'s keybind as shown to the user.
 pub fn keybind_text(shortcut: AppShortcut) -> Option<String> {
-    default_keybind(shortcut, primary()).map(|keybind| keybind_label(&keybind))
+    let custom = CUSTOM.read().ok()?;
+    shortcut
+        .keybind(&custom)
+        .map(|keybind| keybind_label(&keybind))
 }
 
 /// The keybind to show for `shortcut` on buttons and tooltips.
@@ -185,6 +240,28 @@ pub enum FixedKeys {
 impl FixedKeys {
     pub const ALL: [Self; 3] = [Self::Navbar, Self::InstanceTabs, Self::CycleTabs];
 
+    /// The group a keybind belongs to, if it is one of the fixed keys.
+    pub fn owning(keybind: &Keybind) -> Option<Self> {
+        let primary = primary();
+        let digit = keybind
+            .key
+            .parse::<u8>()
+            .ok()
+            .filter(|n| (1..=9).contains(n));
+        if keybind.key == "Tab" && keybind.ctrl && !keybind.meta && !keybind.alt {
+            Some(Self::CycleTabs)
+        } else if digit.is_some()
+            && *keybind == with_modifiers(&keybind.key, primary | Modifiers::ALT)
+        {
+            Some(Self::InstanceTabs)
+        } else if digit.is_some_and(|n| n <= 4) && *keybind == with_modifiers(&keybind.key, primary)
+        {
+            Some(Self::Navbar)
+        } else {
+            None
+        }
+    }
+
     pub fn label(self) -> String {
         let primary = primary();
         let keybind = match self {
@@ -194,6 +271,18 @@ impl FixedKeys {
         };
         keybind_label(&keybind)
     }
+}
+
+/// F1 to F35, which work with no modifier held.
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix('F')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=35).contains(&n))
+}
+
+/// A keybind needs Ctrl, Cmd or Alt, so plain typing never sets one off, unless it is an F key.
+pub fn is_usable(keybind: &Keybind) -> bool {
+    keybind.ctrl || keybind.meta || keybind.alt || is_function_key(&keybind.key)
 }
 
 /// The keybind as shown to the user, such as "⌘[" on macOS and "Ctrl+[" elsewhere.
@@ -287,7 +376,11 @@ pub fn with_hint(text: &str, shortcut: AppShortcut) -> String {
 }
 
 pub fn app_shortcut(key: &Key, code: Code, modifiers: Modifiers) -> Option<AppShortcut> {
-    find_shortcut(key, code, modifiers, primary())
+    if RECORDING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let custom = CUSTOM.read().ok()?;
+    find_shortcut(key, code, modifiers, primary(), &custom)
 }
 
 #[cfg(test)]
@@ -302,11 +395,11 @@ mod tests {
     }
 
     fn mac(key: Key, code: Code, modifiers: Modifiers) -> Option<AppShortcut> {
-        find_shortcut(&key, code, modifiers, CMD)
+        find_shortcut(&key, code, modifiers, CMD, &BTreeMap::new())
     }
 
     fn pc(key: Key, code: Code, modifiers: Modifiers) -> Option<AppShortcut> {
-        find_shortcut(&key, code, modifiers, CTRL)
+        find_shortcut(&key, code, modifiers, CTRL, &BTreeMap::new())
     }
 
     #[test]
@@ -320,7 +413,10 @@ mod tests {
             (".", Code::Period, AppShortcut::StopInstance),
             ("i", Code::KeyI, AppShortcut::EditInstance),
         ] {
-            assert_eq!(mac(ch(key), code, CMD | Modifiers::CAPS_LOCK), Some(shortcut));
+            assert_eq!(
+                mac(ch(key), code, CMD | Modifiers::CAPS_LOCK),
+                Some(shortcut)
+            );
             assert_eq!(pc(ch(key), code, CTRL), Some(shortcut));
             assert_eq!(mac(ch(key), code, CTRL), None);
             assert_eq!(pc(ch(key), code, CTRL | Modifiers::ALT), None);
@@ -360,10 +456,64 @@ mod tests {
 
     #[test]
     fn the_number_keys_pick_a_navbar_page_on_any_layout() {
-        assert_eq!(mac(ch("1"), Code::Digit1, CMD), Some(AppShortcut::Navbar(1)));
-        assert_eq!(pc(ch("&"), Code::Digit1, CTRL), Some(AppShortcut::Navbar(1)));
-        assert_eq!(pc(ch("4"), Code::Digit4, CTRL), Some(AppShortcut::Navbar(4)));
+        assert_eq!(
+            mac(ch("1"), Code::Digit1, CMD),
+            Some(AppShortcut::Navbar(1))
+        );
+        assert_eq!(
+            pc(ch("&"), Code::Digit1, CTRL),
+            Some(AppShortcut::Navbar(1))
+        );
+        assert_eq!(
+            pc(ch("4"), Code::Digit4, CTRL),
+            Some(AppShortcut::Navbar(4))
+        );
         assert_eq!(pc(ch("5"), Code::Digit5, CTRL), None);
         assert_eq!(pc(ch("1"), Code::Digit1, Modifiers::empty()), None);
+    }
+    #[test]
+    fn a_changed_keybind_replaces_the_default() {
+        let f8 = Key::Named(NamedKey::F8);
+        let custom = BTreeMap::from([(
+            "start".to_string(),
+            pressed_keybind(&f8, Code::F8, Modifiers::empty()).unwrap(),
+        )]);
+        assert_eq!(
+            find_shortcut(&f8, Code::F8, Modifiers::empty(), CMD, &custom),
+            Some(AppShortcut::StartInstance)
+        );
+        assert_eq!(
+            find_shortcut(&Key::Named(NamedKey::Enter), Code::Enter, CMD, CMD, &custom),
+            None
+        );
+    }
+
+    #[test]
+    fn a_keybind_needs_a_modifier_or_an_f_key() {
+        let usable = |key: Key, code: Code, modifiers: Modifiers| {
+            is_usable(&pressed_keybind(&key, code, modifiers).unwrap())
+        };
+        assert!(usable(
+            Key::Named(NamedKey::F4),
+            Code::F4,
+            Modifiers::empty()
+        ));
+        assert!(usable(ch("k"), Code::KeyK, Modifiers::ALT));
+        assert!(usable(ch("k"), Code::KeyK, CTRL | Modifiers::SHIFT));
+        assert!(!usable(ch("k"), Code::KeyK, Modifiers::empty()));
+        assert!(!usable(ch("k"), Code::KeyK, Modifiers::SHIFT));
+        assert!(!usable(
+            Key::Named(NamedKey::Enter),
+            Code::Enter,
+            Modifiers::SHIFT
+        ));
+        assert_eq!(
+            pressed_keybind(
+                &Key::Named(NamedKey::Shift),
+                Code::ShiftLeft,
+                Modifiers::SHIFT
+            ),
+            None
+        );
     }
 }

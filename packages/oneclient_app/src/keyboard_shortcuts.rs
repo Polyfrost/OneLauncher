@@ -29,9 +29,11 @@ pub enum AppShortcut {
 
 static CUSTOM: RwLock<BTreeMap<String, Keybind>> = RwLock::new(BTreeMap::new());
 static RECORDING: AtomicBool = AtomicBool::new(false);
+static HINTS: AtomicBool = AtomicBool::new(true);
 
-/// Uses the keybinds saved in settings from now on.
+/// Uses the keybinds and hint choice saved in settings from now on.
 pub fn apply_keybind_settings(settings: &LauncherSettings) {
+    HINTS.store(settings.keybind_hints, Ordering::Relaxed);
     if let Ok(mut current) = CUSTOM.write()
         && *current != settings.keybinds
     {
@@ -224,8 +226,11 @@ pub fn keybind_text(shortcut: AppShortcut) -> Option<String> {
         .map(|keybind| keybind_label(&keybind))
 }
 
-/// The keybind to show for `shortcut` on buttons and tooltips.
+/// The keybind to show for `shortcut` on buttons and tooltips, unless hints are off.
 pub fn keybind_hint(shortcut: AppShortcut) -> Option<String> {
+    if !HINTS.load(Ordering::Relaxed) {
+        return None;
+    }
     keybind_text(shortcut)
 }
 

@@ -1,10 +1,10 @@
 use freya::prelude::*;
 
-use oneclient_core::settings::Keybind;
+use oneclient_core::settings::{Keybind, LauncherSettings};
 
 use super::{resettable, section_header, settings_page, settings_row};
 use crate::Route;
-use crate::components::{Button, IconType};
+use crate::components::{Button, IconType, toggle};
 use crate::hooks::{use_dispatch, use_overlay_claim_when, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::keyboard_shortcuts::{
@@ -19,7 +19,36 @@ pub struct SettingsKeybinds;
 
 impl Component for SettingsKeybinds {
     fn render(&self) -> impl IntoElement {
+        let settings = use_settings_snapshot().settings;
+        let dispatch = use_dispatch();
+        let hints = use_state({
+            let v = settings.keybind_hints;
+            move || v
+        });
+        let mut first = use_state(|| true);
+        use_side_effect(move || {
+            let hints = *hints.read();
+            if *first.peek() {
+                first.set(false);
+                return;
+            }
+            dispatch.edit_settings(|next| next.keybind_hints = hints);
+        });
+
         settings_page()
+            .child(section_header(t(
+                "oneclient.settings.keybinds.section.general",
+            )))
+            .child(settings_row(
+                IconType::InfoCircle,
+                t("oneclient.settings.keybinds.hints.title"),
+                t("oneclient.settings.keybinds.hints.description"),
+                resettable(
+                    toggle(hints),
+                    hints,
+                    LauncherSettings::default().keybind_hints,
+                ),
+            ))
             .child(section_header(t(
                 "oneclient.settings.keybinds.section.keybinds",
             )))
@@ -247,6 +276,17 @@ inventory::submit! {
         title: "oneclient.layout.settings.tab.keybinds",
         description: "oneclient.layout.search.keybinds.list.description",
         keywords: &["keybinds", "shortcuts", "hotkeys", "keyboard", "keys"],
+        route: Route::SettingsKeybinds {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "keybinds.hints",
+        icon: IconType::InfoCircle,
+        title: "oneclient.settings.keybinds.hints.title",
+        description: "oneclient.settings.keybinds.hints.description",
+        keywords: &["keybinds", "shortcuts", "hints", "tooltip"],
         route: Route::SettingsKeybinds {},
     }
 }

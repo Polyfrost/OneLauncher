@@ -113,6 +113,7 @@ pub struct LauncherSettings {
     pub previous_data_dir: Option<PathBuf>,
     /// Keybinds changed from their default, by action
     pub keybinds: BTreeMap<String, Keybind>,
+    pub keybind_hints: bool,
 }
 
 impl LauncherSettings {
@@ -190,6 +191,7 @@ impl Default for LauncherSettings {
             data_dir: None,
             previous_data_dir: None,
             keybinds: BTreeMap::new(),
+            keybind_hints: true,
         }
     }
 }

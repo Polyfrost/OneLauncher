@@ -46,6 +46,7 @@ async fn a_jar_another_cluster_uses_survives_being_dropped_in() {
             .unwrap();
             oneclient_core::game::materialize_content(
                 &state.services,
+                &state.bundles,
                 &cluster,
                 &game_dir,
                 true,
@@ -100,6 +101,65 @@ async fn a_jar_another_cluster_uses_survives_being_dropped_in() {
 }
 
 #[tokio::test]
+async fn a_jar_removed_in_the_launcher_survives_being_dropped_back_in() {
+    let _dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Readded", "26.2", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    let game_dir = cluster.game_dir().unwrap();
+    let ctx = state.services.content();
+    let mods = cluster.dir().unwrap().join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    let launch = || {
+        oneclient_core::game::materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &game_dir,
+            true,
+            false,
+        )
+    };
+
+    std::fs::write(mods.join("own.jar"), jar("readded")).unwrap();
+    launch().await.unwrap();
+    let hash = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap()[0]
+        .hash
+        .clone();
+    oneclient_content::bundles::remove_artifact_from_cluster(cluster.id, &hash, false, &ctx)
+        .await
+        .unwrap();
+    launch().await.unwrap();
+    assert!(
+        PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let _ = std::fs::remove_file(mods.join("own.jar"));
+
+    std::fs::write(mods.join("own.jar"), jar("readded")).unwrap();
+    launch().await.unwrap();
+    assert!(mods.join("own.jar").exists(), "the launch deleted it");
+    assert_eq!(
+        PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn a_duplicate_jar_does_not_rename_the_linked_mod() {
     let _dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
@@ -116,7 +176,14 @@ async fn a_duplicate_jar_does_not_rename_the_linked_mod() {
         oneclient_common::paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated())
             .unwrap();
     let launch = || {
-        oneclient_core::game::materialize_content(&state.services, &cluster, &game_dir, true, false)
+        oneclient_core::game::materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &game_dir,
+            true,
+            false,
+        )
     };
     let mods = cluster.dir().unwrap().join("mods");
     std::fs::create_dir_all(&mods).unwrap();
@@ -166,6 +233,7 @@ async fn drop_over_damaged_cache(tag: &str, kind: ClusterKind, damage: impl Fn(&
             let game_dir = cluster.game_dir().unwrap();
             oneclient_core::game::materialize_content(
                 &state.services,
+                &state.bundles,
                 &cluster,
                 &game_dir,
                 true,

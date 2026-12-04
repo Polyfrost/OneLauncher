@@ -596,9 +596,9 @@ pub mod frame {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, GWL_STYLE, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT, IsZoomed, MINMAXINFO,
-        STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
-        WM_NCLBUTTONDOWN, WM_STYLECHANGING, WS_CAPTION, WS_THICKFRAME,
+        SIZE_MAXIMIZED, SIZE_RESTORED, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_NCCALCSIZE,
+        WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_SIZE, WM_STYLECHANGING, WS_CAPTION, WS_THICKFRAME,
     };
 
     static RESIZING: AtomicBool = AtomicBool::new(false);
@@ -653,16 +653,24 @@ pub mod frame {
 
     fn decorate(window: &Window, hwnd: HWND) {
         window.set_corner_preference(CornerPreference::Round);
+        extend_frame(hwnd, 1);
+    }
 
+    fn extend_frame(hwnd: HWND, width: i32) {
         let margins = MARGINS {
-            cxLeftWidth: 1,
-            cxRightWidth: 1,
-            cyTopHeight: 1,
-            cyBottomHeight: 1,
+            cxLeftWidth: width,
+            cxRightWidth: width,
+            cyTopHeight: width,
+            cyBottomHeight: width,
         };
         if let Err(err) = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) } {
-            tracing::warn!("failed to extend the window frame for its shadow: {err}");
+            tracing::warn!("failed to extend the window frame into the client area: {err}");
         }
+    }
+
+    fn compose_when_maximized(hwnd: HWND, maximized: bool) {
+        extend_frame(hwnd, i32::from(maximized));
+        let _ = unsafe { SetWindowSubclass(hwnd, Some(subclass), 1, usize::from(maximized)) };
     }
 
     fn install(hwnd: HWND, gpu: &str) {
@@ -671,6 +679,9 @@ pub mod frame {
             return;
         }
         restyle(hwnd);
+        if unsafe { IsZoomed(hwnd) }.as_bool() {
+            compose_when_maximized(hwnd, true);
+        }
         tracing::info!("dropped the window frame styles for {gpu} on OpenGL");
     }
 
@@ -723,7 +734,7 @@ pub mod frame {
         wparam: WPARAM,
         lparam: LPARAM,
         _id: usize,
-        _data: usize,
+        composed: usize,
     ) -> LRESULT {
         unsafe {
             match msg {
@@ -758,6 +769,13 @@ pub mod frame {
                         };
                     }
                     result
+                }
+                WM_SIZE if matches!(wparam.0 as u32, SIZE_MAXIMIZED | SIZE_RESTORED) => {
+                    let maximized = wparam.0 as u32 == SIZE_MAXIMIZED;
+                    if maximized != (composed != 0) {
+                        compose_when_maximized(hwnd, maximized);
+                    }
+                    DefSubclassProc(hwnd, msg, wparam, lparam)
                 }
                 WM_NCDESTROY => {
                     let _ = RemoveWindowSubclass(hwnd, Some(subclass), 1);

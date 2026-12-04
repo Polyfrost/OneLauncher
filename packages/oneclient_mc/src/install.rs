@@ -1314,7 +1314,51 @@ fn assets_tree_missing(index: &Path, objects: &Path) -> bool {
     false
 }
 
+fn modified_nanos(path: &Path) -> Option<u128> {
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()?;
+    Some(
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos(),
+    )
+}
+
+fn stamp_unchanged(stamp: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(stamp) else {
+        return false;
+    };
+    !text.is_empty()
+        && text.lines().all(|line| {
+            line.split_once(' ').is_some_and(|(nanos, path)| {
+                modified_nanos(Path::new(path)).is_some_and(|seen| seen.to_string() == nanos)
+            })
+        })
+}
+
+fn stamp_text(paths: &BTreeSet<PathBuf>) -> String {
+    paths
+        .iter()
+        .filter_map(|path| Some(format!("{} {}\n", modified_nanos(path)?, path.display())))
+        .collect()
+}
+
+fn write_stamp(stamp: &Path, text: &str) {
+    let tmp = stamp.with_extension(format!("stamp.{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(err) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, stamp)) {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(path = %stamp.display(), "failed to save assets stamp: {err}");
+    }
+}
+
 fn asset_objects_missing(index: &Path, objects: &Path, legacy: bool) -> bool {
+    let stamp = index.with_extension("stamp");
+    if stamp_unchanged(&stamp) {
+        return false;
+    }
+
     let parsed = std::fs::File::open(index)
         .map_err(|err| err.to_string())
         .and_then(|file| {
@@ -1328,6 +1372,18 @@ fn asset_objects_missing(index: &Path, objects: &Path, legacy: bool) -> bool {
             return true;
         }
     };
+
+    let mut stamped: BTreeSet<PathBuf> = assets_index
+        .objects
+        .iter()
+        .filter_map(|(name, asset)| {
+            asset_object_path(objects, name, &asset.hash, legacy)
+                .parent()
+                .map(Path::to_path_buf)
+        })
+        .collect();
+    stamped.insert(index.to_path_buf());
+    let text = stamp_text(&stamped);
 
     let missing = assets_index
         .objects
@@ -1345,6 +1401,8 @@ fn asset_objects_missing(index: &Path, objects: &Path, legacy: bool) -> bool {
         return true;
     }
 
+    write_stamp(&stamp, &text);
+
     false
 }
 
@@ -1354,7 +1412,6 @@ pub fn game_files_missing(
     version_info: &VersionInfo,
     java_arch: &str,
     minecraft_updated: bool,
-    verify_asset_objects: bool,
 ) -> McResult<bool> {
     let index = paths::assets_index_dir()?.join(format!("{}.json", version_info.asset_index.id));
     let legacy = uses_legacy_assets(&version_info.assets);
@@ -1364,9 +1421,7 @@ pub fn game_files_missing(
         paths::assets_object_dir()?
     };
 
-    if assets_tree_missing(&index, &objects)
-        || (verify_asset_objects && asset_objects_missing(&index, &objects, legacy))
-    {
+    if assets_tree_missing(&index, &objects) || asset_objects_missing(&index, &objects, legacy) {
         return Ok(true);
     }
 
@@ -2221,6 +2276,35 @@ mod tests {
 
         std::fs::write(&object, b"abcd").unwrap();
         assert!(!asset_objects_missing(&index, &objects, false));
+        assert!(stamp_unchanged(&index.with_extension("stamp")));
+        assert!(!asset_objects_missing(&index, &objects, false));
+
+        std::fs::remove_dir_all(object.parent().unwrap()).unwrap();
+        assert!(!stamp_unchanged(&index.with_extension("stamp")));
+        assert!(asset_objects_missing(&index, &objects, false));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_stamp_never_skips_the_check() {
+        let dir = scratch("assets-bad-stamp");
+        let folder = dir.join("ab");
+        std::fs::create_dir_all(&folder).unwrap();
+        let stamp = dir.join("17.stamp");
+
+        for text in [
+            String::new(),
+            "garbage".to_string(),
+            format!("1 {}", folder.display()),
+        ] {
+            std::fs::write(&stamp, &text).unwrap();
+            assert!(!stamp_unchanged(&stamp), "{text:?}");
+        }
+
+        write_stamp(&stamp, &stamp_text(&BTreeSet::from([folder])));
+        assert!(stamp_unchanged(&stamp));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

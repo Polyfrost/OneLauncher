@@ -101,7 +101,7 @@ impl TextInput {
         self
     }
 
-    /// Lets Ctrl/Cmd+F and Ctrl/Cmd+L focus this field while it is on screen.
+    /// Lets Ctrl/Cmd+F, Ctrl/Cmd+K and Ctrl/Cmd+L focus this field while it is on screen.
     pub fn search(mut self) -> Self {
         self.search = true;
         self

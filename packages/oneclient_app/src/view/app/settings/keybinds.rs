@@ -8,7 +8,7 @@ use crate::components::{Button, IconType, toggle};
 use crate::hooks::{use_dispatch, use_overlay_claim_when, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::keyboard_shortcuts::{
-    AppShortcut, FixedKeys, is_usable, keybind_label, pressed_keybind, set_recording,
+    AppShortcut, is_usable, keybind_label, pressed_keybind, set_recording,
 };
 use crate::layout::SearchItem;
 use crate::theme::{colors, text_size};
@@ -51,8 +51,11 @@ impl Component for SettingsKeybinds {
             .child(section_header(t(
                 "oneclient.settings.keybinds.section.keybinds",
             )))
-            .children(AppShortcut::LISTED.map(|shortcut| KeybindRow { shortcut }.into_element()))
-            .children(FixedKeys::ALL.map(|keys| FixedRow { keys }.into_element()))
+            .children(rows(|shortcut| !matches!(shortcut, AppShortcut::Navbar(_))))
+            .child(section_header(t(
+                "oneclient.settings.keybinds.section.navbar",
+            )))
+            .children(rows(|shortcut| matches!(shortcut, AppShortcut::Navbar(_))))
             .into_element()
     }
 }
@@ -165,8 +168,7 @@ impl Component for KeybindRow {
                 .find(|other| {
                     *other != shortcut && other.keybind(&others).as_ref() == Some(&pressed)
                 })
-                .map(|other| shortcut_text(other).1)
-                .or_else(|| FixedKeys::owning(&pressed).map(|keys| fixed_text(keys).1));
+                .map(|other| shortcut_text(other).1);
             if let Some(title) = taken {
                 problem.set(Some(tf("oneclient.settings.keybinds.taken", &[&t(title)])));
                 return;
@@ -231,30 +233,12 @@ impl Component for KeybindRow {
     }
 }
 
-/// Keys that stay as they are, shown like the others so the column lines up.
-#[derive(PartialEq)]
-struct FixedRow {
-    keys: FixedKeys,
-}
-
-impl Component for FixedRow {
-    fn render(&self) -> impl IntoElement {
-        let keys = self.keys;
-        let fixed = use_state(|| ());
-        let keycap = Button::new()
-            .secondary()
-            .small()
-            .width(Size::px(104.))
-            .text(keys.label());
-        let trailing = rect()
-            .horizontal()
-            .cross_align(Alignment::Center)
-            .spacing(10.)
-            .child(resettable(keycap, fixed, ()))
-            .child(EnabledSwitch { id: keys.id() });
-        let (icon, title, description) = fixed_text(keys);
-        settings_row(icon, t(title), t(description), trailing)
-    }
+fn rows(keep: fn(AppShortcut) -> bool) -> Vec<Element> {
+    AppShortcut::LISTED
+        .into_iter()
+        .filter(|shortcut| keep(*shortcut))
+        .map(|shortcut| KeybindRow { shortcut }.into_element())
+        .collect()
 }
 
 pub fn shortcut_text(shortcut: AppShortcut) -> (IconType, &'static str, &'static str) {
@@ -284,30 +268,30 @@ pub fn shortcut_text(shortcut: AppShortcut) -> (IconType, &'static str, &'static
             "oneclient.settings.keybinds.edit.title",
             "oneclient.settings.keybinds.edit.description",
         ),
+        AppShortcut::Navbar(1) => (
+            IconType::LayoutTop,
+            "oneclient.settings.keybinds.home.title",
+            "oneclient.settings.keybinds.home.description",
+        ),
+        AppShortcut::Navbar(2) => (
+            IconType::LayoutTop,
+            "oneclient.settings.keybinds.versions.title",
+            "oneclient.settings.keybinds.versions.description",
+        ),
+        AppShortcut::Navbar(3) => (
+            IconType::LayoutTop,
+            "oneclient.settings.keybinds.browse.title",
+            "oneclient.settings.keybinds.browse.description",
+        ),
+        AppShortcut::Navbar(_) => (
+            IconType::LayoutTop,
+            "oneclient.settings.keybinds.wardrobe.title",
+            "oneclient.settings.keybinds.wardrobe.description",
+        ),
         _ => (
             IconType::Settings02,
             "oneclient.settings.keybinds.settings.title",
             "oneclient.settings.keybinds.settings.description",
-        ),
-    }
-}
-
-fn fixed_text(keys: FixedKeys) -> (IconType, &'static str, &'static str) {
-    match keys {
-        FixedKeys::Navbar => (
-            IconType::LayoutTop,
-            "oneclient.settings.keybinds.navbar.title",
-            "oneclient.settings.keybinds.navbar.description",
-        ),
-        FixedKeys::InstanceTabs => (
-            IconType::LayersThree01,
-            "oneclient.settings.keybinds.instance_tabs.title",
-            "oneclient.settings.keybinds.instance_tabs.description",
-        ),
-        FixedKeys::CycleTabs => (
-            IconType::ChevronsRight,
-            "oneclient.settings.keybinds.cycle_tabs.title",
-            "oneclient.settings.keybinds.cycle_tabs.description",
         ),
     }
 }

@@ -23,7 +23,7 @@ pub enum AppShortcut {
     StopInstance,
     /// Ctrl/Cmd+I
     EditInstance,
-    /// Ctrl/Cmd+1 to 4, the navbar's pages from the left
+    /// Ctrl/Cmd+1 to 4: Home, Versions, Browse and Wardrobe
     Navbar(u8),
 }
 
@@ -54,8 +54,12 @@ pub fn set_recording(recording: bool) {
 
 impl AppShortcut {
     /// The shortcuts with one keybind each, in the order settings lists them.
-    pub const LISTED: [Self; 6] = [
+    pub const LISTED: [Self; 10] = [
         Self::OpenSettings,
+        Self::Navbar(1),
+        Self::Navbar(2),
+        Self::Navbar(3),
+        Self::Navbar(4),
         Self::Back,
         Self::Forward,
         Self::StartInstance,
@@ -73,9 +77,10 @@ impl AppShortcut {
             Self::StopInstance => "stop",
             Self::EditInstance => "edit",
             Self::FocusSearch => "search",
-            Self::Navbar(_) => FixedKeys::Navbar.id(),
-            Self::InstanceTab(_) => FixedKeys::InstanceTabs.id(),
-            Self::NextTab | Self::PreviousTab => FixedKeys::CycleTabs.id(),
+            Self::Navbar(1) => "home",
+            Self::Navbar(2) => "versions",
+            Self::Navbar(3) => "browse",
+            Self::Navbar(_) => "wardrobe",
         }
     }
 
@@ -122,7 +127,8 @@ fn default_keybind(shortcut: AppShortcut, primary: Modifiers) -> Option<Keybind>
         AppShortcut::StartInstance => "Enter",
         AppShortcut::StopInstance => ".",
         AppShortcut::EditInstance => "i",
-        _ => return None,
+        AppShortcut::Navbar(n) => return Some(with_modifiers(&n.to_string(), primary)),
+        AppShortcut::FocusSearch => return None,
     };
     Some(with_modifiers(key, primary))
 }
@@ -185,23 +191,10 @@ pub fn pressed_keybind(key: &Key, code: Code, modifiers: Modifiers) -> Option<Ke
     Some(with_modifiers(&name, modifiers))
 }
 
-/// The number on the physical key, so every layout gets the same pages.
+/// The number on the physical key, so a layout that types another character there still has it.
 fn digit(code: Code) -> Option<u8> {
     let name = format!("{code:?}");
-    name.strip_prefix("Digit")?
-        .parse::<u8>()
-        .ok()
-        .filter(|n| (1..=4).contains(n))
-}
-
-/// Shortcuts held to a fixed key, which no setting changes.
-fn fixed_shortcut(
-    code: Code,
-    held: Modifiers,
-    primary: Modifiers,
-) -> Option<AppShortcut> {
-    let n = digit(code).filter(|n| *n <= 4)?;
-    (held == primary).then_some(AppShortcut::Navbar(n))
+    name.strip_prefix("Digit")?.parse::<u8>().ok()
 }
 
 fn find_shortcut(
@@ -213,17 +206,14 @@ fn find_shortcut(
 ) -> Option<AppShortcut> {
     let held =
         modifiers & (Modifiers::CONTROL | Modifiers::META | Modifiers::ALT | Modifiers::SHIFT);
-    if let Some(fixed) = fixed_shortcut(code, held, primary) {
-        return Some(fixed);
-    }
     let pressed = pressed_keybind(key, code, held)?;
+    let number = digit(code).map(|n| with_modifiers(&n.to_string(), held));
     let listed = AppShortcut::LISTED.into_iter().find(|shortcut| {
-        custom
+        let keybind = custom
             .get(shortcut.id())
             .cloned()
-            .or_else(|| default_keybind(*shortcut, primary))
-            .as_ref()
-            == Some(&pressed)
+            .or_else(|| default_keybind(*shortcut, primary));
+        keybind.as_ref() == Some(&pressed) || (keybind.is_some() && keybind == number)
     });
     listed.or_else(|| {
         (pressed == with_modifiers("f", primary) || pressed == with_modifiers("l", primary))
@@ -245,59 +235,6 @@ pub fn keybind_hint(shortcut: AppShortcut) -> Option<String> {
         return None;
     }
     keybind_text(shortcut)
-}
-
-/// Shortcuts held to fixed keys, listed under Keybinds in settings by group.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FixedKeys {
-    Navbar,
-    InstanceTabs,
-    CycleTabs,
-}
-
-impl FixedKeys {
-    pub const ALL: [Self; 3] = [Self::Navbar, Self::InstanceTabs, Self::CycleTabs];
-
-    /// The group a keybind belongs to, if it is one of the fixed keys.
-    pub fn owning(keybind: &Keybind) -> Option<Self> {
-        let primary = primary();
-        let digit = keybind
-            .key
-            .parse::<u8>()
-            .ok()
-            .filter(|n| (1..=9).contains(n));
-        if keybind.key == "Tab" && keybind.ctrl && !keybind.meta && !keybind.alt {
-            Some(Self::CycleTabs)
-        } else if digit.is_some()
-            && *keybind == with_modifiers(&keybind.key, primary | Modifiers::ALT)
-        {
-            Some(Self::InstanceTabs)
-        } else if digit.is_some_and(|n| n <= 4) && *keybind == with_modifiers(&keybind.key, primary)
-        {
-            Some(Self::Navbar)
-        } else {
-            None
-        }
-    }
-
-    /// The name the group is turned off under.
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Navbar => "navbar",
-            Self::InstanceTabs => "instance_tabs",
-            Self::CycleTabs => "cycle_tabs",
-        }
-    }
-
-    pub fn label(self) -> String {
-        let primary = primary();
-        let keybind = match self {
-            Self::Navbar => with_modifiers("1-4", primary),
-            Self::InstanceTabs => with_modifiers("1-9", primary | Modifiers::ALT),
-            Self::CycleTabs => with_modifiers("Tab", Modifiers::CONTROL),
-        };
-        keybind_label(&keybind)
-    }
 }
 
 /// F1 to F35, which work with no modifier held.

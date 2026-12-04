@@ -159,7 +159,7 @@ fn navbar_center(is_small: bool) -> impl IntoElement {
     let keyed_browse = browse_target.clone();
     let on_key = move |e: Event<KeyboardEventData>| {
         let Some(AppShortcut::Navbar(n)) =
-            app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta())
+            app_shortcut(&e.key, e.code, e.modifiers)
         else {
             return;
         };

@@ -1,6 +1,7 @@
 //! App-wide keyboard shortcuts, read the same way in every window.
 
 use freya::prelude::*;
+use oneclient_core::settings::Keybind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AppShortcut {
@@ -22,8 +23,127 @@ pub enum AppShortcut {
     Navbar(u8),
 }
 
+impl AppShortcut {
+    /// The shortcuts with one keybind each, in the order settings lists them.
+    pub const LISTED: [Self; 6] = [
+        Self::OpenSettings,
+        Self::Back,
+        Self::Forward,
+        Self::StartInstance,
+        Self::StopInstance,
+        Self::EditInstance,
+    ];
+}
+
+fn primary() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CONTROL
+    }
+}
+
+fn with_modifiers(key: &str, modifiers: Modifiers) -> Keybind {
+    Keybind {
+        key: key.to_string(),
+        ctrl: modifiers.contains(Modifiers::CONTROL),
+        meta: modifiers.contains(Modifiers::META),
+        alt: modifiers.contains(Modifiers::ALT),
+        shift: modifiers.contains(Modifiers::SHIFT),
+    }
+}
+
+fn default_keybind(shortcut: AppShortcut, primary: Modifiers) -> Option<Keybind> {
+    let key = match shortcut {
+        AppShortcut::OpenSettings => ",",
+        AppShortcut::Back => "[",
+        AppShortcut::Forward => "]",
+        AppShortcut::StartInstance => "Enter",
+        AppShortcut::StopInstance => ".",
+        AppShortcut::EditInstance => "i",
+        _ => return None,
+    };
+    Some(with_modifiers(key, primary))
+}
+
+/// The physical key's character, for layouts whose typed character is not plain ASCII.
+fn code_char(code: Code) -> Option<char> {
+    let name = format!("{code:?}");
+    if let Some(letter) = name.strip_prefix("Key")
+        && letter.len() == 1
+    {
+        return letter.chars().next().map(|c| c.to_ascii_lowercase());
+    }
+    if let Some(digit) = name.strip_prefix("Digit")
+        && digit.len() == 1
+    {
+        return digit.chars().next();
+    }
+    Some(match code {
+        Code::Comma => ',',
+        Code::Period => '.',
+        Code::BracketLeft => '[',
+        Code::BracketRight => ']',
+        Code::Slash => '/',
+        Code::Backslash => '\\',
+        Code::Semicolon => ';',
+        Code::Quote => '\'',
+        Code::Minus => '-',
+        Code::Equal => '=',
+        Code::Backquote => '`',
+        _ => return None,
+    })
+}
+
+/// The pressed key with the modifiers held, or nothing for a lone modifier.
 /// The typed character decides, and the physical key stands in when that character is not plain ASCII.
-pub fn app_shortcut(
+pub fn pressed_keybind(key: &Key, code: Code, modifiers: Modifiers) -> Option<Keybind> {
+    let name = match key {
+        Key::Character(c) => {
+            let mut chars = c.chars();
+            match (chars.next(), chars.next()) {
+                (Some(' '), None) => "Space".to_string(),
+                (Some(ch), None) if ch.is_ascii_graphic() => ch.to_ascii_lowercase().to_string(),
+                _ => code_char(code)?.to_string(),
+            }
+        }
+        Key::Named(
+            NamedKey::Shift
+            | NamedKey::Control
+            | NamedKey::Meta
+            | NamedKey::Alt
+            | NamedKey::AltGraph
+            | NamedKey::Fn
+            | NamedKey::FnLock
+            | NamedKey::CapsLock
+            | NamedKey::NumLock
+            | NamedKey::Unidentified,
+        ) => return None,
+        Key::Named(named) => format!("{named:?}"),
+    };
+    Some(with_modifiers(&name, modifiers))
+}
+
+/// The number on the physical key, so every layout gets the same pages.
+fn digit(code: Code) -> Option<u8> {
+    let name = format!("{code:?}");
+    name.strip_prefix("Digit")?
+        .parse::<u8>()
+        .ok()
+        .filter(|n| (1..=4).contains(n))
+}
+
+/// Shortcuts held to a fixed key, which no setting changes.
+fn fixed_shortcut(
+    code: Code,
+    held: Modifiers,
+    primary: Modifiers,
+) -> Option<AppShortcut> {
+    let n = digit(code).filter(|n| *n <= 4)?;
+    (held == primary).then_some(AppShortcut::Navbar(n))
+}
+
+fn find_shortcut(
     key: &Key,
     code: Code,
     modifiers: Modifiers,
@@ -31,49 +151,21 @@ pub fn app_shortcut(
 ) -> Option<AppShortcut> {
     let held =
         modifiers & (Modifiers::CONTROL | Modifiers::META | Modifiers::ALT | Modifiers::SHIFT);
-    if held != primary {
-        return None;
+    if let Some(fixed) = fixed_shortcut(code, held, primary) {
+        return Some(fixed);
     }
-    let digit = match code {
-        Code::Digit1 => Some(1),
-        Code::Digit2 => Some(2),
-        Code::Digit3 => Some(3),
-        Code::Digit4 => Some(4),
-        _ => None,
-    };
-    if let Some(n) = digit {
-        return Some(AppShortcut::Navbar(n));
-    }
-    let typed = match key {
-        Key::Character(c) => {
-            let mut chars = c.chars();
-            match (chars.next(), chars.next()) {
-                (Some(ch), None) if ch.is_ascii_graphic() => Some(ch.to_ascii_lowercase()),
-                _ => None,
-            }
-        }
-        Key::Named(NamedKey::Enter) => return Some(AppShortcut::StartInstance),
-        _ => return None,
-    };
-    let typed = typed.or(match code {
-        Code::Comma => Some(','),
-        Code::KeyF => Some('f'),
-        Code::KeyL => Some('l'),
-        Code::BracketLeft => Some('['),
-        Code::BracketRight => Some(']'),
-        Code::Period => Some('.'),
-        Code::KeyI => Some('i'),
-        _ => None,
-    })?;
-    match typed {
-        ',' => Some(AppShortcut::OpenSettings),
-        'f' | 'l' => Some(AppShortcut::FocusSearch),
-        '[' => Some(AppShortcut::Back),
-        ']' => Some(AppShortcut::Forward),
-        '.' => Some(AppShortcut::StopInstance),
-        'i' => Some(AppShortcut::EditInstance),
-        _ => None,
-    }
+    let pressed = pressed_keybind(key, code, held)?;
+    let listed = AppShortcut::LISTED
+        .into_iter()
+        .find(|shortcut| default_keybind(*shortcut, primary).as_ref() == Some(&pressed));
+    listed.or_else(|| {
+        (pressed == with_modifiers("f", primary) || pressed == with_modifiers("l", primary))
+            .then_some(AppShortcut::FocusSearch)
+    })
+}
+
+pub fn app_shortcut(key: &Key, code: Code, modifiers: Modifiers) -> Option<AppShortcut> {
+    find_shortcut(key, code, modifiers, primary())
 }
 
 #[cfg(test)]
@@ -88,11 +180,11 @@ mod tests {
     }
 
     fn mac(key: Key, code: Code, modifiers: Modifiers) -> Option<AppShortcut> {
-        app_shortcut(&key, code, modifiers, CMD)
+        find_shortcut(&key, code, modifiers, CMD)
     }
 
     fn pc(key: Key, code: Code, modifiers: Modifiers) -> Option<AppShortcut> {
-        app_shortcut(&key, code, modifiers, CTRL)
+        find_shortcut(&key, code, modifiers, CTRL)
     }
 
     #[test]

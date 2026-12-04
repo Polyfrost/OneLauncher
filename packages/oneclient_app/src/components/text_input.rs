@@ -360,7 +360,7 @@ impl Component for TextInput {
         });
         input = input.on_pre_key_down(move |e: Event<KeyboardEventData>| {
             // A focused input swallows every key; Ctrl/Cmd+Enter keeps its meaning here
-            if app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta())
+            if app_shortcut(&e.key, e.code, e.modifiers)
                 .is_some_and(|shortcut| shortcut != AppShortcut::StartInstance)
             {
                 return false;

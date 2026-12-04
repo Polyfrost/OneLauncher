@@ -49,6 +49,21 @@ pub struct ViewState {
     pub filters: BTreeMap<String, String>,
 }
 
+/// A key with the modifiers held for it, such as Cmd+[ or F8
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct Keybind {
+    pub key: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ctrl: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub meta: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub alt: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shift: bool,
+}
+
 pub const CURRENT_SETTINGS_VERSION: u32 = 3;
 
 const LEGACY_DEFAULT_MEM_MAX: u32 = 4096;

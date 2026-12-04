@@ -160,7 +160,7 @@ impl Component for AnimatedAppOutlet {
                 return;
             }
 
-            match app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta()) {
+            match app_shortcut(&e.key, e.code, e.modifiers) {
                 Some(AppShortcut::OpenSettings) => {
                     if let Some(settings) = settings_shortcut(&route, key_claims.any()) {
                         let _ = RouterContext::get().push(settings);

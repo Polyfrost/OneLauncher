@@ -192,7 +192,7 @@ impl Component for SettingsShell {
             last_route.set(route.clone());
             search.set_if_modified(String::new());
         }
-        let slide = crate::motion::use_menu_slide(&route, |_, _| if searching { 0. } else { -24. });
+        let opacity = crate::motion::use_sidebar_reveal(&route, |_| !searching);
         let children: Vec<Element> = if !searching {
             vec![Outlet::<Route>::new().into_element()]
         } else {
@@ -270,9 +270,9 @@ impl Component for SettingsShell {
                                 .height(Size::flex(1.))
                                 .overflow(Overflow::Clip)
                                 .child(crate::ui::entrance_motion_layer(
-                                    slide,
                                     0.,
-                                    1.,
+                                    0.,
+                                    opacity,
                                     pane.height(Size::fill())
                                         .scrollbar_gutter(true)
                                         .padding(Gaps::new(0., FULL_PAGE_SCROLL_INSET, 8., 0.)),
@@ -324,9 +324,9 @@ impl Component for SettingsShell {
                             .padding(Gaps::new(0., 0., layout.padding, 0.))
                             .overflow(Overflow::Clip)
                             .child(crate::ui::entrance_motion_layer(
-                                slide,
                                 0.,
-                                1.,
+                                0.,
+                                opacity,
                                 pane.height(Size::fill()).padding(Gaps::new(
                                     CONTENT_TOP,
                                     layout.padding,

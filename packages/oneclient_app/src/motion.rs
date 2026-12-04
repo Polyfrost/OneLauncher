@@ -28,6 +28,36 @@ pub fn use_animations_enabled() -> bool {
     use_settings_snapshot().settings.animations_enabled
 }
 
+/// A sidebar selection stays within the pane's bounds throughout the transition.
+pub(crate) fn use_sidebar_reveal<T: Clone + PartialEq + 'static>(
+    selection: &T,
+    can_reveal: impl FnOnce(&T) -> bool,
+) -> f32 {
+    let enabled = use_animations_enabled();
+    let mut previous = use_state(|| selection.clone());
+    let mut reveal = use_animation(|_| AnimNum::new(0.86, 1.).time(150).ease(Ease::Out));
+    let changed = {
+        let previous = previous.peek();
+        (&*previous != selection).then(|| can_reveal(&previous))
+    };
+    if let Some(allowed) = changed {
+        previous.set(selection.clone());
+        if enabled && allowed {
+            reveal.start();
+        } else {
+            reveal.finish();
+        }
+    } else if !enabled && *reveal.is_running().peek() {
+        reveal.finish();
+    }
+
+    if enabled && *reveal.is_running().read() {
+        reveal.read().value()
+    } else {
+        1.
+    }
+}
+
 /// Slide newly selected content into place without blanking the pane or moving its chrome.
 pub(crate) fn use_menu_slide<T: Clone + PartialEq + 'static>(
     selection: &T,

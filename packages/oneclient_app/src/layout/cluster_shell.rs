@@ -152,16 +152,10 @@ impl Component for ClusterShell {
         let layout = WorkspaceLayout::current();
         let (cluster_id, active_tab) =
             route_cluster(&route).unwrap_or((0, ClusterViewShellTab::Overview));
-        let slide = crate::motion::use_menu_slide(
-            &(cluster_id, active_tab),
-            |&(from_instance, from), &(to_instance, to)| {
-                if from_instance == to_instance {
-                    24. * f32::from(to as i8 - from as i8).signum()
-                } else {
-                    0.
-                }
-            },
-        );
+        let opacity =
+            crate::motion::use_sidebar_reveal(&(cluster_id, active_tab), |&(from_instance, _)| {
+                from_instance == cluster_id
+            });
         // Settings and Overview put their scrollbar in this inset from inside their viewport.
         let pane_right = if matches!(
             active_tab,
@@ -270,9 +264,9 @@ impl Component for ClusterShell {
                             }))
                             .child(rect().width(Size::fill()).height(Size::flex(1.)).child(
                                 crate::ui::entrance_motion_layer(
-                                    slide,
                                     0.,
-                                    1.,
+                                    0.,
+                                    opacity,
                                     Outlet::<Route>::new(),
                                 ),
                             )),

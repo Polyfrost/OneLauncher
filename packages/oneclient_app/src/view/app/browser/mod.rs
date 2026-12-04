@@ -799,12 +799,13 @@ mod tests {
         );
 
         let installed = Installed {
+            unversioned_enabled: None,
             source: InstallSource::Manual,
             bundled_version: None,
             versions: vec![InstalledVersion {
                 version_id: "0.9.4-beta.1".to_string(),
                 display_version: None,
-                hash: None,
+                hash: Some("linked-beta".to_owned()),
                 enabled: true,
                 source: InstallSource::Manual,
                 bundle: None,

@@ -705,6 +705,7 @@ mod tests {
                         game_log: true,
                         datapacks: true,
                         mod_tabs: true,
+                        litematica: false,
                     },
                     Some(GameFolder {
                         path: std::path::PathBuf::new(),
@@ -778,6 +779,7 @@ mod tests {
                         game_log: true,
                         datapacks: true,
                         mod_tabs: true,
+                        litematica: false,
                     },
                     Some(GameFolder {
                         path: std::path::PathBuf::new(),
@@ -839,6 +841,7 @@ mod tests {
                         game_log: true,
                         datapacks: true,
                         mod_tabs: true,
+                        litematica: false,
                     },
                     None,
                     WorkspaceLayout::for_size(800., 600., false),

@@ -1045,12 +1045,29 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
     let Some(on_disk) = jars_on_disk(&state.services, &dir, &linked).await else {
         return false;
     };
+    let materialized = match cluster.game_dir() {
+        Ok(game_dir) => {
+            let _guard = manifest::lock().await;
+            manifest::load(&game_dir, manifest::MANIFEST_NAME)
+                .await
+                .filter(|loaded| loaded.cluster_id == cluster.id)
+        }
+        Err(_) => None,
+    };
     let added: Vec<&str> = on_disk
         .iter()
         .filter(|(name, hash)| {
             !linked
                 .iter()
                 .any(|link| link.hash == *hash || link.cluster_file_name == *name)
+        })
+        .filter(|(name, hash)| {
+            let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
+            !materialized.as_ref().is_some_and(|m| {
+                m.entries
+                    .iter()
+                    .any(|entry| entry.path == relative && entry.hash == *hash)
+            })
         })
         .map(|(name, _)| name.as_str())
         .collect();
@@ -2817,7 +2834,11 @@ async fn duplicates_linked_file(
     else {
         return false;
     };
-    if path.file_name().and_then(|n| n.to_str()) == Some(link.cluster_file_name.as_str()) {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(&link.cluster_file_name))
+    {
         return false;
     }
 

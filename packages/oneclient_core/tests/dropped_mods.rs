@@ -321,3 +321,70 @@ async fn an_unreadable_cache_file_leaves_the_dropped_jar_alone() {
 async fn an_isolated_cluster_keeps_a_jar_whose_cache_file_is_damaged() {
     drop_over_damaged_cache("dropped-isolated", ClusterKind::Modded, flip_last_byte).await;
 }
+
+#[tokio::test]
+async fn an_unlinked_launcher_copy_is_not_taken_back_as_a_user_mod() {
+    let _dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions {
+                kind: ClusterKind::Modded,
+                ..CreateClusterOptions::new("Old layout", "26.2", GameLoader::Fabric)
+            },
+        )
+        .await
+        .unwrap();
+    let game_dir = cluster.game_dir().unwrap();
+    let ctx = state.services.content();
+    let mods = game_dir.join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    let launch = || {
+        oneclient_core::game::materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &game_dir,
+            false,
+            false,
+        )
+    };
+
+    std::fs::write(mods.join("bundled.jar"), jar("bundled")).unwrap();
+    launch().await.unwrap();
+    let linked = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert!(mods.join("bundled.jar").exists());
+
+    oneclient_db::dao::artifact::unlink_cluster_artifact(
+        &state.services.db,
+        cluster.id,
+        &linked[0].hash,
+    )
+    .await
+    .unwrap();
+
+    assert!(!sync_cluster_mods(&state, cluster.id).await);
+    assert!(
+        PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap()
+            .is_empty(),
+        "live sync took it back"
+    );
+
+    launch().await.unwrap();
+    assert!(
+        PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the launch took it back"
+    );
+    assert!(!mods.join("bundled.jar").exists(), "the launch kept it");
+}

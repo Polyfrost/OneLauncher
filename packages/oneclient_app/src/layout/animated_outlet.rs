@@ -203,6 +203,12 @@ impl Component for AnimatedAppOutlet {
                     }
                     return;
                 }
+                Some(AppShortcut::EditInstance) => {
+                    if let Some(cluster_id) = target_cluster {
+                        let _ = RouterContext::get().push(Route::ClusterSettings { cluster_id });
+                    }
+                    return;
+                }
                 None => {}
             }
 

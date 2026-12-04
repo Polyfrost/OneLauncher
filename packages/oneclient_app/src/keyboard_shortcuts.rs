@@ -16,6 +16,8 @@ pub enum AppShortcut {
     StartInstance,
     /// Ctrl/Cmd+.
     StopInstance,
+    /// Ctrl/Cmd+I
+    EditInstance,
 }
 
 /// The typed character decides, and the physical key stands in when that character is not plain ASCII.
@@ -48,6 +50,7 @@ pub fn app_shortcut(
         Code::BracketLeft => Some('['),
         Code::BracketRight => Some(']'),
         Code::Period => Some('.'),
+        Code::KeyI => Some('i'),
         _ => None,
     })?;
     match typed {
@@ -56,6 +59,7 @@ pub fn app_shortcut(
         '[' => Some(AppShortcut::Back),
         ']' => Some(AppShortcut::Forward),
         '.' => Some(AppShortcut::StopInstance),
+        'i' => Some(AppShortcut::EditInstance),
         _ => None,
     }
 }
@@ -88,6 +92,7 @@ mod tests {
             ("[", Code::BracketLeft, AppShortcut::Back),
             ("]", Code::BracketRight, AppShortcut::Forward),
             (".", Code::Period, AppShortcut::StopInstance),
+            ("i", Code::KeyI, AppShortcut::EditInstance),
         ] {
             assert_eq!(mac(ch(key), code, CMD | Modifiers::CAPS_LOCK), Some(shortcut));
             assert_eq!(pc(ch(key), code, CTRL), Some(shortcut));

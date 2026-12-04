@@ -578,11 +578,9 @@ impl JavaService {
             };
 
             match result {
-                Err(err) if !matches!(err, JavaError::Cancelled | JavaError::Events(_)) => {
+                Err(err) if asks_again_after(&err) => {
                     tracing::warn!(major, %source, "Java install failed, asking again: {err}");
-                    failure = Some(format!(
-                        "Installing Java {major} from {source} failed: {err}"
-                    ));
+                    failure = Some(install_failure(major, &source, &err));
                 }
                 result => return result,
             }
@@ -708,14 +706,24 @@ impl JavaService {
     }
 }
 
+fn asks_again_after(err: &JavaError) -> bool {
+    !matches!(
+        err,
+        JavaError::Cancelled | JavaError::Events(_) | JavaError::Store(_)
+    )
+}
+
+fn install_failure(major: u32, source: &str, err: &JavaError) -> String {
+    let mut cause: &dyn std::error::Error = err;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    format!("Installing Java {major} from {source} failed: {cause}")
+}
+
 fn java_prompt(major: u32, failure: Option<&str>) -> Prompt<JavaPromptAnswer> {
     let (title, body) = match failure {
-        Some(failure) => (
-            "Java download failed",
-            format!(
-                "Download again with any vendor, choose an existing installation folder, or cancel. {failure}"
-            ),
-        ),
+        Some(failure) => ("Java download failed", failure.to_string()),
         None => (
             "Java required",
             format!(
@@ -880,6 +888,26 @@ mod tests {
         assert_eq!(prompts[1].0, "Java download failed");
         assert!(prompts[1].1.contains("no-such-vendor"), "{}", prompts[1].1);
         assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_install_failure_names_its_root_cause() {
+        let err = JavaError::ArchiveExtract {
+            archive: "/very/long/path/to/OpenJDK21U-jdk_x64_windows_hotspot.zip".to_string(),
+            source: std::io::Error::other("No space left on device"),
+        };
+        assert_eq!(
+            install_failure(21, "Adoptium", &err),
+            "Installing Java 21 from Adoptium failed: No space left on device"
+        );
+    }
+
+    #[test]
+    fn store_failures_end_the_prompt_loop() {
+        let store = JavaError::Store(crate::store::StoreError::new(std::io::Error::other("db")));
+        assert!(!asks_again_after(&store));
+        assert!(!asks_again_after(&JavaError::Cancelled));
+        assert!(asks_again_after(&JavaError::PackageNotFound { major: 21 }));
     }
 
     #[test]

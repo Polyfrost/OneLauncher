@@ -3186,11 +3186,36 @@ async fn an_archive_that_fails_to_stage_keeps_the_previous_catalog() {
 
     let before = state.bundles.catalog_revision();
     assert!(!state.bundles.sync(&content).await.unwrap());
+    assert!(state.bundles.is_incomplete());
 
     let root = oneclient_common::paths::bundles_dir().unwrap();
     assert_eq!(state.bundles.catalog_revision(), before);
     assert_eq!(listed_bundles(&state, &content).await, [BUNDLE]);
     assert!(!root.join("bundles/stages-fine.mrpack").exists());
+}
+
+#[tokio::test]
+async fn an_offline_sync_stays_incomplete_until_the_server_answers() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let mut content = content_serving(
+        &state,
+        vec![("fabric", "/reachable-once.mrpack", mrpack("reachable-once").await)],
+    )
+    .await;
+    assert!(state.bundles.sync(&content).await.unwrap());
+    assert!(!state.bundles.is_incomplete());
+
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    content.net = oneclient_net::RequestClient::new(oneclient_net::NetConfig {
+        meta_url_base: format!("http://127.0.0.1:{port}"),
+        ..oneclient_net::NetConfig::default()
+    })
+    .unwrap();
+
+    assert!(!state.bundles.sync(&content).await.unwrap());
+    assert!(state.bundles.is_incomplete());
 }
 
 #[tokio::test]
@@ -3614,9 +3639,16 @@ async fn deleting_a_bundled_mod_removes_its_file_and_restoring_reinstalls_it() {
     let game_dir =
         oneclient_common::paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated())
             .unwrap();
-    oneclient_core::game::materialize_content(&state.services, &cluster, &game_dir, false, false)
-        .await
-        .unwrap();
+    oneclient_core::game::materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &game_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     let name = artifact_dao::get_cluster_artifact(&state.services.db, cluster_id, &sha1)
         .await
         .unwrap()
@@ -3630,9 +3662,16 @@ async fn deleting_a_bundled_mod_removes_its_file_and_restoring_reinstalls_it() {
         .unwrap();
     assert!(!linked(&state, cluster_id, &sha1).await);
     // The shared folder is last claimed by this cluster so the jar goes at the next launch
-    oneclient_core::game::materialize_content(&state.services, &cluster, &game_dir, false, false)
-        .await
-        .unwrap();
+    oneclient_core::game::materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &game_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(!jar.exists(), "{} left behind", jar.display());
     install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
         .await

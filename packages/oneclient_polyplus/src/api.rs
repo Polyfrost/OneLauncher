@@ -11,10 +11,12 @@ use uuid::Uuid;
 
 use oneclient_auth::MinecraftAccount;
 
-use crate::session::{build_socket_client, login};
+use crate::session::{build_socket_client, login, refresh};
 use crate::{PlusError, REQUEST_TIMEOUT, base_url, plus_blocked};
 
 pub(crate) const TOKEN_LIFETIME: Duration = Duration::from_secs(100 * 60);
+const TOKEN_EXPIRY: Duration = Duration::from_secs(115 * 60);
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 static CLIENT: LazyLock<Result<reqwest::Client, String>> =
@@ -262,23 +264,59 @@ pub(crate) fn client() -> Result<&'static reqwest::Client, PlusError> {
         .map_err(|err| PlusError::Client(err.clone()))
 }
 
-pub(crate) async fn token_for(account: &MinecraftAccount, stale: Option<&str>) -> Result<String, PlusError> {
+pub(crate) async fn token_for(
+    account: &MinecraftAccount,
+    stale: Option<&str>,
+) -> Result<String, PlusError> {
     let key = (base_url(), account.id);
     let mut tokens = TOKENS.lock().await;
-    if let Some((token, issued)) = tokens.get(&key)
+    let cached = tokens
+        .get(&key)
+        .filter(|(token, _)| stale != Some(token.as_str()))
+        .cloned();
+    if let Some((token, issued)) = &cached
         && issued.elapsed() < TOKEN_LIFETIME
-        && stale != Some(token.as_str())
     {
         return Ok(token.clone());
     }
 
-    let token = login(client()?, account).await?;
+    let renewable = cached
+        .filter(|(_, issued)| issued.elapsed() < TOKEN_EXPIRY)
+        .map(|(token, _)| token);
+    let token = match renewable {
+        Some(token) => match refresh(client()?, &token).await {
+            Ok(token) => token,
+            Err(err) if err.status().is_some_and(|status| (400..500).contains(&status)) => {
+                login(client()?, account).await?
+            }
+            Err(err) => return Err(err),
+        },
+        None => login(client()?, account).await?,
+    };
     tokens.insert(key, (token.clone(), Instant::now()));
     Ok(token)
 }
 
+pub async fn launch_token(account: &MinecraftAccount) -> Option<String> {
+    if plus_blocked() || !account.is_microsoft() {
+        return None;
+    }
+
+    match tokio::time::timeout(HANDOFF_TIMEOUT, token_for(account, None)).await {
+        Ok(Ok(token)) => Some(token),
+        Ok(Err(err)) => {
+            tracing::debug!("[plus] no token to hand to the game: {err}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 pub(crate) async fn forget_token(account: Uuid) {
-    TOKENS.lock().await.retain(|(_, owner), _| *owner != account);
+    TOKENS
+        .lock()
+        .await
+        .retain(|(_, owner), _| *owner != account);
 }
 
 pub(crate) async fn send_authorized(
@@ -813,6 +851,34 @@ pub async fn create_checkout(
         "products": products,
     });
     json_authorized(account, Method::POST, "/v1/checkout/create", Some(&body)).await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Granted {
+    Cosmetic {
+        #[serde(default)]
+        cosmetic_ids: Vec<i32>,
+        #[serde(default)]
+        emote_ids: Vec<i32>,
+    },
+    Coupon {
+        code: String,
+    },
+    External {
+        name: String,
+        message: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+pub async fn redeem_gift_code(
+    account: &MinecraftAccount,
+    code: &str,
+) -> Result<Vec<Granted>, PlusError> {
+    let body = serde_json::json!({ "code": code });
+    json_authorized(account, Method::POST, "/v1/gift-codes/redeem", Some(&body)).await
 }
 
 pub async fn transactions(account: &MinecraftAccount) -> Result<Vec<Transaction>, PlusError> {

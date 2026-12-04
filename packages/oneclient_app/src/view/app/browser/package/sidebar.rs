@@ -7,7 +7,8 @@ use crate::components::{Button, Icon, IconType};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::utils::shorten;
+use crate::utils::{shorten, version_sort_key};
+use oneclient_common::version::parse_mc_version;
 
 const BUTTON_NAME_CHARS: usize = 22;
 
@@ -158,12 +159,20 @@ pub(super) fn sidebar(
                 .into_element(),
         })
         .maybe_child(import_prompt.map(|mut prompt| {
+            let loading = *prompt.read();
             Button::new()
                 .secondary()
                 .width(Size::fill())
-                .enabled(!installing && !waiting)
+                .enabled(!installing && !waiting && !loading)
                 .on_press(move |_| prompt.set(true))
-                .child(Icon::new(IconType::Plus).size(14.))
+                .child(
+                    Icon::new(if loading {
+                        IconType::Loading02
+                    } else {
+                        IconType::Plus
+                    })
+                    .size(14.),
+                )
                 .text(t("oneclient.browser.package.sidebar.add_to_instance"))
                 .into_element()
         }))
@@ -351,7 +360,7 @@ fn details_card(project: &ProjectDetail) -> impl IntoElement {
     if !project.game_versions.is_empty() {
         rows.push(pill_detail(
             t("oneclient.browser.package.sidebar.versions"),
-            &project.game_versions,
+            &newest_releases_first(&project.game_versions),
         ));
     }
     if !project.loaders.is_empty() {
@@ -379,6 +388,25 @@ fn details_card(project: &ProjectDetail) -> impl IntoElement {
         &project.updated.format("%Y-%m-%d").to_string(),
     ));
     card(t("oneclient.browser.package.sidebar.details"), rows)
+}
+
+fn newest_releases_first(versions: &[String]) -> Vec<String> {
+    let releases: Vec<String> = versions
+        .iter()
+        .filter(|v| {
+            v.split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                && parse_mc_version(v).is_some()
+        })
+        .cloned()
+        .collect();
+    let mut shown = if releases.is_empty() {
+        versions.to_vec()
+    } else {
+        releases
+    };
+    shown.sort_by_key(|v| std::cmp::Reverse(version_sort_key(v)));
+    shown
 }
 
 fn detail_row(icon: IconType, key: &str, value: &str) -> Element {
@@ -475,5 +503,47 @@ impl Component for LinkRow {
                     .font_size(text_size(12.))
                     .color(colors::code_info()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newest_releases_first;
+
+    #[test]
+    fn versions_show_newest_releases_first() {
+        let versions: Vec<String> = [
+            "1.14",
+            "1.14-pre1",
+            "1.20.5-pre1",
+            "1.21.11",
+            "1.21.11-rc1",
+            "26.3",
+            "26.4-snapshot-5",
+            "26w14a",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            newest_releases_first(&versions),
+            ["26.3", "1.21.11", "1.14"]
+        );
+    }
+
+    #[test]
+    fn unsorted_versions_are_sorted_newest_first() {
+        let versions: Vec<String> = ["26.3", "1.14", "1.21.11", "1.8.9", "26.1.2"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            newest_releases_first(&versions),
+            ["26.3", "26.1.2", "1.21.11", "1.14", "1.8.9"]
+        );
+    }
+
+    #[test]
+    fn snapshot_only_projects_keep_their_versions() {
+        let versions: Vec<String> = ["26w13a", "26w14a"].map(String::from).to_vec();
+        assert_eq!(newest_releases_first(&versions), ["26w13a", "26w14a"]);
     }
 }

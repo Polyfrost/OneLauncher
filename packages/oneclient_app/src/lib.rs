@@ -3,6 +3,7 @@
 // Instrumented oneclient_core async call chains exceed the default limit
 #![recursion_limit = "256"]
 
+mod account_prompt;
 mod assets;
 pub mod chat;
 pub mod cli;

@@ -82,7 +82,8 @@ pub use queries::{
     query_error, query_is_busy, query_is_loading, refresh_version_art_gallery,
     reset_login_code_dedup, resolve_art_url, search_items, search_pending, search_total,
     settled_or_loading, stale_hashes, terms_document, terms_error, terms_is_loading, try_account,
-    try_accounts, try_cluster_analytics, try_cluster_logs, try_cluster_screenshots,
+    try_accounts, try_cluster_analytics, try_cluster_logs, try_cluster_schematics,
+    try_cluster_screenshots, use_cluster_schematics, use_schematic_folder_watch,
     try_default_account, try_game_profile, try_global_analytics, try_leftovers, try_log_content,
     try_storage_report, use_account, use_accounts, use_add_microsoft_account,
     use_add_offline_account, use_available_bundles, use_begin_microsoft_login,
@@ -109,6 +110,7 @@ pub use queries::{
     BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation,
 };
 pub use queries::{GraphicsBackendQuery, use_graphics_backend, use_has_game_options};
+pub use queries::ClusterSchematicsQuery;
 pub(crate) use queries::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,
 };

@@ -191,6 +191,18 @@ impl Component for ClusterSettings {
             Vec::new()
         };
 
+        let shared_packs_row: Vec<Element> = if cluster.is_isolated() {
+            vec![
+                SharedPacksRow {
+                    cluster_id,
+                    enabled: cluster.uses_shared_packs(),
+                }
+                .into_element(),
+            ]
+        } else {
+            Vec::new()
+        };
+
         let sync_row: Vec<Element> = if cluster.is_isolated() {
             Vec::new()
         } else {
@@ -271,6 +283,7 @@ impl Component for ClusterSettings {
                         }
                         .into_element(),
                     ))
+                    .append_children(shared_packs_row)
                     .append_children(take_bundles_row)
                     .append_children(copy_mod_files_row)
                     .append_children(migrate_row)
@@ -834,6 +847,35 @@ impl Component for ResetInstanceRow {
                 )
                 .into_element()
             }))
+    }
+}
+
+#[derive(PartialEq)]
+struct SharedPacksRow {
+    cluster_id: i64,
+    enabled: bool,
+}
+
+impl Component for SharedPacksRow {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let enabled = self.enabled;
+        let mutation = use_cluster_mutation();
+
+        let on_toggle: EventHandler<()> = (move |()| {
+            mutation.mutate(ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled: !enabled,
+            });
+        })
+        .into();
+
+        settings_row(
+            IconType::PaintPour,
+            t("oneclient.cluster.settings.shared_packs.title"),
+            t("oneclient.cluster.settings.shared_packs.description"),
+            toggle_controlled(enabled, on_toggle),
+        )
     }
 }
 
@@ -1637,7 +1679,7 @@ impl Component for MigrateFromRow {
                     .spacing(8.)
                     .child(button)
                     .maybe_child(
-                        (is_source && source_loader.is_some())
+                        (is_source && source_loader.is_some() && !checking)
                             .then(|| kebab_button((move |point| menu_at.set(Some(point))).into())),
                     ),
             ))

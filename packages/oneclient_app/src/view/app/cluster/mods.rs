@@ -42,6 +42,11 @@ impl Component for ClusterMods {
             return cluster_not_found();
         };
 
+        let wrong_game: HashSet<String> = content_items
+            .iter()
+            .filter(|info| !info.fits_game(&cluster.mc_version, cluster.mc_loader))
+            .map(|info| info.hash.clone())
+            .collect();
         let all_categories = bundle_categories(&bundle_items);
         let mut items = bundle_packages(
             content_items,
@@ -62,6 +67,7 @@ impl Component for ClusterMods {
             let Some(hash) = &item.hash else {
                 continue;
             };
+            item.wrong_game = wrong_game.contains(hash);
             item.copy_status = skipped.contains(hash).then_some(CopyStatus::Skipped);
             item.bisect_role = bisect.as_ref().and_then(|status| status.role_of(hash));
         }

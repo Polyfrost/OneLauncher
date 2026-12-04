@@ -639,7 +639,7 @@ pub mod frame {
                 Some(false) => decorate(window, hwnd),
                 None if composes_frame => decorate(window, hwnd),
                 None if gpu.contains("Intel") => install(hwnd, gpu),
-                None => {}
+                None => tracing::info!("no window frame handling for {gpu} on {graphics_driver}"),
             }
         }
     }

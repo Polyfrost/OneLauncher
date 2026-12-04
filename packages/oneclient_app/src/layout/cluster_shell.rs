@@ -95,7 +95,7 @@ pub fn cluster_content() -> Rect {
     rect().vertical().width(Size::fill()).height(Size::fill())
 }
 
-fn route_cluster(route: &Route) -> Option<(i64, ClusterViewShellTab)> {
+pub(super) fn route_cluster(route: &Route) -> Option<(i64, ClusterViewShellTab)> {
     Some(match route {
         Route::ClusterOverview { cluster_id } => (*cluster_id, ClusterViewShellTab::Overview),
         Route::ClusterLogs { cluster_id } => (*cluster_id, ClusterViewShellTab::Logs),

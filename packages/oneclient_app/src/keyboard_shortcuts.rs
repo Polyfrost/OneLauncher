@@ -12,6 +12,8 @@ pub enum AppShortcut {
     Back,
     /// Ctrl/Cmd+]
     Forward,
+    /// Ctrl/Cmd+Enter
+    StartInstance,
 }
 
 /// The typed character decides, and the physical key stands in when that character is not plain ASCII.
@@ -34,6 +36,7 @@ pub fn app_shortcut(
                 _ => None,
             }
         }
+        Key::Named(NamedKey::Enter) => return Some(AppShortcut::StartInstance),
         _ => return None,
     };
     let typed = typed.or(match code {
@@ -106,5 +109,16 @@ mod tests {
                 Some(AppShortcut::FocusSearch)
             );
         }
+    }
+
+    #[test]
+    fn enter_starts_an_instance() {
+        let enter = Key::Named(NamedKey::Enter);
+        assert_eq!(
+            mac(enter.clone(), Code::Enter, CMD),
+            Some(AppShortcut::StartInstance)
+        );
+        assert_eq!(mac(enter.clone(), Code::Enter, Modifiers::empty()), None);
+        assert_eq!(mac(enter, Code::Enter, CMD | Modifiers::SHIFT), None);
     }
 }

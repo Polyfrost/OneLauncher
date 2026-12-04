@@ -3,7 +3,7 @@ use freya::prelude::*;
 use crate::components::{Button, Icon, IconType, OverlayPopup};
 use crate::hooks::use_search_target;
 use crate::i18n::t;
-use crate::keyboard_shortcuts::app_shortcut;
+use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
 use crate::platform::type_line_break;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::clamp_to_window;
@@ -359,8 +359,10 @@ impl Component for TextInput {
             })
         });
         input = input.on_pre_key_down(move |e: Event<KeyboardEventData>| {
-            // A focused input swallows every key
-            if app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta()).is_some() {
+            // A focused input swallows every key; Ctrl/Cmd+Enter keeps its meaning here
+            if app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta())
+                .is_some_and(|shortcut| shortcut != AppShortcut::StartInstance)
+            {
                 return false;
             }
             match &pre_key_down {

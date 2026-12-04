@@ -3,8 +3,12 @@ use freya::prelude::*;
 use freya::router::*;
 
 use super::app_shell::{appshell_overlay, back_button, hides_overlay, navigate_back};
+use super::cluster_shell::route_cluster;
 use crate::Route;
-use crate::hooks::{use_overlay_claims, use_search_targets};
+use crate::hooks::{
+    settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_overlay_claims,
+    use_search_targets,
+};
 use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
 use crate::theme;
 use crate::ui::entrance_motion_layer;
@@ -117,6 +121,13 @@ impl Component for AnimatedAppOutlet {
         let at_home = matches!(&route, Route::Home {});
         let escape = escape_action(&route);
         let search_targets = use_search_targets();
+        let dispatch = use_dispatch();
+        let clusters = settled_or_loading(&use_clusters()).unwrap_or_default();
+        let active_cluster = *use_active_cluster_id().read();
+        // The instance on screen, else the one Home would play
+        let target_cluster = route_cluster(&route).map(|(id, _)| id).or_else(|| {
+            crate::utils::default_cluster(clusters, active_cluster).map(|cluster| cluster.id)
+        });
 
         let mut origin_route = use_state(|| route.clone());
         let mut last_route = use_state(|| route.clone());
@@ -170,6 +181,15 @@ impl Component for AnimatedAppOutlet {
                     let router = RouterContext::get();
                     if router.can_go_forward() {
                         router.go_forward();
+                    }
+                    return;
+                }
+                Some(AppShortcut::StartInstance) => {
+                    if is_text_entry(focused_node.peek().role()) {
+                        return;
+                    }
+                    if let Some(cluster_id) = target_cluster {
+                        dispatch.launch_cluster(cluster_id);
                     }
                     return;
                 }

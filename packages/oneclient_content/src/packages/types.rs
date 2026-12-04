@@ -358,15 +358,87 @@ pub struct LinkedArtifactInfo {
     pub provider: Option<ProviderId>,
     /// Provider publish time RFC 3339
     pub published_at: Option<String>,
+    #[serde(default)]
+    pub mc_versions: Vec<String>,
+    #[serde(default)]
+    pub mc_loaders: Vec<GameLoader>,
     /// When the file was added to the cluster RFC 3339
     pub added_at: Option<String>,
     /// Drives the new/updated badge in the package manager
     pub seen_status: SeenStatus,
 }
 
+impl LinkedArtifactInfo {
+    #[must_use]
+    pub fn fits_game(&self, mc_version: &str, loader: GameLoader) -> bool {
+        if self.content_type != ContentType::Mod {
+            return true;
+        }
+        if !crate::packages::dependencies::supports_game_version(&self.mc_versions, mc_version) {
+            return false;
+        }
+        !loader.is_modded()
+            || self.mc_loaders.is_empty()
+            || self.mc_loaders.iter().any(|l| loader.compatible_with(*l))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn linked_for(
+        content_type: ContentType,
+        versions: &[&str],
+        loaders: &[GameLoader],
+    ) -> LinkedArtifactInfo {
+        LinkedArtifactInfo {
+            hash: "a".into(),
+            cluster_file_name: "a.jar".into(),
+            enabled: true,
+            content_type,
+            file_name: "a.jar".into(),
+            size_bytes: None,
+            project_id: Some("sodium".into()),
+            version_id: Some("v1".into()),
+            display_name: None,
+            display_version: None,
+            provider: Some(ProviderId::Modrinth),
+            published_at: None,
+            mc_versions: versions.iter().map(|v| (*v).to_string()).collect(),
+            mc_loaders: loaders.to_vec(),
+            added_at: None,
+            seen_status: SeenStatus::Seen,
+        }
+    }
+
+    #[test]
+    fn a_mod_for_another_game_version_does_not_fit() {
+        let info = linked_for(ContentType::Mod, &["1.21.4"], &[GameLoader::Fabric]);
+        assert!(!info.fits_game("1.21.1", GameLoader::Fabric));
+        assert!(info.fits_game("1.21.4", GameLoader::Fabric));
+    }
+
+    #[test]
+    fn a_mod_for_another_loader_does_not_fit() {
+        let info = linked_for(ContentType::Mod, &["1.21.1"], &[GameLoader::NeoForge]);
+        assert!(!info.fits_game("1.21.1", GameLoader::Fabric));
+    }
+
+    #[test]
+    fn a_fabric_mod_fits_quilt() {
+        let info = linked_for(ContentType::Mod, &["1.21.1"], &[GameLoader::Fabric]);
+        assert!(info.fits_game("1.21.1", GameLoader::Quilt));
+    }
+
+    #[test]
+    fn unknown_targets_and_non_mods_always_fit() {
+        assert!(linked_for(ContentType::Mod, &[], &[]).fits_game("1.21.1", GameLoader::Fabric));
+        assert!(
+            linked_for(ContentType::ResourcePack, &["1.20.1"], &[])
+                .fits_game("1.21.1", GameLoader::Fabric)
+        );
+    }
 
     #[test]
     fn modrinth_version_page_needs_only_ids() {

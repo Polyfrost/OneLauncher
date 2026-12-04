@@ -84,6 +84,7 @@ pub struct PackageEntry {
     pub deleted: bool,
     /// Only set for browser-installed content bundle packages use the bundle update flow
     pub update_available: bool,
+    pub wrong_game: bool,
     pub copy_status: Option<CopyStatus>,
     /// Other copies of this mod the loader ignores, folded into this row
     pub copies: Vec<PackageEntry>,
@@ -130,6 +131,15 @@ impl PackageEntry {
     /// Bundle packages are never marked here so the two update flows cannot contradict
     pub fn is_outdated(&self) -> bool {
         self.update_available && self.is_remote() && !self.in_bundle()
+    }
+
+    pub fn wrong_game_badge(&self) -> Option<Element> {
+        (self.wrong_game && self.installed && !self.in_bundle()).then(|| {
+            status_tag(
+                t("oneclient.components.package_row.wrong_version"),
+                colors::code_warn(),
+            )
+        })
     }
 
     pub fn update_checkable(&self) -> bool {
@@ -779,6 +789,7 @@ pub(crate) fn grid_card(
     });
 
     let badged = item.is_outdated()
+        || item.wrong_game_badge().is_some()
         || item.copy_status.is_some()
         || item.bisect_role.is_some()
         || item.modpack.is_some()
@@ -800,6 +811,7 @@ pub(crate) fn grid_card(
             .spacing(4.)
             .maybe_child(on_copies.map(|on_press| copies_button(copies, on_press)))
             .maybe_child(item.modpack.as_deref().map(modpack_badge))
+            .maybe_child(item.wrong_game_badge())
             .maybe_child(item.is_outdated().then(outdated_badge))
             .maybe_child(item.copy_badge())
             .maybe_child(item.bisect_badge())
@@ -1121,6 +1133,7 @@ fn package_info(
                             local_badge()
                         })
                         .maybe_child(item.modpack.as_deref().map(modpack_badge))
+                        .maybe_child(item.wrong_game_badge())
                         .maybe_child(item.is_outdated().then(outdated_badge))
                         .maybe_child(item.copy_badge())
                         .maybe_child(item.bisect_badge())

@@ -77,6 +77,8 @@ pub struct LinkedArtifactRow {
     pub display_name: Option<String>,
     pub display_version: Option<String>,
     pub published_at: Option<String>,
+    pub mc_versions: Option<String>,
+    pub mc_loaders: Option<String>,
     pub added_at: Option<String>,
 }
 

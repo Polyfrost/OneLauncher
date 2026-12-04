@@ -823,6 +823,8 @@ pub async fn list_cluster_artifacts_detailed(
 			pr.display_name AS "display_name?: String",
 			pr.display_version AS "display_version?: String",
 			pr.published_at AS "published_at?: String",
+			pr.mc_versions AS "mc_versions?: String",
+			pr.mc_loaders AS "mc_loaders?: String",
 			ca.added_at AS "added_at?: String"
 		FROM cluster_artifacts ca
 		JOIN artifacts a ON a.hash = ca.hash

@@ -778,6 +778,8 @@ mod tests {
             display_version: None,
             provider: Some(ProviderId::Modrinth),
             published_at: None,
+            mc_versions: Vec::new(),
+            mc_loaders: Vec::new(),
             added_at: None,
             seen_status: oneclient_core::SeenStatus::Seen,
         }

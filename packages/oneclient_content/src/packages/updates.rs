@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 
-use oneclient_common::domain::{ContentType, ProviderId};
+use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::browser_package_update as update_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
@@ -42,6 +42,7 @@ pub struct BrowserPackageUpdate {
     pub display_name: String,
     /// The user has already declined this exact newer version
     pub skipped: bool,
+    pub retarget: bool,
 }
 
 impl BrowserPackageUpdate {
@@ -57,6 +58,7 @@ impl BrowserPackageUpdate {
             latest_version_name: row.latest_version_name,
             display_name: row.display_name,
             skipped: row.skipped != 0,
+            retarget: false,
         }
     }
 }
@@ -166,6 +168,7 @@ async fn check_updates(
     let bundle_hashes: HashSet<String> = tracked.into_iter().map(|row| row.hash).collect();
 
     let installed = browser_installed_any(&linked, &bundle_hashes, &bundle_projects);
+    let wrong_game = built_for_another_game(&linked, &cluster);
     let mut check = BrowserUpdateCheck {
         cluster_id,
         ..Default::default()
@@ -191,8 +194,9 @@ async fn check_updates(
 
     let results = futures_util::stream::iter(candidates.into_iter().map(|candidate| {
         let cluster = &cluster;
+        let fits_game = !wrong_game.contains(&candidate.hash);
         async move {
-            let outcome = latest_for(&candidate, cluster, ctx).await;
+            let outcome = latest_for(&candidate, fits_game, cluster, ctx).await;
             (candidate, outcome)
         }
     }))
@@ -204,6 +208,7 @@ async fn check_updates(
         match outcome {
             Ok(Some((latest_version_id, latest_version_name))) => {
                 let key = format!("{}:{latest_version_id}", candidate.hash);
+                let candidate_hash = candidate.hash.clone();
                 check.updates.push(BrowserPackageUpdate {
                     cluster_id,
                     hash: candidate.hash,
@@ -215,6 +220,7 @@ async fn check_updates(
                     latest_version_name,
                     display_name: candidate.display_name,
                     skipped: skipped.contains(&key),
+                    retarget: wrong_game.contains(&candidate_hash),
                 });
             }
             Ok(None) => {}
@@ -239,6 +245,15 @@ async fn check_updates(
     }
 
     Ok(check)
+}
+
+fn built_for_another_game(linked: &[LinkedArtifactInfo], cluster: &ClusterRow) -> HashSet<String> {
+    let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
+    linked
+        .iter()
+        .filter(|info| !info.fits_game(&cluster.mc_version, loader))
+        .map(|info| info.hash.clone())
+        .collect()
 }
 
 fn outside(hashes: impl Iterator<Item = String>, only: &HashSet<String>) -> Vec<String> {
@@ -283,6 +298,7 @@ fn is_upgrade(installed_published: Option<DateTime<Utc>>, latest_published: Date
 
 async fn latest_for(
     candidate: &Candidate,
+    fits_game: bool,
     cluster: &ClusterRow,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<(String, String)>> {
@@ -303,7 +319,7 @@ async fn latest_for(
         return Ok(None);
     }
 
-    if !is_upgrade(candidate.published_at, latest.published) {
+    if fits_game && !is_upgrade(candidate.published_at, latest.published) {
         tracing::debug!(
             project_id = %candidate.project_id,
             installed = %candidate.version_id,
@@ -372,7 +388,10 @@ async fn refresh(
         .await?;
         keep.push(row.hash.clone());
         // The row is the authority on `skipped` for this exact version
-        stored.push(BrowserPackageUpdate::from_row(row));
+        stored.push(BrowserPackageUpdate {
+            retarget: update.retarget,
+            ..BrowserPackageUpdate::from_row(row)
+        });
     }
 
     update_dao::retain_hashes(&ctx.db, cluster_id, &keep).await?;
@@ -575,6 +594,8 @@ mod tests {
             display_version: None,
             provider,
             published_at: None,
+            mc_versions: Vec::new(),
+            mc_loaders: Vec::new(),
             added_at: None,
             seen_status: SeenStatus::Seen,
         }
@@ -722,6 +743,7 @@ mod tests {
             latest_version_name: "2.0".into(),
             display_name: "Sodium".into(),
             skipped,
+            retarget: false,
         };
 
         let check = BrowserUpdateCheck {

@@ -109,7 +109,15 @@ fn plan_launch_updates(
     match mode {
         // The cache was already written skipping only affects what is shown
         PackageUpdateMode::Skip => LaunchUpdatePlan::Nothing,
-        PackageUpdateMode::Automatic => LaunchUpdatePlan::Apply(pending),
+        PackageUpdateMode::Automatic => {
+            let (retarget, apply): (Vec<_>, Vec<_>) =
+                pending.into_iter().partition(|update| update.retarget);
+            if retarget.is_empty() {
+                LaunchUpdatePlan::Apply(apply)
+            } else {
+                LaunchUpdatePlan::Prompt(retarget.into_iter().chain(apply).collect())
+            }
+        }
         PackageUpdateMode::Prompt => LaunchUpdatePlan::Prompt(pending),
     }
 }
@@ -3236,6 +3244,7 @@ mod tests {
             latest_version_name: "2.0".into(),
             display_name: "Sodium".into(),
             skipped: false,
+            retarget: false,
         }
     }
 
@@ -3253,6 +3262,16 @@ mod tests {
             plan_launch_updates(PackageUpdateMode::Automatic, vec![update("a")]),
             LaunchUpdatePlan::Apply(vec![update("a")]),
         );
+    }
+
+    #[test]
+    fn automatic_mode_asks_before_swapping_a_build_for_another_game() {
+        let mut swap = update("b");
+        swap.retarget = true;
+        assert!(matches!(
+            plan_launch_updates(PackageUpdateMode::Automatic, vec![update("a"), swap]),
+            LaunchUpdatePlan::Prompt(updates) if updates.len() == 2 && updates[0].hash == "b"
+        ));
     }
 
     #[test]

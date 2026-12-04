@@ -28,21 +28,29 @@ pub fn use_animations_enabled() -> bool {
     use_settings_snapshot().settings.animations_enabled
 }
 
-/// A sidebar selection stays within the pane's bounds throughout the transition.
-pub(crate) fn use_sidebar_reveal<T: Clone + PartialEq + 'static>(
+/// Return the requested travel and production easing progress.
+pub(crate) fn use_sidebar_transition<T: Clone + PartialEq + 'static>(
     selection: &T,
-    can_reveal: impl FnOnce(&T) -> bool,
-) -> f32 {
+    duration_ms: u64,
+    shift: impl FnOnce(&T) -> f32,
+) -> (f32, f32) {
     let enabled = use_animations_enabled();
     let mut previous = use_state(|| selection.clone());
-    let mut reveal = use_animation(|_| AnimNum::new(0.86, 1.).time(150).ease(Ease::Out));
+    let mut distance = use_state(|| 0.);
+    let mut reveal = use_animation(move |_| {
+        AnimNum::new(0., 1.)
+            .time(duration_ms)
+            .ease(Ease::Out)
+            .function(Function::Cubic)
+    });
     let changed = {
         let previous = previous.peek();
-        (&*previous != selection).then(|| can_reveal(&previous))
+        (&*previous != selection).then(|| shift(&previous))
     };
-    if let Some(allowed) = changed {
+    if let Some(shift) = changed {
         previous.set(selection.clone());
-        if enabled && allowed {
+        distance.set(shift);
+        if enabled && shift != 0. {
             reveal.start();
         } else {
             reveal.finish();
@@ -52,9 +60,9 @@ pub(crate) fn use_sidebar_reveal<T: Clone + PartialEq + 'static>(
     }
 
     if enabled && *reveal.is_running().read() {
-        reveal.read().value()
+        (*distance.peek(), reveal.read().value())
     } else {
-        1.
+        (0., 1.)
     }
 }
 

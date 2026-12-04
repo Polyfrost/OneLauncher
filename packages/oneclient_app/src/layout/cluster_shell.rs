@@ -152,10 +152,18 @@ impl Component for ClusterShell {
         let layout = WorkspaceLayout::current();
         let (cluster_id, active_tab) =
             route_cluster(&route).unwrap_or((0, ClusterViewShellTab::Overview));
-        let opacity =
-            crate::motion::use_sidebar_reveal(&(cluster_id, active_tab), |&(from_instance, _)| {
-                from_instance == cluster_id
-            });
+        let motion = crate::motion::use_sidebar_transition(
+            &(cluster_id, active_tab),
+            300,
+            |&(from_instance, from)| {
+                if from_instance == cluster_id {
+                    44. * f32::from(active_tab as i8 - from as i8).signum()
+                } else {
+                    0.
+                }
+            },
+        );
+        let pane_left = workspace_rail::pane_slide_space(layout);
         // Settings and Overview put their scrollbar in this inset from inside their viewport.
         let pane_right = if matches!(
             active_tab,
@@ -229,12 +237,7 @@ impl Component for ClusterShell {
                     .width(Size::fill())
                     .height(Size::flex(1.))
                     // the rail column includes the gap to the page
-                    .padding(Gaps::new(
-                        CONTENT_TOP,
-                        pane_right,
-                        layout.padding,
-                        layout.padding,
-                    ))
+                    .padding(Gaps::new(CONTENT_TOP, 0., layout.padding, layout.padding))
                     .child(cluster_tabs(
                         &route,
                         active_tab,
@@ -246,7 +249,10 @@ impl Component for ClusterShell {
                             litematica: show_litematica,
                         },
                         game_folder,
-                        layout,
+                        WorkspaceLayout {
+                            padding: layout.padding - pane_left,
+                            ..layout
+                        },
                     ))
                     .child(
                         rect()
@@ -263,10 +269,10 @@ impl Component for ClusterShell {
                                 .into_element()
                             }))
                             .child(rect().width(Size::fill()).height(Size::flex(1.)).child(
-                                crate::ui::entrance_motion_layer(
-                                    0.,
-                                    0.,
-                                    opacity,
+                                crate::ui::sidebar_motion_layer(
+                                    motion,
+                                    pane_left,
+                                    pane_right,
                                     Outlet::<Route>::new(),
                                 ),
                             )),

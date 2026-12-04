@@ -344,6 +344,31 @@ pub fn entrance_motion_layer(
         .into_element()
 }
 
+/// Keep the resting size, with room for the transition inside the pane clip.
+pub(crate) fn sidebar_motion_layer(
+    motion: (f32, f32),
+    left: f32,
+    right: f32,
+    child: impl IntoElement,
+) -> impl IntoElement {
+    let (slide, progress) = motion;
+    // Avoid a blank frame when the route and animation start in the same update.
+    let opacity = 0.42 + 0.58 * progress;
+    rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .overflow(Overflow::Clip)
+        .padding(Gaps::new(0., right, 0., left))
+        .offset_x(slide.clamp(-left, right) * (1. - progress))
+        .child(
+            rect()
+                .width(Size::fill())
+                .height(Size::fill())
+                .opacity(opacity)
+                .child(child),
+        )
+}
+
 pub trait ImageFallbackExt: Sized {
     fn fallback(self, placeholder: impl IntoElement) -> Self;
 }
@@ -506,6 +531,50 @@ mod edge_line_tests {
                     _ => assert_area(line, x, row.max_y() - px, w, px),
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sidebar_motion_tests {
+    use super::*;
+    use freya_testing::TestingRunner;
+
+    #[test]
+    fn the_sidebar_slide_keeps_the_complete_page_inside_its_viewport() {
+        for (motion, expected_x) in [
+            ((-46., 0.), 0.),
+            ((-46., 0.5), 6.),
+            ((44., 0.5), 20.),
+            ((44., 0.), 28.),
+            ((44., 1.), 12.),
+        ] {
+            let page_color = Color::from_rgb(1, 2, 3);
+            let (mut runner, _) = TestingRunner::new(
+                move || {
+                    sidebar_motion_layer(
+                        motion,
+                        12.,
+                        16.,
+                        rect()
+                            .width(Size::fill())
+                            .height(Size::fill())
+                            .background(page_color),
+                    )
+                },
+                (400., 200.).into(),
+                |_| (),
+                1.,
+            );
+            runner.sync_and_update();
+            let page = runner
+                .find(|node, element| {
+                    (element.style().background == page_color.into()).then(|| node.layout().area)
+                })
+                .expect("page is in the layout");
+            assert_eq!(page.min_x(), expected_x);
+            assert_eq!(page.width(), 372.);
+            assert!(page.max_x() <= 400.);
         }
     }
 }

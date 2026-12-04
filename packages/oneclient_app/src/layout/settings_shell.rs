@@ -192,7 +192,14 @@ impl Component for SettingsShell {
             last_route.set(route.clone());
             search.set_if_modified(String::new());
         }
-        let opacity = crate::motion::use_sidebar_reveal(&route, |_| !searching);
+        let motion =
+            crate::motion::use_sidebar_transition(
+                &route,
+                340,
+                |_| {
+                    if searching { 0. } else { -46. }
+                },
+            );
         let children: Vec<Element> = if !searching {
             vec![Outlet::<Route>::new().into_element()]
         } else {
@@ -206,7 +213,18 @@ impl Component for SettingsShell {
         } else {
             active.label()
         };
-        let rail = sidebar(&route, active, changelog_unread, layout, search).into_element();
+        let pane_left = workspace_rail::pane_slide_space(layout);
+        let rail = sidebar(
+            &route,
+            active,
+            changelog_unread,
+            WorkspaceLayout {
+                padding: layout.padding - pane_left,
+                ..layout
+            },
+            search,
+        )
+        .into_element();
         let pane = if layout.fullscreen {
             ScrollArea::new()
         } else {
@@ -240,13 +258,13 @@ impl Component for SettingsShell {
                         .width(Size::flex(1.))
                         .height(Size::fill())
                         .spacing(18.)
-                        .padding(Gaps::new(0., 0., 0., layout.padding))
                         .child(
                             rect()
                                 .horizontal()
                                 .content(Content::Flex)
                                 .cross_align(Alignment::Center)
                                 .width(Size::fill())
+                                .padding(Gaps::new(0., 0., 0., pane_left + layout.padding))
                                 .spacing(12.)
                                 .child(
                                     label()
@@ -269,10 +287,10 @@ impl Component for SettingsShell {
                                 .width(Size::fill())
                                 .height(Size::flex(1.))
                                 .overflow(Overflow::Clip)
-                                .child(crate::ui::entrance_motion_layer(
+                                .child(crate::ui::sidebar_motion_layer(
+                                    motion,
+                                    pane_left + layout.padding,
                                     0.,
-                                    0.,
-                                    opacity,
                                     pane.height(Size::fill())
                                         .scrollbar_gutter(true)
                                         .padding(Gaps::new(0., FULL_PAGE_SCROLL_INSET, 8., 0.)),
@@ -323,10 +341,10 @@ impl Component for SettingsShell {
                             .height(Size::fill())
                             .padding(Gaps::new(0., 0., layout.padding, 0.))
                             .overflow(Overflow::Clip)
-                            .child(crate::ui::entrance_motion_layer(
+                            .child(crate::ui::sidebar_motion_layer(
+                                motion,
+                                pane_left,
                                 0.,
-                                0.,
-                                opacity,
                                 pane.height(Size::fill()).padding(Gaps::new(
                                     CONTENT_TOP,
                                     layout.padding,

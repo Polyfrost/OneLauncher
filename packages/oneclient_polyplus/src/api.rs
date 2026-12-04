@@ -11,10 +11,12 @@ use uuid::Uuid;
 
 use oneclient_auth::MinecraftAccount;
 
-use crate::session::{build_socket_client, login};
+use crate::session::{build_socket_client, login, refresh};
 use crate::{PlusError, REQUEST_TIMEOUT, base_url, plus_blocked};
 
 pub(crate) const TOKEN_LIFETIME: Duration = Duration::from_secs(100 * 60);
+const TOKEN_EXPIRY: Duration = Duration::from_secs(115 * 60);
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 static CLIENT: LazyLock<Result<reqwest::Client, String>> =
@@ -268,16 +270,46 @@ pub(crate) async fn token_for(
 ) -> Result<String, PlusError> {
     let key = (base_url(), account.id);
     let mut tokens = TOKENS.lock().await;
-    if let Some((token, issued)) = tokens.get(&key)
+    let cached = tokens
+        .get(&key)
+        .filter(|(token, _)| stale != Some(token.as_str()))
+        .cloned();
+    if let Some((token, issued)) = &cached
         && issued.elapsed() < TOKEN_LIFETIME
-        && stale != Some(token.as_str())
     {
         return Ok(token.clone());
     }
 
-    let token = login(client()?, account).await?;
+    let renewable = cached
+        .filter(|(_, issued)| issued.elapsed() < TOKEN_EXPIRY)
+        .map(|(token, _)| token);
+    let token = match renewable {
+        Some(token) => match refresh(client()?, &token).await {
+            Ok(token) => token,
+            Err(err) if err.status().is_some_and(|status| (400..500).contains(&status)) => {
+                login(client()?, account).await?
+            }
+            Err(err) => return Err(err),
+        },
+        None => login(client()?, account).await?,
+    };
     tokens.insert(key, (token.clone(), Instant::now()));
     Ok(token)
+}
+
+pub async fn launch_token(account: &MinecraftAccount) -> Option<String> {
+    if plus_blocked() || !account.is_microsoft() {
+        return None;
+    }
+
+    match tokio::time::timeout(HANDOFF_TIMEOUT, token_for(account, None)).await {
+        Ok(Ok(token)) => Some(token),
+        Ok(Err(err)) => {
+            tracing::debug!("[plus] no token to hand to the game: {err}");
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 pub(crate) async fn forget_token(account: Uuid) {

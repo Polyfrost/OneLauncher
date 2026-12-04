@@ -1679,7 +1679,7 @@ impl Component for MigrateFromRow {
                     .spacing(8.)
                     .child(button)
                     .maybe_child(
-                        (is_source && source_loader.is_some())
+                        (is_source && source_loader.is_some() && !checking)
                             .then(|| kebab_button((move |point| menu_at.set(Some(point))).into())),
                     ),
             ))

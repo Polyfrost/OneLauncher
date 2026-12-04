@@ -348,6 +348,14 @@ pub enum ClusterAction {
     Batch(Vec<ClusterAction>),
 }
 
+impl ClusterMutation {
+    pub async fn run_detached(action: ClusterAction) -> Result<Option<ClusterId>, String> {
+        let result = Self.run(&action).await;
+        Self.on_settled(&action, &result).await;
+        result
+    }
+}
+
 impl MutationCapability for ClusterMutation {
     type Ok = Option<ClusterId>;
     type Err = String;

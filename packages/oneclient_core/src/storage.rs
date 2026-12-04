@@ -14,6 +14,7 @@ use oneclient_content::packages::store::{find_unreferenced_files, remove_unrefer
 use oneclient_events::EventBus;
 
 const LEGACY_TYPES: [ContentType; 2] = [ContentType::Mod, ContentType::DataPack];
+const NATIVES_RECEIPTS: &str = ".extracted";
 
 // stable id for the storage scan's progress
 pub const STORAGE_SCAN_PROGRESS: Uuid = Uuid::from_u128(0x5354_4F52_4147_4500_0000_0000_0000_0001);
@@ -159,24 +160,46 @@ impl Drop for ScanSteps<'_> {
     }
 }
 
-async fn natives_in_use(state: &LauncherState) -> Option<HashSet<String>> {
+struct NativesInUse {
+    names: HashSet<String>,
+    unresolved_versions: HashSet<String>,
+}
+
+impl NativesInUse {
+    fn keeps(&self, name: &str) -> bool {
+        self.names.contains(name)
+            || self.unresolved_versions.iter().any(|mc| {
+                name == mc
+                    || name
+                        .strip_prefix(mc.as_str())
+                        .is_some_and(|rest| rest.starts_with('-'))
+            })
+    }
+}
+
+async fn natives_in_use(state: &LauncherState) -> Option<NativesInUse> {
     let clusters = state.clusters.list().await.ok()?;
     let metadata = state.metadata.lock().await;
 
-    let mut in_use = HashSet::new();
+    let mut in_use = NativesInUse {
+        names: HashSet::new(),
+        unresolved_versions: HashSet::new(),
+    };
     for cluster in clusters {
         match crate::game::natives::cached_version_name(&metadata, &cluster) {
             Some(version_name) => {
-                in_use.insert(version_name);
+                in_use.names.insert(version_name);
             }
             None => {
                 tracing::info!(
                     cluster = %cluster.name,
                     loader = %cluster.mc_loader,
                     "cannot resolve a loader version from the cached manifest; \
-                     skipping the natives sweep"
+                     keeping every natives folder of its Minecraft version"
                 );
-                return None;
+                in_use.unresolved_versions.insert(
+                    oneclient_common::version::normalize_mc_version_input(&cluster.mc_version),
+                );
             }
         }
     }
@@ -184,7 +207,7 @@ async fn natives_in_use(state: &LauncherState) -> Option<HashSet<String>> {
     Some(in_use)
 }
 
-async fn unused_natives_dirs(state: &LauncherState) -> Vec<PathBuf> {
+async fn removable_natives_dirs(state: &LauncherState) -> Vec<PathBuf> {
     if !state.games.active_ids().is_empty() {
         return Vec::new();
     }
@@ -196,9 +219,9 @@ async fn unused_natives_dirs(state: &LauncherState) -> Vec<PathBuf> {
         return Vec::new();
     };
 
-    let mut unused = Vec::new();
+    let mut removable = Vec::new();
     let Ok(mut entries) = polyio::read_dir(&root).await else {
-        return unused;
+        return removable;
     };
 
     while let Ok(Some(entry)) = entries.next_entry().await {
@@ -212,16 +235,57 @@ async fn unused_natives_dirs(state: &LauncherState) -> Vec<PathBuf> {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !in_use.contains(name) {
-            unused.push(path);
+        if !in_use.keeps(name) || holds_foreign_files(&path).await {
+            removable.push(path);
         }
     }
 
-    unused
+    removable
+}
+
+fn is_natives_runtime_file(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let lower = lower.trim_end_matches(".x");
+    if lower.starts_with('.') {
+        return true;
+    }
+
+    [".dll", ".so", ".dylib", ".jnilib", ".sha1", ".git"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+        || lower.contains(".so.")
+}
+
+async fn holds_foreign_files(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(mut entries) = polyio::read_dir(&dir).await else {
+            continue;
+        };
+
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(file_type) = entry.file_type().await else {
+                continue;
+            };
+
+            if file_type.is_dir() {
+                if name != NATIVES_RECEIPTS {
+                    stack.push(entry.path());
+                }
+            } else if !is_natives_runtime_file(&name) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 async fn unused_natives(state: &LauncherState) -> ReclaimableEntry {
-    let dirs = unused_natives_dirs(state).await;
+    let dirs = removable_natives_dirs(state).await;
 
     let mut found = ReclaimableEntry::default();
     for dir in &dirs {
@@ -395,9 +459,16 @@ pub async fn clean_unused_natives(state: &LauncherState) -> LauncherResult<usize
         return Ok(0);
     }
 
-    let dirs = unused_natives_dirs(state).await;
+    let dirs = removable_natives_dirs(state).await;
     let mut removed = 0;
     for dir in dirs {
+        let receipts = dir.join(NATIVES_RECEIPTS);
+        if polyio::try_exists(&receipts).await.unwrap_or(false)
+            && let Err(err) = polyio::remove_dir_all(&receipts).await
+        {
+            tracing::warn!(path = %receipts.display(), "could not remove natives receipts: {err}");
+            continue;
+        }
         match polyio::remove_dir_all(&dir).await {
             Ok(()) => {
                 tracing::info!(path = %dir.display(), "removed unused natives");
@@ -559,6 +630,46 @@ mod tests {
         assert!(is_content_file(ContentType::Shader, "BSL.zip"));
         assert!(!is_content_file(ContentType::Shader, "BSL.zip.txt"));
         assert!(!is_content_file(ContentType::Mod, "options.txt"));
+    }
+
+    #[test]
+    fn an_unresolved_cluster_keeps_only_its_own_versions_natives() {
+        let in_use = NativesInUse {
+            names: HashSet::from(["1.21.1-0.16.0".to_string()]),
+            unresolved_versions: HashSet::from(["1.21".to_string()]),
+        };
+
+        assert!(in_use.keeps("1.21.1-0.16.0"));
+        assert!(in_use.keeps("1.21"));
+        assert!(in_use.keeps("1.21-0.15.0"));
+        assert!(!in_use.keeps("1.21.1-0.15.0"));
+        assert!(!in_use.keeps("1.21.11-0.20.1"));
+    }
+
+    #[test]
+    fn native_libraries_and_their_sidecars_are_not_foreign() {
+        for name in [
+            "lwjgl.dll",
+            "LWJGL.DLL",
+            "libglfw.so",
+            "libopenal.so.1",
+            "liblwjgl.dylib",
+            "liblwjgl.jnilib",
+            "lwjgl.dll.sha1",
+            "lwjgl.dll.git",
+            "jna123.dll.x",
+            ".DS_Store",
+        ] {
+            assert!(is_natives_runtime_file(name), "{name}");
+        }
+        for name in [
+            "FeatherWebHelper.exe",
+            "chrome_100_percent.pak",
+            "icudtl.dat",
+            "module-info.class",
+        ] {
+            assert!(!is_natives_runtime_file(name), "{name}");
+        }
     }
 
     #[tokio::test]

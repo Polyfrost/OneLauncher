@@ -639,4 +639,28 @@ async fn custom_instances_can_use_the_shared_packs() {
             .await
             .is_none()
     );
+
+    state
+        .clusters
+        .set_shared_packs(custom.id, true)
+        .await
+        .unwrap();
+    let custom = state.clusters.get(custom.id).await.unwrap();
+    materialize_content(&state.services, &custom, &game_dir, false, false)
+        .await
+        .unwrap();
+    std::fs::write(packs.join("shared.zip"), pack("edited copy")).unwrap();
+    oneclient_core::game::import_manual_content(&state.services, &custom, &game_dir).await;
+    assert_eq!(
+        own_links(custom.id).await,
+        vec!["mine.zip".to_owned(), "shared.zip".to_owned()],
+        "an edited shared copy is adopted as the instance's own"
+    );
+    materialize_content(&state.services, &custom, &game_dir, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(packs.join("shared.zip")).unwrap(),
+        pack("edited copy")
+    );
 }

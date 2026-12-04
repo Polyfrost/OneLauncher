@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::FileType;
+use std::mem;
 use std::path::{Path, PathBuf};
 
 use oneclient_db::dao::applied_migration as migration_dao;
@@ -2512,13 +2513,25 @@ async fn import_manual_content_with(
     };
 
     // Not held across the import loop below, which is long and does not need it
-    let (manifest, shared_packs) = {
+    let (manifest, mut shared_packs) = {
         let _guard = manifest::lock().await;
         (
             manifest::load(game_dir, manifest::MANIFEST_NAME).await,
             manifest::load(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await,
         )
     };
+    if let Some(shared_packs) = shared_packs.as_mut() {
+        let mut unchanged = Vec::with_capacity(shared_packs.entries.len());
+        for entry in mem::take(&mut shared_packs.entries) {
+            if shared_copy_stamp(&game_dir.join(&entry.path), &entry)
+                .await
+                .is_some()
+            {
+                unchanged.push(entry);
+            }
+        }
+        shared_packs.entries = unchanged;
+    }
 
     // under the old layout mods sit in the game directory and are matched
     // against its manifest exactly like resource packs and shaders

@@ -244,17 +244,24 @@ pub fn native_frame(line: &str) -> Option<String> {
 }
 
 fn jar_in(line: &str) -> Option<String> {
+    if let Some(path) = line
+        .split('[')
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']').map(|(inside, _)| inside))
+        .find(|inside| inside.trim().ends_with(".jar"))
+    {
+        return file_name_of(path.trim());
+    }
+
     let token = line
         .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
         .find(|token| token.trim_end_matches(['.', ',', ':']).ends_with(".jar"))?;
 
-    let token = token.trim_end_matches(['.', ',', ':']);
+    file_name_of(token.trim_end_matches(['.', ',', ':']))
+}
 
-    let name = token
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(token)
-        .to_string();
+fn file_name_of(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
 
     (!name.is_empty()).then_some(name)
 }
@@ -609,6 +616,7 @@ struct Watched {
     suspects: Vec<String>,
     problems: Vec<ModProblem>,
     diagnosis: Option<CrashDiagnosis>,
+    load_failed: bool,
     excerpt: Option<Vec<String>>,
     pending_after: usize,
     lines: VecDeque<String>,
@@ -748,18 +756,26 @@ impl Watched {
     }
 
     fn capture_diagnosis(&mut self, line: &str) {
-        if matches!(
-            self.diagnosis,
-            Some(CrashDiagnosis::ModLoadFailure { .. } | CrashDiagnosis::OutOfMemory)
-        ) {
-            return;
-        }
-
         let Some(diagnosis) = diagnose(line) else {
             return;
         };
+        self.load_failed |= diagnosis.is_fatal();
+
+        let damage_behind_load_failure = self.problems.is_empty()
+            && matches!(diagnosis, CrashDiagnosis::CorruptArchive { .. })
+            && matches!(self.diagnosis, Some(CrashDiagnosis::ModLoadFailure { .. }));
+
+        if !damage_behind_load_failure
+            && matches!(
+                self.diagnosis,
+                Some(CrashDiagnosis::ModLoadFailure { .. } | CrashDiagnosis::OutOfMemory)
+            )
+        {
+            return;
+        }
 
         let replaces = self.diagnosis.is_none()
+            || damage_behind_load_failure
             || diagnosis == CrashDiagnosis::OutOfMemory
             || (self.crash_report && !self.report_cause);
         if !replaces {
@@ -826,6 +842,10 @@ impl CrashWatch {
 
     pub(crate) fn reported_crash(&self) -> bool {
         self.with(|watched| watched.crash_report).unwrap_or(false)
+    }
+
+    pub(crate) fn load_failed(&self) -> bool {
+        self.with(|watched| watched.load_failed).unwrap_or(false)
     }
 
     pub(crate) fn suspects(&self) -> Vec<String> {
@@ -926,6 +946,76 @@ mod tests {
                 file: Some("asm-9.7.jar".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn a_bracketed_fabric_path_with_spaces_is_named() {
+        let line = r"Caused by: java.lang.RuntimeException: Error analyzing [D:\OneClient\clusters\2sas Profile\mods\polyplus-2.5.0+1.21.11.jar]: java.util.zip.ZipException: zip END header not found";
+
+        assert_eq!(
+            diagnose(line),
+            Some(CrashDiagnosis::CorruptArchive {
+                file: Some("polyplus-2.5.0+1.21.11.jar".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_damaged_jar_outranks_fabrics_bare_mod_discovery_failure() {
+        let watch = CrashWatch::new();
+
+        for line in [
+            "[13:00:59] [main/ERROR]: Incompatible mods found!",
+            "net.fabricmc.loader.impl.FormattedException: net.fabricmc.loader.impl.discovery.ModResolutionException: Mod discovery failed!",
+            "Caused by: net.fabricmc.loader.impl.discovery.ModResolutionException: Mod discovery failed!",
+            r"Caused by: java.lang.RuntimeException: Error analyzing [D:\OneClient\clusters\2sas Profile\mods\polyplus-2.5.0+1.21.11.jar]: java.util.zip.ZipException: zip END header not found",
+            "Caused by: java.util.zip.ZipException: zip END header not found",
+        ] {
+            watch.observe(line);
+        }
+
+        assert!(watch.load_failed());
+        let diagnosis = watch.take();
+        assert_eq!(
+            diagnosis,
+            Some(CrashDiagnosis::CorruptArchive {
+                file: Some("polyplus-2.5.0+1.21.11.jar".to_string()),
+            })
+        );
+        assert_eq!(
+            diagnosis.and_then(|diagnosis| diagnosis.remedy()),
+            Some(CrashRemedy::VerifyFiles)
+        );
+    }
+
+    #[test]
+    fn a_zip_error_before_the_loader_failure_still_counts_as_a_failed_load() {
+        let watch = CrashWatch::new();
+
+        watch.observe("java.util.zip.ZipException: zip END header not found");
+        watch.observe("[13:00:59] [main/ERROR]: Incompatible mods found!");
+
+        assert!(watch.load_failed());
+        assert!(matches!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { .. })
+        ));
+    }
+
+    #[test]
+    fn a_named_mod_problem_keeps_its_place_over_a_later_zip_error() {
+        let watch = CrashWatch::new();
+
+        watch.observe("[main/ERROR]: Incompatible mods found!");
+        watch.observe(
+            " - Mod 'Poly+' (polyplus) 2.5.0 requires any version of fabric-api, which is missing!",
+        );
+        watch.observe("java.util.zip.ZipException: error in opening zip file: other.jar");
+
+        assert!(matches!(
+            watch.take(),
+            Some(CrashDiagnosis::ModLoadFailure { .. })
+        ));
     }
 
     #[test]

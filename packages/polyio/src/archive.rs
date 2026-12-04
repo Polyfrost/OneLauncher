@@ -467,6 +467,44 @@ pub async fn zip_entry_names(zip_path: impl AsRef<std::path::Path>) -> PolyIORes
         .collect())
 }
 
+const ZIP_END_SIGNATURE: &[u8] = b"PK\x05\x06";
+const ZIP_END_MIN_LEN: u64 = 22;
+const ZIP_COMMENT_MAX_LEN: u64 = u16::MAX as u64;
+
+pub async fn has_zip_end(path: impl AsRef<Path>) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let Ok(mut file) = tokio::fs::File::open(path.as_ref()).await else {
+        return false;
+    };
+    let Ok(len) = file.metadata().await.map(|meta| meta.len()) else {
+        return false;
+    };
+    if len < ZIP_END_MIN_LEN {
+        return false;
+    }
+
+    let window = len.min(ZIP_END_MIN_LEN + ZIP_COMMENT_MAX_LEN);
+    if file
+        .seek(std::io::SeekFrom::Start(len - window))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut tail = vec![0u8; window as usize];
+    if file.read_exact(&mut tail).await.is_err() {
+        return false;
+    }
+
+    let min = ZIP_END_MIN_LEN as usize;
+    (0..=tail.len() - min).rev().any(|at| {
+        tail[at..at + ZIP_END_SIGNATURE.len()] == *ZIP_END_SIGNATURE
+            && at + min + u16::from_le_bytes([tail[at + min - 2], tail[at + min - 1]]) as usize
+                == tail.len()
+    })
+}
+
 /// Returns a zip file entry's bytes without reading the entire file into memory
 #[tracing::instrument(level = "debug", skip(reader))]
 pub async fn try_read_zip_entry_bytes<R>(reader: R, file_name: &str) -> PolyIOResult<Vec<u8>>
@@ -623,6 +661,42 @@ mod limit_tests {
             .unwrap();
         assert!(dir.join("only-a/a.bin").is_file());
         assert!(!dir.join("only-a/b.bin").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_zeroed_or_cut_tail_has_no_zip_end() {
+        let dir = std::env::temp_dir().join(format!("polyio-zip-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("whole.jar");
+
+        let file = tokio::fs::File::create(&zip).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        let entry = async_zip::ZipEntryBuilder::new(
+            "fabric.mod.json".to_string().into(),
+            async_zip::Compression::Stored,
+        );
+        writer
+            .write_entry_whole(entry, &[b'x'; 4096])
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+        assert!(has_zip_end(&zip).await);
+
+        let bytes = std::fs::read(&zip).unwrap();
+        let mut zeroed = bytes.clone();
+        let tail = zeroed.len() - 64;
+        zeroed[tail..].fill(0);
+        let zeroed_path = dir.join("zeroed.jar");
+        std::fs::write(&zeroed_path, &zeroed).unwrap();
+        assert!(!has_zip_end(&zeroed_path).await);
+
+        let cut = dir.join("cut.jar");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(!has_zip_end(&cut).await);
+
+        assert!(!has_zip_end(dir.join("missing.jar")).await);
 
         std::fs::remove_dir_all(&dir).ok();
     }

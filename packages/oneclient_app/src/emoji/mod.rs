@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 const UNICODE_JSON: &str = include_str!("../../assets/emoji/unicode.json");
 const SHORTCODES_JSON: &str = include_str!("../../assets/emoji/shortcodes.json");
+const SHORTCODES_EXTRA_JSON: &str = include_str!("../../assets/emoji/shortcodes_extra.json");
 
 type CatalogEntry = (&'static str, Vec<&'static str>, Vec<&'static str>);
 
@@ -33,7 +34,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
             entry.1.push(alias);
         }
     }
-    for (alias, glyph) in load(include_str!("../../assets/emoji/shortcodes_extra.json")) {
+    for (alias, glyph) in load(SHORTCODES_EXTRA_JSON) {
         if let Some(entry) = by_glyph.get_mut(glyph) {
             entry.2.push(alias);
         }
@@ -94,48 +95,6 @@ static BY_SHORTCODE: LazyLock<HashMap<&'static str, EmojiEntry>> = LazyLock::new
 #[must_use]
 pub(crate) fn emoji_for_shortcode(alias: &str) -> Option<&'static str> {
     BY_SHORTCODE.get(alias).map(|entry| entry.glyph)
-}
-
-static TO_SHORTCODE: LazyLock<(Regex, HashMap<&'static str, String>)> = LazyLock::new(|| {
-    let load = |json: &'static str| {
-        serde_json::from_str::<BTreeMap<&'static str, &'static str>>(json)
-            .expect("valid PolyPlus emoji map")
-    };
-    let mut alias_for = HashMap::<&str, &str>::new();
-    for (alias, glyph) in load(SHORTCODES_JSON) {
-        let shortest = alias_for.entry(glyph).or_insert(alias);
-        if alias.len() < shortest.len() {
-            *shortest = alias;
-        }
-    }
-    let mut sequences: Vec<_> = load(UNICODE_JSON).into_iter().collect();
-    sequences.sort_by_key(|(sequence, _)| std::cmp::Reverse(sequence.len()));
-    let replacements: HashMap<&'static str, String> = sequences
-        .iter()
-        .filter_map(|(sequence, glyph)| {
-            alias_for
-                .get(glyph)
-                .map(|alias| (*sequence, format!(":{alias}:")))
-        })
-        .collect();
-    let pattern = sequences
-        .iter()
-        .filter(|(sequence, _)| replacements.contains_key(sequence))
-        .map(|(sequence, _)| regex::escape(sequence))
-        .collect::<Vec<_>>()
-        .join("|");
-    (
-        Regex::new(&pattern).expect("valid emoji sequence regex"),
-        replacements,
-    )
-});
-
-#[must_use]
-pub(crate) fn to_shortcodes(text: &str) -> String {
-    let (pattern, replacements) = &*TO_SHORTCODE;
-    pattern
-        .replace_all(text, |c: &Captures| replacements[&c[0]].clone())
-        .into_owned()
 }
 
 static ENTRIES: LazyLock<Vec<EmojiEntry>> = LazyLock::new(|| all_entries().collect());
@@ -220,7 +179,7 @@ static RECENTS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| {
 });
 
 fn recents_path() -> Option<PathBuf> {
-    oneclient_common::paths::config_dir()
+    oneclient_common::paths::data_dir()
         .ok()
         .map(|dir| dir.join(RECENTS_FILE))
 }
@@ -307,14 +266,6 @@ mod tests {
             Some("🫢")
         );
         assert_eq!(emoji_for_shortcode("nope"), None);
-    }
-
-    #[test]
-    fn emoji_are_sent_as_the_shortest_shortcode() {
-        assert_eq!(
-            to_shortcodes("hi 🔥 :rofl: ❤️ ❤ 12:30"),
-            "hi :fire: :rofl: :heart: :heart: 12:30"
-        );
     }
 
     #[test]

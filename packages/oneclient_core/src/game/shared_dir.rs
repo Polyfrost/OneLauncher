@@ -216,6 +216,7 @@ pub async fn materialize_content(
     clear_disabled_mod_files(services, cluster, &active_mods_dir).await;
 
     let mut unrestored = Vec::new();
+    let mut damaged = Vec::new();
     let wanted: &[ContentType] = if own_packs {
         &[
             ContentType::Mod,
@@ -229,6 +230,7 @@ pub async fn materialize_content(
         services,
         cluster,
         &mut unrestored,
+        &mut damaged,
         wanted,
         mods_in_cluster
             .then(|| cluster_dir.join(ContentType::Mod.folder_name()))
@@ -242,7 +244,7 @@ pub async fn materialize_content(
     let mut packs = if own_packs {
         Vec::new()
     } else {
-        desired_global(services, cluster, &mut unrestored).await?
+        desired_global(services, cluster, &mut unrestored, &mut damaged).await?
     };
     let held_edit_paths: HashSet<String> =
         held_edits.iter().map(|entry| entry.path.clone()).collect();
@@ -255,6 +257,11 @@ pub async fn materialize_content(
             .map(|item| item.file_name.clone())
             .collect();
         let (title, body) = unrestored_notice(&names);
+        services.events.notify(title).body(body).send();
+    }
+
+    if !damaged.is_empty() {
+        let (title, body) = damaged_notice(&damaged);
         services.events.notify(title).body(body).send();
     }
 
@@ -381,6 +388,7 @@ async fn desired_global(
     services: &LauncherServices,
     cluster: &Cluster,
     unrestored: &mut Vec<Unrestored>,
+    damaged: &mut Vec<String>,
 ) -> LauncherResult<Vec<Desired>> {
     let mut desired = Vec::new();
     let sharing = oneclient_content::packages::store::sharing_cluster_ids(
@@ -403,8 +411,15 @@ async fn desired_global(
                 continue;
             };
 
-            let Some(src) =
-                cached_file(services, &row.hash, &artifact.path, artifact.size_bytes).await
+            let Some(src) = cached_file(
+                services,
+                &row.hash,
+                &artifact.path,
+                artifact.size_bytes,
+                &row.file_name,
+                damaged,
+            )
+            .await
             else {
                 unrestored.push(Unrestored {
                     content_type,
@@ -1421,7 +1436,7 @@ async fn cache_link_hash(
             continue;
         };
         if artifact_absolute_path(&artifact.path).is_ok_and(|cached| cached == target) {
-            return cache_intact(&target, &link.hash, artifact.size_bytes)
+            return cache_intact(&target, &link.hash, artifact.size_bytes, false)
                 .await
                 .then(|| link.hash.clone());
         }
@@ -1563,6 +1578,23 @@ fn unrestored_notice(unrestored: &[String]) -> (&'static str, String) {
     )
 }
 
+fn damaged_notice(damaged: &[String]) -> (&'static str, String) {
+    let names = removal_summary(damaged);
+    let (is, it) = if damaged.len() == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+
+    (
+        "Damaged files",
+        format!(
+            "{names} {is} damaged and could not be downloaded again, so the game will likely fail to start. \
+            Connect to the internet and launch again to repair {it}."
+        ),
+    )
+}
+
 // puts a cluster back on the old layout after its loader stopped supporting `fabric.modsFolder` (a downgrade or a switch away from Fabric 0.15.0)
 async fn unwind_cluster_mods(cluster: &Cluster, cluster_dir: &Path) {
     remove_mods_link(&cluster.folder_name).await;
@@ -1619,6 +1651,7 @@ async fn desired_linked(
     services: &LauncherServices,
     cluster: &Cluster,
     unrestored: &mut Vec<Unrestored>,
+    damaged: &mut Vec<String>,
     wanted: &[ContentType],
     parked_in: Option<&Path>,
 ) -> LauncherResult<Vec<Desired>> {
@@ -1644,8 +1677,15 @@ async fn desired_linked(
             continue;
         };
 
-        let Some(src) =
-            cached_file(services, &link.hash, &artifact.path, artifact.size_bytes).await
+        let Some(src) = cached_file(
+            services,
+            &link.hash,
+            &artifact.path,
+            artifact.size_bytes,
+            &link.cluster_file_name,
+            damaged,
+        )
+        .await
         else {
             unrestored.push(Unrestored {
                 content_type: link.content_type,
@@ -1711,7 +1751,7 @@ async fn parked_mods(
             continue;
         };
         let file_name = format!("{}.disabled", link.cluster_file_name);
-        if !cache_intact(&src, &link.hash, artifact.size_bytes).await
+        if !cache_intact(&src, &link.hash, artifact.size_bytes, true).await
             || !ours_or_free(&mods_dir.join(&file_name), &src, &link.hash).await
         {
             continue;
@@ -2053,19 +2093,38 @@ async fn cached_file(
     hash: &str,
     stored_path: &str,
     size_bytes: Option<i64>,
+    file_name: &str,
+    damaged: &mut Vec<String>,
 ) -> Option<PathBuf> {
     let src = artifact_absolute_path(stored_path).ok()?;
-    if cache_intact(&src, hash, size_bytes).await {
+    if cache_intact(&src, hash, size_bytes, true).await {
         return Some(src);
     }
 
+    if oneclient_net::status::current().online
+        && let Some(restored) = restored_file(services, hash).await
+    {
+        return Some(restored);
+    }
+
+    let fallback = cache_intact(&src, hash, size_bytes, false)
+        .await
+        .then_some(src)?;
+    damaged.push(file_name.to_string());
+    Some(fallback)
+}
+
+async fn restored_file(services: &LauncherServices, hash: &str) -> Option<PathBuf> {
     let release = artifact_dao::get_release_by_hash(&services.db, hash)
         .await
         .ok()
         .flatten()?;
     let provider = ProviderId::from_repr(release.provider as u8)?;
 
-    tracing::info!(hash, "cached package file is gone; fetching it again");
+    tracing::info!(
+        hash,
+        "cached package file is missing or damaged; fetching it again"
+    );
 
     let restored = PackageStore::resolve_or_download(
         provider,
@@ -2086,13 +2145,20 @@ async fn cached_file(
         .then_some(path)
 }
 
-async fn cache_intact(src: &Path, hash: &str, size_bytes: Option<i64>) -> bool {
+async fn cache_intact(
+    src: &Path,
+    hash: &str,
+    size_bytes: Option<i64>,
+    check_zip_end: bool,
+) -> bool {
     let Ok(meta) = polyio::stat(src).await else {
         return false;
     };
 
     let len = meta.len();
-    let suspect = len == 0 || size_bytes.is_some_and(|expected| expected as u64 != len);
+    let suspect = len == 0
+        || size_bytes.is_some_and(|expected| expected as u64 != len)
+        || (check_zip_end && is_archive(src) && !polyio::has_zip_end(src).await);
     if !suspect {
         return true;
     }
@@ -2109,6 +2175,12 @@ async fn cache_intact(src: &Path, hash: &str, size_bytes: Option<i64>) -> bool {
     }
 
     intact
+}
+
+fn is_archive(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar") || ext.eq_ignore_ascii_case("zip"))
 }
 
 async fn held_in_place(
@@ -3351,6 +3423,30 @@ async fn sync_fabric_dep_overrides(cluster: &Cluster, game_dir: &Path) -> Launch
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_cached_jar_with_a_zeroed_tail_is_damaged_despite_its_size() {
+        use super::*;
+
+        let root = polyio::testing::ScratchDir::new("zeroed_tail");
+        let src = root.join("polyplus.jar");
+        let mut whole = vec![0x42u8; 4096];
+        whole.extend_from_slice(b"PK\x05\x06");
+        whole.extend_from_slice(&[0u8; 18]);
+        polyio::write(&src, whole.clone()).await.unwrap();
+        let hash = polyio::normalize_hash(&polyio::sha1_file(&src).await.unwrap());
+        let size = Some(whole.len() as i64);
+
+        assert!(cache_intact(&src, &hash, size, true).await);
+
+        let mut zeroed = whole;
+        let tail = zeroed.len() - 512;
+        zeroed[tail..].fill(0);
+        polyio::write(&src, zeroed).await.unwrap();
+
+        assert!(!cache_intact(&src, &hash, size, true).await);
+        assert!(cache_intact(&src, &hash, size, false).await);
+    }
+
     #[tokio::test]
     async fn copy_mode_copies_only_mods_and_keeps_an_unchanged_copy() {
         use super::*;

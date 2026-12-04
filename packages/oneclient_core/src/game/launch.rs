@@ -591,7 +591,11 @@ async fn start(
     let header = format!(
         "OneClient {} ({})\nOS: {} {}\nGame Version: {}\nGame Loader: {loader}\nJava: {} ({java_name})\nPWD: {}\nCommand: {}\n\n",
         env!("CARGO_PKG_VERSION"),
-        if cfg!(debug_assertions) { "debug" } else { "release" },
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
         sysinfo::System::kernel_long_version(),
         std::env::consts::ARCH,
         cluster.mc_version,
@@ -896,7 +900,9 @@ pub(crate) async fn finalize_session(
 
     let name = &cluster.name;
     let reported = end.watch.as_ref().is_some_and(CrashWatch::reported_crash);
-    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported);
+    let load_failed = end.watch.as_ref().is_some_and(CrashWatch::load_failed);
+    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported)
+        || (load_failed && matches!(end.outcome, Exit::Observed { .. }));
 
     crate::bisect::record_bisect_exit(
         state,

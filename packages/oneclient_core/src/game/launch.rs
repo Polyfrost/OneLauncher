@@ -560,6 +560,12 @@ async fn start(
 
     apply_env(&mut command, &profile);
 
+    if let Some(token) = oneclient_polyplus::api::launch_token(account).await {
+        command
+            .env("POLYPLUS_TOKEN", token)
+            .env("POLYPLUS_TOKEN_PROFILE", account.id.to_string());
+    }
+
     command
         .args(jvm_args)
         .arg(main_class)

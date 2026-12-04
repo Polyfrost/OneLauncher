@@ -65,6 +65,9 @@ pub use oneclient_cluster::logs::{
     LogFileInfo, LogKind, LogLevel, LogLine, LogTrim, LogsError, MclogsUploadResponse, ReadOptions,
     delete_log_at, list_cluster_logs, log_exceeds_upload_limit, read_log_at, upload_log_at,
 };
+pub use oneclient_cluster::schematics::{
+    SchematicInfo, add_schematics, delete_schematic, list_cluster_schematics, schematics_dir,
+};
 pub use oneclient_cluster::screenshots::{
     ScreenshotInfo, ScreenshotsError, delete_screenshot, list_cluster_screenshots,
     load_picked_image, load_screenshot,
@@ -97,7 +100,7 @@ pub use oneclient_content::packages::updates::{
     refresh_browser_package_updates_for, skip_browser_package_update,
 };
 pub use oneclient_db::models::SeenStatus;
-pub use oneclient_discord::{DiscordRpc, Presence};
+pub use oneclient_discord::{DiscordRpc, Presence, RpcStrings};
 pub use oneclient_mc::{McError as MetadataError, MetadataStore};
 pub use settings::ProfileUpdate;
 pub use state::LauncherServices;

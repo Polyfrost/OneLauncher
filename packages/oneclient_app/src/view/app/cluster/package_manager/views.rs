@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::PoisonError;
 
 use super::*;
 
@@ -433,6 +434,8 @@ pub(super) fn toolbar_bar(
 
     let mut controls: Vec<Element> = vec![
         TextInput::new(search)
+            .search()
+            .clearable()
             .placeholder(t("oneclient.cluster.package_manager.search"))
             .width(Size::px(180.))
             .leading(
@@ -988,7 +991,9 @@ impl Component for ContentBox {
             })
             .collect();
         use_side_effect_with_deps(&copy_groups, move |groups| {
-            let mut request = crate::hooks::COPIES_REQUEST.lock().unwrap();
+            let mut request = crate::hooks::COPIES_REQUEST
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let Some((_, wanted)) = request.as_ref().filter(|(cluster, _)| *cluster == cluster_id)
             else {
                 return;
@@ -1018,6 +1023,7 @@ impl Component for ContentBox {
                 cluster.mutate(match parse_folder_pack_id(&hash) {
                     Some((name, enabled)) => ClusterAction::RemoveFolderPack {
                         cluster_id,
+                        content_type,
                         name: name.to_string(),
                         enabled,
                     },
@@ -1045,7 +1051,7 @@ impl Component for ContentBox {
                 let order = order.clone();
                 let click_key = key.clone();
                 let copies_key = key.clone();
-                PackageRow::new(item, cluster_id, package_type)
+                PackageRow::new(item, cluster_id, package_type, content_type)
                     .layout(layout)
                     .selection(is_selected, selecting, move |()| {
                         selection.click(click_key.clone(), &order)
@@ -1123,7 +1129,7 @@ impl Component for ContentBox {
                         .width(Size::fill())
                         .height(Size::px(CARD_H))
                         .child(
-                            PackageRow::new(entry, cluster_id, package_type)
+                            PackageRow::new(entry, cluster_id, package_type, content_type)
                                 .on_context(move |(x, y)| menu.set(Some((x, y, for_menu.clone()))))
                                 .key(key),
                         )

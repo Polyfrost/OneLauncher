@@ -290,36 +290,18 @@ fn search_width_for(header_width: f32) -> f32 {
     (header_width * 0.45).clamp(SEARCH_MIN_WIDTH_PX, SEARCH_WIDTH_PX)
 }
 
-fn search_box(mut search: State<String>, width: f32) -> impl IntoElement {
-    let has_query = !search.read().trim().is_empty();
-    let base = TextInput::new(search)
+fn search_box(search: State<String>, width: f32) -> impl IntoElement {
+    TextInput::new(search)
+        .search()
         .placeholder(t("oneclient.layout.settings.search.placeholder"))
         .width(Size::px(width))
+        .clearable()
         .leading(
             Icon::new(IconType::SearchMd)
                 .size(16.)
                 .color(colors::fg_secondary())
                 .into_element(),
-        );
-
-    if !has_query {
-        return base;
-    }
-
-    base.trailing(
-        rect()
-            .padding(Gaps::new_symmetric(2., 2.))
-            .corner_radius(rounded(6.))
-            .background(Color::TRANSPARENT)
-            .cursor(CursorIcon::Pointer)
-            .on_press(move |_| search.set(String::new()))
-            .child(
-                Icon::new(IconType::XClose)
-                    .size(16.)
-                    .color(colors::fg_secondary()),
-            )
-            .into_element(),
-    )
+        )
 }
 
 /// A title hit outranks a keyword or description hit however well those scored

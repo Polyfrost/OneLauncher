@@ -68,6 +68,7 @@ impl Component for OnboardingModCard {
                             .font_size(text_size(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
                             .color(colors::fg_primary().with_a(alpha)),
                     )
@@ -80,6 +81,7 @@ impl Component for OnboardingModCard {
                                 ))
                                 .font_size(text_size(10.))
                                 .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
                                 .width(Size::fill())
                                 .color(colors::fg_secondary().with_a(alpha)),
                         )

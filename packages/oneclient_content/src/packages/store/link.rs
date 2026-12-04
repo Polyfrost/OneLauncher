@@ -319,6 +319,7 @@ pub async fn try_link_materialized(
     loaded.entries.push(manifest::ManifestEntry {
         path: relative,
         hash: artifact.hash.clone(),
+        stamp: None,
     });
     manifest::save(&root, manifest_name, &loaded).await;
 

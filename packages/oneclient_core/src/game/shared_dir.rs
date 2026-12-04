@@ -17,7 +17,9 @@ use oneclient_common::paths;
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::fabric_version;
 use oneclient_content::packages::local_manifest::JarModId;
-use oneclient_content::packages::store::manifest::{self, ManifestEntry, MaterializedManifest};
+use oneclient_content::packages::store::manifest::{
+    self, FileStamp, ManifestEntry, MaterializedManifest,
+};
 use oneclient_content::packages::store::{
     artifact_absolute_path, link_or_copy, materialize_file, remove_entry, sweep_staging_files,
 };
@@ -538,19 +540,22 @@ async fn place_shared_packs(
 
         let dest = game_dir.join(&path);
         let ours = match previous_entries.clone().find(|entry| entry.path == path) {
-            Some(entry) if is_shared_copy(&dest, &entry.hash).await => Some(&entry.hash),
-            _ => None,
+            Some(entry) => shared_copy_stamp(&dest, entry)
+                .await
+                .map(|stamp| (&entry.hash, stamp)),
+            None => None,
         };
         if ours.is_none() && polyio::symlink_metadata(&dest).await.is_ok() {
             continue;
         }
 
-        let current = ours
-            .is_some_and(|hash| polyio::normalize_hash(hash) == polyio::normalize_hash(&item.hash));
-        if current {
+        if let Some((hash, stamp)) = ours
+            && polyio::normalize_hash(hash) == polyio::normalize_hash(&item.hash)
+        {
             entries.push(ManifestEntry {
                 path,
                 hash: item.hash.clone(),
+                stamp,
             });
             continue;
         }
@@ -559,6 +564,10 @@ async fn place_shared_packs(
             Ok(()) => entries.push(ManifestEntry {
                 path,
                 hash: item.hash.clone(),
+                stamp: polyio::symlink_metadata(&dest)
+                    .await
+                    .ok()
+                    .and_then(|meta| FileStamp::of(&meta)),
             }),
             Err(err) => {
                 tracing::warn!(
@@ -566,10 +575,11 @@ async fn place_shared_packs(
                     error = %err,
                     "failed to copy a shared pack into the instance"
                 );
-                if let Some(hash) = ours {
+                if let Some((hash, stamp)) = ours {
                     entries.push(ManifestEntry {
                         path,
                         hash: hash.clone(),
+                        stamp,
                     });
                 }
             }
@@ -577,11 +587,14 @@ async fn place_shared_packs(
     }
 
     for entry in previous_entries.clone() {
-        if unrestored.contains(&entry.path)
-            && !seen.contains(&entry.path)
-            && is_shared_copy(&game_dir.join(&entry.path), &entry.hash).await
-        {
-            entries.push(entry.clone());
+        if unrestored.contains(&entry.path) && !seen.contains(&entry.path) {
+            let path = game_dir.join(&entry.path);
+            if let Some(stamp) = shared_copy_stamp(&path, entry).await {
+                entries.push(ManifestEntry {
+                    stamp,
+                    ..entry.clone()
+                });
+            }
         }
     }
 
@@ -600,7 +613,7 @@ async fn place_shared_packs(
 
 async fn unlink_shared_pack(game_dir: &Path, entry: &ManifestEntry) -> bool {
     let path = game_dir.join(&entry.path);
-    if !is_shared_copy(&path, &entry.hash).await {
+    if shared_copy_stamp(&path, entry).await.is_none() {
         return true;
     }
     if let Err(err) = remove_entry(&path).await {
@@ -610,16 +623,25 @@ async fn unlink_shared_pack(game_dir: &Path, entry: &ManifestEntry) -> bool {
     true
 }
 
-async fn is_shared_copy(path: &Path, hash: &str) -> bool {
-    if !polyio::symlink_metadata(path)
-        .await
-        .is_ok_and(|meta| meta.is_file())
+async fn shared_copy_stamp(path: &Path, entry: &ManifestEntry) -> Option<Option<FileStamp>> {
+    let meta = polyio::symlink_metadata(path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = FileStamp::of(&meta);
+    if stamp.is_some() && stamp == entry.stamp {
+        return Some(stamp);
+    }
+    if entry
+        .stamp
+        .is_some_and(|recorded| recorded.size != meta.len())
     {
-        return false;
+        return None;
     }
     polyio::sha1_file(path)
         .await
-        .is_ok_and(|disk| polyio::normalize_hash(&disk) == polyio::normalize_hash(hash))
+        .is_ok_and(|disk| polyio::normalize_hash(&disk) == polyio::normalize_hash(&entry.hash))
+        .then_some(stamp)
 }
 
 pub(crate) async fn unlink_shared_packs(game_dir: &Path) {
@@ -1445,6 +1467,7 @@ fn next_mods_manifest(
             .map(|(name, hash)| ManifestEntry {
                 path: manifest::entry_path(ContentType::Mod.folder_name(), &name),
                 hash,
+                stamp: None,
             })
             .collect(),
     );
@@ -2168,6 +2191,7 @@ async fn held_in_place(
         let entry = ManifestEntry {
             path,
             hash: item.hash.clone(),
+            stamp: None,
         };
         if in_cluster {
             mods.push(entry);
@@ -2214,6 +2238,7 @@ async fn link_desired(
             Ok(()) => entries.push(ManifestEntry {
                 path: item.relative_path(),
                 hash: item.hash.clone(),
+                stamp: None,
             }),
             Err(err) => {
                 tracing::warn!(
@@ -3475,9 +3500,50 @@ mod tests {
                 .map(|p| ManifestEntry {
                     path: (*p).to_string(),
                     hash: "hash".into(),
+                    stamp: None,
                 })
                 .collect(),
         )
+    }
+
+    #[tokio::test]
+    async fn shared_copy_stamp_skips_hashing_an_unchanged_copy() {
+        use super::*;
+
+        let root = polyio::testing::ScratchDir::new("shared_packs_stamp");
+        let file = root.join("pack.zip");
+        polyio::write(&file, b"pack".as_slice()).await.unwrap();
+        let stamp = FileStamp::of(&polyio::symlink_metadata(&file).await.unwrap());
+        let entry = |hash: &str, stamp| ManifestEntry {
+            path: "resourcepacks/pack.zip".into(),
+            hash: hash.into(),
+            stamp,
+        };
+
+        assert_eq!(
+            shared_copy_stamp(&file, &entry("not-the-hash", stamp)).await,
+            Some(stamp),
+            "a matching stamp is trusted without reading the file"
+        );
+
+        let real = polyio::sha1_file(&file).await.unwrap();
+        assert_eq!(
+            shared_copy_stamp(&file, &entry(&real, None)).await,
+            Some(stamp),
+            "an entry from an older manifest falls back to the hash"
+        );
+
+        let grown = stamp.map(|s| FileStamp {
+            size: s.size + 1,
+            ..s
+        });
+        assert_eq!(
+            shared_copy_stamp(&file, &entry(&real, grown)).await,
+            None,
+            "a size change means the file was replaced"
+        );
+
+        std::fs::remove_dir_all(root.path()).ok();
     }
 
     #[tokio::test]
@@ -3991,6 +4057,7 @@ mod tests {
                 .map(|name| ManifestEntry {
                     path: manifest::entry_path(ContentType::Mod.folder_name(), name),
                     hash: format!("hash-{name}"),
+                    stamp: None,
                 })
                 .collect(),
         )

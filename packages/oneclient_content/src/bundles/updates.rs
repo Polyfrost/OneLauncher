@@ -35,6 +35,9 @@ use crate::bundles::types::{
 };
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use crate::packages::dependencies::artifact_path;
+use crate::packages::fabric_version;
+use crate::packages::local_manifest::{JarModId, read_jar_mod_id};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -749,6 +752,7 @@ pub async fn apply_bundle_updates_with(
         }
     }
 
+    let mut taken_over = HashSet::new();
     for update in check.updates_available {
         let applied = match install_package_from_bundle(
             &update.new_file,
@@ -760,7 +764,7 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(hash) => reconcile_update(&update, &hash, &suppressing, ctx).await,
+            Ok(hash) => reconcile_update(&update, &hash, &suppressing, &mut taken_over, ctx).await,
             Err(err) => Err(err),
         };
         match applied {
@@ -932,11 +936,12 @@ async fn reconcile_update(
     update: &BundlePackageUpdate,
     hash: &str,
     overrides: &[ClusterBundleOverrideRow],
+    taken_over: &mut HashSet<String>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     let file_id = update.new_file.kind.package_id();
     let suppression = find_user_suppression(overrides, &file_id);
-    let enabled = !disable_was_deliberate(suppression);
+    let enabled = !disable_was_deliberate(suppression) || taken_over.contains(&file_id);
     set_artifact_enabled_to(update.cluster_id, hash, enabled, ctx).await?;
 
     if hash != update.installed_hash {
@@ -945,7 +950,77 @@ async fn reconcile_update(
         remove_artifact_from_cluster(update.cluster_id, &update.installed_hash, false, ctx).await?;
     }
 
+    if !enabled && !update.new_file.is_optional_offer() {
+        match take_over_older_user_copies(update.cluster_id, hash, ctx).await {
+            Ok(true) => {
+                taken_over.insert(file_id);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(hash, error = %format!("{err:#}"), "failed to replace the user's older copy with the bundle's");
+            }
+        }
+    }
+
     Ok(())
+}
+
+async fn take_over_older_user_copies(
+    cluster_id: i64,
+    hash: &str,
+    ctx: &ContentCtx,
+) -> ContentResult<bool> {
+    let tracked: HashSet<String> = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .map(|row| row.hash)
+        .collect();
+    let mine: Vec<LinkedArtifactInfo> = PackageStore::list_linked_artifacts(cluster_id, ctx)
+        .await?
+        .into_iter()
+        .filter(|info| {
+            info.enabled && info.content_type == ContentType::Mod && !tracked.contains(&info.hash)
+        })
+        .collect();
+    if mine.is_empty() {
+        return Ok(false);
+    }
+    let Some(jar) = artifact_path(hash, ctx).await else {
+        return Ok(false);
+    };
+    let Some(JarModId {
+        id,
+        version: Some(shipped),
+    }) = read_jar_mod_id(&jar).await
+    else {
+        return Ok(false);
+    };
+
+    let mut older = Vec::new();
+    for info in &mine {
+        let Some(jar) = artifact_path(&info.hash, ctx).await else {
+            continue;
+        };
+        let Some(user) = read_jar_mod_id(&jar).await.filter(|user| user.id == id) else {
+            continue;
+        };
+        match user.version {
+            Some(version) if fabric_version::compare(&version, &shipped).is_lt() => {
+                older.push(&info.hash)
+            }
+            _ => return Ok(false),
+        }
+    }
+    if older.is_empty() {
+        return Ok(false);
+    }
+
+    tracing::info!(cluster_id, mod_id = %id, "the bundle's newer copy replaces the user's own");
+    set_artifact_enabled_to(cluster_id, hash, true, ctx).await?;
+    for user in older {
+        PackageStore::set_artifact_enabled_to(cluster_id, user, false, ctx).await?;
+    }
+    Ok(true)
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(cluster_id = addition.cluster_id, bundle = %addition.bundle_name))]

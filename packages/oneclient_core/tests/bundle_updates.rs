@@ -3944,3 +3944,183 @@ async fn turning_a_mod_back_on_does_not_opt_into_a_declined_bundle() {
         .any(|o| o.bundle_name == "Declined" && o.override_type == "enabled");
     assert!(!opted_in);
 }
+
+async fn fabric_mod_jar(relative: &str, id: &str, version: &str) -> Vec<u8> {
+    let path = oneclient_common::paths::data_dir().unwrap().join(relative);
+    tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+    let file = tokio::fs::File::create(&path).await.unwrap();
+    let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+    let entry = async_zip::ZipEntryBuilder::new(
+        "fabric.mod.json".to_string().into(),
+        async_zip::Compression::Stored,
+    );
+    let json = format!(r#"{{"schemaVersion":1,"id":"{id}","version":"{version}"}}"#);
+    writer.write_entry_whole(entry, json.as_bytes()).await.unwrap();
+    writer.close().await.unwrap();
+    tokio::fs::read(&path).await.unwrap()
+}
+
+async fn switched_off_bundle_mod_updating(
+    state: &LauncherState,
+    case: &str,
+    own: Option<(&str, &str)>,
+    optional: bool,
+) -> (i64, String, String) {
+    let db = &state.services.db;
+    let dir = format!("artifacts/bundle-takeover-{case}");
+    let shipped = fabric_mod_jar(&format!("{dir}/shipped.jar"), GITHUB_MOD_ID, "1.1.0").await;
+    let sha1 = polyio::sha1_bytes(&shipped);
+    let size = shipped.len() as u64;
+    let (url, _) = serve_jar(shipped, None).await;
+    let mut file = github_mod_served(&url, &sha1, size);
+    file.enabled = !optional;
+    seed_bundle_with_pack(state, manifest(vec![file])).await;
+
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster_id = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Takeover", MC_VERSION, GameLoader::Fabric),
+        )
+        .await
+        .unwrap()
+        .id;
+    fabric_mod_jar(&format!("{dir}/old.jar"), GITHUB_MOD_ID, "1.0.0").await;
+    artifact_dao::insert_artifact(
+        db,
+        GITHUB_OLD_HASH,
+        ContentType::Mod as i64,
+        &format!("{dir}/old.jar"),
+        "github-mod.jar",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(db, cluster_id, GITHUB_OLD_HASH, "github-mod.jar")
+        .await
+        .unwrap();
+    artifact_dao::update_cluster_artifact(db, cluster_id, GITHUB_OLD_HASH, "github-mod.jar", 0)
+        .await
+        .unwrap();
+    bundle_dao::track_bundle_artifact(
+        db,
+        cluster_id,
+        GITHUB_OLD_HASH,
+        BUNDLE,
+        GITHUB_OLD_HASH,
+        GITHUB_MOD_ID,
+    )
+    .await
+    .unwrap();
+    bundle_dao::save_override(db, cluster_id, BUNDLE, GITHUB_MOD_ID, OverrideType::Disabled)
+        .await
+        .unwrap();
+
+    let own_hash = "9999999999999999999999999999999999999999".to_string();
+    if let Some((id, version)) = own {
+        fabric_mod_jar(&format!("{dir}/own.jar"), id, version).await;
+        artifact_dao::insert_artifact(
+            db,
+            &own_hash,
+            ContentType::Mod as i64,
+            &format!("{dir}/own.jar"),
+            "own.jar",
+            Some(1),
+        )
+        .await
+        .unwrap();
+        artifact_dao::link_cluster_artifact(db, cluster_id, &own_hash, "own.jar")
+            .await
+            .unwrap();
+    }
+    (cluster_id, sha1, own_hash)
+}
+
+async fn enabled_in(state: &LauncherState, cluster_id: i64, hash: &str) -> bool {
+    artifact_dao::get_cluster_artifact(&state.services.db, cluster_id, hash)
+        .await
+        .unwrap()
+        .is_some_and(|link| link.enabled != 0)
+}
+
+#[tokio::test]
+async fn a_bundle_update_replaces_an_older_copy_the_user_added() {
+    for (case, own, optional, takes_over) in [
+        ("older", Some((GITHUB_MOD_ID, "1.0.0")), false, true),
+        ("newer", Some((GITHUB_MOD_ID, "1.2.0")), false, false),
+        ("none", None, false, false),
+        ("other-mod", Some(("other-mod", "0.1.0")), false, false),
+        ("optional", Some((GITHUB_MOD_ID, "1.0.0")), true, false),
+    ] {
+        let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+        let ctx = state.services.content();
+        let (cluster_id, shipped, own_hash) =
+            switched_off_bundle_mod_updating(&state, case, own, optional).await;
+        let apply = || {
+            oneclient_content::bundles::apply_bundle_updates(
+                cluster_id,
+                state.bundles.as_ref(),
+                &ctx,
+                None,
+            )
+        };
+
+        let result = apply().await.unwrap();
+        assert_eq!(result.updates_applied.len(), 1, "{case}");
+        assert_eq!(enabled_in(&state, cluster_id, &shipped).await, takes_over, "{case}");
+        assert_eq!(
+            enabled_in(&state, cluster_id, &own_hash).await,
+            own.is_some() && !takes_over,
+            "{case}"
+        );
+        let overrides = bundle_dao::list_overrides(&state.services.db, cluster_id)
+            .await
+            .unwrap();
+        assert_eq!(overrides.is_empty(), takes_over, "{case}");
+
+        if takes_over {
+            oneclient_content::bundles::set_artifact_enabled_to(cluster_id, &shipped, false, &ctx)
+                .await
+                .unwrap();
+            apply().await.unwrap();
+            assert!(
+                !enabled_in(&state, cluster_id, &shipped).await,
+                "switching it off again sticks until the next bundle version"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_takeover_survives_a_second_tracked_copy_updating() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let db = &state.services.db;
+    let own = Some((GITHUB_MOD_ID, "1.0.0"));
+    let (cluster_id, shipped, own_hash) =
+        switched_off_bundle_mod_updating(&state, "double", own, false).await;
+    let second = "3333333333333333333333333333333333333333";
+    let path = "artifacts/bundle-takeover-double/old2.jar";
+    fabric_mod_jar(path, GITHUB_MOD_ID, "0.9.0").await;
+    artifact_dao::insert_artifact(db, second, ContentType::Mod as i64, path, "old2.jar", Some(1))
+        .await
+        .unwrap();
+    artifact_dao::link_cluster_artifact(db, cluster_id, second, "old2.jar").await.unwrap();
+    artifact_dao::update_cluster_artifact(db, cluster_id, second, "old2.jar", 0).await.unwrap();
+    bundle_dao::track_bundle_artifact(db, cluster_id, second, BUNDLE, second, GITHUB_MOD_ID)
+        .await
+        .unwrap();
+
+    let result = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &ctx,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.updates_applied.len(), 2, "{result:?}");
+    assert!(enabled_in(&state, cluster_id, &shipped).await);
+    assert!(!enabled_in(&state, cluster_id, &own_hash).await);
+}

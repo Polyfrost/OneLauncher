@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 
 type CatalogEntry = (&'static str, Vec<&'static str>, Vec<&'static str>);
 
-// The maps PolyPlus ships in assets/polyplus/emoji/, copied verbatim so the launcher offers the same
-// emoji and shortcodes as the game. Each maps to PolyPlus's private-use glyph, whose order is the
-// Unicode category order.
+// The maps PolyPlus ships in assets/polyplus/emoji/, synced at the rev in POLYPLUS_REV by
+// .github/scripts/sync_emoji.sh so the launcher offers the same emoji and shortcodes as the game.
+// Each maps to PolyPlus's private-use glyph, whose order is the Unicode category order.
 static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
     let load = |json: &'static str| {
         serde_json::from_str::<BTreeMap<&'static str, &'static str>>(json)

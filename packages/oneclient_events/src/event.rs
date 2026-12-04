@@ -117,24 +117,22 @@ pub enum GameEvent {
     Crashed(Box<GameCrash>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrashRemedy {
     VerifyFiles,
     RaiseMemory,
     OpenJavaSettings,
     OpenMods,
-    RemoveJvmOption(String),
 }
 
 impl CrashRemedy {
     #[must_use]
-    pub fn label(&self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::VerifyFiles => "Verify & repair",
             Self::RaiseMemory => "Memory settings",
             Self::OpenJavaSettings => "Java settings",
             Self::OpenMods => "Open mods",
-            Self::RemoveJvmOption(_) => "Remove the flag",
         }
     }
 }

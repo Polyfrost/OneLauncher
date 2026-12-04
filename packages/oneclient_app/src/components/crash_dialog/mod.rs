@@ -572,7 +572,7 @@ fn actions(
         .child(UploadToMclogs::new(log_path, upload_confirm))
         .child(logs_button(cluster_id, dispatch.clone()));
 
-    if let Some(remedy) = crash.remedy.clone() {
+    if let Some(remedy) = crash.remedy {
         row = row.child(remedy_button(remedy, cluster_id, dispatch.clone()));
     }
 
@@ -602,33 +602,25 @@ fn remedy_button(
 ) -> impl IntoElement {
     Button::new()
         .secondary()
-        .on_press({
-            let remedy = remedy.clone();
-            move |_| {
-                let route = match &remedy {
-                    CrashRemedy::VerifyFiles => {
-                        dispatch.repair_cluster(cluster_id);
-                        return;
-                    }
-                    CrashRemedy::RemoveJvmOption(option) => {
-                        dispatch.remove_jvm_option(cluster_id, option.clone());
-                        return;
-                    }
-                    CrashRemedy::RaiseMemory => Route::ClusterSettings { cluster_id },
-                    CrashRemedy::OpenJavaSettings => Route::SettingsJava {},
-                    CrashRemedy::OpenMods => Route::ClusterMods { cluster_id },
-                };
+        .on_press(move |_| {
+            let route = match remedy {
+                CrashRemedy::VerifyFiles => {
+                    dispatch.repair_cluster(cluster_id);
+                    return;
+                }
+                CrashRemedy::RaiseMemory => Route::ClusterSettings { cluster_id },
+                CrashRemedy::OpenJavaSettings => Route::SettingsJava {},
+                CrashRemedy::OpenMods => Route::ClusterMods { cluster_id },
+            };
 
-                dispatch.dismiss_game_crash(cluster_id);
-                let _ = RouterContext::get().push(route);
-            }
+            dispatch.dismiss_game_crash(cluster_id);
+            let _ = RouterContext::get().push(route);
         })
         .child(
             Icon::new(match remedy {
                 CrashRemedy::VerifyFiles => IconType::FolderCheck,
                 CrashRemedy::RaiseMemory | CrashRemedy::OpenJavaSettings => IconType::Settings01,
                 CrashRemedy::OpenMods => IconType::DotsGrid,
-                CrashRemedy::RemoveJvmOption(_) => IconType::Trash01,
             })
             .size(14.),
         )

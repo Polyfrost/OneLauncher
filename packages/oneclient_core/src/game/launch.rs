@@ -23,9 +23,6 @@ use crate::game::{DirBusy, GameError};
 use crate::settings::GameSettingsProfile;
 use crate::state::{LauncherServices, LauncherState};
 use oneclient_auth::MinecraftAccount;
-use oneclient_cluster::ProfileUpdate;
-use oneclient_cluster::profiles::update_named_profile;
-use oneclient_common::Patch;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
@@ -1100,70 +1097,6 @@ pub async fn repair_cluster(state: &Arc<LauncherState>, cluster_id: i64) {
                 .send();
         }
     }
-}
-
-#[tracing::instrument(skip(state), level = "debug")]
-pub async fn remove_jvm_option(state: &Arc<LauncherState>, cluster_id: i64, option: &str) {
-    let events = &state.services.events;
-    match strip_jvm_option(state, cluster_id, option).await {
-        Ok(Some(place)) => events
-            .notify("Flag removed")
-            .body(format!(
-                "Removed {option} from {place}. Launch again to play."
-            ))
-            .send(),
-        Ok(None) => events
-            .notify("Flag not found")
-            .body(format!(
-                "{option} is not in this cluster's Java arguments or the global ones."
-            ))
-            .send(),
-        Err(err) => {
-            tracing::error!(cluster_id, option, "failed to remove a Java flag: {err:#}");
-            events
-                .notify("Could not remove the flag")
-                .body(err.to_string())
-                .error()
-                .send();
-        }
-    }
-}
-
-async fn strip_jvm_option(
-    state: &LauncherState,
-    cluster_id: i64,
-    option: &str,
-) -> LauncherResult<Option<String>> {
-    let cluster = state.clusters.get(cluster_id).await?;
-    let db = &state.services.db;
-    if let Some(name) = cluster.setting_profile_name.as_deref()
-        && let Some(row) = oneclient_db::dao::setting_profile::get_by_name(db, name).await?
-        && let Some(args) = row.launch_args
-    {
-        let Some(kept) = oneclient_mc::without_jvm_option(&args, option) else {
-            return Ok(None);
-        };
-        let update = ProfileUpdate {
-            launch_args: Patch::Set(kept),
-            ..ProfileUpdate::default()
-        };
-        update_named_profile(db, name, update).await?;
-        return Ok(Some(format!(
-            "the Java arguments of the \"{name}\" profile"
-        )));
-    }
-
-    let mut global = state.settings.read().global_game_settings.clone();
-    let Some(kept) = global
-        .launch_args
-        .as_deref()
-        .and_then(|args| oneclient_mc::without_jvm_option(args, option))
-    else {
-        return Ok(None);
-    };
-    global.launch_args = Some(kept);
-    crate::settings::store::save_global_profile(&state.settings, global).await?;
-    Ok(Some("the global Java arguments".to_string()))
 }
 
 fn base_command(profile: &GameSettingsProfile, java_path: &str) -> (Command, Option<String>) {

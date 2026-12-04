@@ -36,6 +36,7 @@ pub enum CrashDiagnosis {
     ShutdownTimeout,
     UnknownJvmOption {
         option: String,
+        experimental: bool,
     },
 }
 
@@ -52,7 +53,9 @@ impl CrashDiagnosis {
             Self::NativeCrash { frame: Some(frame) } => format!("{frame} crashed the game"),
             Self::NativeCrash { frame: None } => "The game crashed outside Java".to_string(),
             Self::ShutdownTimeout => "The game took too long to close".to_string(),
-            Self::UnknownJvmOption { option } => format!("Java does not accept the {option} flag"),
+            Self::UnknownJvmOption { option, .. } => {
+                format!("Java does not accept the {option} flag")
+            }
         }
     }
 
@@ -103,10 +106,24 @@ impl CrashDiagnosis {
                  stopped waiting, so it closed itself and wrote a crash report. Nothing is \
                  damaged. A large mod set is the usual reason a shutdown runs this long."
                 .to_string(),
-            Self::UnknownJvmOption { option } => format!(
-                "Java refused to start because the Java version this cluster uses does not \
-                 support the {option} flag. Remove it from the Java arguments, or pick a newer \
-                 Java version in the cluster's settings."
+            Self::UnknownJvmOption {
+                option,
+                experimental: true,
+            } => format!(
+                "{option} is an experimental flag, so Java only accepts it after \
+                 -XX:+UnlockExperimentalVMOptions. Add that flag before it in JVM Arguments in \
+                 the cluster's settings or the global Minecraft settings, or remove {option}."
+            ),
+            Self::UnknownJvmOption { option, .. } if is_heap_flag(option) => format!(
+                "Java refused to start because the {option} size is not valid. Check Memory in \
+                 the cluster's settings or the global Minecraft settings, and remove or fix \
+                 {option} in JVM Arguments there."
+            ),
+            Self::UnknownJvmOption { option, .. } => format!(
+                "Java refused to start because it does not accept the {option} flag. It may be \
+                 written wrong, or the Java version this cluster uses may not support it. Remove \
+                 or fix it in JVM Arguments in the cluster's settings or the global Minecraft \
+                 settings, or pick a newer Java version for this cluster."
             ),
         }
     }
@@ -121,8 +138,7 @@ impl CrashDiagnosis {
                 Some(CrashRemedy::OpenMods)
             }
             // Verifying re-downloads the game and fixes nothing here
-            Self::GraphicsDriver | Self::ShutdownTimeout => None,
-            Self::UnknownJvmOption { option } => Some(CrashRemedy::RemoveJvmOption(option.clone())),
+            Self::GraphicsDriver | Self::ShutdownTimeout | Self::UnknownJvmOption { .. } => None,
         }
     }
 
@@ -195,8 +211,11 @@ const GRAPHICS_MARKERS: [&str; 3] = [
 
 #[must_use]
 pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
-    if let Some(option) = unknown_jvm_option(line) {
-        return Some(CrashDiagnosis::UnknownJvmOption { option });
+    if let Some((option, experimental)) = unknown_jvm_option(line) {
+        return Some(CrashDiagnosis::UnknownJvmOption {
+            option,
+            experimental,
+        });
     }
 
     let hit = |markers: &[&str]| markers.iter().any(|marker| line.contains(marker));
@@ -240,29 +259,65 @@ pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
     None
 }
 
-fn unknown_jvm_option(line: &str) -> Option<String> {
+fn is_heap_flag(option: &str) -> bool {
+    ["-Xmx", "-Xms", "MaxHeapSize", "InitialHeapSize"].contains(&option)
+}
+
+pub(crate) fn unknown_jvm_option(line: &str) -> Option<(String, bool)> {
     let line = line.trim();
     if let Some(option) = line.strip_prefix("Unrecognized option: ") {
-        let option = option.trim();
-        return (!option.is_empty() && !option.contains(char::is_whitespace))
-            .then(|| option.to_string());
+        let name = option.split('=').next().unwrap_or(option).trim();
+        return (name.starts_with('-')
+            && !name.contains(|c: char| c.is_whitespace() || c == '/' || c == '\\'))
+        .then(|| (name.to_string(), false));
     }
 
-    let name = ["Unrecognized VM option", "Improperly specified VM option"]
-        .into_iter()
-        .find(|label| line.starts_with(label))
-        .and_then(|label| quoted_after(line, label))
-        .or_else(|| {
-            (line.starts_with("Error: VM option")
-                && line.contains("is experimental and must be enabled via"))
+    if let Some(value) = [
+        "Invalid maximum heap size: ",
+        "Invalid initial heap size: ",
+        "Invalid thread stack size: ",
+    ]
+    .into_iter()
+    .find_map(|label| line.strip_prefix(label))
+    {
+        if let Some(option) = value.strip_prefix("-XX:") {
+            let name = option.split('=').next().unwrap_or(option);
+            return is_vm_option_name(name).then(|| (name.to_string(), false));
+        }
+        return ["-Xmx", "-Xms", "-Xss"]
+            .into_iter()
+            .find(|flag| value.starts_with(flag))
+            .map(|flag| (flag.to_string(), false));
+    }
+
+    let experimental = line.starts_with("Error: VM option")
+        && line.contains("is experimental and must be enabled via");
+
+    let name = [
+        "Unrecognized VM option",
+        "Improperly specified VM option",
+        "Unexpected +/- setting in VM option",
+        "Missing +/- setting for VM option",
+    ]
+    .into_iter()
+    .find(|label| line.starts_with(label))
+    .and_then(|label| quoted_after(line, label))
+    .or_else(|| {
+        experimental
             .then(|| quoted_after(line, "VM option"))
             .flatten()
-        })?;
+    })?;
     let name = name.split('=').next().unwrap_or(name);
     let name = name.strip_prefix(['+', '-']).unwrap_or(name);
 
-    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        .then(|| name.to_string())
+    is_vm_option_name(name).then(|| (name.to_string(), experimental))
+}
+
+fn is_vm_option_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 #[must_use]
@@ -786,7 +841,7 @@ impl Watched {
         })
     }
 
-    fn capture_diagnosis(&mut self, line: &str) {
+    fn capture_diagnosis(&mut self, raw: &str, line: &str) {
         if matches!(
             self.diagnosis,
             Some(CrashDiagnosis::ModLoadFailure { .. } | CrashDiagnosis::OutOfMemory)
@@ -794,7 +849,13 @@ impl Watched {
             return;
         }
 
-        let Some(diagnosis) = diagnose(line) else {
+        let Some(diagnosis) = unknown_jvm_option(raw)
+            .map(|(option, experimental)| CrashDiagnosis::UnknownJvmOption {
+                option: oneclient_cluster::logs::censor(&option).into_owned(),
+                experimental,
+            })
+            .or_else(|| diagnose(line))
+        else {
             return;
         };
 
@@ -841,7 +902,12 @@ impl CrashWatch {
         Self::default()
     }
 
+    #[cfg(test)]
     pub(crate) fn observe(&self, line: &str) {
+        self.observe_censored(line, line);
+    }
+
+    pub(crate) fn observe_censored(&self, raw: &str, line: &str) {
         if let Ok(mut scan) = self.missing.lock() {
             scan.observe(line);
         }
@@ -856,7 +922,7 @@ impl CrashWatch {
         watched.capture_suspects(line);
         watched.capture_problems(line);
         watched.resolve_native_frame(line);
-        watched.capture_diagnosis(line);
+        watched.capture_diagnosis(raw, line);
     }
 
     fn with<T>(&self, read: impl FnOnce(&Watched) -> T) -> Option<T> {
@@ -924,27 +990,84 @@ mod tests {
                 "UseCompactObjectHeaders",
             ),
             ("Improperly specified VM option 'MaxRAM=lots'", "MaxRAM"),
+            ("Unexpected +/- setting in VM option 'MaxRAM'", "MaxRAM"),
+            (
+                "Missing +/- setting for VM option 'UseG1GC=maybe'",
+                "UseG1GC",
+            ),
             (
                 "Unrecognized option: --enable-preview-x",
                 "--enable-preview-x",
             ),
+            (
+                "Unrecognized option: --module-path=/Users/[censored]/my mods",
+                "--module-path",
+            ),
+            ("Invalid maximum heap size: -Xmxno", "-Xmx"),
+            ("Invalid initial heap size: -Xms1Gb", "-Xms"),
+            ("Invalid thread stack size: -Xss-1", "-Xss"),
+            (
+                "Invalid maximum heap size: -XX:MaxHeapSize=0",
+                "MaxHeapSize",
+            ),
+            ("Unrecognized VM option 'Use-G1GC'", "Use-G1GC"),
         ] {
             let diagnosis = diagnose(line);
             assert_eq!(
                 diagnosis,
                 Some(CrashDiagnosis::UnknownJvmOption {
-                    option: option.to_string()
+                    option: option.to_string(),
+                    experimental: line.contains("is experimental"),
                 }),
                 "{line}"
             );
-            assert_eq!(
-                diagnosis.unwrap().remedy(),
-                Some(CrashRemedy::RemoveJvmOption(option.to_string()))
-            );
+            assert_eq!(diagnosis.unwrap().remedy(), None);
         }
         assert_eq!(
             diagnose("[main/INFO]: Unrecognized option in config: foo bar"),
             None
+        );
+        assert_eq!(diagnose("Unrecognized option: /Users/max/mods"), None);
+
+        let body = |line| diagnose(line).unwrap().body();
+        assert!(body("Invalid maximum heap size: -Xmx0M").contains("Memory"));
+        assert!(
+            body(
+                "Error: VM option 'UseEpsilonGC' is experimental and must be enabled via \
+                 -XX:+UnlockExperimentalVMOptions."
+            )
+            .contains("-XX:+UnlockExperimentalVMOptions")
+        );
+    }
+
+    #[test]
+    fn a_flag_is_named_from_the_line_before_censoring() {
+        let watch = CrashWatch::new();
+        watch.observe_censored(
+            "Unrecognized VM option 'MaxRAM'",
+            "Unrecognized VM option '[censored]RAM'",
+        );
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::UnknownJvmOption {
+                option: "MaxRAM".to_string(),
+                experimental: false,
+            })
+        );
+        assert_eq!(
+            watch.excerpt(),
+            vec!["Unrecognized VM option '[censored]RAM'"]
+        );
+
+        let watch = CrashWatch::new();
+        let raw = "Unrecognized option: --eyJhbGci.eyJzdWIi.c2ln";
+        watch.observe_censored(raw, &oneclient_cluster::logs::censor(raw));
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::UnknownJvmOption {
+                option: "--[censored]".to_string(),
+                experimental: false,
+            })
         );
     }
 

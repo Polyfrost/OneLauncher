@@ -2,4 +2,4 @@
 default: patch
 ---
 
-When Java refuses a flag in the Java arguments, the crash dialog names it and offers to remove it
+When Java refuses a flag in the JVM Arguments, the crash dialog names it and says where to fix it

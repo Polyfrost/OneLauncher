@@ -232,48 +232,6 @@ fn split_custom_args(raw: &str) -> Vec<String> {
     args
 }
 
-#[must_use]
-pub fn without_jvm_option(raw: &str, option: &str) -> Option<String> {
-    let mut spans = Vec::new();
-    let mut start = None;
-    let mut quoted = false;
-    for (i, ch) in raw.char_indices() {
-        if ch == '"' {
-            quoted = !quoted;
-        }
-        if ch.is_whitespace() && !quoted {
-            if let Some(from) = start.take() {
-                spans.push(from..i);
-            }
-        } else if start.is_none() {
-            start = Some(i);
-        }
-    }
-    if let Some(from) = start {
-        spans.push(from..raw.len());
-    }
-
-    let names_option = |token: &str| {
-        let token = token.replace('"', "");
-        if token == option {
-            return true;
-        }
-        let Some(rest) = token.strip_prefix("-XX:") else {
-            return false;
-        };
-        let rest = rest.strip_prefix(['+', '-']).unwrap_or(rest);
-        rest.split('=').next() == Some(option)
-    };
-
-    let kept: Vec<&str> = spans
-        .iter()
-        .map(|span| &raw[span.clone()])
-        .filter(|token| !names_option(token))
-        .collect();
-
-    (kept.len() != spans.len()).then(|| kept.join(" "))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn minecraft_arguments(
     args: Option<&[Argument]>,
@@ -746,29 +704,9 @@ mod tests {
         HashMap, Library, Path, SidedDataEntry, ZGC_MIN_CORES, ZGC_MIN_HEAP_MB,
         append_profile_game_arguments, classpaths, drop_repeated_arguments, flag_supported,
         get_library, is_collector_flag, java_arguments, minecraft_arguments, performance_flags,
-        processor_arguments, split_custom_args, uses_legacy_launch, without_jvm_option,
+        processor_arguments, split_custom_args, uses_legacy_launch,
     };
     use oneclient_common::Resolution;
-
-    #[test]
-    fn an_option_is_removed_whichever_way_it_was_written() {
-        let raw = r#"-Xss4M -XX:+UseCompactObjectHeaders -Dname="My Server" -XX:MaxRAM=8G"#;
-
-        assert_eq!(
-            without_jvm_option(raw, "UseCompactObjectHeaders").as_deref(),
-            Some(r#"-Xss4M -Dname="My Server" -XX:MaxRAM=8G"#)
-        );
-        assert_eq!(
-            without_jvm_option(raw, "MaxRAM").as_deref(),
-            Some(r#"-Xss4M -XX:+UseCompactObjectHeaders -Dname="My Server""#)
-        );
-        assert_eq!(
-            without_jvm_option("--enable-preview -Xss4M", "--enable-preview").as_deref(),
-            Some("-Xss4M")
-        );
-        assert_eq!(without_jvm_option(raw, "UseCompact"), None);
-        assert_eq!(without_jvm_option(raw, "Server"), None);
-    }
 
     #[test]
     fn blank_input_contributes_nothing() {

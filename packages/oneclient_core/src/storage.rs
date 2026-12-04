@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -10,7 +11,10 @@ use crate::state::LauncherState;
 use oneclient_common::domain::ContentType;
 use oneclient_common::paths;
 use oneclient_content::packages::store::manifest;
-use oneclient_content::packages::store::{find_unreferenced_files, remove_unreferenced_files};
+use oneclient_content::packages::store::{
+    collect_unused_artifacts, find_unreferenced_files, find_unused_artifacts,
+    remove_unreferenced_files,
+};
 use oneclient_events::EventBus;
 
 const LEGACY_TYPES: [ContentType; 2] = [ContentType::Mod, ContentType::DataPack];
@@ -109,7 +113,12 @@ pub async fn storage_report(state: &LauncherState) -> LauncherResult<StorageRepo
     clusters.sort_by_key(|entry| std::cmp::Reverse(entry.bytes));
 
     steps.begin("unreferenced cache files");
-    let unreferenced = find_unreferenced_files(&state.services.content()).await?;
+    let content = state.services.content();
+    let mut unreferenced = find_unreferenced_files(&content).await?;
+    if startup_settled(state) {
+        unreferenced.extend(find_unused_artifacts(&content).await?);
+    }
+    unreferenced.extend(crate::images::disk_cache_excess().await?);
     let unreferenced_cache = ReclaimableEntry {
         bytes: unreferenced.iter().map(|(_, size)| size).sum(),
         files: unreferenced.len(),
@@ -385,8 +394,19 @@ pub async fn clean_unreferenced_cache(state: &LauncherState) -> LauncherResult<u
         return Ok(0);
     }
 
-    let report = remove_unreferenced_files(&state.services.content()).await?;
-    Ok(report.bytes_freed)
+    let content = state.services.content();
+    let unused = if startup_settled(state) {
+        collect_unused_artifacts(&content).await?.bytes_freed
+    } else {
+        0
+    };
+    let report = remove_unreferenced_files(&content).await?;
+    let images = crate::images::trim_disk_cache().await?;
+    Ok(unused + report.bytes_freed + images)
+}
+
+fn startup_settled(state: &LauncherState) -> bool {
+    state.startup_settled.load(Ordering::Acquire)
 }
 
 pub async fn clean_unused_natives(state: &LauncherState) -> LauncherResult<usize> {

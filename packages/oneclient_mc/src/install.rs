@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -240,7 +240,9 @@ fn natives_extracted(natives_dir: &Path, lib: &Library, java_arch: &str) -> bool
     };
 
     match std::fs::read_to_string(natives_receipt(natives_dir, lib)) {
-        Ok(recorded) => native.sha1.is_empty() || recorded.trim() == native.sha1,
+        Ok(recorded) => {
+            native.sha1.is_empty() || recorded.lines().next().map(str::trim) == Some(&native.sha1)
+        }
         Err(_) => false,
     }
 }
@@ -270,13 +272,130 @@ fn carries_natives(lib: &Library, java_arch: &str) -> bool {
     native_download(lib, java_arch).is_some() || natives_classifier(lib).is_some()
 }
 
-async fn record_natives(natives_dir: &Path, lib: &Library, sha1: &str) -> McResult<()> {
+async fn record_natives(
+    natives_dir: &Path,
+    lib: &Library,
+    sha1: &str,
+    files: &[PathBuf],
+) -> McResult<()> {
     let path = natives_receipt(natives_dir, lib);
     if let Some(parent) = path.parent() {
         polyio::create_dir_all(parent).await?;
     }
-    polyio::write(&path, sha1.as_bytes()).await?;
+    let mut receipt = format!("{sha1}\n");
+    for file in files {
+        receipt.push_str(&receipt_line(file));
+        receipt.push('\n');
+    }
+    polyio::write(&path, receipt.as_bytes()).await?;
     Ok(())
+}
+
+fn receipt_line(file: &Path) -> String {
+    file.components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn launcher_natives(natives_dir: &Path) -> std::io::Result<Option<HashSet<PathBuf>>> {
+    let mut owned = HashSet::new();
+    let receipts = match std::fs::read_dir(natives_dir.join(NATIVES_RECEIPTS)) {
+        Ok(receipts) => receipts,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Some(owned)),
+        Err(err) => return Err(err),
+    };
+
+    for receipt in receipts {
+        let recorded = std::fs::read_to_string(receipt?.path())?;
+        let Some((_sha1, files)) = recorded.split_once('\n') else {
+            return Ok(None);
+        };
+        owned.extend(
+            files
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|line| line.split('/').collect::<PathBuf>()),
+        );
+    }
+
+    Ok(Some(owned))
+}
+
+fn session_leftovers(
+    dir: &Path,
+    relative: &Path,
+    owned: &HashSet<PathBuf>,
+    owned_dirs: &HashSet<PathBuf>,
+    found: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if relative.as_os_str().is_empty() && name == NATIVES_RECEIPTS {
+            continue;
+        }
+        let child = relative.join(&name);
+        if owned.contains(&child) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() && owned_dirs.contains(&child) {
+            session_leftovers(&entry.path(), &child, owned, owned_dirs, found)?;
+        } else {
+            found.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+pub async fn clear_session_natives(natives_dir: &Path) -> McResult<usize> {
+    let natives_dir = natives_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let Some(owned) = launcher_natives(&natives_dir)? else {
+            tracing::debug!(
+                path = %natives_dir.display(),
+                "natives receipts predate file lists; leaving the directory alone"
+            );
+            return Ok(0);
+        };
+        let owned_dirs: HashSet<PathBuf> = owned
+            .iter()
+            .flat_map(|file| file.ancestors().skip(1))
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect();
+
+        let mut leftovers = Vec::new();
+        match session_leftovers(
+            &natives_dir,
+            Path::new(""),
+            &owned,
+            &owned_dirs,
+            &mut leftovers,
+        ) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err.into()),
+        }
+
+        let mut removed = 0;
+        for path in leftovers {
+            let result = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            match result {
+                Ok(()) => removed += 1,
+                Err(err) => {
+                    tracing::debug!(path = %path.display(), "could not remove session natives: {err}");
+                }
+            }
+        }
+        Ok(removed)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Stats thousands of files so it runs on the blocking pool and keeps the
@@ -1483,13 +1602,13 @@ pub async fn download_libraries(
                             TaskCategory::Natives,
                         );
                         extract.set_phase(oneclient_events::TaskPhase::Extracting);
-                        polyio::unzip_bytes_filtered(
+                        let files = polyio::unzip_bytes_filtered(
                             data,
                             Some(|name: &str| !name.starts_with("META-INF")),
                             &natives_dest,
                         )
                         .await?;
-                        record_natives(&natives_dest, &lib, &native.sha1).await?;
+                        record_natives(&natives_dest, &lib, &native.sha1, &files).await?;
                         extract.finish();
                     }
 
@@ -2051,6 +2170,101 @@ mod tests {
             std::env::temp_dir().join(format!("oneclient-install-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn put(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+
+    #[tokio::test]
+    async fn clearing_natives_keeps_only_what_the_launcher_extracted() {
+        let dir = scratch("session-natives");
+        let receipts = dir.join(NATIVES_RECEIPTS);
+        std::fs::create_dir_all(&receipts).unwrap();
+        std::fs::write(
+            receipts.join("org.lwjgl.lwjgl_lwjgl-platform_2.9.4"),
+            "abc\nlwjgl64.dll\nwindows/x64/OpenAL.dll\n",
+        )
+        .unwrap();
+        for file in ["lwjgl64.dll", "windows/x64/OpenAL.dll"] {
+            put(&dir.join(file));
+        }
+        for file in [
+            "libcef.dll",
+            "locales/en-US.pak",
+            "META-INF/MANIFEST.MF",
+            "windows/x64/fjni.dll",
+            "lwjgl/3.4.3-snapshot/x64/lwjgl.dll",
+        ] {
+            put(&dir.join(file));
+        }
+
+        assert_eq!(clear_session_natives(&dir).await.unwrap(), 5);
+
+        let mut left: Vec<String> = walkdir(&dir);
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".extracted/org.lwjgl.lwjgl_lwjgl-platform_2.9.4",
+                "lwjgl64.dll",
+                "windows/x64/OpenAL.dll",
+            ]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn natives_with_old_receipts_are_left_alone() {
+        let dir = scratch("old-receipts");
+        put(&dir.join(NATIVES_RECEIPTS).join("lib"));
+        std::fs::write(dir.join(NATIVES_RECEIPTS).join("lib"), "abc").unwrap();
+        put(&dir.join("lwjgl64.dll"));
+
+        assert_eq!(clear_session_natives(&dir).await.unwrap(), 0);
+        assert!(dir.join("lwjgl64.dll").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_still_reads_as_extracted_with_its_file_list() {
+        let dir = scratch("receipt-list");
+        let classifier = serde_json::json!({ "sha1": "abc", "size": 1, "url": "" });
+        let lib: Library = serde_json::from_value(serde_json::json!({
+            "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4",
+            "natives": { "windows": "natives-windows", "osx": "natives-osx", "linux": "natives-linux" },
+            "downloads": { "classifiers": {
+                "natives-windows": classifier,
+                "natives-osx": classifier,
+                "natives-linux": classifier,
+            } },
+        }))
+        .unwrap();
+        let arch = "amd64";
+        assert!(!natives_extracted(&dir, &lib, arch));
+        record_natives(&dir, &lib, "abc", &[PathBuf::from("a.dll")])
+            .await
+            .unwrap();
+
+        assert!(natives_extracted(&dir, &lib, arch));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn walkdir(root: &Path) -> Vec<String> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else {
+                    out.push(receipt_line(path.strip_prefix(root).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out
     }
 
     fn install_assets(dir: &Path) -> (PathBuf, PathBuf) {

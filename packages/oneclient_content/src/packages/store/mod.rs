@@ -9,7 +9,7 @@ pub(crate) use download::store_release_dependencies;
 pub use download::{download_external, download_version_file, ensure_artifact_file};
 pub use gc::{
     GcReport, collect_unused_artifacts, evict_if_unused, find_unreferenced_files,
-    remove_unreferenced_files,
+    find_unused_artifacts, remove_unreferenced_files,
 };
 pub use link::{
     LiveSync, drop_unmanaged_mod, link_or_copy, materialize_file, materialized_root, remove_entry,

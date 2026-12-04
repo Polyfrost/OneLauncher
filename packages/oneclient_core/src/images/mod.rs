@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use reqwest::Method;
@@ -23,6 +24,11 @@ const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Every decoded image also stays on disk
 /// one entry per (url, max_edge) pair for every image during the lifetme of the program
 const MEMORY_CACHE_BUDGET: usize = 32 * 1024 * 1024;
+
+pub const DISK_CACHE_BUDGET: u64 = 128 * 1024 * 1024;
+const DISK_CACHE_TRIM_TARGET: u64 = DISK_CACHE_BUDGET / 4 * 3;
+const DISK_CACHE_GRACE: Duration = Duration::from_secs(10 * 60);
+const ETAG_SUFFIX: &str = ".etag";
 
 #[derive(Debug, Default)]
 struct MemoryCache {
@@ -104,6 +110,7 @@ impl ImageCacheStore {
         let path = Self::disk_path(url, max_edge)?;
 
         if let Ok(bytes) = polyio::read(&path).await {
+            touch(&path).await;
             let bytes = Bytes::from(bytes);
             self.memory.lock().await.insert(mem_key, bytes.clone());
             return Ok(bytes);
@@ -115,7 +122,10 @@ impl ImageCacheStore {
         let raw = match paths::local_image_path(url) {
             Some(source) => Bytes::from(polyio::read(&source).await?),
             None => match polyio::read(&source).await {
-                Ok(original) => Bytes::from(original),
+                Ok(original) => {
+                    touch(&source).await;
+                    Bytes::from(original)
+                }
                 Err(_) => {
                     let original = download(net, url).await?;
                     if let Some(parent) = source.parent() {
@@ -242,6 +252,7 @@ impl ImageCacheStore {
     ) -> LauncherResult<PathBuf> {
         let path = Self::disk_path(url, max_edge)?;
         if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            touch(&path).await;
             return Ok(path);
         }
 
@@ -273,6 +284,119 @@ impl ImageCacheStore {
         }
         Ok(paths::images_cache_dir()?.join(name))
     }
+}
+
+pub async fn disk_cache_excess() -> LauncherResult<Vec<(PathBuf, u64)>> {
+    let dir = paths::images_cache_dir()?;
+    Ok(excess_in(
+        &dir,
+        DISK_CACHE_BUDGET,
+        DISK_CACHE_TRIM_TARGET,
+        SystemTime::now(),
+    )
+    .await)
+}
+
+pub async fn trim_disk_cache() -> LauncherResult<u64> {
+    let dir = paths::images_cache_dir()?;
+    if let Err(err) = polyio::sweep_temp_files(&dir).await {
+        tracing::warn!("image cache scratch file sweep failed: {err:#}");
+    }
+    let excess = excess_in(
+        &dir,
+        DISK_CACHE_BUDGET,
+        DISK_CACHE_TRIM_TARGET,
+        SystemTime::now(),
+    )
+    .await;
+    Ok(evict(&excess).await)
+}
+
+async fn evict(files: &[(PathBuf, u64)]) -> u64 {
+    let mut freed = 0;
+    for (path, bytes) in files {
+        match polyio::remove_file(path).await {
+            Ok(()) => freed += bytes,
+            Err(err) => {
+                tracing::debug!(path = %path.display(), "could not evict cached image: {err}");
+                continue;
+            }
+        }
+        let _ = polyio::remove_file(etag_sidecar(path)).await;
+    }
+    if !files.is_empty() {
+        tracing::info!(
+            files = files.len(),
+            bytes = freed,
+            "trimmed the image cache"
+        );
+    }
+    freed
+}
+
+async fn excess_in(dir: &Path, budget: u64, target: u64, now: SystemTime) -> Vec<(PathBuf, u64)> {
+    let Ok(mut entries) = polyio::read_dir(dir).await else {
+        return Vec::new();
+    };
+
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        total += meta.len();
+        if name.ends_with(ETAG_SUFFIX) {
+            continue;
+        }
+        let used = meta.modified().unwrap_or(now);
+        files.push((entry.path(), meta.len(), used));
+    }
+
+    if total <= budget {
+        return Vec::new();
+    }
+
+    files.sort_by_key(|(_, _, used)| *used);
+
+    let mut excess = Vec::new();
+    for (path, bytes, used) in files {
+        if total <= target {
+            break;
+        }
+        if now.duration_since(used).unwrap_or_default() < DISK_CACHE_GRACE {
+            break;
+        }
+        total -= bytes;
+        excess.push((path, bytes));
+    }
+    excess
+}
+
+fn etag_sidecar(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(ETAG_SUFFIX);
+    PathBuf::from(name)
+}
+
+async fn touch(path: &Path) {
+    let path = path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now()))
+    })
+    .await;
 }
 
 static DECODE_LIMIT: std::sync::LazyLock<tokio::sync::Semaphore> =
@@ -457,4 +581,67 @@ fn extension_from_url(url: &str) -> Option<String> {
         return None;
     }
     Some(ext.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_age(path: &Path, now: SystemTime, age_secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(age_secs))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_disk_cache_evicts_least_recently_used_first() {
+        let root = polyio::testing::ScratchDir::new("image_disk_cache");
+        let dir = root.path();
+        let local = dir.join("local");
+        polyio::create_dir_all(&local).await.unwrap();
+        let now = SystemTime::now();
+
+        let file = async |name: &str, size: usize, age_secs: u64| {
+            let path = dir.join(name);
+            polyio::write(&path, vec![0u8; size]).await.unwrap();
+            set_age(&path, now, age_secs);
+            path
+        };
+        let oldest = file("a.source", 400, 3 * 3600).await;
+        let etag = file("a.source.etag", 10, 3 * 3600).await;
+        let used_recently = file("b_512.png", 400, 2 * 3600).await;
+        let middle = file("c_1200.png", 400, 2 * 3600 + 60).await;
+        let fresh = file("d_512.png", 400, 60).await;
+        polyio::write(local.join("icon.png"), vec![0u8; 4000])
+            .await
+            .unwrap();
+        polyio::write(dir.join(".x.source.1.2.tmp"), vec![0u8; 4000])
+            .await
+            .unwrap();
+
+        assert!(
+            excess_in(dir, 2000, 1000, now).await.is_empty(),
+            "under budget nothing goes, and local icons and scratch files do not count"
+        );
+
+        set_age(&used_recently, now, 30);
+        let excess = excess_in(dir, 1500, 900, now).await;
+        let paths: Vec<_> = excess.iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(paths, vec![oldest.clone(), middle.clone()]);
+
+        assert_eq!(evict(&excess).await, 800);
+        assert!(!oldest.exists() && !etag.exists() && !middle.exists());
+        assert!(used_recently.exists() && fresh.exists());
+        assert!(local.join("icon.png").exists());
+
+        assert!(
+            excess_in(dir, 100, 0, now).await.is_empty(),
+            "files used within the grace period are never evicted"
+        );
+
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

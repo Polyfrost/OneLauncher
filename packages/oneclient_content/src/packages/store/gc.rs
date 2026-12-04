@@ -75,6 +75,24 @@ pub async fn collect_unused_artifacts(ctx: &ContentCtx) -> ContentResult<GcRepor
     Ok(report)
 }
 
+pub async fn find_unused_artifacts(ctx: &ContentCtx) -> ContentResult<Vec<(PathBuf, u64)>> {
+    let mut found = Vec::new();
+
+    for row in artifact_dao::list_unused_artifacts(&ctx.db).await? {
+        let Ok(path) = artifact_absolute_path(&row.path) else {
+            continue;
+        };
+        if is_recent(&path).await {
+            continue;
+        }
+
+        let size = file_len(&path).await;
+        found.push((path, size));
+    }
+
+    Ok(found)
+}
+
 pub async fn find_unreferenced_files(ctx: &ContentCtx) -> ContentResult<Vec<(PathBuf, u64)>> {
     let cache_root = paths::packages_cache_dir()?;
     if !polyio::try_exists(&cache_root).await.unwrap_or(false) {

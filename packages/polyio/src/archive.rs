@@ -1,7 +1,7 @@
 #![allow(deprecated)]
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_zip::StoredZipEntry;
 use async_zip::base::read::seek::ZipFileReader;
@@ -38,7 +38,9 @@ pub async fn unzip_bytes(
     data: Vec<u8>,
     dest_path: impl AsRef<std::path::Path>,
 ) -> PolyIOResult<()> {
-    unzip_bytes_filtered(data, None::<fn(&str) -> bool>, dest_path).await
+    unzip_bytes_filtered(data, None::<fn(&str) -> bool>, dest_path)
+        .await
+        .map(drop)
 }
 
 #[tracing::instrument(
@@ -52,7 +54,7 @@ pub async fn unzip_bytes_filtered(
     data: Vec<u8>,
     filter_entries: Option<impl Fn(&str) -> bool + Send + Sync>,
     dest_path: impl AsRef<std::path::Path>,
-) -> PolyIOResult<()> {
+) -> PolyIOResult<Vec<PathBuf>> {
     let reader = open_zip(futures_lite::io::Cursor::new(data)).await?;
 
     extract_entries(
@@ -131,6 +133,7 @@ pub async fn extract_zip_filtered(
         None,
     )
     .await
+    .map(drop)
 }
 
 pub async fn zip_uncompressed_size(
@@ -166,6 +169,7 @@ pub async fn extract_zip_limited(
             Some(max_bytes),
         )
         .await
+        .map(drop)
     })
     .await
 }
@@ -176,9 +180,10 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
     filter_entries: Option<impl Fn(&str) -> bool>,
     modify_entry_name: Option<impl Fn(&str) -> String>,
     max_bytes: Option<u64>,
-) -> PolyIOResult<()> {
+) -> PolyIOResult<Vec<PathBuf>> {
     let entries = reader.file().entries().to_vec();
     let mut written = 0u64;
+    let mut files = Vec::new();
 
     for (index, entry) in entries.iter().enumerate() {
         let old_name = entry_name(entry);
@@ -193,7 +198,8 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
             .as_ref()
             .map_or_else(|| old_name.to_string(), |modify| modify(&old_name));
 
-        let path = dest_path.join(crate::sanitize_path(name));
+        let relative = crate::sanitize_path(name);
+        let path = dest_path.join(&relative);
 
         if old_name.ends_with('/') {
             crate::create_dir_all(&path).await?;
@@ -233,10 +239,12 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
                 let mode = (mode & 0o777) | 0o600;
                 tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).await?;
             }
+
+            files.push(relative);
         }
     }
 
-    Ok(())
+    Ok(files)
 }
 
 /// Ceiling on a single entry read by [`read_zip_file_entries`] mod manifests,

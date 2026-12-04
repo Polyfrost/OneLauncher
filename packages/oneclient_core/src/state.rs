@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use oneclient_db::DbPool;
@@ -40,6 +41,7 @@ pub struct LauncherState {
     pub images: ImageCacheStore,
     pub games: crate::game::GameProcessManager,
     pub discord: DiscordRpc,
+    pub startup_settled: AtomicBool,
 }
 
 impl LauncherServices {
@@ -105,6 +107,7 @@ impl LauncherState {
             images: ImageCacheStore::new(),
             games: crate::game::GameProcessManager::new(),
             discord,
+            startup_settled: AtomicBool::new(false),
         });
 
         Ok(state)
@@ -136,6 +139,9 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
     let background = Arc::clone(state);
     tokio::spawn(async move {
         sweep_java_scratch_files().await;
+        if let Err(err) = crate::images::trim_disk_cache().await {
+            tracing::warn!("image cache trim failed: {err:#}");
+        }
         crate::migration::launchers::sweep_instance_archives().await;
         background.clusters.sweep_trash().await;
         if let Err(err) = oneclient_content::packages::store::undo::recover_staged_undo_files(
@@ -210,6 +216,7 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
         {
             tracing::warn!("package cache cleanup failed: {err:#}");
         }
+        background.startup_settled.store(true, Ordering::Release);
 
         background
             .services

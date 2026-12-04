@@ -352,6 +352,8 @@ async fn start(
         .check_legacy_macos(java, required_major, native_ok, search_for_java)
         .await?;
 
+    crate::game::natives::clear_last_session(state, &version_name, cluster_id).await;
+
     // Stats every library and the asset tree, the same work `plan_downloads`
     // already keeps off the runtime threads. `block_in_place` because
     // `VersionInfo` is not `Clone` and the sweep only reads it

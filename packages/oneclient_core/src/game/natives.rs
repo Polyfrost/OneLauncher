@@ -75,3 +75,27 @@ pub(crate) fn natives_mode(
         None => NativesMode::Extract,
     }
 }
+
+pub(crate) async fn clear_last_session(state: &LauncherState, version_name: &str, cluster_id: i64) {
+    if natives_mode(state, version_name, Some(cluster_id)) == NativesMode::LeaveInPlace {
+        return;
+    }
+    let Some(dir) = natives_dir(version_name) else {
+        return;
+    };
+
+    match oneclient_mc::clear_session_natives(&dir).await {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(
+            cluster_id,
+            path = %dir.display(),
+            removed,
+            "cleared natives the last session left behind"
+        ),
+        Err(err) => tracing::warn!(
+            cluster_id,
+            path = %dir.display(),
+            "could not clear the last session's natives: {err}"
+        ),
+    }
+}

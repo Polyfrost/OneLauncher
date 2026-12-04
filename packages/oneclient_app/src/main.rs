@@ -331,9 +331,9 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
     .with_title(constants::WINDOW_TITLE)
     .with_renderer(platform::renderer())
     .with_app_id(constants::WINDOW_APP_ID)
-    .with_icon(LaunchConfig::window_icon(include_bytes!(
-        "../icons/128x128.png"
-    )))
+    .with_icon(LaunchConfig::window_icon(
+        platform::current_window_icon_bytes(),
+    ))
     .with_size(1200., 800.)
     .with_min_size(800., 600.)
     .with_transparency(false)

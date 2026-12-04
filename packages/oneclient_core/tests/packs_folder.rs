@@ -627,6 +627,7 @@ async fn custom_instances_can_use_the_shared_packs() {
     std::fs::remove_file(&source).unwrap();
     materialize_content(
         &state.services,
+        &state.bundles,
         &shared,
         &paths::shared_minecraft_dir().unwrap(),
         false,
@@ -649,9 +650,16 @@ async fn custom_instances_can_use_the_shared_packs() {
     std::fs::create_dir_all(&packs).unwrap();
     std::fs::write(packs.join("mine.zip"), pack("mine")).unwrap();
 
-    materialize_content(&state.services, &custom, &game_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &custom,
+        &game_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(
         std::fs::symlink_metadata(packs.join("shared.zip")).is_err(),
         "nothing is shared until the instance opts in"
@@ -664,9 +672,16 @@ async fn custom_instances_can_use_the_shared_packs() {
         .unwrap();
     let custom = state.clusters.get(custom.id).await.unwrap();
     assert!(custom.uses_shared_packs());
-    materialize_content(&state.services, &custom, &game_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &custom,
+        &game_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         std::fs::read(packs.join("shared.zip")).unwrap(),
         pack("shared")
@@ -693,9 +708,16 @@ async fn custom_instances_can_use_the_shared_packs() {
         .await
         .unwrap();
     let custom = state.clusters.get(custom.id).await.unwrap();
-    materialize_content(&state.services, &custom, &game_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &custom,
+        &game_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(std::fs::symlink_metadata(packs.join("shared.zip")).is_err());
     assert_eq!(std::fs::read(packs.join("mine.zip")).unwrap(), pack("mine"));
     assert!(
@@ -710,9 +732,16 @@ async fn custom_instances_can_use_the_shared_packs() {
         .await
         .unwrap();
     let custom = state.clusters.get(custom.id).await.unwrap();
-    materialize_content(&state.services, &custom, &game_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &custom,
+        &game_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     std::fs::write(packs.join("shared.zip"), pack("edited copy")).unwrap();
     oneclient_core::game::import_manual_content(&state.services, &custom, &game_dir).await;
     assert_eq!(
@@ -720,9 +749,16 @@ async fn custom_instances_can_use_the_shared_packs() {
         vec!["mine.zip".to_owned(), "shared.zip".to_owned()],
         "an edited shared copy is adopted as the instance's own"
     );
-    materialize_content(&state.services, &custom, &game_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &custom,
+        &game_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         std::fs::read(packs.join("shared.zip")).unwrap(),
         pack("edited copy")
@@ -753,9 +789,16 @@ async fn identical_shaders_under_different_names_all_survive_launches() {
     }
 
     for _ in 0..2 {
-        materialize_content(&state.services, &state.bundles, &cluster, &shared_dir, false, false)
-            .await
-            .unwrap();
+        materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &shared_dir,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
 
         for name in names {
             assert_eq!(
@@ -777,9 +820,16 @@ async fn identical_shaders_under_different_names_all_survive_launches() {
         .hash
         .clone();
     std::fs::remove_file(cached_file(&state, &hash).await).unwrap();
-    materialize_content(&state.services, &state.bundles, &cluster, &shared_dir, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &shared_dir,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(
         cached_file(&state, &hash).await.exists(),
         "a copy in the folder restores the lost cache"

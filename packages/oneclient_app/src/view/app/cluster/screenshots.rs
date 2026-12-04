@@ -318,7 +318,6 @@ fn toolbar_row(
                     .height(Size::px(CONTROL_H))
                     .enabled(!shots.is_empty())
                     .on_press(move |_| selection.enter())
-                    .child(Icon::new(IconType::Pencil01).size(14.))
                     .text(t("oneclient.cluster.package_manager.select.select")),
             );
     }

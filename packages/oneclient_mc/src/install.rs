@@ -19,6 +19,7 @@ use oneclient_common::domain::GameLoader;
 use oneclient_common::os_ext::OsExt;
 use oneclient_common::paths;
 use oneclient_events::{Choice, GroupedProgressSession, Prompt, TaskCategory, TaskPhase};
+use oneclient_net::NetworkFailure;
 
 /// Asset objects are tiny (median ~10 KiB) and latency-bound so throughput
 /// scales with how many are in flight not with bandwidth
@@ -60,7 +61,69 @@ impl DownloadPlan {
 
 #[must_use]
 pub fn uses_legacy_assets(assets: &str) -> bool {
-    matches!(assets, "legacy" | "pre-1.6")
+    matches!(assets, "legacy" | PRE_1_6_ASSETS)
+}
+
+pub(crate) const PRE_1_6_ASSETS: &str = "pre-1.6";
+
+#[tracing::instrument(skip(version), fields(version_id = %version.id), level = "debug")]
+pub async fn copy_legacy_resources(version: &VersionInfo, game_dir: &Path) -> McResult<usize> {
+    if version.assets != PRE_1_6_ASSETS {
+        return Ok(0);
+    }
+
+    let index_path = paths::assets_index_dir()?.join(format!("{}.json", version.asset_index.id));
+    let index: AssetsIndex = polyio::read_json(&index_path).await?;
+    copy_resources(
+        index,
+        paths::legacy_assets_dir()?,
+        game_dir.join("resources"),
+    )
+    .await
+}
+
+async fn copy_resources(index: AssetsIndex, store: PathBuf, resources: PathBuf) -> McResult<usize> {
+    let missing = tokio::task::spawn_blocking(move || {
+        index
+            .objects
+            .into_iter()
+            .filter_map(|(name, asset)| {
+                let size = u64::from(asset.size);
+                let dest = asset_object_path(&resources, &name, &asset.hash, true);
+                if matches_expected_size(&dest, size) {
+                    return None;
+                }
+                let src = asset_object_path(&store, &name, &asset.hash, true);
+                if !matches_expected_size(&src, size) {
+                    tracing::warn!(path = %src.display(), "legacy resource is missing or belongs to another index");
+                    return None;
+                }
+                Some((src, dest))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+
+    let mut copied = 0;
+    for (src, dest) in &missing {
+        match copy_resource(src, dest).await {
+            Ok(()) => copied += 1,
+            Err(err) => {
+                tracing::warn!(path = %dest.display(), error = %err, "failed to copy a legacy resource");
+            }
+        }
+    }
+
+    Ok(copied)
+}
+
+async fn copy_resource(src: &Path, dest: &Path) -> McResult<()> {
+    if let Some(parent) = dest.parent() {
+        polyio::create_dir_all(parent).await?;
+    }
+    polyio::copy(src, dest).await?;
+    Ok(())
 }
 
 fn asset_object_path(dir: &Path, name: &str, hash: &str, legacy: bool) -> PathBuf {
@@ -744,48 +807,33 @@ enum IncompleteInstall {
 #[tracing::instrument(skip(ctx), level = "debug")]
 pub async fn confirm_incomplete_install(
     ctx: &McCtx,
-    failed_assets: usize,
+    failed_assets: FailedAssets,
     failed_libraries: usize,
 ) -> McResult<()> {
-    let failed = failed_assets + failed_libraries;
+    let failed = failed_assets.count + failed_libraries;
     if failed == 0 {
         return Ok(());
     }
 
     tracing::warn!(
-        failed_assets,
+        failed_assets = failed_assets.count,
+        network = ?failed_assets.network,
         failed_libraries,
         "some files could not be downloaded; asking the user how to proceed"
     );
 
-    let body = match (failed_assets, failed_libraries) {
-        (0, libraries) => format!(
-            "{libraries} librar{} could not be downloaded after several attempts. \
-             The game will most likely fail to start without {}.",
-            if libraries == 1 { "y" } else { "ies" },
-            if libraries == 1 { "it" } else { "them" },
-        ),
-        (assets, 0) => format!(
-            "{assets} game asset{} could not be downloaded after several attempts. \
-             Sounds or textures may be missing.",
-            if assets == 1 { "" } else { "s" },
-        ),
-        (assets, libraries) => format!(
-            "{assets} asset(s) and {libraries} librar{} could not be downloaded after \
-             several attempts. The game may fail to start or be missing content.",
-            if libraries == 1 { "y" } else { "ies" },
-        ),
-    };
-
     let answer = ctx
         .events
         .ask(
-            Prompt::new("Some files could not be downloaded", body)
-                .option(
-                    Choice::new("launch", "Launch anyway"),
-                    IncompleteInstall::LaunchAnyway,
-                )
-                .dismiss("Cancel"),
+            Prompt::new(
+                "Some files could not be downloaded",
+                incomplete_install_body(failed_assets, failed_libraries),
+            )
+            .option(
+                Choice::new("launch", "Launch anyway"),
+                IncompleteInstall::LaunchAnyway,
+            )
+            .dismiss("Cancel"),
         )
         .await;
 
@@ -804,6 +852,38 @@ pub async fn confirm_incomplete_install(
             Err(McError::IncompleteInstallCancelled { failed })
         }
     }
+}
+
+fn incomplete_install_body(failed_assets: FailedAssets, failed_libraries: usize) -> String {
+    let mut body = match (failed_assets.count, failed_libraries) {
+        (0, libraries) => format!(
+            "{libraries} librar{} could not be downloaded after several attempts. \
+             The game will most likely fail to start without {}.",
+            if libraries == 1 { "y" } else { "ies" },
+            if libraries == 1 { "it" } else { "them" },
+        ),
+        (assets, 0) => format!(
+            "{assets} game asset{} could not be downloaded after several attempts. \
+             Without them the game may load to a black screen.",
+            if assets == 1 { "" } else { "s" },
+        ),
+        (assets, libraries) => format!(
+            "{assets} asset(s) and {libraries} librar{} could not be downloaded after \
+             several attempts. The game may fail to start or be missing content.",
+            if libraries == 1 { "y" } else { "ies" },
+        ),
+    };
+
+    if failed_assets.count > 0 {
+        body.push(' ');
+        body.push_str(failed_assets.network.map_or(
+            "Try again later. If it keeps failing, check your free disk space and any \
+             antivirus or firewall that could be blocking OneClient.",
+            NetworkFailure::user_message,
+        ));
+    }
+
+    body
 }
 
 static VERSION_INFO_REFRESHED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
@@ -1009,15 +1089,42 @@ pub async fn download_assets_index(
     polyio::read_json(&path).await.map_err(Into::into)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FailedAssets {
+    pub count: usize,
+    pub network: Option<NetworkFailure>,
+}
+
+impl FailedAssets {
+    fn record(&mut self, err: &McError) {
+        self.count += 1;
+        let McError::Request(source) = err else {
+            return;
+        };
+        let Some(failure) = source.network_failure() else {
+            return;
+        };
+        let rank = |failure| match failure {
+            NetworkFailure::Certificate => 3,
+            NetworkFailure::Handshake => 2,
+            NetworkFailure::Dns => 1,
+            NetworkFailure::Generic => 0,
+        };
+        if self.network.is_none_or(|seen| rank(failure) > rank(seen)) {
+            self.network = Some(failure);
+        }
+    }
+}
+
 #[tracing::instrument(skip_all, level = "debug")]
 pub async fn download_assets(
     ctx: &McCtx,
     progress: &GroupedProgressSession,
     legacy: bool,
     assets: Vec<(String, Asset)>,
-) -> McResult<usize> {
+) -> McResult<FailedAssets> {
     if assets.is_empty() {
-        return Ok(0);
+        return Ok(FailedAssets::default());
     }
 
     let dir = if legacy {
@@ -1075,17 +1182,18 @@ pub async fn download_assets(
     .buffer_unordered(ASSET_DOWNLOAD_CONCURRENCY)
     .collect::<Vec<_>>();
 
-    let mut failed = 0;
+    let mut failed = FailedAssets::default();
     for res in requests.await {
         if let Err(err) = res {
             tracing::error!("failed to download asset: {err:?}");
-            failed += 1;
+            failed.record(&err);
         }
     }
 
     tracing::info!(
         count,
-        failed,
+        failed = failed.count,
+        network = ?failed.network,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "assets ready"
     );
@@ -1268,9 +1376,99 @@ fn assets_tree_missing(index: &Path, objects: &Path) -> bool {
     false
 }
 
+fn modified_nanos(path: &Path) -> Option<u128> {
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()?;
+    Some(
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos(),
+    )
+}
+
+fn stamp_unchanged(stamp: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(stamp) else {
+        return false;
+    };
+    !text.is_empty()
+        && text.lines().all(|line| {
+            line.split_once(' ').is_some_and(|(nanos, path)| {
+                modified_nanos(Path::new(path)).is_some_and(|seen| seen.to_string() == nanos)
+            })
+        })
+}
+
+fn stamp_text(paths: &BTreeSet<PathBuf>) -> String {
+    paths
+        .iter()
+        .filter_map(|path| Some(format!("{} {}\n", modified_nanos(path)?, path.display())))
+        .collect()
+}
+
+fn write_stamp(stamp: &Path, text: &str) {
+    let tmp = stamp.with_extension(format!("stamp.{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(err) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, stamp)) {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(path = %stamp.display(), "failed to save assets stamp: {err}");
+    }
+}
+
+fn asset_objects_missing(index: &Path, objects: &Path, legacy: bool) -> bool {
+    let stamp = index.with_extension("stamp");
+    if stamp_unchanged(&stamp) {
+        return false;
+    }
+
+    let parsed = std::fs::File::open(index)
+        .map_err(|err| err.to_string())
+        .and_then(|file| {
+            serde_json::from_reader::<_, AssetsIndex>(std::io::BufReader::new(file))
+                .map_err(|err| err.to_string())
+        });
+    let assets_index = match parsed {
+        Ok(assets_index) => assets_index,
+        Err(err) => {
+            tracing::warn!(path = %index.display(), "assets index is unreadable; will repair: {err}");
+            return true;
+        }
+    };
+
+    let mut stamped: BTreeSet<PathBuf> = assets_index
+        .objects
+        .iter()
+        .filter_map(|(name, asset)| {
+            asset_object_path(objects, name, &asset.hash, legacy)
+                .parent()
+                .map(Path::to_path_buf)
+        })
+        .collect();
+    stamped.insert(index.to_path_buf());
+    let text = stamp_text(&stamped);
+
+    let missing = assets_index
+        .objects
+        .iter()
+        .filter(|(name, asset)| {
+            let path = asset_object_path(objects, name, &asset.hash, legacy);
+            !matches_expected_size(&path, u64::from(asset.size))
+        })
+        .count();
+    if missing > 0 {
+        tracing::warn!(
+            missing,
+            "asset objects are missing or truncated; will repair"
+        );
+        return true;
+    }
+
+    write_stamp(&stamp, &text);
+
+    false
+}
+
 /// A `Ready` cluster skips preparation so nothing else re-checks its files
-/// this turns a deleted assets tree into an automatic repair
-/// Coarse checks only per-object verification belongs to `download_minecraft`'s plan
 #[tracing::instrument(skip(version_info), level = "debug")]
 pub fn game_files_missing(
     version_info: &VersionInfo,
@@ -1278,13 +1476,14 @@ pub fn game_files_missing(
     minecraft_updated: bool,
 ) -> McResult<bool> {
     let index = paths::assets_index_dir()?.join(format!("{}.json", version_info.asset_index.id));
-    let objects = if uses_legacy_assets(&version_info.assets) {
+    let legacy = uses_legacy_assets(&version_info.assets);
+    let objects = if legacy {
         paths::legacy_assets_dir()?
     } else {
         paths::assets_object_dir()?
     };
 
-    if assets_tree_missing(&index, &objects) {
+    if assets_tree_missing(&index, &objects) || asset_objects_missing(&index, &objects, legacy) {
         return Ok(true);
     }
 
@@ -2120,6 +2319,83 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_or_truncated_asset_object_asks_for_a_repair() {
+        let dir = scratch("assets-lost-object");
+        let (index, objects) = install_assets(&dir);
+        let hash = "79795659716b1f0ad2b2b3078933acb7c86327d9";
+        std::fs::write(
+            &index,
+            format!(r#"{{"objects":{{"minecraft/textures/gui/title/background/panorama_0.png":{{"hash":"{hash}","size":4}}}}}}"#),
+        )
+        .unwrap();
+
+        assert!(asset_objects_missing(&index, &objects, false));
+
+        let object = objects.join(&hash[0..2]).join(hash);
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(&object, b"abc").unwrap();
+        assert!(asset_objects_missing(&index, &objects, false));
+
+        std::fs::write(&object, b"abcd").unwrap();
+        assert!(!asset_objects_missing(&index, &objects, false));
+        assert!(stamp_unchanged(&index.with_extension("stamp")));
+        assert!(!asset_objects_missing(&index, &objects, false));
+
+        std::fs::remove_dir_all(object.parent().unwrap()).unwrap();
+        assert!(!stamp_unchanged(&index.with_extension("stamp")));
+        assert!(asset_objects_missing(&index, &objects, false));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_stamp_never_skips_the_check() {
+        let dir = scratch("assets-bad-stamp");
+        let folder = dir.join("ab");
+        std::fs::create_dir_all(&folder).unwrap();
+        let stamp = dir.join("17.stamp");
+
+        for text in [
+            String::new(),
+            "garbage".to_string(),
+            format!("1 {}", folder.display()),
+        ] {
+            std::fs::write(&stamp, &text).unwrap();
+            assert!(!stamp_unchanged(&stamp), "{text:?}");
+        }
+
+        write_stamp(&stamp, &stamp_text(&BTreeSet::from([folder])));
+        assert!(stamp_unchanged(&stamp));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn asset_failures_explain_their_cause() {
+        let tls = incomplete_install_body(
+            FailedAssets {
+                count: 3,
+                network: Some(NetworkFailure::Certificate),
+            },
+            0,
+        );
+        assert!(tls.starts_with("3 game assets"), "{tls}");
+        assert!(tls.contains("black screen"), "{tls}");
+        assert!(tls.contains("intercepting secure connections"), "{tls}");
+
+        let local = incomplete_install_body(
+            FailedAssets {
+                count: 1,
+                network: None,
+            },
+            0,
+        );
+        assert!(local.contains("free disk space"), "{local}");
+        assert!(!local.contains("internet"), "{local}");
+    }
+
+    #[test]
     fn a_deleted_objects_directory_asks_for_a_repair() {
         let dir = scratch("assets-no-objects");
         let (index, objects) = install_assets(&dir);
@@ -2202,7 +2478,7 @@ mod tests {
     async fn a_complete_install_asks_nothing() {
         let (ctx, mut rx) = test_ctx();
 
-        confirm_incomplete_install(&ctx, 0, 0)
+        confirm_incomplete_install(&ctx, FailedAssets::default(), 0)
             .await
             .expect("nothing failed, so nothing to confirm");
 
@@ -2216,7 +2492,17 @@ mod tests {
     async fn launching_anyway_is_allowed() {
         let (ctx, mut rx) = test_ctx();
 
-        let asking = tokio::spawn(async move { confirm_incomplete_install(&ctx, 3, 0).await });
+        let asking = tokio::spawn(async move {
+            confirm_incomplete_install(
+                &ctx,
+                FailedAssets {
+                    count: 3,
+                    network: None,
+                },
+                0,
+            )
+            .await
+        });
 
         let Some(oneclient_events::Event::Notification(oneclient_events::Notification::Prompt(
             request,
@@ -2237,7 +2523,9 @@ mod tests {
     async fn dismissing_the_prompt_cancels_the_launch() {
         let (ctx, mut rx) = test_ctx();
 
-        let asking = tokio::spawn(async move { confirm_incomplete_install(&ctx, 0, 2).await });
+        let asking = tokio::spawn(async move {
+            confirm_incomplete_install(&ctx, FailedAssets::default(), 2).await
+        });
 
         let Some(oneclient_events::Event::Notification(oneclient_events::Notification::Prompt(
             request,
@@ -2260,9 +2548,16 @@ mod tests {
         let (ctx, rx) = test_ctx();
         drop(rx);
 
-        let err = confirm_incomplete_install(&ctx, 1, 1)
-            .await
-            .expect_err("an unanswerable prompt must not launch the game");
+        let err = confirm_incomplete_install(
+            &ctx,
+            FailedAssets {
+                count: 1,
+                network: None,
+            },
+            1,
+        )
+        .await
+        .expect_err("an unanswerable prompt must not launch the game");
         assert!(
             matches!(err, McError::IncompleteInstallCancelled { failed: 2 }),
             "{err:?}"
@@ -2278,6 +2573,87 @@ mod tests {
         // Maven-coordinate libraries carry no artifact metadata
         assert!(matches_expected_size(&file, 0));
         assert!(!matches_expected_size(&dir.join("nope.bin"), 0));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_1_6_sounds_land_in_the_game_resources_folder() {
+        let dir = scratch("legacy-resources");
+        let store = dir.join("store");
+        let game = dir.join("game");
+        std::fs::create_dir_all(store.join("newsound").join("step")).unwrap();
+        std::fs::write(
+            store.join("newsound").join("step").join("grass1.ogg"),
+            b"ogg",
+        )
+        .unwrap();
+        let index = || AssetsIndex {
+            objects: [(
+                "newsound/step/grass1.ogg".to_string(),
+                Asset {
+                    hash: "0".repeat(40),
+                    size: 3,
+                },
+            )]
+            .into(),
+        };
+        let copied = game
+            .join("resources")
+            .join("newsound")
+            .join("step")
+            .join("grass1.ogg");
+
+        assert_eq!(
+            copy_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read(&copied).unwrap(), b"ogg");
+        assert!(
+            !std::fs::symlink_metadata(&copied)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        assert_eq!(
+            copy_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            0,
+            "a second launch leaves the copied files alone"
+        );
+
+        std::fs::write(&copied, b"x").unwrap();
+        assert_eq!(
+            copy_resources(index(), store.clone(), game.join("resources"))
+                .await
+                .unwrap(),
+            1,
+            "a file of the wrong size is replaced"
+        );
+        assert_eq!(std::fs::read(&copied).unwrap(), b"ogg");
+
+        let missing = AssetsIndex {
+            objects: [(
+                "newsound/step/gone.ogg".to_string(),
+                Asset {
+                    hash: "1".repeat(40),
+                    size: 3,
+                },
+            )]
+            .into(),
+        };
+        assert_eq!(
+            copy_resources(missing, store, game.join("resources"))
+                .await
+                .unwrap(),
+            0,
+            "an object missing from the store is skipped"
+        );
+        assert!(std::fs::symlink_metadata(game.join("resources/newsound/step/gone.ogg")).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

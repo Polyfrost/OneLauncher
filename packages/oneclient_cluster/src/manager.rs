@@ -563,6 +563,25 @@ impl ClusterManager {
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
+    pub async fn set_shared_packs(
+        &self,
+        cluster_id: ClusterId,
+        enabled: bool,
+    ) -> ClusterResult<()> {
+        let marker = self
+            .get(cluster_id)
+            .await?
+            .dir()?
+            .join(oneclient_common::paths::SHARED_PACKS_MARKER);
+        if enabled {
+            polyio::write(&marker, b"").await?;
+        } else if marker.exists() {
+            polyio::remove_file(&marker).await?;
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(level = "debug", skip(self))]
     pub async fn list_shared_groups(&self) -> ClusterResult<Vec<String>> {
         let Ok(mut entries) = polyio::read_dir(oneclient_common::paths::shared_groups_dir()?).await
         else {

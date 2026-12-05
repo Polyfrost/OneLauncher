@@ -6,11 +6,11 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_content::bundles::{on_user_disable_artifact, on_user_remove_artifact};
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::release_migration::{
-    ReleaseMigrationPlan, apply_release_migration_package, has_packages_to_migrate,
-    plan_release_migrations,
+    ReleaseMigrationPlan, apply_release_migration_package, has_content_to_carry,
+    has_packages_to_migrate, plan_release_migrations,
 };
 use oneclient_core::LauncherState;
-use oneclient_core::clusters::{CreateClusterOptions, carry_bundle_choices};
+use oneclient_core::clusters::{ClusterKind, CreateClusterOptions, carry_bundle_choices};
 use oneclient_db::dao::{artifact as artifact_dao, cluster_bundle as bundle_dao};
 
 const BUNDLE: &str = "Test Bundle";
@@ -378,6 +378,22 @@ async fn a_removed_bundle_mod_deletes_only_its_own_file_in_the_target() {
         ],
     )
     .await;
+    let pack_copy = import(
+        &state,
+        target,
+        &[("iris-modpack.jar", "iris-modpack", ContentType::Mod)],
+    )
+    .await;
+    bundle_dao::track_bundle_artifact(
+        db,
+        target,
+        &pack_copy["iris-modpack.jar"],
+        oneclient_content::modpacks::MODPACK_BUNDLE_NAME,
+        "v1",
+        "iris",
+    )
+    .await
+    .unwrap();
     let target_dir = state
         .clusters
         .get(target)
@@ -422,6 +438,7 @@ async fn a_removed_bundle_mod_deletes_only_its_own_file_in_the_target() {
         [
             ("Iris Pack.zip".to_string(), true),
             ("iris-addon.jar".to_string(), true),
+            ("iris-modpack.jar".to_string(), true),
             ("sodium.jar".to_string(), false),
         ]
     );
@@ -483,6 +500,239 @@ async fn an_added_share_does_not_override_choices_the_instance_already_made() {
         [
             ("iris".to_string(), "disabled".to_string()),
             ("sodium".to_string(), "disabled".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_accepted_optional_bundle_alone_offers_a_migration() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = &state.services.content();
+    let db = &state.services.db;
+    let source = cluster(&state, "Source", "1.21.1").await;
+    let target = cluster(&state, "Target", "1.21.1").await;
+    let declined = cluster(&state, "Declined", "1.21.1").await;
+    bundle_dao::save_bundle_choices(db, source, &[("Optional".to_string(), true)])
+        .await
+        .unwrap();
+    bundle_dao::save_bundle_choices(db, declined, &[("Optional".to_string(), false)])
+        .await
+        .unwrap();
+
+    assert!(has_content_to_carry(source, ctx).await.unwrap());
+    assert!(!has_content_to_carry(declined, ctx).await.unwrap());
+    assert!(
+        has_packages_to_migrate(source, target, state.bundles.as_ref(), ctx)
+            .await
+            .unwrap()
+    );
+    assert_eq!(plan(&state, source, target).await.bundle_choices, 1);
+
+    carry_bundle_choices(&state, source, target).await.unwrap();
+
+    assert!(
+        !has_packages_to_migrate(source, target, state.bundles.as_ref(), ctx)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_switched_off_pack_migrated_into_the_shared_folder_stays_on_for_other_instances() {
+    let _folder = GAME_FOLDER.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let global = state.settings.read().global_game_settings.clone();
+    let source = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Source", "1.21.1", GameLoader::Fabric)
+                .kind(ClusterKind::Modded),
+        )
+        .await
+        .unwrap()
+        .id;
+    let target = cluster(&state, "Target", "1.21.1").await;
+    let other = cluster(&state, "Other", "1.21.1").await;
+    import(
+        &state,
+        other,
+        &[("Pack.zip", "pack", ContentType::ResourcePack)],
+    )
+    .await;
+    let pack = import(
+        &state,
+        source,
+        &[("Pack.zip", "pack", ContentType::ResourcePack)],
+    )
+    .await
+    .remove("Pack.zip")
+    .unwrap();
+    PackageStore::set_artifact_enabled_to(source, &pack, false, &ctx)
+        .await
+        .unwrap();
+
+    let package = plan(&state, source, target)
+        .await
+        .packages
+        .into_iter()
+        .find(|package| package.source_hash == pack)
+        .unwrap();
+    assert!(!package.enabled);
+    apply_release_migration_package(target, &package, None, &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(links(&state, other).await, [("Pack.zip".to_string(), true)]);
+}
+
+#[tokio::test]
+async fn an_enabled_pack_migrated_into_the_shared_folder_stays_off_for_other_instances() {
+    let _folder = GAME_FOLDER.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let global = state.settings.read().global_game_settings.clone();
+    let source = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Source", "1.21.1", GameLoader::Fabric)
+                .kind(ClusterKind::Modded),
+        )
+        .await
+        .unwrap()
+        .id;
+    let target = cluster(&state, "Target", "1.21.1").await;
+    let other = cluster(&state, "Other", "1.21.1").await;
+    let pack = import(
+        &state,
+        other,
+        &[("Pack.zip", "pack", ContentType::ResourcePack)],
+    )
+    .await
+    .remove("Pack.zip")
+    .unwrap();
+    PackageStore::set_artifact_enabled_to(other, &pack, false, &ctx)
+        .await
+        .unwrap();
+    import(
+        &state,
+        source,
+        &[("Pack.zip", "pack", ContentType::ResourcePack)],
+    )
+    .await;
+
+    let package = plan(&state, source, target)
+        .await
+        .packages
+        .into_iter()
+        .find(|package| package.source_hash == pack)
+        .unwrap();
+    assert!(package.enabled);
+    apply_release_migration_package(target, &package, None, &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        links(&state, other).await,
+        [("Pack.zip".to_string(), false)]
+    );
+}
+
+#[tokio::test]
+async fn a_carried_enabled_bundle_pack_stays_off_for_other_instances() {
+    let _folder = GAME_FOLDER.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let db = &state.services.db;
+    let source = cluster(&state, "Source", "1.21.1").await;
+    let target = cluster(&state, "Target", "1.21.1").await;
+    let other = cluster(&state, "Other", "1.21.1").await;
+    let pack = import(
+        &state,
+        other,
+        &[("Pack.zip", "pack", ContentType::ResourcePack)],
+    )
+    .await
+    .remove("Pack.zip")
+    .unwrap();
+    import(
+        &state,
+        target,
+        &[("Pack.zip", "pack", ContentType::ResourcePack)],
+    )
+    .await;
+    PackageStore::set_artifact_enabled_to(other, &pack, false, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        links(&state, target).await,
+        [("Pack.zip".to_string(), false)]
+    );
+    bundle_dao::track_bundle_artifact(db, target, &pack, BUNDLE, "v1", "pack")
+        .await
+        .unwrap();
+    bundle_dao::save_override(
+        db,
+        source,
+        BUNDLE,
+        "pack",
+        oneclient_db::models::OverrideType::Enabled,
+    )
+    .await
+    .unwrap();
+
+    carry_bundle_choices(&state, source, target).await.unwrap();
+
+    assert_eq!(
+        links(&state, other).await,
+        [("Pack.zip".to_string(), false)]
+    );
+}
+
+#[tokio::test]
+async fn an_added_share_carries_the_optional_bundles_it_accepted() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let db = &state.services.db;
+    let target = cluster(&state, "Target", "1.21.1").await;
+    bundle_dao::save_bundle_choices(db, target, &[("Decided".to_string(), false)])
+        .await
+        .unwrap();
+
+    let share: oneclient_content::modpacks::ClusterShare =
+        serde_json::from_value(serde_json::json!({
+            "format": 1,
+            "name": "Shared",
+            "kind": "one_client",
+            "mc_version": "1.21.1",
+            "mc_loader": GameLoader::Fabric,
+            "bundles": [
+                {"name": "Optional", "accepted": true},
+                {"name": "Decided", "accepted": true},
+                {"name": "Declined", "accepted": false}
+            ]
+        }))
+        .unwrap();
+    let missing = oneclient_content::modpacks::apply_shared_choices(
+        target,
+        &share,
+        &std::collections::HashSet::new(),
+        state.bundles.as_ref(),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    assert!(missing);
+    let mut choices = bundle_dao::list_bundle_choices(db, target).await.unwrap();
+    choices.sort();
+    assert_eq!(
+        choices,
+        [
+            ("Decided".to_string(), false),
+            ("Optional".to_string(), true)
         ]
     );
 }

@@ -12,7 +12,9 @@ use oneclient_db::dao::release_migration_waitlist as waitlist_dao;
 use oneclient_db::models::{ClusterRow, ReleaseMigrationWaitlistRow, SeenStatus};
 use oneclient_events::GroupedProgressChild;
 
-use crate::bundles::{BundlesManager, bundle_overrides_to_inherit, enabled_bundle_projects};
+use crate::bundles::{
+    BundlesManager, bundle_choices_to_inherit, bundle_overrides_to_inherit, enabled_bundle_projects,
+};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::dependencies::{
@@ -167,14 +169,20 @@ fn clean_file_name(name: &str) -> &str {
     name.strip_suffix(".disabled").unwrap_or(name)
 }
 
-async fn target_files(
-    target_cluster_id: i64,
-    ctx: &ContentCtx,
-) -> ContentResult<(HashSet<String>, HashSet<String>)> {
+type TargetFiles = (HashSet<String>, HashSet<(ContentType, String)>);
+
+fn file_key(info: &LinkedArtifactInfo) -> (ContentType, String) {
+    (
+        info.content_type,
+        clean_file_name(&info.cluster_file_name).to_lowercase(),
+    )
+}
+
+async fn target_files(target_cluster_id: i64, ctx: &ContentCtx) -> ContentResult<TargetFiles> {
     let mut hashes = HashSet::new();
     let mut names = HashSet::new();
     for info in PackageStore::list_linked_artifacts(target_cluster_id, ctx).await? {
-        names.insert(clean_file_name(&info.cluster_file_name).to_lowercase());
+        names.insert(file_key(&info));
         hashes.insert(info.hash);
     }
     Ok((hashes, names))
@@ -182,13 +190,12 @@ async fn target_files(
 
 fn local_missing_from<'a>(
     local: &'a [LinkedArtifactInfo],
-    (hashes, names): &(HashSet<String>, HashSet<String>),
+    (hashes, names): &TargetFiles,
 ) -> impl Iterator<Item = &'a LinkedArtifactInfo> {
     let mut taken = names.clone();
-    local.iter().filter(move |info| {
-        !hashes.contains(&info.hash)
-            && taken.insert(clean_file_name(&info.cluster_file_name).to_lowercase())
-    })
+    local
+        .iter()
+        .filter(move |info| !hashes.contains(&info.hash) && taken.insert(file_key(info)))
 }
 
 fn local_package(
@@ -243,13 +250,17 @@ pub async fn has_content_to_carry(cluster_id: i64, ctx: &ContentCtx) -> ContentR
     if !content.browser.is_empty() || !content.local.is_empty() {
         return Ok(true);
     }
-    Ok(bundle_dao::list_overrides(&ctx.db, cluster_id)
+    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    if overrides.iter().any(|row| {
+        row.bundle_name != crate::modpacks::MODPACK_BUNDLE_NAME
+            && !crate::modpacks::is_imported_bundle(&row.bundle_name)
+    }) {
+        return Ok(true);
+    }
+    Ok(bundle_dao::list_bundle_choices(&ctx.db, cluster_id)
         .await?
         .iter()
-        .any(|row| {
-            row.bundle_name != crate::modpacks::MODPACK_BUNDLE_NAME
-                && !crate::modpacks::is_imported_bundle(&row.bundle_name)
-        }))
+        .any(|(_, accepted)| *accepted))
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
@@ -345,8 +356,14 @@ pub async fn has_packages_to_migrate(
             return Ok(true);
         }
     }
+    if !bundle_overrides_to_inherit(source_cluster_id, target_cluster_id, ctx)
+        .await?
+        .is_empty()
+    {
+        return Ok(true);
+    }
     Ok(
-        !bundle_overrides_to_inherit(source_cluster_id, target_cluster_id, ctx)
+        !bundle_choices_to_inherit(source_cluster_id, target_cluster_id, ctx)
             .await?
             .is_empty(),
     )
@@ -577,7 +594,10 @@ async fn plan_release_migration_cached(
         unreachable: evaluation.unreachable,
         bundle_choices: bundle_overrides_to_inherit(source_cluster_id, target_cluster_id, ctx)
             .await?
-            .len(),
+            .len()
+            + bundle_choices_to_inherit(source_cluster_id, target_cluster_id, ctx)
+                .await?
+                .len(),
     };
     if !content.local.is_empty() {
         let files = target_files(target_cluster_id, ctx).await?;
@@ -1078,8 +1098,7 @@ pub async fn apply_release_migration_dependency(
         .await?;
 
     if !enabled {
-        PackageStore::set_artifact_enabled_to(target_cluster_id, &installed.hash, false, ctx)
-            .await?;
+        switch_off(target_cluster_id, &installed.hash, ctx).await?;
     }
 
     Ok(installed.hash)
@@ -1118,8 +1137,7 @@ pub async fn apply_release_migration_package(
         .await?;
 
     if !package.enabled {
-        PackageStore::set_artifact_enabled_to(target_cluster_id, &installed.hash, false, ctx)
-            .await?;
+        switch_off(target_cluster_id, &installed.hash, ctx).await?;
     }
 
     Ok(installed.hash)
@@ -1142,7 +1160,7 @@ async fn apply_local_package(
         SeenStatus::New,
     )
     .await?;
-    PackageStore::set_artifact_enabled_to(
+    set_enabled_here(
         target_cluster_id,
         &package.source_hash,
         package.enabled,
@@ -1150,6 +1168,20 @@ async fn apply_local_package(
     )
     .await?;
     Ok(package.source_hash.clone())
+}
+
+async fn switch_off(target_cluster_id: i64, hash: &str, ctx: &ContentCtx) -> ContentResult<()> {
+    set_enabled_here(target_cluster_id, hash, false, ctx).await
+}
+
+async fn set_enabled_here(
+    target_cluster_id: i64,
+    hash: &str,
+    enabled: bool,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    let target = PackageStore::get_cluster(target_cluster_id, ctx).await?;
+    crate::modpacks::set_enabled_here(&target, hash, enabled, ctx).await
 }
 
 #[cfg(test)]

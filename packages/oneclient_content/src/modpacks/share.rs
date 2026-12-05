@@ -1052,17 +1052,18 @@ async fn install_shared(
     PackageStore::describe_artifacts(&stored, ctx).await;
 
     import_embedded(archive_path, cluster_id, &mut report, ctx).await?;
-    if write_files
-        && (cluster.is_isolated()
-            || oneclient_common::paths::cluster_uses_dedicated_dir(&cluster.folder_name))
+    disable_shared_files(&cluster, share, &linked_before, ctx).await?;
+    if !write_files {
+        report.disabled_duplicates =
+            super::duplicates::disable_added_duplicates(cluster_id, &linked_before, ctx).await?;
+    } else if cluster.is_isolated()
+        || oneclient_common::paths::cluster_uses_dedicated_dir(&cluster.folder_name)
     {
         apply_shared_files(archive_path, manifest, &cluster, progress, &mut report, ctx).await?;
     }
     report
         .failed
         .extend(manifest.contents.unresolved.iter().cloned());
-
-    disable_shared_files(&cluster, share, &linked_before, ctx).await?;
 
     tracing::info!(
         cluster_id,
@@ -1131,6 +1132,24 @@ pub async fn apply_shared_choices(
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     disable_shared_files(&cluster, share, linked_before, ctx).await?;
 
+    let mut choices = Vec::new();
+    if cluster.uses_bundles() {
+        let chosen: HashSet<String> = bundle_dao::list_bundle_choices(&ctx.db, cluster_id)
+            .await?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        choices = share
+            .bundles
+            .iter()
+            .filter(|choice| choice.accepted && !chosen.contains(&choice.name))
+            .map(|choice| (choice.name.clone(), true))
+            .collect();
+        if !choices.is_empty() {
+            bundle_dao::save_bundle_choices(&ctx.db, cluster_id, &choices).await?;
+        }
+    }
+
     let decided: HashSet<String> = bundle_dao::list_overrides(&ctx.db, cluster_id)
         .await?
         .into_iter()
@@ -1143,7 +1162,9 @@ pub async fn apply_shared_choices(
         .filter(|o| !decided.contains(&o.package_id))
         .filter_map(|o| Some((o.bundle.clone(), o.package_id.clone(), o.override_type()?)))
         .collect();
-    crate::bundles::apply_bundle_overrides(&cluster, &overrides, bundles, ctx).await
+    let missing =
+        crate::bundles::apply_bundle_overrides(&cluster, &overrides, bundles, ctx).await?;
+    Ok(missing || !choices.is_empty())
 }
 
 async fn apply_shared_files(
@@ -1226,6 +1247,18 @@ pub(crate) async fn keeps_disabled_locally(
     Ok(linking
         .iter()
         .all(|id| *id == cluster.id || !sharing.contains(id)))
+}
+
+pub(crate) async fn set_enabled_here(
+    cluster: &ClusterRow,
+    hash: &str,
+    enabled: bool,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    if keeps_disabled_locally(cluster, hash, ctx).await? {
+        PackageStore::set_artifact_enabled_to(cluster.id, hash, enabled, ctx).await?;
+    }
+    Ok(())
 }
 
 async fn import_embedded(

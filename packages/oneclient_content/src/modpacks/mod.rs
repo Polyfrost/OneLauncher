@@ -25,7 +25,7 @@ pub use update::{
     latest_modpack_version,
 };
 
-pub(crate) use share::keeps_disabled_locally;
+pub(crate) use share::{keeps_disabled_locally, set_enabled_here};
 pub use share::{
     ClusterShare, PackCarryover, SHARE_ENTRY, SHARE_EXTENSION, SHARE_FORMAT, ShareContent,
     ShareExportReport, ShareExtras, ShareFingerprints, ShareIcon, ShareScope, SharedBundleChoice,
@@ -45,7 +45,7 @@ pub use install::{
     ModpackInstallReport, find_blocked_downloads, import_blocked_files, install_modpack,
     store_modpack_archive,
 };
-pub use duplicates::recheck_duplicates;
+pub use duplicates::{disable_added_duplicates, recheck_duplicates};
 pub(crate) use remove::{hand_to_wanting_pack, imported_wants};
 pub use remove::{
     remove_modpack_files, remove_tracked_packages, restore_disabled, retrack_file,

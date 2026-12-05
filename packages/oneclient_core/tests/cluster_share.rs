@@ -341,6 +341,134 @@ async fn an_export_of_a_modpack_instance_added_to_another_keeps_its_choices_and_
     );
 }
 
+async fn mod_jar(path: &std::path::Path, id: &str, version: &str) {
+    let json = format!(r#"{{"schemaVersion":1,"id":"{id}","version":"{version}"}}"#);
+    common::write_archive(path, vec![("fabric.mod.json", json.into_bytes())]).await;
+}
+
+#[tokio::test]
+async fn an_added_share_does_not_turn_on_a_second_copy_of_a_mod_the_instance_has() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+
+    let instance = |name: &str| {
+        let mut options = CreateClusterOptions::new(name, "1.21.1", GameLoader::Fabric)
+            .kind(ClusterKind::Modded)
+            .user_created(true);
+        options.mc_loader_version = Some("0.16.5".into());
+        options
+    };
+    let source = state
+        .clusters
+        .create(&global, instance("Source"))
+        .await
+        .unwrap();
+    let target = state
+        .clusters
+        .create(&global, instance("Target"))
+        .await
+        .unwrap();
+
+    let scratch = polyio::testing::ScratchDir::new("cluster-share-added-duplicate");
+    let newer = scratch.path().join("zoom-2.jar");
+    let older = scratch.path().join("zoom-1.jar");
+    let switched_off = scratch.path().join("map-2.jar");
+    let kept = scratch.path().join("map-1.jar");
+    mod_jar(&newer, "zoom", "2.0.0").await;
+    mod_jar(&older, "zoom", "1.0.0").await;
+    mod_jar(&switched_off, "map", "2.0.0").await;
+    mod_jar(&kept, "map", "1.0.0").await;
+    let imported = PackageStore::import_local_files(
+        &[(newer, ContentType::Mod), (switched_off, ContentType::Mod)],
+        source.id,
+        &ctx,
+    )
+    .await
+    .unwrap()
+    .imported;
+    let map = imported
+        .iter()
+        .find(|row| row.file_name == "map-2.jar")
+        .unwrap();
+    PackageStore::set_artifact_enabled_to(source.id, &map.hash, false, &ctx)
+        .await
+        .unwrap();
+    PackageStore::import_local_files(
+        &[(older, ContentType::Mod), (kept, ContentType::Mod)],
+        target.id,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let dest = scratch.path().join("Source.mrpack");
+    export_cluster(&state, source.id, &dest, ExportMode::OneClient, None)
+        .await
+        .unwrap();
+
+    let base = scratch.path().join("base.mrpack");
+    let index = serde_json::json!({
+        "formatVersion": 1,
+        "game": "minecraft",
+        "versionId": "1",
+        "name": "Base",
+        "files": [],
+        "dependencies": {"minecraft": "1.21.1", "fabric-loader": "0.16.5"}
+    });
+    common::write_archive::<String>(
+        &base,
+        vec![
+            (
+                "modrinth.index.json".into(),
+                serde_json::to_vec(&index).unwrap(),
+            ),
+            ("overrides/mods/pack-on.jar".into(), jar("pack-on")),
+        ],
+    )
+    .await;
+
+    let mut import = prepare_modpack_import(&state, target.id, &ModpackSource::File(dest), None)
+        .await
+        .unwrap();
+    import.prepared.manifest = modpacks::read_modpack(&base, &ctx).await.unwrap();
+    import.prepared.archive_path = base;
+    import.prepared.share.as_mut().unwrap().share.modpack = Some(modpacks::SharedModpack {
+        provider: ProviderId::Modrinth,
+        project_id: "base".into(),
+        version_id: "1".into(),
+    });
+
+    let added = import_modpack_into_cluster(
+        &state,
+        &import,
+        &std::collections::HashSet::new(),
+        ExistingPack::Replace,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(added.report.failed.is_empty(), "{:?}", added.report.failed);
+    assert_eq!(added.report.disabled_duplicates, ["zoom-2.jar"]);
+
+    let mut links: Vec<(String, bool)> = PackageStore::list_linked_artifacts(target.id, &ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|link| (link.cluster_file_name, link.enabled))
+        .collect();
+    links.sort();
+    assert_eq!(
+        links,
+        vec![
+            ("map-1.jar".to_string(), true),
+            ("map-2.jar".to_string(), false),
+            ("pack-on.jar".to_string(), true),
+            ("zoom-1.jar".to_string(), true),
+            ("zoom-2.jar".to_string(), false),
+        ]
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires network"]
 async fn a_cached_modrinth_mod_is_exported_as_a_link() {

@@ -351,6 +351,7 @@ pub async fn import_modpack_into_cluster(
             report.installed += own.installed;
             report.failed.extend(own.failed);
             report.blocked.extend(own.blocked);
+            report.disabled_duplicates.extend(own.disabled_duplicates);
         }
         report.failed.extend(
             apply_shared_choices(state, cluster_id, &shared.share, &linked_before, progress).await,
@@ -404,13 +405,24 @@ fn add_share_downloads(prepared: &mut PreparedModpack) {
     else {
         return;
     };
-    let files = &mut prepared.manifest.contents.files;
-    let mut paths: HashSet<String> = files.iter().map(|file| file.path.to_lowercase()).collect();
+    let disabled: HashSet<String> = shared
+        .share
+        .disabled
+        .iter()
+        .map(|hash| polyio::normalize_hash(hash))
+        .collect();
+    let contents = &mut prepared.manifest.contents;
+    let mut paths: HashSet<String> = contents
+        .files
+        .iter()
+        .map(|file| file.path.to_lowercase())
+        .collect();
     for file in modpacks::share_download_files(&shared.share) {
         if paths.insert(file.path.to_lowercase()) {
-            files.push(file);
+            contents.files.push(file);
         }
     }
+    contents.optional.extend(disabled);
 }
 
 async fn save_pack_overrides(
@@ -1186,5 +1198,41 @@ mod tests {
         staying.disabled_hashes = vec!["two".to_string()];
 
         assert_eq!(restorable(&leaving, &[staying]), vec!["one".to_string()]);
+    }
+
+    #[test]
+    fn shared_downloads_the_sharer_switched_off_are_added_switched_off() {
+        let on = "a".repeat(40);
+        let off = "b".repeat(40);
+        let share: modpacks::ClusterShare = serde_json::from_value(serde_json::json!({
+            "format": 1,
+            "name": "Shared",
+            "kind": "modded",
+            "mc_version": "1.21.1",
+            "mc_loader": oneclient_common::domain::GameLoader::Fabric,
+            "disabled": [off.to_uppercase()],
+            "downloads": [
+                {"path": "mods/on.jar", "sha1": on, "size": 1, "url": "https://cdn.modrinth.com/data/a/on.jar"},
+                {"path": "mods/off.jar", "sha1": off, "size": 1, "url": "https://cdn.modrinth.com/data/b/off.jar"}
+            ]
+        }))
+        .unwrap();
+        let mut prepared = import("modpack:file:pack", None, None).prepared;
+        prepared.share = Some(crate::clusters::share::SharedCluster {
+            archive_path: PathBuf::from("pack.mrpack"),
+            manifest: prepared.manifest.clone(),
+            share,
+            extras: Default::default(),
+            bundled: Vec::new(),
+            notices: Vec::new(),
+            substituted: false,
+            mods_checked: false,
+        });
+
+        add_share_downloads(&mut prepared);
+
+        let contents = &prepared.manifest.contents;
+        assert_eq!(contents.files.len(), 2);
+        assert_eq!(contents.optional, HashSet::from([off]));
     }
 }

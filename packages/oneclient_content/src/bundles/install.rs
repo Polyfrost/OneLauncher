@@ -227,6 +227,27 @@ pub async fn inherit_bundle_choices(
     Ok(())
 }
 
+pub async fn bundle_choices_to_inherit(
+    source_cluster_id: i64,
+    target_cluster_id: i64,
+    ctx: &ContentCtx,
+) -> ContentResult<Vec<String>> {
+    if bundle_cluster(target_cluster_id, ctx).await?.is_none() {
+        return Ok(Vec::new());
+    }
+    let decided: HashSet<String> = bundle_dao::list_bundle_choices(&ctx.db, target_cluster_id)
+        .await?
+        .into_iter()
+        .map(|(bundle_name, _)| bundle_name)
+        .collect();
+    Ok(bundle_dao::list_bundle_choices(&ctx.db, source_cluster_id)
+        .await?
+        .into_iter()
+        .filter(|(bundle_name, accepted)| *accepted && !decided.contains(bundle_name))
+        .map(|(bundle_name, _)| bundle_name)
+        .collect())
+}
+
 pub async fn bundle_overrides_to_inherit(
     source_cluster_id: i64,
     target_cluster_id: i64,
@@ -331,24 +352,25 @@ pub async fn apply_bundle_overrides(
         let copies: Vec<_> = tracked
             .iter()
             .filter(|row| row.package_id.as_deref() == Some(package_id.as_str()))
+            .filter(|row| {
+                row.bundle_name.as_deref().is_none_or(|name| {
+                    name != crate::modpacks::MODPACK_BUNDLE_NAME
+                        && !crate::modpacks::is_imported_bundle(name)
+                })
+            })
             .collect();
         match override_type {
             OverrideType::Removed => {
-                if let Err(err) =
-                    set_bundle_package_removed(cluster_id, bundle, package_id, None, true, ctx)
-                        .await
-                {
-                    tracing::warn!(bundle, package_id, error = %err, "could not remove a bundle file");
+                for row in &copies {
+                    if let Err(err) = detach_artifact(cluster_id, &row.hash, ctx).await {
+                        tracing::warn!(bundle, package_id, error = %err, "could not remove a bundle file");
+                    }
                 }
             }
             OverrideType::Disabled => {
                 for row in copies.iter().filter(|row| row.enabled != 0) {
-                    if !crate::modpacks::keeps_disabled_locally(cluster, &row.hash, ctx).await? {
-                        continue;
-                    }
                     if let Err(err) =
-                        PackageStore::set_artifact_enabled_to(cluster_id, &row.hash, false, ctx)
-                            .await
+                        crate::modpacks::set_enabled_here(cluster, &row.hash, false, ctx).await
                     {
                         tracing::warn!(bundle, package_id, error = %err, "could not switch off a bundle file");
                     }
@@ -358,8 +380,7 @@ pub async fn apply_bundle_overrides(
                 missing |= copies.is_empty();
                 for row in copies.iter().filter(|row| row.enabled == 0) {
                     if let Err(err) =
-                        PackageStore::set_artifact_enabled_to(cluster_id, &row.hash, true, ctx)
-                            .await
+                        crate::modpacks::set_enabled_here(cluster, &row.hash, true, ctx).await
                     {
                         tracing::warn!(bundle, package_id, error = %err, "could not switch on a bundle file");
                     }

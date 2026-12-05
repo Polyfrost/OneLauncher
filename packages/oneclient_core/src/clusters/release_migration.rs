@@ -265,15 +265,19 @@ pub async fn carry_bundle_choices(
     target_cluster_id: i64,
 ) -> LauncherResult<()> {
     let content = state.services.content();
+    let accepted =
+        !bundles::bundle_choices_to_inherit(source_cluster_id, target_cluster_id, &content)
+            .await?
+            .is_empty();
     bundles::inherit_bundle_choices(source_cluster_id, target_cluster_id, &content).await?;
-    if bundles::inherit_bundle_overrides(
+    let missing = bundles::inherit_bundle_overrides(
         source_cluster_id,
         target_cluster_id,
         state.bundles.as_ref(),
         &content,
     )
-    .await?
-    {
+    .await?;
+    if accepted || missing {
         bundles::install_cluster_bundles(
             target_cluster_id,
             state.bundles.as_ref(),

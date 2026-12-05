@@ -10,8 +10,8 @@ mod updates;
 
 pub use error::BundleError;
 pub use install::{
-    apply_bundle_overrides, bundle_overrides_to_inherit, can_undo_artifact,
-    clusters_sharing_artifact, clusters_sharing_global_folders, delete_artifact,
+    apply_bundle_overrides, bundle_choices_to_inherit, bundle_overrides_to_inherit,
+    can_undo_artifact, clusters_sharing_artifact, clusters_sharing_global_folders, delete_artifact,
     detach_undo_artifacts, effective_enabled, enabled_bundle_bytes, enabled_bundle_projects,
     extract_bundle_overrides_for_cluster, heal_bundle_activity, hidden_bundle_hashes,
     inherit_bundle_choices, inherit_bundle_overrides, install_bundle, install_cluster_bundles,

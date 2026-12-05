@@ -399,4 +399,25 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn client_side_filter_excludes_mods_that_need_the_server() {
+        assert_eq!(
+            SearchSide::Client.modrinth_facets(),
+            vec![
+                vec!["client_side:required".to_string()],
+                vec![
+                    "server_side:optional".to_string(),
+                    "server_side:unsupported".to_string()
+                ],
+            ]
+        );
+        assert_eq!(
+            SearchSide::Both.modrinth_facets(),
+            vec![
+                vec!["client_side:required".to_string()],
+                vec!["server_side:required".to_string()],
+            ]
+        );
+    }
 }

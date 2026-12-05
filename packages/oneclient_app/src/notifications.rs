@@ -178,6 +178,35 @@ pub struct BundleChoices {
     pub held: HashSet<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundleChangeKind {
+    Update,
+    Add,
+    Remove,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BundleChange {
+    pub kind: BundleChangeKind,
+    pub item: ClusterUpdateItem,
+    pub from_version_id: Option<String>,
+    pub to_version_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BundleVersionInfo {
+    pub version_number: String,
+    pub changelog: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BundleUpdateConfirm {
+    pub cluster_name: String,
+    pub changes: Vec<BundleChange>,
+    pub versions: HashMap<String, BundleVersionInfo>,
+    pub versions_loading: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OptionalModsGroup {
     pub cluster_id: ClusterId,
@@ -366,6 +395,7 @@ pub struct NotificationSnapshot {
     pub cluster_update: Option<Vec<ClusterUpdateSummary>>,
     pub optional_mods: Option<Vec<OptionalModsGroup>>,
     pub bundle_choices: Option<BundleChoices>,
+    pub bundle_update_confirm: Option<BundleUpdateConfirm>,
     pub package_updates: Option<Vec<PackageUpdateGroup>>,
     pub blocked_downloads: Option<BlockedDownloads>,
     pub open_cluster: Option<ClusterId>,
@@ -391,6 +421,7 @@ pub struct NotificationState {
     cluster_update: Option<Vec<ClusterUpdateSummary>>,
     optional_mods: Option<Vec<OptionalModsGroup>>,
     bundle_choices: Option<BundleChoices>,
+    bundle_update_confirm: Option<BundleUpdateConfirm>,
     package_updates: Option<Vec<PackageUpdateGroup>>,
     blocked_downloads: Option<BlockedDownloads>,
     blocked_queue: VecDeque<BlockedDownloads>,
@@ -403,6 +434,7 @@ pub struct NotificationState {
     package_updates_done: Option<oneshot::Sender<Vec<BrowserPackageUpdate>>>,
     optional_mods_done: Option<oneshot::Sender<OptionalModsOutcome>>,
     bundle_choices_done: Option<oneshot::Sender<Option<HashSet<String>>>>,
+    bundle_update_confirm_done: Option<oneshot::Sender<bool>>,
 }
 
 const CATEGORY_ORDER: [TaskCategory; 7] = [
@@ -525,6 +557,7 @@ impl NotificationState {
             cluster_update: self.cluster_update.clone(),
             optional_mods: self.optional_mods.clone(),
             bundle_choices: self.bundle_choices.clone(),
+            bundle_update_confirm: self.bundle_update_confirm.clone(),
             package_updates: self.package_updates.clone(),
             blocked_downloads: self.blocked_downloads.clone(),
             open_cluster: self.open_cluster,
@@ -648,6 +681,38 @@ impl NotificationState {
         self.bundle_choices = None;
         if let Some(done) = self.bundle_choices_done.take() {
             let _ = done.send(chosen);
+        }
+    }
+
+    pub fn open_bundle_update_confirm(
+        &mut self,
+        confirm: BundleUpdateConfirm,
+        done: oneshot::Sender<bool>,
+    ) {
+        self.finish_bundle_update_confirm(false);
+        self.bundle_update_confirm = Some(confirm);
+        self.bundle_update_confirm_done = Some(done);
+    }
+
+    pub fn set_bundle_update_versions(
+        &mut self,
+        changes: &[BundleChange],
+        versions: HashMap<String, BundleVersionInfo>,
+    ) {
+        if let Some(confirm) = self
+            .bundle_update_confirm
+            .as_mut()
+            .filter(|confirm| confirm.changes == changes)
+        {
+            confirm.versions = versions;
+            confirm.versions_loading = false;
+        }
+    }
+
+    pub fn finish_bundle_update_confirm(&mut self, proceed: bool) {
+        self.bundle_update_confirm = None;
+        if let Some(done) = self.bundle_update_confirm_done.take() {
+            let _ = done.send(proceed);
         }
     }
 

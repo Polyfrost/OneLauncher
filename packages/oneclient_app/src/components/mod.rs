@@ -4,6 +4,7 @@ mod asset_image;
 mod avatar;
 mod blocked_downloads_popup;
 mod bundle_choices_popup;
+mod bundle_update_confirm_popup;
 mod bundled_install_warning;
 mod button;
 mod charts;
@@ -80,6 +81,7 @@ pub use asset_image::AssetImage;
 pub use avatar::Avatar;
 pub use blocked_downloads_popup::BlockedDownloadsPopup;
 pub use bundle_choices_popup::BundleChoicesPopup;
+pub use bundle_update_confirm_popup::BundleUpdateConfirmPopup;
 pub use bundled_install_warning::{BundledInstallWarning, PendingBundledInstall};
 pub use button::{
     Button, ButtonSize, ButtonVariant, copy_button, link_button, open_folder_button,

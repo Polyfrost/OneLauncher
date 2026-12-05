@@ -58,7 +58,7 @@ impl Component for AppShell {
         let datapack_world = use_state(HashMap::new);
         use_provide_datapack_world(DataPackWorldState(datapack_world));
 
-        use_mclogs_feedback(use_upload_log());
+        let mclogs_feedback = use_mclogs_feedback(use_upload_log());
 
         let dispatch = use_dispatch();
         if let Some(account) = settled_or_loading(&use_current_account()) {
@@ -126,6 +126,7 @@ impl Component for AppShell {
                     .filter(|_| game.error.is_none())
                     .map(|crash| CrashDialog { crash }.into_element()),
             )
+            .maybe_child(mclogs_feedback)
     }
 }
 

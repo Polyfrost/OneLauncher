@@ -94,7 +94,7 @@ pub(crate) struct Candidate {
     pub(crate) enabled: bool,
 }
 
-fn bundle_owned(
+pub(crate) fn bundle_owned(
     info: &LinkedArtifactInfo,
     bundle_hashes: &HashSet<String>,
     bundle_projects: &HashSet<String>,

@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::DateTime;
 use oneclient_db::dao::artifact as artifact_dao;
@@ -56,7 +56,11 @@ fn keeper(copies: &[Copy]) -> Option<usize> {
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
-pub async fn recheck_duplicates(cluster_id: i64, bundle_name: &str, ctx: &ContentCtx) -> Vec<String> {
+pub async fn recheck_duplicates(
+    cluster_id: i64,
+    bundle_name: &str,
+    ctx: &ContentCtx,
+) -> Vec<String> {
     match disable_older_duplicates(cluster_id, bundle_name, ctx).await {
         Ok(disabled) => disabled
             .into_iter()
@@ -68,6 +72,66 @@ pub async fn recheck_duplicates(cluster_id: i64, bundle_name: &str, ctx: &Conten
             Vec::new()
         }
     }
+}
+
+pub async fn disable_added_duplicates(
+    cluster_id: i64,
+    linked_before: &HashSet<String>,
+    ctx: &ContentCtx,
+) -> ContentResult<Vec<String>> {
+    let tracked: HashSet<String> = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .map(|row| row.hash)
+        .collect();
+    let (existing, added): (Vec<_>, Vec<_>) = PackageStore::list_linked_artifacts(cluster_id, ctx)
+        .await?
+        .into_iter()
+        .filter(|info| {
+            info.enabled && info.content_type == ContentType::Mod && !tracked.contains(&info.hash)
+        })
+        .partition(|info| linked_before.contains(&info.hash));
+    if existing.is_empty() || added.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut kept = HashSet::new();
+    for info in &existing {
+        if let Some(mod_id) = mod_id(&info.hash, ctx).await? {
+            kept.insert(mod_id);
+        }
+    }
+    let mut disabled = Vec::new();
+    for info in added {
+        let Some(mod_id) = mod_id(&info.hash, ctx).await? else {
+            continue;
+        };
+        if !kept.contains(&mod_id) {
+            continue;
+        }
+        if let Err(err) =
+            PackageStore::set_artifact_enabled_to(cluster_id, &info.hash, false, ctx).await
+        {
+            tracing::warn!(mod_id, error = %err, "could not turn off an added duplicate mod");
+            continue;
+        }
+        tracing::info!(mod_id, file = %info.file_name, "turned off an added mod the instance already has");
+        disabled.push(info.display_name.unwrap_or(info.file_name));
+    }
+    Ok(disabled)
+}
+
+async fn mod_id(hash: &str, ctx: &ContentCtx) -> ContentResult<Option<String>> {
+    let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await? else {
+        return Ok(None);
+    };
+    let Ok(path) = artifact_absolute_path(&row.path) else {
+        return Ok(None);
+    };
+    Ok(read_jar_manifest(&path)
+        .await
+        .mod_id
+        .map(|id| id.to_lowercase()))
 }
 
 pub(super) async fn disable_older_duplicates(

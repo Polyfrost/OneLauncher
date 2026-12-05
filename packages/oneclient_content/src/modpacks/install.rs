@@ -390,7 +390,8 @@ async fn settle_file(
             .manifest
             .contents
             .optional
-            .contains(&file.kind.package_id()) =>
+            .contains(&file.kind.package_id())
+            && super::keeps_disabled_locally(install.cluster, &hash, ctx).await? =>
         {
             PackageStore::set_artifact_enabled_to(cluster_id, &hash, false, ctx).await?;
         }
@@ -586,6 +587,12 @@ async fn import_override_content(
             ctx,
         )
         .await;
+        if install.manifest.contents.optional.contains(&row.hash)
+            && super::keeps_disabled_locally(install.cluster, &row.hash, ctx).await?
+        {
+            PackageStore::set_artifact_enabled_to(install.cluster.id, &row.hash, false, ctx)
+                .await?;
+        }
     }
 
     for (path, err) in imported.failed {

@@ -6,9 +6,9 @@ use oneclient_common::domain::GameLoader;
 
 use oneclient_cluster::Cluster;
 use oneclient_common::version::parse_mc_version;
-use oneclient_content::bundles::bundle_override_paths;
+use oneclient_content::bundles::{self, bundle_override_paths};
 use oneclient_content::packages::release_migration::{
-    has_migratable_packages, has_packages_to_migrate,
+    has_content_to_carry, has_packages_to_migrate,
 };
 
 use crate::LauncherResult;
@@ -236,7 +236,7 @@ async fn offer_for(
         if !version_order(&cluster.mc_version).is_some_and(|order| order != target_order) {
             continue;
         }
-        if has_migratable_packages(cluster.id, content).await? {
+        if has_content_to_carry(cluster.id, content).await? {
             sources.push(cluster.clone());
         }
     }
@@ -256,6 +256,38 @@ async fn offer_for(
         target: target.clone(),
         sources,
     })))
+}
+
+#[tracing::instrument(skip(state))]
+pub async fn carry_bundle_choices(
+    state: &LauncherState,
+    source_cluster_id: i64,
+    target_cluster_id: i64,
+) -> LauncherResult<()> {
+    let content = state.services.content();
+    let accepted =
+        !bundles::bundle_choices_to_inherit(source_cluster_id, target_cluster_id, &content)
+            .await?
+            .is_empty();
+    bundles::inherit_bundle_choices(source_cluster_id, target_cluster_id, &content).await?;
+    let missing = bundles::inherit_bundle_overrides(
+        source_cluster_id,
+        target_cluster_id,
+        state.bundles.as_ref(),
+        &content,
+    )
+    .await?;
+    if accepted || missing {
+        bundles::install_cluster_bundles(
+            target_cluster_id,
+            state.bundles.as_ref(),
+            None,
+            &content,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn copy_configs(

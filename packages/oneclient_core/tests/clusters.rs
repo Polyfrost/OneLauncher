@@ -146,3 +146,94 @@ async fn cleared_profile_fields_inherit_from_global() {
     assert_eq!(resolved.mem_max, Some(8192));
     assert_eq!(resolved.force_fullscreen, Some(false));
 }
+
+const NEWEST_LOADER: &str = "0.16.14";
+const OLDER_LOADER: &str = "0.16.10";
+
+async fn loader_cluster(
+    state: &oneclient_core::LauncherState,
+    kind: oneclient_core::clusters::ClusterKind,
+) -> oneclient_core::clusters::Cluster {
+    let global = state.settings.read().global_game_settings.clone();
+    let mut options = CreateClusterOptions::new("Pinned", "1.21.1", GameLoader::Fabric).kind(kind);
+    options.mc_loader_version = Some(NEWEST_LOADER.to_string());
+    state.clusters.create(&global, options).await.unwrap()
+}
+
+#[tokio::test]
+async fn picked_loader_version_survives_launch_auto_update() {
+    use oneclient_common::domain::PackageUpdateMode;
+    use oneclient_core::clusters::{
+        ClusterKind, auto_update_loader, loader_update_policy, set_loader_update_policy,
+        set_loader_version,
+    };
+
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = loader_cluster(&state, ClusterKind::OneClient).await;
+    assert_eq!(
+        loader_update_policy(&state, &cluster).await.unwrap(),
+        PackageUpdateMode::Automatic
+    );
+
+    let cluster = set_loader_version(&state, cluster.id, OLDER_LOADER.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        loader_update_policy(&state, &cluster).await.unwrap(),
+        PackageUpdateMode::Skip
+    );
+    assert!(
+        auto_update_loader(&state, &cluster)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let reloaded = state.clusters.get(cluster.id).await.unwrap();
+    assert_eq!(reloaded.mc_loader_version.as_deref(), Some(OLDER_LOADER));
+
+    let cluster = set_loader_version(&state, cluster.id, NEWEST_LOADER.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        loader_update_policy(&state, &cluster).await.unwrap(),
+        PackageUpdateMode::Skip
+    );
+
+    set_loader_update_policy(&state, cluster.id, PackageUpdateMode::Prompt)
+        .await
+        .unwrap();
+    assert_eq!(
+        loader_update_policy(&state, &cluster).await.unwrap(),
+        PackageUpdateMode::Prompt
+    );
+}
+
+#[tokio::test]
+async fn picking_a_loader_keeps_a_custom_cluster_update_choice() {
+    use oneclient_common::domain::PackageUpdateMode;
+    use oneclient_core::clusters::{
+        ClusterKind, loader_update_policy, set_loader_update_policy, set_loader_version,
+    };
+
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = loader_cluster(&state, ClusterKind::Modded).await;
+
+    let cluster = set_loader_version(&state, cluster.id, OLDER_LOADER.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        loader_update_policy(&state, &cluster).await.unwrap(),
+        PackageUpdateMode::Prompt
+    );
+
+    set_loader_update_policy(&state, cluster.id, PackageUpdateMode::Skip)
+        .await
+        .unwrap();
+    let cluster = set_loader_version(&state, cluster.id, NEWEST_LOADER.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        loader_update_policy(&state, &cluster).await.unwrap(),
+        PackageUpdateMode::Skip
+    );
+}

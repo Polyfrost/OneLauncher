@@ -205,3 +205,30 @@ codegen-units = 16
 debug = true
 lto = false
 strip = false
+
+# Polyfrost/freya fork with FREYA_GL_PROFILE=compat (branch feat/gl-compat-profile)
+[patch.crates-io]
+freya = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-android = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-animation = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-borderless-plugin = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-clipboard = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-components = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-core = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-edit = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-engine = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-markdown = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-metrics-plugin = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-query = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-radio = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-router = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-router-macro = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-sdk = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-testing = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+freya-winit = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+pathgraph = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+ragnarok = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+tiny-cache = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+tiny-diff = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+tiny-notify = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }
+torin = { git = "https://github.com/Polyfrost/freya", branch = "feat/gl-compat-profile" }

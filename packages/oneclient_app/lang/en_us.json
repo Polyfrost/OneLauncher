@@ -397,6 +397,7 @@
   "oneclient.browser.index.sort.relevance": "Relevance",
   "oneclient.browser.index.sort.updated": "Updated",
   "oneclient.browser.index.summary": "%s results · page %s of %s",
+  "oneclient.browser.index.summary.one": "%s result · page %s of %s",
   "oneclient.browser.index.target.adding": "Adding to",
   "oneclient.browser.index.target.installing": "Installing to",
   "oneclient.browser.index.title": "Browse %s",

@@ -26,15 +26,26 @@ pub struct SearchFilters {
 pub enum SearchSide {
     Client,
     Server,
+    Both,
 }
 
 impl SearchSide {
-    pub fn modrinth_facets(self) -> Vec<String> {
-        let facet = match self {
-            Self::Client => "client_side:required",
-            Self::Server => "server_side:required",
+    pub fn modrinth_facets(self) -> Vec<Vec<String>> {
+        let groups: &[&[&str]] = match self {
+            Self::Client => &[
+                &["client_side:required"],
+                &["server_side:optional", "server_side:unsupported"],
+            ],
+            Self::Server => &[
+                &["server_side:required"],
+                &["client_side:optional", "client_side:unsupported"],
+            ],
+            Self::Both => &[&["client_side:required"], &["server_side:required"]],
         };
-        vec![facet.to_string()]
+        groups
+            .iter()
+            .map(|group| group.iter().map(|f| (*f).to_string()).collect())
+            .collect()
     }
 }
 

@@ -135,6 +135,7 @@ pub async fn bundle_change_versions(
         for id in [&change.from_version_id, &change.to_version_id]
             .into_iter()
             .flatten()
+            .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric()))
         {
             if !ids.contains(id) {
                 ids.push(id.clone());
@@ -142,39 +143,43 @@ pub async fn bundle_change_versions(
         }
     }
 
-    let fetch = async {
-        let mut versions = HashMap::new();
-        for (provider, ids) in &wanted {
-            let fetched = match content.providers.get(*provider) {
-                Ok(api) => api.get_versions(ids, &content).await,
-                Err(err) => Err(err),
-            };
-            match fetched {
-                Ok(details) => {
-                    for detail in details {
-                        versions.insert(
-                            detail.version_id,
-                            BundleVersionInfo {
-                                version_number: detail.version_number,
-                                changelog: detail.changelog.filter(|text| !text.trim().is_empty()),
-                            },
-                        );
-                    }
+    let fetches = wanted.iter().map(|(provider, ids)| {
+        let content = &content;
+        async move {
+            let fetch = async {
+                match content.providers.get(*provider) {
+                    Ok(api) => api.get_versions(ids, content).await,
+                    Err(err) => Err(err),
                 }
-                Err(err) => {
+            };
+            match tokio::time::timeout(BUNDLE_CHANGELOG_TIMEOUT, fetch).await {
+                Ok(Ok(details)) => details,
+                Ok(Err(err)) => {
                     tracing::debug!(%provider, error = %err, "could not fetch bundle update changelogs");
+                    Vec::new()
+                }
+                Err(_) => {
+                    tracing::debug!(%provider, "bundle update changelog fetch timed out");
+                    Vec::new()
                 }
             }
         }
-        versions
-    };
+    });
 
-    tokio::time::timeout(BUNDLE_CHANGELOG_TIMEOUT, fetch)
+    futures_util::future::join_all(fetches)
         .await
-        .unwrap_or_else(|_| {
-            tracing::debug!("bundle update changelog fetch timed out");
-            HashMap::new()
+        .into_iter()
+        .flatten()
+        .map(|detail| {
+            (
+                detail.version_id,
+                BundleVersionInfo {
+                    version_number: detail.version_number,
+                    changelog: detail.changelog.filter(|text| !text.trim().is_empty()),
+                },
+            )
         })
+        .collect()
 }
 
 fn item_from_optional(package: &oneclient_core::BundleOptionalPackage) -> ClusterUpdateItem {

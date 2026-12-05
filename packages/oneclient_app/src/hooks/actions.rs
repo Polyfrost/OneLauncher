@@ -1300,7 +1300,7 @@ impl Actions {
                             .body(t("oneclient.actions.update_check.failed.body"))
                             .error()
                             .send(),
-                        Some(check) if !check.found => actions
+                        Some(check) if !check.found && !check.declined => actions
                             .notify(t("oneclient.actions.update_check.none.title"))
                             .body(t("oneclient.actions.update_check.none.body"))
                             .send(),
@@ -2265,12 +2265,23 @@ impl Actions {
             .syncing_bundles = false;
 
         let ask_first = manual && state.settings.read().confirm_bundle_updates;
-        if ask_first && !self.confirm_bundle_updates(state, cluster_id).await {
-            return Some(UpdateCheck {
-                found: true,
-                failed: !synced,
-                bundle_budget: None,
-            });
+        if ask_first {
+            match self.confirm_bundle_updates(state, cluster_id).await {
+                Some(true) => {}
+                Some(false) => {
+                    return Some(UpdateCheck {
+                        declined: true,
+                        failed: !synced,
+                        ..UpdateCheck::default()
+                    });
+                }
+                None => {
+                    return Some(UpdateCheck {
+                        failed: true,
+                        ..UpdateCheck::default()
+                    });
+                }
+            }
         }
 
         // Bundle content is forced, so the update mode never gates it and the
@@ -2331,6 +2342,7 @@ impl Actions {
                     );
                     return Some(UpdateCheck {
                         found: changed,
+                        declined: false,
                         failed: true,
                         bundle_budget: budget_left(),
                     });
@@ -2361,6 +2373,7 @@ impl Actions {
             }
             return Some(UpdateCheck {
                 found: changed,
+                declined: false,
                 failed: incomplete,
                 bundle_budget: budget_left(),
             });
@@ -2398,7 +2411,13 @@ impl Actions {
         &self,
         state: &Arc<oneclient_core::LauncherState>,
         cluster_id: ClusterId,
-    ) -> bool {
+    ) -> Option<bool> {
+        if oneclient_db::dao::cluster_bisect::is_active(&state.services.db, cluster_id)
+            .await
+            .unwrap_or(false)
+        {
+            return Some(true);
+        }
         let check = off_ui({
             let state = state.clone();
             async move {
@@ -2414,12 +2433,12 @@ impl Actions {
         let changes = match check {
             Ok(check) => crate::install::bundle_changes(&check),
             Err(err) => {
-                tracing::warn!(cluster_id, error = %err, "could not list bundle changes to confirm, updating without asking");
-                return true;
+                tracing::warn!(cluster_id, error = %err, "could not list bundle changes to confirm, holding the update");
+                return None;
             }
         };
         if changes.is_empty() {
-            return true;
+            return Some(true);
         }
 
         let confirm = BundleUpdateConfirm {
@@ -2448,7 +2467,7 @@ impl Actions {
             });
         });
 
-        wait.await.unwrap_or(false)
+        Some(wait.await.unwrap_or(false))
     }
 
     /// The check runs and the cache is written whatever the mode says keeping
@@ -2535,6 +2554,7 @@ impl Actions {
         Some(UpdateCheck {
             found: loader == Some(true) || bundles.found || packages == Some(true),
             failed: loader.is_none() || bundles.failed || packages.is_none(),
+            declined: bundles.declined,
             bundle_budget: bundles.bundle_budget,
         })
     }
@@ -2947,6 +2967,7 @@ async fn cluster_busy_elsewhere(cluster_id: ClusterId) -> Option<(&'static str, 
 struct UpdateCheck {
     found: bool,
     failed: bool,
+    declined: bool,
     bundle_budget: Option<Duration>,
 }
 

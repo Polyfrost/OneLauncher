@@ -1,7 +1,8 @@
 use freya::prelude::*;
 use oneclient_common::Patch;
 use oneclient_core::settings::{
-    GameSettingsProfile, PackageUpdateMode, ProfileUpdate, Resolution, SettingsOsExtra,
+    GameSettingsProfile, LauncherSettings, PackageUpdateMode, ProfileUpdate, Resolution,
+    SettingsOsExtra,
 };
 
 use super::settings_page;
@@ -194,6 +195,7 @@ impl Component for SettingsMinecraft {
                     defaults.browser_update_mode.unwrap_or_default(),
                 ),
             ))
+            .child(ConfirmBundleUpdatesRow.into_element())
             .child(section_header(t(
                 "oneclient.settings.minecraft.section.process",
             )))
@@ -470,6 +472,51 @@ inventory::submit! {
         title: "oneclient.settings.minecraft.game_args.title",
         description: "oneclient.settings.minecraft.game_args.description",
         keywords: &["game", "arguments", "args", "launch options"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+#[derive(PartialEq)]
+struct ConfirmBundleUpdatesRow;
+
+impl Component for ConfirmBundleUpdatesRow {
+    fn render(&self) -> impl IntoElement {
+        let settings = use_settings_snapshot().settings;
+        let dispatch = use_dispatch();
+        let confirm = use_state({
+            let v = settings.confirm_bundle_updates;
+            move || v
+        });
+        let mut first = use_state(|| true);
+        use_side_effect(move || {
+            let enabled = *confirm.read();
+            if *first.peek() {
+                first.set(false);
+                return;
+            }
+            dispatch.edit_settings(|next| next.confirm_bundle_updates = enabled);
+        });
+
+        settings_row(
+            IconType::RefreshCw01,
+            t("oneclient.settings.minecraft.confirm_bundle_updates.title"),
+            t("oneclient.settings.minecraft.confirm_bundle_updates.description"),
+            resettable(
+                toggle(confirm),
+                confirm,
+                LauncherSettings::default().confirm_bundle_updates,
+            ),
+        )
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.confirm_bundle_updates",
+        icon: IconType::RefreshCw01,
+        title: "oneclient.settings.minecraft.confirm_bundle_updates.title",
+        description: "oneclient.settings.minecraft.confirm_bundle_updates.description",
+        keywords: &["update", "mods", "bundle", "confirm", "changelog"],
         route: Route::SettingsMinecraft {},
     }
 }

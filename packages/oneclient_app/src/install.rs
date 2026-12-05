@@ -1,15 +1,20 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use oneclient_core::LauncherState;
 
-use oneclient_content::packages::PackageStore;
+use oneclient_content::ContentCtx;
+use oneclient_content::bundles::BundlePackageRemoval;
+use oneclient_content::packages::{PackageStore, ProviderId};
 use oneclient_events::Level;
 
 use crate::components::IconType;
 use crate::i18n::{t, tf};
 use crate::notifications::{
-    ClusterUpdateItem, ClusterUpdateSummary, NotificationAction, NotificationActionKind,
-    NotificationSpec, OptionalModsGroup, PackageUpdateGroup,
+    BundleChange, BundleChangeKind, BundleVersionInfo, ClusterUpdateItem, ClusterUpdateSummary,
+    NotificationAction, NotificationActionKind, NotificationSpec, OptionalModsGroup,
+    PackageUpdateGroup,
 };
 
 /// Falls back to a placeholder a missing row must not lose the whole message
@@ -64,6 +69,114 @@ pub fn item_from_bundle_file(file: &oneclient_core::BundleFile) -> ClusterUpdate
     }
 }
 
+fn item_from_removal(removal: &BundlePackageRemoval) -> ClusterUpdateItem {
+    ClusterUpdateItem {
+        provider: removal.provider.unwrap_or(ProviderId::Local),
+        github_hosted: false,
+        project_id: removal.project_id.clone(),
+        fallback: removal
+            .display_name
+            .clone()
+            .unwrap_or_else(|| removal.package_id.clone()),
+        offer: None,
+        status: None,
+    }
+}
+
+fn managed_version_id(file: &oneclient_core::BundleFile) -> Option<String> {
+    match &file.kind {
+        oneclient_core::BundleFileKind::Managed { version_id, .. } => Some(version_id.clone()),
+        oneclient_core::BundleFileKind::External { .. } => None,
+    }
+}
+
+pub fn bundle_changes(check: &oneclient_core::BundleUpdateCheckResult) -> Vec<BundleChange> {
+    let updates = check.updates_available.iter().map(|update| {
+        let to_version_id = managed_version_id(&update.new_file);
+        BundleChange {
+            kind: BundleChangeKind::Update,
+            item: item_from_bundle_file(&update.new_file),
+            from_version_id: to_version_id
+                .is_some()
+                .then(|| update.installed_version_id.clone()),
+            to_version_id,
+        }
+    });
+    let additions = check
+        .additions_available
+        .iter()
+        .map(|addition| BundleChange {
+            kind: BundleChangeKind::Add,
+            item: item_from_bundle_file(&addition.new_file),
+            from_version_id: None,
+            to_version_id: managed_version_id(&addition.new_file),
+        });
+    let removals = check.removals_available.iter().map(|removal| BundleChange {
+        kind: BundleChangeKind::Remove,
+        item: item_from_removal(removal),
+        from_version_id: None,
+        to_version_id: None,
+    });
+    updates.chain(additions).chain(removals).collect()
+}
+
+const BUNDLE_CHANGELOG_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub async fn bundle_change_versions(
+    changes: Vec<BundleChange>,
+    content: ContentCtx,
+) -> HashMap<String, BundleVersionInfo> {
+    let mut wanted: HashMap<ProviderId, Vec<String>> = HashMap::new();
+    for change in &changes {
+        if !ProviderId::REMOTE_PROVIDERS.contains(&change.item.provider) {
+            continue;
+        }
+        let ids = wanted.entry(change.item.provider).or_default();
+        for id in [&change.from_version_id, &change.to_version_id]
+            .into_iter()
+            .flatten()
+        {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+    }
+
+    let fetch = async {
+        let mut versions = HashMap::new();
+        for (provider, ids) in &wanted {
+            let fetched = match content.providers.get(*provider) {
+                Ok(api) => api.get_versions(ids, &content).await,
+                Err(err) => Err(err),
+            };
+            match fetched {
+                Ok(details) => {
+                    for detail in details {
+                        versions.insert(
+                            detail.version_id,
+                            BundleVersionInfo {
+                                version_number: detail.version_number,
+                                changelog: detail.changelog.filter(|text| !text.trim().is_empty()),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(%provider, error = %err, "could not fetch bundle update changelogs");
+                }
+            }
+        }
+        versions
+    };
+
+    tokio::time::timeout(BUNDLE_CHANGELOG_TIMEOUT, fetch)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::debug!("bundle update changelog fetch timed out");
+            HashMap::new()
+        })
+}
+
 fn item_from_optional(package: &oneclient_core::BundleOptionalPackage) -> ClusterUpdateItem {
     ClusterUpdateItem {
         offer: Some((package.bundle_name.clone(), package.package_id.clone())),
@@ -89,19 +202,7 @@ async fn cluster_update_summary(
     let removed: Vec<ClusterUpdateItem> = result
         .removals_applied
         .iter()
-        .map(|r| ClusterUpdateItem {
-            provider: r
-                .provider
-                .unwrap_or(oneclient_content::packages::ProviderId::Local),
-            github_hosted: false,
-            project_id: r.project_id.clone(),
-            fallback: r
-                .display_name
-                .clone()
-                .unwrap_or_else(|| r.package_id.clone()),
-            offer: None,
-            status: None,
-        })
+        .map(item_from_removal)
         .collect();
     let optional: Vec<ClusterUpdateItem> = result
         .optional_available

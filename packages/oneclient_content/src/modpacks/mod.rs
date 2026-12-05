@@ -25,13 +25,14 @@ pub use update::{
     latest_modpack_version,
 };
 
+pub(crate) use share::keeps_disabled_locally;
 pub use share::{
     ClusterShare, PackCarryover, SHARE_ENTRY, SHARE_EXTENSION, SHARE_FORMAT, ShareContent,
-    ShareExportReport, ShareExtras, ShareIcon, ShareScope, SharedBundleChoice, SharedDownload,
-    SharedFile, SharedFileSource, SharedJava, SharedModpack, SharedOverride, SharedPlaytime,
-    SharedSession, collect_share_content,
-    ShareFingerprints, icon_entry, install_shared_content, read_cluster_share, read_share_extras,
-    read_share_icon, replace_share_settings, share_fingerprints, share_path, trusted_download,
+    ShareExportReport, ShareExtras, ShareFingerprints, ShareIcon, ShareScope, SharedBundleChoice,
+    SharedDownload, SharedFile, SharedFileSource, SharedJava, SharedModpack, SharedOverride,
+    SharedPlaytime, SharedSession, add_shared_content, apply_shared_choices, collect_share_content,
+    icon_entry, install_shared_content, read_cluster_share, read_share_extras, read_share_icon,
+    replace_share_settings, share_download_files, share_fingerprints, share_path, trusted_download,
     write_share_archive,
 };
 

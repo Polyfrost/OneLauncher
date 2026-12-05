@@ -128,7 +128,8 @@ pub async fn prepare_modpack_import(
 ) -> LauncherResult<PreparedImport> {
     let content = state.services.content();
     let cluster = state.clusters.get(cluster_id).await?;
-    let prepared = prepare_modpack(state, source, progress).await?;
+    let mut prepared = prepare_modpack(state, source, progress).await?;
+    add_share_downloads(&mut prepared);
     let manifest = &prepared.manifest;
 
     let release = match modpacks::identify_modpack(&prepared.artifact_hash, &content).await {
@@ -258,6 +259,20 @@ pub async fn import_modpack_into_cluster(
         None => (Vec::new(), Vec::new()),
     };
 
+    let shared = import.prepared.share.as_ref();
+    let linked_before: HashSet<String> = match shared {
+        Some(_) => PackageStore::list_linked_artifacts(cluster_id, &content)
+            .await?
+            .into_iter()
+            .map(|artifact| artifact.hash)
+            .collect(),
+        None => HashSet::new(),
+    };
+    let pack_overrides = match shared.filter(|shared| shared.share.modpack.is_some()) {
+        Some(shared) => save_pack_overrides(state, cluster_id, bundle_name, &shared.share).await?,
+        None => Vec::new(),
+    };
+
     let install = || {
         modpacks::install_modpack(
             &import.prepared.archive_path,
@@ -271,6 +286,14 @@ pub async fn import_modpack_into_cluster(
     let mut report = match install().await {
         Ok(report) => report,
         Err(err) => {
+            for (bundle, package_id, _) in &pack_overrides {
+                if let Err(err) =
+                    bundle_dao::remove_override(&state.services.db, cluster_id, bundle, package_id)
+                        .await
+                {
+                    tracing::warn!(package_id, error = %err, "could not undo a carried pack choice");
+                }
+            }
             for hash in &restored {
                 if let Err(err) =
                     PackageStore::set_artifact_enabled_to(cluster_id, hash, false, &content).await
@@ -314,6 +337,26 @@ pub async fn import_modpack_into_cluster(
         record_install(&mut entry, &report, &stuck);
     }
 
+    if let Some(shared) = shared {
+        if shared.share.modpack.is_some() {
+            let own = modpacks::add_shared_content(
+                &shared.archive_path,
+                &shared.manifest,
+                &shared.share,
+                cluster_id,
+                progress,
+                &content,
+            )
+            .await?;
+            report.installed += own.installed;
+            report.failed.extend(own.failed);
+            report.blocked.extend(own.blocked);
+        }
+        report.failed.extend(
+            apply_shared_choices(state, cluster_id, &shared.share, &linked_before, progress).await,
+        );
+    }
+
     if let LoaderPlan::Raise { to, .. } = &import.loader {
         let current = state.clusters.get(cluster_id).await?;
         let raises = current
@@ -351,6 +394,93 @@ pub async fn import_modpack_into_cluster(
 
     let cluster = state.clusters.get(cluster_id).await?;
     Ok(ModpackCluster { cluster, report })
+}
+
+fn add_share_downloads(prepared: &mut PreparedModpack) {
+    let Some(shared) = prepared
+        .share
+        .as_ref()
+        .filter(|shared| shared.share.modpack.is_none())
+    else {
+        return;
+    };
+    let files = &mut prepared.manifest.contents.files;
+    let mut paths: HashSet<String> = files.iter().map(|file| file.path.to_lowercase()).collect();
+    for file in modpacks::share_download_files(&shared.share) {
+        if paths.insert(file.path.to_lowercase()) {
+            files.push(file);
+        }
+    }
+}
+
+async fn save_pack_overrides(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    bundle_name: &str,
+    share: &modpacks::ClusterShare,
+) -> LauncherResult<Vec<(String, String, OverrideType)>> {
+    let db = &state.services.db;
+    let decided: HashSet<String> = bundle_dao::list_overrides(db, cluster_id)
+        .await?
+        .into_iter()
+        .filter(|row| row.bundle_name == bundle_name)
+        .map(|row| row.package_id)
+        .collect();
+    let overrides: Vec<(String, String, OverrideType)> = share
+        .overrides
+        .iter()
+        .filter(|o| o.bundle == modpacks::MODPACK_BUNDLE_NAME && !decided.contains(&o.package_id))
+        .filter_map(|o| {
+            Some((
+                bundle_name.to_string(),
+                o.package_id.clone(),
+                o.override_type()?,
+            ))
+        })
+        .collect();
+    if !overrides.is_empty() {
+        bundle_dao::save_overrides(db, cluster_id, &overrides).await?;
+    }
+    Ok(overrides)
+}
+
+async fn apply_shared_choices(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    share: &modpacks::ClusterShare,
+    linked_before: &HashSet<String>,
+    progress: Option<&GroupedProgressSession>,
+) -> Vec<String> {
+    let content = state.services.content();
+    let missing = match modpacks::apply_shared_choices(
+        cluster_id,
+        share,
+        linked_before,
+        state.bundles.as_ref(),
+        &content,
+    )
+    .await
+    {
+        Ok(missing) => missing,
+        Err(err) => {
+            tracing::warn!(cluster_id, error = %err, "could not carry over what the share switched off");
+            return vec!["its mod choices".to_string()];
+        }
+    };
+    if missing
+        && let Err(err) = oneclient_content::bundles::install_cluster_bundles(
+            cluster_id,
+            state.bundles.as_ref(),
+            progress,
+            &content,
+            None,
+        )
+        .await
+    {
+        tracing::warn!(cluster_id, error = %err, "could not install the bundle mods the share switched on");
+        return vec!["its bundle mods".to_string()];
+    }
+    Vec::new()
 }
 
 fn record_install(entry: &mut ImportedModpack, report: &ModpackInstallReport, stuck: &[String]) {

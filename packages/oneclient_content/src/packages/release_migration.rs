@@ -12,7 +12,7 @@ use oneclient_db::dao::release_migration_waitlist as waitlist_dao;
 use oneclient_db::models::{ClusterRow, ReleaseMigrationWaitlistRow, SeenStatus};
 use oneclient_events::GroupedProgressChild;
 
-use crate::bundles::{BundlesManager, enabled_bundle_projects};
+use crate::bundles::{BundlesManager, bundle_overrides_to_inherit, enabled_bundle_projects};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::dependencies::{
@@ -20,9 +20,10 @@ use crate::packages::dependencies::{
 };
 use crate::packages::store::PackageStore;
 use crate::packages::types::{
-    DependencyKind, InstalledPackage, ProjectDetail, VersionDependency, VersionDetail,
+    DependencyKind, InstalledPackage, LinkedArtifactInfo, ProjectDetail, VersionDependency,
+    VersionDetail, VersionFile,
 };
-use crate::packages::updates::{Candidate, browser_installed_any};
+use crate::packages::updates::{Candidate, browser_installed_any, bundle_owned};
 
 pub const MIGRATED_CONTENT_TYPES: [ContentType; 3] = [
     ContentType::Mod,
@@ -108,6 +109,7 @@ pub struct ReleaseMigrationPlan {
     pub dependencies: Vec<ReleaseMigrationDependency>,
     pub unavailable: Vec<ReleaseMigrationSkip>,
     pub unreachable: bool,
+    pub bundle_choices: usize,
 }
 
 impl ReleaseMigrationPlan {
@@ -128,7 +130,12 @@ fn version_label(version: &VersionDetail) -> String {
     }
 }
 
-async fn migratable_candidates(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<Vec<Candidate>> {
+struct SourceContent {
+    browser: Vec<Candidate>,
+    local: Vec<LinkedArtifactInfo>,
+}
+
+async fn source_content(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<SourceContent> {
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
     let bundle_projects: HashSet<String> = tracked
@@ -137,12 +144,112 @@ async fn migratable_candidates(cluster_id: i64, ctx: &ContentCtx) -> ContentResu
         .collect();
     let bundle_hashes: HashSet<String> = tracked.into_iter().map(|row| row.hash).collect();
 
-    Ok(
-        browser_installed_any(&linked, &bundle_hashes, &bundle_projects)
-            .into_iter()
-            .filter(|candidate| MIGRATED_CONTENT_TYPES.contains(&candidate.content_type))
-            .collect(),
-    )
+    let browser: Vec<Candidate> = browser_installed_any(&linked, &bundle_hashes, &bundle_projects)
+        .into_iter()
+        .filter(|candidate| MIGRATED_CONTENT_TYPES.contains(&candidate.content_type))
+        .collect();
+    let local = linked
+        .into_iter()
+        .filter(|info| {
+            MIGRATED_CONTENT_TYPES.contains(&info.content_type)
+                && !bundle_owned(info, &bundle_hashes, &bundle_projects)
+                && !browser.iter().any(|candidate| candidate.hash == info.hash)
+        })
+        .collect();
+    Ok(SourceContent { browser, local })
+}
+
+async fn migratable_candidates(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<Vec<Candidate>> {
+    Ok(source_content(cluster_id, ctx).await?.browser)
+}
+
+fn clean_file_name(name: &str) -> &str {
+    name.strip_suffix(".disabled").unwrap_or(name)
+}
+
+async fn target_files(
+    target_cluster_id: i64,
+    ctx: &ContentCtx,
+) -> ContentResult<(HashSet<String>, HashSet<String>)> {
+    let mut hashes = HashSet::new();
+    let mut names = HashSet::new();
+    for info in PackageStore::list_linked_artifacts(target_cluster_id, ctx).await? {
+        names.insert(clean_file_name(&info.cluster_file_name).to_lowercase());
+        hashes.insert(info.hash);
+    }
+    Ok((hashes, names))
+}
+
+fn local_missing_from<'a>(
+    local: &'a [LinkedArtifactInfo],
+    (hashes, names): &(HashSet<String>, HashSet<String>),
+) -> impl Iterator<Item = &'a LinkedArtifactInfo> {
+    let mut taken = names.clone();
+    local.iter().filter(move |info| {
+        !hashes.contains(&info.hash)
+            && taken.insert(clean_file_name(&info.cluster_file_name).to_lowercase())
+    })
+}
+
+fn local_package(
+    info: &LinkedArtifactInfo,
+    source: &ClusterRow,
+    target: &ClusterRow,
+) -> ReleaseMigrationPackage {
+    let same_game = source.mc_version == target.mc_version
+        && GameLoader::from_repr(target.mc_loader as u8).is_some_and(|to| {
+            GameLoader::from_repr(source.mc_loader as u8)
+                .is_some_and(|from| to.compatible_with(from))
+        });
+    let file_name = clean_file_name(&info.cluster_file_name).to_string();
+    let size = info.size_bytes.unwrap_or(0);
+    let version_number = info.display_version.clone().unwrap_or_default();
+    let version = VersionDetail {
+        version_id: info.hash.clone(),
+        project_id: info.hash.clone(),
+        name: file_name.clone(),
+        version_number,
+        changelog: None,
+        game_versions: Vec::new(),
+        loaders: Vec::new(),
+        published: Utc::now(),
+        downloads: 0,
+        files: vec![VersionFile {
+            sha1: info.hash.clone(),
+            url: String::new(),
+            file_name: file_name.clone(),
+            primary: true,
+            size,
+            fingerprint: None,
+        }],
+        dependencies: Vec::new(),
+    };
+    ReleaseMigrationPackage {
+        source_hash: info.hash.clone(),
+        enabled: info.enabled && (same_game || info.content_type != ContentType::Mod),
+        provider: ProviderId::Local,
+        project_id: info.hash.clone(),
+        content_type: info.content_type,
+        display_name: info.display_name.clone().unwrap_or(file_name),
+        version_name: version_label(&version),
+        version,
+        size,
+    }
+}
+
+#[tracing::instrument(level = "debug", skip(ctx))]
+pub async fn has_content_to_carry(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<bool> {
+    let content = source_content(cluster_id, ctx).await?;
+    if !content.browser.is_empty() || !content.local.is_empty() {
+        return Ok(true);
+    }
+    Ok(bundle_dao::list_overrides(&ctx.db, cluster_id)
+        .await?
+        .iter()
+        .any(|row| {
+            row.bundle_name != crate::modpacks::MODPACK_BUNDLE_NAME
+                && !crate::modpacks::is_imported_bundle(&row.bundle_name)
+        }))
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
@@ -221,14 +328,28 @@ pub async fn has_packages_to_migrate(
     bundles: &BundlesManager,
     ctx: &ContentCtx,
 ) -> ContentResult<bool> {
-    let candidates = migratable_candidates(source_cluster_id, ctx).await?;
-    if candidates.is_empty() {
-        return Ok(false);
+    let content = source_content(source_cluster_id, ctx).await?;
+    if !content.browser.is_empty() {
+        let present = target_projects(target_cluster_id, bundles, ctx).await?;
+        if content
+            .browser
+            .iter()
+            .any(|candidate| !present.contains(&candidate.project_id))
+        {
+            return Ok(true);
+        }
     }
-    let present = target_projects(target_cluster_id, bundles, ctx).await?;
-    Ok(candidates
-        .iter()
-        .any(|candidate| !present.contains(&candidate.project_id)))
+    if !content.local.is_empty() {
+        let files = target_files(target_cluster_id, ctx).await?;
+        if local_missing_from(&content.local, &files).next().is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(
+        !bundle_overrides_to_inherit(source_cluster_id, target_cluster_id, ctx)
+            .await?
+            .is_empty(),
+    )
 }
 
 async fn target_projects(
@@ -434,11 +555,13 @@ async fn plan_release_migration_cached(
     bundles: &BundlesManager,
     ctx: &ContentCtx,
 ) -> ContentResult<ReleaseMigrationPlan> {
+    let source = PackageStore::get_cluster(source_cluster_id, ctx).await?;
     let target = PackageStore::get_cluster(target_cluster_id, ctx).await?;
     let present = target_projects(target_cluster_id, bundles, ctx).await?;
 
-    let candidates: Vec<Candidate> = migratable_candidates(source_cluster_id, ctx)
-        .await?
+    let content = source_content(source_cluster_id, ctx).await?;
+    let candidates: Vec<Candidate> = content
+        .browser
         .into_iter()
         .filter(|candidate| !present.contains(&candidate.project_id))
         .collect();
@@ -452,7 +575,17 @@ async fn plan_release_migration_cached(
         dependencies: evaluation.dependencies,
         unavailable: evaluation.unavailable,
         unreachable: evaluation.unreachable,
+        bundle_choices: bundle_overrides_to_inherit(source_cluster_id, target_cluster_id, ctx)
+            .await?
+            .len(),
     };
+    if !content.local.is_empty() {
+        let files = target_files(target_cluster_id, ctx).await?;
+        plan.packages.extend(
+            local_missing_from(&content.local, &files)
+                .map(|info| local_package(info, &source, &target)),
+        );
+    }
 
     plan.packages
         .sort_by_key(|package| package.display_name.to_lowercase());
@@ -559,12 +692,21 @@ pub async fn revalidate_release_migration(
     packages: Vec<ReleaseMigrationPackage>,
     bundles: &BundlesManager,
     ctx: &ContentCtx,
-) -> ContentResult<(Vec<ReleaseMigrationPackage>, Vec<ReleaseMigrationDependency>)> {
+) -> ContentResult<(
+    Vec<ReleaseMigrationPackage>,
+    Vec<ReleaseMigrationDependency>,
+)> {
     let target = PackageStore::get_cluster(cluster_id, ctx).await?;
     let present = target_projects(cluster_id, bundles, ctx).await?;
     let evaluation = resolve_migration_packages(
-        packages, &target, &present, &DependencyCache::new(), ctx, Evaluation::default(),
-    ).await;
+        packages,
+        &target,
+        &present,
+        &DependencyCache::new(),
+        ctx,
+        Evaluation::default(),
+    )
+    .await;
 
     if evaluation.unreachable || !evaluation.unavailable.is_empty() {
         return Err(crate::error::ContentError::InvalidData {
@@ -950,6 +1092,10 @@ pub async fn apply_release_migration_package(
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
+    if package.provider == ProviderId::Local {
+        return apply_local_package(target_cluster_id, package, ctx).await;
+    }
+
     let project = ctx
         .providers
         .get(package.provider)?
@@ -977,6 +1123,33 @@ pub async fn apply_release_migration_package(
     }
 
     Ok(installed.hash)
+}
+
+async fn apply_local_package(
+    target_cluster_id: i64,
+    package: &ReleaseMigrationPackage,
+    ctx: &ContentCtx,
+) -> ContentResult<String> {
+    let file_name = package
+        .version
+        .primary_file()
+        .map(|file| file.file_name.as_str());
+    PackageStore::link_by_hash(&package.source_hash, target_cluster_id, file_name, ctx).await?;
+    artifact_dao::set_seen_status(
+        &ctx.db,
+        target_cluster_id,
+        &package.source_hash,
+        SeenStatus::New,
+    )
+    .await?;
+    PackageStore::set_artifact_enabled_to(
+        target_cluster_id,
+        &package.source_hash,
+        package.enabled,
+        ctx,
+    )
+    .await?;
+    Ok(package.source_hash.clone())
 }
 
 #[cfg(test)]

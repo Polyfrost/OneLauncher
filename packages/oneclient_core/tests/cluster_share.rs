@@ -1,11 +1,13 @@
 #![recursion_limit = "256"]
 mod common;
 
-use oneclient_common::domain::{ContentType, GameLoader};
+use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
+use oneclient_content::modpacks;
 use oneclient_content::packages::PackageStore;
 use oneclient_core::clusters::{
-    ClusterKind, CreateClusterOptions, ExportMode, ModpackSource, create_modpack_instance,
-    export_cluster, install_modpack_instance, prepare_modpack,
+    ClusterKind, CreateClusterOptions, ExistingPack, ExportMode, ModpackSource,
+    create_modpack_instance, export_cluster, import_modpack_into_cluster, install_modpack_instance,
+    prepare_modpack, prepare_modpack_import,
 };
 
 fn jar(tag: &str) -> Vec<u8> {
@@ -124,6 +126,222 @@ async fn an_exported_instance_imports_with_its_content_and_details() {
 }
 
 #[tokio::test]
+async fn an_export_added_to_another_instance_keeps_its_switched_off_mods() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+
+    let instance = |name: &str| {
+        let mut options = CreateClusterOptions::new(name, "1.21.1", GameLoader::Fabric)
+            .kind(ClusterKind::Modded)
+            .user_created(true);
+        options.mc_loader_version = Some("0.16.5".into());
+        options
+    };
+    let source = state
+        .clusters
+        .create(&global, instance("Source"))
+        .await
+        .unwrap();
+    let target = state
+        .clusters
+        .create(&global, instance("Target"))
+        .await
+        .unwrap();
+
+    let scratch = polyio::testing::ScratchDir::new("cluster-share-added");
+    let on = scratch.path().join("kept-on.jar");
+    let off = scratch.path().join("switched-off.jar");
+    std::fs::write(&on, jar("added-on")).unwrap();
+    std::fs::write(&off, jar("added-off")).unwrap();
+    let imported = PackageStore::import_local_files(
+        &[(on, ContentType::Mod), (off, ContentType::Mod)],
+        source.id,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let off_hash = imported
+        .imported
+        .iter()
+        .find(|row| row.file_name == "switched-off.jar")
+        .unwrap()
+        .hash
+        .clone();
+    PackageStore::set_artifact_enabled_to(source.id, &off_hash, false, &ctx)
+        .await
+        .unwrap();
+
+    let dest = scratch.path().join("Source.mrpack");
+    export_cluster(&state, source.id, &dest, ExportMode::OneClient, None)
+        .await
+        .unwrap();
+
+    let import = prepare_modpack_import(&state, target.id, &ModpackSource::File(dest), None)
+        .await
+        .unwrap();
+    let added = import_modpack_into_cluster(
+        &state,
+        &import,
+        &std::collections::HashSet::new(),
+        ExistingPack::Replace,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(added.report.failed.is_empty(), "{:?}", added.report.failed);
+
+    let mut links: Vec<(String, bool)> = PackageStore::list_linked_artifacts(target.id, &ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|link| (link.cluster_file_name, link.enabled))
+        .collect();
+    links.sort();
+    assert_eq!(
+        links,
+        vec![
+            ("kept-on.jar".to_string(), true),
+            ("switched-off.jar".to_string(), false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_export_of_a_modpack_instance_added_to_another_keeps_its_choices_and_added_mods() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+
+    let instance = |name: &str| {
+        let mut options = CreateClusterOptions::new(name, "1.21.1", GameLoader::Fabric)
+            .kind(ClusterKind::Modded)
+            .user_created(true);
+        options.mc_loader_version = Some("0.16.5".into());
+        options
+    };
+    let source = state
+        .clusters
+        .create(&global, instance("Source"))
+        .await
+        .unwrap();
+    let target = state
+        .clusters
+        .create(&global, instance("Target"))
+        .await
+        .unwrap();
+
+    let scratch = polyio::testing::ScratchDir::new("cluster-share-modpack-added");
+    let on = scratch.path().join("kept-on.jar");
+    let off = scratch.path().join("switched-off.jar");
+    std::fs::write(&on, jar("own-on")).unwrap();
+    std::fs::write(&off, jar("own-off")).unwrap();
+    let imported = PackageStore::import_local_files(
+        &[(on, ContentType::Mod), (off, ContentType::Mod)],
+        source.id,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let off_hash = imported
+        .imported
+        .iter()
+        .find(|row| row.file_name == "switched-off.jar")
+        .unwrap()
+        .hash
+        .clone();
+    PackageStore::set_artifact_enabled_to(source.id, &off_hash, false, &ctx)
+        .await
+        .unwrap();
+    let dest = scratch.path().join("Source.mrpack");
+    export_cluster(&state, source.id, &dest, ExportMode::OneClient, None)
+        .await
+        .unwrap();
+
+    let base = scratch.path().join("base.mrpack");
+    let index = serde_json::json!({
+        "formatVersion": 1,
+        "game": "minecraft",
+        "versionId": "1",
+        "name": "Base",
+        "files": [],
+        "dependencies": {"minecraft": "1.21.1", "fabric-loader": "0.16.5"}
+    });
+    common::write_archive::<String>(
+        &base,
+        vec![
+            (
+                "modrinth.index.json".into(),
+                serde_json::to_vec(&index).unwrap(),
+            ),
+            ("overrides/mods/pack-on.jar".into(), jar("pack-on")),
+            ("overrides/mods/pack-off.jar".into(), jar("pack-off")),
+        ],
+    )
+    .await;
+    let pack_off = polyio::normalize_hash(&polyio::sha1_bytes(&jar("pack-off")));
+
+    let mut import = prepare_modpack_import(&state, target.id, &ModpackSource::File(dest), None)
+        .await
+        .unwrap();
+    import.prepared.manifest = modpacks::read_modpack(&base, &ctx).await.unwrap();
+    import.prepared.archive_path = base;
+    let shared = import.prepared.share.as_mut().unwrap();
+    shared.share.modpack = Some(modpacks::SharedModpack {
+        provider: ProviderId::Modrinth,
+        project_id: "base".into(),
+        version_id: "1".into(),
+    });
+    shared.share.overrides = vec![modpacks::SharedOverride {
+        bundle: modpacks::MODPACK_BUNDLE_NAME.into(),
+        package_id: pack_off.clone(),
+        state: "disabled".into(),
+    }];
+
+    let added = import_modpack_into_cluster(
+        &state,
+        &import,
+        &std::collections::HashSet::new(),
+        ExistingPack::Replace,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(added.report.failed.is_empty(), "{:?}", added.report.failed);
+
+    let mut links: Vec<(String, bool)> = PackageStore::list_linked_artifacts(target.id, &ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|link| (link.cluster_file_name, link.enabled))
+        .collect();
+    links.sort();
+    assert_eq!(
+        links,
+        vec![
+            ("kept-on.jar".to_string(), true),
+            ("pack-on.jar".to_string(), true),
+            ("switched-off.jar".to_string(), false),
+        ]
+    );
+    let overrides: Vec<(String, String, String)> =
+        oneclient_db::dao::cluster_bundle::list_overrides(&state.services.db, target.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.bundle_name, row.package_id, row.override_type))
+            .collect();
+    assert_eq!(
+        overrides,
+        [(
+            import.target_bundle_name(ExistingPack::Replace).to_string(),
+            pack_off,
+            "disabled".to_string()
+        )]
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires network"]
 async fn a_cached_modrinth_mod_is_exported_as_a_link() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
@@ -204,7 +422,8 @@ async fn a_cached_jar_that_changed_on_disk_stays_out_of_the_modrinth_index() {
     let source = state.clusters.create(&global, options).await.unwrap();
 
     let claimed = polyio::sha1_bytes(&jar("original"));
-    common::link_modrinth_cached_jar(&state, source.id, "ChangedVer", &jar("changed"), &claimed).await;
+    common::link_modrinth_cached_jar(&state, source.id, "ChangedVer", &jar("changed"), &claimed)
+        .await;
 
     let scratch = polyio::testing::ScratchDir::new("cluster-share-changed");
     let dest = scratch.path().join("Changed.mrpack");

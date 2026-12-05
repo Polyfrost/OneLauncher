@@ -13,8 +13,8 @@ use oneclient_content::packages::{
 };
 use oneclient_core::ReleaseTarget;
 use oneclient_core::clusters::{
-    Cluster, OfferLookup, ReleaseMigrationOffer, copy_configs, manual_migration_partners,
-    record_new_versions, release_migration_offer,
+    Cluster, OfferLookup, ReleaseMigrationOffer, carry_bundle_choices, copy_configs,
+    manual_migration_partners, record_new_versions, release_migration_offer,
 };
 use oneclient_events::Level;
 
@@ -46,7 +46,7 @@ enum SourcePlan {
 fn classify(plan: Result<ReleaseMigrationPlan, oneclient_content::ContentError>) -> SourcePlan {
     match plan {
         Ok(plan) if plan.unreachable => SourcePlan::Unreachable,
-        Ok(plan) if plan.packages.is_empty() => SourcePlan::Nothing,
+        Ok(plan) if plan.packages.is_empty() && plan.bundle_choices == 0 => SourcePlan::Nothing,
         Ok(plan) => SourcePlan::Offer(plan),
         Err(err) => {
             tracing::warn!(error = %err, "release migration plan failed");
@@ -228,6 +228,7 @@ fn fake_plan(source_cluster_id: i64, target_cluster_id: i64) -> ReleaseMigration
         ],
         packages,
         unreachable: false,
+        bundle_choices: 0,
     }
 }
 
@@ -752,20 +753,16 @@ impl Actions {
         }
 
         let (source_id, target_id) = (source.id, target.id);
-        spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
-            if let Err(err) = oneclient_content::bundles::inherit_bundle_choices(
-                source_id,
-                target_id,
-                &state.services.content(),
-            )
-            .await
-            {
-                tracing::warn!(error = %err, "could not carry the bundle choices over to the target");
-            }
-        });
-
         if packages.is_empty() {
+            let write = super::ClusterWrite::take(target_id);
+            spawn_global(async move {
+                let _write = write;
+                let Ok(state) = launcher::state() else { return };
+                if let Err(err) = carry_bundle_choices(&state, source_id, target_id).await {
+                    tracing::warn!(error = %err, "could not carry the bundle choices over to the target");
+                }
+                super::super::invalidate_cluster_queries().await;
+            });
             return;
         }
 
@@ -795,6 +792,9 @@ impl Actions {
         spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
+            if let Err(err) = carry_bundle_choices(&state, source_id, target_id).await {
+                tracing::warn!(error = %err, "could not carry the bundle choices over to the target");
+            }
             let content = state.services.content();
             let source = copy_configs_too.then_some(source);
             let total = packages.len() + dependencies.len();

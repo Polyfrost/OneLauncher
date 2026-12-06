@@ -334,7 +334,7 @@ async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<Relocati
 pub async fn leftovers(state: &LauncherState) -> Option<Leftovers> {
     let path = state.settings.read().previous_data_dir.clone()?;
 
-    if current_dir().is_ok_and(|current| current == path) {
+    if current_dir().is_ok_and(|current| same_folder(&current, &path)) {
         return None;
     }
 
@@ -360,7 +360,7 @@ pub async fn discard_leftovers(state: &LauncherState) -> Result<u64, String> {
     };
 
     let current = current_dir()?;
-    if old == current {
+    if same_folder(&old, &current) {
         return Err("That is the folder you are using now.".to_string());
     }
 

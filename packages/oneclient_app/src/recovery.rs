@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use freya::prelude::spawn_global;
 
@@ -77,4 +77,34 @@ fn set_error(actions: &Actions, message: String) {
         .write_channel(crate::state::AppChannel::Launcher);
     guard.launcher.error = Some(message);
     guard.launcher.snapshots = snapshots().len();
+}
+
+pub fn data_dir_unavailable(dir: &Path, adopted: bool) -> bool {
+    !dir.is_dir() || (adopted && !oneclient_core::settings::data_dir::holds_game_data(dir))
+}
+
+pub fn wait_for_data_dir(dir: &Path, adopted: bool) -> bool {
+    let settings = oneclient_common::paths::settings_file()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+
+    while data_dir_unavailable(dir, adopted) {
+        let message = tf(
+            "oneclient.recovery.data_dir_missing.body",
+            &[&dir.display(), &settings],
+        );
+        eprintln!("{message}");
+
+        let answer = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(t("oneclient.recovery.data_dir_missing.title"))
+            .set_description(message)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            return false;
+        }
+    }
+
+    true
 }

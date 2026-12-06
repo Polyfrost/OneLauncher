@@ -224,6 +224,9 @@ fn main() {
     if let Some(dir) = settings.data_dir.clone()
         && abandoned_move.is_none()
     {
+        if !oneclient_app::recovery::wait_for_data_dir(&dir, settings.data_dir_adopted) {
+            return;
+        }
         oneclient_common::paths::set_data_dir(dir);
     }
 

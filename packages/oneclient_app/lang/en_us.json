@@ -2186,6 +2186,8 @@
   "oneclient.onboarding.terms.updated.title": "Terms & Privacy updated",
   "oneclient.onboarding.welcome.subtitle": "Let's get you set up. It only takes a minute.",
   "oneclient.onboarding.welcome.title": "Welcome to OneClient",
+  "oneclient.recovery.data_dir_missing.body": "OneClient keeps its game data in %s, but that folder or its database is not there right now. If it is on another drive or partition, connect or mount it, then choose Yes to try again.\n\nChoose No to quit. To use the default folder instead, remove \"data_dir\" from %s.",
+  "oneclient.recovery.data_dir_missing.title": "Game data folder not found",
   "oneclient.recovery.no_snapshots": "There are no snapshots to restore.",
   "oneclient.recovery.reset_failed": "Couldn't reset the database: %s",
   "oneclient.recovery.restore_failed": "Couldn't restore the snapshot: %s",

@@ -24,6 +24,7 @@ use crate::view::app::settings::settings_row;
 
 const MODAL_WIDTH: f32 = 620.;
 const MODAL_MAX_HEIGHT_PCT: f32 = 86.;
+const MODAL_MAX_HEIGHT_PX: f32 = 740.;
 
 type ActiveRunEntry = (watch::Receiver<DiagnosticsProgress>, watch::Sender<bool>);
 
@@ -344,20 +345,22 @@ impl Component for DiagnosticsModal {
         let header = rect()
             .horizontal()
             .width(Size::fill())
+            .content(Content::Flex)
             .cross_align(Alignment::Center)
             .spacing(10.)
             .child(
                 Icon::new(IconType::LineChartUp01)
                     .size(20.)
-                    .color(colors::brand()),
+                    .color(colors::fg_primary()),
             )
             .child(
-                label()
-                    .width(Size::flex(1.0))
-                    .text("Performance Diagnostics")
-                    .font_size(text_size(18.))
-                    .font_weight(FontWeight::BOLD)
-                    .color(colors::fg_strong()),
+                rect().vertical().width(Size::flex(1.0)).child(
+                    label()
+                        .text("Performance Diagnostics")
+                        .font_size(text_size(18.))
+                        .font_weight(FontWeight::BOLD)
+                        .color(colors::fg_strong()),
+                ),
             )
             .child(
                 Button::new()
@@ -376,7 +379,11 @@ impl Component for DiagnosticsModal {
                             open.set(false);
                         }
                     })
-                    .child(Icon::new(IconType::XClose).size(16.)),
+                    .child(
+                        Icon::new(IconType::XClose)
+                            .size(16.)
+                            .color(colors::fg_secondary()),
+                    ),
             );
 
         OverlayPopup::new()
@@ -390,12 +397,14 @@ impl Component for DiagnosticsModal {
                         popup_surface(intro)
                             .width(Size::px(MODAL_WIDTH))
                             .max_width(Size::window_percent(92.))
-                            .max_height(Size::window_percent(MODAL_MAX_HEIGHT_PCT))
+                            .content(Content::Flex)
+                            .height(Size::window_percent(MODAL_MAX_HEIGHT_PCT))
+                            .max_height(Size::px(MODAL_MAX_HEIGHT_PX))
                             .overflow(Overflow::Clip)
                             .child(
                                 rect()
                                     .width(Size::fill())
-                                    .padding(Gaps::new(18., 20., 14., 20.))
+                                    .padding(Gaps::new(14., 20., 12., 20.))
                                     .child(header),
                             )
                             .child(divider())
@@ -408,7 +417,7 @@ impl Component for DiagnosticsModal {
                                         rect()
                                             .vertical()
                                             .width(Size::fill())
-                                            .padding(Gaps::new(16., 20., 16., 20.))
+                                            .padding(Gaps::new(12., 20., 12., 20.))
                                             .child(body),
                                     ),
                             )
@@ -416,7 +425,7 @@ impl Component for DiagnosticsModal {
                             .child(
                                 rect()
                                     .width(Size::fill())
-                                    .padding(Gaps::new(14., 20., 16., 20.))
+                                    .padding(Gaps::new(12., 20., 14., 20.))
                                     .child(footer),
                             ),
                     ),
@@ -478,7 +487,7 @@ fn render_idle_view(
             rect()
                 .vertical()
                 .width(Size::fill())
-                .spacing(14.)
+                .spacing(10.)
                 .child(
                     card_box(None)
                         .child(section_title("Pre-Launch Environment Audit"))
@@ -625,16 +634,18 @@ fn render_running_view(
                     rect()
                         .horizontal()
                         .width(Size::fill())
+                        .content(Content::Flex)
                         .cross_align(Alignment::Center)
                         .spacing(10.)
                         .child(Spinner::new(18.))
                         .child(
-                            label()
-                                .width(Size::flex(1.0))
-                                .text(pass_badge)
-                                .font_size(text_size(14.))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .color(colors::fg_strong()),
+                            rect().vertical().width(Size::flex(1.0)).child(
+                                label()
+                                    .text(pass_badge)
+                                    .font_size(text_size(14.))
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .color(colors::fg_strong()),
+                            ),
                         )
                         .child(
                             label()
@@ -675,13 +686,16 @@ fn render_running_view(
     let footer = rect()
         .horizontal()
         .width(Size::fill())
-        .main_align(Alignment::SpaceBetween)
+        .content(Content::Flex)
         .cross_align(Alignment::Center)
+        .spacing(10.)
         .child(
-            label()
-                .text("Original mods & saves will be restored automatically.")
-                .font_size(text_size(11.))
-                .color(colors::fg_secondary()),
+            rect().vertical().width(Size::flex(1.0)).child(
+                label()
+                    .text("Original mods & saves will be restored automatically.")
+                    .font_size(text_size(11.))
+                    .color(colors::fg_secondary()),
+            ),
         )
         .child(
             Button::new()
@@ -892,6 +906,7 @@ fn pass_row(entry: &PassProgressEntry) -> Element {
     rect()
         .horizontal()
         .width(Size::fill())
+        .content(Content::Flex)
         .cross_align(Alignment::Center)
         .spacing(10.)
         .padding(Gaps::new_symmetric(10., 12.))
@@ -946,8 +961,8 @@ fn card_box(border_override: Option<Color>) -> Rect {
     rect()
         .vertical()
         .width(Size::fill())
-        .padding(Gaps::new_all(14.))
-        .spacing(8.)
+        .padding(Gaps::new_all(12.))
+        .spacing(6.)
         .corner_radius(rounded(12.))
         .background(colors::component_bg())
         .border(border_all_color(
@@ -981,6 +996,7 @@ fn kv_line(key: &str, value: String) -> Element {
     rect()
         .horizontal()
         .width(Size::fill())
+        .content(Content::Flex)
         .spacing(6.)
         .child(
             label()
@@ -990,11 +1006,12 @@ fn kv_line(key: &str, value: String) -> Element {
                 .color(colors::fg_secondary()),
         )
         .child(
-            label()
-                .width(Size::flex(1.0))
-                .text(value)
-                .font_size(text_size(12.))
-                .color(colors::fg_primary()),
+            rect().vertical().width(Size::flex(1.0)).child(
+                label()
+                    .text(value)
+                    .font_size(text_size(12.))
+                    .color(colors::fg_primary()),
+            ),
         )
         .into_element()
 }

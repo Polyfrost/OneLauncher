@@ -2416,7 +2416,7 @@
   "oneclient.settings.storage.legacy.natives.other": "%s across %s native folders with files no cluster needs",
   "oneclient.settings.storage.legacy.summary": "%s. %s",
   "oneclient.settings.storage.legacy.tail_content": "Already ignored when you play; this just reclaims the space.",
-  "oneclient.settings.storage.legacy.tail_natives": "Natives a cluster still uses are unpacked again on its next launch.",
+  "oneclient.settings.storage.legacy.tail_natives": "Nothing a cluster still needs is touched; anything else is fetched again on demand.",
   "oneclient.settings.storage.legacy.title": "Leftover cluster content",
   "oneclient.settings.storage.measuring": "Measuring disk usage…",
   "oneclient.settings.storage.nothing_to_free": "Nothing to free up",

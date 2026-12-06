@@ -207,7 +207,12 @@ async fn natives_in_use(state: &LauncherState) -> Option<NativesInUse> {
     Some(in_use)
 }
 
-async fn removable_natives_dirs(state: &LauncherState) -> Vec<PathBuf> {
+enum NativesLeftover {
+    Unused(PathBuf),
+    Foreign(PathBuf, Vec<(PathBuf, u64)>),
+}
+
+async fn natives_leftovers(state: &LauncherState) -> Vec<NativesLeftover> {
     if !state.games.active_ids().is_empty() {
         return Vec::new();
     }
@@ -219,9 +224,9 @@ async fn removable_natives_dirs(state: &LauncherState) -> Vec<PathBuf> {
         return Vec::new();
     };
 
-    let mut removable = Vec::new();
+    let mut leftovers = Vec::new();
     let Ok(mut entries) = polyio::read_dir(&root).await else {
-        return removable;
+        return leftovers;
     };
 
     while let Ok(Some(entry)) = entries.next_entry().await {
@@ -235,12 +240,17 @@ async fn removable_natives_dirs(state: &LauncherState) -> Vec<PathBuf> {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !in_use.keeps(name) || holds_foreign_files(&path).await {
-            removable.push(path);
+        if !in_use.keeps(name) {
+            leftovers.push(NativesLeftover::Unused(path));
+            continue;
+        }
+        let foreign = foreign_files(&path).await;
+        if !foreign.is_empty() {
+            leftovers.push(NativesLeftover::Foreign(path, foreign));
         }
     }
 
-    removable
+    leftovers
 }
 
 fn is_natives_runtime_file(name: &str) -> bool {
@@ -256,7 +266,8 @@ fn is_natives_runtime_file(name: &str) -> bool {
         || lower.contains(".so.")
 }
 
-async fn holds_foreign_files(dir: &Path) -> bool {
+async fn foreign_files(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut foreign = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
@@ -276,21 +287,27 @@ async fn holds_foreign_files(dir: &Path) -> bool {
                     stack.push(entry.path());
                 }
             } else if !is_natives_runtime_file(&name) {
-                return true;
+                let size = if file_type.is_symlink() {
+                    0
+                } else {
+                    entry.metadata().await.map_or(0, |meta| meta.len())
+                };
+                foreign.push((entry.path(), size));
             }
         }
     }
 
-    false
+    foreign
 }
 
 async fn unused_natives(state: &LauncherState) -> ReclaimableEntry {
-    let dirs = removable_natives_dirs(state).await;
-
     let mut found = ReclaimableEntry::default();
-    for dir in &dirs {
+    for leftover in natives_leftovers(state).await {
         found.files += 1;
-        found.bytes += dir_size(dir).await;
+        found.bytes += match &leftover {
+            NativesLeftover::Unused(dir) => dir_size(dir).await,
+            NativesLeftover::Foreign(_, files) => files.iter().map(|(_, size)| size).sum(),
+        };
     }
     found
 }
@@ -459,26 +476,70 @@ pub async fn clean_unused_natives(state: &LauncherState) -> LauncherResult<usize
         return Ok(0);
     }
 
-    let dirs = removable_natives_dirs(state).await;
+    let Some(_launch_slot) = state.games.try_launch_slot() else {
+        tracing::info!("a game is launching; skipping natives cleanup");
+        return Ok(0);
+    };
+
     let mut removed = 0;
-    for dir in dirs {
-        let receipts = dir.join(NATIVES_RECEIPTS);
-        if polyio::try_exists(&receipts).await.unwrap_or(false)
-            && let Err(err) = polyio::remove_dir_all(&receipts).await
-        {
-            tracing::warn!(path = %receipts.display(), "could not remove natives receipts: {err}");
-            continue;
-        }
-        match polyio::remove_dir_all(&dir).await {
-            Ok(()) => {
-                tracing::info!(path = %dir.display(), "removed unused natives");
-                removed += 1;
+    for leftover in natives_leftovers(state).await {
+        match leftover {
+            NativesLeftover::Unused(dir) => {
+                if remove_unused_natives(&dir).await {
+                    removed += 1;
+                }
             }
-            Err(err) => tracing::warn!(path = %dir.display(), "could not remove natives: {err}"),
+            NativesLeftover::Foreign(dir, files) => {
+                if remove_foreign_files(&dir, files).await {
+                    removed += 1;
+                }
+            }
         }
     }
 
     Ok(removed)
+}
+
+async fn remove_unused_natives(dir: &Path) -> bool {
+    let receipts = dir.join(NATIVES_RECEIPTS);
+    if polyio::try_exists(&receipts).await.unwrap_or(false)
+        && let Err(err) = polyio::remove_dir_all(&receipts).await
+    {
+        tracing::warn!(path = %receipts.display(), "could not remove natives receipts: {err}");
+        return false;
+    }
+    match polyio::remove_dir_all(dir).await {
+        Ok(()) => {
+            tracing::info!(path = %dir.display(), "removed unused natives");
+            true
+        }
+        Err(err) => {
+            tracing::warn!(path = %dir.display(), "could not remove natives: {err}");
+            false
+        }
+    }
+}
+
+async fn remove_foreign_files(root: &Path, files: Vec<(PathBuf, u64)>) -> bool {
+    let mut any = false;
+    for (path, _) in files {
+        match polyio::remove_file(&path).await {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "removed foreign file from natives");
+                any = true;
+                let mut parent = path.parent();
+                while let Some(dir) = parent.filter(|dir| *dir != root)
+                    && polyio::remove_dir(dir).await.is_ok()
+                {
+                    parent = dir.parent();
+                }
+            }
+            Err(err) => {
+                tracing::warn!(path = %path.display(), "could not remove foreign natives file: {err}");
+            }
+        }
+    }
+    any
 }
 
 pub async fn clean_legacy_cluster_content(state: &LauncherState) -> LauncherResult<usize> {

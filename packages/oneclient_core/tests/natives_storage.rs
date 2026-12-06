@@ -8,7 +8,7 @@ fn write(path: &std::path::Path, bytes: usize) {
 }
 
 #[tokio::test]
-async fn leftovers_take_unused_and_foreign_natives_dirs() {
+async fn leftovers_take_unused_natives_dirs_and_foreign_files() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
 
@@ -49,7 +49,7 @@ async fn leftovers_take_unused_and_foreign_natives_dirs() {
         report.unused_natives.files, 3,
         "one unresolved cluster no longer blocks the sweep"
     );
-    assert_eq!(report.unused_natives.bytes, 100 + 140 + 2000 + 200);
+    assert_eq!(report.unused_natives.bytes, 100 + 2000 + 100);
 
     oneclient_core::storage::clean_cluster_leftovers(&state)
         .await
@@ -61,13 +61,20 @@ async fn leftovers_take_unused_and_foreign_natives_dirs() {
     );
     assert!(clean.join(".extracted").exists(), "its receipts are kept");
     assert!(
-        !foreign.exists(),
-        "a dir with foreign files is removed with its receipts"
+        foreign.join("lwjgl.dll").exists(),
+        "natives a cluster uses survive next to foreign files"
+    );
+    assert!(foreign.join(".extracted").join("org.lwjgl_lwjgl").exists());
+    assert!(!foreign.join("FeatherWebHelper.exe").exists());
+    assert!(
+        !foreign.join("locales").exists(),
+        "folders emptied of foreign files go too"
     );
     assert!(!unused.exists(), "a dir no cluster uses is removed");
     assert!(
         unresolved.exists(),
         "a cluster whose loader isn't resolved keeps its version's natives"
     );
-    assert!(!unresolved_foreign.exists());
+    assert!(unresolved_foreign.join("lwjgl.dll").exists());
+    assert!(!unresolved_foreign.join("notes.txt").exists());
 }

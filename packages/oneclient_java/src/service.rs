@@ -256,11 +256,6 @@ impl JavaService {
         );
         let fresh = self.reinstall(&runtime).await?;
 
-        if fresh.absolute_path != runtime.absolute_path
-            && let Err(err) = self.remove_runtime(absolute_path).await
-        {
-            tracing::warn!(path = %absolute_path, "could not remove the damaged Java runtime: {err}");
-        }
         if let Ok(mut repaired) = self.repaired.lock() {
             repaired.insert(absolute_path.to_string());
             repaired.insert(fresh.absolute_path.clone());

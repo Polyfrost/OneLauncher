@@ -847,9 +847,6 @@ impl CrashWatch {
             return;
         };
 
-        if watched.missing_library.is_none() {
-            watched.missing_library = missing_system_library(line);
-        }
         watched.note_crash_report(line);
         watched.buffer(line);
         watched.extend_excerpt(line);
@@ -857,6 +854,15 @@ impl CrashWatch {
         watched.capture_problems(line);
         watched.resolve_native_frame(line);
         watched.capture_diagnosis(line);
+    }
+
+    pub(crate) fn observe_uncensored(&self, line: &str) {
+        let Some(found) = missing_system_library(line) else {
+            return;
+        };
+        if let Ok(mut watched) = self.inner.lock() {
+            watched.missing_library.get_or_insert(found);
+        }
     }
 
     fn with<T>(&self, read: impl FnOnce(&Watched) -> T) -> Option<T> {
@@ -936,9 +942,9 @@ mod tests {
         );
 
         let watch = CrashWatch::new();
-        watch.observe("[main/INFO]: Loading Minecraft");
-        watch.observe(&nested);
-        watch.observe(&plain);
+        watch.observe_uncensored("[main/INFO]: Loading Minecraft");
+        watch.observe_uncensored(&nested);
+        watch.observe_uncensored(&plain);
         assert_eq!(
             watch.missing_system_library().map(|(library, _)| library),
             Some("extnet".to_string())

@@ -139,9 +139,11 @@ impl Component for ClusterShell {
         let bisecting = use_bisect(cluster_id).is_some();
         let mut question_hidden = use_state(|| false);
         let mut sharing = use_state(|| false);
+        let diagnostics_open = use_state(|| false);
         let open_game_output = use_state(|| false);
         use_hook(move || {
-            provide_root_context(crate::view::app::cluster::OpenGameOutput(open_game_output))
+            provide_root_context(crate::view::app::cluster::OpenGameOutput(open_game_output));
+            provide_root_context(crate::view::app::cluster::OpenDiagnostics(diagnostics_open));
         });
         use_side_effect_with_deps(&(cluster_id, show_game_log), move |_: &(i64, bool)| {
             question_hidden.set(false)
@@ -199,6 +201,7 @@ impl Component for ClusterShell {
                 game.is_running(cluster_id),
                 cluster.game_dir().ok(),
                 sharing,
+                diagnostics_open,
             )
             .into_element()
         });
@@ -255,6 +258,13 @@ impl Component for ClusterShell {
                 ExportInstanceModal::new(cluster_id, cluster.name.clone(), move |()| {
                     sharing.set(false)
                 })
+                .into_element()
+            }))
+            .maybe_child(cluster.as_ref().filter(|_| *diagnostics_open.read()).map(|_| {
+                crate::view::app::cluster::DiagnosticsModal {
+                    cluster_id,
+                    open: diagnostics_open,
+                }
                 .into_element()
             }))
     }
@@ -333,6 +343,7 @@ fn cluster_header(
     running: bool,
     folder: Option<std::path::PathBuf>,
     mut sharing: State<bool>,
+    mut diagnostics_open: State<bool>,
 ) -> impl IntoElement {
     let (launch_label, launch_enabled) = launch_state;
     let kill_dispatch = dispatch.clone();
@@ -374,6 +385,15 @@ fn cluster_header(
                         .width(Size::px(ACTION_HEIGHT))
                         .height(Size::px(ACTION_HEIGHT))
                 }))
+                .child(
+                    Button::new()
+                        .secondary()
+                        .height(Size::px(ACTION_HEIGHT))
+                        .tooltip("Run Performance Diagnostics")
+                        .on_press(move |_| diagnostics_open.set(true))
+                        .child(Icon::new(IconType::LineChartUp01).size(ACTION_ICON_SIZE))
+                        .text("Diagnostics"),
+                )
                 .child(
                     Button::new()
                         .secondary()

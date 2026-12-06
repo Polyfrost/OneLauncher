@@ -374,6 +374,7 @@ impl Component for ClusterSettings {
                         "oneclient.cluster.settings.section.repair",
                     )))
                     .child(VerifyFilesRow { cluster_id }.into_element())
+                    .child(super::DiagnosticsSettingsRow { cluster_id }.into_element())
                     .append_children(problem_mod_row)
                     .child(
                         ResetInstanceRow {

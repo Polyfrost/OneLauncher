@@ -1,0 +1,1000 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use freya::prelude::*;
+use oneclient_common::domain::GraphicsBackend;
+use oneclient_core::{
+    DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress, DiagnosticsRunOptions,
+    PassExecutionState, PassProgressEntry, preflight_cluster_diagnostics, run_cluster_diagnostics,
+};
+use oneclient_diagnostics::{
+    ApiComparisonScope, BenchmarkMode, GraphicsApiTestToggle, PayloadFormat, RamAllocationStatus,
+};
+use tokio::sync::watch;
+
+use crate::components::{
+    Button, Icon, IconType, OverlayPopup, ScrollArea, Segment, SegmentedControl, Spinner,
+    popup_surface, progress_track, use_popup_intro,
+};
+use crate::hooks::{use_dispatch, use_game_snapshot};
+use crate::launcher::{self, off_ui};
+use crate::theme::{colors, rounded, text_size};
+use crate::ui::{border_all_color, divider};
+use crate::view::app::settings::settings_row;
+
+const MODAL_WIDTH: f32 = 620.;
+const MODAL_MAX_HEIGHT_PCT: f32 = 86.;
+
+type ActiveRunEntry = (watch::Receiver<DiagnosticsProgress>, watch::Sender<bool>);
+
+fn active_runs() -> &'static Mutex<HashMap<i64, ActiveRunEntry>> {
+    static RUNS: OnceLock<Mutex<HashMap<i64, ActiveRunEntry>>> = OnceLock::new();
+    RUNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_active_run(cluster_id: i64) -> Option<ActiveRunEntry> {
+    active_runs()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&cluster_id).cloned())
+}
+
+fn set_active_run(cluster_id: i64, entry: ActiveRunEntry) {
+    if let Ok(mut map) = active_runs().lock() {
+        map.insert(cluster_id, entry);
+    }
+}
+
+fn clear_active_run(cluster_id: i64) {
+    if let Ok(mut map) = active_runs().lock() {
+        map.remove(&cluster_id);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct OpenDiagnostics(pub State<bool>);
+
+#[derive(PartialEq)]
+pub struct DiagnosticsSettingsRow {
+    pub cluster_id: i64,
+}
+
+impl Component for DiagnosticsSettingsRow {
+    fn render(&self) -> impl IntoElement {
+        let game_active = use_game_snapshot().is_active(self.cluster_id);
+        let open_ctx = use_hook(try_consume_context::<OpenDiagnostics>);
+        let run_in_progress = get_active_run(self.cluster_id)
+            .is_some_and(|(rx, _)| !rx.borrow().phase.is_terminal());
+
+        let button = Button::new()
+            .small()
+            .secondary()
+            .enabled(!game_active || run_in_progress)
+            .on_press(move |_| {
+                if let Some(mut open) = open_ctx {
+                    open.0.set(true);
+                }
+            })
+            .child(Icon::new(IconType::LineChartUp01).size(14.))
+            .text(if run_in_progress {
+                "View Progress"
+            } else {
+                "Run Performance Diagnostics"
+            });
+
+        settings_row(
+            IconType::LineChartUp01,
+            "Performance Diagnostics",
+            "Run automated multi-pass benchmarks, audit hardware & RAM, inject benchmark world, and upload to mclo.gs.",
+            button,
+        )
+    }
+}
+
+#[derive(PartialEq)]
+pub struct DiagnosticsModal {
+    pub cluster_id: i64,
+    pub open: State<bool>,
+}
+
+impl Component for DiagnosticsModal {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let mut open = self.open;
+        let intro = use_popup_intro();
+        let dispatch = use_dispatch();
+
+        let mut preflight = use_state(|| None::<Result<DiagnosticsPreflight, String>>);
+        let mode = use_state(|| BenchmarkMode::Standard);
+        let api_toggle = use_state(|| GraphicsApiTestToggle::Auto);
+        let mut progress = use_state(|| {
+            get_active_run(cluster_id).map(|(rx, _)| rx.borrow().clone())
+        });
+        let mut cancel_tx = use_state(|| {
+            get_active_run(cluster_id).and_then(|(rx, cancel)| {
+                (!rx.borrow().phase.is_terminal()).then_some(cancel)
+            })
+        });
+        let mut copied_again = use_state(|| false);
+        let mut watcher_started = use_state(|| false);
+
+        use_hook(move || {
+            spawn(async move {
+                let res = match launcher::state() {
+                    Ok(state) => off_ui(async move {
+                        preflight_cluster_diagnostics(&state, cluster_id)
+                            .await
+                            .map_err(|err| format!("{err:#}"))
+                    })
+                    .await,
+                    Err(err) => Err(format!("{err:#}")),
+                };
+                preflight.set(Some(res));
+            });
+
+            if let Some((mut rx, cancel)) = get_active_run(cluster_id)
+                && !rx.borrow().phase.is_terminal()
+            {
+                watcher_started.set(true);
+                cancel_tx.set(Some(cancel));
+                spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        let snap = rx.borrow_and_update().clone();
+                        let terminal = snap.phase.is_terminal();
+                        progress.set(Some(snap));
+                        if terminal {
+                            cancel_tx.set(None);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let current_progress = progress.read().clone();
+        let is_running = current_progress
+            .as_ref()
+            .is_some_and(|p| !p.phase.is_terminal());
+
+        let start_diagnostics = move |_| {
+            if is_running {
+                return;
+            }
+            copied_again.set(false);
+
+            let selected_mode = *mode.read();
+            let selected_api = *api_toggle.read();
+            let cluster_name = preflight
+                .read()
+                .as_ref()
+                .and_then(|res| res.as_ref().ok())
+                .map_or_else(|| format!("Cluster {cluster_id}"), |p| p.cluster_name.clone());
+
+            let initial = DiagnosticsProgress::initial(cluster_id, cluster_name.clone());
+            let (tx, mut rx) = watch::channel(initial.clone());
+            let (cancel_sender, cancel_receiver) = watch::channel(false);
+
+            set_active_run(cluster_id, (rx.clone(), cancel_sender.clone()));
+            cancel_tx.set(Some(cancel_sender));
+            progress.set(Some(initial));
+
+            let dispatch = dispatch.clone();
+            spawn(async move {
+                let state = match launcher::state() {
+                    Ok(state) => state,
+                    Err(err) => {
+                        let mut failed = DiagnosticsProgress::initial(cluster_id, cluster_name);
+                        failed.phase = DiagnosticsPhase::Failed;
+                        failed.error = Some(format!("{err:#}"));
+                        failed.status_message = "Launcher state unavailable.".to_string();
+                        let _ = tx.send(failed.clone());
+                        progress.set(Some(failed));
+                        cancel_tx.set(None);
+                        clear_active_run(cluster_id);
+                        return;
+                    }
+                };
+
+                let account_res = off_ui({
+                    let state = state.clone();
+                    async move {
+                        let default_acc = state
+                            .auth
+                            .default_account()
+                            .await
+                            .map_err(|err| format!("{err:#}"))?
+                            .ok_or_else(|| {
+                                "Sign in to a Minecraft account before running diagnostics."
+                                    .to_string()
+                            })?;
+                        state
+                            .auth
+                            .account_for_launch(default_acc.id)
+                            .await
+                            .map_err(|err| format!("{err:#}"))
+                    }
+                })
+                .await;
+
+                let account = match account_res {
+                    Ok(account) => account,
+                    Err(err_msg) => {
+                        let mut failed = DiagnosticsProgress::initial(cluster_id, cluster_name);
+                        failed.phase = DiagnosticsPhase::Failed;
+                        failed.error = Some(err_msg.clone());
+                        failed.status_message = err_msg;
+                        let _ = tx.send(failed.clone());
+                        progress.set(Some(failed));
+                        cancel_tx.set(None);
+                        clear_active_run(cluster_id);
+                        return;
+                    }
+                };
+
+                let options = DiagnosticsRunOptions {
+                    mode: selected_mode,
+                    api_toggle: selected_api,
+                    api_scope: ApiComparisonScope::BaselineOnly,
+                    payload_format: PayloadFormat::Markdown,
+                    auto_upload: true,
+                    copy_to_clipboard: true,
+                    benchmark_world_template: None,
+                };
+
+                // Run the multi-pass execution loop on Tokio so it continues and restores
+                // cluster state even if the user switches tabs.
+                let _join = off_ui(async move {
+                    tokio::spawn(run_cluster_diagnostics(
+                        state,
+                        cluster_id,
+                        account,
+                        options,
+                        tx,
+                        cancel_receiver,
+                    ))
+                })
+                .await;
+
+                while rx.changed().await.is_ok() {
+                    let snap = rx.borrow_and_update().clone();
+                    let terminal = snap.phase.is_terminal();
+                    progress.set(Some(snap.clone()));
+                    if terminal {
+                        cancel_tx.set(None);
+                        if let Some(outcome) = &snap.publish_outcome
+                            && outcome.copied_to_clipboard
+                        {
+                            dispatch
+                                .notify("Copied to Clipboard")
+                                .body(format!("Report URL: {}", outcome.upload.url))
+                                .info()
+                                .icon(IconType::ClipboardCheck)
+                                .toast_only()
+                                .send();
+                        }
+                        break;
+                    }
+                }
+            });
+        };
+
+        let close_handler = move |()| {
+            if !is_running {
+                if progress
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|p| p.phase.is_terminal())
+                {
+                    clear_active_run(cluster_id);
+                }
+                open.set(false);
+            }
+        };
+
+        let (body, footer): (Element, Element) = match &current_progress {
+            None => render_idle_view(
+                preflight.read().as_ref(),
+                mode,
+                api_toggle,
+                start_diagnostics,
+                move |_| open.set(false),
+            ),
+            Some(p) if !p.phase.is_terminal() => render_running_view(p, move |_| {
+                if let Some(tx) = cancel_tx.read().as_ref() {
+                    let _ = tx.send(true);
+                }
+            }),
+            Some(p) if p.phase == DiagnosticsPhase::Completed => {
+                let copy_url = p.publish_outcome.as_ref().map(|o| o.upload.url.clone());
+                let open_url = copy_url.clone();
+                render_completed_view(
+                    p,
+                    *copied_again.read(),
+                    move |_| {
+                        if let Some(url) = copy_url.clone()
+                            && freya::text_edit::Clipboard::set(url).is_ok()
+                        {
+                            copied_again.set(true);
+                        }
+                    },
+                    move |_| {
+                        if let Some(url) = open_url.as_deref() {
+                            crate::platform::open_url(url);
+                        }
+                    },
+                    move |_| {
+                        clear_active_run(cluster_id);
+                        open.set(false);
+                    },
+                )
+            }
+            Some(p) => render_terminal_error_view(
+                p,
+                move |_| {
+                    clear_active_run(cluster_id);
+                    progress.set(None);
+                },
+                move |_| {
+                    clear_active_run(cluster_id);
+                    open.set(false);
+                },
+            ),
+        };
+
+        let header = rect()
+            .horizontal()
+            .width(Size::fill())
+            .cross_align(Alignment::Center)
+            .spacing(10.)
+            .child(
+                Icon::new(IconType::LineChartUp01)
+                    .size(20.)
+                    .color(colors::brand()),
+            )
+            .child(
+                label()
+                    .width(Size::flex(1.0))
+                    .text("Performance Diagnostics")
+                    .font_size(text_size(18.))
+                    .font_weight(FontWeight::BOLD)
+                    .color(colors::fg_strong()),
+            )
+            .child(
+                Button::new()
+                    .ghost()
+                    .icon()
+                    .enabled(!is_running)
+                    .on_press(move |_| {
+                        if !is_running {
+                            if progress
+                                .peek()
+                                .as_ref()
+                                .is_some_and(|p| p.phase.is_terminal())
+                            {
+                                clear_active_run(cluster_id);
+                            }
+                            open.set(false);
+                        }
+                    })
+                    .child(Icon::new(IconType::XClose).size(16.)),
+            );
+
+        OverlayPopup::new()
+            .on_close(close_handler)
+            .child(
+                rect()
+                    .width(Size::window_percent(100.))
+                    .height(Size::window_percent(100.))
+                    .center()
+                    .child(
+                        popup_surface(intro)
+                            .width(Size::px(MODAL_WIDTH))
+                            .max_width(Size::window_percent(92.))
+                            .max_height(Size::window_percent(MODAL_MAX_HEIGHT_PCT))
+                            .overflow(Overflow::Clip)
+                            .child(
+                                rect()
+                                    .width(Size::fill())
+                                    .padding(Gaps::new(18., 20., 14., 20.))
+                                    .child(header),
+                            )
+                            .child(divider())
+                            .child(
+                                ScrollArea::new()
+                                    .width(Size::fill())
+                                    .height(Size::flex(1.0))
+                                    .scrollbar_gutter(true)
+                                    .child(
+                                        rect()
+                                            .vertical()
+                                            .width(Size::fill())
+                                            .padding(Gaps::new(16., 20., 16., 20.))
+                                            .child(body),
+                                    ),
+                            )
+                            .child(divider())
+                            .child(
+                                rect()
+                                    .width(Size::fill())
+                                    .padding(Gaps::new(14., 20., 16., 20.))
+                                    .child(footer),
+                            ),
+                    ),
+            )
+            .into_element()
+    }
+}
+
+fn render_idle_view(
+    preflight: Option<&Result<DiagnosticsPreflight, String>>,
+    mode: State<BenchmarkMode>,
+    api_toggle: State<GraphicsApiTestToggle>,
+    on_start: impl FnMut(Event<PressEventData>) + 'static,
+    on_cancel: impl FnMut(Event<PressEventData>) + 'static,
+) -> (Element, Element) {
+    let body = match preflight {
+        None => rect()
+            .vertical()
+            .width(Size::fill())
+            .height(Size::px(220.))
+            .center()
+            .spacing(10.)
+            .child(Spinner::new(22.))
+            .child(
+                label()
+                    .text("Auditing hardware, RAM budget, and cluster mods...")
+                    .font_size(text_size(12.))
+                    .color(colors::fg_secondary()),
+            )
+            .into_element(),
+        Some(Err(err)) => info_card(
+            "Preflight Inspection Failed",
+            err.clone(),
+            Some(colors::danger()),
+        ),
+        Some(Ok(pre)) => {
+            let hw = &pre.environment_audit.hardware;
+            let ram = &pre.environment_audit.ram_advice;
+            let gpu_label = hw
+                .gpus
+                .first()
+                .map_or_else(|| "Unknown GPU".to_string(), |g| format!("{} ({})", g.name, g.kind));
+
+            let ram_color = match ram.status {
+                RamAllocationStatus::Optimal => colors::success(),
+                RamAllocationStatus::Excessive => colors::danger(),
+                RamAllocationStatus::TooLow | RamAllocationStatus::SubOptimalHigh => {
+                    colors::code_warn()
+                }
+                RamAllocationStatus::Unchecked => colors::fg_secondary(),
+            };
+
+            let api_hint = if hw.uses_shared_gpu_memory() {
+                "Auto keeps Vulkan disabled on integrated shared-RAM GPUs; choose Vulkan A/B to opt in."
+            } else {
+                "Auto enables OpenGL vs. Vulkan comparison when supported on this Minecraft version."
+            };
+
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(14.)
+                .child(
+                    card_box(None)
+                        .child(section_title("Pre-Launch Environment Audit"))
+                        .child(kv_line("Cluster", format!("{} (MC {} · {} · {} enabled mods)", pre.cluster_name, pre.mc_version, pre.loader, pre.mod_count)))
+                        .child(kv_line("CPU", hw.cpu.model.clone()))
+                        .child(kv_line("GPU", gpu_label))
+                        .child(kv_line(
+                            "System RAM",
+                            format!(
+                                "{} MiB usable / {} MiB available",
+                                hw.memory.total_usable_mb, hw.memory.available_mb
+                            ),
+                        ))
+                        .child(
+                            rect()
+                                .horizontal()
+                                .width(Size::fill())
+                                .cross_align(Alignment::Center)
+                                .spacing(6.)
+                                .child(
+                                    label()
+                                        .text(format!(
+                                            "Minecraft Heap: {} MiB ({}) · Recommended {} MiB · Safe Cap {} MiB",
+                                            pre.configured_ram_mb,
+                                            ram.status,
+                                            ram.recommended_mb,
+                                            ram.max_safe_mb
+                                        ))
+                                        .font_size(text_size(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .color(ram_color),
+                                ),
+                        ),
+                )
+                .child(
+                    card_box(None)
+                        .child(section_title("Benchmark Sequence Mode"))
+                        .child(
+                            SegmentedControl::new(mode)
+                                .height(34.)
+                                .segment(
+                                    Segment::new(BenchmarkMode::Standard)
+                                        .label("Standard (2-Pass)"),
+                                )
+                                .segment(
+                                    Segment::new(BenchmarkMode::AdvancedDiagnostics)
+                                        .label("Advanced (5-Pass)"),
+                                ),
+                        )
+                        .child(
+                            label()
+                                .text(match *mode.read() {
+                                    BenchmarkMode::Standard => {
+                                        "Pass 1: Current profile -> Pass 2: Safe Mode (Sodium/Polydium & Core Performance only)."
+                                    }
+                                    BenchmarkMode::AdvancedDiagnostics => {
+                                        "5-pass category isolation: Current -> No External/Online -> No HUD -> No QOL -> No Utility."
+                                    }
+                                })
+                                .font_size(text_size(11.))
+                                .color(colors::fg_secondary()),
+                        ),
+                )
+                .child(
+                    card_box(None)
+                        .child(section_title("Graphics API Testing"))
+                        .child(
+                            SegmentedControl::new(api_toggle)
+                                .height(34.)
+                                .segment(
+                                    Segment::new(GraphicsApiTestToggle::Auto).label("Auto"),
+                                )
+                                .segment(
+                                    Segment::new(GraphicsApiTestToggle::ForceOpenGlOnly)
+                                        .label("OpenGL Only"),
+                                )
+                                .segment(
+                                    Segment::new(GraphicsApiTestToggle::ForceEnableVulkanComparison)
+                                        .label("Vulkan A/B"),
+                                ),
+                        )
+                        .child(
+                            label()
+                                .text(api_hint)
+                                .font_size(text_size(11.))
+                                .color(colors::fg_secondary()),
+                        ),
+                )
+                .child(info_card(
+                    "World Injection & Auto-Load Route",
+                    format!(
+                        "{}. A disposable benchmark save will be injected into saves/ before launch and cleaned up automatically afterward.",
+                        pre.auto_load_route.summary
+                    ),
+                    None,
+                ))
+                .into_element()
+        }
+    };
+
+    let can_start = preflight.is_some_and(Result::is_ok);
+    let footer = rect()
+        .horizontal()
+        .width(Size::fill())
+        .main_align(Alignment::End)
+        .spacing(10.)
+        .child(Button::new().secondary().on_press(on_cancel).text("Cancel"))
+        .child(
+            Button::new()
+                .primary()
+                .enabled(can_start)
+                .on_press(on_start)
+                .child(Icon::new(IconType::Play).size(14.))
+                .text("Run Performance Diagnostics"),
+        )
+        .into_element();
+
+    (body, footer)
+}
+
+fn render_running_view(
+    p: &DiagnosticsProgress,
+    on_stop: impl FnMut(Event<PressEventData>) + 'static,
+) -> (Element, Element) {
+    let pct_text = format!("{:.0}%", p.progress_pct.clamp(0.0, 100.0));
+    let pass_badge = if p.total_passes > 0 && p.current_pass_index > 0 {
+        format!("Pass {}/{}", p.current_pass_index, p.total_passes)
+    } else {
+        phase_label(p.phase).to_string()
+    };
+
+    let mut passes_col = rect().vertical().width(Size::fill()).spacing(8.);
+    for entry in &p.pass_statuses {
+        passes_col = passes_col.child(pass_row(entry));
+    }
+
+    let body = rect()
+        .vertical()
+        .width(Size::fill())
+        .spacing(14.)
+        .child(
+            card_box(Some(colors::brand().with_a(120)))
+                .child(
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .cross_align(Alignment::Center)
+                        .spacing(10.)
+                        .child(Spinner::new(18.))
+                        .child(
+                            label()
+                                .width(Size::flex(1.0))
+                                .text(pass_badge)
+                                .font_size(text_size(14.))
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .color(colors::fg_strong()),
+                        )
+                        .child(
+                            label()
+                                .text(pct_text)
+                                .font_size(text_size(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .color(colors::brand()),
+                        ),
+                )
+                .child(progress_track(
+                    p.progress_pct,
+                    8.,
+                    colors::brand(),
+                    colors::component_bg(),
+                ))
+                .child(
+                    label()
+                        .text(p.status_message.clone())
+                        .font_size(text_size(12.))
+                        .color(colors::fg_secondary()),
+                ),
+        )
+        .maybe_child(
+            p.world_source.as_ref().map(|source| {
+                info_card("Benchmark World Injected", source.to_string(), None)
+            }),
+        )
+        .child(
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(6.)
+                .child(section_title("Execution Sequence"))
+                .child(passes_col),
+        )
+        .into_element();
+
+    let footer = rect()
+        .horizontal()
+        .width(Size::fill())
+        .main_align(Alignment::SpaceBetween)
+        .cross_align(Alignment::Center)
+        .child(
+            label()
+                .text("Original mods & saves will be restored automatically.")
+                .font_size(text_size(11.))
+                .color(colors::fg_secondary()),
+        )
+        .child(
+            Button::new()
+                .danger()
+                .on_press(on_stop)
+                .child(Icon::new(IconType::Square).size(13.))
+                .text("Stop & Restore"),
+        )
+        .into_element();
+
+    (body, footer)
+}
+
+fn render_completed_view(
+    p: &DiagnosticsProgress,
+    copied_again: bool,
+    on_copy: impl FnMut(Event<PressEventData>) + 'static,
+    on_open_url: impl FnMut(Event<PressEventData>) + 'static,
+    on_done: impl FnMut(Event<PressEventData>) + 'static,
+) -> (Element, Element) {
+    let outcome = p.publish_outcome.as_ref();
+    let url = outcome
+        .map(|o| o.upload.url.clone())
+        .unwrap_or_else(|| "Local report generated".to_string());
+    let copied = copied_again || outcome.is_some_and(|o| o.copied_to_clipboard);
+
+    let banner_title = if copied {
+        "Copied to Clipboard"
+    } else {
+        "Uploaded to mclo.gs"
+    };
+
+    let banner_subtitle = if copied {
+        "Diagnostic report uploaded to mclo.gs and the share URL is in your clipboard for Support Ops."
+    } else if let Some(err) = outcome.and_then(|o| o.clipboard_error.as_deref()) {
+        err
+    } else {
+        "Diagnostic report uploaded successfully."
+    };
+
+    let mut passes_col = rect().vertical().width(Size::fill()).spacing(8.);
+    for entry in &p.pass_statuses {
+        passes_col = passes_col.child(pass_row(entry));
+    }
+
+    let body = rect()
+        .vertical()
+        .width(Size::fill())
+        .spacing(14.)
+        .child(
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .padding(Gaps::new_all(14.))
+                .spacing(8.)
+                .corner_radius(rounded(12.))
+                .background(colors::success().with_a(28))
+                .border(border_all_color(1., colors::success().with_a(150)))
+                .child(
+                    rect()
+                        .horizontal()
+                        .cross_align(Alignment::Center)
+                        .spacing(8.)
+                        .child(
+                            Icon::new(IconType::ClipboardCheck)
+                                .size(18.)
+                                .color(colors::success()),
+                        )
+                        .child(
+                            label()
+                                .text(banner_title)
+                                .font_size(text_size(14.))
+                                .font_weight(FontWeight::BOLD)
+                                .color(colors::fg_strong()),
+                        ),
+                )
+                .child(
+                    label()
+                        .text(banner_subtitle.to_string())
+                        .font_size(text_size(12.))
+                        .color(colors::fg_secondary()),
+                )
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .padding(Gaps::new_symmetric(8., 12.))
+                        .corner_radius(rounded(8.))
+                        .background(colors::page())
+                        .border(border_all_color(1., colors::component_border()))
+                        .child(
+                            label()
+                                .text(url)
+                                .font_size(text_size(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .color(colors::fg_primary()),
+                        ),
+                ),
+        )
+        .child(
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(6.)
+                .child(section_title("Completed Passes"))
+                .child(passes_col),
+        )
+        .into_element();
+
+    let has_url = outcome.is_some();
+    let footer = rect()
+        .horizontal()
+        .width(Size::fill())
+        .main_align(Alignment::End)
+        .spacing(10.)
+        .maybe(has_url, |el| {
+            el.child(
+                Button::new()
+                    .secondary()
+                    .on_press(on_copy)
+                    .child(Icon::new(IconType::Copy01).size(14.))
+                    .text(if copied_again { "Copied!" } else { "Copy URL" }),
+            )
+            .child(
+                Button::new()
+                    .secondary()
+                    .on_press(on_open_url)
+                    .child(Icon::new(IconType::LinkExternal01).size(14.))
+                    .text("Open"),
+            )
+        })
+        .child(Button::new().primary().on_press(on_done).text("Done"))
+        .into_element();
+
+    (body, footer)
+}
+
+fn render_terminal_error_view(
+    p: &DiagnosticsProgress,
+    on_back: impl FnMut(Event<PressEventData>) + 'static,
+    on_close: impl FnMut(Event<PressEventData>) + 'static,
+) -> (Element, Element) {
+    let title = if p.phase == DiagnosticsPhase::Cancelled {
+        "Diagnostics Cancelled"
+    } else {
+        "Diagnostics Stopped"
+    };
+    let tone = if p.phase == DiagnosticsPhase::Cancelled {
+        colors::code_warn()
+    } else {
+        colors::danger()
+    };
+
+    let body = rect()
+        .vertical()
+        .width(Size::fill())
+        .spacing(12.)
+        .child(info_card(title, p.status_message.clone(), Some(tone)))
+        .into_element();
+
+    let footer = rect()
+        .horizontal()
+        .width(Size::fill())
+        .main_align(Alignment::End)
+        .spacing(10.)
+        .child(
+            Button::new()
+                .secondary()
+                .on_press(on_back)
+                .text("Configure Again"),
+        )
+        .child(Button::new().primary().on_press(on_close).text("Close"))
+        .into_element();
+
+    (body, footer)
+}
+
+fn pass_row(entry: &PassProgressEntry) -> Element {
+    let (status_label, status_color) = match entry.state {
+        PassExecutionState::Pending => ("Pending", colors::fg_secondary()),
+        PassExecutionState::Preparing => ("Swapping Mods", colors::brand()),
+        PassExecutionState::Running => ("Running", colors::brand()),
+        PassExecutionState::Completed => ("Completed", colors::success()),
+        PassExecutionState::Failed => ("Failed", colors::danger()),
+        PassExecutionState::Skipped => ("Skipped", colors::code_warn()),
+    };
+
+    let backend_text = match entry.graphics_backend {
+        GraphicsBackend::Default => "Default",
+        GraphicsBackend::OpenGl => "OpenGL",
+        GraphicsBackend::Vulkan => "Vulkan",
+    };
+
+    let detail = match (entry.duration_secs, &entry.spark_url) {
+        (Some(secs), Some(url)) => format!(
+            "{backend_text} · {} active / {} off · {secs}s · {url}",
+            entry.enabled_mod_count, entry.disabled_mod_count
+        ),
+        (Some(secs), None) => format!(
+            "{backend_text} · {} active / {} off · {secs}s",
+            entry.enabled_mod_count, entry.disabled_mod_count
+        ),
+        _ => format!(
+            "{backend_text} · {} active / {} disabled mods",
+            entry.enabled_mod_count, entry.disabled_mod_count
+        ),
+    };
+
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .cross_align(Alignment::Center)
+        .spacing(10.)
+        .padding(Gaps::new_symmetric(10., 12.))
+        .corner_radius(rounded(10.))
+        .background(colors::page())
+        .border(border_all_color(1., colors::component_border()))
+        .child(
+            rect()
+                .vertical()
+                .width(Size::flex(1.0))
+                .spacing(2.)
+                .child(
+                    label()
+                        .text(format!("{}. {}", entry.index, entry.label))
+                        .font_size(text_size(12.))
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .color(colors::fg_primary()),
+                )
+                .child(
+                    label()
+                        .text(detail)
+                        .font_size(text_size(11.))
+                        .color(colors::fg_secondary()),
+                ),
+        )
+        .child(
+            label()
+                .text(status_label)
+                .font_size(text_size(11.))
+                .font_weight(FontWeight::SEMI_BOLD)
+                .color(status_color),
+        )
+        .into_element()
+}
+
+fn phase_label(phase: DiagnosticsPhase) -> &'static str {
+    match phase {
+        DiagnosticsPhase::AuditingEnvironment => "Auditing Environment",
+        DiagnosticsPhase::PreparingWorld => "Injecting Benchmark World",
+        DiagnosticsPhase::PreparingPass => "Swapping Mods",
+        DiagnosticsPhase::LaunchingPass => "Launching Minecraft",
+        DiagnosticsPhase::WaitingForGameExit => "Waiting for Exit",
+        DiagnosticsPhase::RestoringCluster => "Restoring Cluster",
+        DiagnosticsPhase::UploadingReport => "Uploading Report",
+        DiagnosticsPhase::Completed => "Completed",
+        DiagnosticsPhase::Cancelled => "Cancelled",
+        DiagnosticsPhase::Failed => "Failed",
+    }
+}
+
+fn card_box(border_override: Option<Color>) -> Rect {
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .padding(Gaps::new_all(14.))
+        .spacing(8.)
+        .corner_radius(rounded(12.))
+        .background(colors::component_bg())
+        .border(border_all_color(
+            1.,
+            border_override.unwrap_or_else(colors::component_border),
+        ))
+}
+
+fn info_card(title: &str, body: String, accent: Option<Color>) -> Element {
+    card_box(accent.map(|c| c.with_a(140)))
+        .child(section_title(title))
+        .child(
+            label()
+                .text(body)
+                .font_size(text_size(12.))
+                .color(colors::fg_secondary()),
+        )
+        .into_element()
+}
+
+fn section_title(title: &str) -> Element {
+    label()
+        .text(title.to_string())
+        .font_size(text_size(13.))
+        .font_weight(FontWeight::SEMI_BOLD)
+        .color(colors::fg_strong())
+        .into_element()
+}
+
+fn kv_line(key: &str, value: String) -> Element {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .spacing(6.)
+        .child(
+            label()
+                .text(format!("{key}:"))
+                .font_size(text_size(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .color(colors::fg_secondary()),
+        )
+        .child(
+            label()
+                .width(Size::flex(1.0))
+                .text(value)
+                .font_size(text_size(12.))
+                .color(colors::fg_primary()),
+        )
+        .into_element()
+}

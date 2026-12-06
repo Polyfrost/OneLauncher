@@ -4676,6 +4676,7 @@ dependencies = [
  "oneclient_content",
  "oneclient_core",
  "oneclient_db",
+ "oneclient_diagnostics",
  "oneclient_events",
  "oneclient_java",
  "oneclient_macro",

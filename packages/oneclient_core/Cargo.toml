@@ -29,6 +29,7 @@ oneclient_cluster.workspace = true
 oneclient_common.workspace = true
 oneclient_content.workspace = true
 oneclient_db.workspace = true
+oneclient_diagnostics.workspace = true
 oneclient_discord.workspace = true
 oneclient_events.workspace = true
 oneclient_java.workspace = true

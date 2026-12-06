@@ -26,6 +26,7 @@ oneclient_common = {path = "./packages/oneclient_common"}
 oneclient_content = {path = "./packages/oneclient_content"}
 oneclient_core = {path = "./packages/oneclient_core"}
 oneclient_db = {path = "./packages/oneclient_db"}
+oneclient_diagnostics = {path = "./packages/oneclient_diagnostics"}
 oneclient_discord = {path = "./packages/oneclient_discord"}
 oneclient_events = {path = "./packages/oneclient_events"}
 oneclient_java = {path = "./packages/oneclient_java"}

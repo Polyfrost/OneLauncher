@@ -100,6 +100,7 @@ pub use oneclient_content::packages::updates::{
     refresh_browser_package_updates_for, skip_browser_package_update,
 };
 pub use oneclient_db::models::SeenStatus;
+pub use oneclient_diagnostics as diagnostics;
 pub use oneclient_discord::{DiscordRpc, Presence, RpcStrings};
 pub use oneclient_mc::{McError as MetadataError, MetadataStore};
 pub use settings::ProfileUpdate;

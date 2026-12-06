@@ -553,6 +553,10 @@ pub async fn copy_dir_missing(
     };
 
     create_dir_all(dst).await?;
+    clear_staging(dst).await;
+    for name in merge_top {
+        clear_staging(&dst.join(name)).await;
+    }
     let mut outcome = MissingCopy::default();
     let mut top = read_dir(src).await?;
     while let Some(entry) = top.next_entry().await? {
@@ -622,6 +626,25 @@ impl MissingCopy {
     }
 }
 
+async fn clear_staging(dir: &Path) {
+    let Ok(mut entries) = read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(STAGING_PREFIX)
+        {
+            let path = entry.path();
+            let _ = tokio::fs::remove_dir_all(&path).await;
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+const STAGING_PREFIX: &str = ".oc-import-";
+
 async fn is_absent(path: &Path) -> bool {
     matches!(
         tokio::fs::symlink_metadata(path).await,
@@ -639,7 +662,7 @@ async fn copy_staged(src: &Path, dst: &Path, file_type: std::fs::FileType) -> Po
         return Ok(Placed::Copied);
     }
 
-    let mut staged_name = std::ffi::OsString::from(".oc-import-");
+    let mut staged_name = std::ffi::OsString::from(STAGING_PREFIX);
     staged_name.push(dst.file_name().unwrap_or_default());
     let staged = dst.with_file_name(staged_name);
     let clear = |path: PathBuf| async move {
@@ -773,7 +796,11 @@ fn rename_no_replace_blocking(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[tracing::instrument(level = "debug", skip(exclude_top))]
-pub async fn copy_dir_replacing(src: &Path, dst: &Path, exclude_top: &[&str]) -> PolyIOResult<()> {
+pub async fn copy_dir_replacing(
+    src: &Path,
+    dst: &Path,
+    exclude_top: &[&str],
+) -> PolyIOResult<()> {
     copy_dir_inner(src, dst, exclude_top, true).await
 }
 
@@ -1556,6 +1583,10 @@ mod tests {
             b"new level",
         );
         write(dst.join("screenshots").join("new.png"), b"new shot");
+        write(
+            dst.join("saves").join(".oc-import-Stale").join("level.dat"),
+            b"left by a killed run",
+        );
 
         let outcome = copy_dir_missing(&src, &dst, &["mods"], &["saves", "screenshots"])
             .await
@@ -1588,6 +1619,7 @@ mod tests {
         );
         assert_eq!(read(dst.join("screenshots").join("new.png")), b"new shot");
         assert_eq!(read(dst.join("screenshots").join("old.png")), b"old shot");
+        assert!(!dst.join("saves").join(".oc-import-Stale").exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

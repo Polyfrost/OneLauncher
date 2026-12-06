@@ -726,6 +726,16 @@ impl Actions {
                 return;
             };
             let events = state.services.events.clone();
+            if existing == oneclient_core::ExistingFiles::Keep
+                && !state.games.active_ids().is_empty()
+            {
+                set_importing(false);
+                events
+                    .notify(t("oneclient.actions.migration_import.game_running.title"))
+                    .body(t("oneclient.actions.migration_import.game_running.body"))
+                    .send();
+                return;
+            }
             let result = off_ui({
                 let state = state.clone();
                 async move {
@@ -748,7 +758,10 @@ impl Actions {
                         "oneclient.actions.migration_import.body",
                         &[&source.display_name()],
                     );
-                    if report.servers_added > 0 {
+                    if report.servers_added == 1 {
+                        body.push(' ');
+                        body.push_str(&t("oneclient.actions.migration_import.server"));
+                    } else if report.servers_added > 1 {
                         body.push(' ');
                         body.push_str(&tf(
                             "oneclient.actions.migration_import.servers",

@@ -5,7 +5,7 @@ use oneclient_events::{Choice, EventBus, Prompt};
 use oneclient_java::{HostArch, HostOs, HostTarget};
 use uuid::Uuid;
 
-use crate::constants::{RELEASES_URL, UPDATER_ENDPOINT, UPDATER_PUBKEY};
+use crate::constants::{NIGHTLY_BUILD, RELEASES_URL, UPDATER_ENDPOINT, UPDATER_PUBKEY};
 use crate::i18n::{t, tf};
 
 pub const UPDATE_CHOICE_INSTALL: &str = "update.install";
@@ -29,6 +29,11 @@ fn update_prompt(version: &str) -> Prompt<UpdateAnswer> {
 const PROGRESS_STEP: u64 = 256 * 1024;
 
 pub fn spawn_update_check(auto_install: bool, events: EventBus) {
+    if NIGHTLY_BUILD {
+        tracing::info!("nightly build, skipping the update check");
+        return;
+    }
+
     tokio::spawn(async move {
         if let Err(err) = run_check(auto_install, events).await {
             tracing::warn!("update check failed: {err:#}");

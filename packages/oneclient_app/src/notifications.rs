@@ -1367,10 +1367,10 @@ mod grouped_download_name_tests {
 
     #[test]
     fn the_body_names_what_is_being_downloaded() {
-        let mut group = GroupedTasks::default();
-        group
-            .children
-            .insert(Uuid::new_v4(), child("Sodium 0.5.8", 100));
+        let mut group = GroupedTasks {
+            children: HashMap::from([(Uuid::new_v4(), child("Sodium 0.5.8", 100))]),
+            ..Default::default()
+        };
         assert_eq!(
             group.active_body().as_deref(),
             Some("Downloading Sodium 0.5.8")
@@ -1385,16 +1385,19 @@ mod grouped_download_name_tests {
 
     #[test]
     fn the_body_says_what_finished_once_the_downloads_drain() {
-        let mut group = GroupedTasks::default();
-        group.last_done = Some("Sodium 0.5.8".into());
+        let group = GroupedTasks {
+            last_done: Some("Sodium 0.5.8".into()),
+            ..Default::default()
+        };
         assert_eq!(
             group.active_body().as_deref(),
             Some("Downloaded Sodium 0.5.8")
         );
 
-        group
-            .children
-            .insert(Uuid::new_v4(), child("Lithium", 40));
+        let group = GroupedTasks {
+            children: HashMap::from([(Uuid::new_v4(), child("Lithium", 40))]),
+            ..Default::default()
+        };
         assert_eq!(
             group.active_body().as_deref(),
             Some("Downloading Lithium")

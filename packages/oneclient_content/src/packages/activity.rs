@@ -2,12 +2,13 @@
 //! of one package are legal rows
 //! the newest stays enabled the rest are switched off rather than unlinked
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use oneclient_common::domain::ProviderId;
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::dependencies::recorded_foreign_loader;
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -25,7 +26,24 @@ pub async fn reconcile_duplicate_activity(
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
     let mut switched_off = Vec::new();
 
-    for hash in duplicates_to_disable(&linked) {
+    let mut foreign = HashSet::new();
+    let shared: HashSet<String> = group_duplicates(&linked, &foreign)
+        .into_iter()
+        .flat_map(|(_, copies)| copies.into_iter().map(|copy| copy.hash))
+        .collect();
+    if !shared.is_empty() {
+        let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+        for info in linked.iter().filter(|info| shared.contains(&info.hash)) {
+            if recorded_foreign_loader(&info.hash, info.content_type, &cluster, ctx)
+                .await
+                .is_some()
+            {
+                foreign.insert(info.hash.clone());
+            }
+        }
+    }
+
+    for hash in duplicates_to_disable(&linked, &foreign) {
         tracing::info!(
             cluster_id,
             %hash,
@@ -39,10 +57,10 @@ pub async fn reconcile_duplicate_activity(
     Ok(switched_off)
 }
 
-fn duplicates_to_disable(linked: &[LinkedArtifactInfo]) -> Vec<String> {
+fn duplicates_to_disable(linked: &[LinkedArtifactInfo], foreign: &HashSet<String>) -> Vec<String> {
     let mut out = Vec::new();
 
-    for (_, copies) in group_duplicates(linked) {
+    for (_, copies) in group_duplicates(linked, foreign) {
         let live: Vec<&Copy> = copies.iter().filter(|copy| copy.enabled).collect();
         if live.len() < 2 {
             continue;
@@ -65,8 +83,11 @@ fn duplicates_to_disable(linked: &[LinkedArtifactInfo]) -> Vec<String> {
 /// Local files and a bundle's external files have no project to group on so
 /// they are left out
 /// two of those are two packages not two copies
-fn group_duplicates(linked: &[LinkedArtifactInfo]) -> Vec<((ProviderId, String), Vec<Copy>)> {
-    let mut by_project: HashMap<(ProviderId, String), Vec<Copy>> = HashMap::new();
+fn group_duplicates(
+    linked: &[LinkedArtifactInfo],
+    foreign: &HashSet<String>,
+) -> Vec<((ProviderId, String, bool), Vec<Copy>)> {
+    let mut by_project: HashMap<(ProviderId, String, bool), Vec<Copy>> = HashMap::new();
 
     for info in linked {
         let (Some(provider), Some(project_id)) = (info.provider, info.project_id.clone()) else {
@@ -74,7 +95,7 @@ fn group_duplicates(linked: &[LinkedArtifactInfo]) -> Vec<((ProviderId, String),
         };
 
         by_project
-            .entry((provider, project_id))
+            .entry((provider, project_id, foreign.contains(&info.hash)))
             .or_default()
             .push(Copy {
                 hash: info.hash.clone(),
@@ -174,11 +195,14 @@ mod tests {
 
     #[test]
     fn only_projects_with_several_copies_are_reconciled() {
-        let groups = group_duplicates(&[
-            info(Some("sodium"), "s1", true, None),
-            info(Some("sodium"), "s2", true, None),
-            info(Some("lithium"), "l1", true, None),
-        ]);
+        let groups = group_duplicates(
+            &[
+                info(Some("sodium"), "s1", true, None),
+                info(Some("sodium"), "s2", true, None),
+                info(Some("lithium"), "l1", true, None),
+            ],
+            &HashSet::new(),
+        );
 
         assert_eq!(groups.len(), 1, "a single copy is nothing to resolve");
         assert_eq!(groups[0].0.1, "sodium");
@@ -187,21 +211,27 @@ mod tests {
 
     #[test]
     fn the_newest_live_copy_survives_and_the_rest_go_quiet() {
-        let mut disable = duplicates_to_disable(&[
-            info(Some("sodium"), "old", true, Some("2026-01-01T00:00:00Z")),
-            info(Some("sodium"), "new", true, Some("2026-06-01T00:00:00Z")),
-            info(Some("sodium"), "middle", true, Some("2026-03-01T00:00:00Z")),
-        ]);
+        let mut disable = duplicates_to_disable(
+            &[
+                info(Some("sodium"), "old", true, Some("2026-01-01T00:00:00Z")),
+                info(Some("sodium"), "new", true, Some("2026-06-01T00:00:00Z")),
+                info(Some("sodium"), "middle", true, Some("2026-03-01T00:00:00Z")),
+            ],
+            &HashSet::new(),
+        );
         disable.sort();
         assert_eq!(disable, vec!["middle".to_string(), "old".to_string()]);
     }
 
     #[test]
     fn a_copy_that_is_already_off_is_not_counted_as_a_conflict() {
-        let disable = duplicates_to_disable(&[
-            info(Some("sodium"), "live", true, Some("2026-01-01T00:00:00Z")),
-            info(Some("sodium"), "off", false, Some("2026-06-01T00:00:00Z")),
-        ]);
+        let disable = duplicates_to_disable(
+            &[
+                info(Some("sodium"), "live", true, Some("2026-01-01T00:00:00Z")),
+                info(Some("sodium"), "off", false, Some("2026-06-01T00:00:00Z")),
+            ],
+            &HashSet::new(),
+        );
 
         assert!(
             disable.is_empty(),
@@ -211,15 +241,18 @@ mod tests {
 
     #[test]
     fn the_user_disabling_the_newest_copy_is_left_standing() {
-        let disable = duplicates_to_disable(&[
-            info(Some("sodium"), "chosen", true, Some("2026-01-01T00:00:00Z")),
-            info(
-                Some("sodium"),
-                "newest",
-                false,
-                Some("2026-06-01T00:00:00Z"),
-            ),
-        ]);
+        let disable = duplicates_to_disable(
+            &[
+                info(Some("sodium"), "chosen", true, Some("2026-01-01T00:00:00Z")),
+                info(
+                    Some("sodium"),
+                    "newest",
+                    false,
+                    Some("2026-06-01T00:00:00Z"),
+                ),
+            ],
+            &HashSet::new(),
+        );
 
         assert!(
             disable.is_empty(),
@@ -230,24 +263,87 @@ mod tests {
 
     #[test]
     fn a_project_with_no_live_copy_at_all_is_left_alone() {
-        let disable = duplicates_to_disable(&[
-            info(Some("sodium"), "a", false, Some("2026-01-01T00:00:00Z")),
-            info(Some("sodium"), "b", false, Some("2026-06-01T00:00:00Z")),
-        ]);
+        let disable = duplicates_to_disable(
+            &[
+                info(Some("sodium"), "a", false, Some("2026-01-01T00:00:00Z")),
+                info(Some("sodium"), "b", false, Some("2026-06-01T00:00:00Z")),
+            ],
+            &HashSet::new(),
+        );
 
         assert!(disable.is_empty());
     }
 
     #[test]
     fn content_with_no_project_is_left_alone() {
-        let groups = group_duplicates(&[
-            info(None, "local-1", true, None),
-            info(None, "local-2", true, None),
-        ]);
+        let groups = group_duplicates(
+            &[
+                info(None, "local-1", true, None),
+                info(None, "local-2", true, None),
+            ],
+            &HashSet::new(),
+        );
 
         assert!(
             groups.is_empty(),
             "two local files are two packages, not two copies of one"
         );
+    }
+
+    #[test]
+    fn a_build_for_another_loader_is_not_a_duplicate() {
+        let foreign = HashSet::from(["neoforge".to_string()]);
+        let disable = duplicates_to_disable(
+            &[
+                info(
+                    Some("resourcefullib"),
+                    "fabric",
+                    true,
+                    Some("2026-01-01T00:00:00Z"),
+                ),
+                info(
+                    Some("resourcefullib"),
+                    "neoforge",
+                    true,
+                    Some("2026-06-01T00:00:00Z"),
+                ),
+            ],
+            &foreign,
+        );
+
+        assert!(
+            disable.is_empty(),
+            "Kilt needs the Fabric and the NeoForge build of a library on together"
+        );
+    }
+
+    #[test]
+    fn two_builds_for_another_loader_still_resolve_to_the_newest() {
+        let foreign = HashSet::from(["neo-old".to_string(), "neo-new".to_string()]);
+        let disable = duplicates_to_disable(
+            &[
+                info(
+                    Some("resourcefullib"),
+                    "fabric",
+                    true,
+                    Some("2026-01-01T00:00:00Z"),
+                ),
+                info(
+                    Some("resourcefullib"),
+                    "neo-old",
+                    true,
+                    Some("2026-02-01T00:00:00Z"),
+                ),
+                info(
+                    Some("resourcefullib"),
+                    "neo-new",
+                    true,
+                    Some("2026-06-01T00:00:00Z"),
+                ),
+            ],
+            &foreign,
+        );
+
+        assert_eq!(disable, vec!["neo-old".to_string()]);
     }
 }

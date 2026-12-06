@@ -520,6 +520,40 @@ fn fits_cluster(version: &VersionSummary, cluster: &ClusterRow, loader: GameLoad
     version.loaders.is_empty() || version.loaders.iter().any(|l| loader.compatible_with(*l))
 }
 
+#[must_use]
+pub(crate) fn foreign_loader(
+    content_type: ContentType,
+    loaders: &[GameLoader],
+    cluster: &ClusterRow,
+) -> Option<GameLoader> {
+    let cluster_loader =
+        GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
+    if content_type != ContentType::Mod
+        || !cluster_loader.is_modded()
+        || loaders.iter().any(|l| cluster_loader.compatible_with(*l))
+    {
+        return None;
+    }
+    loaders.first().copied()
+}
+
+pub(crate) async fn recorded_foreign_loader(
+    hash: &str,
+    content_type: ContentType,
+    cluster: &ClusterRow,
+    ctx: &ContentCtx,
+) -> Option<GameLoader> {
+    if content_type != ContentType::Mod {
+        return None;
+    }
+    let release = artifact_dao::get_release_by_hash(&ctx.db, hash)
+        .await
+        .ok()
+        .flatten()?;
+    let loaders: Vec<GameLoader> = serde_json::from_str(&release.mc_loaders).unwrap_or_default();
+    foreign_loader(content_type, &loaders, cluster)
+}
+
 async fn installed_project_ids(
     provider_id: ProviderId,
     cluster_id: i64,
@@ -896,5 +930,50 @@ mod tests {
     fn search_hits_are_compared_without_punctuation_or_case() {
         assert_eq!(squash("entity_texture_features"), "entitytexturefeatures");
         assert_eq!(squash("Entity-Texture Features"), "entitytexturefeatures");
+    }
+
+    #[test]
+    fn a_neoforge_build_on_fabric_is_foreign() {
+        let fabric = cluster(GameLoader::Fabric, "1.21.1");
+
+        assert_eq!(
+            foreign_loader(ContentType::Mod, &[GameLoader::NeoForge], &fabric),
+            Some(GameLoader::NeoForge)
+        );
+        assert_eq!(
+            foreign_loader(ContentType::Mod, &[GameLoader::Fabric], &fabric),
+            None
+        );
+        assert_eq!(
+            foreign_loader(
+                ContentType::Mod,
+                &[GameLoader::NeoForge, GameLoader::Fabric],
+                &fabric
+            ),
+            None,
+            "a jar that also runs on Fabric is the cluster's own build"
+        );
+        assert_eq!(foreign_loader(ContentType::Mod, &[], &fabric), None);
+    }
+
+    #[test]
+    fn only_mods_have_a_foreign_build() {
+        let fabric = cluster(GameLoader::Fabric, "1.21.1");
+
+        assert_eq!(
+            foreign_loader(ContentType::ResourcePack, &[GameLoader::Vanilla], &fabric),
+            None,
+            "a resource pack tagged minecraft is not a build for another loader"
+        );
+    }
+
+    #[test]
+    fn a_fabric_build_on_quilt_is_the_clusters_own() {
+        let quilt = cluster(GameLoader::Quilt, "1.21.1");
+
+        assert_eq!(
+            foreign_loader(ContentType::Mod, &[GameLoader::Fabric], &quilt),
+            None
+        );
     }
 }

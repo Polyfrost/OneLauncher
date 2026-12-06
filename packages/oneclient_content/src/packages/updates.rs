@@ -19,7 +19,9 @@ use oneclient_events::GroupedProgressChild;
 
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::dependencies::{pick_version, resolve_required, resolves_dependencies};
+use crate::packages::dependencies::{
+    pick_version, recorded_foreign_loader, resolve_required, resolves_dependencies,
+};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -287,10 +289,18 @@ async fn latest_for(
     ctx: &ContentCtx,
 ) -> ContentResult<Option<(String, String)>> {
     let provider = ctx.providers.get(candidate.provider)?;
+
+    let foreign = recorded_foreign_loader(&candidate.hash, candidate.content_type, cluster, ctx)
+        .await
+        .map(|loader| ClusterRow {
+            mc_loader: loader as i64,
+            ..cluster.clone()
+        });
+
     let Some(latest) = pick_version(
         provider,
         &candidate.project_id,
-        cluster,
+        foreign.as_ref().unwrap_or(cluster),
         Some(&candidate.version_id),
         ctx,
     )

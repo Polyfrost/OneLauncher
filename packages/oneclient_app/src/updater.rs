@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 
 use cargo_packager_updater::{Config, Error, Update, UpdaterBuilder, WindowsConfig, check_update};
 use oneclient_events::{Choice, EventBus, Prompt};
@@ -93,12 +94,55 @@ async fn run_check(auto_install: bool, events: EventBus) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // A silently blocked installer leaves the old version running, which would otherwise
+    // download and launch the same installer on every start
+    let attempt_file = update_attempt_file();
+    if attempt_file
+        .as_deref()
+        .is_some_and(|file| attempted_before(file, &update.version))
+    {
+        tracing::warn!(
+            "update {} was installed before but this is still {}; notifying only",
+            update.version,
+            env!("CARGO_PKG_VERSION")
+        );
+        notify_install_did_not_apply(&events, &update.version);
+        return Ok(());
+    }
+
     if !auto_install && events.ask(update_prompt(&update.version)).await?.is_none() {
         tracing::info!("user declined update {}", update.version);
         return Ok(());
     }
 
-    download_and_install(update, events).await
+    download_and_install(update, attempt_file, events).await
+}
+
+fn update_attempt_file() -> Option<PathBuf> {
+    oneclient_common::paths::config_dir()
+        .ok()
+        .map(|dir| dir.join("update_attempt"))
+}
+
+fn attempted_before(file: &Path, version: &str) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|saved| saved.trim() == version)
+}
+
+fn record_attempt(file: &Path, version: &str) {
+    if let Err(err) = std::fs::write(file, version) {
+        tracing::warn!("failed to record update attempt: {err}");
+    }
+}
+
+fn notify_install_did_not_apply(events: &EventBus, version: &str) {
+    events
+        .notify(t("oneclient.updater.failed.title"))
+        .body(tf(
+            "oneclient.updater.not_applied.body",
+            &[&version, &RELEASES_URL],
+        ))
+        .link(RELEASES_URL)
+        .send();
 }
 
 fn notify_manual_update(events: &EventBus, version: &str) {
@@ -180,7 +224,11 @@ fn native_update_target(built_for: HostTarget, native: HostArch) -> Option<&'sta
     }
 }
 
-async fn download_and_install(update: Update, events: EventBus) -> anyhow::Result<()> {
+async fn download_and_install(
+    update: Update,
+    attempt_file: Option<PathBuf>,
+    events: EventBus,
+) -> anyhow::Result<()> {
     let progress_id = Uuid::new_v4();
     let version = update.version.clone();
     let label = tf("oneclient.updater.downloading", &[&version]);
@@ -211,6 +259,9 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
         let total = downloaded.get().max(1);
         events.progress(progress_id, &label, total, total);
 
+        if let Some(file) = &attempt_file {
+            record_attempt(file, &version);
+        }
         if let Err(err) = install(&update, bytes) {
             events.fail_progress(
                 progress_id,
@@ -354,6 +405,23 @@ mod tests {
         assert_eq!(target(HostOs::Windows, x64, x64), None);
         assert_eq!(target(HostOs::Windows, arm64, arm64), None);
         assert_eq!(target(HostOs::MacOs, x64, arm64), None);
+    }
+
+    #[test]
+    fn only_the_recorded_version_counts_as_attempted() {
+        let dir = std::env::temp_dir().join(format!("oneclient-attempt-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("update_attempt");
+
+        assert!(!attempted_before(&file, "2.15.0"));
+        record_attempt(&file, "2.15.0");
+        assert!(attempted_before(&file, "2.15.0"));
+        assert!(!attempted_before(&file, "2.15.1"));
+        record_attempt(&file, "2.15.1");
+        assert!(!attempted_before(&file, "2.15.0"));
+        assert!(attempted_before(&file, "2.15.1"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(windows)]

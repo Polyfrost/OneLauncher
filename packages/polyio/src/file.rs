@@ -574,7 +574,7 @@ pub async fn copy_dir_missing(
             continue;
         }
         let both_dirs = file_type.is_dir()
-            && tokio::fs::symlink_metadata(&target)
+            && tokio::fs::metadata(&target)
                 .await
                 .is_ok_and(|meta| meta.is_dir());
         if !both_dirs || !named(merge_top, &name) {
@@ -659,7 +659,7 @@ enum Placed {
 
 async fn copy_staged(src: &Path, dst: &Path, file_type: std::fs::FileType) -> PolyIOResult<Placed> {
     if !file_type.is_dir() && !file_type.is_file() {
-        return Ok(Placed::Copied);
+        return Err(std::io::Error::other("not a regular file or folder").into());
     }
 
     let mut staged_name = std::ffi::OsString::from(STAGING_PREFIX);
@@ -1647,6 +1647,42 @@ mod tests {
         assert!(rename_no_replace(&from_dir, &to_dir).await.unwrap());
         assert_eq!(std::fs::read(to_dir.join("level.dat")).unwrap(), b"import");
         assert!(!from_dir.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_dir_missing_merges_into_a_linked_folder() {
+        let dir = scratch("copy-dir-missing-link");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(src.join("resourcepacks")).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("resourcepacks").join("old.zip"), b"old").unwrap();
+        std::fs::write(src.join("resourcepacks").join("both.zip"), b"old").unwrap();
+        std::fs::write(shared.join("both.zip"), b"new").unwrap();
+        std::os::unix::fs::symlink(&shared, dst.join("resourcepacks")).unwrap();
+
+        let outcome = copy_dir_missing(&src, &dst, &[], &["resourcepacks"])
+            .await
+            .unwrap();
+
+        assert!(outcome.failed.is_empty());
+        assert_eq!(
+            outcome.kept,
+            vec![PathBuf::from("resourcepacks").join("both.zip")]
+        );
+        assert!(
+            std::fs::symlink_metadata(dst.join("resourcepacks"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(shared.join("old.zip")).unwrap(), b"old");
+        assert_eq!(std::fs::read(shared.join("both.zip")).unwrap(), b"new");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

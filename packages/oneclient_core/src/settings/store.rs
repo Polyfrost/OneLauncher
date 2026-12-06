@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use parking_lot::RwLock;
 
 use crate::{LauncherError, LauncherResult};
@@ -206,6 +208,70 @@ fn without_overrides(
     Ok(value)
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StoredDataDirs {
+    pub data_dir: Option<PathBuf>,
+    pub previous_data_dir: Option<PathBuf>,
+}
+
+pub async fn stored_data_dirs() -> Result<StoredDataDirs, String> {
+    let path = paths::settings_file().map_err(|err| err.to_string())?;
+    let fields = read_settings_object(&path).await?;
+    Ok(data_dirs_in(&fields))
+}
+
+pub async fn store_data_dirs(dirs: &StoredDataDirs) -> Result<(), String> {
+    let path = paths::settings_file().map_err(|err| err.to_string())?;
+    let _guard = SETTINGS_WRITE.lock().await;
+    write_data_dirs(&path, dirs).await
+}
+
+async fn write_data_dirs(path: &Path, dirs: &StoredDataDirs) -> Result<(), String> {
+    let mut fields = read_settings_object(path).await?;
+
+    for (key, value) in [
+        ("data_dir", &dirs.data_dir),
+        ("previous_data_dir", &dirs.previous_data_dir),
+    ] {
+        let value = serde_json::to_value(value).map_err(|err| err.to_string())?;
+        fields.insert(key.to_owned(), value);
+    }
+
+    let data = serde_json::to_string_pretty(&serde_json::Value::Object(fields))
+        .map_err(|err| err.to_string())?;
+    polyio::write_atomic(path, data)
+        .await
+        .map_err(|err| format!("Couldn't write {}: {err}", path.display()))
+}
+
+async fn read_settings_object(
+    path: &Path,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let data = polyio::read(path)
+        .await
+        .map_err(|err| format!("Couldn't read {}: {err}", path.display()))?;
+
+    match serde_json::from_slice(&data) {
+        Ok(serde_json::Value::Object(fields)) => Ok(fields),
+        Ok(_) => Err(format!("{} is not a settings file.", path.display())),
+        Err(err) => Err(format!("Couldn't read {}: {err}", path.display())),
+    }
+}
+
+fn data_dirs_in(fields: &serde_json::Map<String, serde_json::Value>) -> StoredDataDirs {
+    let dir = |key: &str| {
+        fields
+            .get(key)
+            .and_then(|value| serde_json::from_value::<Option<PathBuf>>(value.clone()).ok())
+            .flatten()
+    };
+
+    StoredDataDirs {
+        data_dir: dir("data_dir"),
+        previous_data_dir: dir("previous_data_dir"),
+    }
+}
+
 #[tracing::instrument(level = "debug", skip(services, settings))]
 pub async fn save_settings_and_apply(
     services: &crate::LauncherServices,
@@ -267,6 +333,66 @@ pub async fn save_global_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn moving_the_data_folder_touches_only_its_two_fields() {
+        let root = polyio::testing::ScratchDir::new("settings_data_dirs");
+        polyio::create_dir_all(root.path()).await.unwrap();
+        let path = root.join("settings.json");
+        polyio::write(
+            &path,
+            br#"{"theme":"midnight","data_dir":"C:\\Users\\Steve\\OneDrive\\OneClient","from_a_newer_build":[1,2]}"#.as_slice(),
+        )
+        .await
+        .unwrap();
+
+        let fields = read_settings_object(&path).await.unwrap();
+        assert_eq!(
+            data_dirs_in(&fields).data_dir,
+            Some(PathBuf::from(r"C:\Users\Steve\OneDrive\OneClient"))
+        );
+
+        let moved = StoredDataDirs {
+            data_dir: Some(PathBuf::from("/home/steve/OneClient")),
+            previous_data_dir: Some(PathBuf::from(r"C:\Users\Steve\OneDrive\OneClient")),
+        };
+        write_data_dirs(&path, &moved).await.unwrap();
+
+        let fields = read_settings_object(&path).await.unwrap();
+        assert_eq!(data_dirs_in(&fields), moved);
+        assert_eq!(fields["theme"], "midnight");
+        assert_eq!(
+            fields["from_a_newer_build"],
+            serde_json::json!([1, 2]),
+            "a field this build does not know survives"
+        );
+        assert_eq!(fields.len(), 4);
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[tokio::test]
+    async fn a_settings_file_that_does_not_parse_is_left_alone() {
+        let root = polyio::testing::ScratchDir::new("settings_data_dirs_broken");
+        polyio::create_dir_all(root.path()).await.unwrap();
+        let path = root.join("settings.json");
+        polyio::write(&path, b"{ half a file".as_slice())
+            .await
+            .unwrap();
+
+        let moved = StoredDataDirs {
+            data_dir: Some(PathBuf::from("/home/steve/OneClient")),
+            previous_data_dir: None,
+        };
+        assert!(write_data_dirs(&path, &moved).await.is_err());
+        assert_eq!(polyio::read(&path).await.unwrap(), b"{ half a file");
+
+        let missing = root.join("missing.json");
+        assert!(write_data_dirs(&missing, &moved).await.is_err());
+        assert!(!missing.exists(), "no settings file is made from nothing");
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
 
     #[tokio::test]
     async fn delayed_save_cannot_overwrite_a_later_theme_selection() {

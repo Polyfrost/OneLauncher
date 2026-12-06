@@ -143,23 +143,44 @@ pub fn in_onedrive(path: &Path) -> bool {
         return false;
     }
 
-    let roots: Vec<PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+    let roots: Vec<PathBuf> = ONEDRIVE_VARS
         .into_iter()
         .filter_map(std::env::var_os)
         .map(PathBuf::from)
         .collect();
 
-    under_any(path, &roots)
+    in_onedrive_under(path, &roots)
+}
+
+const ONEDRIVE_VARS: [&str; 3] = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"];
+
+fn in_onedrive_under(path: &Path, roots: &[PathBuf]) -> bool {
+    let target = normalized(path);
+
+    let under_root = roots
+        .iter()
+        .map(|root| normalized(root))
+        .filter(|root| !root.is_empty())
+        .any(|root| target == root || target.starts_with(&format!("{root}/")));
+
+    under_root
+        || target
+            .split('/')
+            .any(|part| part == "onedrive" || part.starts_with("onedrive - "))
 }
 
 // Windows paths are case-insensitive, so compare lowercased
-fn under_any(path: &Path, roots: &[PathBuf]) -> bool {
-    let target = PathBuf::from(path.to_string_lossy().to_lowercase());
+fn normalized(path: &Path) -> String {
+    let text = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    let text = if let Some(rest) = text.strip_prefix("//?/unc/") {
+        format!("//{rest}")
+    } else if let Some(rest) = text.strip_prefix("//?/") {
+        rest.to_owned()
+    } else {
+        text
+    };
 
-    roots
-        .iter()
-        .filter(|root| !root.as_os_str().is_empty())
-        .any(|root| target.starts_with(root.to_string_lossy().to_lowercase()))
+    text.trim_end_matches('/').to_owned()
 }
 
 fn low_space_warning(path: &Path) -> Option<String> {
@@ -189,10 +210,8 @@ pub(crate) fn available_space(path: &Path) -> Option<u64> {
 mod tests {
     use super::*;
 
-    // Drive-letter paths only parse as separate folders on Windows
-    #[cfg(windows)]
     #[test]
-    fn folders_inside_onedrive_are_spotted_whatever_the_case() {
+    fn onedrive_folders_are_spotted_whatever_the_case() {
         let roots = [
             PathBuf::new(),
             PathBuf::from(r"C:\Users\Steve\OneDrive"),
@@ -202,24 +221,63 @@ mod tests {
         let inside = [
             r"c:\users\steve\onedrive\Games\OneClient",
             r"C:\Users\Steve\OneDrive",
+            r"C:\Users\Steve\OneDrive\",
             r"C:\Users\Steve\OneDrive\Documents\OneClient",
-            r"C:\Users\Steve\OneDrive - Contoso\OneClient",
+            r"\\?\C:\Users\Steve\OneDrive\Documents\OneClient",
+            r"C:/Users/Steve/OneDrive - Contoso/OneClient",
         ];
         for path in inside {
-            assert!(under_any(Path::new(path), &roots), "{path} is in OneDrive");
+            assert!(
+                in_onedrive_under(Path::new(path), &roots),
+                "{path} is in OneDrive"
+            );
         }
 
         let outside = [
             r"C:\Users\Steve\OneDriveBackup",
-            r"C:\Users\Steve\AppData\Roaming\OneClient",
+            r"C:\Users\Steve\AppData\Roaming\Polyfrost\OneClient",
             r"D:\Games\OneClient",
+            r"\\?\D:\Games\OneClient",
         ];
         for path in outside {
             assert!(
-                !under_any(Path::new(path), &roots),
+                !in_onedrive_under(Path::new(path), &roots),
                 "{path} is not in OneDrive"
             );
         }
+    }
+
+    #[test]
+    fn a_onedrive_folder_is_spotted_without_the_env_vars() {
+        for path in [
+            r"C:\Users\Steve\OneDrive\Documents\OneClient",
+            r"E:\ONEDRIVE\OneClient",
+            r"C:\Users\Steve\onedrive - Contoso\OneClient",
+            "/Users/Steve/OneDrive/Documents/OneClient",
+        ] {
+            assert!(
+                in_onedrive_under(Path::new(path), &[]),
+                "{path} is in OneDrive"
+            );
+        }
+
+        for path in [
+            r"C:\Users\Steve\OneDriveBackup\OneClient",
+            r"C:\Users\Steve\Documents\MyOneDrive\OneClient",
+            r"C:\Users\Steve\AppData\Roaming\Polyfrost\OneClient",
+            "/Users/Steve/Games/OneClient",
+        ] {
+            assert!(
+                !in_onedrive_under(Path::new(path), &[]),
+                "{path} is not in OneDrive"
+            );
+        }
+    }
+
+    #[test]
+    fn only_windows_looks_for_onedrive() {
+        let path = Path::new(r"C:\Users\Steve\OneDrive\OneClient");
+        assert_eq!(in_onedrive(path), cfg!(windows));
     }
 
     #[tokio::test]

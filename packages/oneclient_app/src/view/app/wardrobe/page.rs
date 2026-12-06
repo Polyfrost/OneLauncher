@@ -1264,7 +1264,6 @@ impl Component for WardrobeBody {
                                         .height(Size::fill())
                                         .child(RightColumn {
                                             data: data.clone(),
-                                            section: current_section,
                                             shared,
                                         })
                                 }),

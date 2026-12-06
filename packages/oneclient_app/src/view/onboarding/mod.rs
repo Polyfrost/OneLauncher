@@ -145,10 +145,26 @@ pub(crate) fn onboarding_page(
     content: impl IntoElement,
     nav: impl IntoElement,
 ) -> impl IntoElement {
+    onboarding_page_capped(illustration, content, nav, None)
+}
+
+/// Space around a step beside its illustration, which its buttons line up with
+const DETAILS_PAD_LEFT: f32 = 24.;
+const DETAILS_PAD_RIGHT: f32 = 80.;
+/// The buttons' own space at either side
+const NAV_INSET: f32 = 40.;
+
+/// A step whose column, buttons included, is at most `max` wide beside the illustration
+pub(crate) fn onboarding_page_capped(
+    illustration: impl IntoElement,
+    content: impl IntoElement,
+    nav: impl IntoElement,
+    max: Option<f32>,
+) -> impl IntoElement {
     // Below this width the illustration would squeeze the step into a sliver, so it drops out
     // and the step takes the whole width, scrolling if it is still too tall
     let size = *Platform::get().current_window().root_size.read();
-    let compact = size.width < COMPACT_PAGE_WIDTH;
+    let compact = onboarding_compact();
     let scrollable = onboarding_needs_scroll(size.width, size.height);
 
     let body = if compact {
@@ -167,8 +183,15 @@ pub(crate) fn onboarding_page(
         let content = rect()
             .vertical()
             .width(Size::fill())
-            .padding(Gaps::new(48., 80., 40., 24.))
-            .child(content);
+            .padding(Gaps::new(48., DETAILS_PAD_RIGHT, 40., DETAILS_PAD_LEFT))
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .maybe(max.is_some(), |el| {
+                        el.max_width(Size::px(max.unwrap_or_default()))
+                    })
+                    .child(content),
+            );
         let details = if scrollable {
             ScrollView::new()
                 .width(Size::flex(1.0))
@@ -215,7 +238,33 @@ pub(crate) fn onboarding_page(
                 .background(colors::component_border())
                 .into_element()
         }))
-        .child(nav)
+        .child(if compact {
+            nav.into_element()
+        } else {
+            // Under the step's own column, so Next ends where the step does
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .content(Content::Flex)
+                .child(rect().width(Size::flex(1.0)))
+                .child(
+                    rect()
+                        .width(Size::flex(1.0))
+                        // The buttons bring their own inset
+                        .padding(Gaps::new(0., DETAILS_PAD_RIGHT - NAV_INSET, 0., 0.))
+                        .child(
+                            rect()
+                                .width(Size::fill())
+                                .maybe(max.is_some(), |el| {
+                                    el.max_width(Size::px(
+                                        DETAILS_PAD_LEFT + max.unwrap_or_default() + NAV_INSET,
+                                    ))
+                                })
+                                .child(nav),
+                        ),
+                )
+                .into_element()
+        })
         .into_element()
 }
 
@@ -247,7 +296,7 @@ pub(crate) fn onboarding_nav_action(
         .main_align(Alignment::End)
         .cross_align(Alignment::Center)
         .spacing(12.)
-        .padding(Gaps::new(0., 40., 32., 40.))
+        .padding(Gaps::new(0., NAV_INSET, 32., NAV_INSET))
         .maybe_child(back.map(|route| {
             Button::new()
                 .secondary()

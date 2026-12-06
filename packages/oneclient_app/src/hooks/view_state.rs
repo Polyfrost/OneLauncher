@@ -13,11 +13,22 @@ pub struct PersistedView {
 }
 
 pub fn use_view_state(key: &str) -> PersistedView {
+    use_view_state_with_default(key, ViewLayout::default())
+}
+
+pub fn use_view_state_with_default(key: &str, default_layout: ViewLayout) -> PersistedView {
     let key = key.to_string();
     let settings = use_settings_snapshot().settings;
     let dispatch = use_dispatch();
 
-    let initial = settings.view_state(&key);
+    let initial = settings
+        .view_states
+        .get(&key)
+        .cloned()
+        .unwrap_or(ViewState {
+            layout: default_layout,
+            ..ViewState::default()
+        });
     let init_layout = initial.layout;
     let init_sort = initial.sort.clone();
     let init_filters = initial.filters.clone();
@@ -53,7 +64,11 @@ fn apply_view_changes(
     previous: &ViewState,
     next: ViewState,
 ) {
-    let mut current = settings.view_state(key);
+    let mut current = settings
+        .view_states
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| previous.clone());
     if previous.layout != next.layout {
         current.layout = next.layout;
     }
@@ -76,6 +91,21 @@ fn apply_view_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_saved_filter_keeps_the_callers_default_layout() {
+        let mut settings = LauncherSettings::default();
+        let default = ViewState {
+            layout: ViewLayout::List,
+            ..ViewState::default()
+        };
+        let next = ViewState {
+            sort: Some("name".into()),
+            ..default.clone()
+        };
+        apply_view_changes(&mut settings, "cluster.content", &default, next.clone());
+        assert_eq!(settings.view_state("cluster.content"), next);
+    }
 
     #[test]
     fn view_changes_preserve_settings_written_since_mount() {

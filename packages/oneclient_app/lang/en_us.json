@@ -2279,6 +2279,7 @@
   "oneclient.settings.accounts.offline.username": "Username",
   "oneclient.settings.accounts.offline.username_placeholder": "Offline username",
   "oneclient.settings.accounts.refresh": "Refresh this account",
+  "oneclient.settings.accounts.edit_wardrobe": "Open wardrobe",
   "oneclient.settings.accounts.remove": "Remove account",
   "oneclient.settings.accounts.section.your_accounts": "YOUR ACCOUNTS",
   "oneclient.settings.accounts.session_expired": "Session expired. Sign in again to use this account",

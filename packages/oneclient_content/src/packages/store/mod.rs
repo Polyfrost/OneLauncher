@@ -2,8 +2,8 @@ mod download;
 mod gc;
 mod link;
 pub mod manifest;
-mod paths;
 pub mod undo;
+mod paths;
 
 pub(crate) use download::store_release_dependencies;
 pub use download::{download_external, download_version_file, ensure_artifact_file};
@@ -117,14 +117,7 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync)> {
         Self::install_to_cluster_recording_link(
-            provider_id,
-            project,
-            version,
-            cluster_id,
-            skip_compatibility,
-            force_download,
-            child,
-            ctx,
+            provider_id, project, version, cluster_id, skip_compatibility, force_download, child, ctx,
         )
         .await
         .map(|(artifact, live, _)| (artifact, live))
@@ -148,28 +141,24 @@ impl PackageStore {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
         if !skip_compatibility {
-            ensure_compatible(project, version, &cluster)?;
+            let target = super::bridge::compatibility_target(
+                project.content_type,
+                &version.loaders,
+                &cluster,
+                ctx,
+            )
+            .await?;
+            ensure_compatible(project, version, &target)?;
         }
 
         let artifact =
             Self::download_and_cache(provider_id, project, version, force_download, child, ctx)
                 .await?;
 
-        let (enabled, added_at) =
-            Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
+        let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
-        let foreign =
-            super::dependencies::foreign_loader(project.content_type, &version.loaders, &cluster);
-        Self::replace_other_versions(
-            &cluster,
-            provider_id,
-            &project.id,
-            project.content_type,
-            foreign,
-            &artifact.hash,
-            ctx,
-        )
-        .await?;
+        Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
+            .await?;
 
         let live = if enabled {
             link::try_link_materialized(&cluster, &artifact, &artifact.file_name).await
@@ -182,17 +171,14 @@ impl PackageStore {
 
     /// Bundle-owned copies are stepped over
     /// unlinking one here would have the next bundle sync put it straight back
-    #[tracing::instrument(level = "debug", skip(cluster, ctx), fields(cluster_id = cluster.id))]
+    #[tracing::instrument(level = "debug", skip(ctx))]
     pub async fn replace_other_versions(
-        cluster: &ClusterRow,
+        cluster_id: i64,
         provider: ProviderId,
         project_id: &str,
-        content_type: ContentType,
-        keep_foreign: Option<GameLoader>,
         keep_hash: &str,
         ctx: &ContentCtx,
     ) -> ContentResult<()> {
-        let cluster_id = cluster.id;
         let others = artifact_dao::list_cluster_artifacts_for_project(
             &ctx.db,
             cluster_id,
@@ -202,7 +188,32 @@ impl PackageStore {
         )
         .await?;
 
+        let keep_type = if others.is_empty() {
+            None
+        } else {
+            artifact_dao::get_artifact_by_hash(&ctx.db, keep_hash)
+                .await?
+                .and_then(|artifact| ContentType::from_repr(artifact.content_type as u8))
+        };
+        let other_loader = match keep_type {
+            Some(content_type) => {
+                let hashes: Vec<String> = others.iter().map(|link| link.hash.clone()).collect();
+                let cluster = Self::get_cluster(cluster_id, ctx).await?;
+                super::bridge::other_side_copies(&cluster, content_type, keep_hash, &hashes, ctx)
+                    .await?
+            }
+            None => Default::default(),
+        };
+
         for link in others {
+            if other_loader.contains(&link.hash) {
+                tracing::debug!(
+                    hash = %link.hash,
+                    "leaving the project's build for another loader in place"
+                );
+                continue;
+            }
+
             if bundle_dao::get_bundle_tracked(&ctx.db, cluster_id, &link.hash)
                 .await?
                 .is_some()
@@ -210,21 +221,6 @@ impl PackageStore {
                 tracing::debug!(
                     hash = %link.hash,
                     "leaving a bundle-owned version of the project in place"
-                );
-                continue;
-            }
-
-            let foreign = super::dependencies::recorded_foreign_loader(
-                &link.hash,
-                content_type,
-                cluster,
-                ctx,
-            )
-            .await;
-            if foreign.is_some() != keep_foreign.is_some() {
-                tracing::debug!(
-                    hash = %link.hash,
-                    "leaving the project's build for another loader in place"
                 );
                 continue;
             }
@@ -302,13 +298,8 @@ impl PackageStore {
 
         let name = cluster_file_name.unwrap_or(&artifact.file_name);
 
-        let (link, added_at) = artifact_dao::link_cluster_artifact_recording_addition(
-            &ctx.db,
-            cluster.id,
-            &artifact.hash,
-            name,
-        )
-        .await?;
+        let (link, added_at) =
+            artifact_dao::link_cluster_artifact_recording_addition(&ctx.db, cluster.id, &artifact.hash, name).await?;
 
         Ok((link.enabled != 0, added_at))
     }

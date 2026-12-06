@@ -8,7 +8,7 @@ use oneclient_common::domain::ProviderId;
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::dependencies::recorded_foreign_loader;
+use crate::packages::bridge::{Bridges, bridged_hashes, recorded_loaders};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -26,24 +26,25 @@ pub async fn reconcile_duplicate_activity(
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
     let mut switched_off = Vec::new();
 
-    let mut foreign = HashSet::new();
-    let shared: HashSet<String> = group_duplicates(&linked, &foreign)
-        .into_iter()
-        .flat_map(|(_, copies)| copies.into_iter().map(|copy| copy.hash))
-        .collect();
-    if !shared.is_empty() {
-        let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-        for info in linked.iter().filter(|info| shared.contains(&info.hash)) {
-            if recorded_foreign_loader(&info.hash, info.content_type, &cluster, ctx)
-                .await
-                .is_some()
-            {
-                foreign.insert(info.hash.clone());
+    let mut bridged = HashSet::new();
+    let bridges = Bridges::from_linked(&linked);
+    if bridges.any() {
+        let shared: Vec<String> = group_duplicates(&linked, &bridged)
+            .into_iter()
+            .flat_map(|(_, copies)| copies.into_iter().map(|copy| copy.hash))
+            .collect();
+        if !shared.is_empty() {
+            let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+            let mut loaders = HashMap::new();
+            for hash in shared {
+                let recorded = recorded_loaders(&hash, ctx).await;
+                loaders.insert(hash, recorded);
             }
+            bridged = bridged_hashes(&linked, &loaders, &cluster, bridges);
         }
     }
 
-    for hash in duplicates_to_disable(&linked, &foreign) {
+    for hash in duplicates_to_disable(&linked, &bridged) {
         tracing::info!(
             cluster_id,
             %hash,
@@ -57,10 +58,10 @@ pub async fn reconcile_duplicate_activity(
     Ok(switched_off)
 }
 
-fn duplicates_to_disable(linked: &[LinkedArtifactInfo], foreign: &HashSet<String>) -> Vec<String> {
+fn duplicates_to_disable(linked: &[LinkedArtifactInfo], bridged: &HashSet<String>) -> Vec<String> {
     let mut out = Vec::new();
 
-    for (_, copies) in group_duplicates(linked, foreign) {
+    for (_, copies) in group_duplicates(linked, bridged) {
         let live: Vec<&Copy> = copies.iter().filter(|copy| copy.enabled).collect();
         if live.len() < 2 {
             continue;
@@ -85,7 +86,7 @@ fn duplicates_to_disable(linked: &[LinkedArtifactInfo], foreign: &HashSet<String
 /// two of those are two packages not two copies
 fn group_duplicates(
     linked: &[LinkedArtifactInfo],
-    foreign: &HashSet<String>,
+    bridged: &HashSet<String>,
 ) -> Vec<((ProviderId, String, bool), Vec<Copy>)> {
     let mut by_project: HashMap<(ProviderId, String, bool), Vec<Copy>> = HashMap::new();
 
@@ -95,7 +96,7 @@ fn group_duplicates(
         };
 
         by_project
-            .entry((provider, project_id, foreign.contains(&info.hash)))
+            .entry((provider, project_id, bridged.contains(&info.hash)))
             .or_default()
             .push(Copy {
                 hash: info.hash.clone(),
@@ -120,6 +121,8 @@ fn newest<'a>(copies: impl IntoIterator<Item = &'a Copy>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packages::GameLoader;
+    use crate::packages::bridge::tests::{cluster, connector, kilt};
     use oneclient_common::domain::ContentType;
     use oneclient_db::models::SeenStatus;
 
@@ -290,60 +293,100 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_build_for_another_loader_is_not_a_duplicate() {
-        let foreign = HashSet::from(["neoforge".to_string()]);
-        let disable = duplicates_to_disable(
-            &[
-                info(
-                    Some("resourcefullib"),
-                    "fabric",
-                    true,
-                    Some("2026-01-01T00:00:00Z"),
-                ),
-                info(
-                    Some("resourcefullib"),
-                    "neoforge",
-                    true,
-                    Some("2026-06-01T00:00:00Z"),
-                ),
-            ],
-            &foreign,
-        );
+    fn resourcefullib(fabric_on: bool, neo_on: bool) -> Vec<LinkedArtifactInfo> {
+        vec![
+            info(Some("kilt"), "kilt", true, None),
+            info(
+                Some("resourcefullib"),
+                "rl-fabric",
+                fabric_on,
+                Some("2026-01-01T00:00:00Z"),
+            ),
+            info(
+                Some("resourcefullib"),
+                "rl-neoforge",
+                neo_on,
+                Some("2026-06-01T00:00:00Z"),
+            ),
+        ]
+    }
 
+    fn neoforge_loaders() -> HashMap<String, Vec<GameLoader>> {
+        HashMap::from([
+            ("rl-fabric".to_string(), vec![GameLoader::Fabric]),
+            ("rl-neoforge".to_string(), vec![GameLoader::NeoForge]),
+        ])
+    }
+
+    #[test]
+    fn with_kilt_both_loader_builds_stay_on() {
+        let linked = resourcefullib(true, true);
+        let fabric = cluster(GameLoader::Fabric, "1.21.1");
+        let bridged = bridged_hashes(&linked, &neoforge_loaders(), &fabric, kilt());
+
+        assert_eq!(bridged, HashSet::from(["rl-neoforge".to_string()]));
         assert!(
-            disable.is_empty(),
-            "Kilt needs the Fabric and the NeoForge build of a library on together"
+            duplicates_to_disable(&linked, &bridged).is_empty(),
+            "nothing is switched off, so the launch cleanup leaves both jars in mods"
         );
     }
 
     #[test]
-    fn two_builds_for_another_loader_still_resolve_to_the_newest() {
-        let foreign = HashSet::from(["neo-old".to_string(), "neo-new".to_string()]);
-        let disable = duplicates_to_disable(
-            &[
-                info(
-                    Some("resourcefullib"),
-                    "fabric",
-                    true,
-                    Some("2026-01-01T00:00:00Z"),
-                ),
-                info(
-                    Some("resourcefullib"),
-                    "neo-old",
-                    true,
-                    Some("2026-02-01T00:00:00Z"),
-                ),
-                info(
-                    Some("resourcefullib"),
-                    "neo-new",
-                    true,
-                    Some("2026-06-01T00:00:00Z"),
-                ),
-            ],
-            &foreign,
-        );
+    fn without_a_bridge_the_older_loader_build_is_switched_off() {
+        let linked = resourcefullib(true, true);
+        let fabric = cluster(GameLoader::Fabric, "1.21.1");
+        let bridged = bridged_hashes(&linked, &neoforge_loaders(), &fabric, Bridges::default());
 
-        assert_eq!(disable, vec!["neo-old".to_string()]);
+        assert!(bridged.is_empty());
+        assert_eq!(
+            duplicates_to_disable(&linked, &bridged),
+            vec!["rl-fabric".to_string()]
+        );
+    }
+
+    #[test]
+    fn with_kilt_two_neoforge_builds_still_resolve_to_the_newest() {
+        let mut linked = resourcefullib(true, true);
+        linked.push(info(
+            Some("resourcefullib"),
+            "rl-neoforge-old",
+            true,
+            Some("2026-03-01T00:00:00Z"),
+        ));
+        let mut loaders = neoforge_loaders();
+        loaders.insert("rl-neoforge-old".to_string(), vec![GameLoader::NeoForge]);
+        let fabric = cluster(GameLoader::Fabric, "1.21.1");
+        let bridged = bridged_hashes(&linked, &loaders, &fabric, kilt());
+
+        assert_eq!(
+            duplicates_to_disable(&linked, &bridged),
+            vec!["rl-neoforge-old".to_string()]
+        );
+    }
+
+    #[test]
+    fn forge_and_neoforge_copies_on_neoforge_1_20_1_still_dedup() {
+        let linked = vec![
+            info(Some("connector"), "connector", true, None),
+            info(Some("jei"), "jei-forge", true, Some("2026-01-01T00:00:00Z")),
+            info(
+                Some("jei"),
+                "jei-neoforge",
+                true,
+                Some("2026-06-01T00:00:00Z"),
+            ),
+        ];
+        let loaders = HashMap::from([
+            ("jei-forge".to_string(), vec![GameLoader::Forge]),
+            ("jei-neoforge".to_string(), vec![GameLoader::NeoForge]),
+        ]);
+        let neoforge = cluster(GameLoader::NeoForge, "1.20.1");
+        let bridged = bridged_hashes(&linked, &loaders, &neoforge, connector());
+
+        assert!(bridged.is_empty());
+        assert_eq!(
+            duplicates_to_disable(&linked, &bridged),
+            vec!["jei-forge".to_string()]
+        );
     }
 }

@@ -7,12 +7,13 @@ use oneclient_events::VersionRange;
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::bridge::{Bridges, as_loader, bridged_loader, recorded_bridged_loader};
 use crate::packages::local_manifest::read_jar_mod_id;
 use crate::packages::provider::PackageProvider;
 use crate::packages::store::{PackageStore, artifact_absolute_path};
 use crate::packages::types::{
-    DependencyKind, ProjectDetail, ReleaseType, SearchFilters, VersionDependency, VersionDetail,
-    VersionSummary,
+    DependencyKind, LinkedArtifactInfo, ProjectDetail, ReleaseType, SearchFilters,
+    VersionDependency, VersionDetail, VersionSummary,
 };
 
 /// Caps the transitive walk so a provider serving a cycle can't spin forever
@@ -56,9 +57,24 @@ pub async fn resolve_required(
 
     let provider = ctx.providers.get(provider_id)?;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+    let bridges = Bridges::from_linked(&linked);
+    let root_bridged = bridged_loader(ContentType::Mod, &root.loaders, &cluster, bridges);
 
     // Seeded with installed projects and the root against refetches and self-referencing graphs
-    let mut seen = installed_project_ids(provider_id, cluster_id, ctx).await?;
+    let mut seen = installed_project_ids(
+        provider_id,
+        linked,
+        &cluster,
+        bridges,
+        root_bridged.is_some(),
+        ctx,
+    )
+    .await;
+    let cluster = match root_bridged {
+        Some(loader) => as_loader(&cluster, loader),
+        None => cluster,
+    };
     seen.insert(root.project_id.clone());
 
     // Read only once something fails to resolve, it opens every jar in the cluster
@@ -520,51 +536,31 @@ fn fits_cluster(version: &VersionSummary, cluster: &ClusterRow, loader: GameLoad
     version.loaders.is_empty() || version.loaders.iter().any(|l| loader.compatible_with(*l))
 }
 
-#[must_use]
-pub(crate) fn foreign_loader(
-    content_type: ContentType,
-    loaders: &[GameLoader],
-    cluster: &ClusterRow,
-) -> Option<GameLoader> {
-    let cluster_loader =
-        GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
-    if content_type != ContentType::Mod
-        || !cluster_loader.is_modded()
-        || loaders.iter().any(|l| cluster_loader.compatible_with(*l))
-    {
-        return None;
-    }
-    loaders.first().copied()
-}
-
-pub(crate) async fn recorded_foreign_loader(
-    hash: &str,
-    content_type: ContentType,
-    cluster: &ClusterRow,
-    ctx: &ContentCtx,
-) -> Option<GameLoader> {
-    if content_type != ContentType::Mod {
-        return None;
-    }
-    let release = artifact_dao::get_release_by_hash(&ctx.db, hash)
-        .await
-        .ok()
-        .flatten()?;
-    let loaders: Vec<GameLoader> = serde_json::from_str(&release.mc_loaders).unwrap_or_default();
-    foreign_loader(content_type, &loaders, cluster)
-}
-
 async fn installed_project_ids(
     provider_id: ProviderId,
-    cluster_id: i64,
+    linked: Vec<LinkedArtifactInfo>,
+    cluster: &ClusterRow,
+    bridges: Bridges,
+    root_bridged: bool,
     ctx: &ContentCtx,
-) -> ContentResult<HashSet<String>> {
-    Ok(PackageStore::list_linked_artifacts(cluster_id, ctx)
-        .await?
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for linked in linked
         .into_iter()
         .filter(|linked| linked.provider == Some(provider_id))
-        .filter_map(|linked| linked.project_id)
-        .collect())
+    {
+        let Some(project_id) = linked.project_id else {
+            continue;
+        };
+        let bridged =
+            recorded_bridged_loader(&linked.hash, linked.content_type, cluster, bridges, ctx)
+                .await
+                .is_some();
+        if bridged == root_bridged {
+            ids.insert(project_id);
+        }
+    }
+    ids
 }
 
 /// Bundles can ship a library from outside the provider, like Fabric Language Kotlin on 1.8.9
@@ -930,50 +926,5 @@ mod tests {
     fn search_hits_are_compared_without_punctuation_or_case() {
         assert_eq!(squash("entity_texture_features"), "entitytexturefeatures");
         assert_eq!(squash("Entity-Texture Features"), "entitytexturefeatures");
-    }
-
-    #[test]
-    fn a_neoforge_build_on_fabric_is_foreign() {
-        let fabric = cluster(GameLoader::Fabric, "1.21.1");
-
-        assert_eq!(
-            foreign_loader(ContentType::Mod, &[GameLoader::NeoForge], &fabric),
-            Some(GameLoader::NeoForge)
-        );
-        assert_eq!(
-            foreign_loader(ContentType::Mod, &[GameLoader::Fabric], &fabric),
-            None
-        );
-        assert_eq!(
-            foreign_loader(
-                ContentType::Mod,
-                &[GameLoader::NeoForge, GameLoader::Fabric],
-                &fabric
-            ),
-            None,
-            "a jar that also runs on Fabric is the cluster's own build"
-        );
-        assert_eq!(foreign_loader(ContentType::Mod, &[], &fabric), None);
-    }
-
-    #[test]
-    fn only_mods_have_a_foreign_build() {
-        let fabric = cluster(GameLoader::Fabric, "1.21.1");
-
-        assert_eq!(
-            foreign_loader(ContentType::ResourcePack, &[GameLoader::Vanilla], &fabric),
-            None,
-            "a resource pack tagged minecraft is not a build for another loader"
-        );
-    }
-
-    #[test]
-    fn a_fabric_build_on_quilt_is_the_clusters_own() {
-        let quilt = cluster(GameLoader::Quilt, "1.21.1");
-
-        assert_eq!(
-            foreign_loader(ContentType::Mod, &[GameLoader::Fabric], &quilt),
-            None
-        );
     }
 }

@@ -13,6 +13,7 @@ pub mod store;
 pub mod types;
 pub mod updates;
 
+mod bridge;
 mod file_identity;
 pub mod markdown;
 

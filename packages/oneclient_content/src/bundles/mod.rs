@@ -7,6 +7,7 @@ pub(crate) mod overrides;
 pub(crate) mod polymrpack;
 mod types;
 mod updates;
+mod version_pin;
 
 pub use error::BundleError;
 pub use install::{
@@ -32,6 +33,11 @@ pub use types::{
     ApplyBundleUpdatesResult, BundleArchive, BundleFile, BundleFileKind, BundleFileType,
     BundleManifest, BundleOptionalPackage, BundlePackageAddition, BundlePackageRemoval,
     BundlePackageUpdate, BundleUpdateCheckResult, BundleWithUpdateStatus, FileUpdateStatus,
+};
+pub use version_pin::{
+    PinTarget, bundle_pin_target, hand_back_to_bundle, pin_bundle_package, pin_target,
+    pinned_owners, pinned_packages, release_bundle_package_pin, same_game_file, shipped_file,
+    switch_bundle_package_version,
 };
 pub use updates::{
     BUNDLE_APPLY_BUDGET, Prefetches, apply_bundle_updates, apply_bundle_updates_with,

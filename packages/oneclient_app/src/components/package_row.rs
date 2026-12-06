@@ -69,6 +69,7 @@ pub struct PackageEntry {
     pub author: String,
     pub version: Option<String>,
     pub version_id: Option<String>,
+    pub bundle_version_id: Option<String>,
     pub description: String,
     pub icon_url: Option<String>,
     pub size: u64,
@@ -138,7 +139,12 @@ impl PackageEntry {
     }
 
     fn version_picker(&self, cluster_id: i64, content_type: ContentType) -> Option<Element> {
-        if !self.update_checkable() || self.locked || self.copy_status.is_some() {
+        if !self.installed
+            || !ProviderId::REMOTE_PROVIDERS.contains(&self.provider)
+            || self.locked
+            || self.copy_status.is_some()
+            || (self.in_bundle() && self.bundle_version_id.is_none())
+        {
             return None;
         }
         Some(
@@ -151,6 +157,7 @@ impl PackageEntry {
                 name: self.name.clone(),
                 version_id: self.version_id.clone()?,
                 version_label: self.version.clone().filter(|v| !v.is_empty())?,
+                bundle_version_id: self.bundle_version_id.clone(),
             }
             .into_element(),
         )

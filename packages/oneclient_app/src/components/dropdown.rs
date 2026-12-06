@@ -80,7 +80,6 @@ impl Dropdown {
         self
     }
 
-    /// Sizes the trigger to its label and gives the menu its own width
     pub fn fit(mut self, menu_width: f32) -> Self {
         self.fit_menu_width = Some(menu_width);
         self

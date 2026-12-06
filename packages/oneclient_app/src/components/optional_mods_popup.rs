@@ -116,6 +116,7 @@ fn entry_from_item(
             .unwrap_or_default(),
         version: None,
         version_id: None,
+        bundle_version_id: None,
         description: cached
             .map(|cached| cached.summary.clone())
             .unwrap_or_default(),

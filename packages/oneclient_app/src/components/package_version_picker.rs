@@ -11,7 +11,6 @@ use crate::i18n::{t, tf};
 
 const MENU_W: f32 = 240.;
 
-/// Fetches the version list only once opened so a long mod list costs no provider calls
 #[derive(Clone, PartialEq)]
 pub struct PackageVersionPicker {
     pub cluster_id: i64,
@@ -22,6 +21,7 @@ pub struct PackageVersionPicker {
     pub name: String,
     pub version_id: String,
     pub version_label: String,
+    pub bundle_version_id: Option<String>,
 }
 
 fn version_label(version: &VersionSummary) -> String {
@@ -70,6 +70,11 @@ impl Component for PackageVersionPicker {
                             "oneclient.components.package_version_picker.installed",
                             &[&label],
                         )
+                    } else if self.bundle_version_id.as_deref() == Some(&version.version_id) {
+                        tf(
+                            "oneclient.components.package_version_picker.bundled",
+                            &[&label],
+                        )
                     } else {
                         label
                     }
@@ -96,18 +101,21 @@ impl Component for PackageVersionPicker {
                 if version.version_id == picker.version_id {
                     return;
                 }
-                dispatch.apply_package_update(BrowserPackageUpdate {
-                    cluster_id: picker.cluster_id,
-                    hash: picker.hash.clone(),
-                    provider: picker.provider,
-                    project_id: picker.project_id.clone(),
-                    installed_version_id: picker.version_id.clone(),
-                    installed_version_name: picker.version_label.clone(),
-                    latest_version_id: version.version_id.clone(),
-                    latest_version_name: version_label(version),
-                    display_name: picker.name.clone(),
-                    skipped: false,
-                });
+                dispatch.switch_package_version(
+                    BrowserPackageUpdate {
+                        cluster_id: picker.cluster_id,
+                        hash: picker.hash.clone(),
+                        provider: picker.provider,
+                        project_id: picker.project_id.clone(),
+                        installed_version_id: picker.version_id.clone(),
+                        installed_version_name: picker.version_label.clone(),
+                        latest_version_id: version.version_id.clone(),
+                        latest_version_name: version_label(version),
+                        display_name: picker.name.clone(),
+                        skipped: false,
+                    },
+                    picker.bundle_version_id.clone(),
+                );
             })
     }
 }

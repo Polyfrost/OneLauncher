@@ -159,9 +159,12 @@ async fn check_updates(
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
 
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let pinned =
+        crate::bundles::pinned_packages(&bundle_dao::list_overrides(&ctx.db, cluster_id).await?);
     let bundle_projects: HashSet<String> = tracked
         .iter()
         .filter_map(|row| row.package_id.clone())
+        .chain(pinned)
         .collect();
     let bundle_hashes: HashSet<String> = tracked.into_iter().map(|row| row.hash).collect();
 

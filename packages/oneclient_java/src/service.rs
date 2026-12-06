@@ -49,12 +49,24 @@ pub struct JavaService {
     store: Arc<dyn JavaStore>,
     net: RequestClient,
     events: EventBus,
+    host: String,
 }
 
 impl JavaService {
     #[must_use]
     pub fn new(store: Arc<dyn JavaStore>, net: RequestClient, events: EventBus) -> Self {
-        Self { store, net, events }
+        Self {
+            store,
+            net,
+            events,
+            host: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = host.into();
+        self
     }
 
     #[must_use]
@@ -70,9 +82,16 @@ impl JavaService {
     #[tracing::instrument(level = "debug", skip(self))]
     pub async fn list_runtimes(&self) -> JavaResult<Vec<JavaRuntime>> {
         let mut runtimes = Vec::new();
-        for runtime in self.store.list().await? {
-            if recorded_by_other_os(&runtime) {
+        for mut runtime in self.store.list().await? {
+            if !self.recorded_here(&runtime) {
+                if usable_here(&runtime) {
+                    runtimes.push(runtime);
+                }
                 continue;
+            }
+            if runtime.host.is_empty() && !self.host.is_empty() && usable_here(&runtime) {
+                runtime.host.clone_from(&self.host);
+                runtime = self.store.upsert(&runtime).await?;
             }
             if runtime.probe_version == PROBE_VERSION {
                 runtimes.push(runtime);
@@ -113,10 +132,14 @@ impl JavaService {
 
     #[tracing::instrument(level = "debug", skip(self))]
     async fn revalidate(&self, runtime: JavaRuntime) -> JavaResult<Option<JavaRuntime>> {
-        if recorded_by_other_os(&runtime) {
+        if !self.recorded_here(&runtime) {
+            if usable_here(&runtime) {
+                return Ok(Some(runtime));
+            }
             tracing::debug!(
                 path = %runtime.absolute_path,
-                "skipping a Java runtime recorded by another OS sharing this data folder"
+                host = %runtime.host,
+                "skipping a Java runtime another install recorded in this data folder"
             );
             return Ok(None);
         }
@@ -706,10 +729,21 @@ impl JavaService {
             os_arch: info.os_arch.clone(),
             is_jdk: info.is_jdk,
             probe_version: PROBE_VERSION,
+            host: self.host.clone(),
         };
 
         Ok(self.store.upsert(&runtime).await?)
     }
+
+    fn recorded_here(&self, runtime: &JavaRuntime) -> bool {
+        Path::new(&runtime.absolute_path).is_absolute()
+            && (runtime.host.is_empty() || self.host.is_empty() || runtime.host == self.host)
+    }
+}
+
+fn usable_here(runtime: &JavaRuntime) -> bool {
+    let path = Path::new(&runtime.absolute_path);
+    path.is_absolute() && path.is_file()
 }
 
 fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
@@ -718,10 +752,6 @@ fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
     } else {
         vec![HostTarget::fallback_arch()]
     }
-}
-
-fn recorded_by_other_os(runtime: &JavaRuntime) -> bool {
-    !Path::new(&runtime.absolute_path).is_absolute()
 }
 
 /// A located runtime displaces a recorded one by being a fixed build
@@ -812,6 +842,7 @@ mod tests {
             os_arch: "aarch64".into(),
             is_jdk: true,
             probe_version: PROBE_VERSION - 1,
+            host: String::new(),
         };
         store.upsert(&runtime).await.unwrap();
 
@@ -840,6 +871,7 @@ mod tests {
             os_arch: "amd64".into(),
             is_jdk: true,
             probe_version: PROBE_VERSION - 1,
+            host: String::new(),
         };
         store.upsert(&runtime).await.unwrap();
 
@@ -861,6 +893,107 @@ mod tests {
             1,
             "the other OS still launches with it"
         );
+    }
+
+    fn hosted_service(store: Arc<crate::store::MemoryJavaStore>, host: &str) -> JavaService {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        JavaService::new(store, net, EventBus::new(tx)).with_host(host)
+    }
+
+    fn recorded(path: &Path, host: &str) -> JavaRuntime {
+        JavaRuntime {
+            absolute_path: path.to_string_lossy().into_owned(),
+            major: 21,
+            version: "21.0.5".into(),
+            vendor: JavaVendor::Zulu,
+            os_arch: "amd64".into(),
+            is_jdk: true,
+            probe_version: PROBE_VERSION,
+            host: host.into(),
+        }
+    }
+
+    fn scratch_java(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oneclient-java-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("java");
+        std::fs::write(&exe, b"").unwrap();
+        exe
+    }
+
+    #[tokio::test]
+    async fn a_missing_runtime_another_install_recorded_is_kept() {
+        let missing = std::env::temp_dir().join("oneclient-java-other-host/bin/java");
+        let store = crate::store::MemoryJavaStore::new();
+        store
+            .upsert(&JavaRuntime {
+                probe_version: PROBE_VERSION - 1,
+                ..recorded(&missing, "other-install")
+            })
+            .await
+            .unwrap();
+        let service = hosted_service(store.clone(), "this-install");
+
+        assert!(service.list_runtimes().await.unwrap().is_empty());
+        assert!(
+            service
+                .runtime_for_profile(Some(&missing.to_string_lossy()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_runtime_this_install_recorded_is_forgotten() {
+        let missing = std::env::temp_dir().join("oneclient-java-this-host/bin/java");
+        let store = crate::store::MemoryJavaStore::new();
+        store
+            .upsert(&JavaRuntime {
+                probe_version: PROBE_VERSION - 1,
+                ..recorded(&missing, "this-install")
+            })
+            .await
+            .unwrap();
+        let service = hosted_service(store.clone(), "this-install");
+
+        assert!(service.list_runtimes().await.unwrap().is_empty());
+        assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_runtime_another_install_recorded_is_used_when_reachable() {
+        let exe = scratch_java("reachable");
+        let store = crate::store::MemoryJavaStore::new();
+        store
+            .upsert(&recorded(&exe, "other-install"))
+            .await
+            .unwrap();
+        let service = hosted_service(store.clone(), "this-install");
+
+        let listed = service.list_runtimes().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].host, "other-install",
+            "using it does not take it over"
+        );
+
+        std::fs::remove_dir_all(exe.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn an_untagged_runtime_found_on_disk_is_tagged() {
+        let exe = scratch_java("untagged");
+        let store = crate::store::MemoryJavaStore::new();
+        store.upsert(&recorded(&exe, "")).await.unwrap();
+        let service = hosted_service(store.clone(), "this-install");
+
+        service.list_runtimes().await.unwrap();
+        assert_eq!(store.list().await.unwrap()[0].host, "this-install");
+
+        std::fs::remove_dir_all(exe.parent().unwrap()).ok();
     }
 
     #[test]
@@ -897,6 +1030,7 @@ mod tests {
             os_arch: "x64".to_string(),
             is_jdk,
             probe_version: PROBE_VERSION,
+            host: String::new(),
         }
     }
 
@@ -939,6 +1073,7 @@ mod tests {
             os_arch: other.os_arch().into(),
             is_jdk: true,
             probe_version: PROBE_VERSION,
+            host: String::new(),
         };
         let located = |version: &str, arch: HostArch, is_jdk| JavaCheckInfo {
             version: version.into(),

@@ -84,11 +84,16 @@ impl LauncherState {
         services.requester.set_config(net_config);
         let auth =
             Arc::new(AuthService::load(services.requester.clone(), services.events.clone()).await?);
+        let host = crate::relocate::install_id().await.unwrap_or_else(|err| {
+            tracing::warn!("Java runtimes are not tagged with this install: {err}");
+            String::new()
+        });
         let java = JavaService::new(
             std::sync::Arc::new(crate::java_store::SqlJavaStore::new(services.db.clone())),
             services.requester.clone(),
             services.events.clone(),
-        );
+        )
+        .with_host(host);
         let discord = DiscordRpc::spawn(settings.discord_enabled);
 
         let clusters = ClusterManager::new(services.db.clone());

@@ -186,6 +186,9 @@ fn dialog(
             rect()
                 .horizontal()
                 .width(Size::fill())
+                // Wrapping keeps the rightmost button from being squeezed into
+                // one-letter-per-line text when the row runs out of width
+                .content(Content::wrap_spacing(8.))
                 .cross_align(Alignment::Center)
                 .main_align(Alignment::End)
                 .spacing(8.)

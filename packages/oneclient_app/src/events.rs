@@ -148,8 +148,9 @@ impl EventPump {
 
     fn flush_game_logs(&mut self, pending_logs: &mut Vec<(i64, String)>) {
         if !pending_logs.is_empty() {
+            let keep = live_log_lines(&self.station);
             let mut guard = self.station.write_channel(AppChannel::Game);
-            append_game_logs(&mut guard.game, pending_logs.drain(..));
+            append_game_logs(&mut guard.game, pending_logs.drain(..), keep);
         }
     }
 
@@ -235,9 +236,17 @@ impl EventPump {
         if stages.is_empty() && failed.is_none() && crashed.is_empty() {
             pending_logs.extend(logs);
         } else {
+            let keep = live_log_lines(&self.station);
             let mut guard = self.station.write_channel(AppChannel::Game);
-            folded.crashed =
-                apply_game_status(&mut guard.game, pending_logs, stages, logs, failed, crashed);
+            folded.crashed = apply_game_status(
+                &mut guard.game,
+                pending_logs,
+                stages,
+                logs,
+                failed,
+                crashed,
+                keep,
+            );
         }
 
         let mut toasts: Vec<ChatToast> = Vec::new();
@@ -402,10 +411,39 @@ impl EventPump {
     }
 }
 
-fn append_game_logs(game: &mut GameState, logs: impl IntoIterator<Item = (i64, String)>) {
+/// The live buffer only keeps the newest lines of a session while the whole log
+/// stays in `cluster-output.log`. A chatty modded session runs to hundreds of
+/// thousands of lines, so how many are kept is up to the user with `0` meaning
+/// no limit
+fn live_log_lines(station: &RadioStation<AppState, AppChannel>) -> usize {
+    station.peek().settings.settings.live_log_lines
+}
+
+fn append_game_logs(
+    game: &mut GameState,
+    logs: impl IntoIterator<Item = (i64, String)>,
+    keep: usize,
+) {
+    let mut touched: Vec<i64> = Vec::new();
+
     for (cluster_id, line) in logs {
+        if !touched.contains(&cluster_id) {
+            touched.push(cluster_id);
+        }
         let buffer = game.logs.entry(cluster_id).or_default();
         std::sync::Arc::make_mut(buffer).push(std::sync::Arc::from(line));
+    }
+
+    // Trimmed once per batch rather than per line draining the front of the
+    // buffer on every line would shift the whole thing every time
+    for cluster_id in touched {
+        let Some(buffer) = game.logs.get_mut(&cluster_id) else {
+            continue;
+        };
+        let buffer = std::sync::Arc::make_mut(buffer);
+        if keep > 0 && buffer.len() > keep {
+            buffer.drain(..buffer.len() - keep);
+        }
     }
 }
 
@@ -416,9 +454,10 @@ fn apply_game_status(
     logs: Vec<(i64, String)>,
     failed: Option<(i64, String)>,
     crashed: Vec<oneclient_events::GameCrash>,
+    keep: usize,
 ) -> bool {
     // Logs from earlier batches must land before Checking resets the buffer.
-    append_game_logs(game, pending_logs.drain(..));
+    append_game_logs(game, pending_logs.drain(..), keep);
     for (cluster_id, stage) in stages {
         game.stages.insert(cluster_id, stage);
         if stage == LaunchStage::Checking {
@@ -428,7 +467,7 @@ fn apply_game_status(
                 .insert(cluster_id, std::sync::Arc::new(Vec::new()));
         }
     }
-    append_game_logs(game, logs);
+    append_game_logs(game, logs, keep);
     if let Some((cluster_id, message)) = failed {
         game.stages.insert(cluster_id, LaunchStage::Exited);
         game.error = Some(message);
@@ -447,6 +486,7 @@ fn apply_game_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oneclient_core::settings::DEFAULT_LIVE_LOG_LINES;
 
     #[test]
     fn checking_discards_only_its_previous_session_logs() {
@@ -460,6 +500,7 @@ mod tests {
             vec![(1, "new session".into())],
             None,
             Vec::new(),
+            DEFAULT_LIVE_LOG_LINES,
         );
 
         assert!(pending.is_empty());
@@ -480,6 +521,7 @@ mod tests {
             vec![(1, "third".into())],
             Some((1, "launch failed".into())),
             Vec::new(),
+            DEFAULT_LIVE_LOG_LINES,
         );
 
         assert!(pending.is_empty());
@@ -487,6 +529,66 @@ mod tests {
         assert_eq!(lines, ["first", "second", "third"]);
         assert_eq!(game.stage(1), Some(LaunchStage::Exited));
         assert_eq!(game.error.as_deref(), Some("launch failed"));
+    }
+
+    #[test]
+    fn live_log_keeps_only_its_most_recent_lines() {
+        let mut game = GameState::default();
+        let overflow = 500;
+
+        append_game_logs(
+            &mut game,
+            (0..DEFAULT_LIVE_LOG_LINES + overflow).map(|n| (1, format!("line {n}"))),
+            DEFAULT_LIVE_LOG_LINES,
+        );
+
+        let buffer = &game.logs[&1];
+        assert_eq!(buffer.len(), DEFAULT_LIVE_LOG_LINES);
+        assert_eq!(buffer[0].as_ref(), format!("line {overflow}"));
+        assert_eq!(
+            buffer[DEFAULT_LIVE_LOG_LINES - 1].as_ref(),
+            format!("line {}", DEFAULT_LIVE_LOG_LINES + overflow - 1)
+        );
+    }
+
+    #[test]
+    fn live_log_trim_leaves_other_instances_alone() {
+        let mut game = GameState::default();
+        append_game_logs(
+            &mut game,
+            vec![(2, "other instance".into())],
+            DEFAULT_LIVE_LOG_LINES,
+        );
+
+        append_game_logs(
+            &mut game,
+            (0..DEFAULT_LIVE_LOG_LINES + 10).map(|n| (1, format!("line {n}"))),
+            DEFAULT_LIVE_LOG_LINES,
+        );
+
+        assert_eq!(game.logs[&1].len(), DEFAULT_LIVE_LOG_LINES);
+        assert_eq!(game.logs[&2].len(), 1);
+        assert_eq!(game.logs[&2][0].as_ref(), "other instance");
+    }
+
+    #[test]
+    fn the_kept_line_count_follows_the_user_setting() {
+        let mut game = GameState::default();
+
+        append_game_logs(&mut game, (0..10).map(|n| (1, format!("line {n}"))), 4);
+
+        assert_eq!(game.logs[&1].len(), 4);
+        assert_eq!(game.logs[&1][0].as_ref(), "line 6");
+        assert_eq!(game.logs[&1][3].as_ref(), "line 9");
+    }
+
+    #[test]
+    fn a_zero_limit_keeps_the_whole_session() {
+        let mut game = GameState::default();
+
+        append_game_logs(&mut game, (0..100).map(|n| (1, format!("line {n}"))), 0);
+
+        assert_eq!(game.logs[&1].len(), 100);
     }
 }
 

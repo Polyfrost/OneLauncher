@@ -97,6 +97,11 @@ fn moved(outcome: &RelocationOutcome, actions: Actions, started: bool) -> Elemen
         });
     }
 
+    let mut row = buttons();
+    if started {
+        row = row.child(back_button(actions, started));
+    }
+
     screen()
         .child(heading(
             IconType::FolderCheck,
@@ -112,7 +117,7 @@ fn moved(outcome: &RelocationOutcome, actions: Actions, started: bool) -> Elemen
                 .color(colors::fg_secondary()),
         )
         .child(
-            buttons().child(back_button(actions, started)).child(
+            row.child(
                 Button::new()
                     .primary()
                     .on_press(|_| crate::platform::quit())

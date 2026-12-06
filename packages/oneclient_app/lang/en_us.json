@@ -2445,7 +2445,7 @@
   "oneclient.startup.fetching": "Fetching versions and bundles...",
   "oneclient.startup.recovery.open_data_folder": "Open data folder",
   "oneclient.startup.recovery.leave_onedrive": "Move out of OneDrive",
-  "oneclient.startup.recovery.onedrive": "Your game data is in a OneDrive folder. OneDrive can lock or offload OneClient's database, which stops it from opening. Moving out of OneDrive copies everything to OneClient's default folder and leaves the OneDrive copy as it is.",
+  "oneclient.startup.recovery.onedrive": "Your game data is in a OneDrive folder. OneDrive can lock or offload OneClient's database, which stops it from opening. Moving out of OneDrive copies everything to OneClient's default folder and leaves the OneDrive copy as it is. Close Minecraft first.",
   "oneclient.startup.recovery.reset_database": "Reset database",
   "oneclient.startup.recovery.restore_backup": "Restore last backup",
   "oneclient.startup.starting": "Starting OneClient...",

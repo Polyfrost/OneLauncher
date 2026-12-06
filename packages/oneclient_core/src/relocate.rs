@@ -307,15 +307,35 @@ pub async fn rescue(
 
 async fn finish_rescued(from: &Path, to: &Path, found: &Found) -> Result<(), String> {
     let database = to.join(paths::DATABASE_FILE);
-    if polyio::try_exists(&database).await.unwrap_or(false) {
-        rewrite_java_paths(&database, from, to).await?;
+    if polyio::try_exists(&database).await.unwrap_or(false)
+        && let Err(err) = rewrite_java_paths(&database, from, to).await
+    {
+        tracing::warn!(%err, "left the Java paths in the copied database as they were");
     }
 
     for (dir, name) in materialized_manifests(found) {
-        drop_manifest(&to.join(dir), name).await;
+        forget_links_left_behind(to, dir, name, &found.links).await;
     }
 
     Ok(())
+}
+
+async fn forget_links_left_behind(to: &Path, dir: &Path, manifest_name: &str, links: &[PathBuf]) {
+    let landed = to.join(dir);
+    let Some(mut loaded) = manifest::load(&landed, manifest_name).await else {
+        return;
+    };
+
+    let listed = loaded.entries.len();
+    loaded.entries.retain(|entry| {
+        let mut path = dir.to_path_buf();
+        path.extend(entry.path.split('/'));
+        !links.contains(&path)
+    });
+
+    if loaded.entries.len() != listed {
+        manifest::save(&landed, manifest_name, &loaded).await;
+    }
 }
 
 fn materialized_manifests(found: &Found) -> Vec<(&Path, &'static str)> {
@@ -640,29 +660,25 @@ async fn drop_materialized_content(state: &LauncherState) {
     }
 
     for (dir, manifest_name) in dirs {
-        drop_manifest(&dir, manifest_name).await;
+        let Some(loaded) = manifest::load(&dir, manifest_name).await else {
+            continue;
+        };
+
+        for entry in &loaded.entries {
+            let mut path = dir.clone();
+            path.extend(entry.path.split('/'));
+
+            if let Err(err) = remove_entry(&path).await {
+                tracing::warn!(path = %path.display(), %err, "could not clear linked package");
+            }
+        }
+
+        manifest::clear(&dir, manifest_name).await;
     }
 
     for shared in &shared_dirs {
         crate::game::unlink_cluster_logs(shared).await;
     }
-}
-
-async fn drop_manifest(dir: &Path, manifest_name: &str) {
-    let Some(loaded) = manifest::load(dir, manifest_name).await else {
-        return;
-    };
-
-    for entry in &loaded.entries {
-        let mut path = dir.to_path_buf();
-        path.extend(entry.path.split('/'));
-
-        if let Err(err) = remove_entry(&path).await {
-            tracing::warn!(path = %path.display(), %err, "could not clear linked package");
-        }
-    }
-
-    manifest::clear(dir, manifest_name).await;
 }
 
 #[derive(Debug, Default)]
@@ -1014,12 +1030,19 @@ async fn commit(state: &LauncherState, from: &Path, to: &Path) -> Result<(), Str
 }
 
 async fn undo(to: &Path, written: &Written) {
+    let mut cleared = true;
     for file in &written.files {
         if let Err(err) = polyio::remove_file(file).await
             && polyio::try_exists(file).await.unwrap_or(true)
         {
             tracing::error!(path = %file.display(), %err, "could not clear a copied file");
+            cleared = false;
         }
+    }
+
+    if !cleared {
+        tracing::error!(path = %to.display(), "left the move marker on a partly cleared folder");
+        return;
     }
 
     polyio::remove_file(to.join(IN_PROGRESS_MARKER)).await.ok();
@@ -1186,6 +1209,31 @@ mod tests {
 
         drop(socket);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_that_cannot_be_cleared_keeps_its_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = polyio::testing::ScratchDir::new("relocate_stuck_undo");
+        let to = root.join("OneClient");
+        plant(
+            &to,
+            &[("mods/stuck.jar", "stuck"), (IN_PROGRESS_MARKER, "")],
+        );
+        let mods = to.join("mods");
+        std::fs::set_permissions(&mods, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let written = Written {
+            files: vec![mods.join("stuck.jar")],
+            dirs: vec![to.clone(), mods.clone()],
+        };
+        undo(&to, &written).await;
+
+        std::fs::set_permissions(&mods, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(mods.join("stuck.jar").exists());
+        assert!(incomplete(&to));
     }
 
     #[tokio::test]
@@ -1424,24 +1472,37 @@ mod tests {
         assert_eq!(tree(&to), target);
     }
 
-    async fn materialize(dir: &Path, manifest_name: &str, entry: &str) {
+    async fn materialize(dir: &Path, manifest_name: &str, entries: &[&str]) {
         manifest::save(
             dir,
             manifest_name,
             &manifest::MaterializedManifest::new(
                 1,
-                vec![manifest::ManifestEntry {
-                    path: entry.to_string(),
-                    hash: "abc".to_string(),
-                    stamp: None,
-                }],
+                entries
+                    .iter()
+                    .map(|entry| manifest::ManifestEntry {
+                        path: (*entry).to_string(),
+                        hash: "abc".to_string(),
+                        stamp: None,
+                    })
+                    .collect(),
             ),
         )
         .await;
     }
 
+    async fn listed(dir: &Path, manifest_name: &str) -> Vec<String> {
+        manifest::load(dir, manifest_name)
+            .await
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect()
+    }
+
     #[tokio::test]
-    async fn a_rescue_unlinks_only_what_the_live_manifests_list() {
+    async fn a_rescue_keeps_copied_content_and_forgets_links_left_behind() {
         let root = polyio::testing::ScratchDir::new("relocate_rescue_manifests");
         let from = root.join("OneDrive").join("OneClient");
         let to = root.join("AppData").join("OneClient");
@@ -1449,45 +1510,28 @@ mod tests {
         plant(
             &from,
             &[
-                ("clusters/Survival/mods/linked.jar", "linked"),
-                ("clusters/Survival/mods/own.jar", "own"),
-                ("clusters/Survival/resourcepacks/linked.zip", "linked"),
-                (".minecraft/shaderpacks/linked.zip", "linked"),
-                ("shared/Friends/resourcepacks/linked.zip", "linked"),
-                (".trash/Old/mods/kept.jar", "kept"),
-                (".reset-backups/1/clusters/Survival/mods/kept.jar", "kept"),
+                ("clusters/Survival/mods/copied.jar", "copied"),
+                ("metadata/cache/linked.jar", "linked"),
+                (".minecraft/shaderpacks/copied.zip", "copied"),
             ],
         );
+        polyio::symlink_file(
+            from.join("metadata/cache/linked.jar"),
+            from.join("clusters/Survival/mods/linked.jar"),
+        )
+        .await
+        .unwrap();
         let survival = from.join("clusters/Survival");
-        materialize(&survival, manifest::MODS_MANIFEST_NAME, "mods/linked.jar").await;
         materialize(
             &survival,
-            manifest::MANIFEST_NAME,
-            "resourcepacks/linked.zip",
+            manifest::MODS_MANIFEST_NAME,
+            &["mods/copied.jar", "mods/linked.jar"],
         )
         .await;
         materialize(
             &from.join(".minecraft"),
             manifest::GLOBAL_MANIFEST_NAME,
-            "shaderpacks/linked.zip",
-        )
-        .await;
-        materialize(
-            &from.join("shared/Friends"),
-            manifest::MANIFEST_NAME,
-            "resourcepacks/linked.zip",
-        )
-        .await;
-        materialize(
-            &from.join(".trash/Old"),
-            manifest::MODS_MANIFEST_NAME,
-            "mods/kept.jar",
-        )
-        .await;
-        materialize(
-            &from.join(".reset-backups/1/clusters/Survival"),
-            manifest::MODS_MANIFEST_NAME,
-            "mods/kept.jar",
+            &["shaderpacks/copied.zip"],
         )
         .await;
         let source = tree(&from);
@@ -1504,25 +1548,45 @@ mod tests {
         .unwrap();
 
         assert_eq!(tree(&from), source, "the OneDrive folder is left as it was");
-
-        let landed: Vec<_> = tree(&to)
-            .into_keys()
-            .filter(|path| !path.ends_with('/'))
-            .collect();
+        assert!(to.join("clusters/Survival/mods/copied.jar").is_file());
+        assert!(to.join(".minecraft/shaderpacks/copied.zip").is_file());
+        let kept: &[&str] = if cfg!(windows) {
+            &["mods/copied.jar", "mods/linked.jar"]
+        } else {
+            &["mods/copied.jar"]
+        };
         assert_eq!(
-            landed,
-            [
-                ".reset-backups/1/clusters/Survival/.oneclient-mods.json",
-                ".reset-backups/1/clusters/Survival/mods/kept.jar",
-                ".trash/Old/.oneclient-mods.json",
-                ".trash/Old/mods/kept.jar",
-                "clusters/Survival/config/forge-common.toml",
-                "clusters/Survival/mods/own.jar",
-                "clusters/Survival/options.txt",
-                "clusters/Survival/saves/World/level.dat",
-                "clusters/Survival/screenshots/2026-12-01.png",
-                "user_data.db-wal",
-            ]
+            listed(&to.join("clusters/Survival"), manifest::MODS_MANIFEST_NAME).await,
+            kept
+        );
+        assert_eq!(
+            listed(&to.join(".minecraft"), manifest::GLOBAL_MANIFEST_NAME).await,
+            ["shaderpacks/copied.zip"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rescue_still_moves_a_database_it_cannot_open() {
+        let root = polyio::testing::ScratchDir::new("relocate_rescue_broken_db");
+        let from = root.join("OneDrive").join("OneClient");
+        let to = root.join("AppData").join("OneClient");
+        plant(&from, GAME_DATA);
+        plant(&from, &[(paths::DATABASE_FILE, "not a database")]);
+
+        copy_out(
+            &from,
+            &to,
+            &rescue_skipped_names(&from),
+            &[],
+            &mut |_, _| {},
+            async |found: &Found| finish_rescued(&from, &to, found).await,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(to.join(paths::DATABASE_FILE)).unwrap(),
+            b"not a database"
         );
     }
 

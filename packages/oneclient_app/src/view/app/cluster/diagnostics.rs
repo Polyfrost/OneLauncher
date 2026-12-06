@@ -117,7 +117,9 @@ impl Component for DiagnosticsModal {
             })
         });
         let mut copied_again = use_state(|| false);
-        let mut watcher_started = use_state(|| false);
+        let mut stopping = use_state(|| false);
+        let mut run_seq = use_state(|| 0u64);
+        let mut watcher_task = use_state(|| None::<TaskHandle>);
 
         use_hook(move || {
             spawn(async move {
@@ -132,102 +134,178 @@ impl Component for DiagnosticsModal {
                 };
                 preflight.set(Some(res));
             });
+        });
 
-            if let Some((mut rx, cancel)) = get_active_run(cluster_id)
-                && !rx.borrow().phase.is_terminal()
-            {
-                watcher_started.set(true);
-                cancel_tx.set(Some(cancel));
-                spawn(async move {
-                    while rx.changed().await.is_ok() {
-                        let snap = rx.borrow_and_update().clone();
-                        let terminal = snap.phase.is_terminal();
-                        progress.set(Some(snap));
-                        if terminal {
-                            cancel_tx.set(None);
-                            break;
-                        }
-                    }
-                });
+        // Scope the `watch::Receiver` listener to `DiagnosticsModal` (never to an inner `Button`
+        // that unmounts when switching from idle -> running!).
+        let watcher_deps = (cluster_id, *run_seq.read());
+        let watcher_dispatch = dispatch.clone();
+        use_side_effect_with_deps(&watcher_deps, move |&(cid, _)| {
+            if let Some(prev) = watcher_task.peek().as_ref() {
+                prev.cancel();
             }
+
+            let Some((mut rx, cancel)) = get_active_run(cid) else {
+                watcher_task.set(None);
+                return;
+            };
+
+            let snap = rx.borrow_and_update().clone();
+            let already_terminal = snap.phase.is_terminal();
+            progress.set(Some(snap));
+
+            if already_terminal {
+                cancel_tx.set(None);
+                stopping.set(false);
+                watcher_task.set(None);
+                return;
+            }
+
+            cancel_tx.set(Some(cancel));
+            let notify_dispatch = watcher_dispatch.clone();
+            let handle = spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let snap = rx.borrow_and_update().clone();
+                    let terminal = snap.phase.is_terminal();
+                    progress.set(Some(snap.clone()));
+                    if terminal {
+                        cancel_tx.set(None);
+                        stopping.set(false);
+                        if let Some(outcome) = &snap.publish_outcome
+                            && outcome.copied_to_clipboard
+                        {
+                            notify_dispatch
+                                .notify("Copied to Clipboard")
+                                .body(format!("Report URL: {}", outcome.upload.url))
+                                .info()
+                                .icon(IconType::ClipboardCheck)
+                                .toast_only()
+                                .send();
+                        }
+                        return;
+                    }
+                }
+
+                // Safety net if the background sender ever drops without emitting a terminal phase
+                let still_non_terminal = progress
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|p| !p.phase.is_terminal());
+                if still_non_terminal {
+                    let fallback = progress.peek().clone();
+                    if let Some(mut fallback) = fallback {
+                        fallback.phase = DiagnosticsPhase::Cancelled;
+                        fallback.status_message = "Diagnostics stopped.".to_string();
+                        progress.set(Some(fallback));
+                    }
+                    cancel_tx.set(None);
+                    stopping.set(false);
+                    clear_active_run(cid);
+                }
+            });
+            watcher_task.set(Some(handle));
         });
 
         let current_progress = progress.read().clone();
         let is_running = current_progress
             .as_ref()
             .is_some_and(|p| !p.phase.is_terminal());
+        let is_stopping = *stopping.read();
 
         let start_diagnostics = move |_| {
             if is_running {
                 return;
             }
             copied_again.set(false);
+            stopping.set(false);
 
             let selected_mode = *mode.read();
             let selected_api = *api_toggle.read();
-            let cluster_name = preflight
+            let (cluster_name, preflight_hardware) = match preflight
                 .read()
                 .as_ref()
                 .and_then(|res| res.as_ref().ok())
-                .map_or_else(|| format!("Cluster {cluster_id}"), |p| p.cluster_name.clone());
+            {
+                Some(pre) => (
+                    pre.cluster_name.clone(),
+                    Some(pre.environment_audit.hardware.clone()),
+                ),
+                None => (format!("Cluster {cluster_id}"), None),
+            };
+
+            let state = match launcher::state() {
+                Ok(state) => state,
+                Err(err) => {
+                    let mut failed = DiagnosticsProgress::initial(cluster_id, cluster_name);
+                    failed.phase = DiagnosticsPhase::Failed;
+                    failed.error = Some(format!("{err:#}"));
+                    failed.status_message = "Launcher state unavailable.".to_string();
+                    progress.set(Some(failed));
+                    return;
+                }
+            };
 
             let initial = DiagnosticsProgress::initial(cluster_id, cluster_name.clone());
-            let (tx, mut rx) = watch::channel(initial.clone());
-            let (cancel_sender, cancel_receiver) = watch::channel(false);
+            let (tx, rx) = watch::channel(initial.clone());
+            let (cancel_sender, mut cancel_receiver) = watch::channel(false);
 
-            set_active_run(cluster_id, (rx.clone(), cancel_sender.clone()));
+            set_active_run(cluster_id, (rx, cancel_sender.clone()));
             cancel_tx.set(Some(cancel_sender));
             progress.set(Some(initial));
 
-            let dispatch = dispatch.clone();
-            spawn(async move {
-                let state = match launcher::state() {
-                    Ok(state) => state,
-                    Err(err) => {
-                        let mut failed = DiagnosticsProgress::initial(cluster_id, cluster_name);
-                        failed.phase = DiagnosticsPhase::Failed;
-                        failed.error = Some(format!("{err:#}"));
-                        failed.status_message = "Launcher state unavailable.".to_string();
-                        let _ = tx.send(failed.clone());
-                        progress.set(Some(failed));
-                        cancel_tx.set(None);
-                        clear_active_run(cluster_id);
-                        return;
-                    }
+            // Spawn directly onto the multi-threaded Tokio runtime (not Freya's component-scoped
+            // `spawn`, which gets cancelled when `render_idle_view`'s Button unmounts!).
+            tokio::spawn(async move {
+                let auth_state = state.clone();
+                let auth_fut = async move {
+                    let default_acc = auth_state
+                        .auth
+                        .default_account()
+                        .await
+                        .map_err(|err| format!("{err:#}"))?
+                        .ok_or_else(|| {
+                            "Sign in to a Minecraft account before running diagnostics.".to_string()
+                        })?;
+                    auth_state
+                        .auth
+                        .account_for_launch(default_acc.id)
+                        .await
+                        .map_err(|err| format!("{err:#}"))
                 };
 
-                let account_res = off_ui({
-                    let state = state.clone();
-                    async move {
-                        let default_acc = state
-                            .auth
-                            .default_account()
-                            .await
-                            .map_err(|err| format!("{err:#}"))?
-                            .ok_or_else(|| {
-                                "Sign in to a Minecraft account before running diagnostics."
-                                    .to_string()
-                            })?;
-                        state
-                            .auth
-                            .account_for_launch(default_acc.id)
-                            .await
-                            .map_err(|err| format!("{err:#}"))
+                let cancel_wait = async {
+                    if *cancel_receiver.borrow() {
+                        return;
                     }
-                })
-                .await;
+                    while cancel_receiver.changed().await.is_ok() {
+                        if *cancel_receiver.borrow() {
+                            return;
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                };
 
-                let account = match account_res {
-                    Ok(account) => account,
-                    Err(err_msg) => {
+                let account_outcome = tokio::select! {
+                    biased;
+                    () = cancel_wait => None,
+                    res = auth_fut => Some(res),
+                };
+
+                let account = match account_outcome {
+                    None => {
+                        let mut cancelled = DiagnosticsProgress::initial(cluster_id, cluster_name);
+                        cancelled.phase = DiagnosticsPhase::Cancelled;
+                        cancelled.status_message = "Diagnostics cancelled.".to_string();
+                        let _ = tx.send(cancelled);
+                        return;
+                    }
+                    Some(Ok(account)) => account,
+                    Some(Err(err_msg)) => {
                         let mut failed = DiagnosticsProgress::initial(cluster_id, cluster_name);
                         failed.phase = DiagnosticsPhase::Failed;
                         failed.error = Some(err_msg.clone());
                         failed.status_message = err_msg;
-                        let _ = tx.send(failed.clone());
-                        progress.set(Some(failed));
-                        cancel_tx.set(None);
-                        clear_active_run(cluster_id);
+                        let _ = tx.send(failed);
                         return;
                     }
                 };
@@ -240,43 +318,21 @@ impl Component for DiagnosticsModal {
                     auto_upload: true,
                     copy_to_clipboard: true,
                     benchmark_world_template: None,
+                    preflight_hardware,
                 };
 
-                // Run the multi-pass execution loop on Tokio so it continues and restores
-                // cluster state even if the user switches tabs.
-                let _join = off_ui(async move {
-                    tokio::spawn(run_cluster_diagnostics(
-                        state,
-                        cluster_id,
-                        account,
-                        options,
-                        tx,
-                        cancel_receiver,
-                    ))
-                })
+                run_cluster_diagnostics(
+                    state,
+                    cluster_id,
+                    account,
+                    options,
+                    tx,
+                    cancel_receiver,
+                )
                 .await;
-
-                while rx.changed().await.is_ok() {
-                    let snap = rx.borrow_and_update().clone();
-                    let terminal = snap.phase.is_terminal();
-                    progress.set(Some(snap.clone()));
-                    if terminal {
-                        cancel_tx.set(None);
-                        if let Some(outcome) = &snap.publish_outcome
-                            && outcome.copied_to_clipboard
-                        {
-                            dispatch
-                                .notify("Copied to Clipboard")
-                                .body(format!("Report URL: {}", outcome.upload.url))
-                                .info()
-                                .icon(IconType::ClipboardCheck)
-                                .toast_only()
-                                .send();
-                        }
-                        break;
-                    }
-                }
             });
+
+            *run_seq.write() += 1;
         };
 
         let close_handler = move |()| {
@@ -300,9 +356,31 @@ impl Component for DiagnosticsModal {
                 start_diagnostics,
                 move |_| open.set(false),
             ),
-            Some(p) if !p.phase.is_terminal() => render_running_view(p, move |_| {
-                if let Some(tx) = cancel_tx.read().as_ref() {
-                    let _ = tx.send(true);
+            Some(p) if !p.phase.is_terminal() => render_running_view(p, is_stopping, move |_| {
+                stopping.set(true);
+                let current = progress.peek().clone();
+                if let Some(mut snap) = current {
+                    snap.status_message =
+                        "Stopping diagnostics and restoring original cluster state...".to_string();
+                    progress.set(Some(snap));
+                }
+
+                let sender = cancel_tx
+                    .read()
+                    .clone()
+                    .or_else(|| get_active_run(cluster_id).map(|(_, tx)| tx));
+
+                let delivered = sender.is_some_and(|tx| tx.send(true).is_ok());
+                if !delivered {
+                    let current = progress.peek().clone();
+                    if let Some(mut snap) = current {
+                        snap.phase = DiagnosticsPhase::Cancelled;
+                        snap.status_message = "Diagnostics cancelled.".to_string();
+                        progress.set(Some(snap));
+                    }
+                    cancel_tx.set(None);
+                    stopping.set(false);
+                    clear_active_run(cluster_id);
                 }
             }),
             Some(p) if p.phase == DiagnosticsPhase::Completed => {
@@ -610,6 +688,7 @@ fn render_idle_view(
 
 fn render_running_view(
     p: &DiagnosticsProgress,
+    is_stopping: bool,
     on_stop: impl FnMut(Event<PressEventData>) + 'static,
 ) -> (Element, Element) {
     let pct_text = format!("{:.0}%", p.progress_pct.clamp(0.0, 100.0));
@@ -700,9 +779,14 @@ fn render_running_view(
         .child(
             Button::new()
                 .danger()
+                .enabled(!is_stopping)
                 .on_press(on_stop)
                 .child(Icon::new(IconType::Square).size(13.))
-                .text("Stop & Restore"),
+                .text(if is_stopping {
+                    "Stopping & Restoring..."
+                } else {
+                    "Stop & Restore"
+                }),
         )
         .into_element();
 

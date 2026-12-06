@@ -8,7 +8,7 @@ use std::fmt::{self, Write as _};
 use serde::{Deserialize, Serialize};
 
 pub use gpu::{GpuInfo, GpuKind, GpuTopology, GpuVendor};
-pub use hardware::{CpuInfo, HardwareProfile, MemoryInfo};
+pub use hardware::{CpuInfo, HardwareProfile, MemoryInfo, refresh_hardware_memory};
 pub use processes::{BackgroundProcessAlert, ProcessAlertReason, ProcessThresholds};
 pub use ram_advisor::{
     RamAllocationAdvice, RamAllocationStatus, RamBudgetBreakdown, evaluate_ram_allocation,
@@ -184,6 +184,44 @@ pub fn run_environment_audit(configured_mc_ram_mb: Option<u32>) -> EnvironmentAu
 #[must_use]
 pub fn run_environment_audit_with(config: &AuditConfig) -> EnvironmentAudit {
     let hardware = hardware::collect_hardware_profile();
+    let background_processes = processes::collect_background_process_alerts(
+        hardware.cpu.logical_cores,
+        hardware.memory.total_usable_bytes,
+        &config.process_thresholds,
+    );
+    let ram_advice = evaluate_ram_allocation(&hardware, config.configured_mc_ram_mb);
+    let warnings = build_warnings(&hardware, &background_processes, &ram_advice);
+
+    EnvironmentAudit {
+        hardware,
+        background_processes,
+        ram_advice,
+        warnings,
+    }
+}
+
+/// Re-runs the live RAM and background-process audit using an already-collected
+/// [`HardwareProfile`], avoiding redundant OS/WMI GPU adapter probes when launching from the UI.
+#[must_use]
+pub fn refresh_environment_audit(
+    base_hardware: &HardwareProfile,
+    configured_mc_ram_mb: Option<u32>,
+) -> EnvironmentAudit {
+    refresh_environment_audit_with(
+        base_hardware,
+        &AuditConfig {
+            configured_mc_ram_mb,
+            ..AuditConfig::default()
+        },
+    )
+}
+
+#[must_use]
+pub fn refresh_environment_audit_with(
+    base_hardware: &HardwareProfile,
+    config: &AuditConfig,
+) -> EnvironmentAudit {
+    let hardware = hardware::refresh_hardware_memory(base_hardware);
     let background_processes = processes::collect_background_process_alerts(
         hardware.cpu.logical_cores,
         hardware.memory.total_usable_bytes,

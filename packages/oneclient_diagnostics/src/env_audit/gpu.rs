@@ -336,14 +336,54 @@ pub(crate) fn probe_platform_hardware(cpu_model: &str) -> PlatformHardwareProbe 
 
 #[cfg(windows)]
 fn probe_windows_hardware(cpu_model: &str) -> PlatformHardwareProbe {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const WINDOWS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
     // Use single quotes throughout so Windows CreateProcess argument quoting never alters the script.
     const SCRIPT: &str = "$reg = @{}; Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | ForEach-Object { if ($_.DriverDesc) { $q = $_.'HardwareInformation.qwMemorySize'; if ($q -is [int64] -or $q -is [uint64] -or $q -is [int32] -or $q -is [uint32]) { $reg[$_.DriverDesc] = [uint64]$q } } }; $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $vram = if ($_.Name -and $reg.ContainsKey($_.Name)) { $reg[$_.Name] } elseif ($_.AdapterRAM) { [uint64]$_.AdapterRAM } else { $null }; [PSCustomObject]@{ name = $_.Name; vendor = $_.AdapterCompatibility; vram_bytes = $vram; pnp_device_id = $_.PNPDeviceID; video_processor = $_.VideoProcessor } }); $ram = (Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | Measure-Object -Property Capacity -Sum).Sum; [PSCustomObject]@{ gpus = $gpus; installed_ram_bytes = if ($ram) { [uint64]$ram } else { $null } } | ConvertTo-Json -Depth 4 -Compress";
 
     let mut command = std::process::Command::new("powershell");
-    command.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     oneclient_common::process::no_window(&mut command);
 
-    let output = match command.output() {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::debug!(error = %err, "failed to launch windows hardware probe");
+            return PlatformHardwareProbe::default();
+        }
+    };
+
+    let deadline = Instant::now() + WINDOWS_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Ok(None) => {
+                tracing::warn!("windows hardware probe timed out after 5s; killing probe child");
+                let _ = child.kill();
+                let _ = child.wait();
+                return PlatformHardwareProbe::default();
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "failed while waiting on windows hardware probe");
+                let _ = child.kill();
+                let _ = child.wait();
+                return PlatformHardwareProbe::default();
+            }
+        }
+    }
+
+    let output = match child.wait_with_output() {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
             tracing::debug!(
@@ -354,7 +394,7 @@ fn probe_windows_hardware(cpu_model: &str) -> PlatformHardwareProbe {
             return PlatformHardwareProbe::default();
         }
         Err(err) => {
-            tracing::debug!(error = %err, "failed to launch windows hardware probe");
+            tracing::debug!(error = %err, "failed to collect windows hardware probe output");
             return PlatformHardwareProbe::default();
         }
     };

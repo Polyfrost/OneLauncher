@@ -28,7 +28,8 @@ pub use env_audit::{
     AuditConfig, AuditWarning, BackgroundProcessAlert, CpuInfo, EnvironmentAudit, GpuInfo, GpuKind,
     GpuTopology, GpuVendor, HardwareProfile, MemoryInfo, ProcessAlertReason, ProcessThresholds,
     RamAllocationAdvice, RamAllocationStatus, RamBudgetBreakdown, WarningSeverity,
-    evaluate_ram_allocation, run_environment_audit, run_environment_audit_with,
+    evaluate_ram_allocation, refresh_environment_audit, refresh_environment_audit_with,
+    refresh_hardware_memory, run_environment_audit, run_environment_audit_with,
 };
 pub use report::{
     ClipboardTarget, DEFAULT_MCLOGS_ENDPOINT, DIAGNOSTIC_SCHEMA_VERSION, DiagnosticPayload,

@@ -128,3 +128,24 @@ pub fn collect_hardware_profile() -> HardwareProfile {
         gpu_topology,
     }
 }
+
+/// Refreshes live system RAM telemetry (`available_bytes` / `used_bytes`) on top of an
+/// already-probed [`HardwareProfile`] without re-spawning external OS/WMI adapter probes.
+#[must_use]
+pub fn refresh_hardware_memory(base: &HardwareProfile) -> HardwareProfile {
+    let system = System::new_with_specifics(
+        RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
+    );
+    let total_usable_bytes = system.total_memory().max(base.memory.total_usable_bytes);
+    let available_bytes = system.available_memory();
+    let used_bytes = system.used_memory();
+
+    let mut updated = base.clone();
+    updated.memory.total_usable_bytes = total_usable_bytes;
+    updated.memory.total_usable_mb = bytes_to_mb(total_usable_bytes);
+    updated.memory.available_bytes = available_bytes;
+    updated.memory.available_mb = bytes_to_mb(available_bytes);
+    updated.memory.used_bytes = used_bytes;
+    updated.memory.used_mb = bytes_to_mb(used_bytes);
+    updated
+}

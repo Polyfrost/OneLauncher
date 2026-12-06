@@ -101,7 +101,7 @@ pub async fn materialize_file(src: &Path, dest: &Path, copy: bool) -> ContentRes
     let staging = staging_path(dest);
     remove_entry(&staging).await?;
 
-    if (copy || polyio::symlink_file(src, &staging).await.is_err())
+    if (copy || polyio::symlink_file_relative(src, &staging).await.is_err())
         && let Err(err) = polyio::copy(src, &staging).await
     {
         remove_entry(&staging).await.ok();
@@ -453,6 +453,31 @@ mod tests {
 
         remove_entry(&link).await.unwrap();
         assert!(polyio::symlink_metadata(&link).await.is_err());
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_linked_file_keeps_resolving_from_another_mount_point() {
+        let root = polyio::testing::ScratchDir::new("relative_link");
+        let data = root.path().join("linux-mount");
+        let src = data.join("metadata").join("mod.jar");
+        let dest = data.join("clusters").join("c").join("mods").join("mod.jar");
+        polyio::create_dir_all(src.parent().unwrap()).await.unwrap();
+        polyio::write(&src, b"jar".as_slice()).await.unwrap();
+
+        link_or_copy(&src, &dest).await.unwrap();
+        assert!(std::fs::read_link(&dest).unwrap().is_relative());
+
+        let other = root.path().join("other-mount");
+        std::fs::rename(&data, &other).unwrap();
+        let seen = other
+            .join("clusters")
+            .join("c")
+            .join("mods")
+            .join("mod.jar");
+        assert_eq!(polyio::read_to_string(&seen).await.unwrap(), "jar");
 
         std::fs::remove_dir_all(root.path()).ok();
     }

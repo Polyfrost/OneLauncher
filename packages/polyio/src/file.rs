@@ -793,6 +793,79 @@ pub async fn symlink_file(
     })
 }
 
+#[tracing::instrument(
+    level = "debug",
+    skip(original, link),
+    fields(
+        original = %original.as_ref().display(),
+        link = %link.as_ref().display()
+    )
+)]
+pub async fn symlink_file_relative(
+    original: impl AsRef<std::path::Path>,
+    link: impl AsRef<std::path::Path>,
+) -> PolyIOResult<()> {
+    #[cfg(windows)]
+    {
+        symlink_file(original, link).await
+    }
+
+    #[cfg(not(windows))]
+    {
+        let original = resolved_target(original.as_ref());
+        let link = link.as_ref();
+        let target = link
+            .parent()
+            .and_then(|dir| relative_target(&original, dir))
+            .unwrap_or(original);
+
+        tokio::fs::symlink(&target, link)
+            .await
+            .map_err(|e| IOError::PathIOError {
+                source: e,
+                path: link.to_string_lossy().to_string(),
+            })
+    }
+}
+
+#[cfg(not(windows))]
+fn relative_target(original: &std::path::Path, link_dir: &std::path::Path) -> Option<PathBuf> {
+    let real_dir = crate::canonicalize(link_dir).ok()?;
+    let target: Vec<_> = original.components().collect();
+    let base: Vec<_> = real_dir.components().collect();
+    let shared = target.iter().zip(&base).take_while(|(a, b)| a == b).count();
+    if shared < 2 || !original.is_absolute() {
+        return None;
+    }
+
+    let mut relative = PathBuf::new();
+    for _ in shared..base.len() {
+        relative.push("..");
+    }
+    for part in &target[shared..] {
+        relative.push(part);
+    }
+
+    let lands = crate::canonicalize(resolve_lexically(link_dir, &relative)).ok()?;
+    (lands == original).then_some(relative)
+}
+
+fn resolve_lexically(dir: &std::path::Path, target: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for part in dir.join(target).components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 // what a file is on disk rather than what it is called
 #[cfg(windows)]
 #[tracing::instrument(
@@ -918,7 +991,10 @@ pub async fn read_link(path: impl AsRef<std::path::Path>) -> PolyIOResult<std::p
         }
     }
 
-    Ok(target)
+    match path.parent() {
+        Some(dir) if target.is_relative() => Ok(resolve_lexically(dir, &target)),
+        _ => Ok(target),
+    }
 }
 
 #[tracing::instrument(
@@ -1028,6 +1104,71 @@ mod tests {
         symlink_file(&missing, &link).await.unwrap();
 
         assert_eq!(read_link(&link).await.unwrap(), missing);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relative_link_survives_its_folder_moving() {
+        let root = scratch("relative-target");
+        let data = root.join("mnt").join("OneClient");
+        let artifact = data.join("metadata").join("mods").join("a.jar");
+        std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        std::fs::write(&artifact, b"jar").unwrap();
+        let link = data.join("clusters").join("c").join("mods").join("a.jar");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+
+        symlink_file_relative(&artifact, &link).await.unwrap();
+
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            Path::new("../../../metadata/mods/a.jar")
+        );
+        assert_eq!(
+            read_link(&link).await.unwrap(),
+            resolve_lexically(
+                link.parent().unwrap(),
+                Path::new("../../../metadata/mods/a.jar")
+            )
+        );
+
+        let elsewhere = root.join("media").join("OneClient");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::rename(&data, &elsewhere).unwrap();
+        let moved = elsewhere
+            .join("clusters")
+            .join("c")
+            .join("mods")
+            .join("a.jar");
+        assert_eq!(std::fs::read(&moved).unwrap(), b"jar");
+        assert_eq!(
+            read_link(&moved).await.unwrap(),
+            elsewhere.join("metadata").join("mods").join("a.jar")
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_behind_a_linked_folder_stays_absolute() {
+        let root = scratch("relative-behind-link");
+        let artifact = root.join("cache").join("a.jar");
+        std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        std::fs::write(&artifact, b"jar").unwrap();
+        let real_mods = root.join("deep").join("real").join("mods");
+        std::fs::create_dir_all(&real_mods).unwrap();
+        std::os::unix::fs::symlink(&real_mods, root.join("mods")).unwrap();
+        let link = root.join("mods").join("a.jar");
+
+        symlink_file_relative(&artifact, &link).await.unwrap();
+
+        assert_eq!(std::fs::read(&link).unwrap(), b"jar");
+        assert_eq!(
+            read_link(&link).await.unwrap(),
+            crate::canonicalize(&artifact).unwrap()
+        );
 
         std::fs::remove_dir_all(&root).ok();
     }

@@ -95,7 +95,7 @@ fn loaders() -> [(Option<GameLoader>, &'static str); 4] {
     ]
 }
 
-fn sides() -> [(Option<SearchSide>, &'static str); 3] {
+fn sides() -> [(Option<SearchSide>, &'static str); 4] {
     [
         (None, t("oneclient.browser.index.side.any")),
         (
@@ -105,6 +105,10 @@ fn sides() -> [(Option<SearchSide>, &'static str); 3] {
         (
             Some(SearchSide::Server),
             t("oneclient.browser.index.side.server"),
+        ),
+        (
+            Some(SearchSide::Both),
+            t("oneclient.browser.index.side.both"),
         ),
     ]
 }

@@ -6,7 +6,7 @@ use oneclient_polyplus::colors::{AURA_SLOT, SavedColors};
 use uuid::Uuid;
 
 use super::page::{
-    BACK_VIEW_TYPES, Section, Selection, Shared, WardrobeData, add_to_cart, cart_key, cart_name,
+    BACK_VIEW_TYPES, Selection, Shared, WardrobeData, add_to_cart, cart_key, cart_name,
     collection_label, is_new, perform, perform_then, pet_thumbnail, pick_key, shop_thumbnail,
     toggle_owned, type_label, variant_label, variant_options,
 };
@@ -99,7 +99,6 @@ fn chip_rows(chips: Vec<Element>) -> Element {
 #[derive(PartialEq)]
 pub(super) struct RightColumn {
     pub data: WardrobeData,
-    pub section: Section,
     pub shared: Shared,
 }
 
@@ -152,7 +151,6 @@ impl Component for RightColumn {
         } else {
             PreviewPanel {
                 data: data.clone(),
-                section: self.section,
                 shared,
             }
             .into_element()
@@ -292,7 +290,6 @@ impl Component for OutfitSwitcher {
 #[derive(PartialEq)]
 struct PreviewPanel {
     data: WardrobeData,
-    section: Section,
     shared: Shared,
 }
 
@@ -347,9 +344,7 @@ impl Component for PreviewPanel {
             _ => None,
         };
 
-        let show_back = matches!(picked, Some(Selection::MojangCape(_)))
-            || owned.is_some_and(|group| BACK_VIEW_TYPES.contains(&group.kind))
-            || (picked.is_none() && self.section == Section::Cosmetics);
+        let show_back = faces_back(picked.as_ref(), owned.map(|group| group.kind));
 
         let variants = owned
             .map(|group| (group, variant_options(group)))
@@ -1806,5 +1801,26 @@ impl Component for AddSkinPanel {
                     .child(Icon::new(IconType::Plus).size(14.))
                     .text(t("oneclient.wardrobe.skins.add")),
             )
+    }
+}
+
+fn faces_back(picked: Option<&Selection>, owned: Option<api::CosmeticType>) -> bool {
+    matches!(picked, Some(Selection::MojangCape(_)))
+        || owned.is_some_and(|kind| BACK_VIEW_TYPES.contains(&kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_picked_faces_front() {
+        assert!(!faces_back(None, None));
+    }
+
+    #[test]
+    fn cape_faces_back() {
+        let picked = Selection::MojangCape(uuid::Uuid::new_v4());
+        assert!(faces_back(Some(&picked), None));
     }
 }

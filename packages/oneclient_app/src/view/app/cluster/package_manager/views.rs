@@ -169,6 +169,12 @@ impl HiddenFilter {
     }
 }
 
+pub(super) struct UpdateAll {
+    pub(super) count: usize,
+    pub(super) blocked: Option<&'static str>,
+    pub(super) on_press: EventHandler<()>,
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Bulk {
     pub(super) selection: Selection<String>,
@@ -403,6 +409,7 @@ pub(super) fn toolbar_bar(
     noun_plural: &'static str,
     export: Vec<PackageEntry>,
     header: Option<String>,
+    update_all: Option<UpdateAll>,
 ) -> impl IntoElement {
     let local_tab = matches!(tabs.get(active_idx), Some(Tab::Local));
 
@@ -465,6 +472,24 @@ pub(super) fn toolbar_bar(
             noun_plural,
             move || package_list_text(&export, content_type, header.as_deref()),
         ));
+    }
+    if let Some(update_all) = update_all {
+        let on_press = update_all.on_press;
+        let mut button = Button::new()
+            .secondary()
+            .height(Size::px(34.))
+            .font_size(text_size(12.))
+            .enabled(update_all.blocked.is_none())
+            .on_press(move |_| on_press.call(()))
+            .child(Icon::new(IconType::DownloadCloud02).size(15.))
+            .text(tf(
+                "oneclient.cluster.package_manager.update_all",
+                &[&update_all.count],
+            ));
+        if let Some(reason) = update_all.blocked {
+            button = button.tooltip(reason);
+        }
+        controls.push(button.into_element());
     }
     controls.push(
         Button::new()

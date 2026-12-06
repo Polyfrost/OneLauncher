@@ -49,6 +49,7 @@ mod overlay_popup;
 mod package_delete_dialog;
 mod package_row;
 mod package_update_popup;
+mod package_version_picker;
 mod pagination;
 mod pill_switch;
 mod player_model;
@@ -144,6 +145,7 @@ pub use package_row::{
     parse_folder_pack_id, provider_badge,
 };
 pub use package_update_popup::PackageUpdatePopup;
+pub(crate) use package_version_picker::PackageVersionPicker;
 pub use pagination::Pagination;
 pub use pill_switch::{SwitchSide, inset_border, pill_switch};
 pub use player_model::PlayerModel;

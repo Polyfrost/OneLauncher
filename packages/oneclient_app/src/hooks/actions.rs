@@ -1339,6 +1339,45 @@ impl Actions {
         });
     }
 
+    pub fn apply_package_updates(
+        &self,
+        cluster_id: ClusterId,
+        updates: Vec<oneclient_core::BrowserPackageUpdate>,
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let Some(claim) = self.claim_update_check(cluster_id) else {
+            return;
+        };
+
+        let station = self.station;
+        let actions = self.clone();
+        spawn_global(async move {
+            match cluster_busy_elsewhere(cluster_id).await {
+                Some((title, body)) => actions.notify(title).body(body).send(),
+                None => {
+                    if let Ok(state) = launcher::state()
+                        && !actions.apply_updates_for_launch(&state, &updates).await
+                    {
+                        actions
+                            .notify(t("oneclient.actions.package_updates.failed.title"))
+                            .body(t("oneclient.actions.package_updates.failed.body"))
+                            .error()
+                            .send();
+                    }
+                }
+            }
+
+            station
+                .clone()
+                .write_channel(AppChannel::Game)
+                .game
+                .finish_update_check(cluster_id);
+            drop(claim);
+        });
+    }
+
     async fn run_package_check(&self, cluster_id: ClusterId, packages: Vec<PackageCheck>) {
         let Ok(state) = launcher::state() else { return };
         let hashes: Vec<String> = packages

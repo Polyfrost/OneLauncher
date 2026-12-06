@@ -3,7 +3,7 @@ use freya::router::RouterContext;
 use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::{BisectRole, SeenStatus};
 
-use crate::components::{ContextMenu, Icon, IconType, toggle_controlled};
+use crate::components::{ContextMenu, Icon, IconType, PackageVersionPicker, toggle_controlled};
 use crate::disable::{self, BundlePackage, DisableRequest, DisableRoot};
 use crate::essential::EssentialPackage;
 use freya::query::UseMutation;
@@ -11,7 +11,7 @@ use freya::query::UseMutation;
 use crate::hooks::{
     Actions, ClusterAction, ClusterMutation, EssentialGuardKind, Guarded, PendingEssential,
     disable_warnings, loaded_image, use_cached_image, use_cluster_mutation, use_disable_confirm,
-    use_disable_warnings, use_dispatch, use_essential_guard,
+    use_disable_warnings, use_dispatch, use_essential_guard, use_game_snapshot,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -68,6 +68,7 @@ pub struct PackageEntry {
     pub cluster_file_name: String,
     pub author: String,
     pub version: Option<String>,
+    pub version_id: Option<String>,
     pub description: String,
     pub icon_url: Option<String>,
     pub size: u64,
@@ -134,6 +135,25 @@ impl PackageEntry {
 
     pub fn update_checkable(&self) -> bool {
         self.installed && self.hash.is_some() && self.is_remote() && !self.in_bundle()
+    }
+
+    fn version_picker(&self, cluster_id: i64, content_type: ContentType) -> Option<Element> {
+        if !self.update_checkable() || self.locked || self.copy_status.is_some() {
+            return None;
+        }
+        Some(
+            PackageVersionPicker {
+                cluster_id,
+                content_type,
+                provider: self.provider,
+                project_id: self.package_id.clone(),
+                hash: self.hash.clone()?,
+                name: self.name.clone(),
+                version_id: self.version_id.clone()?,
+                version_label: self.version.clone().filter(|v| !v.is_empty())?,
+            }
+            .into_element(),
+        )
     }
 
     pub fn recency_badge(&self) -> Option<Element> {
@@ -302,6 +322,10 @@ impl Component for PackageRow {
 
         let on_context = Some(self.on_context.clone());
         let on_copies = self.on_copies.clone().filter(|_| !item.copies.is_empty());
+        let session_live = use_game_snapshot().is_active(cluster_id);
+        let picker = (!session_live)
+            .then(|| item.version_picker(cluster_id, self.content_type))
+            .flatten();
 
         let (card, radius) = match layout {
             CardLayout::List => (
@@ -313,6 +337,7 @@ impl Component for PackageRow {
                     on_toggle,
                     on_context.clone(),
                     on_copies,
+                    picker,
                 ),
                 8.,
             ),
@@ -327,6 +352,7 @@ impl Component for PackageRow {
                     on_context.clone(),
                     on_copies,
                     hovered,
+                    picker,
                 ),
                 6.,
             ),
@@ -669,6 +695,7 @@ pub(crate) fn on_secondary(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_card(
     item: &PackageEntry,
     package_type: &'static str,
@@ -677,6 +704,7 @@ fn list_card(
     on_toggle: EventHandler<()>,
     on_context: Option<EventHandler<(f32, f32)>>,
     on_copies: Option<EventHandler<()>>,
+    picker: Option<Element>,
 ) -> Element {
     let copies = item.copies.len();
     rect()
@@ -693,7 +721,7 @@ fn list_card(
             el.opacity(0.5)
         })
         .on_secondary_down(on_secondary(on_context.clone()))
-        .child(package_info(item, package_type, cluster_id, icon))
+        .child(package_info(item, package_type, cluster_id, icon, picker))
         .maybe_child(on_copies.map(|on_press| copies_button(copies, on_press)))
         .child(meta_size(item.size))
         .child(toggle_controlled(item.enabled, on_toggle).disabled(item.locked))
@@ -712,6 +740,7 @@ pub(crate) fn grid_card(
     on_context: Option<EventHandler<(f32, f32)>>,
     on_copies: Option<EventHandler<()>>,
     mut hovered: State<bool>,
+    picker: Option<Element>,
 ) -> Element {
     let enabled = item.enabled;
     let title = item.name.clone();
@@ -761,7 +790,14 @@ pub(crate) fn grid_card(
                             colors::fg_primary().with_a(alpha)
                         }),
                 )
-                .child(grid_meta(item, package_type, cluster_id, navigable, alpha)),
+                .child(grid_meta(
+                    item,
+                    package_type,
+                    cluster_id,
+                    navigable,
+                    alpha,
+                    picker,
+                )),
         )
         .maybe_child(on_context.clone().map(kebab_button))
         .into_element();
@@ -845,6 +881,7 @@ fn grid_meta(
     cluster_id: i64,
     navigable: bool,
     alpha: u8,
+    picker: Option<Element>,
 ) -> Element {
     let muted = colors::fg_primary().with_a(scale_a(alpha, 0.5));
 
@@ -895,8 +932,8 @@ fn grid_meta(
     if let Some(added) = item.added_label() {
         parts.push(meta_text(added, muted));
     }
-    if let Some(version) = &item.version {
-        parts.push(meta_text(version.clone(), muted));
+    if let Some(version) = item.version.clone().filter(|_| picker.is_none()) {
+        parts.push(meta_text(version, muted));
     }
     parts.push(source);
 
@@ -914,7 +951,18 @@ fn grid_meta(
         row = row.child(part);
     }
 
-    row.into_element()
+    match picker {
+        Some(picker) => rect()
+            .horizontal()
+            .width(Size::fill())
+            .cross_align(Alignment::Center)
+            .spacing(6.)
+            .content(Content::Flex)
+            .child(picker)
+            .child(row.width(Size::flex(1.0)))
+            .into_element(),
+        None => row.into_element(),
+    }
 }
 
 #[derive(PartialEq)]
@@ -1045,8 +1093,10 @@ fn package_info(
     package_type: &'static str,
     cluster_id: i64,
     icon: impl IntoElement,
+    picker: Option<Element>,
 ) -> impl IntoElement {
     let remote = item.is_remote();
+    let has_picker = picker.is_some();
     let provider = item.provider;
     let package_id = item.package_id.clone();
     let package_type = package_type.to_string();
@@ -1126,15 +1176,24 @@ fn package_info(
                         .maybe_child(item.bisect_badge())
                         .maybe_child(item.recency_badge()),
                 )
-                .maybe(!byline.is_empty(), |el| {
+                .maybe(!byline.is_empty() || has_picker, |el| {
                     el.child(
-                        label()
-                            .text(byline)
-                            .font_size(text_size(10.))
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
+                        rect()
+                            .horizontal()
                             .width(Size::fill())
-                            .color(colors::fg_secondary()),
+                            .cross_align(Alignment::Center)
+                            .spacing(6.)
+                            .content(Content::Flex)
+                            .maybe_child(picker)
+                            .child(
+                                label()
+                                    .text(byline)
+                                    .font_size(text_size(10.))
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .width(Size::flex(1.0))
+                                    .color(colors::fg_secondary()),
+                            ),
                     )
                 })
                 .maybe(!item.description.is_empty(), |el| {
@@ -1142,7 +1201,7 @@ fn package_info(
                         label()
                             .text(item.description.clone())
                             .font_size(text_size(11.))
-                            .max_lines(2)
+                            .max_lines(if has_picker { 1 } else { 2 })
                             .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
                             .color(colors::fg_secondary()),

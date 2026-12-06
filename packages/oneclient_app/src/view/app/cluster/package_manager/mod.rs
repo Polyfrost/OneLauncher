@@ -5,7 +5,8 @@ use oneclient_common::search::{MatchScore, SearchQuery};
 use oneclient_content::packages::{CachedPackageMeta, ContentType, ProviderId};
 use oneclient_core::clusters::Cluster;
 use oneclient_core::{
-    BundleFileKind, BundleFileType, BundleWithUpdateStatus, FileUpdateStatus, LinkedArtifactInfo,
+    BrowserPackageUpdate, BundleFileKind, BundleFileType, BundleWithUpdateStatus, FileUpdateStatus,
+    LinkedArtifactInfo,
 };
 use oneclient_db::models::OverrideType;
 
@@ -15,8 +16,9 @@ use crate::components::{
 };
 use crate::hooks::{
     ClusterAction, EssentialGuardKind, PackageCheck, disable_warnings, package_meta_batch,
-    use_cluster_mutation, use_disable_confirm, use_disable_warnings, use_dispatch,
-    use_essential_guard, use_game_snapshot, use_package_meta_batch, use_selection, use_view_state,
+    package_updates, use_cluster_mutation, use_disable_confirm, use_disable_warnings, use_dispatch,
+    use_essential_guard, use_game_snapshot, use_package_meta_batch, use_package_updates,
+    use_selection, use_view_state,
 };
 use crate::i18n::{t, tf};
 
@@ -25,7 +27,7 @@ use super::folder_list::confirm_dialog;
 mod views;
 use views::{
     AdvancedSection, Bulk, ContentBox, ContentKind, EnabledFilter, HiddenFilter, SortMode,
-    toolbar_bar,
+    UpdateAll, toolbar_bar,
 };
 pub(super) use views::{copy_list_button, empty_hint, empty_shell, empty_title, notice_bar};
 
@@ -385,6 +387,7 @@ pub(crate) fn make_row(
         cluster_file_name,
         author,
         version,
+        version_id: installed_info.and_then(|i| i.version_id.clone()),
         description,
         icon_url: m.and_then(|p| p.icon_url.clone()),
         size,
@@ -716,6 +719,7 @@ impl Component for PackageManager {
         });
 
         let session_live = use_game_snapshot().is_active(cluster_id);
+        let updates_query = use_package_updates(cluster_id);
         let cluster = crate::hooks::use_cluster(cluster_id);
         let shares_content = cluster
             .as_ref()
@@ -924,6 +928,33 @@ impl Component for PackageManager {
             },
         };
 
+        let outdated: HashSet<&str> = items
+            .iter()
+            .filter(|p| p.is_outdated() && p.update_checkable())
+            .filter_map(|p| p.hash.as_deref())
+            .collect();
+        let pending_updates: Vec<BrowserPackageUpdate> = package_updates(&updates_query)
+            .into_iter()
+            .filter(|update| outdated.contains(update.hash.as_str()))
+            .collect();
+        let update_all = (!pending_updates.is_empty()).then(|| UpdateAll {
+            count: pending_updates.len(),
+            blocked: if session_live {
+                Some(t(
+                    "oneclient.cluster.package_manager.update_all.game_running",
+                ))
+            } else if bisecting {
+                Some(t("oneclient.cluster.package_manager.update_all.bisecting"))
+            } else {
+                None
+            },
+            on_press: {
+                let dispatch = dispatch.clone();
+                (move |()| dispatch.apply_package_updates(cluster_id, pending_updates.clone()))
+                    .into()
+            },
+        });
+
         let delete_dialog = confirm_delete.read().then(|| {
             let count = deletable.len() + folder_deletable.len() + bundled_deletable.len();
             let noun = if count == 1 {
@@ -1026,6 +1057,7 @@ impl Component for PackageManager {
                 noun_plural,
                 export_rows(&items, hidden),
                 cluster.as_ref().map(list_header),
+                update_all,
             ))
             .child(
                 ContentBox::new(

@@ -732,6 +732,10 @@ impl Watched {
     }
 
     fn capture_culprits(&mut self, line: &str) {
+        if !self.crash_report {
+            return;
+        }
+
         if let Some(id) = mixin_culprit(line) {
             if self.culprits.len() < MAX_SUSPECTS
                 && !self.culprits.iter().any(|(known, _)| *known == id)
@@ -1349,10 +1353,23 @@ mod tests {
     #[test]
     fn a_failed_mixins_mod_missing_from_the_mod_list_is_named_by_id() {
         let watch = CrashWatch::new();
+        watch.observe("---- Minecraft Crash Report ----");
         watch.observe(TOTEM_PARTY_FAILURE);
         watch.observe("\tSuspected Mods: Fabric Loader (fabricloader)");
 
         assert_eq!(watch.suspects(), vec!["totem-party".to_string()]);
+    }
+
+    #[test]
+    fn a_mixin_failure_the_game_survived_does_not_replace_the_reports_suspects() {
+        let watch = CrashWatch::new();
+        watch.observe("[18:49:14] [Render thread/WARN]: Mixin apply for mod totem-party failed tpp.mixins.json:TotemRenderMixin from mod totem-party -> net.minecraft.client.renderer.ScreenEffectRenderer: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException");
+        watch.observe(TOTEM_PARTY_FAILURE);
+        watch.observe("---- Minecraft Crash Report ----");
+        watch.observe("java.lang.NoSuchMethodError: net.minecraft.client.Minecraft.func_71410_x()");
+        watch.observe("\tSuspected Mods: Skytils (skytils)");
+
+        assert_eq!(watch.suspects(), vec!["Skytils (skytils)".to_string()]);
     }
 
     #[test]

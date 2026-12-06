@@ -411,7 +411,7 @@ fn language_row() -> impl IntoElement {
         t("oneclient.layout.settings.tab.language"),
         t("oneclient.settings.appearance.language_hint"),
         link_button().on_press(move |_| {
-            let _ = RouterContext::get().push(Route::SettingsLanguage {});
+            let _ = RouterContext::get().replace(Route::SettingsLanguage {});
         }),
     )
 }

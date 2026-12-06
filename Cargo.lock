@@ -4823,6 +4823,7 @@ dependencies = [
  "oneclient_common",
  "oneclient_content",
  "oneclient_db",
+ "oneclient_diagnostics",
  "oneclient_discord",
  "oneclient_events",
  "oneclient_java",
@@ -4871,6 +4872,22 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "oneclient_diagnostics"
+version = "2.14.1"
+dependencies = [
+ "arboard",
+ "chrono",
+ "directories",
+ "oneclient_common",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "thiserror 2.0.21",
  "tracing",
 ]
 

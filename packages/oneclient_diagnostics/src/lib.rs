@@ -3,6 +3,7 @@
 pub mod benchmark;
 pub mod config_scraper;
 pub mod env_audit;
+pub mod report;
 
 pub use benchmark::{
     ApiComparisonScope, BenchmarkError, BenchmarkMode, BenchmarkPass, BenchmarkPassKind,
@@ -23,4 +24,11 @@ pub use env_audit::{
     GpuTopology, GpuVendor, HardwareProfile, MemoryInfo, ProcessAlertReason, ProcessThresholds,
     RamAllocationAdvice, RamAllocationStatus, RamBudgetBreakdown, WarningSeverity,
     evaluate_ram_allocation, run_environment_audit, run_environment_audit_with,
+};
+pub use report::{
+    ClipboardTarget, DEFAULT_MCLOGS_ENDPOINT, DIAGNOSTIC_SCHEMA_VERSION, DiagnosticPayload,
+    MclogsUploadResult, PayloadFormat, PublishOutcome, SystemClipboard, UploadError,
+    copy_to_clipboard, publish_diagnostic_report, publish_diagnostic_report_blocking,
+    redact_sensitive_paths, upload_to_mclogs, upload_to_mclogs_blocking,
+    upload_to_mclogs_endpoint, upload_to_mclogs_endpoint_blocking,
 };

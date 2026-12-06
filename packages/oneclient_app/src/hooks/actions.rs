@@ -2719,6 +2719,22 @@ impl Actions {
     }
 
     pub fn apply_package_update(&self, update: oneclient_core::BrowserPackageUpdate) {
+        self.change_package_version(update, None);
+    }
+
+    pub fn switch_package_version(
+        &self,
+        update: oneclient_core::BrowserPackageUpdate,
+        bundle_version_id: Option<String>,
+    ) {
+        self.change_package_version(update, Some(bundle_version_id));
+    }
+
+    fn change_package_version(
+        &self,
+        update: oneclient_core::BrowserPackageUpdate,
+        picked: Option<Option<String>>,
+    ) {
         if self.refuse_during_update_check(update.cluster_id) {
             return;
         }
@@ -2744,12 +2760,27 @@ impl Actions {
                         oneclient_events::TaskCategory::Packages,
                     );
 
-                    let result = oneclient_core::apply_browser_package_update(
-                        &update,
-                        Some(&child),
-                        &state.services.content(),
-                    )
-                    .await;
+                    let content = state.services.content();
+                    let result = match picked {
+                        None => {
+                            oneclient_core::apply_browser_package_update(
+                                &update,
+                                Some(&child),
+                                &content,
+                            )
+                            .await
+                        }
+                        Some(bundle_version_id) => {
+                            switch_version(
+                                &state,
+                                &update,
+                                bundle_version_id.as_deref(),
+                                &child,
+                                &content,
+                            )
+                            .await
+                        }
+                    };
 
                     child.finish();
                     (result, session.detach())
@@ -2904,6 +2935,47 @@ impl Drop for UpdateCheckClaim {
 }
 
 static CLUSTER_WRITES: Mutex<BTreeMap<ClusterId, usize>> = Mutex::new(BTreeMap::new());
+
+async fn switch_version(
+    state: &oneclient_core::LauncherState,
+    update: &oneclient_core::BrowserPackageUpdate,
+    bundle_version_id: Option<&str>,
+    child: &oneclient_events::GroupedProgressChild,
+    content: &oneclient_content::ContentCtx,
+) -> Result<String, oneclient_content::ContentError> {
+    let Some(target) = oneclient_core::bundle_pin_target(
+        update.cluster_id,
+        &update.hash,
+        &update.project_id,
+        content,
+    )
+    .await?
+    else {
+        return oneclient_core::apply_browser_package_update(update, Some(child), content).await;
+    };
+
+    if bundle_version_id == Some(update.latest_version_id.as_str()) {
+        return oneclient_core::release_bundle_package_pin(
+            update.cluster_id,
+            &target.package_id,
+            state.bundles.as_ref(),
+            Some(child),
+            content,
+        )
+        .await;
+    }
+
+    oneclient_core::switch_bundle_package_version(
+        update.cluster_id,
+        &update.hash,
+        update.provider,
+        &update.project_id,
+        &update.latest_version_id,
+        Some(child),
+        content,
+    )
+    .await
+}
 
 struct ClusterWrite(ClusterId);
 

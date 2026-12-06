@@ -115,6 +115,8 @@ fn entry_from_item(
             .map(|cached| cached.author.clone())
             .unwrap_or_default(),
         version: None,
+        version_id: None,
+        bundle_version_id: None,
         description: cached
             .map(|cached| cached.summary.clone())
             .unwrap_or_default(),
@@ -395,6 +397,7 @@ impl Component for OptionalModCard {
             None,
             None,
             hovered,
+            None,
         )
     }
 }

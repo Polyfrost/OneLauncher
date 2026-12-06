@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,7 +10,7 @@ use oneclient_common::paths;
 
 use crate::LauncherState;
 use crate::settings::data_dir;
-use crate::settings::store::save_current_settings;
+use crate::settings::store::{self, save_current_settings};
 use crate::storage::{dir_size, format_bytes};
 
 pub const IN_PROGRESS_MARKER: &str = ".oneclient_migrating";
@@ -104,6 +104,19 @@ async fn weigh(
     checked: data_dir::DataDirCheck,
     settled: &[OsString],
 ) -> Result<RelocationPlan, String> {
+    let previous = state.settings.read().previous_data_dir.clone();
+    let skip = skipped_names(&from);
+
+    weigh_paths(from, checked, settled, previous, &skip).await
+}
+
+async fn weigh_paths(
+    from: PathBuf,
+    checked: data_dir::DataDirCheck,
+    settled: &[OsString],
+    previous: Option<PathBuf>,
+    skip: &[OsString],
+) -> Result<RelocationPlan, String> {
     let to = checked.path;
 
     if to == from {
@@ -118,13 +131,10 @@ async fn weigh(
     }
 
     if incomplete(&to) {
-        return Err(format!(
-            "{} holds a move that was interrupted. Delete that folder and try again.",
-            to.display()
-        ));
+        return Err(interrupted_message(&to));
     }
 
-    if let Some(old) = leftovers(state).await {
+    if let Some(old) = leftovers_at(previous).await {
         return Err(format!(
             "Clear the {} still sitting in {} first. OneClient keeps track of one old folder at a time.",
             format_bytes(old.bytes),
@@ -139,7 +149,7 @@ async fn weigh(
         ));
     }
 
-    let bytes = collect(&from, &skipped_names(&from)).await?.total;
+    let bytes = collect(&from, skip).await?.total;
     let available = data_dir::available_space(&to);
 
     if let Some(available) = available
@@ -186,50 +196,171 @@ pub async fn relocate(
 
     drop_materialized_content(state).await;
 
-    let skip = skipped_names(&plan.from);
-    let found = collect(&plan.from, &skip).await?;
-
-    polyio::create_dir_all(&plan.to)
-        .await
-        .map_err(|err| format!("Couldn't create {}: {err}", plan.to.display()))?;
-
-    let marker = plan.to.join(IN_PROGRESS_MARKER);
-    polyio::write(&marker, b"".as_slice())
-        .await
-        .map_err(|err| format!("Couldn't write to {}: {err}", plan.to.display()))?;
-
-    let copied = match write_everything(state, plan, &found, &mut on_copied).await {
-        Ok(copied) => copied,
-        Err(err) => {
-            abandon(&plan.to).await;
-            return Err(err);
-        }
-    };
-
-    polyio::remove_file(&marker)
-        .await
-        .map_err(|err| format!("Couldn't finish the move at {}: {err}", plan.to.display()))?;
+    let copied = copy_out(
+        &plan.from,
+        &plan.to,
+        &skipped_names(&plan.from),
+        &config_owned_names(&plan.to),
+        &mut on_copied,
+        async |_: &Found| finish_with_snapshot(state, plan).await,
+    )
+    .await?;
 
     if let Err(err) = commit(state, &plan.from, &plan.to).await {
-        discard_unclaimed(&plan.to).await;
+        undo(&plan.to, &copied.written).await;
         return Err(err);
     }
 
     tracing::info!(
-        bytes = copied,
+        bytes = copied.bytes,
         path = %plan.to.display(),
         "the game data moved; a restart picks up the new folder"
     );
 
     Ok(RelocationOutcome {
         to: plan.to.clone(),
-        bytes: copied,
-        skipped_links: found.links.len(),
+        bytes: copied.bytes,
+        skipped_links: copied.links,
     })
 }
 
+pub async fn plan_rescue() -> Result<RelocationPlan, String> {
+    let from = current_dir()?;
+    let stored = store::stored_data_dirs().await?;
+    rescue_allowed(&stored, &from)?;
+
+    let home = data_dir::default_path()?;
+    if home == from {
+        return Err("Your game data is already in the default folder.".to_string());
+    }
+
+    let keep = config_owned_names(&home);
+    let checked = data_dir::check_exact(&home).await?;
+
+    weigh_paths(
+        from.clone(),
+        checked,
+        &keep,
+        stored.previous_data_dir,
+        &rescue_skipped_names(&from),
+    )
+    .await
+}
+
+fn rescue_allowed(stored: &store::StoredDataDirs, from: &Path) -> Result<(), String> {
+    match &stored.data_dir {
+        Some(settled) if settled != from => Err(format!(
+            "A move to {} is already waiting. Restart OneClient to finish it.",
+            settled.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[tracing::instrument(skip(plan, on_copied), fields(from = %plan.from.display(), to = %plan.to.display()))]
+pub async fn rescue(
+    plan: &RelocationPlan,
+    mut on_copied: impl FnMut(u64, u64),
+) -> Result<RelocationOutcome, String> {
+    if plan.from != current_dir()? {
+        return Err("The data folder changed since this move was planned.".to_string());
+    }
+
+    let stored = store::stored_data_dirs().await?;
+    rescue_allowed(&stored, &plan.from)?;
+
+    let _in_progress = InProgress::begin();
+
+    let copied = copy_out(
+        &plan.from,
+        &plan.to,
+        &rescue_skipped_names(&plan.from),
+        &config_owned_names(&plan.to),
+        &mut on_copied,
+        async |found: &Found| finish_rescued(&plan.from, &plan.to, found).await,
+    )
+    .await?;
+
+    let moved = store::StoredDataDirs {
+        data_dir: Some(plan.to.clone()),
+        previous_data_dir: Some(plan.from.clone()),
+    };
+    if let Err(err) = store::store_data_dirs(&moved).await {
+        undo(&plan.to, &copied.written).await;
+        return Err(format!(
+            "Everything was copied but your settings could not be saved: {err}"
+        ));
+    }
+
+    tracing::info!(
+        bytes = copied.bytes,
+        path = %plan.to.display(),
+        "the game data was copied out; a restart picks up the new folder"
+    );
+
+    Ok(RelocationOutcome {
+        to: plan.to.clone(),
+        bytes: copied.bytes,
+        skipped_links: copied.links,
+    })
+}
+
+async fn finish_rescued(from: &Path, to: &Path, found: &Found) -> Result<(), String> {
+    let database = to.join(paths::DATABASE_FILE);
+    if polyio::try_exists(&database).await.unwrap_or(false) {
+        rewrite_java_paths(&database, from, to).await?;
+    }
+
+    for (dir, name) in materialized_manifests(found) {
+        drop_manifest(&to.join(dir), name).await;
+    }
+
+    Ok(())
+}
+
+fn materialized_manifests(found: &Found) -> Vec<(&Path, &'static str)> {
+    found
+        .files
+        .iter()
+        .filter_map(|(relative, _)| {
+            let dir = relative.parent()?;
+            let file = relative.file_name()?;
+            let parts: Vec<&OsStr> = dir.iter().collect();
+
+            let allowed: &[&'static str] = match parts.as_slice() {
+                [top, _] if *top == "clusters" => {
+                    &[manifest::MODS_MANIFEST_NAME, manifest::MANIFEST_NAME]
+                }
+                [top] if *top == ".minecraft" => {
+                    &[manifest::MANIFEST_NAME, manifest::GLOBAL_MANIFEST_NAME]
+                }
+                [top, _] if *top == "shared" => {
+                    &[manifest::MANIFEST_NAME, manifest::GLOBAL_MANIFEST_NAME]
+                }
+                _ => return None,
+            };
+
+            allowed
+                .iter()
+                .find(|name| file == **name)
+                .map(|name| (dir, *name))
+        })
+        .collect()
+}
+
+fn rescue_skipped_names(from: &Path) -> Vec<OsString> {
+    let mut names = config_owned_names(from);
+    names.push(OsString::from(format!("{}-shm", paths::DATABASE_FILE)));
+    names
+}
+
 pub async fn leftovers(state: &LauncherState) -> Option<Leftovers> {
-    let path = state.settings.read().previous_data_dir.clone()?;
+    let previous = state.settings.read().previous_data_dir.clone();
+    leftovers_at(previous).await
+}
+
+async fn leftovers_at(previous: Option<PathBuf>) -> Option<Leftovers> {
+    let path = previous?;
 
     if current_dir().is_ok_and(|current| current == path) {
         return None;
@@ -456,6 +587,7 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
             paths::damaged_settings_file(),
             paths::auth_file(),
             paths::logs_dir(),
+            paths::themes_dir(),
         ]
         .into_iter()
         .flatten()
@@ -508,25 +640,29 @@ async fn drop_materialized_content(state: &LauncherState) {
     }
 
     for (dir, manifest_name) in dirs {
-        let Some(loaded) = manifest::load(&dir, manifest_name).await else {
-            continue;
-        };
-
-        for entry in &loaded.entries {
-            let mut path = dir.clone();
-            path.extend(entry.path.split('/'));
-
-            if let Err(err) = remove_entry(&path).await {
-                tracing::warn!(path = %path.display(), %err, "could not clear linked package");
-            }
-        }
-
-        manifest::clear(&dir, manifest_name).await;
+        drop_manifest(&dir, manifest_name).await;
     }
 
     for shared in &shared_dirs {
         crate::game::unlink_cluster_logs(shared).await;
     }
+}
+
+async fn drop_manifest(dir: &Path, manifest_name: &str) {
+    let Some(loaded) = manifest::load(dir, manifest_name).await else {
+        return;
+    };
+
+    for entry in &loaded.entries {
+        let mut path = dir.to_path_buf();
+        path.extend(entry.path.split('/'));
+
+        if let Err(err) = remove_entry(&path).await {
+            tracing::warn!(path = %path.display(), %err, "could not clear linked package");
+        }
+    }
+
+    manifest::clear(dir, manifest_name).await;
 }
 
 #[derive(Debug, Default)]
@@ -590,17 +726,112 @@ async fn collect(root: &Path, skip_top: &[OsString]) -> Result<Found, String> {
     Ok(found)
 }
 
+#[derive(Debug, Default)]
+struct Written {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+struct Copied {
+    bytes: u64,
+    links: usize,
+    written: Written,
+}
+
+async fn copy_out(
+    from: &Path,
+    to: &Path,
+    skip: &[OsString],
+    settled: &[OsString],
+    on_copied: &mut impl FnMut(u64, u64),
+    finish: impl AsyncFnOnce(&Found) -> Result<(), String>,
+) -> Result<Copied, String> {
+    if incomplete(to) {
+        return Err(interrupted_message(to));
+    }
+
+    if !data_dir::looks_empty(to, settled).await {
+        return Err(format!(
+            "{} is not empty any more. Nothing was copied.",
+            to.display()
+        ));
+    }
+
+    let found = collect(from, skip).await?;
+    let mut written = Written::default();
+
+    if !polyio::try_exists(to).await.unwrap_or(false) {
+        polyio::create_dir_all(to)
+            .await
+            .map_err(|err| format!("Couldn't create {}: {err}", to.display()))?;
+        written.dirs.push(to.to_path_buf());
+    }
+
+    for name in database_names() {
+        let path = to.join(name);
+        if !polyio::try_exists(&path).await.unwrap_or(true) {
+            written.files.push(path);
+        }
+    }
+
+    let marker = to.join(IN_PROGRESS_MARKER);
+    if let Err(err) = polyio::write(&marker, b"".as_slice()).await {
+        undo(to, &written).await;
+        return Err(format!("Couldn't write to {}: {err}", to.display()));
+    }
+
+    let result = match copy_tree(from, to, &found, &mut written, on_copied).await {
+        Ok(copied) if copied != found.total => Err(format!(
+            "Only {} of {} arrived at {}.",
+            format_bytes(copied),
+            format_bytes(found.total),
+            to.display()
+        )),
+        Ok(copied) => finish(&found).await.map(|()| copied),
+        Err(err) => Err(err),
+    };
+
+    let bytes = match result {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            undo(to, &written).await;
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = polyio::remove_file(&marker).await {
+        undo(to, &written).await;
+        return Err(format!(
+            "Couldn't finish the move at {}: {err}",
+            to.display()
+        ));
+    }
+
+    Ok(Copied {
+        bytes,
+        links: found.links.len(),
+        written,
+    })
+}
+
 async fn copy_tree(
     from: &Path,
     to: &Path,
     found: &Found,
+    written: &mut Written,
     on_copied: &mut impl FnMut(u64, u64),
 ) -> Result<u64, String> {
     for relative in &found.dirs {
         let dir = to.join(relative);
+        if polyio::try_exists(&dir).await.unwrap_or(true) {
+            continue;
+        }
+
         polyio::create_dir_all(&dir)
             .await
             .map_err(|err| format!("Couldn't create {}: {err}", dir.display()))?;
+        written.dirs.push(dir);
     }
 
     for link in &found.links {
@@ -614,9 +845,15 @@ async fn copy_tree(
         let src = from.join(relative);
         let dest = to.join(relative);
 
-        if let Some(parent) = dest.parent() {
-            polyio::create_dir_all(parent).await.ok();
+        if polyio::try_exists(&dest).await.unwrap_or(true) {
+            return Err(format!(
+                "{} is already in {}, so nothing was overwritten.",
+                relative.display(),
+                to.display()
+            ));
         }
+
+        written.files.push(dest.clone());
 
         let written = polyio::copy(&src, &dest)
             .await
@@ -641,23 +878,7 @@ async fn copy_tree(
     Ok(copied)
 }
 
-async fn write_everything(
-    state: &LauncherState,
-    plan: &RelocationPlan,
-    found: &Found,
-    on_copied: &mut impl FnMut(u64, u64),
-) -> Result<u64, String> {
-    let copied = copy_tree(&plan.from, &plan.to, found, on_copied).await?;
-
-    if copied != found.total {
-        return Err(format!(
-            "Only {} of {} arrived at {}.",
-            format_bytes(copied),
-            format_bytes(found.total),
-            plan.to.display()
-        ));
-    }
-
+async fn finish_with_snapshot(state: &LauncherState, plan: &RelocationPlan) -> Result<(), String> {
     let database = snapshot_database(&state.services.db, &plan.to).await?;
 
     let rewritten = rewrite_java_paths(&database, &plan.from, &plan.to).await?;
@@ -668,7 +889,7 @@ async fn write_everything(
         );
     }
 
-    Ok(copied)
+    Ok(())
 }
 
 async fn snapshot_database(pool: &DbPool, to: &Path) -> Result<PathBuf, String> {
@@ -792,26 +1013,37 @@ async fn commit(state: &LauncherState, from: &Path, to: &Path) -> Result<(), Str
         .map_err(|err| format!("Everything was copied but your settings could not be saved: {err}"))
 }
 
-async fn abandon(to: &Path) {
-    if !incomplete(to) {
-        tracing::error!(
-            path = %to.display(),
-            "leaving the destination alone; it is not carrying our marker"
-        );
-        return;
+async fn undo(to: &Path, written: &Written) {
+    for file in &written.files {
+        if let Err(err) = polyio::remove_file(file).await
+            && polyio::try_exists(file).await.unwrap_or(true)
+        {
+            tracing::error!(path = %file.display(), %err, "could not clear a copied file");
+        }
     }
 
-    discard_unclaimed(to).await;
+    polyio::remove_file(to.join(IN_PROGRESS_MARKER)).await.ok();
+
+    for dir in written.dirs.iter().rev() {
+        polyio::remove_dir(dir).await.ok();
+    }
+
+    tracing::info!(path = %to.display(), "cleared what the abandoned move copied");
 }
 
-async fn discard_unclaimed(to: &Path) {
-    match polyio::remove_dir_all(to).await {
-        Ok(()) => tracing::info!(path = %to.display(), "cleared the abandoned folder"),
-        Err(err) => tracing::error!(
-            path = %to.display(),
-            %err,
-            "could not clear the abandoned folder; delete it before trying again"
-        ),
+fn interrupted_message(to: &Path) -> String {
+    if config_owned_names(to).is_empty() {
+        format!(
+            "{} holds a move that was interrupted. Delete that folder and try again.",
+            to.display()
+        )
+    } else {
+        format!(
+            "{} holds a move that was interrupted. Remove what it copied there, keeping \
+             settings.json, auth.json, logs and themes, then delete {IN_PROGRESS_MARKER} and \
+             try again.",
+            to.display()
+        )
     }
 }
 
@@ -978,5 +1210,336 @@ mod tests {
         );
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn tree(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if path.is_dir() {
+                    files.insert(format!("{relative}/"), Vec::new());
+                    stack.push(path);
+                } else {
+                    files.insert(relative, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+
+        files
+    }
+
+    fn plant(root: &Path, files: &[(&str, &str)]) {
+        for (relative, body) in files {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+    }
+
+    const GAME_DATA: &[(&str, &str)] = &[
+        ("clusters/Survival/options.txt", "fov:90"),
+        ("clusters/Survival/saves/World/level.dat", "world"),
+        ("clusters/Survival/config/forge-common.toml", "config"),
+        ("clusters/Survival/screenshots/2026-12-01.png", "png"),
+        ("user_data.db-wal", "wal"),
+        ("user_data.db-shm", "shm"),
+    ];
+
+    const LAUNCHER_FILES: &[(&str, &str)] = &[
+        ("settings.json", "{}"),
+        ("auth.json", "accounts"),
+        ("logs/launcher.log", "launcher log"),
+    ];
+
+    fn kept_in_config() -> Vec<OsString> {
+        ["settings.json", "auth.json", "logs", "themes"]
+            .into_iter()
+            .map(OsString::from)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn moving_out_copies_the_game_data_next_to_the_launcher_files_and_changes_nothing_else() {
+        let root = polyio::testing::ScratchDir::new("relocate_copy_out");
+        let from = root.join("OneDrive").join("Documents").join("OneClient");
+        let to = root.join("AppData").join("OneClient");
+        plant(&from, GAME_DATA);
+        plant(&to, LAUNCHER_FILES);
+        let source = tree(&from);
+
+        let copied = copy_out(
+            &from,
+            &to,
+            &rescue_skipped_names(&from),
+            &kept_in_config(),
+            &mut |_, _| {},
+            async |_: &Found| Ok(()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(tree(&from), source, "the OneDrive folder is left as it was");
+
+        let landed: Vec<_> = tree(&to).into_iter().map(|(path, _)| path).collect();
+        assert_eq!(
+            landed,
+            [
+                "auth.json",
+                "clusters/",
+                "clusters/Survival/",
+                "clusters/Survival/config/",
+                "clusters/Survival/config/forge-common.toml",
+                "clusters/Survival/options.txt",
+                "clusters/Survival/saves/",
+                "clusters/Survival/saves/World/",
+                "clusters/Survival/saves/World/level.dat",
+                "clusters/Survival/screenshots/",
+                "clusters/Survival/screenshots/2026-12-01.png",
+                "logs/",
+                "logs/launcher.log",
+                "settings.json",
+                "user_data.db-wal",
+            ]
+        );
+        assert_eq!(
+            std::fs::read(to.join("clusters/Survival/options.txt")).unwrap(),
+            b"fov:90"
+        );
+        assert_eq!(std::fs::read(to.join("auth.json")).unwrap(), b"accounts");
+        assert_eq!(copied.bytes, 6 + 5 + 6 + 3 + 3);
+    }
+
+    #[tokio::test]
+    async fn a_target_holding_game_data_already_is_refused_and_left_alone() {
+        let root = polyio::testing::ScratchDir::new("relocate_copy_out_busy");
+        let from = root.join("OneDrive").join("OneClient");
+        let to = root.join("AppData").join("OneClient");
+        plant(&from, GAME_DATA);
+        plant(&to, LAUNCHER_FILES);
+        plant(&to, &[("clusters/Survival/options.txt", "fov:70")]);
+        let source = tree(&from);
+        let target = tree(&to);
+
+        let result = copy_out(
+            &from,
+            &to,
+            &rescue_skipped_names(&from),
+            &kept_in_config(),
+            &mut |_, _| {},
+            async |_: &Found| Ok(()),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(tree(&from), source);
+        assert_eq!(tree(&to), target, "nothing at the target was touched");
+    }
+
+    #[tokio::test]
+    async fn a_file_already_at_the_target_is_never_overwritten_and_only_our_copies_are_cleared() {
+        let root = polyio::testing::ScratchDir::new("relocate_copy_out_clash");
+        let from = root.join("OneDrive").join("OneClient");
+        let to = root.join("AppData").join("OneClient");
+        plant(&from, GAME_DATA);
+        plant(&from, &[("logs/launcher.log", "from OneDrive")]);
+        plant(&to, LAUNCHER_FILES);
+        let source = tree(&from);
+        let target = tree(&to);
+
+        let result = copy_out(
+            &from,
+            &to,
+            &rescue_skipped_names(&from),
+            &kept_in_config(),
+            &mut |_, _| {},
+            async |_: &Found| Ok(()),
+        )
+        .await;
+
+        assert!(result.unwrap_err().contains("nothing was overwritten"));
+        assert_eq!(tree(&from), source);
+        assert_eq!(
+            tree(&to),
+            target,
+            "the launcher log keeps its own contents and every copied file is gone again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_move_that_fails_after_copying_leaves_no_trace_in_a_folder_it_made() {
+        let root = polyio::testing::ScratchDir::new("relocate_copy_out_fail");
+        let from = root.join("OneDrive").join("OneClient");
+        let to = root.join("Elsewhere").join("OneClient");
+        plant(&from, GAME_DATA);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let source = tree(&from);
+
+        let result = copy_out(
+            &from,
+            &to,
+            &rescue_skipped_names(&from),
+            &[],
+            &mut |_, _| {},
+            async |_: &Found| Err("the database would not open".to_string()),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(tree(&from), source);
+        assert!(!to.exists(), "the folder the move made is gone");
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_move_into_the_launcher_folder_is_not_retried_over() {
+        let root = polyio::testing::ScratchDir::new("relocate_copy_out_marker");
+        let from = root.join("OneDrive").join("OneClient");
+        let to = root.join("AppData").join("OneClient");
+        plant(&from, GAME_DATA);
+        plant(&to, LAUNCHER_FILES);
+        plant(&to, &[(IN_PROGRESS_MARKER, "")]);
+        let target = tree(&to);
+
+        let result = copy_out(
+            &from,
+            &to,
+            &rescue_skipped_names(&from),
+            &kept_in_config(),
+            &mut |_, _| {},
+            async |_: &Found| Ok(()),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(tree(&to), target);
+    }
+
+    async fn materialize(dir: &Path, manifest_name: &str, entry: &str) {
+        manifest::save(
+            dir,
+            manifest_name,
+            &manifest::MaterializedManifest::new(
+                1,
+                vec![manifest::ManifestEntry {
+                    path: entry.to_string(),
+                    hash: "abc".to_string(),
+                    stamp: None,
+                }],
+            ),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_rescue_unlinks_only_what_the_live_manifests_list() {
+        let root = polyio::testing::ScratchDir::new("relocate_rescue_manifests");
+        let from = root.join("OneDrive").join("OneClient");
+        let to = root.join("AppData").join("OneClient");
+        plant(&from, GAME_DATA);
+        plant(
+            &from,
+            &[
+                ("clusters/Survival/mods/linked.jar", "linked"),
+                ("clusters/Survival/mods/own.jar", "own"),
+                ("clusters/Survival/resourcepacks/linked.zip", "linked"),
+                (".minecraft/shaderpacks/linked.zip", "linked"),
+                ("shared/Friends/resourcepacks/linked.zip", "linked"),
+                (".trash/Old/mods/kept.jar", "kept"),
+                (".reset-backups/1/clusters/Survival/mods/kept.jar", "kept"),
+            ],
+        );
+        let survival = from.join("clusters/Survival");
+        materialize(&survival, manifest::MODS_MANIFEST_NAME, "mods/linked.jar").await;
+        materialize(
+            &survival,
+            manifest::MANIFEST_NAME,
+            "resourcepacks/linked.zip",
+        )
+        .await;
+        materialize(
+            &from.join(".minecraft"),
+            manifest::GLOBAL_MANIFEST_NAME,
+            "shaderpacks/linked.zip",
+        )
+        .await;
+        materialize(
+            &from.join("shared/Friends"),
+            manifest::MANIFEST_NAME,
+            "resourcepacks/linked.zip",
+        )
+        .await;
+        materialize(
+            &from.join(".trash/Old"),
+            manifest::MODS_MANIFEST_NAME,
+            "mods/kept.jar",
+        )
+        .await;
+        materialize(
+            &from.join(".reset-backups/1/clusters/Survival"),
+            manifest::MODS_MANIFEST_NAME,
+            "mods/kept.jar",
+        )
+        .await;
+        let source = tree(&from);
+
+        copy_out(
+            &from,
+            &to,
+            &rescue_skipped_names(&from),
+            &[],
+            &mut |_, _| {},
+            async |found: &Found| finish_rescued(&from, &to, found).await,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(tree(&from), source, "the OneDrive folder is left as it was");
+
+        let landed: Vec<_> = tree(&to)
+            .into_keys()
+            .filter(|path| !path.ends_with('/'))
+            .collect();
+        assert_eq!(
+            landed,
+            [
+                ".reset-backups/1/clusters/Survival/.oneclient-mods.json",
+                ".reset-backups/1/clusters/Survival/mods/kept.jar",
+                ".trash/Old/.oneclient-mods.json",
+                ".trash/Old/mods/kept.jar",
+                "clusters/Survival/config/forge-common.toml",
+                "clusters/Survival/mods/own.jar",
+                "clusters/Survival/options.txt",
+                "clusters/Survival/saves/World/level.dat",
+                "clusters/Survival/screenshots/2026-12-01.png",
+                "user_data.db-wal",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rescue_is_refused_while_another_move_waits_for_a_restart() {
+        let from = Path::new("/OneDrive/OneClient");
+        let waiting = store::StoredDataDirs {
+            data_dir: Some(PathBuf::from("/Games/OneClient")),
+            previous_data_dir: None,
+        };
+        assert!(rescue_allowed(&waiting, from).is_err());
+
+        let here = store::StoredDataDirs {
+            data_dir: Some(from.to_path_buf()),
+            previous_data_dir: None,
+        };
+        assert!(rescue_allowed(&here, from).is_ok());
+        assert!(rescue_allowed(&store::StoredDataDirs::default(), from).is_ok());
     }
 }

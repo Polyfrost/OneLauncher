@@ -2091,6 +2091,45 @@ impl Actions {
             }
         };
 
+        self.run_relocation(plan, Some(state));
+    }
+
+    pub fn rescue_data_dir(&self) {
+        let outline = RelocationPlan {
+            from: oneclient_common::paths::data_dir()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default(),
+            to: oneclient_core::settings::data_dir::default_path().unwrap_or_default(),
+            bytes: 0,
+            available: None,
+            warning: None,
+        };
+        self.write_relocation(RelocationState {
+            plan: Some(outline.clone()),
+            ..RelocationState::default()
+        });
+
+        let actions = self.clone();
+        spawn_global(async move {
+            match off_ui(oneclient_core::relocate::plan_rescue()).await {
+                Ok(plan) => actions.run_relocation(plan, None),
+                Err(message) => {
+                    tracing::error!("could not plan moving out of OneDrive: {message}");
+                    actions.write_relocation(RelocationState {
+                        plan: Some(outline),
+                        result: Some(Err(message)),
+                        ..RelocationState::default()
+                    });
+                }
+            }
+        });
+    }
+
+    fn run_relocation(
+        &self,
+        plan: RelocationPlan,
+        state: Option<Arc<oneclient_core::LauncherState>>,
+    ) {
         self.write_relocation(RelocationState {
             plan: Some(plan.clone()),
             ..RelocationState::default()
@@ -2100,10 +2139,13 @@ impl Actions {
         spawn_global(async move {
             let (progress, mut seen) = tokio::sync::watch::channel((0, 0));
             let mut copy = std::pin::pin!(off_ui(async move {
-                oneclient_core::relocate::relocate(&state, &plan, |copied, total| {
+                let report = |copied, total| {
                     let _ = progress.send((copied, total));
-                })
-                .await
+                };
+                match state {
+                    Some(state) => oneclient_core::relocate::relocate(&state, &plan, report).await,
+                    None => oneclient_core::relocate::rescue(&plan, report).await,
+                }
             }));
 
             let mut show_progress = |(copied, total)| {

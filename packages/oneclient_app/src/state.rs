@@ -421,6 +421,7 @@ pub struct LauncherInit {
     pub syncing_bundles: bool,
     pub error: Option<String>,
     pub data_dir: String,
+    pub in_onedrive: bool,
     pub snapshots: usize,
     pub needs_location: bool,
 }

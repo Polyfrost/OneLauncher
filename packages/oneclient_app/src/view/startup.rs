@@ -19,6 +19,7 @@ const STARTUP_STEPS: u8 = 3;
 #[derive(PartialEq)]
 struct RecoveryActions {
     snapshots: usize,
+    in_onedrive: bool,
 }
 
 impl Component for RecoveryActions {
@@ -27,6 +28,7 @@ impl Component for RecoveryActions {
         let snapshots = self.snapshots;
 
         let restore = actions.clone();
+        let rescue = actions.clone();
 
         let mut row = rect()
             .horizontal()
@@ -39,6 +41,19 @@ impl Component for RecoveryActions {
                     .on_press(|_| crate::recovery::open_data_folder())
                     .text(t("oneclient.startup.recovery.open_data_folder")),
             );
+
+        if self.in_onedrive {
+            row = row.child(
+                Button::new()
+                    .primary()
+                    .small()
+                    .on_press(move |_| {
+                        rescue.rescue_data_dir();
+                        let _ = RouterContext::get().replace(Route::Relocating {});
+                    })
+                    .text(t("oneclient.startup.recovery.leave_onedrive")),
+            );
+        }
 
         if snapshots > 0 {
             row = row.child(
@@ -226,10 +241,23 @@ impl Component for Startup {
         }
 
         if is_error {
+            if launcher.in_onedrive {
+                content = content.child(
+                    label()
+                        .text(t("oneclient.startup.recovery.onedrive"))
+                        .width(Size::px(420.))
+                        .text_align(TextAlign::Center)
+                        .font_size(text_size(12.))
+                        .max_lines(4)
+                        .color(colors::code_warn()),
+                );
+            }
+
             content = content
                 .child(rect().height(Size::px(6.)))
                 .child(RecoveryActions {
                     snapshots: launcher.snapshots,
+                    in_onedrive: launcher.in_onedrive,
                 })
                 .child(
                     label()

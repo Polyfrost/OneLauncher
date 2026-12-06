@@ -5,7 +5,7 @@ use oneclient_core::storage::format_bytes;
 
 use crate::Route;
 use crate::components::{Button, Icon, IconType, progress_track};
-use crate::hooks::{Actions, use_dispatch, use_relocation};
+use crate::hooks::{Actions, use_dispatch, use_launcher, use_relocation};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, text_size};
 use crate::ui::{note, path_block};
@@ -17,6 +17,7 @@ impl Component for Relocating {
     fn render(&self) -> impl IntoElement {
         let relocation = use_relocation();
         let actions = use_dispatch();
+        let started = use_launcher().ready;
 
         let Some(plan) = relocation.plan.clone() else {
             // Landed here without a move in flight
@@ -26,8 +27,8 @@ impl Component for Relocating {
 
         let content = match &relocation.result {
             None => copying(&plan, relocation.copied, relocation.total),
-            Some(Ok(outcome)) => moved(outcome, actions),
-            Some(Err(message)) => failed(message.clone(), actions),
+            Some(Ok(outcome)) => moved(outcome, actions, started),
+            Some(Err(message)) => failed(message.clone(), actions, started),
         };
 
         rect()
@@ -75,7 +76,7 @@ fn copying(plan: &RelocationPlan, copied: u64, total: u64) -> Element {
         .into_element()
 }
 
-fn moved(outcome: &RelocationOutcome, actions: Actions) -> Element {
+fn moved(outcome: &RelocationOutcome, actions: Actions, started: bool) -> Element {
     let mut body = tf(
         "oneclient.relocating.moved.body",
         &[&format_bytes(outcome.bytes), &outcome.to.display()],
@@ -111,7 +112,7 @@ fn moved(outcome: &RelocationOutcome, actions: Actions) -> Element {
                 .color(colors::fg_secondary()),
         )
         .child(
-            buttons().child(back_button(actions)).child(
+            buttons().child(back_button(actions, started)).child(
                 Button::new()
                     .primary()
                     .on_press(|_| crate::platform::quit())
@@ -121,7 +122,7 @@ fn moved(outcome: &RelocationOutcome, actions: Actions) -> Element {
         .into_element()
 }
 
-fn failed(message: String, actions: Actions) -> Element {
+fn failed(message: String, actions: Actions, started: bool) -> Element {
     screen()
         .child(heading(
             IconType::AlertTriangle,
@@ -136,18 +137,26 @@ fn failed(message: String, actions: Actions) -> Element {
                 .max_lines(2)
                 .color(colors::fg_secondary()),
         )
-        .child(buttons().child(back_button(actions)))
+        .child(buttons().child(back_button(actions, started)))
         .into_element()
 }
 
-fn back_button(actions: Actions) -> Button {
+fn back_button(actions: Actions, started: bool) -> Button {
     Button::new()
         .secondary()
         .on_press(move |_| {
             actions.end_relocation();
-            let _ = RouterContext::get().replace(Route::SettingsLauncher {});
+            let _ = RouterContext::get().replace(if started {
+                Route::SettingsLauncher {}
+            } else {
+                Route::Startup {}
+            });
         })
-        .text(t("oneclient.relocating.back_to_settings"))
+        .text(if started {
+            t("oneclient.relocating.back_to_settings")
+        } else {
+            t("oneclient.relocating.back_to_startup")
+        })
 }
 
 fn screen() -> Rect {

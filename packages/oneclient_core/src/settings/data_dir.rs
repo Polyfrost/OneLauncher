@@ -67,6 +67,11 @@ pub fn holds_game_data(dir: &Path) -> bool {
     dir.join(paths::DATABASE_FILE).is_file()
 }
 
+#[must_use]
+pub fn unavailable(dir: &Path, adopted: bool) -> bool {
+    !dir.is_dir() || (adopted && !holds_game_data(dir))
+}
+
 pub async fn resolve(picked: &Path) -> PathBuf {
     if picked.file_name().is_some_and(|name| name == FOLDER_NAME)
         || holds_game_data(picked)
@@ -229,6 +234,25 @@ pub(crate) fn available_space(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_or_emptied_adopted_folder_is_unavailable() {
+        let root = polyio::testing::ScratchDir::new("data_dir_unavailable");
+        let dir = root.path().join("OneClient");
+
+        assert!(unavailable(&dir, false));
+        assert!(unavailable(&dir, true));
+
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!unavailable(&dir, false));
+        assert!(
+            unavailable(&dir, true),
+            "an adopted folder without its database"
+        );
+
+        std::fs::write(dir.join(paths::DATABASE_FILE), b"").unwrap();
+        assert!(!unavailable(&dir, true));
+    }
 
     // Drive-letter paths only parse as separate folders on Windows
     #[cfg(windows)]

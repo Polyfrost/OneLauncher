@@ -23,6 +23,11 @@ pub enum LauncherError {
     #[error(transparent)]
     DbError(#[from] oneclient_db::DbError),
 
+    #[error(
+        "The game data folder {0} is not available. If it is on another drive or partition, connect or mount it, then try again."
+    )]
+    DataDirUnavailable(std::path::PathBuf),
+
     #[error("launcher core is not initialized")]
     NotInitialized,
 

@@ -4,11 +4,11 @@ use std::time::Duration;
 use oneclient_db::DbPool;
 use tokio::sync::Mutex;
 
-use crate::LauncherResult;
 use crate::clusters::ClusterManager;
 use crate::images::ImageCacheStore;
 use crate::settings::{LauncherSettings, store};
 use crate::versions::VersionsManager;
+use crate::{LauncherError, LauncherResult};
 use oneclient_auth::AuthService;
 use oneclient_common::paths;
 use oneclient_content::bundles::{BundlesManager, Prefetches};
@@ -66,6 +66,13 @@ impl LauncherState {
     /// background startup work is [`run_startup_tasks`] which the caller runs
     #[tracing::instrument(skip(events))]
     pub async fn new(events: EventBus) -> LauncherResult<Arc<Self>> {
+        let saved = store::load_settings(None).await;
+        if let Some(dir) = saved.data_dir
+            && crate::settings::data_dir::unavailable(&dir, saved.data_dir_adopted)
+        {
+            return Err(LauncherError::DataDirUnavailable(dir));
+        }
+
         let services = LauncherServices {
             events,
             db: oneclient_db::connect(paths::database_file()?).await?,

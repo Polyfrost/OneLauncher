@@ -79,32 +79,36 @@ fn set_error(actions: &Actions, message: String) {
     guard.launcher.snapshots = snapshots().len();
 }
 
-pub fn data_dir_unavailable(dir: &Path, adopted: bool) -> bool {
-    !dir.is_dir() || (adopted && !oneclient_core::settings::data_dir::holds_game_data(dir))
+pub enum DataDirWait {
+    Available,
+    Quit,
+    Unanswered,
 }
 
-pub fn wait_for_data_dir(dir: &Path, adopted: bool) -> bool {
+pub fn wait_for_data_dir(dir: &Path, adopted: bool) -> DataDirWait {
     let settings = oneclient_common::paths::settings_file()
         .map(|path| path.display().to_string())
         .unwrap_or_default();
 
-    while data_dir_unavailable(dir, adopted) {
+    while oneclient_core::settings::data_dir::unavailable(dir, adopted) {
         let message = tf(
             "oneclient.recovery.data_dir_missing.body",
             &[&dir.display(), &settings],
         );
         eprintln!("{message}");
 
-        let answer = rfd::MessageDialog::new()
+        match rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
             .set_title(t("oneclient.recovery.data_dir_missing.title"))
             .set_description(message)
             .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if answer != rfd::MessageDialogResult::Yes {
-            return false;
+            .show()
+        {
+            rfd::MessageDialogResult::Yes => {}
+            rfd::MessageDialogResult::No => return DataDirWait::Quit,
+            _ => return DataDirWait::Unanswered,
         }
     }
 
-    true
+    DataDirWait::Available
 }

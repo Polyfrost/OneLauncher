@@ -93,16 +93,26 @@ pub(crate) struct PlatformHardwareProbe {
     pub installed_physical_ram_bytes: Option<u64>,
 }
 
+fn normalize_gpu_text(raw: &str) -> String {
+    let lowered = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace("(tm)", " ")
+        .replace("(r)", " ")
+        .replace(['™', '®'], " ");
+    lowered.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[must_use]
 pub fn classify_gpu(
     name: &str,
     vendor_hint: Option<&str>,
     cpu_model: &str,
 ) -> (GpuVendor, GpuKind) {
-    let name_lower = name.trim().to_ascii_lowercase();
-    let hint_lower = vendor_hint.unwrap_or_default().trim().to_ascii_lowercase();
-    let cpu_lower = cpu_model.trim().to_ascii_lowercase();
-    let combined = format!("{name_lower} {hint_lower}");
+    let name_norm = normalize_gpu_text(name);
+    let hint_norm = normalize_gpu_text(vendor_hint.unwrap_or_default());
+    let cpu_norm = normalize_gpu_text(cpu_model);
+    let combined = format!("{name_norm} {hint_norm}");
 
     const VIRTUAL_MARKERS: &[&str] = &[
         "microsoft basic",
@@ -124,32 +134,42 @@ pub fn classify_gpu(
         return (GpuVendor::Virtual, GpuKind::Virtual);
     }
 
-    let vendor = if combined.contains("nvidia")
+    let vendor = if combined.contains("ven_10de") || combined.contains("0x10de") {
+        GpuVendor::Nvidia
+    } else if combined.contains("ven_1002") || combined.contains("0x1002") {
+        GpuVendor::Amd
+    } else if combined.contains("ven_8086") || combined.contains("0x8086") {
+        GpuVendor::Intel
+    } else if combined.contains("nvidia")
         || combined.contains("geforce")
         || combined.contains("quadro")
-        || combined.contains("rtx")
-        || combined.contains("gtx")
-        || combined.contains("ven_10de")
-        || combined.contains("0x10de")
+        || combined.contains(" rtx ")
+        || combined.contains(" gtx ")
+        || name_norm.starts_with("rtx ")
+        || name_norm.starts_with("gtx ")
     {
         GpuVendor::Nvidia
+    } else if combined.contains("intel")
+        || combined.contains("uhd graphics")
+        || combined.contains("hd graphics")
+        || combined.contains("iris")
+        || combined.contains("intel arc")
+        || combined.contains("arc a")
+        || combined.contains("arc b")
+        || combined.contains("arc pro")
+        || combined.contains("arc graphics")
+    {
+        GpuVendor::Intel
     } else if combined.contains("amd")
-        || combined.contains("ati")
         || combined.contains("radeon")
         || combined.contains("advanced micro devices")
         || combined.contains("firepro")
-        || combined.contains("ven_1002")
-        || combined.contains("0x1002")
+        || combined.contains("ati technologies")
+        || combined.contains("ati radeon")
+        || combined.contains("[amd/ati]")
+        || combined.contains("amd/ati")
     {
         GpuVendor::Amd
-    } else if combined.contains("intel")
-        || combined.contains("uhd")
-        || combined.contains("iris")
-        || combined.contains("arc")
-        || combined.contains("ven_8086")
-        || combined.contains("0x8086")
-    {
-        GpuVendor::Intel
     } else if combined.contains("apple") {
         GpuVendor::Apple
     } else if combined.contains("qualcomm") || combined.contains("adreno") {
@@ -158,21 +178,21 @@ pub fn classify_gpu(
         GpuVendor::Unknown
     };
 
-    let cpu_has_integrated_radeon = cpu_lower.contains("w/ radeon")
-        || cpu_lower.contains("with radeon")
-        || cpu_lower.contains("radeon graphics");
+    let cpu_has_integrated_radeon = cpu_norm.contains("w/ radeon")
+        || cpu_norm.contains("with radeon")
+        || cpu_norm.contains("radeon graphics");
 
     let kind = match vendor {
         GpuVendor::Virtual => GpuKind::Virtual,
         GpuVendor::Nvidia => GpuKind::Discrete,
         GpuVendor::Apple => {
-            let is_apple_silicon = name_lower.contains("apple m1")
-                || name_lower.contains("apple m2")
-                || name_lower.contains("apple m3")
-                || name_lower.contains("apple m4")
-                || name_lower.contains("apple m5")
-                || name_lower.contains("apple gpu")
-                || name_lower.contains("apple silicon");
+            let is_apple_silicon = name_norm.contains("apple m1")
+                || name_norm.contains("apple m2")
+                || name_norm.contains("apple m3")
+                || name_norm.contains("apple m4")
+                || name_norm.contains("apple m5")
+                || name_norm.contains("apple gpu")
+                || name_norm.contains("apple silicon");
             if is_apple_silicon {
                 GpuKind::Integrated
             } else {
@@ -210,21 +230,20 @@ pub fn classify_gpu(
                 "vega 9",
                 "vega 10",
                 "vega 11",
-                "radeon(tm) graphics",
                 "amd radeon graphics",
-                "tm graphics",
                 "apu",
             ];
 
-            if name_lower.starts_with("rx ")
+            if name_norm.starts_with("rx ")
                 || AMD_DISCRETE_MARKERS
                     .iter()
-                    .any(|marker| name_lower.contains(marker))
+                    .any(|marker| name_norm.contains(marker))
             {
                 GpuKind::Discrete
-            } else if AMD_IGPU_MARKERS
-                .iter()
-                .any(|marker| name_lower.contains(marker))
+            } else if name_norm == "radeon graphics"
+                || AMD_IGPU_MARKERS
+                    .iter()
+                    .any(|marker| name_norm.contains(marker))
                 || cpu_has_integrated_radeon
             {
                 GpuKind::Integrated
@@ -233,25 +252,25 @@ pub fn classify_gpu(
             }
         }
         GpuVendor::Intel => {
-            const INTEL_DISCRETE_MARKERS: &[&str] = &["arc a", "arc b", "arc pro", "dg1", "iris xe max"];
+            const INTEL_DISCRETE_MARKERS: &[&str] =
+                &["arc a", "arc b", "arc pro", "dg1", "iris xe max"];
             const INTEL_IGPU_MARKERS: &[&str] = &[
                 "uhd",
                 "hd graphics",
                 "iris",
                 "xe graphics",
                 "arc graphics",
-                "arc(tm) graphics",
                 "intel graphics",
             ];
 
             if INTEL_DISCRETE_MARKERS
                 .iter()
-                .any(|marker| name_lower.contains(marker))
+                .any(|marker| name_norm.contains(marker))
             {
                 GpuKind::Discrete
             } else if INTEL_IGPU_MARKERS
                 .iter()
-                .any(|marker| name_lower.contains(marker))
+                .any(|marker| name_norm.contains(marker))
             {
                 GpuKind::Integrated
             } else {
@@ -770,5 +789,41 @@ mod tests {
         let (vendor, kind) = classify_gpu("Apple M3 Pro", Some("Apple"), "Apple M3 Pro");
         assert_eq!(vendor, GpuVendor::Apple);
         assert_eq!(kind, GpuKind::Integrated);
+    }
+
+    #[test]
+    fn classifies_intel_arc_and_legacy_ati_regressions() {
+        assert_eq!(
+            classify_gpu(
+                "Intel(R) Arc(TM) B580 Graphics",
+                Some("Intel Corporation"),
+                "Intel(R) Core(TM) Ultra 7 265K"
+            ),
+            (GpuVendor::Intel, GpuKind::Discrete)
+        );
+        assert_eq!(
+            classify_gpu(
+                "Intel(R) Arc(TM) Graphics",
+                Some("Intel Corporation"),
+                "Intel(R) Core(TM) Ultra 7 155H"
+            ),
+            (GpuVendor::Intel, GpuKind::Integrated)
+        );
+        assert_eq!(
+            classify_gpu(
+                "AMD Radeon(TM) Graphics",
+                Some("Advanced Micro Devices, Inc."),
+                "AMD Ryzen 5 5600G with Radeon Graphics"
+            ),
+            (GpuVendor::Amd, GpuKind::Integrated)
+        );
+        assert_eq!(
+            classify_gpu(
+                "ATI Radeon HD 5870",
+                Some("ATI Technologies Inc."),
+                "Intel(R) Core(TM) i7-920"
+            ),
+            (GpuVendor::Amd, GpuKind::Unknown)
+        );
     }
 }

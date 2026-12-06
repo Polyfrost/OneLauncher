@@ -1,5 +1,6 @@
 pub mod categories;
 pub mod graphics_api;
+pub mod world_routing;
 
 use std::fmt::{self, Write as _};
 
@@ -16,6 +17,13 @@ pub use categories::{
 pub use graphics_api::{
     ApiComparisonScope, GraphicsApiPlan, GraphicsApiTestToggle, VulkanToggleMechanism,
     apply_graphics_backend_to_options, resolve_graphics_api_plan,
+};
+pub use world_routing::{
+    AutoLoadRoute, AutoLoadStrategy, BENCHMARK_TEMP_MARKER, BENCHMARK_WORLD_FOLDER, InjectedWorld,
+    LEGACY_AUTOJOIN_CONFIG_FILE, LEGACY_AUTOJOIN_JVM_PROP, PreparedLegacyAutoJoin,
+    WorldInjectionSource, cleanup_injected_world, cleanup_legacy_autojoin, inject_benchmark_world,
+    prepare_legacy_autojoin, resolve_auto_load_route, resolve_benchmark_world_template,
+    supports_native_quick_play,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

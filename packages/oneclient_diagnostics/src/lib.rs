@@ -6,12 +6,17 @@ pub mod env_audit;
 pub mod report;
 
 pub use benchmark::{
-    ApiComparisonScope, BenchmarkError, BenchmarkMode, BenchmarkPass, BenchmarkPassKind,
+    ApiComparisonScope, AutoLoadRoute, AutoLoadStrategy, BENCHMARK_TEMP_MARKER,
+    BENCHMARK_WORLD_FOLDER, BenchmarkError, BenchmarkMode, BenchmarkPass, BenchmarkPassKind,
     BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig, BenchmarkSequencer,
-    BenchmarkSessionReport, GraphicsApiPlan, GraphicsApiTestToggle, ModCategory, ModEntry,
-    SparkTelemetrySummary, VulkanToggleMechanism, apply_graphics_backend_to_options,
-    build_benchmark_plan, classify_mod, discover_mods_in_dir, is_benchmark_pinned_mod,
-    resolve_graphics_api_plan, sample_diagnostic_mod_set,
+    BenchmarkSessionReport, GraphicsApiPlan, GraphicsApiTestToggle, InjectedWorld,
+    LEGACY_AUTOJOIN_CONFIG_FILE, LEGACY_AUTOJOIN_JVM_PROP, ModCategory, ModEntry,
+    PreparedLegacyAutoJoin, SparkTelemetrySummary, VulkanToggleMechanism, WorldInjectionSource,
+    apply_graphics_backend_to_options, build_benchmark_plan, classify_mod,
+    cleanup_injected_world, cleanup_legacy_autojoin, discover_mods_in_dir, inject_benchmark_world,
+    is_benchmark_pinned_mod, prepare_legacy_autojoin, resolve_auto_load_route,
+    resolve_benchmark_world_template, resolve_graphics_api_plan, sample_diagnostic_mod_set,
+    supports_native_quick_play,
 };
 pub use config_scraper::{
     ConfigFinding, ConfigScanReport, LauncherSource, PerformanceModOptions, ScrapedInstanceConfig,

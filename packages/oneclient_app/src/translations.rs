@@ -232,10 +232,6 @@ fn install_cached(code: Option<&str>) {
     sync_discord_strings();
 }
 
-/// The Discord worker renders its presence on its own thread without access to
-/// the locale, so it gets handed the four presence strings whenever the
-/// language changes. The launcher state may not exist yet during the very
-/// first install; the caller that brings it up syncs once more after that
 pub fn sync_discord_strings() {
     let Ok(state) = launcher::state() else {
         return;

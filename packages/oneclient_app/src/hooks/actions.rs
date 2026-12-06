@@ -11,7 +11,8 @@ mod external_import;
 pub use external_import::{AlternativePick, ExternalImportJob};
 mod modpacks;
 
-pub(crate) use modpacks::{listed, modpack_job_in_shared_dir};
+pub(crate) use crate::utils::listed;
+pub(crate) use modpacks::modpack_job_in_shared_dir;
 pub use modpacks::{modpack_job_running, remember_reviewed_pack};
 mod release_migration;
 mod share;
@@ -22,7 +23,7 @@ pub use share::{
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use freya::prelude::spawn_global;
@@ -30,7 +31,7 @@ use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
 use oneclient_cluster::profiles::list_named_profiles;
 use oneclient_cluster::{
-    Cluster, ClusterStage, GameSettingsProfile, PackageUpdateMode, ProfileUpdate,
+    Cluster, ClusterStage, ClusterUpdate, GameSettingsProfile, PackageUpdateMode, ProfileUpdate,
 };
 use oneclient_common::domain::{ContentType, GraphicsBackend, ProviderId};
 use oneclient_content::packages::{LiveSync, LocalImportReport};
@@ -45,16 +46,16 @@ use tokio::sync::mpsc;
 use crate::components::IconType;
 use crate::hooks::{GraphicsBackendQuery, PackageUpdatesQuery};
 use crate::i18n::{t, tf};
-use crate::install::IncompatibleMode;
 use crate::launcher::off_ui;
 use crate::notifications::{
     BundleChoices, ClusterUpdateSummary, NotificationAction, NotificationSpec, OptionalModRef,
     OptionalModsGroup, OptionalModsOutcome, PackageUpdateGroup, PendingPrompt,
 };
 use crate::state::{
-    AppChannel, AppState, AsyncStatus, FlaggedInstallPrompt, IncompatibleInstallPrompt,
-    MissingModInstall, RelocationState,
+    AppChannel, AppState, AsyncStatus, FlaggedInstallPrompt, IncompatibleInstallPrompt, MissingModInstall,
+    RelocationState,
 };
+use crate::install::IncompatibleMode;
 use crate::{invalidate_java_queries, launcher};
 
 pub static COPIES_REQUEST: Mutex<Option<(i64, Vec<String>)>> = Mutex::new(None);
@@ -192,13 +193,16 @@ impl Actions {
     fn bundle_check_due(&self, cluster_id: ClusterId) -> bool {
         self.bundle_checks
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .due(cluster_id, Instant::now())
     }
 
     fn record_bundle_checks(&self, cluster_ids: impl IntoIterator<Item = ClusterId>) {
         let now = Instant::now();
-        let mut log = self.bundle_checks.lock().unwrap();
+        let mut log = self
+            .bundle_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for cluster_id in cluster_ids {
             log.record(cluster_id, now);
         }
@@ -308,50 +312,9 @@ impl Actions {
         self.persist();
     }
 
-    /// Pins a cluster to the front of the home screen rail
-    pub fn pin_cluster(&self, cluster_id: ClusterId) {
-        self.edit_settings(move |next| {
-            if !next.pinned_cluster_ids.contains(&cluster_id) {
-                next.pinned_cluster_ids.insert(0, cluster_id);
-            }
-        });
-    }
-
-    pub fn unpin_cluster(&self, cluster_id: ClusterId) {
-        self.edit_settings(move |next| {
-            next.pinned_cluster_ids.retain(|id| *id != cluster_id);
-        });
-    }
-
-    /// Swaps the cluster with its neighbour in the pin order
-    pub fn move_pinned_cluster(&self, cluster_id: ClusterId, offset: isize) {
-        self.edit_settings(move |next| {
-            let Some(index) = next
-                .pinned_cluster_ids
-                .iter()
-                .position(|id| *id == cluster_id)
-            else {
-                return;
-            };
-
-            let last = next.pinned_cluster_ids.len().saturating_sub(1);
-            let Some(target) = usize::try_from(index as isize + offset)
-                .ok()
-                .filter(|target| *target <= last)
-            else {
-                return;
-            };
-
-            next.pinned_cluster_ids.swap(index, target);
-        });
-    }
-
     /// Applies the net config before resyncing so the sync fetches the new channel
     pub fn set_nightly_bundles(&self, enabled: bool) {
-        if self
-            .mutate_settings(|s| s.nightly_bundles = enabled)
-            .is_none()
-        {
+        if self.mutate_settings(|s| s.nightly_bundles = enabled).is_none() {
             return;
         }
         let actions = self.clone();
@@ -693,8 +656,10 @@ impl Actions {
         let version = version.into();
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
-            if let Err(err) =
-                oneclient_core::clusters::set_loader_version(&state, cluster_id, version).await
+            if let Err(err) = state
+                .clusters
+                .update(cluster_id, ClusterUpdate::default().loader_version(version))
+                .await
             {
                 tracing::error!("failed to set loader version: {err:#}");
                 return;
@@ -1250,18 +1215,12 @@ impl Actions {
             return;
         }
 
-        let allow_duplicate = self
-            .station
-            .peek()
-            .settings
-            .settings
-            .allow_parallel_running_clusters;
         let claimed = self
             .station
             .clone()
             .write_channel(AppChannel::Game)
             .game
-            .begin_launch(cluster_id, allow_duplicate);
+            .begin_launch(cluster_id);
         if !claimed {
             return;
         }
@@ -1493,8 +1452,7 @@ impl Actions {
 
     pub fn kill_cluster(&self, cluster_id: ClusterId) {
         let Ok(state) = launcher::state() else { return };
-        // A duplicate run is tracked under the cluster's shadow id
-        if !state.games.kill(cluster_id) && !state.games.kill(-cluster_id) {
+        if !state.games.kill(cluster_id) {
             tracing::debug!(cluster_id, "kill requested but no tracked process");
         }
     }
@@ -1636,7 +1594,6 @@ impl Actions {
         }
 
         let write = ClusterWrite::take(cluster_id);
-        let router = freya::router::RouterContext::try_get();
         spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
@@ -1679,36 +1636,25 @@ impl Actions {
                         report.imported.iter().map(|row| row.hash.clone()).collect();
                     let duplicates = off_ui({
                         let state = state.clone();
-                        async move {
-                            oneclient_core::game::shadowed_bundle_mods(&state, cluster_id).await
-                        }
+                        async move { oneclient_core::game::shadowed_bundle_mods(&state, cluster_id).await }
                     })
                     .await;
                     let copied = imported.iter().any(|hash| {
                         duplicates.copies.contains_key(hash)
-                            || duplicates
-                                .copies
-                                .values()
-                                .flatten()
-                                .any(|copy| copy == hash)
+                            || duplicates.copies.values().flatten().any(|copy| copy == hash)
                     });
                     // Set before the refetch so the mods list sees it when the new copies arrive
                     if copied {
-                        *COPIES_REQUEST.lock().unwrap() = Some((cluster_id, imported));
+                        *COPIES_REQUEST
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some((cluster_id, imported));
                     }
                     super::invalidate_cluster_queries().await;
                     if copied {
                         let mods = crate::routes::Route::ClusterMods { cluster_id };
-                        // `current()` reads a component context this global task doesn't
-                        // have, so parse the plain route string instead
-                        if let Some(router) = &router
-                            && router
-                                .full_route_string()
-                                .parse::<crate::routes::Route>()
-                                .ok()
-                                != Some(mods.clone())
-                        {
-                            let _ = router.push(mods);
+                        // Looked up now since closing the window mid-import drops its router
+                        if let Some(router) = crate::layout::window_router() {
+                            crate::routes::push_from_global_task(&router, &mods);
                         }
                     }
                 }
@@ -2215,13 +2161,6 @@ impl Actions {
         };
 
         spawn_global(async move {
-            // Renewal against unreachable servers would either fail after
-            // timeouts or keep tokens it cannot validate anyway
-            if !oneclient_net::status::current().online {
-                tracing::debug!("offline; skipping the startup session check");
-                return;
-            }
-
             let signed_out = off_ui(async move { state.auth.check_expired_sessions().await }).await;
             if signed_out {
                 super::invalidate_auth_queries(None).await;
@@ -2329,7 +2268,6 @@ impl Actions {
         let mut changed = false;
         let mut incomplete = !synced;
         let mut failures = Vec::new();
-        let mut applied: Option<oneclient_core::ApplyBundleUpdatesResult> = None;
         let started = Instant::now();
         let budget_left =
             || (!manual).then(|| BUNDLE_APPLY_BUDGET.saturating_sub(started.elapsed()));
@@ -2349,7 +2287,7 @@ impl Actions {
             })
             .await
             {
-                Ok(mut result) => {
+                Ok(result) => {
                     if synced && result.settled() {
                         self.record_bundle_checks([cluster_id]);
                     }
@@ -2359,23 +2297,17 @@ impl Actions {
                         || !result.removals_applied.is_empty();
 
                     if !result.stopped_early {
-                        let failures = result.failures().cloned().collect();
-                        applied = Some(result);
-                        failures
+                        result.failures().cloned().collect()
                     } else if attempt == 1 {
                         incomplete = true;
-                        let failed = result.downloads_failed.len();
-                        applied = Some(result);
                         tracing::warn!(
                             cluster_id,
-                            failed,
+                            failed = result.downloads_failed.len(),
                             "bundle updates could not be downloaded in full; launching on the current content, they go at the next launch"
                         );
                         Vec::new()
                     } else {
-                        let failed = std::mem::take(&mut result.downloads_failed);
-                        applied = Some(result);
-                        failed
+                        result.downloads_failed
                     }
                 }
                 Err(err) if attempt == 1 => {
@@ -2409,20 +2341,10 @@ impl Actions {
         }
 
         if failures.is_empty() {
-            // The grouped session's own entry only ever says Complete, so what
-            // actually changed goes out as its own notification, with the
-            // per-package breakdown behind a View changes action (#1088). The
-            // manual check reduced the same information to a countless toast.
-            if changed
-                && let Some(result) = applied
-                && let Some(spec) = crate::install::cluster_update_notification(
-                    cluster_id,
-                    &result,
-                    &state.services,
-                )
-                .await
-            {
-                self.push_notification(spec);
+            if manual && changed {
+                self.notify(t("oneclient.actions.update_check.bundles_updated.title"))
+                    .body(t("oneclient.actions.update_check.bundles_updated.body"))
+                    .send();
             }
             return Some(UpdateCheck {
                 found: changed,
@@ -2531,17 +2453,6 @@ impl Actions {
         cluster_id: ClusterId,
         manual: bool,
     ) -> Option<UpdateCheck> {
-        // Offline every check is a doomed round-trip launch with whatever is on
-        // disk the installed files are the source of truth until we are back
-        if !oneclient_net::status::current().online {
-            tracing::info!(cluster_id, "offline; skipping the pre-launch update checks");
-            return Some(UpdateCheck {
-                found: false,
-                failed: false,
-                bundle_budget: None,
-            });
-        }
-
         let loader = crate::loader_update::offer_before_launch(self, cluster_id, manual).await;
         self.resolve_bundle_choices_before_launch(state, cluster_id)
             .await;
@@ -2975,14 +2886,20 @@ struct UpdateCheckClaim(ClusterId);
 
 impl UpdateCheckClaim {
     fn take(cluster_id: ClusterId) -> Self {
-        UPDATE_CHECKS.lock().unwrap().insert(cluster_id);
+        UPDATE_CHECKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_id);
         Self(cluster_id)
     }
 }
 
 impl Drop for UpdateCheckClaim {
     fn drop(&mut self) {
-        UPDATE_CHECKS.lock().unwrap().remove(&self.0);
+        UPDATE_CHECKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
@@ -2994,7 +2911,7 @@ impl ClusterWrite {
     fn take(cluster_id: ClusterId) -> Self {
         *CLUSTER_WRITES
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(cluster_id)
             .or_default() += 1;
         Self(cluster_id)
@@ -3003,7 +2920,9 @@ impl ClusterWrite {
 
 impl Drop for ClusterWrite {
     fn drop(&mut self) {
-        let mut writes = CLUSTER_WRITES.lock().unwrap();
+        let mut writes = CLUSTER_WRITES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(count) = writes.get_mut(&self.0) {
             *count -= 1;
             if *count == 0 {
@@ -3014,12 +2933,18 @@ impl Drop for ClusterWrite {
 }
 
 fn cluster_writing(cluster_id: ClusterId) -> bool {
-    CLUSTER_WRITES.lock().unwrap().contains_key(&cluster_id)
+    CLUSTER_WRITES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&cluster_id)
 }
 
 #[must_use]
 pub fn update_check_running(cluster_id: ClusterId) -> bool {
-    UPDATE_CHECKS.lock().unwrap().contains(&cluster_id)
+    UPDATE_CHECKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&cluster_id)
 }
 
 async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<String>) {
@@ -3028,28 +2953,46 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
 
     events.game_stage(cluster_id, oneclient_events::LaunchStage::Checking);
 
-    let was_signed_out = state
-        .auth
-        .default_account()
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|a| a.needs_sign_in());
-
-    let account = match state.auth.default_account_for_launch().await {
-        Ok(account) => account,
+    let current = match state.auth.default_account().await {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            events.game_failed(
+                cluster_id,
+                t("oneclient.actions.launch.no_account").to_string(),
+            );
+            return;
+        }
         Err(err) => {
             events.game_failed(cluster_id, format!("{err:#}"));
             return;
         }
     };
 
-    let Some(account) = account else {
-        events.game_failed(
-            cluster_id,
-            t("oneclient.actions.launch.no_account").to_string(),
-        );
-        return;
+    let chosen = if extra_jvm_arg.is_some() {
+        Ok(Some(current))
+    } else {
+        crate::account_prompt::choose_before_launch(actions, &state, cluster_id, current).await
+    };
+    let chosen = match chosen {
+        Ok(Some(chosen)) => chosen,
+        Ok(None) => {
+            events.game_stage(cluster_id, oneclient_events::LaunchStage::Exited);
+            return;
+        }
+        Err(err) => {
+            events.game_failed(cluster_id, format!("{err:#}"));
+            return;
+        }
+    };
+
+    let was_signed_out = chosen.needs_sign_in();
+
+    let account = match state.auth.account_for_launch(chosen.id).await {
+        Ok(account) => account,
+        Err(err) => {
+            events.game_failed(cluster_id, format!("{err:#}"));
+            return;
+        }
     };
 
     // The renewal may have just signed the account out or back in the accounts

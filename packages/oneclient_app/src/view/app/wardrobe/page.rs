@@ -8,10 +8,11 @@ use freya::prelude::*;
 use freya::query::{MutationStateData, QueryCapability, UseQuery};
 use oneclient_mc::{MojangCape, MojangFullPlayerProfile};
 use oneclient_polyplus::api::{
-    self, BodySlot, BundleInfo, CosmeticGroup, CosmeticType, CosmeticVariant, EmoteInfo,
+    self, BodySlot, BundleInfo, CosmeticGroup, CosmeticType, CosmeticVariant, EmoteInfo, GroupKey,
     OutfitInfo, OutfitList, PlayerCosmetics, SkinInfo, SkinList, SkinModel, StoreItem,
     StoreVariant, texture_hash,
 };
+use oneclient_polyplus::colors::SavedColors;
 use uuid::Uuid;
 
 use super::parts::{
@@ -25,10 +26,10 @@ use crate::components::{
     centered_spinner,
 };
 use crate::hooks::wardrobe::{
-    MojangLookQuery, OutfitsQuery, PlusCosmeticsQuery, SkinsQuery, StoreData, StoreQuery,
-    UseWardrobeAction, WardrobeAction, active_cape, active_skin, invalidate_wardrobe_queries,
-    plus_message, use_mojang_look, use_outfits, use_plus_cosmetics, use_skin_library, use_store,
-    use_store_suggestions, use_wardrobe_action,
+    CosmeticBundleKeys as BundleKeys, MojangLookQuery, OutfitsQuery, PlusCosmeticsQuery,
+    SkinsQuery, StoreData, StoreQuery, UseWardrobeAction, WardrobeAction, active_cape, active_skin,
+    invalidate_wardrobe_queries, plus_message, use_mojang_look, use_outfits, use_plus_cosmetics,
+    use_saved_colors, use_skin_library, use_store, use_store_suggestions, use_wardrobe_action,
 };
 use crate::hooks::{
     mutation_is_running, query_error, query_is_loading, settled_or_loading, try_default_account,
@@ -37,11 +38,11 @@ use crate::hooks::{
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, centered_note};
-use crate::view::app::cluster::confirm_dialog;
+use crate::view::app::cluster::{confirm_dialog, dialog};
 
 const RIGHT_COLUMN_MIN_WIDTH: f32 = 320.;
 
-pub(super) fn categories() -> [(CosmeticType, &'static str); 10] {
+pub(super) fn categories() -> [(CosmeticType, &'static str); 12] {
     [
         (CosmeticType::Cape, t("oneclient.wardrobe.category.cape")),
         (
@@ -62,6 +63,14 @@ pub(super) fn categories() -> [(CosmeticType, &'static str); 10] {
             t("oneclient.wardrobe.category.shoulder"),
         ),
         (CosmeticType::Pet, t("oneclient.wardrobe.category.pet")),
+        (
+            CosmeticType::Nameplate,
+            t("oneclient.wardrobe.category.nameplate"),
+        ),
+        (
+            CosmeticType::Effect,
+            t("oneclient.wardrobe.category.effect"),
+        ),
     ]
 }
 
@@ -130,7 +139,7 @@ impl Sort {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum Selection {
     MojangCape(String),
-    Owned(i32),
+    Owned(GroupKey),
     Shop(i32),
     Bundle(i32),
     Emote(i32),
@@ -169,6 +178,8 @@ pub(super) struct WardrobeData {
     pub look_error: Option<String>,
     pub plus: Option<PlayerCosmetics>,
     pub plus_error: Option<String>,
+    pub colors: Option<SavedColors>,
+    pub colors_error: Option<String>,
     pub outfits: Option<OutfitList>,
     pub outfits_error: Option<String>,
     pub skins: Option<SkinList>,
@@ -180,7 +191,7 @@ pub(super) struct WardrobeData {
     pub grid_width: f32,
     pub sort: Sort,
     pub query: String,
-    pub variant_picks: HashMap<i32, Pick>,
+    pub variant_picks: HashMap<GroupKey, Pick>,
     pub store_picks: HashMap<i32, i32>,
     pub cart_keys: Vec<String>,
     pub owned: HashSet<i32>,
@@ -228,11 +239,11 @@ impl WardrobeData {
         &self.owned
     }
 
-    pub fn group(&self, id: i32) -> Option<&CosmeticGroup> {
+    pub fn group(&self, key: GroupKey) -> Option<&CosmeticGroup> {
         self.plus
             .iter()
             .flat_map(|plus| plus.cosmetics.iter())
-            .find(|group| group.id == id)
+            .find(|group| group.key() == key)
     }
 
     pub fn variant(&self, id: i32) -> Option<(&CosmeticGroup, &CosmeticVariant)> {
@@ -263,7 +274,7 @@ impl WardrobeData {
 
     /// What the preview shows and Equip applies: the user's pick, else what is worn, else the first variant
     pub fn pick(&self, group: &CosmeticGroup) -> Pick {
-        if let Some(pick) = self.variant_picks.get(&group.id) {
+        if let Some(pick) = self.variant_picks.get(&group.key()) {
             return pick.clone();
         }
         let worn = self.worn(group);
@@ -408,7 +419,7 @@ impl WardrobeData {
             .as_ref()
             .and_then(|plus| plus.equipped.get(&BodySlot::Cape))
             .and_then(|id| self.variant(*id))
-            .and_then(|(_, variant)| variant.url.clone())
+            .and_then(|(_, variant)| self.bundle_keys(variant))
             .map(CapeSource::Plus);
         plus_cape.or_else(|| {
             self.look
@@ -452,7 +463,7 @@ impl WardrobeData {
             .equipped
             .get(&BodySlot::Cape)
             .and_then(|id| self.variant(*id))
-            .and_then(|(_, variant)| variant.url.clone())
+            .and_then(|(_, variant)| self.bundle_keys(variant))
             .map(CapeSource::Plus);
         let cape = plus_cape.or_else(|| {
             outfit
@@ -467,18 +478,37 @@ impl WardrobeData {
     pub fn look_cosmetics(
         &self,
         equipped: &HashMap<BodySlot, i32>,
-        try_on: Vec<(BodySlot, String)>,
-    ) -> Vec<(BodySlot, String)> {
+        try_on: Vec<(BodySlot, BundleKeys)>,
+    ) -> Vec<(BodySlot, BundleKeys)> {
         let tried: Vec<BodySlot> = try_on.iter().map(|(slot, _)| *slot).collect();
-        let mut cosmetics: Vec<(BodySlot, String)> = equipped
+        let mut cosmetics: Vec<(BodySlot, BundleKeys)> = equipped
             .iter()
             .filter(|(slot, _)| !tried.contains(slot))
-            .filter_map(|(slot, id)| Some((*slot, self.variant(*id)?.1.url.clone()?)))
+            .filter_map(|(slot, id)| Some((*slot, self.bundle_keys(self.variant(*id)?.1)?)))
             .chain(try_on)
             .filter(|(slot, _)| *slot != BodySlot::Cape)
             .collect();
-        cosmetics.sort();
+        cosmetics.sort_by_key(|(slot, _)| *slot);
         cosmetics
+    }
+
+    /// The picked variants' bundles, by the slot each is worn in
+    pub fn pick_bundles(&self, group: &CosmeticGroup) -> Vec<(BodySlot, BundleKeys)> {
+        self.resolved_pick(group)
+            .into_iter()
+            .filter_map(|(slot, id)| Some((slot, self.bundle_keys(self.variant(id)?.1)?)))
+            .collect()
+    }
+
+    /// The variant's bundle in the colors the player gave it
+    pub fn bundle_keys(&self, variant: &CosmeticVariant) -> Option<BundleKeys> {
+        let colors = self.colors.as_ref();
+        Some(BundleKeys {
+            colors: colors
+                .map(|saved| saved.worn(variant.id))
+                .unwrap_or_default(),
+            ..BundleKeys::of(variant)?
+        })
     }
 
     pub fn equipped(&self) -> HashMap<BodySlot, i32> {
@@ -543,21 +573,49 @@ pub(super) fn is_new(created_at: &str) -> bool {
     })
 }
 
+/// A pet by itself, since the game doesn't attach it to the player
+pub(super) fn pet_thumbnail(
+    data: &WardrobeData,
+    cosmetics: Vec<(BodySlot, BundleKeys)>,
+    interactive: bool,
+) -> Element {
+    LookThumb {
+        uuid: data.uuid.clone(),
+        skin: None,
+        cape: None,
+        cosmetics,
+        emote: None,
+        particle_color: None,
+        yaw: FRONT_YAW,
+        zoom: 1.0,
+        interactive,
+        solo: true,
+    }
+    .into_element()
+}
+
 pub(super) fn shop_thumbnail(
     data: &WardrobeData,
     item: &StoreItem,
     variant: &StoreVariant,
     interactive: bool,
 ) -> Element {
+    if item.kind == CosmeticType::Pet
+        && let Some(asset) = variant.asset_id.or(item.asset_id)
+    {
+        let pet = (BodySlot::Pet, BundleKeys::new(api::asset_url(asset)));
+        return pet_thumbnail(data, vec![pet], interactive);
+    }
     // Cards show the generated cover; only the big preview renders the cape on the player
     if interactive
         && item.kind == CosmeticType::Cape
         && let Some(asset) = variant.asset_id.or(item.asset_id)
     {
         return LookThumb {
+            solo: false,
             uuid: data.uuid.clone(),
             skin: None,
-            cape: Some(CapeSource::Plus(api::asset_url(asset))),
+            cape: Some(CapeSource::Plus(BundleKeys::new(api::asset_url(asset)))),
             cosmetics: Vec::new(),
             emote: None,
             particle_color: None,
@@ -570,8 +628,12 @@ pub(super) fn shop_thumbnail(
     if interactive && let Some(asset) = variant.asset_id.or(item.asset_id) {
         let url = api::asset_url(asset);
         let emote = item.kind == CosmeticType::Emote;
-        let try_on = item.kind.default_slot().map(|slot| (slot, url.clone()));
+        let try_on = item
+            .kind
+            .default_slot()
+            .map(|slot| (slot, BundleKeys::new(url.clone())));
         return LookThumb {
+            solo: false,
             uuid: data.uuid.clone(),
             skin: None,
             cape: data.current_cape(),
@@ -912,9 +974,8 @@ pub(super) struct Shared {
     pub trying_on: State<bool>,
     pub adding_skin: State<bool>,
     pub show_cart: State<bool>,
-    pub show_preview: State<bool>,
     pub cart: State<Vec<CartEntry>>,
-    pub variant_picks: State<HashMap<i32, Pick>>,
+    pub variant_picks: State<HashMap<GroupKey, Pick>>,
     pub store_picks: State<HashMap<i32, i32>>,
     pub status: State<Option<String>>,
     pub deleting: State<Option<(Selection, String, WardrobeAction)>>,
@@ -927,7 +988,6 @@ impl PartialEq for Shared {
             && self.trying_on == other.trying_on
             && self.adding_skin == other.adding_skin
             && self.show_cart == other.show_cart
-            && self.show_preview == other.show_preview
             && self.cart == other.cart
             && self.variant_picks == other.variant_picks
             && self.store_picks == other.store_picks
@@ -987,6 +1047,7 @@ impl Component for WardrobeBody {
         let account = self.account;
         let look_query = use_mojang_look(account);
         let plus_query = use_plus_cosmetics(account);
+        let colors_query = use_saved_colors(account);
         let outfits_query = use_outfits(account);
         let skins_query = use_skin_library(account);
         let store_query = use_store();
@@ -1006,9 +1067,8 @@ impl Component for WardrobeBody {
             trying_on: use_state(|| false),
             adding_skin: use_state(|| false),
             show_cart: use_state(|| false),
-            show_preview: use_state(|| true),
             cart: use_state(Vec::<CartEntry>::new),
-            variant_picks: use_state(HashMap::<i32, Pick>::new),
+            variant_picks: use_state(HashMap::<GroupKey, Pick>::new),
             store_picks: use_state(HashMap::<i32, i32>::new),
             status: use_state(|| None::<String>),
             deleting: use_state(|| None::<(Selection, String, WardrobeAction)>),
@@ -1035,6 +1095,8 @@ impl Component for WardrobeBody {
             owned: owned_set(plus.as_ref()),
             plus,
             plus_error: query_error(&plus_query),
+            colors: settled_or_loading(&colors_query),
+            colors_error: query_error(&colors_query),
             outfits: settled_or_loading(&outfits_query),
             outfits_error: query_error(&outfits_query),
             skins: settled_or_loading(&skins_query),
@@ -1168,7 +1230,6 @@ impl Component for WardrobeBody {
             current: current_section,
             shared,
             show_history,
-            show_preview: shared.show_preview,
             sort,
             labels,
             anchors,
@@ -1234,7 +1295,11 @@ impl Component for WardrobeBody {
                                 shared,
                                 suggest: data.plus_available()
                                     && current_section == Section::Cosmetics,
-                            }),
+                            })
+                            .maybe_child(
+                                data.plus_available()
+                                    .then(|| RedeemGiftCode { account, shared }),
+                            ),
                     )
                     .child(
                         rect()
@@ -1253,20 +1318,16 @@ impl Component for WardrobeBody {
                                     .child(header.render())
                                     .child(grid),
                             )
-                            .maybe_child(
-                                (*shared.show_preview.read()
-                                    || *shared.show_cart.read()
-                                    || *shared.adding_skin.read())
-                                .then(|| {
-                                    rect()
-                                        .width(Size::percent(22.))
-                                        .min_width(Size::px(RIGHT_COLUMN_MIN_WIDTH))
-                                        .height(Size::fill())
-                                        .child(RightColumn {
-                                            data: data.clone(),
-                                            shared,
-                                        })
-                                }),
+                            .child(
+                                rect()
+                                    .width(Size::percent(22.))
+                                    .min_width(Size::px(RIGHT_COLUMN_MIN_WIDTH))
+                                    .height(Size::fill())
+                                    .child(RightColumn {
+                                        data: data.clone(),
+                                        section: current_section,
+                                        shared,
+                                    }),
                             ),
                     ),
             )
@@ -1280,6 +1341,7 @@ impl Component for WardrobeBody {
 }
 
 const SEARCH_WIDTH: f32 = 260.;
+const SEARCH_HEIGHT: f32 = 34.;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// The search box, plus a live dropdown of store matches while typing on the
@@ -1403,9 +1465,11 @@ impl Component for StoreSearch {
                     })
                     .child(
                         TextInput::new(query)
+                            .search()
+                            .clearable()
                             .placeholder(t("oneclient.wardrobe.search"))
-                            .compact()
                             .width(Size::fill())
+                            .height(Size::px(SEARCH_HEIGHT))
                             .on_submit(move |_| open.set(false))
                             .leading(
                                 Icon::new(IconType::SearchMd)
@@ -1419,12 +1483,120 @@ impl Component for StoreSearch {
     }
 }
 
+#[derive(PartialEq)]
+struct RedeemGiftCode {
+    account: Uuid,
+    shared: Shared,
+}
+
+impl Component for RedeemGiftCode {
+    fn render(&self) -> impl IntoElement {
+        let mut open = use_state(|| false);
+        let mut code = use_state(String::new);
+        let mut message = use_state(|| None::<String>);
+        let mut redeemed = use_state(|| false);
+        let account = self.account;
+        let shared = self.shared;
+
+        use_side_effect(move || {
+            let text = message.read().clone();
+            if !open()
+                && let Some(text) = text
+            {
+                let mut status = shared.status;
+                status.set(Some(text));
+                message.set(None);
+                redeemed.set(false);
+            }
+        });
+
+        let mut submit = move || {
+            let entered = code.peek().trim().to_string();
+            if entered.is_empty() {
+                return;
+            }
+            let keys = WardrobeAction::RedeemGiftCode {
+                account,
+                code: entered,
+            };
+            redeemed.set(false);
+            perform_then(shared.action, message, keys, move || {
+                code.set(String::new());
+                redeemed.set(true);
+            });
+        };
+
+        let modal = open().then(|| {
+            let mut close = move || {
+                open.set(false);
+                code.set(String::new());
+                if !redeemed() {
+                    message.set(None);
+                }
+            };
+            let control = rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(8.)
+                .child(
+                    TextInput::new(code)
+                        .auto_focus(true)
+                        .placeholder(t("oneclient.wardrobe.redeem.placeholder"))
+                        .font_family(crate::theme::mono_font())
+                        .font_size(text_size(22.))
+                        .width(Size::fill())
+                        .on_submit(move |_| submit()),
+                )
+                .maybe_child(message.read().clone().map(|text| {
+                    let color = if redeemed() {
+                        colors::success()
+                    } else if text == t("oneclient.wardrobe.pending.redeeming") {
+                        colors::fg_secondary()
+                    } else {
+                        colors::danger()
+                    };
+                    label().text(text).font_size(text_size(12.)).color(color)
+                }));
+            dialog(
+                t("oneclient.wardrobe.redeem.title").into(),
+                t("oneclient.wardrobe.redeem.body").into(),
+                Some(control.into_element()),
+                close,
+                [
+                    Button::new()
+                        .secondary()
+                        .on_press(move |_| close())
+                        .text(t("oneclient.common.cancel"))
+                        .into_element(),
+                    Button::new()
+                        .primary()
+                        .enabled(!code.read().trim().is_empty())
+                        .on_press(move |_| submit())
+                        .text(t("oneclient.wardrobe.redeem"))
+                        .into_element(),
+                ],
+            )
+        });
+
+        rect()
+            .margin(Gaps::new(0., 0., 0., 8.))
+            .child(
+                Button::new()
+                    .primary()
+                    .height(Size::px(SEARCH_HEIGHT))
+                    .on_press(move |_| open.set(true))
+                    .text(t("oneclient.wardrobe.redeem")),
+            )
+            .maybe_child(modal)
+    }
+}
+
 /// Owned items open as owned so the preview offers equip instead of buy
 fn suggestion_selection(data: &WardrobeData, id: i32) -> Selection {
     if data.emotes().iter().any(|emote| emote.id == id) {
         Selection::Emote(id)
     } else if let Some((group, _)) = data.variant(id) {
-        Selection::Owned(group.id)
+        Selection::Owned(group.key())
     } else {
         Selection::Shop(id)
     }
@@ -1582,7 +1754,6 @@ struct Header {
     current: Section,
     shared: Shared,
     show_history: State<bool>,
-    show_preview: State<bool>,
     sort: State<Sort>,
     labels: Vec<(String, f32)>,
     anchors: State<Anchors>,
@@ -1599,7 +1770,6 @@ impl Header {
             current,
             shared,
             mut show_history,
-            mut show_preview,
             mut sort,
             labels,
             mut anchors,
@@ -1729,21 +1899,6 @@ impl Header {
             )
             .maybe_child(store_enabled.then(|| {
                 Button::new()
-                    .secondary()
-                    .icon()
-                    .tooltip(if *show_preview.read() {
-                        t("oneclient.wardrobe.preview.hide")
-                    } else {
-                        t("oneclient.wardrobe.preview.show")
-                    })
-                    .on_press(move |_| {
-                        let open = !*show_preview.read();
-                        show_preview.set(open);
-                    })
-                    .child(Icon::new(IconType::LayoutRight).size(14.))
-            }))
-            .maybe_child(store_enabled.then(|| {
-                Button::new()
                     .primary()
                     .on_press(move |_| {
                         let open = !*show_cart.read();
@@ -1813,7 +1968,7 @@ const MAX_COLUMNS: usize = 6;
 #[derive(Clone, Hash)]
 pub(super) enum Card {
     Mojang(String),
-    Owned(i32),
+    Owned(GroupKey),
     Shop(i32),
     Bundle(i32),
     Emote(i32),
@@ -2159,7 +2314,7 @@ fn cosmetics_content(ctx: &GridCtx) -> Vec<Block> {
         out.extend(owned_then_shop(
             owned
                 .into_iter()
-                .map(|group| Card::Owned(group.id))
+                .map(|group| Card::Owned(group.key()))
                 .collect(),
             shop.iter().map(|item| Card::Shop(item.id)).collect(),
         ));
@@ -2282,7 +2437,7 @@ fn cape_groups(ctx: &GridCtx) -> Vec<Block> {
         out.extend(owned_then_shop(
             owned
                 .into_iter()
-                .map(|group| Card::Owned(group.id))
+                .map(|group| Card::Owned(group.key()))
                 .collect(),
             shop.iter().map(|item| Card::Shop(item.id)).collect(),
         ));
@@ -2308,6 +2463,7 @@ fn mojang_card(ctx: &GridCtx, cape: &MojangCape) -> Element {
         selected: ctx.selected() == Some(picked.clone()),
         badge: None,
         thumbnail: LookThumb {
+            solo: false,
             uuid: data.uuid.clone(),
             skin: None,
             cape: Some(CapeSource::Mojang(cape.url.clone())),
@@ -2353,7 +2509,7 @@ fn owned_card(ctx: &GridCtx, group: &CosmeticGroup) -> Element {
     let worn = data.pick_worn(group);
     let equipped = !data.worn(group).is_empty();
     let (action_label, action_icon) = equip_strip(worn);
-    let picked = Selection::Owned(group.id);
+    let picked = Selection::Owned(group.key());
     let mut status = ctx.shared.status;
 
     let toggle = match toggle_owned(data, group) {
@@ -2362,10 +2518,15 @@ fn owned_card(ctx: &GridCtx, group: &CosmeticGroup) -> Element {
     };
     let on_equip = ctx.equip(toggle);
 
-    let thumbnail = CoverThumb {
-        url: variant.and_then(|variant| data.variant_cover(variant)),
-    }
-    .into_element();
+    let pet = group.kind == CosmeticType::Pet;
+    let thumbnail = if pet {
+        pet_thumbnail(data, data.pick_bundles(group), false)
+    } else {
+        CoverThumb {
+            url: variant.and_then(|variant| data.variant_cover(variant)),
+        }
+        .into_element()
+    };
 
     // Swatch ids are indexes into the chip list, since a Both chip has no single variant id
     let options = variant_options(group);
@@ -2379,7 +2540,7 @@ fn owned_card(ctx: &GridCtx, group: &CosmeticGroup) -> Element {
             texture: pick
                 .last()
                 .and_then(|(_, id)| data.variant(*id))
-                .and_then(|(_, variant)| variant.url.clone()),
+                .and_then(|(_, variant)| BundleKeys::of(variant)),
             cape: group.kind == CosmeticType::Cape,
             selected: pick_key(group, pick) == current,
         })
@@ -2387,10 +2548,10 @@ fn owned_card(ctx: &GridCtx, group: &CosmeticGroup) -> Element {
     let on_pick = {
         let mut picks = ctx.shared.variant_picks;
         let preview = ctx.select(picked.clone());
-        let group_id = group.id;
+        let group_key = group.key();
         EventHandler::new(move |index: i32| {
             if let Some((_, pick)) = usize::try_from(index).ok().and_then(|i| options.get(i)) {
-                picks.write().insert(group_id, pick.clone());
+                picks.write().insert(group_key, pick.clone());
             }
             preview.call(());
         })
@@ -2406,7 +2567,9 @@ fn owned_card(ctx: &GridCtx, group: &CosmeticGroup) -> Element {
         selected: ctx.selected() == Some(picked.clone()),
         badge: None,
         thumbnail,
-        preview: variant.and_then(|variant| data.preview_for_variant(variant.id)),
+        preview: variant
+            .filter(|_| !pet)
+            .and_then(|variant| data.preview_for_variant(variant.id)),
         menu: vec![
             {
                 let preview = ctx.select(picked.clone());
@@ -2526,7 +2689,10 @@ fn shop_card(ctx: &GridCtx, item: &StoreItem) -> Element {
         .map(|option| Swatch {
             id: option.id,
             name: variant_label(option, item),
-            texture: option.asset_id.or(item.asset_id).map(api::asset_url),
+            texture: option
+                .asset_id
+                .or(item.asset_id)
+                .map(|id| BundleKeys::new(api::asset_url(id))),
             cape: item.kind == CosmeticType::Cape,
             selected: option.id == variant.id,
         })
@@ -2552,7 +2718,8 @@ fn shop_card(ctx: &GridCtx, item: &StoreItem) -> Element {
         preview: variant
             .preview_url
             .clone()
-            .or_else(|| item.preview_url.clone()),
+            .or_else(|| item.preview_url.clone())
+            .filter(|_| item.kind != CosmeticType::Pet),
         menu: vec![
             {
                 let preview = preview.clone();
@@ -2658,6 +2825,24 @@ fn bundle_card(ctx: &GridCtx, bundle: &BundleInfo) -> Element {
 fn emote_card(ctx: &GridCtx, emote: &EmoteInfo) -> Element {
     let data = ctx.data;
     let picked = Selection::Emote(emote.id);
+    let cover = data.cover_for_variant(emote.id);
+    // Only the store knows an emote's cover, and it doesn't list every emote
+    let thumbnail = match &emote.url {
+        Some(url) if cover.is_none() => LookThumb {
+            uuid: data.uuid.clone(),
+            skin: None,
+            cape: None,
+            cosmetics: Vec::new(),
+            emote: Some(url.clone()),
+            particle_color: None,
+            yaw: FRONT_YAW,
+            zoom: 1.0,
+            interactive: false,
+            solo: false,
+        }
+        .into_element(),
+        _ => CoverThumb { url: cover }.into_element(),
+    };
 
     WardrobeCard {
         name: emote.name.clone(),
@@ -2668,10 +2853,7 @@ fn emote_card(ctx: &GridCtx, emote: &EmoteInfo) -> Element {
         action_enabled: false,
         selected: ctx.selected() == Some(picked.clone()),
         badge: None,
-        thumbnail: CoverThumb {
-            url: data.cover_for_variant(emote.id),
-        }
-        .into_element(),
+        thumbnail,
         preview: data.preview_for_variant(emote.id),
         menu: vec![{
             let preview = ctx.select(picked.clone());
@@ -2798,6 +2980,7 @@ fn outfit_card(ctx: &GridCtx, outfit: &OutfitInfo) -> Element {
         selected: ctx.selected() == Some(Selection::Outfit(id)),
         badge: outfit.favorite.then(Badge::favorite),
         thumbnail: LookThumb {
+            solo: false,
             uuid: data.uuid.clone(),
             cosmetics: data.look_cosmetics(&outfit.equipped, Vec::new()),
             emote: None,
@@ -2982,6 +3165,7 @@ fn skin_card(ctx: &GridCtx, skin: &SkinInfo) -> Element {
         selected: ctx.selected() == Some(Selection::Skin(id)),
         badge: skin.favorite.then(Badge::favorite),
         thumbnail: LookThumb {
+            solo: false,
             uuid: data.uuid.clone(),
             skin: Some((skin.url.clone(), slim)),
             cape: None,
@@ -3076,11 +3260,13 @@ mod tests {
             allowed_slots: slots,
             url: None,
             cover_url: None,
+            variant_key: None,
             hash: String::new(),
         };
         let both = vec![BodySlot::LeftHand, BodySlot::RightHand];
         let group = CosmeticGroup {
             id: 1,
+            grouped: true,
             kind: CosmeticType::Glove,
             name: "Glove".into(),
             allowed_slots: both.clone(),
@@ -3100,6 +3286,31 @@ mod tests {
     }
 
     #[test]
+    fn effects_equip_to_the_slot_they_allow() {
+        let variant = |slots| CosmeticVariant {
+            id: 1,
+            name: "Spark".into(),
+            model: None,
+            allowed_slots: slots,
+            url: None,
+            cover_url: None,
+            variant_key: None,
+            hash: String::new(),
+        };
+        let group = CosmeticGroup {
+            id: 1,
+            grouped: false,
+            kind: CosmeticType::Effect,
+            name: "Spark".into(),
+            allowed_slots: Vec::new(),
+            variants: Vec::new(),
+        };
+        let slot = |slots| equip_slot(&group, &variant(slots));
+        assert_eq!(slot(vec![BodySlot::EffectA]), Some(BodySlot::EffectA));
+        assert_eq!(slot(vec![BodySlot::EffectB]), Some(BodySlot::EffectB));
+    }
+
+    #[test]
     fn variant_options_match_poly_plus_chips() {
         let variant = |id, name: &str, slot| CosmeticVariant {
             id,
@@ -3108,10 +3319,12 @@ mod tests {
             allowed_slots: vec![slot],
             url: None,
             cover_url: None,
+            variant_key: None,
             hash: String::new(),
         };
         let group = |variants| CosmeticGroup {
             id: 1,
+            grouped: true,
             kind: CosmeticType::Glove,
             name: "Glove".into(),
             allowed_slots: Vec::new(),

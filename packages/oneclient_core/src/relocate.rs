@@ -489,6 +489,10 @@ async fn drop_materialized_content(state: &LauncherState) {
                 if cluster.uses_dedicated_dir()
                     && let Ok(dir) = cluster.game_dir()
                 {
+                    {
+                        let _manifest = manifest::lock().await;
+                        crate::game::unlink_shared_packs(&dir).await;
+                    }
                     dirs.push((dir, manifest::MANIFEST_NAME));
                 }
             }
@@ -863,6 +867,7 @@ mod tests {
                 vec![manifest::ManifestEntry {
                     path: "resourcepacks/pack.zip".to_string(),
                     hash: "abc".to_string(),
+                    stamp: None,
                 }],
             ),
         )

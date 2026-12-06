@@ -12,16 +12,24 @@ const IDLE_POLL: Duration = Duration::from_secs(3600);
 
 const LARGE_IMAGE: &str = "onelauncher_logo_512";
 
-/// The texts the presence renders. The worker lives on its own thread without
-/// access to the launcher's locale, so the app pushes a fresh copy whenever
-/// the language changes; the defaults keep the pre-app phase and the example
-/// in English
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcStrings {
     pub idle_details: String,
     pub playing_details: String,
     pub idle_state: String,
     pub website_button: String,
+}
+
+/// Shown until the app pushes its locale
+impl Default for RpcStrings {
+    fn default() -> Self {
+        Self {
+            idle_details: "Idle".into(),
+            playing_details: "Playing Minecraft".into(),
+            idle_state: "In the launcher".into(),
+            website_button: "Website".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -148,8 +156,6 @@ impl Worker {
         }
 
         self.strings = strings;
-        // The idle presence was rendered in the previous language; republish so
-        // it switches even though nothing about the presence itself changed
         self.publish();
     }
 
@@ -192,11 +198,11 @@ impl Worker {
             .assets(
                 Assets::new()
                     .large_image(LARGE_IMAGE)
-                    .large_text("OneClient Abasing Edition"),
+                    .large_text("OneClient"),
             )
             .buttons(vec![Button::new(
                 self.strings.website_button.as_str(),
-                "https://github.com/Abasing/OneLauncher",
+                "https://polyfrost.org/",
             )]);
 
         if let Err(err) = self.client.set_activity(activity) {

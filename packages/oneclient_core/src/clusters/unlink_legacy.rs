@@ -155,6 +155,7 @@ async fn adopt_dedicated(
         entries.push(ManifestEntry {
             path: relative,
             hash: link.hash,
+            stamp: None,
         });
     }
 

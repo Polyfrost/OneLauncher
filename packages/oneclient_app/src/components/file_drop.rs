@@ -14,11 +14,11 @@ use oneclient_core::clusters::Cluster;
 use oneclient_db::models::ClusterId;
 
 use crate::Route;
-use crate::components::{Button, Dropdown, Icon, IconType, OverlayPopup, ScrollArea, toggle};
+use crate::components::{Button, Dropdown, Icon, IconType, OverlayPopup, ScrollArea};
 use crate::hooks::{
     add_world_datapacks, settled_or_loading, spawn_world_task, try_cluster_worlds,
     use_active_cluster_id, use_cluster_worlds, use_clusters, use_datapack_world, use_debounced,
-    use_dispatch, use_settings_snapshot,
+    use_dispatch,
 };
 use crate::i18n::{t, tf};
 use crate::launcher::off_ui;
@@ -168,42 +168,9 @@ pub struct FileDropOverlay {
 impl Component for FileDropOverlay {
     fn render(&self) -> impl IntoElement {
         use_dropped_modpack_driver(self.pending, self.modpacks);
-        let route = use_route::<Route>();
-        let active_cluster = use_active_cluster_id();
-        let clusters_query = use_clusters();
-        let dispatch = use_dispatch();
         let files = self.pending.read().clone();
-        let skip_prompt = use_settings_snapshot().settings.skip_file_drop_prompt;
 
         if !files.is_empty() {
-            let clusters: Vec<Cluster> = settled_or_loading(&clusters_query).unwrap_or_default();
-            let target = route_target(&route);
-            let cluster_id = target
-                .map(|(id, _)| id)
-                .or(*active_cluster.peek())
-                .or_else(|| clusters.first().map(|c| c.id));
-            let worlds_query = use_cluster_worlds(cluster_id.unwrap_or_default());
-            let worlds: Vec<String> = try_cluster_worlds(&worlds_query)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|w| w.folder_name)
-                .collect();
-            let remembered_world = use_datapack_world();
-
-            if skip_prompt
-                && auto_import_dropped(
-                    &files,
-                    cluster_id,
-                    &clusters,
-                    target.map(|(_, ct)| ct),
-                    &worlds,
-                    remembered_world,
-                    &dispatch,
-                    self.pending,
-                )
-            {
-                return rect().into_element();
-            }
             return DropPrompt {
                 files,
                 pending: self.pending,
@@ -217,87 +184,6 @@ impl Component for FileDropOverlay {
 
         DropVeil.into_element()
     }
-}
-
-/// The no-confirmation twin of the prompt's Add button: default cluster,
-/// inferred types, remembered world for data packs. Returns `false` when it
-/// could not go ahead - no clusters to receive the files - so the caller falls
-/// back to the prompt, whose no-cluster dialog explains the situation.
-#[allow(clippy::too_many_arguments)]
-fn auto_import_dropped(
-    files: &[PathBuf],
-    cluster_id: Option<ClusterId>,
-    clusters: &[Cluster],
-    route_type: Option<ContentType>,
-    worlds: &[String],
-    remembered_world: State<HashMap<ClusterId, String>>,
-    dispatch: &crate::Actions,
-    mut pending: State<Vec<PathBuf>>,
-) -> bool {
-    let Some(cluster_id) = cluster_id.filter(|id| clusters.iter().any(|c| c.id == *id)) else {
-        return false;
-    };
-    let destination = clusters.iter().find(|c| c.id == cluster_id);
-    let mod_loader = destination.is_none_or(|c| !c.lacks_mod_loader());
-
-    let resolved: Vec<(PathBuf, ContentType)> = files
-        .iter()
-        .filter_map(|path| {
-            infer_content_type(path, route_type, mod_loader).map(|ct| (path.clone(), ct))
-        })
-        .collect();
-
-    let world = remembered_world
-        .read()
-        .get(&cluster_id)
-        .filter(|name| worlds.contains(name))
-        .cloned()
-        .or_else(|| worlds.first().cloned());
-    let (mut datapacks, packages): (Vec<_>, Vec<_>) = resolved
-        .iter()
-        .cloned()
-        .partition(|(_, ct)| *ct == ContentType::DataPack);
-    if world.is_none() {
-        datapacks.clear();
-    }
-    let skipped = files.len() - packages.len() - datapacks.len();
-
-    if !packages.is_empty() {
-        dispatch.import_local_files(cluster_id, packages);
-    }
-    if let Some(world) = world
-        && !datapacks.is_empty()
-    {
-        spawn_world_task(
-            dispatch.clone(),
-            t("oneclient.components.file_drop.datapacks_failed"),
-            add_world_datapacks(
-                cluster_id,
-                world,
-                datapacks.into_iter().map(|(path, _)| path).collect(),
-            ),
-        );
-    }
-
-    let destination_name = destination.map(|c| c.name.clone()).unwrap_or_default();
-    if skipped > 0 {
-        dispatch
-            .notify(t("oneclient.components.file_drop.skipped.title"))
-            .body(if skipped == 1 {
-                tf(
-                    "oneclient.components.file_drop.skipped.body.one",
-                    &[&destination_name],
-                )
-            } else {
-                tf(
-                    "oneclient.components.file_drop.skipped.body.other",
-                    &[&destination_name, &skipped],
-                )
-            })
-            .send();
-    }
-    pending.set(Vec::new());
-    true
 }
 
 #[derive(PartialEq)]
@@ -394,7 +280,6 @@ impl Component for DropPrompt {
         let overrides = use_state(HashMap::<PathBuf, ContentType>::new);
 
         let clusters: Vec<Cluster> = settled_or_loading(&clusters_query).unwrap_or_default();
-        let skip_choice = use_state(|| false);
 
         // The remembered cluster may have been deleted while the prompt was open
         let cluster_id = selected_cluster
@@ -421,7 +306,6 @@ impl Component for DropPrompt {
                 remembered_world,
                 overrides,
                 dispatch,
-                skip_choice,
                 pending,
             ),
         };
@@ -524,7 +408,6 @@ fn prompt_body(
     remembered_world: State<HashMap<ClusterId, String>>,
     overrides: State<HashMap<PathBuf, ContentType>>,
     dispatch: crate::Actions,
-    skip_choice: State<bool>,
     mut pending: State<Vec<PathBuf>>,
 ) -> Element {
     let cluster_idx = clusters
@@ -606,9 +489,6 @@ fn prompt_body(
                 })
                 .send();
         }
-        if *skip_choice.peek() {
-            dispatch.edit_settings(|next| next.skip_file_drop_prompt = true);
-        }
         pending.set(Vec::new());
     };
 
@@ -633,20 +513,6 @@ fn prompt_body(
                 .then(|| world_field(worlds, world.as_deref(), cluster_id, remembered_world)),
         )
         .child(file_field(&resolved, &rejected, mod_loader, overrides))
-        .child(
-            rect()
-                .horizontal()
-                .width(Size::fill())
-                .cross_align(Alignment::Center)
-                .spacing(10.)
-                .child(toggle(skip_choice))
-                .child(
-                    label()
-                        .text(t("oneclient.components.file_drop.dont_ask"))
-                        .font_size(text_size(11.5))
-                        .color(colors::fg_secondary()),
-                ),
-        )
         .child(
             rect()
                 .horizontal()

@@ -64,21 +64,6 @@ impl Component for SettingsLauncher {
             move || v
         });
 
-        let allow_parallel = use_state({
-            let v = settings.allow_parallel_running_clusters;
-            move || v
-        });
-
-        let auto_update = use_state({
-            let v = settings.auto_update;
-            move || v
-        });
-
-        let skip_drop_prompt = use_state({
-            let v = settings.skip_file_drop_prompt;
-            move || v
-        });
-
         let mut first = use_state(|| true);
         use_side_effect(move || {
             let discord = *discord_rpc.read();
@@ -88,9 +73,6 @@ impl Component for SettingsLauncher {
             let tray = *show_tray_icon.read();
             let behaviour = *launch_behaviour.read();
             let game_log = *open_game_log.read();
-            let parallel = *allow_parallel.read();
-            let auto_update = *auto_update.read();
-            let skip_drop_prompt = *skip_drop_prompt.read();
             if *first.peek() {
                 first.set(false);
                 return;
@@ -103,9 +85,6 @@ impl Component for SettingsLauncher {
                 next.show_tray_icon = tray;
                 next.launch_behaviour = behaviour;
                 next.open_game_log_on_launch = game_log;
-                next.allow_parallel_running_clusters = parallel;
-                next.auto_update = auto_update;
-                next.skip_file_drop_prompt = skip_drop_prompt;
             });
         });
 
@@ -132,12 +111,6 @@ impl Component for SettingsLauncher {
                 t("oneclient.settings.launcher.discord_rpc.title"),
                 t("oneclient.settings.launcher.discord_rpc.description"),
                 resettable(toggle(discord_rpc), discord_rpc, defaults.discord_enabled),
-            ))
-            .child(settings_row(
-                IconType::RefreshCw01,
-                t("oneclient.settings.launcher.auto_update.title"),
-                t("oneclient.settings.launcher.auto_update.description"),
-                resettable(toggle(auto_update), auto_update, defaults.auto_update),
             ))
             .child(settings_row(
                 IconType::AlertTriangle,
@@ -189,26 +162,6 @@ impl Component for SettingsLauncher {
                 ),
             ))
             .child(settings_row(
-                IconType::LayersThree01,
-                t("oneclient.settings.launcher.parallel_clusters.title"),
-                t("oneclient.settings.launcher.parallel_clusters.description"),
-                resettable(
-                    toggle(allow_parallel),
-                    allow_parallel,
-                    defaults.allow_parallel_running_clusters,
-                ),
-            ))
-            .child(settings_row(
-                IconType::FilePlus02,
-                t("oneclient.settings.launcher.dropped_files.title"),
-                t("oneclient.settings.launcher.dropped_files.description"),
-                resettable(
-                    toggle(skip_drop_prompt),
-                    skip_drop_prompt,
-                    defaults.skip_file_drop_prompt,
-                ),
-            ))
-            .child(settings_row(
                 IconType::Moon01,
                 t("oneclient.settings.launcher.close_behaviour.title"),
                 t("oneclient.settings.launcher.close_behaviour.description"),
@@ -256,11 +209,7 @@ fn launch_behaviour_field(mut selected: State<LaunchBehaviour>) -> impl IntoElem
 fn close_behaviour_field(mut background: State<bool>) -> impl IntoElement {
     let exit = t("oneclient.settings.launcher.close_behaviour.exit");
     let to_background = t("oneclient.settings.launcher.close_behaviour.background");
-    let current = if *background.read() {
-        to_background
-    } else {
-        exit
-    };
+    let current = if *background.read() { to_background } else { exit };
 
     Dropdown::new(current, vec![exit.to_string(), to_background.to_string()])
         .width(Size::px(220.))

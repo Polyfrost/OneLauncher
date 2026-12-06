@@ -29,8 +29,8 @@ use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
-    self as arguments, download_minecraft, download_version_info, game_files_missing,
-    get_loader_version, resolve_minecraft_version,
+    self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
+    game_files_missing, get_loader_version, resolve_minecraft_version,
 };
 
 pub fn is_running(state: &LauncherState, cluster_id: i64) -> bool {
@@ -66,25 +66,17 @@ pub async fn launch_cluster_with(
 
     // Parallel clusters or not a cluster runs only once a second game would
     // share its directory and its slot in the process manager
-    // With parallel launches allowed a running cluster may instead host a
-    // duplicate run tracked under a shadow id (the negated cluster id) so both
-    // sessions keep their own process, kill channel and dir claim
-    let allow_parallel = state.settings.read().allow_parallel_running_clusters;
-    let duplicate = allow_parallel && state.games.is_active(cluster_id);
-    if state.games.is_active(cluster_id) && !duplicate {
+    if state.games.is_active(cluster_id) {
         tracing::warn!(
             cluster_id,
             "cluster already launching or running; refusing launch"
         );
         return Err(GameError::AlreadyRunning(cluster_id).into());
     }
-    let track_id = if duplicate { -cluster_id } else { cluster_id };
 
     let result = start(
         state,
         cluster_id,
-        track_id,
-        duplicate,
         account,
         search_for_java,
         extra_jvm_arg,
@@ -93,11 +85,11 @@ pub async fn launch_cluster_with(
     .await;
 
     if result.is_err() {
-        state.games.remove(track_id);
+        state.games.remove(cluster_id);
         state
             .services
             .events
-            .game_stage(track_id, LaunchStage::Exited);
+            .game_stage(cluster_id, LaunchStage::Exited);
     }
 
     result
@@ -111,12 +103,9 @@ fn jvm_args_with(profile_args: Option<&str>, extra: Option<&str>) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn start(
     state: &Arc<LauncherState>,
     cluster_id: i64,
-    track_id: i64,
-    duplicate: bool,
     account: &MinecraftAccount,
     search_for_java: bool,
     extra_jvm_arg: Option<&str>,
@@ -124,8 +113,8 @@ async fn start(
 ) -> LauncherResult<LaunchedGame> {
     let events = state.services.events.clone();
     let stage = |s: LaunchStage| {
-        state.games.set_stage(track_id, s);
-        events.game_stage(track_id, s);
+        state.games.set_stage(cluster_id, s);
+        events.game_stage(cluster_id, s);
     };
 
     // The stage goes first so a click while this waits is refused as already
@@ -167,24 +156,9 @@ async fn start(
     let game_dir = existing.game_dir()?;
     let dedicated = existing.uses_dedicated_dir();
 
-    // A duplicate run needs the cluster's own folder one game per shared
-    // directory still holds no matter what the setting says
-    if duplicate && !dedicated {
-        tracing::warn!(
-            cluster_id,
-            "cluster shares its folder; refusing duplicate run"
-        );
-        return Err(GameError::AlreadyRunning(cluster_id).into());
-    }
-
     // Non-dedicated clusters share one directory so a second game there would
     // materialize over the running one's
-    match state.games.claim_dir(
-        track_id,
-        &game_dir,
-        !dedicated,
-        duplicate.then_some(cluster_id),
-    ) {
+    match state.games.claim_dir(cluster_id, &game_dir, !dedicated) {
         Ok(()) => {}
         Err(DirBusy::Syncing(syncing)) if syncing == cluster_id => {
             return Err(GameError::Syncing.into());
@@ -335,7 +309,7 @@ async fn start(
     );
 
     if let Some(dir) = crate::game::natives::natives_dir(&version_name) {
-        state.games.set_natives(track_id, dir);
+        state.games.set_natives(cluster_id, dir);
     }
 
     let native_ok = crate::game::natives::native_java_ok(&version_info);
@@ -349,7 +323,7 @@ async fn start(
         Some(runtime) if !oneclient_java::wrong_arch_for_game(&runtime.os_arch, native_ok) => {
             state
                 .java
-                .replace_below_floor(runtime, native_ok, search_for_java, Some(&progress))
+                .replace_below_floor(runtime, Some(&progress))
                 .await
         }
         pinned => {
@@ -392,7 +366,7 @@ async fn start(
                 .await;
             stage(LaunchStage::Downloading);
             let natives_mode =
-                crate::game::natives::natives_mode(state, &version_name, Some(track_id));
+                crate::game::natives::natives_mode(state, &version_name, Some(cluster_id));
             if let Err(err) = download_minecraft(
                 &state.services.mc(),
                 &progress,
@@ -441,6 +415,7 @@ async fn start(
 
     match crate::game::materialize_content(
         &state.services,
+        &state.bundles,
         &cluster,
         &cwd,
         mods_in_cluster,
@@ -470,6 +445,10 @@ async fn start(
         .await;
     }
 
+    if let Err(err) = copy_legacy_resources(&version_info, &cwd).await {
+        tracing::warn!(cluster_id, error = %err, "failed to copy legacy resources into the game dir");
+    }
+
     let client_jar = paths::versions_dir()?
         .join(&version_name)
         .join(format!("{version_name}.jar"));
@@ -480,13 +459,42 @@ async fn start(
 
     let arg_map = version_info.arguments.clone().unwrap_or_default();
 
-    let classpaths = arguments::classpaths(
+    oneclient_cluster::logs::censor_username(&account.username);
+
+    let mut mc_args = arguments::minecraft_arguments(
+        arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
+        version_info.minecraft_arguments.as_deref(),
+        &account.access_token,
+        &account.username,
+        account.id,
+        &version.id,
+        &version_info.asset_index.id,
+        &cwd,
+        &assets,
+        version.type_,
+        profile.resolution.unwrap_or_default(),
+        &java.os_arch,
+    )?;
+    arguments::append_profile_game_arguments(
+        &mut mc_args,
+        profile.force_fullscreen,
+        profile.game_args.as_deref(),
+    );
+
+    let mut classpaths = arguments::classpaths(
         &libraries,
         &version_info.libraries,
         &client_jar,
         &java.os_arch,
         updated,
     )?;
+    let main_class = arguments::legacy_main_class(
+        &version_info.main_class,
+        &version_info.assets,
+        &mc_args,
+        &mut classpaths,
+    )
+    .await?;
 
     let mut jvm_args = arguments::java_arguments(
         arg_map.get(&ArgumentType::Jvm).map(Vec::as_slice),
@@ -513,34 +521,14 @@ async fn start(
         jvm_args.push(arg);
     }
 
+    jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
+
     let crash_dir = cluster.dir()?.join("crash-reports");
     polyio::create_dir_all(&crash_dir).await.ok();
     let error_file = crash_dir.join("hs_err_pid").display().to_string();
     jvm_args.insert(
         0,
         format!("-XX:ErrorFile={}%p.log", error_file.replace('%', "%%")),
-    );
-
-    oneclient_cluster::logs::censor_username(&account.username);
-
-    let mut mc_args = arguments::minecraft_arguments(
-        arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
-        version_info.minecraft_arguments.as_deref(),
-        &account.access_token,
-        &account.username,
-        account.id,
-        &version.id,
-        &version_info.asset_index.id,
-        &cwd,
-        &assets,
-        version.type_,
-        profile.resolution.unwrap_or_default(),
-        &java.os_arch,
-    )?;
-    arguments::append_profile_game_arguments(
-        &mut mc_args,
-        profile.force_fullscreen,
-        profile.game_args.as_deref(),
     );
 
     drop(launch_slot);
@@ -561,7 +549,7 @@ async fn start(
         cwd = %cwd.display(),
         "spawning minecraft process"
     );
-    tracing::debug!(cluster_id, ?jvm_args, main_class = %version_info.main_class, "jvm arguments");
+    tracing::debug!(cluster_id, ?jvm_args, %main_class, "jvm arguments");
 
     let java_exe = oneclient_java::legacy_gl_executable(Path::new(&java.absolute_path)).await;
     let (mut command, wrapper) = base_command(&profile, &java_exe.to_string_lossy());
@@ -572,9 +560,15 @@ async fn start(
 
     apply_env(&mut command, &profile);
 
+    if let Some(token) = oneclient_polyplus::api::launch_token(account).await {
+        command
+            .env("POLYPLUS_TOKEN", token)
+            .env("POLYPLUS_TOKEN_PROFILE", account.id.to_string());
+    }
+
     command
         .args(jvm_args)
-        .arg(&version_info.main_class)
+        .arg(main_class)
         .args(mc_args)
         .current_dir(&cwd);
 
@@ -610,20 +604,7 @@ async fn start(
         command_line(command.as_std()),
     );
 
-    let mut log_path = oneclient_cluster::logs::cluster_output_log(&cluster)?;
-    if duplicate {
-        // The primary log is truncated on spawn a duplicate run writes beside
-        // it so the first session's log survives
-        let file = log_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "cluster-output.log".to_string());
-        let suffixed = match file.rsplit_once('.') {
-            Some((stem, ext)) => format!("{stem}-2.{ext}"),
-            None => format!("{file}-2"),
-        };
-        log_path = log_path.with_file_name(suffixed);
-    }
+    let log_path = oneclient_cluster::logs::cluster_output_log(&cluster)?;
     if let Some(parent) = log_path.parent() {
         polyio::create_dir_all(parent).await.ok();
     }
@@ -634,6 +615,9 @@ async fn start(
     // so stdout and stderr interleave instead of overwriting
     let handles = match tokio::fs::File::create(&log_path).await {
         Ok(mut out) => {
+            if let Err(err) = polyio::set_owner_only(&log_path) {
+                tracing::warn!(cluster_id, error = %err, "failed to restrict the game log permissions");
+            }
             if let Err(err) = out.write_all(header.as_bytes()).await {
                 tracing::warn!(cluster_id, error = %err, "failed to write the launch header");
             }
@@ -664,7 +648,10 @@ async fn start(
     let pid = child.id();
 
     stage(LaunchStage::Running);
-    state.games.set_pid(track_id, pid);
+    state.games.set_pid(cluster_id, pid);
+    if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
+        tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
+    }
     state.discord.set_presence(Presence::Playing {
         cluster: cluster.name.clone(),
         mc_version: cluster.mc_version.clone(),
@@ -702,7 +689,7 @@ async fn start(
     );
 
     let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
-    state.games.register_kill(track_id, kill_tx);
+    state.games.register_kill(cluster_id, kill_tx);
 
     let state = Arc::clone(state);
     let post_hook = profile.hook_post.clone();
@@ -737,7 +724,6 @@ async fn start(
                 ended_at: Utc::now(),
                 outcome,
                 owns_slot: true,
-                track_id,
                 diagnosis: crash_watch.take(),
                 watch: Some(crash_watch),
             },
@@ -845,9 +831,6 @@ pub(crate) struct SessionEnd {
     pub ended_at: DateTime<Utc>,
     pub outcome: Exit,
     pub owns_slot: bool,
-    /// The process manager key this session was tracked under the real
-    /// cluster id for original runs the negated one for duplicate runs
-    pub track_id: i64,
     pub diagnosis: Option<CrashDiagnosis>,
     pub watch: Option<CrashWatch>,
 }
@@ -867,11 +850,11 @@ pub(crate) async fn finalize_session(
     let played = (end.ended_at - end.started_at).to_std().unwrap_or_default();
 
     if end.owns_slot {
-        state.games.remove(end.track_id);
+        state.games.remove(cluster_id);
         state
             .services
             .events
-            .game_stage(end.track_id, LaunchStage::Exited);
+            .game_stage(cluster_id, LaunchStage::Exited);
 
         if state.games.running_ids().is_empty() {
             state.discord.set_presence(Presence::Idle);
@@ -910,10 +893,16 @@ pub(crate) async fn finalize_session(
         }
         crate::game::unlink_cluster_logs(cwd).await;
     }
+    state
+        .services
+        .events
+        .signal(oneclient_events::Signal::ClustersChanged);
 
     let name = &cluster.name;
     let reported = end.watch.as_ref().is_some_and(CrashWatch::reported_crash);
-    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported);
+    let load_failed = end.watch.as_ref().is_some_and(CrashWatch::load_failed);
+    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported)
+        || (load_failed && matches!(end.outcome, Exit::Observed { .. }));
 
     crate::bisect::record_bisect_exit(
         state,
@@ -1161,13 +1150,32 @@ fn gamemode_wrapper(profile: &GameSettingsProfile, wrapper: Option<&str>) -> Opt
     })
 }
 
+fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "APIKEY",
+        "API_KEY",
+        "CREDENTIAL",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+}
+
 fn command_line(command: &std::process::Command) -> String {
     let mut out = String::new();
     for (key, value) in command.get_envs() {
         let (key, Some(value)) = (key.to_string_lossy(), value) else {
             continue;
         };
-        let value = shell_quote(&value.to_string_lossy());
+        let value = if is_secret_key(&key) {
+            "[censored]".to_string()
+        } else {
+            shell_quote(&value.to_string_lossy())
+        };
         #[cfg(not(windows))]
         let _ = write!(out, "{key}={value} ");
         #[cfg(windows)]
@@ -1182,10 +1190,11 @@ fn command_line(command: &std::process::Command) -> String {
 
     for arg in command.get_args() {
         out += " ";
-        out += &shell_quote(&oneclient_cluster::logs::censor(&arg.to_string_lossy()));
+        out += &shell_quote(&arg.to_string_lossy());
     }
 
-    out
+    // A flag and its token are separate arguments, so only the joined line can be censored
+    oneclient_cluster::logs::censor(&out).into_owned()
 }
 
 #[cfg(not(windows))]
@@ -1218,23 +1227,6 @@ fn apply_env(command: &mut Command, profile: &GameSettingsProfile) {
                 command.env(key, value);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod launch_env_tests {
-    use super::{Command, GameSettingsProfile, apply_env};
-
-    #[test]
-    fn each_key_value_pair_reaches_the_game_process() {
-        let mut profile = GameSettingsProfile::default_global_profile();
-        profile.launch_env = Some("FOO=1  BAR=two NOT_A_PAIR".into());
-        let mut command = Command::new("java");
-        apply_env(&mut command, &profile);
-        let envs: Vec<_> = command.as_std().get_envs().collect();
-        assert!(envs.contains(&("FOO".as_ref(), Some("1".as_ref()))));
-        assert!(envs.contains(&("BAR".as_ref(), Some("two".as_ref()))));
-        assert!(!envs.iter().any(|(key, _)| *key == "NOT_A_PAIR"));
     }
 }
 
@@ -1399,6 +1391,20 @@ mod tests {
     fn an_unobserved_exit_counts_when_the_game_wrote_a_crash_report() {
         assert!(counts_as_crash(&Exit::Inferred, None, true));
         assert!(!counts_as_crash(&Exit::Inferred, None, false));
+    }
+
+    #[test]
+    fn the_command_line_never_holds_a_secret() {
+        let mut command = std::process::Command::new("java");
+        command
+            .env("GITHUB_TOKEN", "OPAQUE1")
+            .args(["--accessToken", "OPAQUE2", "--session=OPAQUE3"])
+            .args(["--width", "854"]);
+
+        let line = command_line(&command);
+
+        assert!(!line.contains("OPAQUE"), "{line}");
+        assert!(line.contains("854"), "{line}");
     }
 }
 

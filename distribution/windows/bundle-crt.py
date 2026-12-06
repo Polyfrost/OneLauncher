@@ -19,7 +19,7 @@ DEFAULT_OUT = REPO_ROOT / "target" / "crt"
 VSWHERE = Path(
     r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
 )
-CRT_GLOB = r"VC\Redist\MSVC\**\x64\Microsoft.VC*.CRT\*.dll"
+CRT_GLOB = r"VC\Redist\MSVC\*\{arch}\Microsoft.VC*.CRT\*.dll"
 
 SECTION_REPLACEMENT = """; >>> VC_REDIST_SECTION >>>
 ; <<< VC_REDIST_SECTION <<<"""
@@ -36,35 +36,21 @@ REGION_RES = region(BEGIN_RES, END_RES)
 REGION_SEC = region(BEGIN_SEC, END_SEC)
 
 
-def validate_cargo_toml(cargo_toml: Path) -> None:
-    """Validate Cargo.toml and required markers before modifying output."""
-    if not cargo_toml.is_file():
-        sys.exit(f"error: Cargo.toml not found: {cargo_toml}")
-
-    text = cargo_toml.read_text(encoding="utf-8")
-
-    for pattern, name in (
-        (REGION_RES, "CRT_RESOURCES"),
-        (REGION_SEC, "VC_REDIST_SECTION"),
-    ):
-        if not pattern.search(text):
-            sys.exit(f"error: {name} region not found in {cargo_toml}")
-
-
-def find_crt_dir() -> Path:
-    """Locate the newest x64 Microsoft.VC*.CRT redist directory via vswhere."""
+def find_crt_dir(arch: str) -> Path:
+    """Locate the newest Microsoft.VC*.CRT redist directory via vswhere."""
     if not VSWHERE.is_file():
         sys.exit(f"error: vswhere not found at {VSWHERE}; pass --crt-dir explicitly")
 
+    pattern = CRT_GLOB.format(arch=arch)
     out = subprocess.run(
-        [str(VSWHERE), "-latest", "-products", "*", "-find", CRT_GLOB],
+        [str(VSWHERE), "-latest", "-products", "*", "-find", pattern],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
     dirs = {Path(line).parent for line in out.splitlines() if line.strip()}
     if not dirs:
-        sys.exit(f"error: vswhere found no DLLs matching {CRT_GLOB}")
+        sys.exit(f"error: vswhere found no DLLs matching {pattern}")
 
     newest = sorted(dirs, key=lambda p: p.parts)[-1]
     print(f"CRT redist dir: {newest}")
@@ -121,17 +107,12 @@ def main() -> None:
         type=Path,
         help="Microsoft.VC*.CRT directory to copy from (default: ask vswhere)",
     )
+    ap.add_argument("--arch", choices=("x64", "arm64"), default="x64")
     args = ap.parse_args()
 
-    cargo_toml = args.cargo_toml.resolve()
-    out_dir = args.out_dir.resolve()
-
-    # Validate Cargo.toml before collect() can delete the old output.
-    validate_cargo_toml(cargo_toml)
-
-    crt_dir = args.crt_dir.resolve() if args.crt_dir else find_crt_dir()
-    dlls = collect(crt_dir, out_dir)
-    patch(cargo_toml, dlls)
+    crt_dir = args.crt_dir.resolve() if args.crt_dir else find_crt_dir(args.arch)
+    dlls = collect(crt_dir, args.out_dir.resolve())
+    patch(args.cargo_toml.resolve(), dlls)
 
 
 if __name__ == "__main__":

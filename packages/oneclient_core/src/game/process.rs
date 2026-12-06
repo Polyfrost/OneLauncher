@@ -119,12 +119,20 @@ impl GameProcessManager {
     }
 
     pub fn register_kill(&self, cluster_id: i64, tx: oneshot::Sender<()>) {
-        self.kills.lock().unwrap().insert(cluster_id, tx);
+        self.kills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_id, tx);
     }
 
     #[tracing::instrument(skip(self), level = "debug")]
     pub fn kill(&self, cluster_id: i64) -> bool {
-        match self.kills.lock().unwrap().remove(&cluster_id) {
+        match self
+            .kills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id)
+        {
             Some(tx) => {
                 tracing::debug!(cluster_id, "signalling kill to running game");
                 tx.send(()).is_ok()
@@ -134,7 +142,7 @@ impl GameProcessManager {
     }
 
     pub fn set_stage(&self, cluster_id: i64, stage: LaunchStage) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if stage == LaunchStage::Exited {
             map.remove(&cluster_id);
             return;
@@ -149,56 +157,70 @@ impl GameProcessManager {
     }
 
     pub fn set_pid(&self, cluster_id: i64, pid: Option<u32>) {
-        if let Some(p) = self.inner.lock().unwrap().get_mut(&cluster_id) {
+        if let Some(p) = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&cluster_id)
+        {
             p.pid = pid;
         }
     }
 
     pub fn remove(&self, cluster_id: i64) {
-        self.inner.lock().unwrap().remove(&cluster_id);
-        self.kills.lock().unwrap().remove(&cluster_id);
-        self.dirs.lock().unwrap().remove(&cluster_id);
-        self.natives.lock().unwrap().remove(&cluster_id);
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id);
+        self.kills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id);
+        self.dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id);
+        self.natives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id);
     }
 
     pub fn set_natives(&self, cluster_id: i64, dir: PathBuf) {
-        self.natives.lock().unwrap().insert(cluster_id, dir);
+        self.natives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_id, dir);
     }
 
     pub fn natives_in_use_by(&self, dir: &Path, exclude: Option<i64>) -> Option<i64> {
         self.natives
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(id, d)| Some(**id) != exclude && d.as_path() == dir)
             .map(|(id, _)| *id)
     }
 
     pub fn set_dir(&self, cluster_id: i64, dir: PathBuf) {
-        self.dirs.lock().unwrap().insert(cluster_id, dir);
+        self.dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_id, dir);
     }
 
     /// Check and record under one lock so two launches racing on separate
     /// threads cannot both find the directory free
     /// `exclusive` is for the shared game directory which holds one game at a
     /// time whoever it belongs to counting the cluster's own session too
-    /// `alias` lists a claim that counts as the caller's own a duplicate run of
-    /// the same cluster claims under a different key but must not collide with
-    /// its own original session
     /// Returns the cluster already holding `dir`
-    pub fn claim_dir(
-        &self,
-        cluster_id: i64,
-        dir: &Path,
-        exclusive: bool,
-        alias: Option<i64>,
-    ) -> Result<(), DirBusy> {
-        let mut dirs = self.dirs.lock().unwrap();
+    pub fn claim_dir(&self, cluster_id: i64, dir: &Path, exclusive: bool) -> Result<(), DirBusy> {
+        let mut dirs = self.dirs.lock().unwrap_or_else(PoisonError::into_inner);
 
         let syncing = self
             .syncs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(id, synced)| **id == cluster_id || synced.iter().any(|d| d == dir))
             .map(|(id, _)| *id);
@@ -208,13 +230,7 @@ impl GameProcessManager {
 
         let holder = dirs
             .iter()
-            .find(|(id, d)| {
-                // The caller's own claims are the cluster's key and, for a
-                // duplicate run, its original session's claim a shared dir
-                // (`exclusive`) still counts them every time
-                let own = **id == cluster_id || Some(**id) == alias;
-                (exclusive || !own) && d.as_path() == dir
-            })
+            .find(|(id, d)| (exclusive || **id != cluster_id) && d.as_path() == dir)
             .map(|(id, _)| *id);
         if let Some(holder) = holder {
             return Err(DirBusy::Game(holder));
@@ -230,8 +246,8 @@ impl GameProcessManager {
         source: &Path,
         dest: &Path,
     ) -> Result<SyncGuard<'_>, SyncBlock> {
-        let dirs = self.dirs.lock().unwrap();
-        let mut syncs = self.syncs.lock().unwrap();
+        let dirs = self.dirs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut syncs = self.syncs.lock().unwrap_or_else(PoisonError::into_inner);
 
         if self.is_active(cluster_id) {
             return Err(SyncBlock::Running);
@@ -257,25 +273,32 @@ impl GameProcessManager {
     }
 
     pub fn is_syncing(&self, cluster_id: i64) -> bool {
-        self.syncs.lock().unwrap().contains_key(&cluster_id)
+        self.syncs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&cluster_id)
     }
 
     pub fn is_dir_syncing(&self, dir: &Path) -> bool {
         self.syncs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .any(|synced| synced.iter().any(|d| d == dir))
     }
 
     pub fn any_syncing(&self) -> bool {
-        !self.syncs.lock().unwrap().is_empty()
+        !self
+            .syncs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     pub fn dir_in_use_by(&self, dir: &Path, exclude: Option<i64>) -> Option<i64> {
         self.dirs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(id, d)| Some(**id) != exclude && d.as_path() == dir)
             .map(|(id, _)| *id)
@@ -284,7 +307,7 @@ impl GameProcessManager {
     pub fn pid(&self, cluster_id: i64) -> Option<u32> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&cluster_id)
             .and_then(|p| p.pid)
     }
@@ -292,30 +315,42 @@ impl GameProcessManager {
     pub fn is_running(&self, cluster_id: i64) -> bool {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&cluster_id)
             .is_some_and(|p| p.stage == LaunchStage::Running)
     }
 
     pub fn is_active(&self, cluster_id: i64) -> bool {
-        self.inner.lock().unwrap().contains_key(&cluster_id)
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&cluster_id)
     }
 
     pub fn stage(&self, cluster_id: i64) -> Option<LaunchStage> {
-        self.inner.lock().unwrap().get(&cluster_id).map(|p| p.stage)
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cluster_id)
+            .map(|p| p.stage)
     }
 
     /// Every cluster the manager knows about not just the ones already running
     /// a launch still resolving its files is as much a reason to leave its
     /// natives alone as a live game
     pub fn active_ids(&self) -> Vec<i64> {
-        self.inner.lock().unwrap().keys().copied().collect()
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
     }
 
     pub fn running_ids(&self) -> Vec<i64> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|(_, p)| p.stage == LaunchStage::Running)
             .map(|(id, _)| *id)
@@ -332,59 +367,21 @@ mod tests {
         let games = GameProcessManager::new();
         let shared = Path::new("shared");
 
-        assert_eq!(games.claim_dir(1, shared, true, None), Ok(()));
-        assert_eq!(
-            games.claim_dir(2, shared, true, None),
-            Err(DirBusy::Game(1))
-        );
+        assert_eq!(games.claim_dir(1, shared, true), Ok(()));
+        assert_eq!(games.claim_dir(2, shared, true), Err(DirBusy::Game(1)));
 
         games.remove(1);
-        assert_eq!(games.claim_dir(2, shared, true, None), Ok(()));
-    }
-
-    #[test]
-    fn a_duplicate_run_may_reclaim_its_own_dedicated_dir() {
-        let games = GameProcessManager::new();
-        let dir = Path::new("dedicated");
-
-        assert_eq!(games.claim_dir(7, dir, false, None), Ok(()));
-        // The original session runs under key 7 the duplicate claims as -7
-        assert_eq!(games.claim_dir(-7, dir, false, Some(7)), Ok(()));
-        // A different cluster may still not take the dir
-        assert!(matches!(
-            games.claim_dir(8, dir, false, None),
-            Err(DirBusy::Game(_))
-        ));
-
-        games.remove(-7);
-        assert!(matches!(
-            games.claim_dir(8, dir, false, None),
-            Err(DirBusy::Game(_))
-        ));
-        games.remove(7);
-        assert_eq!(games.claim_dir(8, dir, false, None), Ok(()));
-    }
-
-    #[test]
-    fn duplicates_never_take_a_shared_dir_twice() {
-        let games = GameProcessManager::new();
-        let shared = Path::new("shared");
-
-        assert_eq!(games.claim_dir(7, shared, true, None), Ok(()));
-        assert_eq!(
-            games.claim_dir(-7, shared, true, Some(7)),
-            Err(DirBusy::Game(7))
-        );
+        assert_eq!(games.claim_dir(2, shared, true), Ok(()));
     }
 
     #[test]
     fn dedicated_dirs_do_not_get_in_each_others_way() {
         let games = GameProcessManager::new();
 
-        assert_eq!(games.claim_dir(1, Path::new("one"), false, None), Ok(()));
-        assert_eq!(games.claim_dir(2, Path::new("two"), false, None), Ok(()));
+        assert_eq!(games.claim_dir(1, Path::new("one"), false), Ok(()));
+        assert_eq!(games.claim_dir(2, Path::new("two"), false), Ok(()));
         assert_eq!(
-            games.claim_dir(3, Path::new("one"), false, None),
+            games.claim_dir(3, Path::new("one"), false),
             Err(DirBusy::Game(1))
         );
     }
@@ -402,22 +399,19 @@ mod tests {
             Some(SyncBlock::AlreadySyncing)
         );
         assert_eq!(
-            games.claim_dir(1, Path::new("one"), false, None),
+            games.claim_dir(1, Path::new("one"), false),
             Err(DirBusy::Syncing(1))
         );
-        assert_eq!(
-            games.claim_dir(2, shared, true, None),
-            Err(DirBusy::Syncing(1))
-        );
-        assert_eq!(games.claim_dir(3, Path::new("three"), false, None), Ok(()));
-        assert_eq!(games.claim_dir(6, Path::new("group"), true, None), Ok(()));
+        assert_eq!(games.claim_dir(2, shared, true), Err(DirBusy::Syncing(1)));
+        assert_eq!(games.claim_dir(3, Path::new("three"), false), Ok(()));
+        assert_eq!(games.claim_dir(6, Path::new("group"), true), Ok(()));
         assert!(games.is_syncing(1));
         assert!(games.is_dir_syncing(shared));
         assert!(!games.is_dir_syncing(Path::new("group")));
 
         drop(sync);
         assert!(!games.any_syncing());
-        assert_eq!(games.claim_dir(2, shared, true, None), Ok(()));
+        assert_eq!(games.claim_dir(2, shared, true), Ok(()));
         assert_eq!(
             games.begin_sync(4, shared, Path::new("four")).err(),
             Some(SyncBlock::SharedInUse)

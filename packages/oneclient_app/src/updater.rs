@@ -1,7 +1,8 @@
 use std::cell::Cell;
 
-use cargo_packager_updater::{Config, Update, WindowsConfig, check_update};
+use cargo_packager_updater::{Config, Error, Update, UpdaterBuilder, WindowsConfig, check_update};
 use oneclient_events::{Choice, EventBus, Prompt};
+use oneclient_java::{HostArch, HostOs, HostTarget};
 use uuid::Uuid;
 
 use crate::constants::{RELEASES_URL, UPDATER_ENDPOINT, UPDATER_PUBKEY};
@@ -88,13 +89,7 @@ async fn run_check(auto_install: bool, events: EventBus) -> anyhow::Result<()> {
     // under a package-managed path that an install would fail on or clobber
     if !can_self_update() {
         tracing::info!("install is not self-updatable (non-AppImage Linux); notifying only");
-        #[cfg(target_os = "linux")]
-        let rpm_managed = tokio::task::spawn_blocking(rpm_manages_install)
-            .await
-            .unwrap_or(false);
-        #[cfg(not(target_os = "linux"))]
-        let rpm_managed = false;
-        notify_manual_update(&events, &update.version, rpm_managed);
+        notify_manual_update(&events, &update.version);
         return Ok(());
     }
 
@@ -106,26 +101,7 @@ async fn run_check(auto_install: bool, events: EventBus) -> anyhow::Result<()> {
     download_and_install(update, events).await
 }
 
-fn notify_manual_update(events: &EventBus, version: &str, rpm_managed: bool) {
-    // rpm installs come from the COPR, where the package manager is the way
-    // to update - pointing them at the releases page invites a manual rpm
-    // that dnf would then not track. Everything else updates by hand from
-    // the releases page.
-    #[cfg(target_os = "linux")]
-    if rpm_managed {
-        events
-            .notify(t("oneclient.updater.available.title"))
-            .body(tf(
-                "oneclient.updater.manual.dnf.body",
-                &[&version],
-            ))
-            .send();
-        return;
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    let _ = rpm_managed;
-
+fn notify_manual_update(events: &EventBus, version: &str) {
     events
         .notify(t("oneclient.updater.available.title"))
         .body(tf(
@@ -139,7 +115,7 @@ fn notify_manual_update(events: &EventBus, version: &str, rpm_managed: bool) {
 /// Debug-only shows the notify-only toast that non-self-updatable installs get
 pub fn simulate_manual_update_toast() {
     match crate::launcher::state() {
-        Ok(state) => notify_manual_update(&state.services.events, "9999.9999.9999", false),
+        Ok(state) => notify_manual_update(&state.services.events, "9999.9999.9999"),
         Err(err) => tracing::warn!("simulated update toast failed: {err:#}"),
     }
 }
@@ -165,26 +141,8 @@ fn can_self_update() -> bool {
     }
 }
 
-/// True when the running binary belongs to an rpm package, i.e. a COPR
-/// install: those update through the package manager rather than the
-/// releases page. A system without rpm (or a hand-extracted binary) is not
-/// rpm-managed and keeps the releases-page instructions.
-#[cfg(target_os = "linux")]
-fn rpm_manages_install() -> bool {
-    let Ok(exe) = std::fs::read_link("/proc/self/exe") else {
-        return false;
-    };
-    std::process::Command::new("rpm")
-        .arg("-qf")
-        .arg(&exe)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
 fn check_for_update() -> anyhow::Result<Option<Update>> {
-    let current = env!("CARGO_PKG_VERSION").parse()?;
+    let current: cargo_packager_updater::semver::Version = env!("CARGO_PKG_VERSION").parse()?;
     let config = Config {
         endpoints: vec![UPDATER_ENDPOINT.parse()?],
         pubkey: UPDATER_PUBKEY.into(),
@@ -196,7 +154,30 @@ fn check_for_update() -> anyhow::Result<Option<Update>> {
         }),
     };
 
+    if let Some(target) = native_update_target(HostTarget::CURRENT, HostTarget::native().arch) {
+        let native = UpdaterBuilder::new(current.clone(), config.clone())
+            .target(target)
+            .build()?
+            .check();
+        match native {
+            Err(Error::TargetNotFound(_)) => {
+                tracing::info!(
+                    target,
+                    "release has no native build, keeping this architecture"
+                );
+            }
+            result => return Ok(result?),
+        }
+    }
+
     Ok(check_update(current, config)?)
+}
+
+fn native_update_target(built_for: HostTarget, native: HostArch) -> Option<&'static str> {
+    match (built_for.os, built_for.arch, native) {
+        (HostOs::Windows, HostArch::X86_64, HostArch::Aarch64) => Some("windows-aarch64"),
+        _ => None,
+    }
 }
 
 async fn download_and_install(update: Update, events: EventBus) -> anyhow::Result<()> {
@@ -230,7 +211,14 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
         let total = downloaded.get().max(1);
         events.progress(progress_id, &label, total, total);
 
-        update.install(bytes)?;
+        if let Err(err) = install(&update, bytes) {
+            events.fail_progress(
+                progress_id,
+                t("oneclient.updater.failed.title"),
+                tf("oneclient.updater.manual.body", &[&version, &RELEASES_URL]),
+            );
+            return Err(err);
+        }
 
         // Converts the same download card into its finished state rather than adding a second
         events.finish_progress(
@@ -244,4 +232,156 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
 
     tracing::info!("update installed; restart to apply");
     Ok(())
+}
+
+#[cfg(windows)]
+fn install(update: &Update, bytes: Vec<u8>) -> anyhow::Result<()> {
+    use cargo_packager_updater::UpdateFormat;
+
+    if !matches!(update.format, UpdateFormat::Nsis) {
+        return Ok(update.install(bytes)?);
+    }
+
+    let temp = std::env::temp_dir();
+    remove_leftover_installers(&temp);
+
+    let installer = temp.join(format!("{INSTALLER_PREFIX}{}.exe", Uuid::new_v4()));
+    let started = std::fs::write(&installer, &bytes)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| shell_execute(&installer, &command_line(&installer_args(update))));
+    if let Err(err) = started {
+        let _ = std::fs::remove_file(&installer);
+        return Err(err.context("installer failed to start"));
+    }
+
+    crate::ipc::send(crate::ipc::IpcCommand::Quit);
+    Ok(())
+}
+
+#[cfg(windows)]
+const INSTALLER_PREFIX: &str = "oneclient-update-";
+
+#[cfg(windows)]
+fn remove_leftover_installers(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(INSTALLER_PREFIX) && name.ends_with(".exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn installer_args(update: &Update) -> Vec<String> {
+    let win_config = update.config.windows.clone().unwrap_or_default();
+    win_config
+        .install_mode
+        .unwrap_or_default()
+        .nsis_args()
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .chain(win_config.installer_args.unwrap_or_default())
+        .collect()
+}
+
+#[cfg(windows)]
+fn command_line(args: &[String]) -> String {
+    let quote = |arg: &String| {
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            return arg.clone();
+        }
+        let mut quoted = String::from('"');
+        let mut slashes = 0;
+        for c in arg.chars() {
+            if c == '\\' {
+                slashes += 1;
+                continue;
+            }
+            let escapes = if c == '"' { slashes * 2 + 1 } else { slashes };
+            quoted.extend(std::iter::repeat_n('\\', escapes));
+            quoted.push(c);
+            slashes = 0;
+        }
+        quoted.extend(std::iter::repeat_n('\\', slashes * 2));
+        quoted.push('"');
+        quoted
+    };
+    args.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(windows)]
+fn shell_execute(file: &std::path::Path, parameters: &str) -> anyhow::Result<()> {
+    use windows::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    let file = HSTRING::from(file);
+    let parameters = HSTRING::from(parameters);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn install(update: &Update, bytes: Vec<u8>) -> anyhow::Result<()> {
+    Ok(update.install(bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_emulated_windows_x64_build_moves_to_arm64() {
+        let target = |os, arch, native| native_update_target(HostTarget { arch, os }, native);
+        let (x64, arm64) = (HostArch::X86_64, HostArch::Aarch64);
+
+        assert_eq!(target(HostOs::Windows, x64, arm64), Some("windows-aarch64"));
+        assert_eq!(target(HostOs::Windows, x64, x64), None);
+        assert_eq!(target(HostOs::Windows, arm64, arm64), None);
+        assert_eq!(target(HostOs::MacOs, x64, arm64), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_arguments_survive_windows_command_line_parsing() {
+        let args: Vec<String> = ["/P", "", "a b", r#"say "hi""#, r"C:\my dir\", r#"x\"y"#]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            command_line(&args),
+            r#"/P "" "a b" "say \"hi\"" "C:\my dir\\" "x\\\"y""#
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn leftover_installers_are_removed_and_other_files_kept() {
+        let dir = std::env::temp_dir().join(format!("oneclient-updater-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let leftover = dir.join(format!("{INSTALLER_PREFIX}old.exe"));
+        let unrelated = dir.join("other.exe");
+        std::fs::write(&leftover, b"").unwrap();
+        std::fs::write(&unrelated, b"").unwrap();
+
+        remove_leftover_installers(&dir);
+
+        assert!(!leftover.exists());
+        assert!(unrelated.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

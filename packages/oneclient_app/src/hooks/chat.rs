@@ -4,7 +4,6 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use freya::prelude::spawn_global;
-use freya::query::{MutationStateData, UseMutation};
 use freya::radio::RadioStation;
 use oneclient_auth::MinecraftAccount;
 use oneclient_common::GameLoader;
@@ -1282,7 +1281,7 @@ async fn enter_new_group(
     }
 }
 
-const TOAST_PREVIEW_CHARS: usize = 120;
+const TOAST_PREVIEW_CHARS: usize = 15;
 
 pub async fn notify_chat(actions: Actions, toast: ChatToast) {
     let owner = owner_of(actions.station());
@@ -1335,7 +1334,10 @@ pub async fn notify_chat(actions: Actions, toast: ChatToast) {
 }
 
 fn preview(content: &str) -> String {
-    let content = crate::chat::expand_shortcodes(content);
+    let content = crate::chat::expand_shortcodes(content)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut chars = content.chars();
     let mut cut: String = chars.by_ref().take(TOAST_PREVIEW_CHARS).collect();
     if chars.next().is_some() {
@@ -1399,23 +1401,14 @@ impl Actions {
         self.nudge(PumpSignal::JoinInvite(invite_id));
     }
 
-    pub fn create_cluster_and_join(
-        &self,
-        mutation: UseMutation<ClusterMutation>,
-        action: ClusterAction,
-        invite_id: i32,
-    ) {
+    pub fn create_cluster_and_join(&self, action: ClusterAction, invite_id: i32) {
         let Some(claim) = claim_join(invite_id) else {
             return;
         };
         let actions = self.clone();
         let owner = owner_of(self.station());
         spawn_global(async move {
-            let failed = matches!(
-                &*mutation.mutate_async(action).await.state(),
-                MutationStateData::Settled { res: Err(_), .. }
-            );
-            if !failed {
+            if ClusterMutation::run_detached(action).await.is_ok() {
                 finish_invite_join(actions, invite_id, owner, claim).await;
             }
         });
@@ -1784,6 +1777,13 @@ impl Actions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toast_previews_are_one_short_line() {
+        assert_eq!(preview("a\n\nb"), "a b");
+        assert_eq!(preview("asdasdasdasdasd"), "asdasdasdasdasd");
+        assert_eq!(preview("asdasdasdasdasda"), "asdasdasdasdasd…");
+    }
 
     #[test]
     fn an_older_reply_loses_to_a_newer_one() {

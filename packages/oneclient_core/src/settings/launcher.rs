@@ -49,11 +49,9 @@ pub struct ViewState {
     pub filters: BTreeMap<String, String>,
 }
 
-pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+pub const CURRENT_SETTINGS_VERSION: u32 = 3;
 
-/// Newest game log lines kept in memory for the live log view, `0` keeps the
-/// whole session. The full log is always on disk either way
-pub const DEFAULT_LIVE_LOG_LINES: usize = 20_000;
+const LEGACY_DEFAULT_MEM_MAX: u32 = 4096;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -66,13 +64,8 @@ pub struct LauncherSettings {
     pub max_concurrent_requests: usize,
     pub global_game_settings: GameSettingsProfile,
     pub allow_parallel_running_clusters: bool,
-    /// Dropping files on the window installs them straight away with the
-    /// inferred types instead of opening the confirmation dialog; the dialog's
-    /// "don't ask again" and the launcher settings row both set this
-    pub skip_file_drop_prompt: bool,
     pub launch_behaviour: LaunchBehaviour,
     pub open_game_log_on_launch: bool,
-    pub live_log_lines: usize,
     pub run_in_background: bool,
     pub show_tray_icon: bool,
     pub dynamic_background_enabled: bool,
@@ -92,9 +85,6 @@ pub struct LauncherSettings {
     pub accepted_privacy_version: u32,
     pub declined_tos: bool,
     pub seen_versions: Vec<String>,
-    /// Home screen pin order front of the vec shows first missing or deleted
-    /// clusters are skipped wherever the order is applied
-    pub pinned_cluster_ids: Vec<i64>,
     pub seen_changelog_version: Option<String>,
     pub acknowledged_disable_warnings: Vec<String>,
     pub pending_release_migrations: Vec<String>,
@@ -126,7 +116,17 @@ impl LauncherSettings {
             // dedicated clusters plus one shared cluster may now run together
             self.allow_parallel_running_clusters = true;
         }
+        if self.settings_version < 3 {
+            self.forget_stored_default_memory(oneclient_common::default_mem_max());
+        }
         self.settings_version = CURRENT_SETTINGS_VERSION;
+    }
+
+    fn forget_stored_default_memory(&mut self, default_mb: u32) {
+        let mem_max = &mut self.global_game_settings.mem_max;
+        if matches!(*mem_max, Some(mb) if mb == LEGACY_DEFAULT_MEM_MAX || mb == default_mb) {
+            *mem_max = None;
+        }
     }
 }
 
@@ -141,10 +141,8 @@ impl Default for LauncherSettings {
             max_concurrent_requests: 25,
             global_game_settings: GameSettingsProfile::default_global_profile(),
             allow_parallel_running_clusters: true,
-            skip_file_drop_prompt: false,
             launch_behaviour: LaunchBehaviour::default(),
             open_game_log_on_launch: true,
-            live_log_lines: DEFAULT_LIVE_LOG_LINES,
             // Mac apps stay in the Dock when their window closes
             run_in_background: cfg!(target_os = "macos"),
             show_tray_icon: true,
@@ -163,7 +161,6 @@ impl Default for LauncherSettings {
             accepted_privacy_version: 0,
             declined_tos: false,
             seen_versions: Vec::new(),
-            pinned_cluster_ids: Vec::new(),
             seen_changelog_version: None,
             acknowledged_disable_warnings: Vec::new(),
             pending_release_migrations: Vec::new(),
@@ -176,5 +173,24 @@ impl Default for LauncherSettings {
             data_dir: None,
             previous_data_dir: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn migrated(mem_max: Option<u32>, default_mb: u32) -> Option<u32> {
+        let mut settings = LauncherSettings::default();
+        settings.global_game_settings.mem_max = mem_max;
+        settings.forget_stored_default_memory(default_mb);
+        settings.global_game_settings.mem_max
+    }
+
+    #[test]
+    fn only_a_stored_default_heap_is_cleared() {
+        assert_eq!(migrated(Some(4096), 3072), None);
+        assert_eq!(migrated(Some(3072), 3072), None);
+        assert_eq!(migrated(Some(6144), 3072), Some(6144));
     }
 }

@@ -15,7 +15,7 @@ use crate::components::{
 };
 use crate::hooks::{
     settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_game_snapshot,
-    use_launcher, use_settings_snapshot, use_version_metadata, use_view_state,
+    use_launcher, use_version_metadata, use_view_state,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -121,18 +121,14 @@ pub(crate) enum Sort {
     OldestFirst,
     NameAsc,
     NameDesc,
-    VersionNewest,
-    VersionOldest,
 }
 
 impl Sort {
-    const ALL: [Sort; 6] = [
+    const ALL: [Sort; 4] = [
         Sort::RecentFirst,
         Sort::OldestFirst,
         Sort::NameAsc,
         Sort::NameDesc,
-        Sort::VersionNewest,
-        Sort::VersionOldest,
     ];
 
     fn label(self) -> &'static str {
@@ -141,8 +137,6 @@ impl Sort {
             Sort::OldestFirst => t("oneclient.clusters.page.sort.oldest"),
             Sort::NameAsc => t("oneclient.clusters.page.sort.name_asc"),
             Sort::NameDesc => t("oneclient.clusters.page.sort.name_desc"),
-            Sort::VersionNewest => t("oneclient.clusters.page.sort.version_newest"),
-            Sort::VersionOldest => t("oneclient.clusters.page.sort.version_oldest"),
         }
     }
 }
@@ -383,7 +377,7 @@ impl Component for Clusters {
                     major: line.major,
                     key: parsed.and_then(|p| p.key()),
                     loader: cluster.mc_loader,
-                    user_created: cluster.user_created,
+                    has_own_name: cluster.has_own_name(),
                     base: Sidebar {
                         picker: line_picker(line, &cluster, &clusters_for_line, selected_cluster),
                         description: cluster.description.clone(),
@@ -508,30 +502,8 @@ pub(crate) fn shown<'a>(
         Sort::OldestFirst => list.reverse(),
         Sort::NameAsc => list.sort_by_key(|c| c.name.to_lowercase()),
         Sort::NameDesc => list.sort_by_key(|c| std::cmp::Reverse(c.name.to_lowercase())),
-        Sort::VersionNewest => {
-            list.sort_by(|a, b| compare_versions(&a.mc_version, &b.mc_version, true))
-        }
-        Sort::VersionOldest => {
-            list.sort_by(|a, b| compare_versions(&a.mc_version, &b.mc_version, false))
-        }
     }
     list
-}
-
-/// Orders Minecraft versions numerically, so `1.21.10` comes after `1.21.2`; versions that
-/// don't parse, like snapshots, go last either way
-fn compare_versions(a: &str, b: &str, newest_first: bool) -> std::cmp::Ordering {
-    let key = |version: &str| {
-        oneclient_common::version::parse_mc_version(version)
-            .map(|v| (v.major, v.minor.unwrap_or(0), v.patch.unwrap_or(0)))
-    };
-    match (key(a), key(b)) {
-        (Some(a), Some(b)) if newest_first => b.cmp(&a),
-        (Some(a), Some(b)) => a.cmp(&b),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    }
 }
 
 fn cluster_caption(cluster: &Cluster) -> String {
@@ -539,7 +511,7 @@ fn cluster_caption(cluster: &Cluster) -> String {
 }
 
 fn picker_caption(cluster: &Cluster) -> String {
-    if cluster.user_created {
+    if cluster.has_own_name() {
         format!("{} \u{b7} {}", cluster.name, cluster_caption(cluster))
     } else {
         cluster_caption(cluster)
@@ -681,6 +653,8 @@ fn layout_toggle(layout: State<ViewLayout>) -> Element {
 
 pub(crate) fn search_input(query: State<String>, width: Size) -> Element {
     TextInput::new(query)
+        .search()
+        .clearable()
         .width(width)
         .height(Size::px(34.))
         .placeholder(t("oneclient.clusters.page.search"))
@@ -804,7 +778,7 @@ struct LineSidebar {
     major: u32,
     key: Option<VersionKey>,
     loader: GameLoader,
-    user_created: bool,
+    has_own_name: bool,
     base: Sidebar,
 }
 
@@ -814,7 +788,7 @@ impl Component for LineSidebar {
 
         let mut sidebar = self.base.clone();
         if let Some(metadata) = metadata {
-            if !self.user_created {
+            if !self.has_own_name {
                 sidebar.title = metadata.name;
             }
             sidebar.description = sidebar.description.or(metadata.long_description);
@@ -834,9 +808,6 @@ impl Component for Sidebar {
         let cluster_id = self.cluster_id;
         let syncing = launch_syncing(&launcher, self.uses_bundles);
         let shared_dir_taken = use_shared_dir_taken(cluster_id);
-        let allow_duplicate = use_settings_snapshot()
-            .settings
-            .allow_parallel_running_clusters;
         let art_height = art_height_for(*sidebar_height.read());
         let top_padding = if art_height.is_some() { 4. } else { 22. };
 
@@ -911,13 +882,7 @@ impl Component for Sidebar {
                             .child(play_button(
                                 cluster_id,
                                 dispatch,
-                                launch_button_state(
-                                    &game,
-                                    cluster_id,
-                                    syncing,
-                                    shared_dir_taken,
-                                    allow_duplicate,
-                                ),
+                                launch_button_state(&game, cluster_id, syncing, shared_dir_taken),
                             ))
                             .child(
                                 Button::new()
@@ -1094,33 +1059,4 @@ fn sidebar_error(width: f32) -> Element {
                 .color(colors::fg_secondary()),
         )
         .into_element()
-}
-
-#[cfg(test)]
-mod version_sort_tests {
-    use super::compare_versions;
-
-    fn sorted(newest_first: bool) -> Vec<&'static str> {
-        let mut list = vec![
-            "1.21.10", "26.1.2", "1.8.9", "25w14a", "1.21.2", "26.3", "1.21",
-        ];
-        list.sort_by(|a, b| compare_versions(a, b, newest_first));
-        list
-    }
-
-    #[test]
-    fn versions_sort_by_number_not_by_text() {
-        assert_eq!(
-            sorted(true),
-            [
-                "26.3", "26.1.2", "1.21.10", "1.21.2", "1.21", "1.8.9", "25w14a"
-            ]
-        );
-        assert_eq!(
-            sorted(false),
-            [
-                "1.8.9", "1.21", "1.21.2", "1.21.10", "26.1.2", "26.3", "25w14a"
-            ]
-        );
-    }
 }

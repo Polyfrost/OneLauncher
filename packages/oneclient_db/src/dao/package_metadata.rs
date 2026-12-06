@@ -12,7 +12,7 @@ pub async fn get_package_metadata_batch(
     }
 
     let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new(
-        "SELECT provider, project_id, name, summary, author, icon_url, updated_at \
+        "SELECT provider, project_id, name, summary, author, icon_url \
 		 FROM package_metadata WHERE provider = ",
     );
     builder.push_bind(provider);

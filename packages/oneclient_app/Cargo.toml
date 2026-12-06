@@ -69,6 +69,7 @@ freya-skia-safe.workspace = true
 plusrenderer.workspace = true
 freya.workspace = true
 freya-core.workspace = true
+freya-winit.workspace = true
 pulldown-cmark.workspace = true
 # inlines svg logos embedded in markdown badges as data urls
 base64.workspace = true
@@ -83,7 +84,6 @@ mimalloc = "=0.1.52"
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(windows)'.dependencies]
-freya-winit.workspace = true
 windows = { version = "=0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
@@ -98,12 +98,12 @@ windows = { version = "=0.62.2", features = [
 winresource = "=0.1.31"
 
 [package.metadata.packager]
-product-name = "OneClient Abasing Edition"
+product-name = "OneClient"
 identifier = "org.polyfrost.OneClient"
 category = "Game"
-publisher = "Abasing"
-copyright = "© 2026 Abasing"
-homepage = "https://github.com/Abasing/OneLauncher"
+publisher = "Polyfrost Inc."
+copyright = "© 2026 Polyfrost Inc."
+homepage = "https://polyfrost.org/projects/oneclient"
 long-description = "Next-generation open source Minecraft launcher"
 formats = ["nsis", "app", "dmg", "deb", "appimage"]
 binaries = [{ path = "oneclient_app", main = true }]
@@ -137,8 +137,6 @@ digest-algorithm = "sha256"
 timestamp-url = "https://timestamp.digicert.com"
 
 [package.metadata.packager.nsis]
-# Without one the installer ships the stock NSIS icon (upstream never set one).
-installer-icon = "icons/icon.ico"
 preinstall-section = """
 Section "-OneClientWaitForExit"
   ; The updater starts this installer unattended and then quits. The packager's own
@@ -181,7 +179,7 @@ Section "-VCRedist"
   ${EndIf}
 
   ${If} $PassiveMode != 1
-    MessageBox MB_OK|MB_ICONEXCLAMATION "This build of OneClient Abasing Edition needs the Microsoft Visual C++ Redistributable (x64) 14.40 or newer. Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe, then run this installer again."
+    MessageBox MB_OK|MB_ICONEXCLAMATION "This build of OneClient needs the Microsoft Visual C++ Redistributable (x64) 14.40 or newer. Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe, then run this installer again."
   ${EndIf}
 
   vcredist_done:
@@ -190,6 +188,7 @@ SectionEnd
 """
 
 [package.metadata.packager.deb]
+depends = ["libdecor-0-plugin-1-cairo"]
 desktop-template = "distribution/linux/org.polyfrost.oneclient.template"
 
 [package.metadata.packager.appimage]

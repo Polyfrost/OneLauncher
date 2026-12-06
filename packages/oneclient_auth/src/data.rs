@@ -22,35 +22,6 @@ pub struct MinecraftAccount {
     /// launch until the user signs in to it again
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed_out: bool,
-    /// Custom cosmetic data, used by offline accounts. Offline profiles have
-    /// no session-server textures so the launcher stores and renders these
-    /// itself. Microsoft accounts keep using the real Mojang wardrobe.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub appearance: Option<AccountAppearance>,
-}
-
-/// Custom skin and cape of an offline account.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AccountAppearance {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skin: Option<CustomTexture>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cape: Option<CustomTexture>,
-}
-
-/// A texture the launcher applies itself. `source` is an https URL or an
-/// absolute local path to a PNG file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomTexture {
-    pub source: String,
-    /// Skin model hint: `"slim"` (Alex) or `"wide"` (Steve). Capes ignore it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-}
-
-impl CustomTexture {
-    pub const SLIM: &str = "slim";
-    pub const WIDE: &str = "wide";
 }
 
 fn default_account_kind() -> AccountKind {
@@ -72,18 +43,6 @@ impl MinecraftAccount {
 
     pub fn is_expired(&self) -> bool {
         self.expires <= Utc::now() + chrono::TimeDelta::seconds(60)
-    }
-
-    pub fn appearance(&self) -> Option<&AccountAppearance> {
-        self.appearance.as_ref()
-    }
-
-    pub fn custom_skin(&self) -> Option<&CustomTexture> {
-        self.appearance.as_ref().and_then(|a| a.skin.as_ref())
-    }
-
-    pub fn custom_cape(&self) -> Option<&CustomTexture> {
-        self.appearance.as_ref().and_then(|a| a.cape.as_ref())
     }
 }
 
@@ -128,11 +87,8 @@ impl MicrosoftLoginSession {
     }
 }
 
-/// Copy for the pages the loopback server shows the browser during a
-/// Microsoft sign-in. The UI layer fills it from the active locale - auth
-/// owns no strings of its own so the pages follow the launcher language -
-/// and defaults to the English text for callers without UI copy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Text for the pages the loopback server shows during a Microsoft sign-in
+#[derive(Debug, Clone)]
 pub struct LoginPageCopy {
     pub waiting_heading: String,
     pub waiting_body: String,
@@ -140,18 +96,4 @@ pub struct LoginPageCopy {
     pub success_body: String,
     pub failed_heading: String,
     pub failed_body: String,
-}
-
-impl Default for LoginPageCopy {
-    fn default() -> Self {
-        Self {
-            waiting_heading: "Signing you in".into(),
-            waiting_body: "Finish signing in with Microsoft in this window.".into(),
-            success_heading: "You're signed in!".into(),
-            success_body: "You can close this tab and return to OneClient.".into(),
-            failed_heading: "Sign-in failed".into(),
-            failed_body: "Something went wrong. Close this tab and try again from OneClient."
-                .into(),
-        }
-    }
 }

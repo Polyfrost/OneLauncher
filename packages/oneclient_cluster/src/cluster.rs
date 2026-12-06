@@ -97,6 +97,14 @@ mod serde_duration_secs {
 }
 
 impl Cluster {
+    pub fn default_name(&self) -> String {
+        format!("{} {}", self.mc_version, self.mc_loader)
+    }
+
+    pub fn has_own_name(&self) -> bool {
+        self.user_created || self.name != self.default_name()
+    }
+
     pub fn try_from_row(row: ClusterRow) -> Result<Self, ClusterError> {
         let mc_loader = GameLoader::from_repr(row.mc_loader as u8)
             .ok_or(ClusterError::InvalidLoader(row.mc_loader))?;
@@ -175,6 +183,10 @@ impl Cluster {
 
     pub fn shares_content(&self, content_type: oneclient_common::domain::ContentType) -> bool {
         content_type.is_global() && !self.uses_dedicated_dir()
+    }
+
+    pub fn uses_shared_packs(&self) -> bool {
+        self.is_isolated() && paths::cluster_uses_shared_packs(&self.folder_name)
     }
 
     pub fn modpack_icon_file(&self) -> Option<PathBuf> {

@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -9,15 +8,13 @@ use oneclient_core::{LogKind, LogLevel};
 
 use crate::components::LogViewer;
 use crate::hooks::{
-    try_cluster_logs, use_cluster, use_cluster_logs, use_dispatch, use_game_snapshot,
-    use_log_action, use_upload_log,
+    try_cluster_logs, use_cluster, use_cluster_logs, use_game_snapshot, use_log_action,
+    use_upload_log,
 };
 use crate::i18n::t;
 use crate::layout::cluster_content;
 use crate::theme::{colors, text_size};
-use crate::view::app::cluster::logs::{
-    Confirm, LevelFilter, ThreadDumpButton, confirm_overlay, viewer_controls,
-};
+use crate::view::app::cluster::logs::{Confirm, LevelFilter, confirm_overlay, viewer_controls};
 
 use super::cluster_not_found;
 
@@ -31,7 +28,6 @@ impl Component for ProcessLogs {
         let logs_query = use_cluster_logs(self.cluster_id);
         let upload = use_upload_log();
         let action = use_log_action();
-        let dispatch = use_dispatch();
 
         let mut search = use_state(String::new);
         let mut level = use_state(|| LevelFilter::All);
@@ -76,16 +72,6 @@ impl Component for ProcessLogs {
                     has_log,
                     output_path.clone().filter(|_| has_log),
                     search_id,
-                    Some(
-                        ThreadDumpButton::new(self.cluster_id)
-                            .on_dump(EventHandler::from(move |_: (PathBuf, bool)| {
-                                dispatch
-                                    .notify(t("oneclient.cluster.logs.thread_dump.saved"))
-                                    .info()
-                                    .send();
-                            }))
-                            .into_element(),
-                    ),
                 ))
                 .into_element()
         } else {
@@ -180,22 +166,6 @@ impl LiveLogFilter {
     }
 }
 
-
-fn not_running() -> Element {
-    rect()
-        .width(Size::fill())
-        .height(Size::fill())
-        .center()
-        .child(
-            label()
-                .text(t("oneclient.cluster.process_logs.not_running"))
-                .font_size(text_size(14.))
-                .color(colors::fg_secondary()),
-        )
-        .into_element()
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,4 +206,18 @@ mod tests {
             &filter.update(&next, "", LevelFilter::All).0
         ));
     }
+}
+
+fn not_running() -> Element {
+    rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .center()
+        .child(
+            label()
+                .text(t("oneclient.cluster.process_logs.not_running"))
+                .font_size(text_size(14.))
+                .color(colors::fg_secondary()),
+        )
+        .into_element()
 }

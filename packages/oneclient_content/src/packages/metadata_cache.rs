@@ -18,7 +18,6 @@ use oneclient_common::domain::{ContentType, GameLoader};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedPackageMeta {
     pub provider: ProviderId,
-    pub updated_at: Option<String>,
     pub project_id: String,
     pub name: String,
     pub summary: String,
@@ -46,7 +45,6 @@ pub async fn read_cached_package_meta(
                 row.project_id.clone(),
                 CachedPackageMeta {
                     provider,
-                    updated_at: row.updated_at,
                     project_id: row.project_id,
                     name: row.name,
                     summary: row.summary,
@@ -135,21 +133,25 @@ async fn cached_version_detail(
         return None;
     }
 
-    let dependencies =
-        artifact_dao::list_release_dependencies(&ctx.db, provider as i64, project_id, version_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|row| {
-                Some(VersionDependency {
-                    project_id: (!row.dependency_project_id.is_empty())
-                        .then_some(row.dependency_project_id),
-                    version_id: (!row.dependency_version_id.is_empty())
-                        .then_some(row.dependency_version_id),
-                    kind: DependencyKind::parse(&row.kind)?,
-                })
-            })
-            .collect();
+    let dependencies = artifact_dao::list_release_dependencies(
+        &ctx.db,
+        provider as i64,
+        project_id,
+        version_id,
+    )
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|row| {
+        Some(VersionDependency {
+            project_id: (!row.dependency_project_id.is_empty())
+                .then_some(row.dependency_project_id),
+            version_id: (!row.dependency_version_id.is_empty())
+                .then_some(row.dependency_version_id),
+            kind: DependencyKind::parse(&row.kind)?,
+        })
+    })
+    .collect();
 
     let game_versions: Vec<String> = serde_json::from_str(&release.mc_versions).unwrap_or_default();
     let loaders: Vec<GameLoader> = serde_json::from_str(&release.mc_loaders).unwrap_or_default();
@@ -185,20 +187,6 @@ async fn cached_version_detail(
     })
 }
 
-/// How long a project's cached name, summary and icon are trusted before the
-/// provider is asked again. A modder updating their project page would
-/// otherwise never show up here - the cache filled once and stayed (#1302)
-const META_REFRESH_TTL: chrono::Duration = chrono::Duration::days(7);
-
-const SQLITE_DATETIME: &str = "%Y-%m-%d %H:%M:%S";
-
-fn is_stale(updated_at: Option<&str>) -> bool {
-    match updated_at.and_then(|s| chrono::NaiveDateTime::parse_from_str(s, SQLITE_DATETIME).ok()) {
-        Some(updated) => updated < chrono::Utc::now().naive_utc() - META_REFRESH_TTL,
-        None => true,
-    }
-}
-
 #[tracing::instrument(level = "debug", skip(ctx, project_ids))]
 pub async fn fetch_package_meta(
     ctx: &ContentCtx,
@@ -217,7 +205,6 @@ pub async fn fetch_package_meta(
             row.project_id.clone(),
             CachedPackageMeta {
                 provider,
-                updated_at: row.updated_at,
                 project_id: row.project_id,
                 name: row.name,
                 summary: row.summary,
@@ -231,15 +218,9 @@ pub async fn fetch_package_meta(
         return Ok(out);
     }
 
-    // A row older than the TTL is as good as missing: the provider is the only
-    // source for an updated name, summary or icon, and a project whose author
-    // line never filled in is worth one more try too
     let missing: Vec<String> = project_ids
         .iter()
-        .filter(|id| {
-            out.get(*id)
-                .is_none_or(|m| m.author.is_empty() || is_stale(m.updated_at.as_deref()))
-        })
+        .filter(|id| out.get(*id).is_none_or(|m| m.author.is_empty()))
         .cloned()
         .collect();
     if missing.is_empty() {
@@ -248,31 +229,18 @@ pub async fn fetch_package_meta(
 
     tracing::debug!(
         count = missing.len(),
-        "fetching missing or stale package metadata from provider"
+        "fetching missing package metadata from provider"
     );
 
-    let details = match ctx
+    let details = ctx
         .providers
         .get(provider)?
         .get_projects(&missing, ctx)
-        .await
-    {
-        Ok(details) => details,
-        // The cached copy still renders; the refresh simply waits for next time
-        Err(err) => {
-            tracing::debug!(
-                count = missing.len(),
-                %err,
-                "package metadata refresh failed, serving the cached copy"
-            );
-            return Ok(out);
-        }
-    };
+        .await?;
 
     for detail in details {
         let meta = CachedPackageMeta {
             provider,
-            updated_at: Some(chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()),
             project_id: detail.id,
             name: detail.name,
             summary: detail.summary,
@@ -293,34 +261,4 @@ pub async fn fetch_package_meta(
     }
 
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{SQLITE_DATETIME, is_stale};
-    use chrono::{Duration, NaiveDateTime, Utc};
-
-    fn age_str(days_ago: i64) -> String {
-        (Utc::now().naive_utc() - Duration::days(days_ago))
-            .format(SQLITE_DATETIME)
-            .to_string()
-    }
-
-    #[test]
-    fn rows_older_than_the_ttl_ask_the_provider_again() {
-        assert!(!is_stale(Some(&age_str(0))));
-        assert!(!is_stale(Some(&age_str(6))));
-        assert!(is_stale(Some(&age_str(7))));
-        assert!(is_stale(Some(&age_str(400))));
-        assert!(
-            is_stale(None),
-            "a row without an age has no reason to be trusted"
-        );
-        assert!(
-            is_stale(Some("not a date")),
-            "an unparseable age says nothing about freshness"
-        );
-        // Sanity: the formatter agrees with what SQLite writes
-        assert!(NaiveDateTime::parse_from_str("2026-11-28 14:00:00", SQLITE_DATETIME).is_ok());
-    }
 }

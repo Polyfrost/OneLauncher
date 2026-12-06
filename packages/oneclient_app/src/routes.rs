@@ -1,10 +1,3 @@
-// The settings section nests a second layout group, so closing both stacks a
-// pair of `#[end_layout]` attributes that clippy flags as a duplicate, and the
-// router derive also generates a match arm call it can prove unreachable. The
-// allows sit at module level because the derive does not forward attributes
-// into its output.
-#![allow(unreachable_code, clippy::duplicated_attributes)]
-
 use freya::prelude::*;
 use freya::router::*;
 
@@ -21,7 +14,8 @@ use crate::view::{
         Clusters, Debug, Home, Stats, Wardrobe,
         browser::{Browser, BrowserPackage},
         cluster::{
-            ClusterDataPacks, ClusterLogs, ClusterMods, ClusterOverview, ClusterScreenshots,
+            ClusterDataPacks, ClusterLitematica, ClusterLogs, ClusterMods, ClusterOverview,
+            ClusterScreenshots,
             ClusterSettings, ClusterShaders, ClusterTextures, ClusterWorlds, ProcessLogs,
         },
         settings::{
@@ -94,6 +88,8 @@ pub enum Route {
                 ClusterWorlds { cluster_id: i64 },
                 #[route("/app/clusters/:cluster_id/datapacks")]
                 ClusterDataPacks { cluster_id: i64 },
+                #[route("/app/clusters/:cluster_id/litematica")]
+                ClusterLitematica { cluster_id: i64 },
                 #[route("/app/clusters/:cluster_id/settings")]
                 ClusterSettings { cluster_id: i64 },
             #[end_layout]
@@ -174,6 +170,7 @@ impl Route {
             Route::ClusterTextures { .. } => t("oneclient.routes.cluster_textures"),
             Route::ClusterWorlds { .. } => t("oneclient.routes.cluster_worlds"),
             Route::ClusterDataPacks { .. } => t("oneclient.routes.cluster_data_packs"),
+            Route::ClusterLitematica { .. } => t("oneclient.routes.cluster_litematica"),
             Route::ClusterSettings { .. } => t("oneclient.routes.cluster_settings"),
             Route::Browser { .. } => t("oneclient.routes.browser"),
             Route::BrowserPackage { .. } => t("oneclient.routes.browser_package"),
@@ -201,3 +198,13 @@ impl Route {
 pub fn router() -> impl IntoElement {
     Router::<Route>::new(|| RouterConfig::default().with_initial_path(Route::Startup {}))
 }
+
+/// `RouterContext::current` and pushing a `Route` both read a component context, which global
+/// tasks don't have, so this only passes route strings
+pub fn push_from_global_task(router: &freya::router::RouterContext, route: &Route) {
+    let target = route.to_string();
+    if router.full_route_string() != target {
+        let _ = router.push(freya::router::NavigationTarget::<String>::Internal(target));
+    }
+}
+

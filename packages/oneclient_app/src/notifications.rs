@@ -434,7 +434,6 @@ struct GroupedTasks {
     reserved_count: HashMap<TaskCategory, u64>,
     reserved_units: HashMap<TaskCategory, u64>,
     meter: TransferMeter,
-    last_done: Option<String>,
 }
 
 impl GroupedTasks {
@@ -490,29 +489,12 @@ impl GroupedTasks {
 
         if !downloads.is_empty() {
             let minecraft = downloads.iter().any(|child| child.category.is_minecraft());
-            let active: Vec<&ChildRec> = downloads
+            let phase = downloads
                 .iter()
-                .copied()
                 .filter(|child| child.category.is_minecraft() == minecraft)
-                .collect();
-            let phase = active
-                .iter()
                 .map(|child| child.phase)
                 .find(|phase| *phase != "Downloading")
                 .unwrap_or("Downloading");
-            if phase == TaskPhase::Downloading.label()
-                && let Some(lead) = active.iter().max_by_key(|child| child.total)
-            {
-                let more = active.len() - 1;
-                return Some(if more == 0 {
-                    tf("oneclient.notifications.downloading", &[&lead.label])
-                } else {
-                    tf(
-                        "oneclient.notifications.downloading_more",
-                        &[&lead.label, &more],
-                    )
-                });
-            }
             return Some(if minecraft {
                 tf("oneclient.notifications.phase.minecraft", &[&phase])
             } else {
@@ -525,9 +507,7 @@ impl GroupedTasks {
         if self.children.values().any(|c| c.phase == exporting) {
             return Some(t("oneclient.notifications.exporting_instance").to_string());
         }
-        self.last_done
-            .as_ref()
-            .map(|label| tf("oneclient.notifications.downloaded", &[label]))
+        None
     }
 }
 
@@ -1211,7 +1191,6 @@ impl NotificationState {
                 {
                     *group.done_units.entry(task.category).or_default() += task.total;
                     *group.done_count.entry(task.category).or_default() += 1;
-                    group.last_done = Some(task.label);
                 }
                 self.refresh_grouped_entry(inbox, session_id);
             }
@@ -1349,60 +1328,6 @@ fn progress_body(label: &str, current: u64, total: u64) -> String {
 
     let percent = ((current as f64 / total as f64) * 100.0).round() as u64;
     format!("{label} - {percent}%")
-}
-
-#[cfg(test)]
-mod grouped_download_name_tests {
-    use super::*;
-
-    fn child(label: &str, total: u64) -> ChildRec {
-        ChildRec {
-            category: TaskCategory::Packages,
-            label: label.into(),
-            phase: TaskPhase::Downloading.label(),
-            current: 0,
-            total,
-        }
-    }
-
-    #[test]
-    fn the_body_names_what_is_being_downloaded() {
-        let mut group = GroupedTasks {
-            children: HashMap::from([(Uuid::new_v4(), child("Sodium 0.5.8", 100))]),
-            ..Default::default()
-        };
-        assert_eq!(
-            group.active_body().as_deref(),
-            Some("Downloading Sodium 0.5.8")
-        );
-
-        group.children.insert(Uuid::new_v4(), child("Lithium", 40));
-        assert_eq!(
-            group.active_body().as_deref(),
-            Some("Downloading Sodium 0.5.8 and 1 more")
-        );
-    }
-
-    #[test]
-    fn the_body_says_what_finished_once_the_downloads_drain() {
-        let group = GroupedTasks {
-            last_done: Some("Sodium 0.5.8".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            group.active_body().as_deref(),
-            Some("Downloaded Sodium 0.5.8")
-        );
-
-        let group = GroupedTasks {
-            children: HashMap::from([(Uuid::new_v4(), child("Lithium", 40))]),
-            ..Default::default()
-        };
-        assert_eq!(
-            group.active_body().as_deref(),
-            Some("Downloading Lithium")
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1724,12 +1649,12 @@ mod grouped_body_tests {
 
     fn group(phases: &[&'static str]) -> GroupedTasks {
         let mut group = GroupedTasks::default();
-        for (index, phase) in phases.iter().enumerate() {
+        for phase in phases {
             group.children.insert(
                 Uuid::new_v4(),
                 ChildRec {
                     category: TaskCategory::Packages,
-                    label: format!("item {index}"),
+                    label: format!("{phase} stage"),
                     phase,
                     current: 0,
                     total: 1,
@@ -1748,7 +1673,7 @@ mod grouped_body_tests {
         );
         assert_eq!(
             group(&[exporting, "Downloading"]).active_body().as_deref(),
-            Some("Downloading item 1")
+            Some("Downloading Packages")
         );
         assert_eq!(group(&[]).active_body(), None);
     }
@@ -1758,11 +1683,11 @@ mod grouped_body_tests {
         let importing = TaskPhase::Importing.label();
         assert_eq!(
             group(&[importing]).active_body().as_deref(),
-            Some("item 0")
+            Some("Importing stage")
         );
         assert_eq!(
             group(&[importing, "Downloading"]).active_body().as_deref(),
-            Some("Downloading item 1")
+            Some("Downloading Packages")
         );
     }
 }

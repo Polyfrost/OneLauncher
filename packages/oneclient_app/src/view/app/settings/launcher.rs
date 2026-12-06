@@ -64,6 +64,11 @@ impl Component for SettingsLauncher {
             move || v
         });
 
+        let auto_update = use_state({
+            let v = settings.auto_update;
+            move || v
+        });
+
         let mut first = use_state(|| true);
         use_side_effect(move || {
             let discord = *discord_rpc.read();
@@ -73,6 +78,7 @@ impl Component for SettingsLauncher {
             let tray = *show_tray_icon.read();
             let behaviour = *launch_behaviour.read();
             let game_log = *open_game_log.read();
+            let auto_update = *auto_update.read();
             if *first.peek() {
                 first.set(false);
                 return;
@@ -85,6 +91,7 @@ impl Component for SettingsLauncher {
                 next.show_tray_icon = tray;
                 next.launch_behaviour = behaviour;
                 next.open_game_log_on_launch = game_log;
+                next.auto_update = auto_update;
             });
         });
 
@@ -111,6 +118,12 @@ impl Component for SettingsLauncher {
                 t("oneclient.settings.launcher.discord_rpc.title"),
                 t("oneclient.settings.launcher.discord_rpc.description"),
                 resettable(toggle(discord_rpc), discord_rpc, defaults.discord_enabled),
+            ))
+            .child(settings_row(
+                IconType::RefreshCw01,
+                t("oneclient.settings.launcher.auto_update.title"),
+                t("oneclient.settings.launcher.auto_update.description"),
+                resettable(toggle(auto_update), auto_update, defaults.auto_update),
             ))
             .child(settings_row(
                 IconType::AlertTriangle,

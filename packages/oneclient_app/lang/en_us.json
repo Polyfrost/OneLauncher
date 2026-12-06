@@ -2360,6 +2360,8 @@
   "oneclient.settings.launcher.close_behaviour.description": "What closing the window does. In the background OneClient Abasing Edition keeps running, open it again from the tray icon or by launching it.",
   "oneclient.settings.launcher.close_behaviour.exit": "Exit",
   "oneclient.settings.launcher.close_behaviour.title": "When Closed",
+  "oneclient.settings.launcher.auto_update.description": "Install launcher updates as soon as they are found. With it off, the launcher asks before each update.",
+  "oneclient.settings.launcher.auto_update.title": "Update Automatically",
   "oneclient.settings.launcher.crash_reporting.description": "Send anonymous crash and error reports to help fix bugs. Applies on restart.",
   "oneclient.settings.launcher.crash_reporting.title": "Crash Reporting",
   "oneclient.settings.launcher.data_folder.change": "Change…",

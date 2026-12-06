@@ -619,9 +619,9 @@ pub fn mixin_culprit(line: &str) -> Option<String> {
         .iter()
         .filter_map(|label| line.find(label).map(|at| at + label.len()))
         .min()
-        .map(|at| &line[at..])?;
+        .map(|at| line[at..].trim_start_matches('['))?;
     let token = after
-        .split(|c: char| c.is_whitespace() || matches!(c, ']' | ')' | ',' | ';' | ':'))
+        .split(|c: char| c.is_whitespace() || matches!(c, ']' | ')' | ',' | ';' | ':' | '!'))
         .next()?;
     let token = token.split("->").next()?.trim_end_matches('.');
 
@@ -1311,6 +1311,26 @@ mod tests {
         ] {
             assert_eq!(mixin_culprit(&line), Some("totem-party".to_string()), "{line}");
         }
+    }
+
+    #[test]
+    fn a_failed_mixin_names_a_bracketed_mod() {
+        assert_eq!(
+            mixin_culprit(
+                "Caused by: org.spongepowered.asm.mixin.throwables.MixinApplyError: Mixin [foo.mixins.json:BarMixin] from phase [DEFAULT] in config [foo.mixins.json] from mod [foo] FAILED during APPLY"
+            ),
+            Some("foo".to_string())
+        );
+    }
+
+    #[test]
+    fn a_failed_mixin_names_a_mod_followed_by_punctuation() {
+        assert_eq!(
+            mixin_culprit(
+                "Caused by: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException: Invalid descriptor on foo.mixins.json:BarMixin from mod foo! Expected (Lnet/minecraft/class_310;)V but found ()V"
+            ),
+            Some("foo".to_string())
+        );
     }
 
     #[test]

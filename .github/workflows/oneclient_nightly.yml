@@ -531,7 +531,8 @@ jobs:
             echo "<details><summary>Full commit messages</summary>"
             echo
             { git log --reverse --format='%h %s%n%n%b%n---' "$RANGE" \
-              | grep -v -E '^[0-9a-f]{7,} chore: release ' || true; }
+              | grep -v -E '^[0-9a-f]{7,} chore: release ' \
+              | awk '{ total += length($0) + 1; if (total > 60000) { print "*[... older commit messages truncated to fit the release body limit ...]*"; exit } print }' || true; }
             echo
             echo "</details>"
             echo
@@ -579,9 +580,15 @@ jobs:
               --notes-file notes.md \
               dist/*; then
             # A repaired run may find the release already exists - refresh its
-            # assets in place instead of failing.
-            echo "Release $TAG already exists - replacing its assets."
-            gh release upload "$TAG" --clobber dist/* --repo "$GITHUB_REPOSITORY"
+            # assets in place instead of failing. A missing release means the
+            # create failed for a real reason - do not swallow that.
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              echo "Release $TAG already exists - replacing its assets."
+              gh release upload "$TAG" --clobber dist/* --repo "$GITHUB_REPOSITORY"
+            else
+              echo "::error::gh release create failed and $TAG does not exist remotely"
+              exit 1
+            fi
           fi
           echo "--- published:"
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \

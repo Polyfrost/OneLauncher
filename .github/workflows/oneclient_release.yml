@@ -236,6 +236,19 @@ jobs:
           path: target/${{ matrix.target }}/release/oneclient_app
           overwrite: true
 
+      # cargo-packager writes AppRun as 0764 and copies it into the AppDir; appimagetool
+      # now rejects AppRun that is not 0755. cargo-packager skips files already present,
+      # so pre-seed it with the right mode.
+      - name: (Linux) Pre-seed AppRun with executable mode
+        if: matrix.os_key == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$dir/AppRun-x86_64"
+
       - name: Package
         shell: bash
         if: matrix.os_key == 'linux'

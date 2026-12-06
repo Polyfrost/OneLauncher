@@ -13,7 +13,7 @@ mod unlink_legacy;
 pub use java_override::apply_bundle_java_override;
 pub use loader_update::{
     apply_loader_update, auto_update_loader, available_loader_update, loader_update_policy,
-    set_loader_update_policy,
+    set_loader_update_policy, set_loader_version,
 };
 pub use migrate::apply_remote_migrations;
 pub use modpack::{

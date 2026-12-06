@@ -1328,8 +1328,8 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
         .collect();
 
     let arrived = import_added(&state.services, &cluster, &dir, &added, true).await;
-    let dropped = drop_disabled_copies(&state.services, &cluster, &dir, &arrived).await;
-    !arrived.is_empty() || dropped
+    let forgotten = forget_replaced_builds(&state.services, &cluster, &arrived).await;
+    !arrived.is_empty() || !forgotten.is_empty()
 }
 
 async fn launch_uses_cluster_mods(state: &LauncherState, cluster: &Cluster) -> bool {
@@ -1374,18 +1374,42 @@ async fn import_added(
     arrived
 }
 
-async fn drop_disabled_copies(
+async fn mark_removed_by_hand(
     services: &LauncherServices,
     cluster: &Cluster,
-    dir: &Path,
-    arrived: &[String],
-) -> bool {
-    if arrived.is_empty() {
-        return false;
+    name: &str,
+    hash: &str,
+) {
+    if let Err(err) = artifact_dao::mark_removed_by_hand(&services.db, cluster.id, hash).await {
+        tracing::warn!(file = %name, error = %err, "failed to record a mod as removed by hand");
     }
-    let ctx = services.content();
-    let Some(linked) = linked_mods(cluster, &ctx).await else {
-        return false;
+}
+
+async fn forget_replaced_builds(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    arrived: &[String],
+) -> Vec<String> {
+    if arrived.is_empty() {
+        return Vec::new();
+    }
+    let flagged: Vec<String> = match artifact_dao::list_removed_by_hand(&services.db, cluster.id)
+        .await
+    {
+        Ok(flagged) => flagged
+            .into_iter()
+            .filter(|hash| !arrived.contains(hash))
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot list mods removed by hand; keeping their cards");
+            return Vec::new();
+        }
+    };
+    if flagged.is_empty() {
+        return Vec::new();
+    }
+    let Some(linked) = linked_mods(cluster, &services.content()).await else {
+        return Vec::new();
     };
 
     let mut ids = HashSet::new();
@@ -1394,51 +1418,41 @@ async fn drop_disabled_copies(
             ids.insert(id.id);
         }
     }
-    if ids.is_empty() {
-        return false;
-    }
 
-    let mut changed = false;
-    for link in linked
-        .iter()
-        .filter(|link| !link.enabled && link.project_id.is_none() && !arrived.contains(&link.hash))
-    {
-        let parked = dir.join(format!("{}.disabled", link.cluster_file_name));
-        if polyio::symlink_metadata(&parked).await.is_ok() {
+    let mut forgotten = Vec::new();
+    for hash in flagged {
+        let Some(link) = linked.iter().find(|link| link.hash == hash) else {
+            continue;
+        };
+        if link.project_id.is_some() {
             continue;
         }
-        if !matches!(
-            bundle_dao::get_bundle_tracked(&services.db, cluster.id, &link.hash).await,
-            Ok(None)
-        ) {
-            continue;
-        }
-        let Some(id) = jar_mod_id(services, &link.hash).await else {
+        let Some(id) = jar_mod_id(services, &hash).await else {
             continue;
         };
         if !ids.contains(&id.id) {
             continue;
         }
 
-        match PackageStore::forget_disabled(cluster.id, &link.hash, &ctx).await {
+        match artifact_dao::forget_removed_by_hand(&services.db, cluster.id, &hash).await {
             Ok(true) => {
                 tracing::info!(
                     file = %link.cluster_file_name,
                     mod_id = %id.id,
-                    "dropping a switched-off copy a newer build replaced"
+                    "a build removed by hand was replaced by a new one; dropping its card"
                 );
-                changed = true;
+                forgotten.push(hash);
             }
             Ok(false) => {}
             Err(err) => tracing::warn!(
                 file = %link.cluster_file_name,
                 error = %err,
-                "failed to drop a replaced switched-off copy"
+                "failed to drop the card of a replaced build"
             ),
         }
     }
 
-    changed
+    forgotten
 }
 
 fn merge_live_writes(
@@ -1486,7 +1500,6 @@ async fn sync_mods_folder(
     let mut changed = false;
     let mut added = Vec::new();
     let mut replaced: Vec<(String, String, String)> = Vec::new();
-    let mut restored = Vec::new();
 
     for (name, hash) in &on_disk {
         let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
@@ -1530,10 +1543,7 @@ async fn sync_mods_folder(
                 )
                 .await
                 {
-                    Ok(_) => {
-                        changed = true;
-                        restored.push(hash.clone());
-                    }
+                    Ok(_) => changed = true,
                     Err(err) => {
                         tracing::warn!(file = %name, error = %err, "failed to switch a restored mod on")
                     }
@@ -1545,9 +1555,8 @@ async fn sync_mods_folder(
         added.push(name.as_str());
     }
 
-    let mut arrived = import_added(services, cluster, &dir, &added, false).await;
+    let arrived = import_added(services, cluster, &dir, &added, false).await;
     changed |= !arrived.is_empty();
-    arrived.extend(restored);
 
     let Some(linked) = linked_mods(cluster, &ctx).await else {
         return changed;
@@ -1562,7 +1571,10 @@ async fn sync_mods_folder(
         let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
         forget_manifest_entry(&cluster_dir, &relative).await;
         match PackageStore::set_artifact_enabled_to(cluster.id, old_hash, false, &ctx).await {
-            Ok(_) => changed = true,
+            Ok(_) => {
+                changed = true;
+                mark_removed_by_hand(services, cluster, name, old_hash).await;
+            }
             Err(err) => {
                 tracing::warn!(file = %name, error = %err, "failed to switch the replaced mod off")
             }
@@ -1589,7 +1601,13 @@ async fn sync_mods_folder(
     )
     .await;
     changed |= !disabled.is_empty();
-    changed |= drop_disabled_copies(services, cluster, &dir, &arrived).await;
+    for (name, hash) in &removed {
+        if disabled.contains(name) {
+            mark_removed_by_hand(services, cluster, name, hash).await;
+        }
+    }
+    let forgotten = forget_replaced_builds(services, cluster, &arrived).await;
+    changed |= !forgotten.is_empty();
     let parked: Vec<ManifestEntry> = renamed
         .into_iter()
         .filter(|(name, _)| disabled.contains(name))
@@ -1601,8 +1619,8 @@ async fn sync_mods_folder(
         .collect();
     let gone: Vec<String> = removed
         .into_iter()
+        .filter(|(name, hash)| disabled.contains(name) && !forgotten.contains(hash))
         .map(|(name, _)| name)
-        .filter(|name| disabled.contains(name))
         .collect();
     if !gone.is_empty() {
         let (title, body) = removal_notice(&gone, cluster.shares_content(ContentType::Mod));

@@ -243,6 +243,24 @@ impl PackageStore {
         Ok(())
     }
 
+    #[tracing::instrument(level = "debug", skip(ctx))]
+    pub async fn forget_disabled(cluster_id: i64, hash: &str, ctx: &ContentCtx) -> ContentResult<bool> {
+        let Some(link) = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, hash).await? else {
+            return Ok(false);
+        };
+        if link.enabled != 0 {
+            return Ok(false);
+        }
+
+        artifact_dao::unlink_cluster_artifact(&ctx.db, cluster_id, hash).await?;
+
+        if let Err(err) = gc::evict_if_unused(hash, ctx).await {
+            tracing::warn!(hash, error = %err, "failed to evict the forgotten artifact");
+        }
+
+        Ok(true)
+    }
+
     #[tracing::instrument(level = "debug", skip(artifact, cluster, ctx))]
     pub async fn link_artifact(
         artifact: &ArtifactRow,

@@ -1327,7 +1327,9 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
         .map(|(name, _)| name.as_str())
         .collect();
 
-    import_added(&state.services, &cluster, &dir, &added, true).await
+    let arrived = import_added(&state.services, &cluster, &dir, &added, true).await;
+    let dropped = drop_disabled_copies(&state.services, &cluster, &dir, &arrived).await;
+    !arrived.is_empty() || dropped
 }
 
 async fn launch_uses_cluster_mods(state: &LauncherState, cluster: &Cluster) -> bool {
@@ -1350,10 +1352,10 @@ async fn import_added(
     dir: &Path,
     added: &[&str],
     discard_stale: bool,
-) -> bool {
-    let mut changed = false;
+) -> Vec<String> {
+    let mut arrived = Vec::new();
     for name in added {
-        let Some(Ok(_)) = adopt_file(
+        let Some(Ok(row)) = adopt_file(
             services,
             cluster,
             &dir.join(name),
@@ -1366,7 +1368,74 @@ async fn import_added(
             continue;
         };
         tracing::info!(file = %name, "registered a mod added by hand");
-        changed = true;
+        arrived.push(row.hash);
+    }
+
+    arrived
+}
+
+async fn drop_disabled_copies(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    dir: &Path,
+    arrived: &[String],
+) -> bool {
+    if arrived.is_empty() {
+        return false;
+    }
+    let ctx = services.content();
+    let Some(linked) = linked_mods(cluster, &ctx).await else {
+        return false;
+    };
+
+    let mut ids = HashSet::new();
+    for hash in arrived {
+        if let Some(id) = jar_mod_id(services, hash).await {
+            ids.insert(id.id);
+        }
+    }
+    if ids.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for link in linked
+        .iter()
+        .filter(|link| !link.enabled && link.project_id.is_none() && !arrived.contains(&link.hash))
+    {
+        let parked = dir.join(format!("{}.disabled", link.cluster_file_name));
+        if polyio::symlink_metadata(&parked).await.is_ok() {
+            continue;
+        }
+        if !matches!(
+            bundle_dao::get_bundle_tracked(&services.db, cluster.id, &link.hash).await,
+            Ok(None)
+        ) {
+            continue;
+        }
+        let Some(id) = jar_mod_id(services, &link.hash).await else {
+            continue;
+        };
+        if !ids.contains(&id.id) {
+            continue;
+        }
+
+        match PackageStore::forget_disabled(cluster.id, &link.hash, &ctx).await {
+            Ok(true) => {
+                tracing::info!(
+                    file = %link.cluster_file_name,
+                    mod_id = %id.id,
+                    "dropping a switched-off copy a newer build replaced"
+                );
+                changed = true;
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!(
+                file = %link.cluster_file_name,
+                error = %err,
+                "failed to drop a replaced switched-off copy"
+            ),
+        }
     }
 
     changed
@@ -1417,6 +1486,7 @@ async fn sync_mods_folder(
     let mut changed = false;
     let mut added = Vec::new();
     let mut replaced: Vec<(String, String, String)> = Vec::new();
+    let mut restored = Vec::new();
 
     for (name, hash) in &on_disk {
         let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
@@ -1460,7 +1530,10 @@ async fn sync_mods_folder(
                 )
                 .await
                 {
-                    Ok(_) => changed = true,
+                    Ok(_) => {
+                        changed = true;
+                        restored.push(hash.clone());
+                    }
                     Err(err) => {
                         tracing::warn!(file = %name, error = %err, "failed to switch a restored mod on")
                     }
@@ -1472,7 +1545,9 @@ async fn sync_mods_folder(
         added.push(name.as_str());
     }
 
-    changed |= import_added(services, cluster, &dir, &added, false).await;
+    let mut arrived = import_added(services, cluster, &dir, &added, false).await;
+    changed |= !arrived.is_empty();
+    arrived.extend(restored);
 
     let Some(linked) = linked_mods(cluster, &ctx).await else {
         return changed;
@@ -1514,6 +1589,7 @@ async fn sync_mods_folder(
     )
     .await;
     changed |= !disabled.is_empty();
+    changed |= drop_disabled_copies(services, cluster, &dir, &arrived).await;
     let parked: Vec<ManifestEntry> = renamed
         .into_iter()
         .filter(|(name, _)| disabled.contains(name))

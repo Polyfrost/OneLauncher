@@ -303,6 +303,94 @@ async fn versioned_jar(path: &std::path::Path, id: &str, version: &str) {
 }
 
 #[tokio::test]
+async fn swapping_builds_by_hand_keeps_one_card_per_mod() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Swap", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+
+    let cluster_dir = cluster.dir().unwrap();
+    let mods = cluster_dir.join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    manifest::save(
+        &cluster_dir,
+        manifest::MODS_MANIFEST_NAME,
+        &MaterializedManifest::new(cluster.id, Vec::new()),
+    )
+    .await;
+
+    let ctx = state.services.content();
+    let links = || async {
+        let mut links: Vec<(String, bool)> = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|link| (link.cluster_file_name, link.enabled))
+            .collect();
+        links.sort();
+        links
+    };
+
+    versioned_jar(&mods.join("other.jar"), "other", "1.0.0").await;
+    versioned_jar(&mods.join("polydium-fse.jar"), "polydium", "1.4.30-fse").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+
+    std::fs::remove_file(mods.join("other.jar")).unwrap();
+    std::fs::remove_file(mods.join("polydium-fse.jar")).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        links().await,
+        vec![
+            ("other.jar".to_owned(), false),
+            ("polydium-fse.jar".to_owned(), false)
+        ],
+        "a jar removed by hand stays as a switched-off card"
+    );
+
+    versioned_jar(&mods.join("polydium-fse2.jar"), "polydium", "1.4.30-fse2").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        links().await,
+        vec![
+            ("other.jar".to_owned(), false),
+            ("polydium-fse2.jar".to_owned(), true)
+        ],
+        "a new build of the same mod drops the switched-off old build only"
+    );
+
+    std::fs::remove_file(mods.join("polydium-fse2.jar")).unwrap();
+    versioned_jar(&mods.join("polydium-fse3.jar"), "polydium", "1.4.30-fse3").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        links().await,
+        vec![
+            ("other.jar".to_owned(), false),
+            ("polydium-fse3.jar".to_owned(), true)
+        ],
+        "a build swapped in one pass replaces the one it pushed out"
+    );
+
+    versioned_jar(&mods.join("polydium-fse3.jar"), "polydium", "1.4.30-fse4").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        links().await,
+        vec![
+            ("other.jar".to_owned(), false),
+            ("polydium-fse3.jar".to_owned(), true)
+        ],
+        "a build overwritten under the same name leaves one card"
+    );
+    assert!(mods.join("polydium-fse3.jar").exists());
+}
+
+#[tokio::test]
 async fn only_mods_that_could_be_switched_on_alone_are_parked() {
     let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();

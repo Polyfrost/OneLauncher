@@ -533,6 +533,27 @@ async fn start(
 
     drop(launch_slot);
 
+    let sandboxed = profile.sandbox_games();
+    let sandbox_env = if sandboxed {
+        match crate::game::sandbox::check_available().await {
+            Ok(env) => Some(env),
+            Err(message) => return Err(GameError::Spawn(message).into()),
+        }
+    } else {
+        None
+    };
+    if sandboxed
+        && profile
+            .hook_wrapper
+            .as_deref()
+            .is_some_and(|w| !w.trim().is_empty())
+    {
+        tracing::warn!(
+            cluster_id,
+            "the wrapper command is not applied to sandboxed games"
+        );
+    }
+
     if let Some(reason) = run_hook(profile.hook_pre.as_deref(), &cwd).await {
         events
             .notify("Pre-launch command failed")
@@ -565,6 +586,12 @@ async fn start(
             .env("POLYPLUS_TOKEN", token)
             .env("POLYPLUS_TOKEN_PROFILE", account.id.to_string());
     }
+
+    let (sandbox_jvm_args, sandbox_main_class, sandbox_mc_args) = if sandboxed {
+        (jvm_args.clone(), main_class.to_owned(), mc_args.clone())
+    } else {
+        (Vec::new(), String::new(), Vec::new())
+    };
 
     command
         .args(jvm_args)
@@ -629,7 +656,11 @@ async fn start(
         Err(err) => Err(err),
     };
 
+    let mut sandbox_logs: (Option<std::fs::File>, Option<std::fs::File>) = (None, None);
     match handles {
+        Ok((out, err)) if sandboxed => {
+            sandbox_logs = (Some(out), Some(err));
+        }
         Ok((out, err)) => {
             command.stdout(Stdio::from(out)).stderr(Stdio::from(err));
         }
@@ -641,10 +672,37 @@ async fn start(
     command.stdin(Stdio::null());
     detach(&mut command);
 
-    let mut child = command.spawn().map_err(|err| match &wrapper {
-        Some(program) => GameError::wrapper_spawn(program, &err),
-        None => GameError::Spawn(err.to_string()),
-    })?;
+    let mut child = if sandboxed {
+        let env = sandbox_env.as_ref().expect("checked before launch");
+        let (Some(log_out), Some(log_err)) = (sandbox_logs.0.take(), sandbox_logs.1.take()) else {
+            return Err(GameError::Spawn(
+                "the game log could not be opened, which a sandboxed game needs".to_owned(),
+            )
+            .into());
+        };
+        let request = crate::game::sandbox::SandboxRequest {
+            java_exe: &java_exe,
+            jvm_args: sandbox_jvm_args,
+            main_class: sandbox_main_class,
+            game_args: sandbox_mc_args,
+            env: crate::game::sandbox::parse_env(profile.launch_env.as_deref()),
+            instance_dir: &cwd,
+            natives: &natives,
+            assets: &assets,
+            extra_read_write: crate::game::sandbox::parse_extra_paths(profile.sandbox_paths()),
+            account: account.id,
+            access_token: &account.access_token,
+        };
+        let game = crate::game::sandbox::spawn(env, request, log_out, log_err)
+            .await
+            .map_err(|err| GameError::Spawn(format!("{err:#}")))?;
+        GameProc::Sandboxed(Box::new(game.child))
+    } else {
+        GameProc::Native(command.spawn().map_err(|err| match &wrapper {
+            Some(program) => GameError::wrapper_spawn(program, &err),
+            None => GameError::Spawn(err.to_string()),
+        })?)
+    };
     let pid = child.id();
 
     stage(LaunchStage::Running);
@@ -669,7 +727,9 @@ async fn start(
 
     // Pinned to the session row so that if the launcher exits first the next
     // start can tell whether the game is still playing
-    if let (Some(recorder), Some(pid)) = (recorder.as_ref(), pid) {
+    // A sandboxed game dies with the launcher, so its pid is never recorded and
+    // the next start settles the session instead of re-adopting it
+    if let (Some(recorder), Some(pid), false) = (recorder.as_ref(), pid, sandboxed) {
         recorder
             .record_process(pid, crate::game::process_start_time(pid))
             .await;
@@ -697,7 +757,7 @@ async fn start(
         let cluster = cluster;
         let (status, stopped) = tokio::select! {
             status = child.wait() => (status, false),
-            _ = kill_rx => (stop_child(&mut child).await, true),
+            _ = kill_rx => (child.stop().await, true),
         };
 
         tail.stop().await;
@@ -705,9 +765,9 @@ async fn start(
         let outcome = match status {
             Ok(_) if stopped => Exit::Killed,
             Ok(status) => Exit::Observed {
-                code: status.code().map(i64::from),
-                success: status.success() || killed(&status),
-                display: status.to_string(),
+                code: status.code.map(i64::from),
+                success: status.success || status.killed,
+                display: status.display,
             },
             Err(err) => Exit::Failed(err.to_string()),
         };
@@ -799,6 +859,74 @@ const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 /// `start_kill` is SIGKILL, so the game gets no chance to save. A terminate
 /// runs its shutdown hooks, and the kill is only the fallback for a game that
 /// will not go.
+/// The running game: a plain child process, or one inside the sandbox
+enum GameProc {
+    Native(tokio::process::Child),
+    Sandboxed(Box<modrinth_sandbox::SandboxChild>),
+}
+
+struct ProcExit {
+    code: Option<i32>,
+    success: bool,
+    killed: bool,
+    display: String,
+}
+
+impl GameProc {
+    fn id(&self) -> Option<u32> {
+        match self {
+            Self::Native(child) => child.id(),
+            Self::Sandboxed(child) => child.id(),
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<ProcExit> {
+        match self {
+            Self::Native(child) => child.wait().await.map(|status| ProcExit {
+                code: status.code(),
+                success: status.success(),
+                killed: killed(&status),
+                display: status.to_string(),
+            }),
+            Self::Sandboxed(child) => child
+                .wait()
+                .await
+                .map(|status| ProcExit {
+                    code: status.code(),
+                    success: status.success(),
+                    killed: status.code() == Some(143),
+                    display: status.to_string(),
+                })
+                .map_err(|err| std::io::Error::other(format!("{err:#}"))),
+        }
+    }
+
+    async fn stop(&mut self) -> std::io::Result<ProcExit> {
+        match self {
+            Self::Native(child) => stop_child(child).await.map(|status| ProcExit {
+                code: status.code(),
+                success: status.success(),
+                killed: killed(&status),
+                display: status.to_string(),
+            }),
+            Self::Sandboxed(child) => {
+                // The sandbox owns the whole process tree, so ask it to end
+                // rather than signalling a pid that may be the helper
+                child
+                    .kill()
+                    .await
+                    .map_err(|err| std::io::Error::other(format!("{err:#}")))?;
+                Ok(ProcExit {
+                    code: None,
+                    success: true,
+                    killed: true,
+                    display: "stopped".to_owned(),
+                })
+            }
+        }
+    }
+}
+
 async fn stop_child(
     child: &mut tokio::process::Child,
 ) -> std::io::Result<std::process::ExitStatus> {

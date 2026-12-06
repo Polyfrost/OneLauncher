@@ -2725,15 +2725,22 @@ impl Actions {
     pub fn switch_package_version(
         &self,
         update: oneclient_core::BrowserPackageUpdate,
+        bundle_name: String,
         bundle_version_id: Option<String>,
     ) {
-        self.change_package_version(update, Some(bundle_version_id));
+        if cluster_writing(update.cluster_id) {
+            self.notify(t("oneclient.actions.update_check.installing.title"))
+                .body(t("oneclient.actions.update_check.installing.body"))
+                .send();
+            return;
+        }
+        self.change_package_version(update, Some((bundle_name, bundle_version_id)));
     }
 
     fn change_package_version(
         &self,
         update: oneclient_core::BrowserPackageUpdate,
-        picked: Option<Option<String>>,
+        picked: Option<(String, Option<String>)>,
     ) {
         if self.refuse_during_update_check(update.cluster_id) {
             return;
@@ -2770,10 +2777,11 @@ impl Actions {
                             )
                             .await
                         }
-                        Some(bundle_version_id) => {
+                        Some((bundle_name, bundle_version_id)) => {
                             switch_version(
                                 &state,
                                 &update,
+                                &bundle_name,
                                 bundle_version_id.as_deref(),
                                 &child,
                                 &content,
@@ -2939,6 +2947,7 @@ static CLUSTER_WRITES: Mutex<BTreeMap<ClusterId, usize>> = Mutex::new(BTreeMap::
 async fn switch_version(
     state: &oneclient_core::LauncherState,
     update: &oneclient_core::BrowserPackageUpdate,
+    bundle_name: &str,
     bundle_version_id: Option<&str>,
     child: &oneclient_events::GroupedProgressChild,
     content: &oneclient_content::ContentCtx,
@@ -2947,10 +2956,18 @@ async fn switch_version(
         update.cluster_id,
         &update.hash,
         &update.project_id,
+        Some(bundle_name),
         content,
     )
     .await?
     else {
+        oneclient_core::unflagged_version(
+            update.provider,
+            &update.project_id,
+            &update.latest_version_id,
+            content,
+        )
+        .await?;
         return oneclient_core::apply_browser_package_update(update, Some(child), content).await;
     };
 
@@ -2971,6 +2988,7 @@ async fn switch_version(
         update.provider,
         &update.project_id,
         &update.latest_version_id,
+        Some(bundle_name),
         Some(child),
         content,
     )

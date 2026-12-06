@@ -21,6 +21,7 @@ pub struct PackageVersionPicker {
     pub name: String,
     pub version_id: String,
     pub version_label: String,
+    pub bundle_name: String,
     pub bundle_version_id: Option<String>,
 }
 
@@ -60,26 +61,38 @@ impl Component for PackageVersionPicker {
             .filter(|version| !version.blocked)
             .collect();
 
-        let options: Vec<String> = if !versions.is_empty() {
-            versions
-                .iter()
-                .map(|version| {
-                    let label = version_label(version);
-                    if version.version_id == self.version_id {
-                        tf(
-                            "oneclient.components.package_version_picker.installed",
-                            &[&label],
-                        )
-                    } else if self.bundle_version_id.as_deref() == Some(&version.version_id) {
-                        tf(
-                            "oneclient.components.package_version_picker.bundled",
-                            &[&label],
-                        )
-                    } else {
-                        label
-                    }
-                })
-                .collect()
+        let mut choices: Vec<(String, String)> = versions
+            .iter()
+            .map(|version| {
+                let label = version_label(version);
+                let label = if version.version_id == self.version_id {
+                    tf(
+                        "oneclient.components.package_version_picker.installed",
+                        &[&label],
+                    )
+                } else if self.bundle_version_id.as_deref() == Some(&version.version_id) {
+                    tf(
+                        "oneclient.components.package_version_picker.bundled",
+                        &[&label],
+                    )
+                } else {
+                    label
+                };
+                (version.version_id.clone(), label)
+            })
+            .collect();
+        if let Some(bundled) = self.bundle_version_id.as_ref().filter(|id| {
+            (settled_or_loading(&query).is_some() || query_error(&query).is_some())
+                && !choices.iter().any(|(v, _)| v == *id)
+        }) {
+            choices.push((
+                bundled.clone(),
+                t("oneclient.components.package_version_picker.bundled_unlisted").to_string(),
+            ));
+        }
+
+        let options: Vec<String> = if !choices.is_empty() {
+            choices.iter().map(|(_, label)| label.clone()).collect()
         } else if query_error(&query).is_some() {
             vec![t("oneclient.components.package_version_picker.failed").to_string()]
         } else if settled_or_loading(&query).is_some() {
@@ -95,10 +108,12 @@ impl Component for PackageVersionPicker {
             .tooltip(t("oneclient.components.package_version_picker.tooltip"))
             .on_open(move |()| armed.set_if_modified(true))
             .on_select(move |idx: usize| {
-                let Some(version) = versions.get(idx) else {
+                let Some((version_id, label)) = choices.get(idx) else {
                     return;
                 };
-                if version.version_id == picker.version_id {
+                if *version_id == picker.version_id
+                    && picker.bundle_version_id.as_ref() != Some(version_id)
+                {
                     return;
                 }
                 dispatch.switch_package_version(
@@ -109,11 +124,12 @@ impl Component for PackageVersionPicker {
                         project_id: picker.project_id.clone(),
                         installed_version_id: picker.version_id.clone(),
                         installed_version_name: picker.version_label.clone(),
-                        latest_version_id: version.version_id.clone(),
-                        latest_version_name: version_label(version),
+                        latest_version_id: version_id.clone(),
+                        latest_version_name: label.clone(),
                         display_name: picker.name.clone(),
                         skipped: false,
                     },
+                    picker.bundle_name.clone(),
                     picker.bundle_version_id.clone(),
                 );
             })

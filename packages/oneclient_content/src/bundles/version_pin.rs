@@ -15,6 +15,7 @@ use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
 use crate::packages::store::PackageStore;
+use crate::packages::types::{ProjectDetail, VersionDetail};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinTarget {
@@ -28,6 +29,7 @@ pub fn pin_target(
     overrides: &[ClusterBundleOverrideRow],
     current_hash: &str,
     project_id: &str,
+    row_bundle: Option<&str>,
 ) -> Option<PinTarget> {
     let package_id = tracked
         .iter()
@@ -55,6 +57,21 @@ pub fn pin_target(
             })
             .map(|row| row.bundle_name.clone()),
     );
+    if owners.is_empty() {
+        owners.extend(
+            row_bundle
+                .filter(|bundle| {
+                    !overrides.iter().any(|row| {
+                        row.bundle_name == *bundle
+                            && row.package_id == package_id
+                            && OverrideType::parse(&row.override_type)
+                                == Some(OverrideType::Removed)
+                    })
+                })
+                .map(str::to_string),
+        );
+    }
+    owners.retain(|owner| !crate::modpacks::is_imported_bundle(owner));
     if owners.is_empty() {
         return None;
     }
@@ -88,11 +105,18 @@ pub async fn bundle_pin_target(
     cluster_id: i64,
     current_hash: &str,
     project_id: &str,
+    row_bundle: Option<&str>,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<PinTarget>> {
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
-    Ok(pin_target(&tracked, &overrides, current_hash, project_id))
+    Ok(pin_target(
+        &tracked,
+        &overrides,
+        current_hash,
+        project_id,
+        row_bundle,
+    ))
 }
 
 #[tracing::instrument(level = "debug", skip(child, ctx))]
@@ -102,6 +126,7 @@ pub async fn switch_bundle_package_version(
     provider: ProviderId,
     project_id: &str,
     version_id: &str,
+    row_bundle: Option<&str>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
@@ -112,9 +137,7 @@ pub async fn switch_bundle_package_version(
         });
     }
 
-    let source = ctx.providers.get(provider)?;
-    let project = source.get_project(project_id, ctx).await?;
-    let version = source.get_version(project_id, version_id, ctx).await?;
+    let (project, version) = unflagged_version(provider, project_id, version_id, ctx).await?;
     let artifact =
         PackageStore::download_and_cache(provider, &project, &version, false, child, ctx).await?;
     crate::packages::updates::install_new_dependencies(
@@ -127,10 +150,35 @@ pub async fn switch_bundle_package_version(
         current_hash,
         provider,
         project_id,
+        row_bundle,
         &artifact,
         ctx,
     )
     .await
+}
+
+pub async fn unflagged_version(
+    provider: ProviderId,
+    project_id: &str,
+    version_id: &str,
+    ctx: &ContentCtx,
+) -> ContentResult<(ProjectDetail, VersionDetail)> {
+    let source = ctx.providers.get(provider)?;
+    let project = source.get_project(project_id, ctx).await?;
+    let version = source.get_version(project_id, version_id, ctx).await?;
+    if crate::packages::load_bad_mods(ctx)
+        .await
+        .check(&project, &version)
+        .is_some()
+    {
+        return Err(ContentError::InvalidData {
+            reason: format!(
+                "{} {} is flagged as unsafe and can't be installed",
+                project.name, version.version_number
+            ),
+        });
+    }
+    Ok((project, version))
 }
 
 pub async fn pin_bundle_package(
@@ -138,12 +186,14 @@ pub async fn pin_bundle_package(
     current_hash: &str,
     provider: ProviderId,
     project_id: &str,
+    row_bundle: Option<&str>,
     artifact: &ArtifactRow,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
-    let Some(target) = pin_target(&tracked, &overrides, current_hash, project_id) else {
+    let Some(target) = pin_target(&tracked, &overrides, current_hash, project_id, row_bundle)
+    else {
         return Err(ContentError::InvalidData {
             reason: format!("{project_id} is not provided by a bundle or modpack"),
         });
@@ -188,6 +238,11 @@ async fn swap_project_links(
     artifact: &ArtifactRow,
     ctx: &ContentCtx,
 ) -> ContentResult<bool> {
+    if bisect_dao::is_active(&ctx.db, cluster_id).await? {
+        return Err(ContentError::InvalidData {
+            reason: "finish the problem mod search before switching versions".to_string(),
+        });
+    }
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let mut old_links = artifact_dao::list_cluster_artifacts_for_project(
         &ctx.db,
@@ -208,7 +263,12 @@ async fn swap_project_links(
     let was_enabled = match current_hash.and_then(|hash| old_links.iter().find(|l| l.hash == hash))
     {
         Some(link) => link.enabled != 0,
-        None => old_links.is_empty() || old_links.iter().any(|link| link.enabled != 0),
+        None if old_links.is_empty() => {
+            artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, &artifact.hash)
+                .await?
+                .is_none_or(|link| link.enabled != 0)
+        }
+        None => old_links.iter().any(|link| link.enabled != 0),
     };
 
     let (colliding, rest): (Vec<_>, Vec<_>) = old_links
@@ -230,11 +290,7 @@ async fn apply_enabled(
     enabled: bool,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
-    if enabled {
-        PackageStore::sync_live_content(cluster_id, artifact, ctx).await?;
-    } else {
-        PackageStore::set_artifact_enabled_to(cluster_id, &artifact.hash, false, ctx).await?;
-    }
+    PackageStore::set_artifact_enabled_to(cluster_id, &artifact.hash, enabled, ctx).await?;
     Ok(())
 }
 
@@ -244,6 +300,24 @@ pub fn pinned_owners(overrides: &[ClusterBundleOverrideRow], package_id: &str) -
         .filter(|row| row.package_id == package_id)
         .filter(|row| OverrideType::parse(&row.override_type) == Some(OverrideType::Pinned))
         .map(|row| row.bundle_name.clone())
+        .collect();
+    owners.into_iter().collect()
+}
+
+pub fn release_owners(
+    tracked: &[BundleTrackedArtifactRow],
+    overrides: &[ClusterBundleOverrideRow],
+    package_id: &str,
+) -> Vec<String> {
+    let pinned = pinned_owners(overrides, package_id);
+    if !pinned.is_empty() {
+        return pinned;
+    }
+    let owners: BTreeSet<String> = tracked
+        .iter()
+        .filter(|row| row.package_id.as_deref() == Some(package_id))
+        .filter_map(|row| row.bundle_name.clone())
+        .filter(|owner| !crate::modpacks::is_imported_bundle(owner))
         .collect();
     owners.into_iter().collect()
 }
@@ -287,8 +361,9 @@ pub async fn release_bundle_package_pin(
     let archives = bundles
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
-    let owners = pinned_owners(&overrides, package_id);
+    let owners = release_owners(&tracked, &overrides, package_id);
     let Some((bundle_name, file)) = shipped_file(&archives, &owners, package_id) else {
         return Err(ContentError::InvalidData {
             reason: format!("no bundle ships {package_id} for this instance any more"),
@@ -305,6 +380,23 @@ pub async fn release_bundle_package_pin(
             reason: format!("{} is not a managed bundle file", file.display_name()),
         });
     };
+
+    if pinned_owners(&overrides, package_id).is_empty()
+        && artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, sha1)
+            .await?
+            .is_some()
+        && artifact_dao::list_cluster_artifacts_for_project(
+            &ctx.db,
+            cluster_id,
+            *provider as i64,
+            project_id,
+            sha1,
+        )
+        .await?
+        .is_empty()
+    {
+        return Ok(sha1.clone());
+    }
 
     let version = resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
     let project =
@@ -349,17 +441,18 @@ pub async fn hand_back_to_bundle(
 
     let package_id = file.kind.package_id();
     for owner in owners {
-        if file.enabled {
-            bundle_dao::remove_override(&ctx.db, cluster_id, owner, &package_id).await?;
+        let kept = if !was_enabled {
+            Some(OverrideType::Disabled)
+        } else if file.enabled {
+            None
         } else {
-            bundle_dao::save_override(
-                &ctx.db,
-                cluster_id,
-                owner,
-                &package_id,
-                OverrideType::Enabled,
-            )
-            .await?;
+            Some(OverrideType::Enabled)
+        };
+        match kept {
+            Some(kind) => {
+                bundle_dao::save_override(&ctx.db, cluster_id, owner, &package_id, kind).await?
+            }
+            None => bundle_dao::remove_override(&ctx.db, cluster_id, owner, &package_id).await?,
         }
     }
 
@@ -402,7 +495,7 @@ mod tests {
             tracked("bbb", "Bundle B", "sodium"),
             tracked("ccc", "Bundle A", "lithium"),
         ];
-        let target = pin_target(&rows, &[], "aaa", "sodium").unwrap();
+        let target = pin_target(&rows, &[], "aaa", "sodium", None).unwrap();
         assert_eq!(target.package_id, "sodium");
         assert_eq!(target.owners, vec!["Bundle A", "Bundle B"]);
         assert_eq!(target.replaced, vec!["aaa", "bbb"]);
@@ -414,7 +507,7 @@ mod tests {
             tracked("aaa", "Bundle A", "sodium"),
             tracked("ccc", "Bundle A", "lithium"),
         ];
-        let target = pin_target(&rows, &[], "aaa", "sodium").unwrap();
+        let target = pin_target(&rows, &[], "aaa", "sodium", None).unwrap();
         assert!(!target.replaced.contains(&"ccc".to_string()));
     }
 
@@ -425,14 +518,14 @@ mod tests {
             row("Bundle C", "sodium", OverrideType::Enabled),
             row("Bundle D", "sodium", OverrideType::Disabled),
         ];
-        let target = pin_target(&rows, &overrides, "aaa", "sodium").unwrap();
+        let target = pin_target(&rows, &overrides, "aaa", "sodium", None).unwrap();
         assert_eq!(target.owners, vec!["Bundle A", "Bundle C"]);
     }
 
     #[test]
     fn an_already_pinned_copy_can_be_switched_again() {
         let overrides = vec![row("Bundle A", "sodium", OverrideType::Pinned)];
-        let target = pin_target(&[], &overrides, "user-copy", "sodium").unwrap();
+        let target = pin_target(&[], &overrides, "user-copy", "sodium", None).unwrap();
         assert_eq!(target.owners, vec!["Bundle A"]);
         assert_eq!(target.replaced, vec!["user-copy"]);
     }
@@ -440,14 +533,42 @@ mod tests {
     #[test]
     fn a_mod_the_user_added_is_not_a_pin_target() {
         let rows = vec![tracked("aaa", "Bundle A", "lithium")];
-        assert_eq!(pin_target(&rows, &[], "user-copy", "sodium"), None);
+        assert_eq!(pin_target(&rows, &[], "user-copy", "sodium", None), None);
     }
 
     #[test]
     fn a_tracked_package_id_wins_over_the_project_id() {
-        let rows = vec![tracked("aaa", "modpack:file:pack", "394468")];
-        let target = pin_target(&rows, &[], "aaa", "other").unwrap();
+        let rows = vec![tracked("aaa", "Bundle A", "394468")];
+        let target = pin_target(&rows, &[], "aaa", "other", None).unwrap();
         assert_eq!(target.package_id, "394468");
+    }
+
+    #[test]
+    fn a_plain_copy_on_a_bundle_row_pins_to_that_bundle() {
+        let target = pin_target(&[], &[], "user-copy", "sodium", Some("Bundle A")).unwrap();
+        assert_eq!(target.owners, vec!["Bundle A"]);
+        assert_eq!(target.replaced, vec!["user-copy"]);
+    }
+
+    #[test]
+    fn a_modpack_mod_is_not_a_pin_target() {
+        let rows = vec![tracked("aaa", "modpack:file:pack", "394468")];
+        let overrides = vec![row("modpack:file:pack", "394468", OverrideType::Enabled)];
+        assert_eq!(pin_target(&rows, &overrides, "aaa", "394468", None), None);
+    }
+
+    #[test]
+    fn release_falls_back_to_tracking_bundles_without_a_pin() {
+        let rows = vec![
+            tracked("aaa", "Bundle A", "sodium"),
+            tracked("bbb", "modpack:file:pack", "sodium"),
+        ];
+        assert_eq!(release_owners(&rows, &[], "sodium"), vec!["Bundle A"]);
+        let overrides = vec![row("Bundle B", "sodium", OverrideType::Pinned)];
+        assert_eq!(
+            release_owners(&rows, &overrides, "sodium"),
+            vec!["Bundle B"]
+        );
     }
 
     #[test]

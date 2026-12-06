@@ -172,6 +172,7 @@ async fn picking_a_version_replaces_only_the_bundled_copy() {
         BUNDLED_HASH,
         ProviderId::Modrinth,
         PROJECT_ID,
+        None,
         &picked,
         &ctx,
     )
@@ -219,6 +220,7 @@ async fn a_pinned_version_survives_a_bundle_update() {
         BUNDLED_HASH,
         ProviderId::Modrinth,
         PROJECT_ID,
+        None,
         &picked,
         &ctx,
     )
@@ -292,6 +294,7 @@ async fn a_same_name_file_is_swapped_without_losing_the_new_one() {
         BUNDLED_HASH,
         ProviderId::Modrinth,
         PROJECT_ID,
+        None,
         &picked,
         &ctx,
     )
@@ -333,6 +336,7 @@ async fn a_switched_off_mod_stays_off_after_a_switch() {
         BUNDLED_HASH,
         ProviderId::Modrinth,
         PROJECT_ID,
+        None,
         &picked,
         &ctx,
     )
@@ -357,6 +361,7 @@ async fn a_user_mod_is_not_pinned() {
         OTHER_HASH,
         ProviderId::Modrinth,
         "lithium",
+        None,
         &picked,
         &ctx,
     )
@@ -391,6 +396,7 @@ async fn picking_the_bundled_version_again_hands_the_mod_back() {
         BUNDLED_HASH,
         ProviderId::Modrinth,
         PROJECT_ID,
+        None,
         &picked,
         &ctx,
     )
@@ -450,5 +456,305 @@ async fn picking_the_bundled_version_again_hands_the_mod_back() {
             .additions_available
             .iter()
             .any(|a| a.new_file.kind.package_id() == PROJECT_ID)
+    );
+}
+
+#[tokio::test]
+async fn a_switched_off_mod_stays_off_when_handed_back() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        manifest(vec![sodium(BUNDLED_VERSION, BUNDLED_HASH)]),
+    )
+    .await
+    .unwrap();
+    let cluster_id = bundled_cluster(&state).await;
+    artifact_dao::set_enabled_for_hash(&state.services.db, BUNDLED_HASH, 0, &[cluster_id])
+        .await
+        .unwrap();
+    let picked = add_artifact(
+        &state,
+        PICKED_HASH,
+        PROJECT_ID,
+        PICKED_VERSION,
+        "sodium-0.5.jar",
+    )
+    .await;
+    let ctx = state.services.content();
+    pin_bundle_package(
+        cluster_id,
+        BUNDLED_HASH,
+        ProviderId::Modrinth,
+        PROJECT_ID,
+        None,
+        &picked,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let bundled = add_artifact(
+        &state,
+        BUNDLED_HASH,
+        PROJECT_ID,
+        BUNDLED_VERSION,
+        "sodium.jar",
+    )
+    .await;
+    let file = sodium(BUNDLED_VERSION, BUNDLED_HASH);
+
+    hand_back_to_bundle(
+        cluster_id,
+        BUNDLE,
+        &file,
+        &[BUNDLE.to_string()],
+        &bundled,
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        linked(&state, cluster_id, BUNDLED_HASH).await,
+        Some(("sodium.jar".to_string(), false))
+    );
+    assert_eq!(
+        override_for(&state, cluster_id).await,
+        Some(OverrideType::Disabled)
+    );
+}
+
+#[tokio::test]
+async fn a_switched_off_pin_on_the_bundled_file_stays_off_when_handed_back() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        manifest(vec![sodium(BUNDLED_VERSION, BUNDLED_HASH)]),
+    )
+    .await
+    .unwrap();
+    let cluster_id = bundled_cluster(&state).await;
+    let db = &state.services.db;
+    bundle_dao::save_override(db, cluster_id, BUNDLE, PROJECT_ID, OverrideType::Pinned)
+        .await
+        .unwrap();
+    artifact_dao::set_enabled_for_hash(db, BUNDLED_HASH, 0, &[cluster_id])
+        .await
+        .unwrap();
+    let bundled = add_artifact(
+        &state,
+        BUNDLED_HASH,
+        PROJECT_ID,
+        BUNDLED_VERSION,
+        "sodium.jar",
+    )
+    .await;
+    let ctx = state.services.content();
+
+    hand_back_to_bundle(
+        cluster_id,
+        BUNDLE,
+        &sodium(BUNDLED_VERSION, BUNDLED_HASH),
+        &[BUNDLE.to_string()],
+        &bundled,
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        linked(&state, cluster_id, BUNDLED_HASH).await.map(|l| l.1),
+        Some(false)
+    );
+    assert_eq!(
+        override_for(&state, cluster_id).await,
+        Some(OverrideType::Disabled)
+    );
+}
+
+#[tokio::test]
+async fn picking_a_disabled_copy_enables_it() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        manifest(vec![sodium(BUNDLED_VERSION, BUNDLED_HASH)]),
+    )
+    .await
+    .unwrap();
+    let cluster_id = bundled_cluster(&state).await;
+    let picked = add_artifact(
+        &state,
+        PICKED_HASH,
+        PROJECT_ID,
+        PICKED_VERSION,
+        "sodium-0.5.jar",
+    )
+    .await;
+    let db = &state.services.db;
+    artifact_dao::link_cluster_artifact(db, cluster_id, PICKED_HASH, "sodium-0.5.jar.disabled")
+        .await
+        .unwrap();
+    artifact_dao::set_enabled_for_hash(db, PICKED_HASH, 0, &[cluster_id])
+        .await
+        .unwrap();
+    let ctx = state.services.content();
+
+    pin_bundle_package(
+        cluster_id,
+        BUNDLED_HASH,
+        ProviderId::Modrinth,
+        PROJECT_ID,
+        None,
+        &picked,
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        linked(&state, cluster_id, PICKED_HASH).await,
+        Some(("sodium-0.5.jar".to_string(), true))
+    );
+}
+
+#[tokio::test]
+async fn a_pinned_optional_mod_is_not_offered_again() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let mut optional = sodium(BUNDLED_VERSION, BUNDLED_HASH);
+    optional.enabled = false;
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![optional]))
+        .await
+        .unwrap();
+    let cluster_id = bundled_cluster(&state).await;
+    let db = &state.services.db;
+    oneclient_db::dao::cluster_optional_mod::queue(
+        db,
+        cluster_id,
+        BUNDLE,
+        PROJECT_ID,
+        BUNDLED_VERSION,
+    )
+    .await
+    .unwrap();
+    bundle_dao::save_override(db, cluster_id, BUNDLE, PROJECT_ID, OverrideType::Enabled)
+        .await
+        .unwrap();
+    let picked = add_artifact(
+        &state,
+        PICKED_HASH,
+        PROJECT_ID,
+        PICKED_VERSION,
+        "sodium-0.5.jar",
+    )
+    .await;
+    let ctx = state.services.content();
+
+    pin_bundle_package(
+        cluster_id,
+        BUNDLED_HASH,
+        ProviderId::Modrinth,
+        PROJECT_ID,
+        None,
+        &picked,
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    let pending =
+        oneclient_content::bundles::pending_optional_mods(cluster_id, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap();
+    assert!(pending.is_empty());
+}
+
+#[tokio::test]
+async fn a_hand_added_copy_of_a_removed_bundle_mod_never_revives_the_bundle() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let mut iris = sodium("i1", "dddddddddddddddddddddddddddddddddddddddd");
+    iris.path = "mods/iris.jar".to_string();
+    iris.kind = BundleFileKind::Managed {
+        provider: ProviderId::Modrinth,
+        project_id: "iris".to_string(),
+        version_id: "i1".to_string(),
+        sha1: "dddddddddddddddddddddddddddddddddddddddd".to_string(),
+    };
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        manifest(vec![sodium(BUNDLED_VERSION, BUNDLED_HASH), iris]),
+    )
+    .await
+    .unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster_id = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Plain Cluster", MC_VERSION, GameLoader::Fabric),
+        )
+        .await
+        .unwrap()
+        .id;
+    let db = &state.services.db;
+    add_artifact(&state, OTHER_HASH, PROJECT_ID, "v2", "sodium-user.jar").await;
+    artifact_dao::link_cluster_artifact(db, cluster_id, OTHER_HASH, "sodium-user.jar")
+        .await
+        .unwrap();
+    bundle_dao::save_override(db, cluster_id, BUNDLE, PROJECT_ID, OverrideType::Removed)
+        .await
+        .unwrap();
+    let picked = add_artifact(
+        &state,
+        PICKED_HASH,
+        PROJECT_ID,
+        PICKED_VERSION,
+        "sodium-0.5.jar",
+    )
+    .await;
+    let ctx = state.services.content();
+    let iris_offered = |check: &oneclient_content::bundles::BundleUpdateCheckResult| {
+        check
+            .additions_available
+            .iter()
+            .any(|a| a.new_file.kind.package_id() == "iris")
+    };
+    let before = check_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+    assert!(!iris_offered(&before), "the bundle starts dormant");
+
+    let _ = pin_bundle_package(
+        cluster_id,
+        OTHER_HASH,
+        ProviderId::Modrinth,
+        PROJECT_ID,
+        Some(BUNDLE),
+        &picked,
+        &ctx,
+    )
+    .await;
+    let overrides = bundle_dao::list_overrides(db, cluster_id).await.unwrap();
+    let owners = pinned_owners(&overrides, PROJECT_ID);
+    if !owners.is_empty() {
+        let bundled = add_artifact(
+            &state,
+            BUNDLED_HASH,
+            PROJECT_ID,
+            BUNDLED_VERSION,
+            "sodium.jar",
+        )
+        .await;
+        let file = sodium(BUNDLED_VERSION, BUNDLED_HASH);
+        hand_back_to_bundle(cluster_id, BUNDLE, &file, &owners, &bundled, &ctx)
+            .await
+            .unwrap();
+    }
+
+    let after = check_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+    assert!(!iris_offered(&after), "the bundle must stay dormant");
+    assert_eq!(
+        override_for(&state, cluster_id).await,
+        Some(OverrideType::Removed)
     );
 }

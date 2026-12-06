@@ -89,6 +89,7 @@ pub use oneclient_content::bundles::{
     set_bundle_package_opt_in, set_bundle_package_override, set_bundle_package_overrides,
     set_bundle_package_removed,
     bundle_pin_target, release_bundle_package_pin, skip_optional_mods, switch_bundle_package_version,
+    unflagged_version,
 };
 pub use oneclient_content::packages::LinkedArtifactInfo;
 pub use oneclient_content::packages::dependents::{

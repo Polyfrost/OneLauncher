@@ -143,7 +143,7 @@ impl PackageEntry {
             || !ProviderId::REMOTE_PROVIDERS.contains(&self.provider)
             || self.locked
             || self.copy_status.is_some()
-            || (self.in_bundle() && self.bundle_version_id.is_none())
+            || self.bundle_version_id.is_none()
         {
             return None;
         }
@@ -157,6 +157,7 @@ impl PackageEntry {
                 name: self.name.clone(),
                 version_id: self.version_id.clone()?,
                 version_label: self.version.clone().filter(|v| !v.is_empty())?,
+                bundle_name: self.bundle_name.clone()?,
                 bundle_version_id: self.bundle_version_id.clone(),
             }
             .into_element(),

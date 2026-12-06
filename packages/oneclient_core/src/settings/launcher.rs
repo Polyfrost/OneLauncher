@@ -51,6 +51,10 @@ pub struct ViewState {
 
 pub const CURRENT_SETTINGS_VERSION: u32 = 2;
 
+/// Newest game log lines kept in memory for the live log view, `0` keeps the
+/// whole session. The full log is always on disk either way
+pub const DEFAULT_LIVE_LOG_LINES: usize = 20_000;
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct LauncherSettings {
@@ -68,6 +72,7 @@ pub struct LauncherSettings {
     pub skip_file_drop_prompt: bool,
     pub launch_behaviour: LaunchBehaviour,
     pub open_game_log_on_launch: bool,
+    pub live_log_lines: usize,
     pub run_in_background: bool,
     pub show_tray_icon: bool,
     pub dynamic_background_enabled: bool,
@@ -139,6 +144,7 @@ impl Default for LauncherSettings {
             skip_file_drop_prompt: false,
             launch_behaviour: LaunchBehaviour::default(),
             open_game_log_on_launch: true,
+            live_log_lines: DEFAULT_LIVE_LOG_LINES,
             // Mac apps stay in the Dock when their window closes
             run_in_background: cfg!(target_os = "macos"),
             show_tray_icon: true,

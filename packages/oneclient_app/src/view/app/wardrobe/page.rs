@@ -912,6 +912,7 @@ pub(super) struct Shared {
     pub trying_on: State<bool>,
     pub adding_skin: State<bool>,
     pub show_cart: State<bool>,
+    pub show_preview: State<bool>,
     pub cart: State<Vec<CartEntry>>,
     pub variant_picks: State<HashMap<i32, Pick>>,
     pub store_picks: State<HashMap<i32, i32>>,
@@ -926,6 +927,7 @@ impl PartialEq for Shared {
             && self.trying_on == other.trying_on
             && self.adding_skin == other.adding_skin
             && self.show_cart == other.show_cart
+            && self.show_preview == other.show_preview
             && self.cart == other.cart
             && self.variant_picks == other.variant_picks
             && self.store_picks == other.store_picks
@@ -1004,6 +1006,7 @@ impl Component for WardrobeBody {
             trying_on: use_state(|| false),
             adding_skin: use_state(|| false),
             show_cart: use_state(|| false),
+            show_preview: use_state(|| true),
             cart: use_state(Vec::<CartEntry>::new),
             variant_picks: use_state(HashMap::<i32, Pick>::new),
             store_picks: use_state(HashMap::<i32, i32>::new),
@@ -1165,6 +1168,7 @@ impl Component for WardrobeBody {
             current: current_section,
             shared,
             show_history,
+            show_preview: shared.show_preview,
             sort,
             labels,
             anchors,
@@ -1249,16 +1253,21 @@ impl Component for WardrobeBody {
                                     .child(header.render())
                                     .child(grid),
                             )
-                            .child(
-                                rect()
-                                    .width(Size::percent(22.))
-                                    .min_width(Size::px(RIGHT_COLUMN_MIN_WIDTH))
-                                    .height(Size::fill())
-                                    .child(RightColumn {
-                                        data: data.clone(),
-                                        section: current_section,
-                                        shared,
-                                    }),
+                            .maybe_child(
+                                (*shared.show_preview.read()
+                                    || *shared.show_cart.read()
+                                    || *shared.adding_skin.read())
+                                .then(|| {
+                                    rect()
+                                        .width(Size::percent(22.))
+                                        .min_width(Size::px(RIGHT_COLUMN_MIN_WIDTH))
+                                        .height(Size::fill())
+                                        .child(RightColumn {
+                                            data: data.clone(),
+                                            section: current_section,
+                                            shared,
+                                        })
+                                }),
                             ),
                     ),
             )
@@ -1574,6 +1583,7 @@ struct Header {
     current: Section,
     shared: Shared,
     show_history: State<bool>,
+    show_preview: State<bool>,
     sort: State<Sort>,
     labels: Vec<(String, f32)>,
     anchors: State<Anchors>,
@@ -1590,6 +1600,7 @@ impl Header {
             current,
             shared,
             mut show_history,
+            mut show_preview,
             mut sort,
             labels,
             mut anchors,
@@ -1717,6 +1728,21 @@ impl Header {
                     })
                     .child(Icon::new(IconType::RefreshCw01).size(14.)),
             )
+            .maybe_child(store_enabled.then(|| {
+                Button::new()
+                    .secondary()
+                    .icon()
+                    .tooltip(if *show_preview.read() {
+                        t("oneclient.wardrobe.preview.hide")
+                    } else {
+                        t("oneclient.wardrobe.preview.show")
+                    })
+                    .on_press(move |_| {
+                        let open = !*show_preview.read();
+                        show_preview.set(open);
+                    })
+                    .child(Icon::new(IconType::LayoutRight).size(14.))
+            }))
             .maybe_child(store_enabled.then(|| {
                 Button::new()
                     .primary()

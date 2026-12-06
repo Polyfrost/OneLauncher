@@ -1327,9 +1327,11 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
         .map(|(name, _)| name.as_str())
         .collect();
 
-    let arrived = import_added(&state.services, &cluster, &dir, &added, true).await;
-    let forgotten = forget_replaced_builds(&state.services, &cluster, &arrived).await;
-    !arrived.is_empty() || !forgotten.is_empty()
+    let changed = import_added(&state.services, &cluster, &dir, &added, true).await;
+    !forget_replaced_builds(&state.services, &cluster)
+        .await
+        .is_empty()
+        || changed
 }
 
 async fn launch_uses_cluster_mods(state: &LauncherState, cluster: &Cluster) -> bool {
@@ -1352,10 +1354,10 @@ async fn import_added(
     dir: &Path,
     added: &[&str],
     discard_stale: bool,
-) -> Vec<String> {
-    let mut arrived = Vec::new();
+) -> bool {
+    let mut changed = false;
     for name in added {
-        let Some(Ok(row)) = adopt_file(
+        let Some(Ok(_)) = adopt_file(
             services,
             cluster,
             &dir.join(name),
@@ -1368,10 +1370,10 @@ async fn import_added(
             continue;
         };
         tracing::info!(file = %name, "registered a mod added by hand");
-        arrived.push(row.hash);
+        changed = true;
     }
 
-    arrived
+    changed
 }
 
 async fn mark_removed_by_hand(
@@ -1385,21 +1387,9 @@ async fn mark_removed_by_hand(
     }
 }
 
-async fn forget_replaced_builds(
-    services: &LauncherServices,
-    cluster: &Cluster,
-    arrived: &[String],
-) -> Vec<String> {
-    if arrived.is_empty() {
-        return Vec::new();
-    }
-    let flagged: Vec<String> = match artifact_dao::list_removed_by_hand(&services.db, cluster.id)
-        .await
-    {
-        Ok(flagged) => flagged
-            .into_iter()
-            .filter(|hash| !arrived.contains(hash))
-            .collect(),
+async fn forget_replaced_builds(services: &LauncherServices, cluster: &Cluster) -> Vec<String> {
+    let flagged = match artifact_dao::list_removed_by_hand(&services.db, cluster.id).await {
+        Ok(flagged) => flagged,
         Err(err) => {
             tracing::warn!(error = %err, "cannot list mods removed by hand; keeping their cards");
             return Vec::new();
@@ -1413,8 +1403,8 @@ async fn forget_replaced_builds(
     };
 
     let mut ids = HashSet::new();
-    for hash in arrived {
-        if let Some(id) = jar_mod_id(services, hash).await {
+    for link in linked.iter().filter(|link| link.enabled) {
+        if let Some(id) = jar_mod_id(services, &link.hash).await {
             ids.insert(id.id);
         }
     }
@@ -1424,9 +1414,6 @@ async fn forget_replaced_builds(
         let Some(link) = linked.iter().find(|link| link.hash == hash) else {
             continue;
         };
-        if link.project_id.is_some() {
-            continue;
-        }
         let Some(id) = jar_mod_id(services, &hash).await else {
             continue;
         };
@@ -1555,8 +1542,7 @@ async fn sync_mods_folder(
         added.push(name.as_str());
     }
 
-    let arrived = import_added(services, cluster, &dir, &added, false).await;
-    changed |= !arrived.is_empty();
+    changed |= import_added(services, cluster, &dir, &added, false).await;
 
     let Some(linked) = linked_mods(cluster, &ctx).await else {
         return changed;
@@ -1606,7 +1592,7 @@ async fn sync_mods_folder(
             mark_removed_by_hand(services, cluster, name, hash).await;
         }
     }
-    let forgotten = forget_replaced_builds(services, cluster, &arrived).await;
+    let forgotten = forget_replaced_builds(services, cluster).await;
     changed |= !forgotten.is_empty();
     let parked: Vec<ManifestEntry> = renamed
         .into_iter()

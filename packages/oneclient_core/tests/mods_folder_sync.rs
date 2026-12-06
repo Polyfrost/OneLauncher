@@ -431,6 +431,30 @@ async fn swapping_builds_by_hand_leaves_one_card() {
 }
 
 #[tokio::test]
+async fn copying_the_new_build_in_before_deleting_the_old_one_leaves_one_card() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = swap_cluster(&state, "Copy First").await;
+
+    versioned_jar(&mods.join("polydium-a.jar"), "polydium", "a").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    versioned_jar(&mods.join("polydium-b.jar"), "polydium", "b").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium-a.jar", true), card("polydium-b.jar", true)]
+    );
+
+    std::fs::remove_file(mods.join("polydium-a.jar")).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium-b.jar", true)]
+    );
+    assert_eq!(files_in(&mods), vec!["polydium-b.jar"]);
+}
+
+#[tokio::test]
 async fn a_build_switched_off_in_the_launcher_survives_a_new_build_added_by_hand() {
     let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();

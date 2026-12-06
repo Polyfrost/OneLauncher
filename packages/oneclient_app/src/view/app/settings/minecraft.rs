@@ -55,6 +55,10 @@ impl Component for SettingsMinecraft {
             let v = profile.game_args.clone().unwrap_or_default();
             move || v
         });
+        let launch_env = use_state({
+            let v = profile.launch_env.clone().unwrap_or_default();
+            move || v
+        });
         let pre_launch_command = use_state({
             let v = profile.hook_pre.clone().unwrap_or_default();
             move || v
@@ -87,6 +91,7 @@ impl Component for SettingsMinecraft {
                 &memory.read(),
                 &jvm_args.read(),
                 &game_args.read(),
+                &launch_env.read(),
                 &pre_launch_command.read(),
                 &wrapper_command.read(),
                 &post_exit_command.read(),
@@ -179,6 +184,19 @@ impl Component for SettingsMinecraft {
                         .width(Size::px(220.)),
                     game_args,
                     defaults.game_args.clone().unwrap_or_default(),
+                ),
+            ))
+            .child(settings_row(
+                IconType::CodeSnippet02,
+                t("oneclient.settings.minecraft.launch_env.title"),
+                t("oneclient.settings.minecraft.launch_env.description"),
+                resettable(
+                    TextInput::new(launch_env)
+                        .placeholder("MESA_GL_VERSION_OVERRIDE=4.6")
+                        .expandable(true)
+                        .width(Size::px(220.)),
+                    launch_env,
+                    defaults.launch_env.clone().unwrap_or_default(),
                 ),
             ))
             .child(section_header(t(
@@ -302,6 +320,7 @@ fn build_update(
     memory: &str,
     jvm_args: &str,
     game_args: &str,
+    launch_env: &str,
     pre: &str,
     wrapper: &str,
     post: &str,
@@ -326,6 +345,7 @@ fn build_update(
         mem_max,
         launch_args: command_patch(jvm_args),
         game_args: command_patch(game_args),
+        launch_env: command_patch(launch_env),
         hook_pre: command_patch(pre),
         hook_wrapper: command_patch(wrapper),
         hook_post: command_patch(post),
@@ -470,6 +490,17 @@ inventory::submit! {
         title: "oneclient.settings.minecraft.game_args.title",
         description: "oneclient.settings.minecraft.game_args.description",
         keywords: &["game", "arguments", "args", "launch options"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.launch_env",
+        icon: IconType::CodeSnippet02,
+        title: "oneclient.settings.minecraft.launch_env.title",
+        description: "oneclient.settings.minecraft.launch_env.description",
+        keywords: &["environment", "env", "variables", "env vars"],
         route: Route::SettingsMinecraft {},
     }
 }

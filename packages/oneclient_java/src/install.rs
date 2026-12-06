@@ -87,10 +87,7 @@ pub async fn install_package(
             .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?;
     }
 
-    if polyio::try_exists(&extract_root).await.unwrap_or(false) {
-        polyio::remove_dir_all(&extract_root).await?;
-    }
-    polyio::rename(&staging, &extract_root).await?;
+    swap_into_place(&staging, &extract_root, &retired_path(&extract_root)).await?;
 
     // Walks the extract root and stats candidates, so it stays off the caller's
     // executor for the same reason the extraction above does
@@ -107,6 +104,67 @@ pub async fn install_package(
     tracing::info!(vendor = %package.vendor, major, "installed Java runtime");
 
     Ok(executable)
+}
+
+fn retired_path(root: &Path) -> PathBuf {
+    let mut name = root.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    root.with_file_name(name)
+}
+
+async fn retire_and_remove(root: &Path, retired: &Path) -> JavaResult<()> {
+    let _ = polyio::remove_dir_all(retired).await;
+    polyio::rename(root, retired).await?;
+    if let Err(err) = polyio::remove_dir_all(retired).await {
+        tracing::warn!(path = %retired.display(), "could not remove the retired Java install: {err}");
+    }
+    Ok(())
+}
+
+async fn swap_into_place(staging: &Path, extract_root: &Path, retired: &Path) -> JavaResult<()> {
+    let _ = polyio::remove_dir_all(retired).await;
+
+    let replacing = polyio::try_exists(extract_root).await.unwrap_or(false);
+    if replacing {
+        polyio::rename(extract_root, retired).await?;
+    }
+
+    if let Err(err) = polyio::rename(staging, extract_root).await {
+        if replacing && let Err(restore) = polyio::rename(retired, extract_root).await {
+            tracing::warn!(path = %extract_root.display(), "could not restore the previous Java install: {restore}");
+        }
+        return Err(err.into());
+    }
+
+    if replacing && let Err(err) = polyio::remove_dir_all(retired).await {
+        tracing::warn!(path = %retired.display(), "could not remove the replaced Java install: {err}");
+    }
+    Ok(())
+}
+
+#[must_use]
+pub(crate) fn damaged_install_root(
+    executable: &Path,
+    library: &str,
+    searched: &[PathBuf],
+) -> Option<PathBuf> {
+    let root = managed_install_root(executable).ok()??;
+    let file = library_file_name(library);
+
+    searched.iter().find_map(|dir| {
+        let dir = polyio::ensure_under(dir, [&root]).ok()??;
+        matches!(dir.join(&file).try_exists(), Ok(false)).then(|| root.clone())
+    })
+}
+
+fn library_file_name(library: &str) -> String {
+    if cfg!(windows) {
+        format!("{library}.dll")
+    } else if cfg!(target_os = "macos") {
+        format!("lib{library}.dylib")
+    } else {
+        format!("lib{library}.so")
+    }
 }
 
 /// The directory this crate extracted for `executable`, or `None` when the
@@ -216,7 +274,7 @@ pub async fn remove_installed_package(executable: &Path) -> JavaResult<bool> {
         return Ok(false);
     };
 
-    polyio::remove_dir_all(&install_root).await?;
+    retire_and_remove(&install_root, &retired_path(&install_root)).await?;
 
     tracing::info!(path = %install_root.display(), "removed installed Java runtime files");
     Ok(true)
@@ -436,6 +494,182 @@ mod tests {
             installed_vendor(&graalvm),
             Some(crate::vendors::JavaVendor::GraalVm)
         );
+    }
+
+    fn library(bin: &Path, name: &str) -> PathBuf {
+        let file = bin.join(library_file_name(name));
+        std::fs::write(&file, b"").unwrap();
+        file
+    }
+
+    async fn service_with(
+        runtime: &crate::data::JavaRuntime,
+    ) -> (
+        crate::JavaService,
+        std::sync::Arc<crate::store::MemoryJavaStore>,
+    ) {
+        let store = crate::store::MemoryJavaStore::new();
+        crate::store::JavaStore::upsert(&*store, runtime)
+            .await
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = crate::JavaService::new(
+            store.clone(),
+            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+            oneclient_events::EventBus::new(tx),
+        );
+        (service, store)
+    }
+
+    fn runtime_at(
+        executable: &Path,
+        vendor: crate::vendors::JavaVendor,
+    ) -> crate::data::JavaRuntime {
+        crate::data::JavaRuntime {
+            absolute_path: executable.to_string_lossy().into_owned(),
+            major: 25,
+            version: "25.0.5".into(),
+            vendor,
+            os_arch: "x64".into(),
+            is_jdk: true,
+            probe_version: crate::service::PROBE_VERSION,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_repair_keeps_the_runtime_and_its_files() {
+        let java_dir = java_dir();
+        let (install, executable) = install_runtime(&java_dir);
+        let bin = executable.parent().unwrap().to_path_buf();
+        library(&bin, "net");
+        let runtime = runtime_at(
+            &executable,
+            crate::vendors::JavaVendor::Other("offline".into()),
+        );
+        let (service, store) = service_with(&runtime).await;
+        let path = runtime.absolute_path.as_str();
+
+        let present = service
+            .repair_damaged(path, "net", std::slice::from_ref(&bin))
+            .await
+            .unwrap();
+        assert_eq!(present, None, "the library is there, nothing is wrong");
+        let elsewhere = java_dir.parent().unwrap().to_path_buf();
+        let outside = service
+            .repair_damaged(path, "awt", &[elsewhere])
+            .await
+            .unwrap();
+        assert_eq!(outside, None, "the folder is not part of this runtime");
+
+        assert!(
+            service
+                .repair_damaged(path, "awt", std::slice::from_ref(&bin))
+                .await
+                .is_err(),
+            "no package can be fetched for this vendor"
+        );
+        assert!(install.exists());
+        assert!(executable.exists());
+        assert_eq!(
+            crate::store::JavaStore::list(&*store).await.unwrap(),
+            vec![runtime]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_runtime_repaired_once_is_not_downloaded_again() {
+        let java_dir = java_dir();
+        let (install, executable) = install_runtime(&java_dir);
+        let bin = executable.parent().unwrap().to_path_buf();
+        let runtime = runtime_at(&executable, crate::vendors::JavaVendor::Microsoft);
+        let (service, store) = service_with(&runtime).await;
+        service.mark_repaired(&runtime.absolute_path);
+
+        let result = service
+            .repair_damaged(&runtime.absolute_path, "awt", std::slice::from_ref(&bin))
+            .await;
+
+        assert!(matches!(result, Err(crate::JavaError::StillDamaged { .. })));
+        assert!(install.exists());
+        assert_eq!(
+            crate::store::JavaStore::list(&*store).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_that_cannot_move_the_install_leaves_it_whole() {
+        let java_dir = java_dir();
+        let (install, executable) = install_runtime(&java_dir);
+        let awt = library(executable.parent().unwrap(), "awt");
+
+        let unmovable = java_dir.join("no-such-dir").join("blocked.old");
+        assert!(retire_and_remove(&install, &unmovable).await.is_err());
+        assert!(executable.exists());
+        assert!(awt.exists());
+
+        assert!(remove_installed_package(&executable).await.unwrap());
+        assert!(!install.exists());
+        assert!(!retired_path(&install).exists());
+    }
+
+    #[tokio::test]
+    async fn a_user_runtime_missing_a_library_keeps_its_files() {
+        let java_dir = java_dir();
+        let elsewhere = java_dir.parent().unwrap().join("user-damaged-jdk");
+        let (_, executable) = install_runtime(&elsewhere);
+        let bin = executable.parent().unwrap().to_path_buf();
+
+        assert_eq!(damaged_install_root(&executable, "awt", &[bin]), None);
+        assert!(executable.exists());
+
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reinstall_swaps_the_whole_tree() {
+        let java_dir = java_dir();
+        let (install, executable) = install_runtime(&java_dir);
+        library(executable.parent().unwrap(), "stale");
+        let staging = java_dir.join("swap-staging");
+        let fresh_bin = staging.join("zulu21.0.12").join("bin");
+        std::fs::create_dir_all(&fresh_bin).unwrap();
+        std::fs::write(fresh_bin.join("java"), b"").unwrap();
+        library(&fresh_bin, "awt");
+        let retired = java_dir.join("swap.old");
+
+        swap_into_place(&staging, &install, &retired).await.unwrap();
+
+        let bin = install.join("zulu21.0.12").join("bin");
+        assert!(bin.join(library_file_name("awt")).exists());
+        assert!(!bin.join(library_file_name("stale")).exists());
+        assert!(!staging.exists());
+        assert!(!retired.exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_swap_leaves_the_old_install_whole() {
+        let java_dir = java_dir();
+        let (install, executable) = install_runtime(&java_dir);
+        let awt = library(executable.parent().unwrap(), "awt");
+        let missing_staging = java_dir.join("never-extracted");
+
+        assert!(
+            swap_into_place(&missing_staging, &install, &java_dir.join("failed.old"))
+                .await
+                .is_err()
+        );
+        assert!(executable.exists());
+        assert!(awt.exists());
+
+        let unmovable = java_dir.join("no-such-dir").join("blocked.old");
+        assert!(
+            swap_into_place(&missing_staging, &install, &unmovable)
+                .await
+                .is_err()
+        );
+        assert!(executable.exists());
+        assert!(awt.exists());
     }
 
     #[test]

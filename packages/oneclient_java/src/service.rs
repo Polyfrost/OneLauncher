@@ -50,6 +50,7 @@ pub struct JavaService {
     net: RequestClient,
     events: EventBus,
     no_fixed_package: Mutex<BTreeSet<(String, u32, String)>>,
+    repaired: Mutex<BTreeSet<String>>,
 }
 
 impl JavaService {
@@ -60,6 +61,7 @@ impl JavaService {
             net,
             events,
             no_fixed_package: Mutex::default(),
+            repaired: Mutex::default(),
         }
     }
 
@@ -210,21 +212,78 @@ impl JavaService {
 
     #[tracing::instrument(skip(self))]
     pub async fn remove_runtime(&self, absolute_path: &str) -> JavaResult<()> {
-        self.store.delete_by_path(absolute_path).await?;
-
-        crate::platform::forget_dedicated_gpu(Path::new(absolute_path)).await;
-
         let removed_files =
-            match crate::install::remove_installed_package(Path::new(absolute_path)).await {
-                Ok(removed) => removed,
-                Err(err) => {
-                    tracing::warn!("could not remove the installed Java files: {err:#}");
-                    false
-                }
-            };
+            crate::install::remove_installed_package(Path::new(absolute_path)).await?;
+
+        self.store.delete_by_path(absolute_path).await?;
+        crate::platform::forget_dedicated_gpu(Path::new(absolute_path)).await;
 
         tracing::info!(removed_files, "removed Java runtime");
         Ok(())
+    }
+
+    #[tracing::instrument(skip(self, searched))]
+    pub async fn repair_damaged(
+        &self,
+        absolute_path: &str,
+        library: &str,
+        searched: &[PathBuf],
+    ) -> JavaResult<Option<JavaRuntime>> {
+        if crate::install::damaged_install_root(Path::new(absolute_path), library, searched)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(runtime) = self.store.get_by_path(absolute_path).await? else {
+            return Ok(None);
+        };
+
+        if self
+            .repaired
+            .lock()
+            .is_ok_and(|repaired| repaired.contains(absolute_path))
+        {
+            return Err(JavaError::StillDamaged {
+                path: absolute_path.to_string(),
+                library: library.to_string(),
+            });
+        }
+
+        tracing::warn!(
+            path = %absolute_path,
+            library,
+            "reinstalling a Java runtime with missing library files"
+        );
+        let fresh = self.reinstall(&runtime).await?;
+
+        if fresh.absolute_path != runtime.absolute_path
+            && let Err(err) = self.remove_runtime(absolute_path).await
+        {
+            tracing::warn!(path = %absolute_path, "could not remove the damaged Java runtime: {err}");
+        }
+        if let Ok(mut repaired) = self.repaired.lock() {
+            repaired.insert(absolute_path.to_string());
+            repaired.insert(fresh.absolute_path.clone());
+        }
+
+        Ok(Some(fresh))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_repaired(&self, absolute_path: &str) {
+        if let Ok(mut repaired) = self.repaired.lock() {
+            repaired.insert(absolute_path.to_string());
+        }
+    }
+
+    #[tracing::instrument(skip(self, runtime), fields(path = %runtime.absolute_path))]
+    pub async fn reinstall(&self, runtime: &JavaRuntime) -> JavaResult<JavaRuntime> {
+        let arches = HostArch::from_os_arch(&runtime.os_arch).map_or_else(
+            || runtime_arches(platform::runs_natively(&runtime.os_arch)),
+            |arch| vec![arch],
+        );
+        self.install_vendor_runtime(&runtime.vendor, runtime.major, &arches, false, None)
+            .await
     }
 
     /// A recorded JRE is kept only as a fallback so a system scan gets its

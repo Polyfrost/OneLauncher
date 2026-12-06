@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -224,6 +224,25 @@ pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
     }
 
     None
+}
+
+#[must_use]
+pub fn missing_system_library(line: &str) -> Option<(String, Vec<PathBuf>)> {
+    let (head, tail) = line.split_once(" in system library path: ")?;
+    let library = head.rsplit_once("no ")?.1;
+    if library.is_empty()
+        || !library
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return None;
+    }
+
+    let searched = tail.split(" [in thread ").next().unwrap_or(tail).trim();
+    let dirs: Vec<PathBuf> = std::env::split_paths(searched)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    (!dirs.is_empty()).then(|| (library.to_string(), dirs))
 }
 
 #[must_use]
@@ -621,6 +640,7 @@ struct Watched {
     pending_after: usize,
     lines: VecDeque<String>,
     bytes: usize,
+    missing_library: Option<(String, Vec<PathBuf>)>,
 }
 
 impl Watched {
@@ -827,6 +847,9 @@ impl CrashWatch {
             return;
         };
 
+        if watched.missing_library.is_none() {
+            watched.missing_library = missing_system_library(line);
+        }
         watched.note_crash_report(line);
         watched.buffer(line);
         watched.extend_excerpt(line);
@@ -868,6 +891,11 @@ impl CrashWatch {
             .and_then(|mut watched| watched.take_diagnosis())
     }
 
+    pub(crate) fn missing_system_library(&self) -> Option<(String, Vec<PathBuf>)> {
+        self.with(|watched| watched.missing_library.clone())
+            .flatten()
+    }
+
     pub(crate) fn take_missing(&self) -> LogFindings {
         self.missing
             .lock()
@@ -879,6 +907,43 @@ impl CrashWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_jdk_library_names_the_library_and_folder() {
+        let bin = if cfg!(windows) {
+            r"C:\Users\me\AppData\Roaming\Polyfrost\OneClient\metadata\java\jdk 25\bin"
+        } else {
+            "/home/me/.local/share/OneClient/metadata/java/jdk 25/bin"
+        };
+        let plain = format!("java.lang.UnsatisfiedLinkError: no awt in system library path: {bin}");
+        let nested = format!(
+            "Caused by: java.lang.ExceptionInInitializerError: Exception java.lang.UnsatisfiedLinkError: no extnet in system library path: {bin} [in thread \"Render thread\"]"
+        );
+
+        assert_eq!(
+            missing_system_library(&plain),
+            Some(("awt".to_string(), vec![PathBuf::from(bin)]))
+        );
+        assert_eq!(
+            missing_system_library(&nested),
+            Some(("extnet".to_string(), vec![PathBuf::from(bin)]))
+        );
+        assert_eq!(
+            missing_system_library(
+                "java.lang.UnsatisfiedLinkError: no lwjgl in java.library.path: /tmp"
+            ),
+            None
+        );
+
+        let watch = CrashWatch::new();
+        watch.observe("[main/INFO]: Loading Minecraft");
+        watch.observe(&nested);
+        watch.observe(&plain);
+        assert_eq!(
+            watch.missing_system_library().map(|(library, _)| library),
+            Some("extnet".to_string())
+        );
+    }
 
     #[test]
     fn the_shutdown_watchdog_is_recognised() {

@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_discord::Presence;
-use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
+use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage, Signal};
 use oneclient_mc::{
     self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
     game_files_missing, get_loader_version, resolve_minecraft_version,
@@ -693,6 +693,7 @@ async fn start(
 
     let state = Arc::clone(state);
     let post_hook = profile.hook_post.clone();
+    let java_path = java.absolute_path.clone();
     tokio::spawn(async move {
         let cluster = cluster;
         let (status, stopped) = tokio::select! {
@@ -712,6 +713,8 @@ async fn start(
             Err(err) => Exit::Failed(err.to_string()),
         };
 
+        let missing_library = crash_watch.missing_system_library();
+
         finalize_session(
             &state,
             &cluster,
@@ -729,9 +732,53 @@ async fn start(
             },
         )
         .await;
+
+        if let Some((library, searched)) = missing_library {
+            repair_damaged_java(&state, &java_path, &library, &searched).await;
+        }
     });
 
     Ok(LaunchedGame { cluster_id, pid })
+}
+
+async fn repair_damaged_java(
+    state: &Arc<LauncherState>,
+    java_path: &str,
+    library: &str,
+    searched: &[PathBuf],
+) {
+    let events = &state.services.events;
+    match state
+        .java
+        .repair_damaged(java_path, library, searched)
+        .await
+    {
+        Ok(Some(fresh)) => {
+            events.signal(Signal::JavaChanged);
+            events
+                .notify(format!("Repaired Java {}", fresh.major))
+                .body(format!(
+                    "Java {} was missing some of its files, so it was downloaded again.",
+                    fresh.major
+                ))
+                .send();
+        }
+        Ok(None) => {}
+        Err(err @ oneclient_java::JavaError::StillDamaged { .. }) => events
+            .notify("Java is still missing files")
+            .body(format!(
+                "A fresh download did not fix it, so it was left as is. Pick another Java in this cluster's settings. ({err})"
+            ))
+            .error()
+            .send(),
+        Err(err) => events
+            .notify("Could not repair Java")
+            .body(format!(
+                "The Java this game used is missing some of its files and could not be downloaded again. It will be retried after the next crash. ({err})"
+            ))
+            .error()
+            .send(),
+    }
 }
 
 async fn running_cluster_name(state: &Arc<LauncherState>, cluster_id: i64) -> String {

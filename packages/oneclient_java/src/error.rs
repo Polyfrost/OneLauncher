@@ -46,6 +46,9 @@ pub enum JavaError {
     )]
     MissingAwtSupport { path: String },
 
+    #[error("java at '{path}' is still missing {library} after a fresh download")]
+    StillDamaged { path: String, library: String },
+
     #[error("selected java is version {found}, but version {expected} is required")]
     VersionMismatch { expected: u32, found: u32 },
 

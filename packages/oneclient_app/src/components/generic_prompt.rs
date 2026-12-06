@@ -149,14 +149,23 @@ impl Component for GenericPromptOverlay {
                                     .text(prompt.title.clone())
                                     .font_size(text_size(16.))
                                     .font_weight(FontWeight::SEMI_BOLD)
+                                    .max_lines(2)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .width(Size::fill())
                                     .color(colors::fg_primary()),
                             )
                             .child(
-                                nick_paragraph(&prompt.question)
-                                    .font_size(text_size(12.))
-                                    .max_lines(6)
+                                ScrollView::new()
                                     .width(Size::fill())
-                                    .color(colors::fg_secondary()),
+                                    .max_height(Size::px(320.))
+                                    .child(
+                                        nick_paragraph(&prompt.question)
+                                            .font_size(text_size(12.))
+                                            .width(Size::fill())
+                                            .color(colors::fg_secondary())
+                                            .into_element(),
+                                    )
+                                    .into_element(),
                             )
                             .child(buttons),
                     ),

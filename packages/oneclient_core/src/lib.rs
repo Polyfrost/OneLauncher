@@ -6,6 +6,7 @@ pub mod dev;
 pub mod bisect;
 pub mod changelog;
 pub mod clusters;
+pub mod diagnostics_runner;
 pub mod disable_warnings;
 mod error;
 pub mod game;
@@ -40,12 +41,17 @@ pub use clusters::{
     apply_bundle_java_override, ensure_from_bundles, ensure_from_versions,
     estimate_cluster_download, required_java_major,
 };
+pub use diagnostics_runner::{
+    DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress, DiagnosticsRunOptions,
+    PassExecutionState, PassProgressEntry, extract_spark_urls_from_log,
+    preflight_cluster_diagnostics, run_cluster_diagnostics,
+};
 pub use disable_warnings::{DisableWarnings, fetch_disable_warnings};
 pub use error::{LauncherError, LauncherResult, SentryExclusion};
 pub use game::{
     GameError, GameVersionInfo, GameVersionKind, LaunchedGame, get_loader_versions,
     get_loaders_for_version, get_version_ids, get_versions_for_loader, launch_cluster,
-    launch_cluster_with,
+    launch_cluster_with, launch_cluster_with_extra_args,
 };
 pub use images::ImageCacheStore;
 pub use migration::launchers::{

@@ -62,6 +62,55 @@ pub async fn launch_cluster_with(
     extra_jvm_arg: Option<&str>,
     bundle_budget: Option<Duration>,
 ) -> LauncherResult<LaunchedGame> {
+    launch_cluster_with_options(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        extra_jvm_arg,
+        &[],
+        bundle_budget,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip(state, account))]
+pub async fn launch_cluster_with_extra_args(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    account: &MinecraftAccount,
+    search_for_java: bool,
+    extra_jvm_arg: Option<&str>,
+    extra_game_args: &[String],
+    bundle_budget: Option<Duration>,
+    skip_bundle_sync: bool,
+) -> LauncherResult<LaunchedGame> {
+    launch_cluster_with_options(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        extra_jvm_arg,
+        extra_game_args,
+        bundle_budget,
+        skip_bundle_sync,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_cluster_with_options(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    account: &MinecraftAccount,
+    search_for_java: bool,
+    extra_jvm_arg: Option<&str>,
+    extra_game_args: &[String],
+    bundle_budget: Option<Duration>,
+    skip_bundle_sync: bool,
+) -> LauncherResult<LaunchedGame> {
     tracing::info!(cluster_id, search_for_java, "launching cluster");
 
     // Parallel clusters or not a cluster runs only once a second game would
@@ -80,7 +129,9 @@ pub async fn launch_cluster_with(
         account,
         search_for_java,
         extra_jvm_arg,
+        extra_game_args,
         bundle_budget,
+        skip_bundle_sync,
     )
     .await;
 
@@ -103,13 +154,16 @@ fn jvm_args_with(profile_args: Option<&str>, extra: Option<&str>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start(
     state: &Arc<LauncherState>,
     cluster_id: i64,
     account: &MinecraftAccount,
     search_for_java: bool,
     extra_jvm_arg: Option<&str>,
+    extra_game_args: &[String],
     bundle_budget: Option<Duration>,
+    skip_bundle_sync: bool,
 ) -> LauncherResult<LaunchedGame> {
     let events = state.services.events.clone();
     let stage = |s: LaunchStage| {
@@ -231,6 +285,7 @@ async fn start(
         }
     };
     if cluster.uses_bundles()
+        && !skip_bundle_sync
         && let Err(err) = oneclient_content::bundles::install_cluster_bundles(
             cluster_id,
             state.bundles.as_ref(),
@@ -480,6 +535,9 @@ async fn start(
         profile.force_fullscreen,
         profile.game_args.as_deref(),
     );
+    if !extra_game_args.is_empty() {
+        mc_args.extend(extra_game_args.iter().cloned());
+    }
 
     let mut classpaths = arguments::classpaths(
         &libraries,

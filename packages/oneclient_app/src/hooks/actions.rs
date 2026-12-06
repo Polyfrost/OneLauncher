@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use freya::prelude::spawn_global;
+use freya::prelude::{State, spawn_global};
 use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
 use oneclient_cluster::profiles::list_named_profiles;
@@ -679,29 +679,112 @@ impl Actions {
         folder_name: impl Into<String>,
         target: oneclient_core::ImportTarget,
     ) {
-        let folder_name = folder_name.into();
+        self.run_launcher_import(
+            source,
+            folder_name.into(),
+            target,
+            oneclient_core::ExistingFiles::Replace,
+            None,
+        );
+    }
+
+    pub fn import_launcher_again(
+        &self,
+        source: oneclient_core::MigrationSource,
+        folder_name: impl Into<String>,
+        target: oneclient_core::ImportTarget,
+        importing: State<bool>,
+    ) {
+        self.run_launcher_import(
+            source,
+            folder_name.into(),
+            target,
+            oneclient_core::ExistingFiles::Keep,
+            Some(importing),
+        );
+    }
+
+    fn run_launcher_import(
+        &self,
+        source: oneclient_core::MigrationSource,
+        folder_name: String,
+        target: oneclient_core::ImportTarget,
+        existing: oneclient_core::ExistingFiles,
+        importing: Option<State<bool>>,
+    ) {
+        let set_importing = move |value: bool| {
+            if let Some(mut importing) = importing
+                && let Some(mut busy) = importing.try_write()
+            {
+                *busy = value;
+            }
+        };
+        set_importing(true);
         spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
+            let Ok(state) = launcher::state() else {
+                set_importing(false);
+                return;
+            };
             let events = state.services.events.clone();
-            match off_ui({
+            let result = off_ui({
                 let state = state.clone();
                 async move {
-                    oneclient_core::import_migration_game_dir(&state, source, &folder_name, target)
-                        .await
+                    oneclient_core::import_migration_game_dir(
+                        &state,
+                        source,
+                        &folder_name,
+                        target,
+                        existing,
+                    )
+                    .await
                 }
             })
-            .await
-            {
-                Ok(()) => {
-                    events
-                        .notify(t("oneclient.actions.migration_import.title"))
-                        .body(tf(
-                            "oneclient.actions.migration_import.body",
-                            &[&source.display_name()],
-                        ))
-                        .send();
+            .await;
+            set_importing(false);
+
+            match result {
+                Ok(Some(report)) => {
+                    let mut body = tf(
+                        "oneclient.actions.migration_import.body",
+                        &[&source.display_name()],
+                    );
+                    if report.servers_added > 0 {
+                        body.push(' ');
+                        body.push_str(&tf(
+                            "oneclient.actions.migration_import.servers",
+                            &[&report.servers_added],
+                        ));
+                    }
+                    if !report.kept.is_empty() {
+                        body.push(' ');
+                        body.push_str(&tf(
+                            "oneclient.actions.migration_import.kept",
+                            &[&path_summary(&report.kept)],
+                        ));
+                    }
+                    if report.failed.is_empty() {
+                        events
+                            .notify(t("oneclient.actions.migration_import.title"))
+                            .body(body)
+                            .send();
+                    } else {
+                        body.push(' ');
+                        body.push_str(&tf(
+                            "oneclient.actions.migration_import.failed",
+                            &[&path_summary(&report.failed)],
+                        ));
+                        events
+                            .notify(t("oneclient.actions.migration_import.partial_title"))
+                            .body(body)
+                            .error()
+                            .send();
+                    }
                     events.signal(oneclient_events::Signal::ClustersChanged);
                 }
+                Ok(None) => events
+                    .notify(t("oneclient.actions.migration_import.busy.title"))
+                    .body(t("oneclient.actions.migration_import.busy.body"))
+                    .send(),
                 Err(err) => events
                     .notify(t("oneclient.actions.import_failed"))
                     .body(err.to_string())
@@ -3219,6 +3302,23 @@ impl NotificationBuilder {
     }
 }
 
+fn path_summary(paths: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let listed = paths
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > SHOWN {
+        tf(
+            "oneclient.actions.migration_import.more",
+            &[&listed, &(paths.len() - SHOWN)],
+        )
+    } else {
+        listed
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

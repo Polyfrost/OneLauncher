@@ -5,9 +5,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::LauncherResult;
 use oneclient_common::domain::GameLoader;
-use oneclient_common::paths;
 
-use super::{ImportTarget, MigrationDetection, MigrationSource, SourceInstance};
+use super::{
+    ExistingFiles, ImportReport, ImportTarget, MigrationDetection, MigrationSource, SourceInstance,
+};
 
 const IMPORT_EXCLUDE_TOP: &[&str] = &["mods", "logs"];
 
@@ -144,37 +145,74 @@ pub async fn import_game_dir(
     state: &std::sync::Arc<crate::LauncherState>,
     folder_name: &str,
     target: ImportTarget,
-) -> LauncherResult<()> {
+    existing: ExistingFiles,
+) -> LauncherResult<ImportReport> {
     let Some(root) = old_root() else {
-        return Ok(());
+        return Ok(ImportReport::default());
     };
     let src = root.join("clusters").join(folder_name);
     if !src.is_dir() {
         tracing::warn!(folder_name, "old cluster folder missing; nothing to import");
-        return Ok(());
+        return Ok(ImportReport::default());
     }
 
-    let dest = match &target {
-        ImportTarget::Shared => paths::shared_minecraft_dir()?,
-        ImportTarget::Dedicated { new_cluster_id } => {
-            let cluster = state.clusters.get(*new_cluster_id).await?;
-            let dir = cluster.dir()?;
-            polyio::create_dir_all(&dir).await?;
-            // Mark dedicated so game_dir() resolves to this cluster's own dir
-            polyio::write(cluster.dedicated_marker()?, Vec::new()).await?;
-            dir
-        }
-    };
-
-    polyio::create_dir_all(&dest).await?;
-    polyio::copy_dir(&src, &dest, IMPORT_EXCLUDE_TOP).await?;
-
-    Ok(())
+    let dest = super::target_dir(state, &target, existing).await?;
+    existing.copy(&src, &dest, IMPORT_EXCLUDE_TOP).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_later_import_adds_only_what_is_missing() {
+        let src = polyio::tempdir().await.expect("src dir");
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let (src, dst) = (src.dir_path(), dst.dir_path());
+        let write = |path: PathBuf, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        for file in [
+            "options.txt",
+            "servers.dat",
+            "saves/Old World/level.dat",
+            "config/old.json",
+            "mods/old.jar",
+            "logs/latest.log",
+        ] {
+            write(src.join(file), "old");
+        }
+        for file in ["servers.dat", "config/new.json"] {
+            write(dst.join(file), "new");
+        }
+
+        let mut report = ExistingFiles::Keep
+            .copy(src, dst, IMPORT_EXCLUDE_TOP)
+            .await
+            .unwrap();
+        report.kept.sort();
+
+        assert_eq!(report.kept, vec!["config"]);
+        assert_eq!(report.failed, vec!["servers.dat"]);
+        assert_eq!(report.servers_added, 0);
+        assert_eq!(
+            std::fs::read_to_string(dst.join("options.txt")).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("servers.dat")).unwrap(),
+            "new"
+        );
+        assert!(!dst.join("servers.dat.bak").exists());
+        assert_eq!(
+            std::fs::read_to_string(dst.join("saves/Old World/level.dat")).unwrap(),
+            "old"
+        );
+        assert!(!dst.join("config/old.json").exists());
+        assert!(!dst.join("mods").exists());
+        assert!(!dst.join("logs").exists());
+    }
 
     #[test]
     fn category_extraction() {

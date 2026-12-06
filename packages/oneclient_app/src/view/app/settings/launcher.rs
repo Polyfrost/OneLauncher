@@ -5,6 +5,7 @@ use freya::router::RouterContext;
 use oneclient_core::relocate::RelocationPlan;
 use oneclient_core::settings::{LaunchBehaviour, LauncherSettings, data_dir};
 use oneclient_core::storage::format_bytes;
+use oneclient_core::{ImportTarget, MigrationSource, SourceInstance};
 
 use super::{resettable, section_header, settings_page, settings_row};
 use crate::Route;
@@ -12,8 +13,9 @@ use crate::components::{
     Button, Dropdown, Icon, IconType, OverlayPopup, onedrive_warning, open_folder_button, toggle,
 };
 use crate::hooks::{
-    Actions, DiscardLeftoversKeys, mutation_error, mutation_is_running, try_leftovers,
-    use_discard_leftovers, use_dispatch, use_launcher, use_leftovers, use_settings_snapshot,
+    Actions, DiscardLeftoversKeys, migration_detection, mutation_error, mutation_is_running,
+    settled_or_loading, try_leftovers, use_clusters, use_discard_leftovers, use_dispatch,
+    use_launcher, use_leftovers, use_migration, use_settings_snapshot,
 };
 use crate::i18n::{t, tf};
 use crate::layout::SearchItem;
@@ -185,6 +187,7 @@ impl Component for SettingsLauncher {
                 "oneclient.settings.launcher.section.folders",
             )))
             .child(DataFolder.into_element())
+            .child(MigrationImport.into_element())
             .into_element()
     }
 }
@@ -209,12 +212,149 @@ fn launch_behaviour_field(mut selected: State<LaunchBehaviour>) -> impl IntoElem
 fn close_behaviour_field(mut background: State<bool>) -> impl IntoElement {
     let exit = t("oneclient.settings.launcher.close_behaviour.exit");
     let to_background = t("oneclient.settings.launcher.close_behaviour.background");
-    let current = if *background.read() { to_background } else { exit };
+    let current = if *background.read() {
+        to_background
+    } else {
+        exit
+    };
 
     Dropdown::new(current, vec![exit.to_string(), to_background.to_string()])
         .width(Size::px(220.))
         .height(Size::px(34.))
         .on_select(move |idx: usize| background.set(idx == 1))
+}
+
+#[derive(PartialEq)]
+struct MigrationImport;
+
+impl Component for MigrationImport {
+    fn render(&self) -> impl IntoElement {
+        let actions = use_dispatch();
+        let migration = use_migration();
+        let clusters = settled_or_loading(&use_clusters()).unwrap_or_default();
+        let mut picked = use_state(|| 0usize);
+        let mut dedicated = use_state(|| false);
+        let importing = use_state(|| false);
+
+        let detection = migration_detection(&migration);
+        let instances: Vec<SourceInstance> = detection
+            .as_ref()
+            .map(|detection| {
+                detection
+                    .instances
+                    .iter()
+                    .filter(|instance| instance.has_game_dir)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let title = t("oneclient.settings.launcher.migration_import.title");
+        let import_label = t("oneclient.settings.launcher.migration_import.import");
+
+        let Some(source) = detection
+            .map(|detection| detection.source)
+            .filter(|_| !instances.is_empty())
+        else {
+            return settings_row(
+                IconType::FolderDownload,
+                title,
+                t("oneclient.settings.launcher.migration_import.none"),
+                Button::new()
+                    .secondary()
+                    .small()
+                    .disabled(true)
+                    .text(import_label),
+            )
+            .into_element();
+        };
+
+        let index = (*picked.read()).min(instances.len() - 1);
+        let instance = &instances[index];
+        let folder = instance.folder_name.clone();
+        let own_cluster = (source != MigrationSource::Vanilla)
+            .then(|| {
+                clusters.iter().find(|cluster| {
+                    cluster.mc_version == instance.import_version()
+                        && cluster.mc_loader == instance.import_loader()
+                        && cluster.uses_dedicated_dir()
+                })
+            })
+            .flatten();
+        let target = match own_cluster {
+            Some(cluster) if *dedicated.read() => ImportTarget::Dedicated {
+                new_cluster_id: cluster.id,
+            },
+            _ => ImportTarget::Shared,
+        };
+
+        let busy = *importing.read();
+        let import = Button::new()
+            .secondary()
+            .small()
+            .disabled(busy)
+            .on_press(move |_| {
+                if !*importing.peek() {
+                    actions.import_launcher_again(
+                        source,
+                        folder.clone(),
+                        target.clone(),
+                        importing,
+                    );
+                }
+            })
+            .text(if busy {
+                t("oneclient.settings.launcher.migration_import.importing")
+            } else {
+                import_label
+            });
+
+        let mut trailing = rect()
+            .horizontal()
+            .spacing(8.)
+            .cross_align(Alignment::Center);
+        if instances.len() > 1 {
+            let folders: Vec<String> = instances
+                .iter()
+                .map(|instance| instance.folder_name.clone())
+                .collect();
+            trailing = trailing.child(
+                Dropdown::new(folders[index].clone(), folders)
+                    .width(Size::px(220.))
+                    .height(Size::px(34.))
+                    .on_select(move |idx: usize| {
+                        picked.set(idx);
+                        dedicated.set(false);
+                    }),
+            );
+        }
+        if let Some(cluster) = own_cluster {
+            let targets = vec![
+                t("oneclient.onboarding.migration.target.shared.title").to_string(),
+                tf(
+                    "oneclient.settings.launcher.migration_import.target.cluster",
+                    &[&cluster.name],
+                ),
+            ];
+            let shown = targets[usize::from(*dedicated.read())].clone();
+            trailing = trailing.child(
+                Dropdown::new(shown, targets)
+                    .width(Size::px(220.))
+                    .height(Size::px(34.))
+                    .on_select(move |idx: usize| dedicated.set(idx == 1)),
+            );
+        }
+
+        settings_row(
+            IconType::FolderDownload,
+            title,
+            tf(
+                "oneclient.settings.launcher.migration_import.description",
+                &[&source.display_name()],
+            ),
+            trailing.child(import).into_element(),
+        )
+        .into_element()
+    }
 }
 
 #[derive(PartialEq)]
@@ -546,6 +686,17 @@ inventory::submit! {
             "drive",
             "disk",
         ],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.migration_import",
+        icon: IconType::FolderDownload,
+        title: "oneclient.settings.launcher.migration_import.title",
+        description: "oneclient.layout.search.launcher.migration_import.description",
+        keywords: &["import", "migrate", "migration", "old launcher", "worlds", "servers", "saves", "bring over"],
         route: Route::SettingsLauncher {},
     }
 }

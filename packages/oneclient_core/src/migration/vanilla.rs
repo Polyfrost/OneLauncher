@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use crate::LauncherResult;
 use oneclient_common::domain::GameLoader;
-use oneclient_common::paths;
 
-use super::{ImportTarget, MigrationDetection, MigrationSource, SourceInstance};
+use super::{
+    ExistingFiles, ImportReport, ImportTarget, MigrationDetection, MigrationSource, SourceInstance,
+};
 
 const ROOT_INSTANCE_NAME: &str = ".minecraft";
 
@@ -104,31 +105,85 @@ pub async fn detect() -> LauncherResult<Option<MigrationDetection>> {
 pub async fn import_game_dir(
     state: &std::sync::Arc<crate::LauncherState>,
     target: ImportTarget,
-) -> LauncherResult<()> {
+    existing: ExistingFiles,
+) -> LauncherResult<ImportReport> {
     let Some(src) = old_root() else {
-        return Ok(());
+        return Ok(ImportReport::default());
     };
 
-    let dest = match &target {
-        ImportTarget::Shared => paths::shared_minecraft_dir()?,
-        ImportTarget::Dedicated { new_cluster_id } => {
-            let cluster = state.clusters.get(*new_cluster_id).await?;
-            let dir = cluster.dir()?;
-            polyio::create_dir_all(&dir).await?;
-            polyio::write(cluster.dedicated_marker()?, Vec::new()).await?;
-            dir
-        }
-    };
-
-    polyio::create_dir_all(&dest).await?;
-    polyio::copy_dir(&src, &dest, IMPORT_EXCLUDE_TOP).await?;
-
-    Ok(())
+    let dest = super::target_dir(state, &target, existing).await?;
+    existing.copy(&src, &dest, IMPORT_EXCLUDE_TOP).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_later_import_adds_only_what_is_missing() {
+        let src = polyio::tempdir().await.expect("src dir");
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let (src, dst) = (src.dir_path(), dst.dir_path());
+        let write = |path: PathBuf, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        for file in [
+            "options.txt",
+            "servers.dat",
+            "saves/Old World/level.dat",
+            "saves/Both/level.dat",
+            "saves/Both/region/r.0.0.mca",
+            "resourcepacks/faithful.zip",
+            "screenshots/old.png",
+            "mods/sodium.jar",
+            "versions/1.21.1/1.21.1.jar",
+            "launcher_accounts.json",
+            "logs/latest.log",
+        ] {
+            write(src.join(file), "old");
+        }
+        for file in [
+            "options.txt",
+            "saves/Both/level.dat",
+            "resourcepacks/mine.zip",
+        ] {
+            write(dst.join(file), "new");
+        }
+
+        let mut report = ExistingFiles::Keep
+            .copy(src, dst, IMPORT_EXCLUDE_TOP)
+            .await
+            .unwrap();
+        report.kept.sort();
+
+        assert_eq!(report.kept, vec!["options.txt", "saves/Both"]);
+        assert!(report.failed.is_empty());
+        for (path, body) in [
+            ("options.txt", "new"),
+            ("servers.dat", "old"),
+            ("saves/Old World/level.dat", "old"),
+            ("saves/Both/level.dat", "new"),
+            ("resourcepacks/mine.zip", "new"),
+            ("screenshots/old.png", "old"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(dst.join(path)).unwrap(),
+                body,
+                "{path}"
+            );
+        }
+        for skipped in [
+            "saves/Both/region",
+            "resourcepacks/faithful.zip",
+            "mods",
+            "versions",
+            "launcher_accounts.json",
+            "logs",
+        ] {
+            assert!(!dst.join(skipped).exists(), "{skipped} should not be there");
+        }
+    }
 
     #[tokio::test]
     async fn import_copies_user_data_and_skips_the_rest() {

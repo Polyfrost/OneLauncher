@@ -1325,6 +1325,8 @@
   "oneclient.clusters.page.sort.name_desc": "Name (Z-A)",
   "oneclient.clusters.page.sort.oldest": "Least recently played",
   "oneclient.clusters.page.sort.recent": "Recently played",
+  "oneclient.clusters.page.sort.version_newest": "Version (newest)",
+  "oneclient.clusters.page.sort.version_oldest": "Version (oldest)",
   "oneclient.clusters.page.sort_by": "Sort by",
   "oneclient.clusters.page.syncing": "No versions available yet. Bundles are still syncing.",
   "oneclient.clusters.page.title": "Versions",

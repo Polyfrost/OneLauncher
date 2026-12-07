@@ -142,7 +142,7 @@ pub async fn reset_cluster(
             (None, true) => Some(None),
             (None, false) => None,
         };
-        if cluster.kind == ClusterKind::OneClient {
+        if cluster.kind == ClusterKind::OneClient && !cluster.user_created {
             flag_dao::clear(&state.services.db, cluster_id, ClusterFlag::LoaderUpdate).await?;
         }
         if let Some(version) = loader_version {

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use freya::prelude::*;
 use freya::router::RouterContext;
-use oneclient_core::settings::LauncherSettings;
+use oneclient_core::settings::{AppIcon, LauncherSettings};
 
 use super::settings_page;
 use crate::components::{Button, ColorPicker, ContextMenu, Icon, IconType, toggle};
@@ -12,7 +12,7 @@ use crate::layout::SearchItem;
 use crate::routes::Route;
 use crate::theme::{
     colors, copy_family, delete_theme, duplicate_theme, export_theme, family_variants,
-    import_theme, is_known, system_theme_id, text_size,
+    import_theme, is_known, rounded, system_theme_id, text_size,
 };
 use crate::view::app::settings::appearance_picker::{
     compose_theme, section, section_with_action, split_theme, style_picker, theme_mode_picker,
@@ -100,7 +100,8 @@ impl Component for SettingsAppearance {
                         dynamic_bg,
                         defaults.dynamic_background_enabled,
                     ))
-                    .child(animations_row(animations_on, defaults.animations_enabled)),
+                    .child(animations_row(animations_on, defaults.animations_enabled))
+                    .child(app_icon_row(settings.app_icon, &dispatch)),
             )
             .child(
                 rect().padding(Gaps::new(8., 0., 0., 0.)).child(
@@ -430,6 +431,69 @@ inventory::submit! {
         title: "oneclient.settings.appearance.parallax_background.title",
         description: "oneclient.layout.search.appearance.parallax_background.description",
         keywords: &["background", "parallax", "motion"],
+        route: Route::SettingsAppearance {},
+    }
+}
+
+fn app_icon_row(current: AppIcon, dispatch: &Actions) -> impl IntoElement {
+    let options = AppIcon::ALL.map(|icon| {
+        let dispatch = dispatch.clone();
+        let (text, fill, mark) = match icon {
+            AppIcon::Light => (
+                t("oneclient.settings.appearance.app_icon.light"),
+                Color::WHITE,
+                Color::from_rgb(10, 91, 232),
+            ),
+            AppIcon::Dark => (
+                t("oneclient.settings.appearance.app_icon.dark"),
+                Color::from_rgb(38, 42, 53),
+                Color::from_rgb(91, 147, 245),
+            ),
+        };
+        let button = Button::new()
+            .icon()
+            .width(Size::px(44.))
+            .height(Size::px(44.))
+            .tooltip(text)
+            .on_press(move |_| dispatch.edit_settings(|settings| settings.app_icon = icon))
+            .child(
+                rect()
+                    .width(Size::px(32.))
+                    .height(Size::px(32.))
+                    .corner_radius(rounded(7.))
+                    .background(fill)
+                    .border(
+                        Border::new()
+                            .fill(colors::component_border())
+                            .width(1.)
+                            .alignment(BorderAlignment::Inner),
+                    )
+                    .center()
+                    .child(Icon::new(IconType::IconLogo).size(22.).color(mark)),
+            );
+        if icon == current {
+            button.secondary()
+        } else {
+            button.ghost()
+        }
+        .into_element()
+    });
+
+    settings_row(
+        IconType::LayoutTop,
+        t("oneclient.settings.appearance.app_icon.title"),
+        t("oneclient.settings.appearance.app_icon.description"),
+        rect().horizontal().spacing(4.).children(options),
+    )
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "appearance.app_icon",
+        icon: IconType::LayoutTop,
+        title: "oneclient.settings.appearance.app_icon.title",
+        description: "oneclient.layout.search.appearance.app_icon.description",
+        keywords: &["icon", "dock", "taskbar", "window", "logo", "dark", "light"],
         route: Route::SettingsAppearance {},
     }
 }

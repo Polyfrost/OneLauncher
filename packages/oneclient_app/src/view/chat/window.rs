@@ -54,6 +54,11 @@ pub fn open_chat_window() {
     });
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn chat_window_id() -> Option<freya::winit::window::WindowId> {
+    CHAT_WINDOW.window_id()
+}
+
 pub fn is_chat_window_open() -> bool {
     CHAT_WINDOW.is_open()
 }
@@ -120,9 +125,9 @@ fn window_config(position: Option<PhysicalPosition<i32>>) -> WindowConfig {
         .with_title(t("oneclient.chat.window.title"))
         .with_renderer(crate::platform::renderer())
         .with_app_id(crate::constants::WINDOW_APP_ID)
-        .with_icon(LaunchConfig::window_icon(include_bytes!(
-            "../../../icons/128x128.png"
-        )))
+        .with_icon(LaunchConfig::window_icon(
+            crate::platform::current_window_icon_bytes(),
+        ))
         .with_size(WINDOW_WIDTH_PX, WINDOW_HEIGHT_PX)
         .with_min_size(360., 400.)
         .with_background(colors::page())

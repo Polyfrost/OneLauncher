@@ -23,6 +23,11 @@ static CONSOLE_WINDOW: SingleWindow = SingleWindow::new();
 
 static PREVIOUS_DIRECTIVES: Mutex<Option<String>> = Mutex::new(None);
 
+#[cfg(not(target_os = "macos"))]
+pub fn window_id() -> Option<freya::winit::window::WindowId> {
+    CONSOLE_WINDOW.window_id()
+}
+
 pub fn open_log_console() {
     let opening = match CONSOLE_WINDOW.claim() {
         Claim::Focus(id) => {
@@ -47,9 +52,9 @@ fn window_config() -> WindowConfig {
         .with_title(t("oneclient.console.window_title"))
         .with_renderer(crate::platform::renderer())
         .with_app_id(crate::constants::WINDOW_APP_ID)
-        .with_icon(LaunchConfig::window_icon(include_bytes!(
-            "../../icons/128x128.png"
-        )))
+        .with_icon(LaunchConfig::window_icon(
+            crate::platform::current_window_icon_bytes(),
+        ))
         .with_size(1000., 640.)
         .with_min_size(520., 320.)
         .with_background(colors::page())

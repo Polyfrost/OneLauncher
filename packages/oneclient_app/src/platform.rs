@@ -9,7 +9,7 @@ use freya::radio::RadioStation;
 use freya::winit::window::WindowId;
 use freya_core::integration::{KeyboardEventName, PlatformEvent};
 use freya_winit::plugins::PluginHandle;
-use oneclient_core::settings::LaunchBehaviour;
+use oneclient_core::settings::{AppIcon, LaunchBehaviour};
 
 use crate::state::{AppChannel, AppState};
 
@@ -72,6 +72,53 @@ pub fn type_line_break() -> bool {
         }),
     );
     true
+}
+
+/// The Dock, window and taskbar image for an app icon pick
+pub fn window_icon_bytes(icon: AppIcon) -> &'static [u8] {
+    #[cfg(target_os = "macos")]
+    match icon {
+        AppIcon::Light => include_bytes!("../icons/app-icon-light.png"),
+        AppIcon::Dark => include_bytes!("../icons/app-icon-dark.png"),
+    }
+    #[cfg(not(target_os = "macos"))]
+    match icon {
+        AppIcon::Light => include_bytes!("../icons/128x128.png"),
+        AppIcon::Dark => include_bytes!("../icons/app-icon-dark-128.png"),
+    }
+}
+
+pub fn current_window_icon_bytes() -> &'static [u8] {
+    let icon = crate::launcher::state()
+        .map(|state| state.settings.read().app_icon)
+        .unwrap_or_default();
+    window_icon_bytes(icon)
+}
+
+/// Swaps the Dock icon on macOS, or open windows' icons (and Windows taskbar icon), while open.
+pub fn apply_app_icon(icon: AppIcon) {
+    let bytes = window_icon_bytes(icon);
+    #[cfg(target_os = "macos")]
+    macos::set_app_icon(bytes);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let ids = [
+            MAIN_WINDOW.get(),
+            crate::view::console::window_id(),
+            crate::view::chat::chat_window_id(),
+        ];
+        for id in ids.into_iter().flatten() {
+            Platform::get().with_window(id, move |win| {
+                let image = || freya::prelude::LaunchConfig::window_icon(bytes);
+                win.set_window_icon(Some(image()));
+                #[cfg(target_os = "windows")]
+                {
+                    use freya::winit::platform::windows::WindowExtWindows;
+                    win.set_taskbar_icon(Some(image()));
+                }
+            });
+        }
+    }
 }
 
 pub fn focus_window() {
@@ -829,6 +876,55 @@ pub mod macos {
                 should_handle_reopen as *const core::ffi::c_void,
                 c"c@:@c".as_ptr(),
             );
+        }
+    }
+
+    /// Sets the running app's Dock and switcher icon from encoded image bytes.
+    pub fn set_app_icon(bytes: &[u8]) {
+        type Id = *mut core::ffi::c_void;
+        type Msg0 = unsafe extern "C" fn(Id, Id) -> Id;
+        type MsgBytes = unsafe extern "C" fn(Id, Id, *const core::ffi::c_void, usize) -> Id;
+        type Msg1 = unsafe extern "C" fn(Id, Id, Id) -> Id;
+        type MsgVoid1 = unsafe extern "C" fn(Id, Id, Id);
+        type MsgVoid = unsafe extern "C" fn(Id, Id);
+
+        unsafe {
+            unsafe extern "C" {
+                fn objc_getClass(name: *const core::ffi::c_char) -> Id;
+                fn sel_registerName(name: *const core::ffi::c_char) -> Id;
+                fn objc_msgSend();
+            }
+
+            let app_cls = objc_getClass(c"NSApplication".as_ptr());
+            let data_cls = objc_getClass(c"NSData".as_ptr());
+            let image_cls = objc_getClass(c"NSImage".as_ptr());
+            if app_cls.is_null() || data_cls.is_null() || image_cls.is_null() {
+                return;
+            }
+
+            let msg0: Msg0 = core::mem::transmute(objc_msgSend as *const ());
+            let msg_bytes: MsgBytes = core::mem::transmute(objc_msgSend as *const ());
+            let msg1: Msg1 = core::mem::transmute(objc_msgSend as *const ());
+            let msg_void1: MsgVoid1 = core::mem::transmute(objc_msgSend as *const ());
+            let msg_void: MsgVoid = core::mem::transmute(objc_msgSend as *const ());
+
+            let app = msg0(app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            let data = msg_bytes(
+                data_cls,
+                sel_registerName(c"dataWithBytes:length:".as_ptr()),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+            );
+            if app.is_null() || data.is_null() {
+                return;
+            }
+            let alloc = msg0(image_cls, sel_registerName(c"alloc".as_ptr()));
+            let image = msg1(alloc, sel_registerName(c"initWithData:".as_ptr()), data);
+            if image.is_null() {
+                return;
+            }
+            msg_void1(app, sel_registerName(c"setApplicationIconImage:".as_ptr()), image);
+            msg_void(image, sel_registerName(c"release".as_ptr()));
         }
     }
 }

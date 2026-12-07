@@ -553,7 +553,7 @@ mod tests {
         MinecraftAccount {
             id: Uuid::from_u128(1),
             username: "player".to_string(),
-            appearance: oneclient_auth::AccountAppearance::default(),
+            appearance: Some(oneclient_auth::AccountAppearance::default()),
             access_token: token.to_string(),
             refresh_token: String::new(),
             expires: chrono::Utc::now(),

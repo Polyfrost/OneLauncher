@@ -31,12 +31,12 @@ use crate::view::{
     },
 };
 
-#[derive(Routable, Debug, Clone, PartialEq)]
-#[rustfmt::skip]
 // dioxus-router expands to a match the compiler sees as unreachable, and the
 // nested layouts each need their own #[end_layout], which trips
 // duplicated_attributes.
 #[allow(unreachable_code, clippy::duplicated_attributes)]
+#[derive(Routable, Debug, Clone, PartialEq)]
+#[rustfmt::skip]
 pub enum Route {
     #[layout(RootLayout)]
         #[route("/")]

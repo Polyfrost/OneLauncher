@@ -514,71 +514,6 @@ fn entry_path(raw: String) -> Option<String> {
     Some(path)
 }
 
-/// The ids a Fabric jar answers to at the top level: its own and the ones it `provides`
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProvidedMod {
-    pub ids: Vec<String>,
-    pub version: Option<String>,
-}
-
-/// What a Fabric jar's fabric.mod.json says about itself and the versions it needs
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FabricFacts {
-    pub provided: ProvidedMod,
-    /// Lower bounds on the mods it depends on. Exact pins and any-of lists are
-    /// left out, a newer build would not be known to satisfy them.
-    pub minimums: Vec<(String, VersionRange)>,
-}
-
-pub(crate) async fn read_jar_fabric_facts(jar: &Path) -> Option<FabricFacts> {
-    let text = read_fabric_manifest(jar).await?;
-    Some(FabricFacts {
-        provided: parse_fabric_provided(&text)?,
-        minimums: parse_fabric_minimums(&text),
-    })
-}
-
-async fn read_fabric_manifest(jar: &Path) -> Option<String> {
-    let entries = polyio::read_zip_file_entries(jar, |name| name == FABRIC)
-        .await
-        .inspect_err(|err| tracing::debug!("could not read {}: {err}", jar.display()))
-        .ok()?;
-    let (_, bytes) = entries.into_iter().next()?;
-    String::from_utf8(bytes).ok()
-}
-
-fn parse_fabric_provided(text: &str) -> Option<ProvidedMod> {
-    let json: serde_json::Value = serde_json::from_str(text).ok()?;
-    let id = clean(json.get("id")?.as_str().map(str::to_owned))?;
-    let mut ids = vec![id];
-    if let Some(provides) = json.get("provides").and_then(serde_json::Value::as_array) {
-        ids.extend(
-            provides
-                .iter()
-                .filter_map(|id| clean(id.as_str().map(str::to_owned))),
-        );
-    }
-    Some(ProvidedMod {
-        ids,
-        version: real_version(json.get("version")?.as_str().map(str::to_owned)),
-    })
-}
-
-fn parse_fabric_minimums(text: &str) -> Vec<(String, VersionRange)> {
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else {
-        return Vec::new();
-    };
-    let Some(depends) = json.get("depends").and_then(serde_json::Value::as_object) else {
-        return Vec::new();
-    };
-
-    depends
-        .iter()
-        .filter(|(id, _)| !matches!(id.as_str(), "minecraft" | "java" | "fabricloader"))
-        .filter_map(|(id, predicate)| Some((id.clone(), predicate_range(predicate.as_str()?)?)))
-        .collect()
-}
-
 /// Only predicates with a lower bound and no term this can't read, so a raise
 /// never picks a build the predicate would turn down
 fn predicate_range(predicate: &str) -> Option<VersionRange> {
@@ -630,6 +565,46 @@ pub struct JarDependencies {
     /// Ids of the libraries nested inside it several jars often bundle the same one
     pub bundled: Vec<String>,
     pub requires: Vec<String>,
+    /// Newest known version of each id in `provides` and `bundled`. Loaders
+    /// keep the newest copy when a nested jar and a top-level jar share an id.
+    pub versions: BTreeMap<String, String>,
+    /// Lower bounds this jar and its nested jars put on other mods. Exact pins
+    /// and any-of lists are left out, a newer build would not be known to meet them.
+    pub minimums: Vec<(String, VersionRange)>,
+}
+
+impl JarDependencies {
+    fn add_version(&mut self, id: String, version: String) {
+        match self.versions.get(&id) {
+            Some(known) if crate::packages::fabric_version::compare(known, &version).is_ge() => {}
+            _ => {
+                self.versions.insert(id, version);
+            }
+        }
+    }
+
+    fn absorb(&mut self, other: Self) {
+        for (id, version) in other.versions {
+            self.add_version(id, version);
+        }
+        for (id, range) in other.minimums {
+            self.add_minimum(id, range);
+        }
+    }
+
+    fn add_minimum(&mut self, id: String, range: VersionRange) {
+        let higher = |known: &VersionRange| match (&known.min, &range.min) {
+            (Some(known), Some(min)) => {
+                crate::packages::fabric_version::compare(min, known).is_gt()
+            }
+            _ => false,
+        };
+        match self.minimums.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, known)) if higher(known) => *known = range,
+            Some(_) => {}
+            None => self.minimums.push((id, range)),
+        }
+    }
 }
 
 const NESTED_JAR_DIRS: [&str; 2] = ["META-INF/jars/", "META-INF/jarjar/"];
@@ -669,7 +644,9 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
             if verify {
                 return None;
             }
-            out.bundled.extend(nested_provides(bytes).await);
+            let nested = nested_dependencies(bytes).await;
+            out.bundled.extend(nested.provides.iter().cloned());
+            out.absorb(nested);
             continue;
         }
         if verify {
@@ -682,8 +659,9 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
             continue;
         };
         if let Some(parsed) = parse_dependencies(name, text) {
-            out.provides.extend(parsed.provides);
-            out.requires.extend(parsed.requires);
+            out.provides.extend(parsed.provides.iter().cloned());
+            out.requires.extend(parsed.requires.iter().cloned());
+            out.absorb(parsed);
         } else if verify {
             return None;
         }
@@ -699,6 +677,15 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
     out.requires.dedup();
     out.requires.retain(|id| {
         out.provides.binary_search(id).is_err() && out.bundled.binary_search(id).is_err()
+    });
+    let JarDependencies {
+        provides,
+        bundled,
+        minimums,
+        ..
+    } = &mut out;
+    minimums.retain(|(id, _)| {
+        provides.binary_search(id).is_err() && bundled.binary_search(id).is_err()
     });
     Some(out)
 }
@@ -745,8 +732,8 @@ fn manifest_can_verify_dependencies(name: &str, text: &str) -> bool {
     }
 }
 
-async fn nested_provides(bytes: &[u8]) -> Vec<String> {
-    let mut ids = Vec::new();
+async fn nested_dependencies(bytes: &[u8]) -> JarDependencies {
+    let mut out = JarDependencies::default();
     for wanted in MANIFESTS {
         let Ok(data) = polyio::try_read_zip_entry_bytes(std::io::Cursor::new(bytes), wanted).await
         else {
@@ -756,107 +743,187 @@ async fn nested_provides(bytes: &[u8]) -> Vec<String> {
             continue;
         };
         if let Some(parsed) = parse_dependencies(wanted, text) {
-            ids.extend(parsed.provides);
+            out.provides.extend(parsed.provides.iter().cloned());
+            out.absorb(parsed);
         }
     }
-    ids
+    out
 }
 
 fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
-    let (provides, requires) = match manifest {
-        FABRIC => {
-            let json: serde_json::Value = serde_json::from_str(text).ok()?;
-            let provides = json
-                .get("id")
-                .into_iter()
-                .chain(
-                    json.get("provides")
-                        .and_then(|v| v.as_array())
-                        .into_iter()
-                        .flatten(),
-                )
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            let requires = json
-                .get("depends")
-                .and_then(|v| v.as_object())
-                .map(|map| map.keys().cloned().collect())
-                .unwrap_or_default();
-            (provides, requires)
-        }
-        QUILT => {
-            let json: serde_json::Value = serde_json::from_str(text).ok()?;
-            let loader = json.get("quilt_loader")?;
-            let provides = loader
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .into_iter()
-                .chain(
-                    loader
-                        .get("provides")
-                        .and_then(|v| v.as_array())
-                        .into_iter()
-                        .flatten()
-                        .filter_map(quilt_id),
-                )
-                .collect();
-            let requires = loader
-                .get("depends")
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-                .filter(|dep| dep.get("optional").and_then(|v| v.as_bool()) != Some(true))
-                .filter_map(quilt_id)
-                .collect();
-            (provides, requires)
-        }
-        NEOFORGE | FORGE => {
-            let toml: toml::Value = toml::from_str(text).ok()?;
-            let provides = toml
-                .get("mods")
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|m| m.get("modId")?.as_str().map(str::to_owned))
-                .collect();
-            let requires = toml
-                .get("dependencies")
-                .and_then(|v| v.as_table())
-                .into_iter()
-                .flat_map(|table| table.values())
-                .filter_map(|v| v.as_array())
-                .flatten()
-                .filter(|dep| forge_required(dep))
-                .filter_map(|dep| dep.get("modId")?.as_str().map(str::to_owned))
-                .collect();
-            (provides, requires)
-        }
-        LEGACY_FORGE => {
-            let json: serde_json::Value = serde_json::from_str(text).ok()?;
-            let mods = json
-                .as_array()
-                .or_else(|| json.get("modList")?.as_array())?;
-            let provides = mods
-                .iter()
-                .filter_map(|m| m.get("modid")?.as_str().map(str::to_owned))
-                .collect();
-            let requires = mods
-                .iter()
-                .filter_map(|m| m.get("requiredMods")?.as_array())
-                .flatten()
-                .filter_map(|v| v.as_str())
-                .map(|spec| spec.split('@').next().unwrap_or(spec).to_owned())
-                .collect();
-            (provides, requires)
-        }
-        _ => return None,
-    };
+    let mut versions: Vec<(String, Option<String>)> = Vec::new();
+    let mut minimums: Vec<(String, Option<VersionRange>)> = Vec::new();
+    let (provides, requires) =
+        match manifest {
+            FABRIC => {
+                let json: serde_json::Value = serde_json::from_str(text).ok()?;
+                let provides: Vec<String> = json
+                    .get("id")
+                    .into_iter()
+                    .chain(
+                        json.get("provides")
+                            .and_then(|v| v.as_array())
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let version = json
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                versions.extend(provides.iter().map(|id| (id.clone(), version.clone())));
+                let depends = json.get("depends").and_then(|v| v.as_object());
+                minimums.extend(depends.into_iter().flatten().map(|(id, predicate)| {
+                    (id.clone(), predicate.as_str().and_then(predicate_range))
+                }));
+                let requires = depends
+                    .map(|map| map.keys().cloned().collect())
+                    .unwrap_or_default();
+                (provides, requires)
+            }
+            QUILT => {
+                let json: serde_json::Value = serde_json::from_str(text).ok()?;
+                let loader = json.get("quilt_loader")?;
+                let provides: Vec<String> = loader
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .into_iter()
+                    .chain(
+                        loader
+                            .get("provides")
+                            .and_then(|v| v.as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter_map(quilt_id),
+                    )
+                    .collect();
+                let version = loader
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                versions.extend(provides.iter().map(|id| (id.clone(), version.clone())));
+                let depends: Vec<&serde_json::Value> = loader
+                    .get("depends")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter(|dep| dep.get("optional").and_then(|v| v.as_bool()) != Some(true))
+                    .collect();
+                minimums.extend(depends.iter().filter_map(|dep| {
+                    let range = dep.get("versions")?.as_str().and_then(predicate_range);
+                    Some((quilt_id(dep)?, range))
+                }));
+                let requires = depends.into_iter().filter_map(quilt_id).collect();
+                (provides, requires)
+            }
+            NEOFORGE | FORGE => {
+                let toml: toml::Value = toml::from_str(text).ok()?;
+                let mods = toml
+                    .get("mods")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten();
+                for m in mods.clone() {
+                    if let Some(id) = m.get("modId").and_then(|v| v.as_str()) {
+                        let version = m.get("version").and_then(|v| v.as_str()).map(str::to_owned);
+                        versions.push((id.to_owned(), version));
+                    }
+                }
+                let provides = mods
+                    .filter_map(|m| m.get("modId")?.as_str().map(str::to_owned))
+                    .collect();
+                let depends: Vec<&toml::Value> = toml
+                    .get("dependencies")
+                    .and_then(|v| v.as_table())
+                    .into_iter()
+                    .flat_map(|table| table.values())
+                    .filter_map(|v| v.as_array())
+                    .flatten()
+                    .filter(|dep| forge_required(dep))
+                    .collect();
+                minimums.extend(depends.iter().filter_map(|dep| {
+                    let range = dep.get("versionRange")?.as_str().and_then(maven_range);
+                    Some((dep.get("modId")?.as_str()?.to_owned(), range))
+                }));
+                let requires = depends
+                    .into_iter()
+                    .filter_map(|dep| dep.get("modId")?.as_str().map(str::to_owned))
+                    .collect();
+                (provides, requires)
+            }
+            LEGACY_FORGE => {
+                let json: serde_json::Value = serde_json::from_str(text).ok()?;
+                let mods = json
+                    .as_array()
+                    .or_else(|| json.get("modList")?.as_array())?;
+                for m in mods {
+                    if let Some(id) = m.get("modid").and_then(|v| v.as_str()) {
+                        let version = m.get("version").and_then(|v| v.as_str()).map(str::to_owned);
+                        versions.push((id.to_owned(), version));
+                    }
+                }
+                let provides = mods
+                    .iter()
+                    .filter_map(|m| m.get("modid")?.as_str().map(str::to_owned))
+                    .collect();
+                let specs: Vec<&str> = mods
+                    .iter()
+                    .filter_map(|m| m.get("requiredMods")?.as_array())
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .collect();
+                minimums.extend(specs.iter().filter_map(|spec| {
+                    let (id, range) = spec.split_once('@')?;
+                    Some((id.to_owned(), maven_range(range)))
+                }));
+                let requires = specs
+                    .into_iter()
+                    .map(|spec| spec.split('@').next().unwrap_or(spec).to_owned())
+                    .collect();
+                (provides, requires)
+            }
+            _ => return None,
+        };
 
-    Some(JarDependencies {
+    let mut out = JarDependencies {
         provides: normalize_ids(provides),
-        bundled: Vec::new(),
         requires: normalize_ids(requires),
+        ..JarDependencies::default()
+    };
+    for (id, version) in versions {
+        if let (Some(id), Some(version)) = (normalize_id(&id), real_version(version)) {
+            out.add_version(id, version);
+        }
+    }
+    for (id, range) in minimums {
+        if let (Some(id), Some(range)) = (normalize_id(&id), range) {
+            out.add_minimum(id, range);
+        }
+    }
+    Some(out)
+}
+
+/// A Maven version range as Forge metadata writes it, when it has a lower bound
+/// and is a single interval
+fn maven_range(spec: &str) -> Option<VersionRange> {
+    let spec = spec.trim();
+    let inner = spec.strip_prefix(['[', '('])?;
+    let (inner, max_inclusive) = match inner.strip_suffix(']') {
+        Some(inner) => (inner, true),
+        None => (inner.strip_suffix(')')?, false),
+    };
+    let (min, max) = inner.split_once(',')?;
+    let (min, max) = (min.trim(), max.trim());
+    if min.is_empty() || max.contains([',', '[', ']', '(', ')']) {
+        return None;
+    }
+    Some(VersionRange {
+        min: Some(min.to_owned()),
+        min_inclusive: spec.starts_with('['),
+        max: (!max.is_empty()).then(|| max.to_owned()),
+        max_inclusive,
     })
 }
 
@@ -875,15 +942,37 @@ fn forge_required(dep: &toml::Value) -> bool {
 }
 
 fn normalize_ids(ids: Vec<String>) -> Vec<String> {
-    ids.into_iter()
-        .map(|id| id.trim().to_ascii_lowercase())
-        .filter(|id| !id.is_empty() && !is_placeholder_id(id))
-        .collect()
+    ids.iter().filter_map(|id| normalize_id(id)).collect()
+}
+
+fn normalize_id(id: &str) -> Option<String> {
+    let id = id.trim().to_ascii_lowercase();
+    (!id.is_empty() && !is_placeholder_id(&id)).then_some(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Bound<'a> = (&'a str, Option<&'a str>, bool, Option<&'a str>, bool);
+
+    fn bounds(found: &JarDependencies) -> Vec<Bound<'_>> {
+        let mut found: Vec<_> = found
+            .minimums
+            .iter()
+            .map(|(id, range)| {
+                (
+                    id.as_str(),
+                    range.min.as_deref(),
+                    range.min_inclusive,
+                    range.max.as_deref(),
+                    range.max_inclusive,
+                )
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    }
 
     #[test]
     fn lower_bounds_are_read_from_fabric_depends() {
@@ -904,24 +993,11 @@ mod tests {
             }
         }"#;
 
-        let mut found = parse_fabric_minimums(text);
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        let found: Vec<_> = found
-            .iter()
-            .map(|(id, range)| {
-                (
-                    id.as_str(),
-                    range.min.as_deref(),
-                    range.min_inclusive,
-                    range.max.as_deref(),
-                    range.max_inclusive,
-                )
-            })
-            .collect();
         assert_eq!(
-            found,
+            bounds(&parse_dependencies(FABRIC, text).unwrap()),
             [
                 ("caret", Some("1.2.0"), true, Some("2.0.0"), false),
+                ("fabricloader", Some("0.16.0"), true, None, false),
                 ("kotlin", Some("1.14.1+kotlin.2.4.20"), true, Some("1.15.0"), false),
                 ("oneconfigv1", Some("1.10.0"), true, None, false),
                 ("polycompose", Some("3.0.10"), false, Some("4"), false),
@@ -930,18 +1006,107 @@ mod tests {
     }
 
     #[test]
-    fn provided_ids_include_the_jars_own_id() {
-        let text = r#"{"id": "oneconfig", "version": "1.9.5", "provides": ["oneconfigv1", "oneconfigbootstrap"]}"#;
+    fn every_loader_names_versions_and_lower_bounds() {
+        let fabric = parse_dependencies(
+            FABRIC,
+            r#"{"id": "oneconfig", "version": "1.9.5", "provides": ["oneconfigv1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(fabric.versions["oneconfig"], "1.9.5");
+        assert_eq!(fabric.versions["oneconfigv1"], "1.9.5");
+
+        let quilt = parse_dependencies(
+            QUILT,
+            r#"{"quilt_loader": {"id": "qmod", "version": "2.0.0", "depends": [
+                {"id": "lib", "versions": ">=1.4.0"},
+                {"id": "opt", "versions": ">=9", "optional": true},
+                "plain"
+            ]}}"#,
+        )
+        .unwrap();
+        assert_eq!(quilt.versions["qmod"], "2.0.0");
+        assert_eq!(bounds(&quilt), [("lib", Some("1.4.0"), true, None, false)]);
+
+        let forge = parse_dependencies(
+            NEOFORGE,
+            r#"
+            [[mods]]
+            modId = "fmod"
+            version = "${file.jarVersion}"
+            [[mods]]
+            modId = "fother"
+            version = "3.1.0"
+            [[dependencies.fmod]]
+            modId = "lib"
+            type = "required"
+            versionRange = "[1.2,2.0)"
+            [[dependencies.fmod]]
+            modId = "union"
+            type = "required"
+            versionRange = "[1,2),[3,)"
+            [[dependencies.fmod]]
+            modId = "soft"
+            type = "required"
+            versionRange = "1.0"
+            [[dependencies.fmod]]
+            modId = "extra"
+            type = "optional"
+            versionRange = "[5,)"
+            "#,
+        )
+        .unwrap();
+        assert!(!forge.versions.contains_key("fmod"));
+        assert_eq!(forge.versions["fother"], "3.1.0");
         assert_eq!(
-            parse_fabric_provided(text),
-            Some(ProvidedMod {
-                ids: vec![
-                    "oneconfig".to_string(),
-                    "oneconfigv1".to_string(),
-                    "oneconfigbootstrap".to_string()
-                ],
-                version: Some("1.9.5".to_string()),
-            })
+            bounds(&forge),
+            [("lib", Some("1.2"), true, Some("2.0"), false)]
+        );
+
+        let legacy = parse_dependencies(
+            LEGACY_FORGE,
+            r#"[{"modid": "old", "version": "1.0", "requiredMods": ["lib@[2.1,)", "Forge", "pinned@[1.0]"]}]"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.versions["old"], "1.0");
+        assert_eq!(bounds(&legacy), [("lib", Some("2.1"), true, None, false)]);
+    }
+
+    #[tokio::test]
+    async fn nested_jars_add_their_versions_and_lower_bounds() {
+        async fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut writer = async_zip::base::write::ZipFileWriter::new(Vec::new());
+            for (name, bytes) in entries {
+                let entry =
+                    async_zip::ZipEntryBuilder::new((*name).into(), async_zip::Compression::Stored);
+                writer.write_entry_whole(entry, bytes).await.unwrap();
+            }
+            writer.close().await.unwrap()
+        }
+
+        let nested = zip(&[(
+            FABRIC,
+            br#"{"id": "oneconfig", "version": "1.10.0", "depends": {"polycompose": ">=3.1.0", "outer": ">=9"}}"#,
+        )])
+        .await;
+        let outer = zip(&[
+            (
+                FABRIC,
+                br#"{"id": "outer", "version": "1.0.0", "depends": {"oneconfig": ">=1.9.0"}}"#,
+            ),
+            ("META-INF/jars/oneconfig.jar", &nested),
+        ])
+        .await;
+
+        let dir = polyio::testing::ScratchDir::new("nested_jar_bounds");
+        polyio::create_dir_all(dir.path()).await.unwrap();
+        let jar = dir.path().join("outer.jar");
+        tokio::fs::write(&jar, outer).await.unwrap();
+
+        let found = read_jar_dependencies(&jar).await;
+        assert_eq!(found.versions["oneconfig"], "1.10.0");
+        assert_eq!(
+            bounds(&found),
+            [("polycompose", Some("3.1.0"), true, None, false)]
         );
     }
 

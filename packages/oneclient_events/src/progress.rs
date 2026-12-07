@@ -291,6 +291,40 @@ impl GroupedProgressChild {
         &self.inner.label
     }
 
+    /// A new task in the same session, for work found while this one runs
+    pub fn sibling(&self, label: impl Into<String>, total: u64, category: TaskCategory) -> Self {
+        let Some(events) = &self.inner.events else {
+            return Self::source(label, total);
+        };
+        let child_id = Uuid::new_v4();
+        let label = label.into();
+        let total = total.max(1);
+        events.emit(GroupedProgressEvent::Expect {
+            session_id: self.inner.session_id,
+            category,
+            count: 1,
+            total,
+        });
+        events.emit(GroupedProgressEvent::AddChild {
+            session_id: self.inner.session_id,
+            child_id,
+            label: label.clone(),
+            total,
+            category,
+        });
+        Self {
+            inner: Arc::new(ChildInner {
+                session_id: self.inner.session_id,
+                child_id,
+                events: Some(events.clone()),
+                label,
+                total: AtomicU64::new(total),
+                finished: Arc::new(AtomicBool::new(false)),
+                mirrored: Mutex::default(),
+            }),
+        }
+    }
+
     pub fn set_phase(&self, phase: TaskPhase) {
         if self
             .inner

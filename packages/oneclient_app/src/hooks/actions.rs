@@ -55,7 +55,7 @@ use crate::state::{
     AppChannel, AppState, AsyncStatus, FlaggedInstallPrompt, IncompatibleInstallPrompt, MissingModInstall,
     RelocationState,
 };
-use crate::install::IncompatibleMode;
+use crate::install::{IncompatibleMode, update_dependencies_for_local};
 use crate::{invalidate_java_queries, launcher};
 
 pub static COPIES_REQUEST: Mutex<Option<(i64, Vec<String>)>> = Mutex::new(None);
@@ -1620,6 +1620,7 @@ impl Actions {
 
                         deferred |= live == LiveSync::Deferred;
                     }
+                    update_dependencies_for_local(&state, cluster_id, &report.imported).await;
                     Ok::<_, oneclient_content::ContentError>((report, deferred))
                 }
             })

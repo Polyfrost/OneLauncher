@@ -27,7 +27,8 @@ pub use bad_mods::{
 };
 pub use dependencies::{
     DependencyResolution, ModInstallTarget, ResolvedDependency, artifact_mod_id,
-    find_mod_for_cluster, pick_version, resolve_outdated, resolve_required, resolves_dependencies,
+    find_mod_for_cluster, pick_version, resolve_required, resolves_dependencies,
+    switch_off_outdated_copies,
 };
 pub use error::{PackageError, PackageResult};
 pub use file_identity::{FileIdentity, curseforge_fingerprint};
@@ -48,9 +49,8 @@ pub use store::{LiveSync, LocalImportReport, PackageStore};
 pub use types::*;
 pub use updates::{
     BrowserPackageUpdate, BrowserUpdateCheck, apply_browser_package_update,
-    cached_browser_package_updates, check_browser_package_updates, raise_outdated_dependencies,
-    refresh_browser_package_updates, refresh_browser_package_updates_for,
-    skip_browser_package_update,
+    cached_browser_package_updates, check_browser_package_updates, refresh_browser_package_updates,
+    refresh_browser_package_updates_for, skip_browser_package_update,
 };
 
 

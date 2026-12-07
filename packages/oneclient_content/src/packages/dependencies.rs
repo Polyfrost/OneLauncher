@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_db::dao::artifact as artifact_dao;
@@ -10,7 +9,7 @@ use oneclient_events::VersionRange;
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::local_manifest::{FabricFacts, read_jar_fabric_facts, read_jar_mod_id};
+use crate::packages::local_manifest::{JarDependencies, read_jar_dependencies, read_jar_mod_id};
 use crate::packages::provider::PackageProvider;
 use crate::packages::store::{PackageStore, artifact_absolute_path};
 use crate::packages::types::{
@@ -38,23 +37,52 @@ pub struct DependencyResolution {
     /// already-present ones are filtered out
     pub install: Vec<ResolvedDependency>,
     pub unresolved: Vec<String>,
+    /// Projects in `install` that replace installed copies older than the
+    /// lower bound the root's jar puts on them, keyed by project id
+    pub raised: Vec<(String, VersionRange)>,
 }
 
 impl DependencyResolution {
     pub fn is_empty(&self) -> bool {
         self.install.is_empty() && self.unresolved.is_empty()
     }
+
+    /// The bound `project_id` was raised to meet, if it was
+    pub fn raised_range(&self, project_id: &str) -> Option<&VersionRange> {
+        self.raised
+            .iter()
+            .find(|(raised, _)| raised == project_id)
+            .map(|(_, range)| range)
+    }
 }
 
-#[tracing::instrument(level = "debug", skip(root, ctx), fields(project_id = %root.project_id, version_id = %root.version_id))]
+/// `root` is the provider version being installed, `root_hash` its downloaded
+/// jar. Provider dependency lists name projects but not versions, so the jar's
+/// own lower bounds are what pick up installed dependencies that are too old.
+/// A local jar has only `root_hash`.
+#[tracing::instrument(level = "debug", skip(root, ctx))]
 pub async fn resolve_required(
     provider_id: ProviderId,
-    root: &VersionDetail,
+    root: Option<&VersionDetail>,
+    root_hash: Option<&str>,
     cluster_id: i64,
     ctx: &ContentCtx,
 ) -> ContentResult<DependencyResolution> {
     let mut resolution = DependencyResolution::default();
-    if !root.dependencies.iter().any(is_required) {
+    let mut queue: VecDeque<(VersionDependency, usize)> = root
+        .into_iter()
+        .flat_map(|root| &root.dependencies)
+        .filter(|dep| is_required(dep))
+        .map(|dep| (dep.clone(), 1))
+        .collect();
+    let minimums = match root_hash {
+        Some(hash) => cached_jar_dependencies(hash, ctx)
+            .await
+            .map(|deps| deps.minimums)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if queue.is_empty() && minimums.is_empty() {
         return Ok(resolution);
     }
 
@@ -63,17 +91,77 @@ pub async fn resolve_required(
 
     // Seeded with installed projects and the root against refetches and self-referencing graphs
     let mut seen = installed_project_ids(provider_id, cluster_id, ctx).await?;
-    seen.insert(root.project_id.clone());
+    if let Some(root) = root {
+        seen.insert(root.project_id.clone());
+    }
+
+    if !minimums.is_empty() {
+        let copies: Vec<InstalledCopy> = installed_copies(cluster_id, ctx)
+            .await?
+            .into_iter()
+            .filter(|copy| {
+                Some(copy.hash.as_str()) != root_hash
+                    && !root.is_some_and(|root| {
+                        copy.provider == Some(provider_id)
+                            && copy.project_id.as_deref() == Some(root.project_id.as_str())
+                    })
+            })
+            .collect();
+
+        for (mod_id, range) in &minimums {
+            if !needs_raise(&copies, mod_id, range) {
+                continue;
+            }
+            let resolved = match raise_target(
+                provider,
+                provider_id,
+                root,
+                &copies,
+                mod_id,
+                range,
+                &cluster,
+                ctx,
+            )
+            .await
+            {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => {
+                    tracing::warn!(
+                        mod_id,
+                        ?range,
+                        "no build of an outdated dependency meets the bound"
+                    );
+                    resolution.unresolved.push(mod_id.clone());
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(mod_id, %err, "could not look up a newer build of an outdated dependency");
+                    resolution.unresolved.push(mod_id.clone());
+                    continue;
+                }
+            };
+            let project_id = resolved.version.project_id.clone();
+            if root.is_some_and(|root| root.project_id == project_id)
+                || resolution.raised_range(&project_id).is_some()
+            {
+                continue;
+            }
+            seen.insert(project_id.clone());
+            queue.extend(
+                resolved
+                    .version
+                    .dependencies
+                    .iter()
+                    .filter(|dep| is_required(dep))
+                    .map(|dep| (dep.clone(), 2)),
+            );
+            resolution.raised.push((project_id, range.clone()));
+            resolution.install.push(resolved);
+        }
+    }
 
     // Read only once something fails to resolve, it opens every jar in the cluster
     let mut installed_mod_ids: Option<HashSet<String>> = None;
-
-    let mut queue: VecDeque<(VersionDependency, usize)> = root
-        .dependencies
-        .iter()
-        .filter(|dep| is_required(dep))
-        .map(|dep| (dep.clone(), 1))
-        .collect();
 
     while let Some((dep, depth)) = queue.pop_front() {
         if let Some(project_id) = &dep.project_id
@@ -126,69 +214,41 @@ pub async fn resolve_required(
     Ok(resolution)
 }
 
-/// Lookups run before a launch when updates apply there, so a slow provider
-/// gives up the raise instead of holding the game back
-const RAISE_LOOKUP_BUDGET: Duration = Duration::from_secs(20);
-
-/// An enabled mod in the cluster and what its fabric.mod.json says
+/// An enabled mod in the cluster and what its jar says
 #[derive(Debug, Clone)]
-pub struct InstalledCopy {
-    pub hash: String,
-    pub provider: Option<ProviderId>,
-    pub project_id: Option<String>,
-    pub bundled: bool,
-    pub facts: FabricFacts,
+struct InstalledCopy {
+    hash: String,
+    provider: Option<ProviderId>,
+    project_id: Option<String>,
+    bundled: bool,
+    deps: JarDependencies,
 }
 
-#[derive(Debug, Clone)]
-pub struct OutdatedDependency {
-    pub dependency: ResolvedDependency,
-    pub range: VersionRange,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct OutdatedCheck {
-    pub raise: Vec<OutdatedDependency>,
-    pub copies: Vec<InstalledCopy>,
-}
-
-/// Installed mods older than the lower bounds `root_hash`'s fabric.mod.json puts
-/// on them, each paired with a build that meets the bound. Provider dependency
-/// lists name projects but not versions, so [`resolve_required`] counts any
-/// installed copy as enough, and the bounds are only known once the root jar is
-/// downloaded.
-#[tracing::instrument(level = "debug", skip(ctx))]
-pub async fn resolve_outdated(
-    provider_id: ProviderId,
-    root_hash: &str,
-    cluster_id: i64,
-    ctx: &ContentCtx,
-) -> ContentResult<OutdatedCheck> {
-    let Some(root) = cached_fabric_facts(root_hash, ctx).await else {
-        return Ok(OutdatedCheck::default());
-    };
-    if root.minimums.is_empty() {
-        return Ok(OutdatedCheck::default());
+impl InstalledCopy {
+    /// `Some` when the jar or one nested in it answers to `mod_id`, holding the version if known
+    fn version_of(&self, mod_id: &str) -> Option<Option<&str>> {
+        let provides = self.deps.provides.iter().chain(&self.deps.bundled);
+        provides
+            .into_iter()
+            .any(|id| id == mod_id)
+            .then(|| self.deps.versions.get(mod_id).map(String::as_str))
     }
+}
 
-    let provider = ctx.providers.get(provider_id)?;
-    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+async fn installed_copies(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<Vec<InstalledCopy>> {
     let bundled: HashSet<String> = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
         .await?
         .into_iter()
         .map(|row| row.hash)
         .collect();
-
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    let copies: Vec<InstalledCopy> = futures_util::future::join_all(
+    Ok(futures_util::future::join_all(
         linked
             .into_iter()
-            .filter(|info| {
-                info.enabled && info.content_type == ContentType::Mod && info.hash != root_hash
-            })
+            .filter(|info| info.enabled && info.content_type == ContentType::Mod)
             .map(async |info| {
                 Some(InstalledCopy {
-                    facts: cached_fabric_facts(&info.hash, ctx).await?,
+                    deps: cached_jar_dependencies(&info.hash, ctx).await?,
                     bundled: bundled.contains(&info.hash),
                     hash: info.hash,
                     provider: info.provider,
@@ -199,92 +259,123 @@ pub async fn resolve_outdated(
     .await
     .into_iter()
     .flatten()
-    .collect();
+    .collect())
+}
 
-    let mut raise: Vec<OutdatedDependency> = Vec::new();
-    let lookups = async {
-        for (mod_id, range) in &root.minimums {
-            if !needs_raise(&copies, mod_id, range) {
-                continue;
-            }
+/// True when the cluster has `mod_id` and every copy of it, nested ones
+/// included, is under `range`. A copy with no readable version counts as new enough.
+fn needs_raise(copies: &[InstalledCopy], mod_id: &str, range: &VersionRange) -> bool {
+    let mut versions = copies
+        .iter()
+        .filter_map(|copy| copy.version_of(mod_id))
+        .peekable();
+    versions.peek().is_some() && versions.all(|version| below_minimum(version, range))
+}
 
-            let project_id = copies
-                .iter()
-                .filter(|copy| copy.facts.provided.ids.contains(mod_id))
-                .find_map(|copy| {
-                    (copy.provider == Some(provider_id))
-                        .then(|| copy.project_id.clone())
-                        .flatten()
-                });
-            let resolved = async {
-                let target = match project_id {
-                    Some(project_id) => {
-                        pick_mod_version(provider, &project_id, Some(range), &cluster, ctx)
-                            .await?
-                            .map(|version| (project_id, version.version_id))
-                    }
-                    None => {
-                        find_mod_for_cluster(provider, mod_id, None, Some(range), cluster_id, ctx)
-                            .await?
-                            .map(|target| (target.project_id, target.version_id))
-                    }
-                };
-                let Some((project_id, version_id)) = target else {
-                    return Ok(None);
-                };
-                let version = provider.get_version(&project_id, &version_id, ctx).await?;
-                let project = provider.get_project(&version.project_id, ctx).await?;
-                ContentResult::Ok(Some(ResolvedDependency { project, version }))
-            }
-            .await;
+/// The project for `mod_id`: the one an installed copy came from, else the one
+/// the root's provider listing names for it. A local jar has no listing, so it
+/// falls back to the same search the missing-mod install uses.
+#[allow(clippy::too_many_arguments)]
+async fn raise_target(
+    provider: &dyn PackageProvider,
+    provider_id: ProviderId,
+    root: Option<&VersionDetail>,
+    copies: &[InstalledCopy],
+    mod_id: &str,
+    range: &VersionRange,
+    cluster: &ClusterRow,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<ResolvedDependency>> {
+    let installed = copies
+        .iter()
+        .filter(|copy| copy.provider == Some(provider_id))
+        .filter(|copy| copy.deps.provides.iter().any(|id| id == mod_id))
+        .find_map(|copy| copy.project_id.clone());
+    let project_id = match (installed, root) {
+        (Some(project_id), _) => Some(project_id),
+        (None, Some(root)) => listed_project(provider, root, mod_id, ctx).await,
+        (None, None) => find_mod_for_cluster(provider, mod_id, None, Some(range), cluster.id, ctx)
+            .await?
+            .map(|target| target.project_id),
+    };
+    let Some(project_id) = project_id else {
+        return Ok(None);
+    };
+    let Some(pick) = pick_mod_version(provider, &project_id, Some(range), cluster, ctx).await?
+    else {
+        return Ok(None);
+    };
+    let version = provider
+        .get_version(&project_id, &pick.version_id, ctx)
+        .await?;
+    let project = provider.get_project(&version.project_id, ctx).await?;
+    Ok(Some(ResolvedDependency { project, version }))
+}
 
-            match resolved {
-                Ok(Some(dependency)) => {
-                    if !raise
-                        .iter()
-                        .any(|known| known.dependency.project.id == dependency.project.id)
-                    {
-                        raise.push(OutdatedDependency {
-                            dependency,
-                            range: range.clone(),
-                        });
-                    }
-                }
-                Ok(None) => tracing::warn!(
-                    mod_id,
-                    ?range,
-                    "no build of an outdated dependency meets the bound"
-                ),
-                Err(err) => {
-                    tracing::warn!(mod_id, %err, "could not look up a newer build of an outdated dependency")
-                }
-            }
+async fn listed_project(
+    provider: &dyn PackageProvider,
+    root: &VersionDetail,
+    mod_id: &str,
+    ctx: &ContentCtx,
+) -> Option<String> {
+    let wanted: Vec<String> = std::iter::once(mod_id)
+        .chain(published_alias(mod_id))
+        .map(squash)
+        .collect();
+    for project_id in root
+        .dependencies
+        .iter()
+        .filter(|dep| is_required(dep))
+        .filter_map(|dep| dep.project_id.as_deref())
+    {
+        if let Ok(project) = provider.get_project(project_id, ctx).await
+            && wanted.contains(&squash(&project.slug))
+        {
+            return Some(project.id);
+        }
+    }
+    None
+}
+
+/// Switches off what Fabric or Forge would load next to the raised build as a
+/// duplicate: user copies with the same mod id under `range`. Bundle copies are
+/// left to the launch, which already skips a bundle copy the user has their own build of.
+pub async fn switch_off_outdated_copies(
+    cluster_id: i64,
+    raised_hash: &str,
+    range: &VersionRange,
+    ctx: &ContentCtx,
+) {
+    let raised_enabled = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, raised_hash)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|link| link.enabled != 0);
+    if !raised_enabled {
+        return;
+    }
+    let Some(raised_id) = artifact_mod_id(raised_hash, ctx).await else {
+        return;
+    };
+    let copies = match installed_copies(cluster_id, ctx).await {
+        Ok(copies) => copies,
+        Err(err) => {
+            tracing::warn!(%err, "could not list copies an updated dependency replaces");
+            return;
         }
     };
-    if tokio::time::timeout(RAISE_LOOKUP_BUDGET, lookups)
-        .await
-        .is_err()
-    {
-        tracing::warn!("gave up looking up newer builds of outdated dependencies");
+
+    let stale = stale_copies(&copies, raised_hash, &raised_id.to_ascii_lowercase(), range);
+    if stale.is_empty() {
+        return;
     }
-
-    Ok(OutdatedCheck { raise, copies })
+    tracing::info!(cluster_id, mod_id = %raised_id, ?stale, "switching off older copies the updated dependency replaces");
+    if let Err(err) = PackageStore::disable_artifacts(cluster_id, &stale, &[], ctx).await {
+        tracing::warn!(%err, "could not switch off older copies of an updated dependency");
+    }
 }
 
-/// True when the cluster has `mod_id` and every enabled copy of it is under `range`
-fn needs_raise(copies: &[InstalledCopy], mod_id: &str, range: &VersionRange) -> bool {
-    let mut providing = copies
-        .iter()
-        .filter(|copy| copy.facts.provided.ids.iter().any(|id| id == mod_id))
-        .peekable();
-    providing.peek().is_some()
-        && providing.all(|copy| below_minimum(copy.facts.provided.version.as_deref(), range))
-}
-
-/// Copies Fabric would load next to the raised build as a duplicate: the same
-/// mod id and under the bound. Bundle copies are left to the launch, which
-/// already skips a bundle copy the user has their own build of.
-pub fn stale_copies(
+fn stale_copies(
     copies: &[InstalledCopy],
     raised_hash: &str,
     raised_id: &str,
@@ -293,37 +384,37 @@ pub fn stale_copies(
     copies
         .iter()
         .filter(|copy| !copy.bundled && copy.hash != raised_hash)
-        .filter(|copy| copy.facts.provided.ids.first().map(String::as_str) == Some(raised_id))
-        .filter(|copy| below_minimum(copy.facts.provided.version.as_deref(), range))
+        .filter(|copy| copy.deps.provides.iter().any(|id| id == raised_id))
+        .filter(|copy| below_minimum(copy.deps.versions.get(raised_id).map(String::as_str), range))
         .map(|copy| copy.hash.clone())
         .collect()
 }
 
-/// Artifacts are stored by content hash, so a jar's facts never change
-pub async fn cached_fabric_facts(hash: &str, ctx: &ContentCtx) -> Option<FabricFacts> {
-    static FACTS: Mutex<BTreeMap<String, Option<FabricFacts>>> = Mutex::new(BTreeMap::new());
+/// Artifacts are stored by content hash, so a jar's dependencies never change
+async fn cached_jar_dependencies(hash: &str, ctx: &ContentCtx) -> Option<JarDependencies> {
+    static DEPS: Mutex<BTreeMap<String, JarDependencies>> = Mutex::new(BTreeMap::new());
     static READS: Semaphore = Semaphore::const_new(16);
 
-    if let Some(facts) = FACTS
+    if let Some(deps) = DEPS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(hash)
     {
-        return facts.clone();
+        return Some(deps.clone());
     }
 
     let jar = artifact_path(hash, ctx).await?;
-    let facts = {
-        let _permit = READS.acquire().await;
-        read_jar_fabric_facts(&jar).await
-    };
-    if facts.is_some() || polyio::try_exists(&jar).await.unwrap_or(false) {
-        FACTS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(hash.to_owned(), facts.clone());
+    if !polyio::try_exists(&jar).await.unwrap_or(false) {
+        return None;
     }
-    facts
+    let deps = {
+        let _permit = READS.acquire().await;
+        read_jar_dependencies(&jar).await
+    };
+    DEPS.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(hash.to_owned(), deps.clone());
+    Some(deps)
 }
 
 fn below_minimum(version: Option<&str>, range: &VersionRange) -> bool {
@@ -813,7 +904,6 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     use super::*;
-    use crate::packages::local_manifest::ProvidedMod;
 
     #[test]
     fn a_version_is_offered_only_for_the_game_version_it_names() {
@@ -1077,17 +1167,19 @@ mod tests {
     }
 
     fn copy(hash: &str, bundled: bool, ids: &[&str], version: &str) -> InstalledCopy {
+        let ids: Vec<String> = ids.iter().map(|id| (*id).to_string()).collect();
         InstalledCopy {
             hash: hash.to_string(),
             provider: None,
             project_id: None,
             bundled,
-            facts: FabricFacts {
-                provided: ProvidedMod {
-                    ids: ids.iter().map(|id| (*id).to_string()).collect(),
-                    version: Some(version.to_string()),
-                },
-                minimums: Vec::new(),
+            deps: JarDependencies {
+                versions: ids
+                    .iter()
+                    .map(|id| (id.clone(), version.to_string()))
+                    .collect(),
+                provides: ids,
+                ..JarDependencies::default()
             },
         }
     }
@@ -1097,13 +1189,20 @@ mod tests {
         let bound = VersionRange::at_least("1.10.0");
         let old = copy("old", false, &["oneconfig", "oneconfigv1"], "1.9.5");
         let new = copy("new", true, &["oneconfig", "oneconfigv1"], "1.10.0");
+        let mut nesting = copy("nesting", false, &["polyplus"], "2.0.0");
+        nesting.deps.bundled = vec!["oneconfigv1".to_string()];
+        nesting
+            .deps
+            .versions
+            .insert("oneconfigv1".to_string(), "1.10.2".to_string());
 
         assert!(needs_raise(
             std::slice::from_ref(&old),
             "oneconfigv1",
             &bound
         ));
-        assert!(!needs_raise(&[old, new], "oneconfigv1", &bound));
+        assert!(!needs_raise(&[old.clone(), new], "oneconfigv1", &bound));
+        assert!(!needs_raise(&[old, nesting], "oneconfigv1", &bound));
         assert!(!needs_raise(&[], "oneconfigv1", &bound));
     }
 

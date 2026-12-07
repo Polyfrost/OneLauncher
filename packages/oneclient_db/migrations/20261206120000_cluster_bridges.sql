@@ -28,12 +28,10 @@ SELECT ca.cluster_id, bp.bridge
 FROM cluster_artifacts ca
 JOIN provider_releases pr ON pr.hash = ca.hash
 JOIN bridge_projects bp ON bp.provider = pr.provider AND bp.project_id = pr.project_id
-WHERE ca.enabled = 1
 UNION ALL
 SELECT ca.cluster_id, ba.bridge
 FROM cluster_artifacts ca
-JOIN bridge_artifacts ba ON ba.hash = ca.hash
-WHERE ca.enabled = 1;
+JOIN bridge_artifacts ba ON ba.hash = ca.hash;
 
 ALTER TABLE clusters ADD COLUMN bridges INTEGER NOT NULL DEFAULT 0;
 
@@ -42,16 +40,7 @@ SET bridges = (SELECT COALESCE(MAX(bridge & 1), 0) | COALESCE(MAX(bridge & 2), 0
 
 CREATE TRIGGER cluster_bridges_on_link
 AFTER INSERT ON cluster_artifacts
-WHEN NEW.enabled = 1 AND EXISTS (SELECT 1 FROM bridge_hashes WHERE hash = NEW.hash)
-BEGIN
-    UPDATE clusters
-    SET bridges = (SELECT COALESCE(MAX(bridge & 1), 0) | COALESCE(MAX(bridge & 2), 0) FROM cluster_bridge_links WHERE cluster_id = NEW.cluster_id)
-    WHERE id = NEW.cluster_id;
-END;
-
-CREATE TRIGGER cluster_bridges_on_toggle
-AFTER UPDATE OF enabled ON cluster_artifacts
-WHEN NEW.enabled IS NOT OLD.enabled AND EXISTS (SELECT 1 FROM bridge_hashes WHERE hash = NEW.hash)
+WHEN EXISTS (SELECT 1 FROM bridge_hashes WHERE hash = NEW.hash)
 BEGIN
     UPDATE clusters
     SET bridges = (SELECT COALESCE(MAX(bridge & 1), 0) | COALESCE(MAX(bridge & 2), 0) FROM cluster_bridge_links WHERE cluster_id = NEW.cluster_id)
@@ -74,6 +63,16 @@ BEGIN
     UPDATE clusters
     SET bridges = (SELECT COALESCE(MAX(bridge & 1), 0) | COALESCE(MAX(bridge & 2), 0) FROM cluster_bridge_links WHERE cluster_id = clusters.id)
     WHERE id IN (SELECT cluster_id FROM cluster_artifacts WHERE hash = NEW.hash);
+END;
+
+CREATE TRIGGER cluster_bridges_on_release_changed
+AFTER UPDATE OF hash, provider, project_id ON provider_releases
+WHEN EXISTS (SELECT 1 FROM bridge_projects WHERE provider = OLD.provider AND project_id = OLD.project_id)
+    OR EXISTS (SELECT 1 FROM bridge_projects WHERE provider = NEW.provider AND project_id = NEW.project_id)
+BEGIN
+    UPDATE clusters
+    SET bridges = (SELECT COALESCE(MAX(bridge & 1), 0) | COALESCE(MAX(bridge & 2), 0) FROM cluster_bridge_links WHERE cluster_id = clusters.id)
+    WHERE id IN (SELECT cluster_id FROM cluster_artifacts WHERE hash IN (OLD.hash, NEW.hash));
 END;
 
 CREATE TRIGGER cluster_bridges_on_release_removed

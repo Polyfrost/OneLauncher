@@ -14,7 +14,9 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::browser_package_update as update_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
-use oneclient_db::models::{BrowserPackageUpdateRow, ClusterRow, SeenStatus};
+use oneclient_db::models::{
+    BrowserPackageUpdateRow, BundleTrackedArtifactRow, ClusterRow, SeenStatus,
+};
 use oneclient_events::GroupedProgressChild;
 
 use crate::ctx::ContentCtx;
@@ -102,31 +104,33 @@ impl Candidate {
     }
 }
 
-pub(crate) fn bundle_packages(
-    linked: &[LinkedArtifactInfo],
-    bundle_hashes: &HashSet<String>,
-) -> HashSet<PackageKey> {
-    linked
+pub(crate) fn bundle_projects(tracked: &[BundleTrackedArtifactRow]) -> HashSet<String> {
+    tracked
         .iter()
-        .filter(|info| bundle_hashes.contains(&info.hash))
-        .filter_map(PackageKey::of)
+        .filter_map(|row| row.package_id.clone())
         .collect()
 }
 
+/// A bridged build is never shipped by a bundle, so only native copies share
+/// the bundle's project
 fn bundle_owned(
     info: &LinkedArtifactInfo,
     bundle_hashes: &HashSet<String>,
-    bundle_projects: &HashSet<PackageKey>,
+    bundle_projects: &HashSet<String>,
 ) -> bool {
     bundle_hashes.contains(&info.hash)
-        || PackageKey::of(info).is_some_and(|key| bundle_projects.contains(&key))
+        || (info.bridged.is_none()
+            && info
+                .project_id
+                .as_ref()
+                .is_some_and(|id| bundle_projects.contains(id)))
 }
 
 /// A missing bundle tracking row is the marker for "the user added this themselves"
 pub(crate) fn browser_installed_any(
     linked: &[LinkedArtifactInfo],
     bundle_hashes: &HashSet<String>,
-    bundle_projects: &HashSet<PackageKey>,
+    bundle_projects: &HashSet<String>,
 ) -> Vec<Candidate> {
     linked
         .iter()
@@ -176,8 +180,8 @@ async fn check_updates(
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
 
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let bundle_projects = bundle_projects(&tracked);
     let bundle_hashes: HashSet<String> = tracked.into_iter().map(|row| row.hash).collect();
-    let bundle_projects = bundle_packages(&linked, &bundle_hashes);
 
     let installed = browser_installed_any(&linked, &bundle_hashes, &bundle_projects);
     let mut check = BrowserUpdateCheck {
@@ -805,12 +809,9 @@ mod tests {
         neoforge.bridged = Some(GameLoader::NeoForge);
         let linked = [bundle, neoforge];
         let bundle_hashes: HashSet<String> = ["a".to_string()].into_iter().collect();
+        let bundle_projects: HashSet<String> = ["rl".to_string()].into_iter().collect();
 
-        let found = browser_installed_any(
-            &linked,
-            &bundle_hashes,
-            &bundle_packages(&linked, &bundle_hashes),
-        );
+        let found = browser_installed_any(&linked, &bundle_hashes, &bundle_projects);
 
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].hash, "b");
@@ -824,14 +825,8 @@ mod tests {
             linked("b", Some(ProviderId::Modrinth), Some("rl"), Some("v2")),
         ];
         let bundle_hashes: HashSet<String> = ["a".to_string()].into_iter().collect();
+        let bundle_projects: HashSet<String> = ["rl".to_string()].into_iter().collect();
 
-        assert!(
-            browser_installed_any(
-                &linked,
-                &bundle_hashes,
-                &bundle_packages(&linked, &bundle_hashes)
-            )
-            .is_empty()
-        );
+        assert!(browser_installed_any(&linked, &bundle_hashes, &bundle_projects).is_empty());
     }
 }

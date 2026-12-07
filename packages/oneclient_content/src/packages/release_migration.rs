@@ -7,7 +7,6 @@ use tokio::sync::OnceCell;
 use chrono::Utc;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_db::dao::artifact as artifact_dao;
-use oneclient_db::dao::cluster as cluster_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
 use oneclient_db::dao::release_migration_waitlist as waitlist_dao;
 use oneclient_db::models::{ClusterRow, ReleaseMigrationWaitlistRow, SeenStatus};
@@ -16,7 +15,7 @@ use oneclient_events::GroupedProgressChild;
 use crate::bundles::{BundlesManager, enabled_bundle_projects};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::bridge::{Bridge, PackageKey, resolve_as};
+use crate::packages::bridge::{Bridge, Bridging, PackageKey, resolve_as};
 use crate::packages::dependencies::{
     ResolvedDependency, resolve_one, resolves_dependencies, supports_game_version,
 };
@@ -24,7 +23,7 @@ use crate::packages::store::PackageStore;
 use crate::packages::types::{
     DependencyKind, InstalledPackage, ProjectDetail, VersionDependency, VersionDetail,
 };
-use crate::packages::updates::{Candidate, browser_installed_any, bundle_packages};
+use crate::packages::updates::{Candidate, browser_installed_any, bundle_projects};
 
 pub const MIGRATED_CONTENT_TYPES: [ContentType; 3] = [
     ContentType::Mod,
@@ -82,6 +81,13 @@ pub struct ReleaseMigrationDependency {
 impl ReleaseMigrationPackage {
     fn package(&self) -> PackageKey {
         PackageKey::new(self.provider, self.project_id.clone(), self.bridged)
+    }
+
+    /// Bridges go in before anything else so the bridged builds that follow
+    /// find them in the target
+    #[must_use]
+    pub fn is_bridge(&self) -> bool {
+        self.bridged.is_none() && Bridge::of_project(self.provider, &self.project_id).is_some()
     }
 }
 
@@ -146,8 +152,8 @@ fn version_label(version: &VersionDetail) -> String {
 async fn migratable_candidates(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<Vec<Candidate>> {
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let bundle_projects = bundle_projects(&tracked);
     let bundle_hashes: HashSet<String> = tracked.into_iter().map(|row| row.hash).collect();
-    let bundle_projects = bundle_packages(&linked, &bundle_hashes);
 
     Ok(
         browser_installed_any(&linked, &bundle_hashes, &bundle_projects)
@@ -257,6 +263,13 @@ async fn target_projects(
             .iter()
             .filter_map(PackageKey::of)
             .collect();
+    // The tracking row stores only the project id, so it stands for a native
+    // copy from either provider
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, target_cluster_id).await?;
+    for project_id in bundle_projects(&tracked) {
+        projects.insert(PackageKey::native(ProviderId::Modrinth, project_id.clone()));
+        projects.insert(PackageKey::native(ProviderId::CurseForge, project_id));
+    }
     match enabled_bundle_projects(target_cluster_id, bundles, ctx).await {
         Ok(from_bundles) => projects.extend(from_bundles),
         Err(err) => tracing::warn!(
@@ -494,6 +507,7 @@ async fn evaluate_candidates(
     let target_loader =
         GameLoader::from_repr(target.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
     let mut evaluation = Evaluation::default();
+    let candidates = native_on_target(candidates, Bridging::of(target));
 
     let mut offered: Vec<ReleaseMigrationPackage> = Vec::new();
 
@@ -566,7 +580,63 @@ async fn evaluate_candidates(
         return evaluation;
     }
 
+    let (offered, unbridged) = split_unbridged(offered, Bridging::of(target));
+    evaluation.unavailable.extend(unbridged);
+
     resolve_migration_packages(offered, target, present, cache, ctx, evaluation).await
+}
+
+/// A build the target loads by itself is migrated as a native copy. When the
+/// source also has a native copy of that project, only one of them is kept.
+fn native_on_target(candidates: Vec<Candidate>, target: Bridging) -> Vec<Candidate> {
+    let mut seen: HashSet<PackageKey> = HashSet::new();
+    candidates
+        .into_iter()
+        .map(|mut candidate| {
+            if candidate
+                .bridged
+                .is_some_and(|loader| target.loads_natively(loader))
+            {
+                candidate.bridged = None;
+            }
+            candidate
+        })
+        .filter(|candidate| seen.insert(candidate.package()))
+        .collect()
+}
+
+/// A bridged build only works once its bridge is in the target, either already
+/// or as a package of the same migration. Otherwise it waits with the
+/// bridge for a build of the new version.
+fn split_unbridged(
+    offered: Vec<ReleaseMigrationPackage>,
+    target: Bridging,
+) -> (Vec<ReleaseMigrationPackage>, Vec<ReleaseMigrationSkip>) {
+    let bridging = offered
+        .iter()
+        .filter(|package| package.is_bridge())
+        .filter_map(|package| Bridge::of_project(package.provider, &package.project_id))
+        .fold(target, Bridging::with);
+
+    let (kept, unbridged): (Vec<_>, Vec<_>) = offered.into_iter().partition(|package| {
+        package
+            .bridged
+            .is_none_or(|loader| bridging.carries(loader))
+    });
+    let skipped = unbridged
+        .into_iter()
+        .map(|package| ReleaseMigrationSkip {
+            source_hash: package.source_hash,
+            enabled: package.enabled,
+            provider: package.provider,
+            project_id: package.project_id,
+            bridged: package.bridged,
+            content_type: package.content_type,
+            display_name: package.display_name,
+            reason: SkipReason::NoCompatibleVersion,
+        })
+        .collect();
+    (kept, skipped)
 }
 
 /// Re-resolves the selected packages against current links. The caller holds
@@ -895,6 +965,16 @@ pub async fn process_waitlist(
         let mut names = Vec::new();
         let mut blocked: HashSet<String> = HashSet::new();
 
+        let (bridges, others): (Vec<_>, Vec<_>) = evaluation
+            .packages
+            .iter()
+            .partition(|package| package.is_bridge());
+        for package in bridges {
+            if apply_waitlisted_package(cluster_id, package, ctx).await? {
+                names.push(package.display_name.clone());
+            }
+        }
+
         for dependency in &evaluation.dependencies {
             let enabled = dependency.enabled_for(&evaluation.packages);
             match apply_release_migration_dependency(cluster_id, dependency, enabled, None, ctx)
@@ -920,25 +1000,12 @@ pub async fn process_waitlist(
             }
         }
 
-        for package in &evaluation.packages {
+        for package in others {
             if blocked.contains(&package.source_hash) {
                 continue;
             }
-            match apply_release_migration_package(cluster_id, package, None, ctx).await {
-                Ok(_) => {
-                    waitlist_dao::delete(
-                        &ctx.db,
-                        cluster_id,
-                        package.provider as i64,
-                        &package.project_id,
-                        waitlist_loader(package.bridged),
-                    )
-                    .await?;
-                    names.push(package.display_name.clone());
-                }
-                Err(err) => {
-                    tracing::warn!(package = %package.display_name, %err, "waitlisted package failed to install")
-                }
+            if apply_waitlisted_package(cluster_id, package, ctx).await? {
+                names.push(package.display_name.clone());
             }
         }
 
@@ -962,6 +1029,30 @@ pub async fn process_waitlist(
     Ok(installs)
 }
 
+async fn apply_waitlisted_package(
+    cluster_id: i64,
+    package: &ReleaseMigrationPackage,
+    ctx: &ContentCtx,
+) -> ContentResult<bool> {
+    match apply_release_migration_package(cluster_id, package, None, ctx).await {
+        Ok(_) => {
+            waitlist_dao::delete(
+                &ctx.db,
+                cluster_id,
+                package.provider as i64,
+                &package.project_id,
+                waitlist_loader(package.bridged),
+            )
+            .await?;
+            Ok(true)
+        }
+        Err(err) => {
+            tracing::warn!(package = %package.display_name, %err, "waitlisted package failed to install");
+            Ok(false)
+        }
+    }
+}
+
 #[tracing::instrument(level = "debug", skip(dependency, child, ctx), fields(project_id = %dependency.project.id))]
 pub async fn apply_release_migration_dependency(
     target_cluster_id: i64,
@@ -970,7 +1061,7 @@ pub async fn apply_release_migration_dependency(
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
-    keep_bridge(target_cluster_id, dependency.bridged, ctx).await?;
+    ensure_bridged(target_cluster_id, dependency.bridged, ctx).await?;
     let (installed, _) = PackageStore::install_to_cluster(
         dependency.provider,
         &dependency.project,
@@ -1007,7 +1098,7 @@ pub async fn apply_release_migration_package(
         .get_project(&package.project_id, ctx)
         .await?;
 
-    keep_bridge(target_cluster_id, package.bridged, ctx).await?;
+    ensure_bridged(target_cluster_id, package.bridged, ctx).await?;
     let (installed, _) = PackageStore::install_to_cluster(
         package.provider,
         &project,
@@ -1031,15 +1122,23 @@ pub async fn apply_release_migration_package(
     Ok(installed.hash)
 }
 
-async fn keep_bridge(
+/// A bridged build installed without its bridge would count as the native
+/// copy and replace it
+async fn ensure_bridged(
     target_cluster_id: i64,
     bridged: Option<GameLoader>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
-    if let Some(bridge) = bridged.and_then(Bridge::carrying) {
-        cluster_dao::add_bridges(&ctx.db, target_cluster_id, bridge.bit()).await?;
+    let Some(loader) = bridged else {
+        return Ok(());
+    };
+    let target = PackageStore::get_cluster(target_cluster_id, ctx).await?;
+    if Bridging::of(&target).carries(loader) {
+        return Ok(());
     }
-    Ok(())
+    Err(crate::error::ContentError::InvalidData {
+        reason: format!("The target has no bridge for {loader:?} mods"),
+    })
 }
 
 #[cfg(test)]
@@ -1165,6 +1264,86 @@ mod tests {
         let present: HashSet<PackageKey> = [candidate("fabric", None).package()].into();
         assert!(present.contains(&candidate("fabric-new", None).package()));
         assert!(!present.contains(&candidate("neoforge", Some(GameLoader::NeoForge)).package()));
+    }
+
+    fn offered(project_id: &str, bridged: Option<GameLoader>) -> ReleaseMigrationPackage {
+        let neoforge = version(&["26.3"], vec![GameLoader::NeoForge]);
+        ReleaseMigrationPackage {
+            source_hash: format!("{project_id}-{bridged:?}"),
+            enabled: true,
+            provider: ProviderId::Modrinth,
+            project_id: project_id.into(),
+            bridged,
+            content_type: ContentType::Mod,
+            display_name: project_id.into(),
+            version_name: version_label(&neoforge),
+            version: neoforge,
+            size: 1,
+        }
+    }
+
+    #[test]
+    fn a_bridged_build_waits_while_its_bridge_has_no_build() {
+        let fabric = Bridging::new(GameLoader::Fabric, "26.3", 0);
+        let (kept, skipped) = split_unbridged(
+            vec![
+                offered("resourcefullib", None),
+                offered("resourcefullib", Some(GameLoader::NeoForge)),
+            ],
+            fabric,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].bridged, None);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].bridged, Some(GameLoader::NeoForge));
+        assert_eq!(skipped[0].reason, SkipReason::NoCompatibleVersion);
+    }
+
+    #[test]
+    fn a_bridged_build_migrates_with_its_bridge() {
+        let fabric = Bridging::new(GameLoader::Fabric, "26.3", 0);
+        let (kept, skipped) = split_unbridged(
+            vec![
+                offered("t87XZEqv", None),
+                offered("resourcefullib", Some(GameLoader::NeoForge)),
+            ],
+            fabric,
+        );
+        assert_eq!(kept.len(), 2);
+        assert!(skipped.is_empty());
+        assert!(kept[0].is_bridge());
+        assert!(!kept[1].is_bridge());
+
+        let (kept, _) = split_unbridged(
+            vec![offered("resourcefullib", Some(GameLoader::NeoForge))],
+            fabric.with(Bridge::Kilt),
+        );
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn a_build_the_target_loads_itself_migrates_as_native() {
+        let neoforge = Bridging::new(GameLoader::NeoForge, "26.3", 0);
+        let kept = native_on_target(
+            vec![
+                candidate("fabric", None),
+                candidate("neoforge", Some(GameLoader::NeoForge)),
+            ],
+            neoforge,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].hash, "fabric");
+        assert_eq!(kept[0].bridged, None);
+
+        let fabric = Bridging::new(GameLoader::Fabric, "26.3", 0);
+        let kept = native_on_target(
+            vec![
+                candidate("fabric", None),
+                candidate("neoforge", Some(GameLoader::NeoForge)),
+            ],
+            fabric,
+        );
+        assert_eq!(kept.len(), 2);
     }
 
     #[test]

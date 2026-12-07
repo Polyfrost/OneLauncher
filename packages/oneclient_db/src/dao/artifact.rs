@@ -1302,10 +1302,6 @@ mod tests {
         set_enabled_for_hash(&pool, "kilt", 0, &[cluster_id])
             .await
             .unwrap();
-        assert_eq!(bridges(&pool, cluster_id).await, 0);
-        set_enabled_for_hash(&pool, "kilt", 1, &[cluster_id])
-            .await
-            .unwrap();
         assert_eq!(bridges(&pool, cluster_id).await, 1);
 
         record_bridge_artifact(&pool, "connector", 2).await.unwrap();
@@ -1318,5 +1314,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bridges(&pool, cluster_id).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_release_moving_to_another_file_moves_the_bridge() {
+        let pool = pool().await;
+        let cluster_id = seed_cluster(&pool).await;
+        for hash in ["old", "new"] {
+            insert_artifact(&pool, hash, 0, &format!("{hash}.jar"), "x.jar", None)
+                .await
+                .unwrap();
+        }
+        link_cluster_artifact(&pool, cluster_id, "new", "new.jar")
+            .await
+            .unwrap();
+        upsert_provider_release(
+            &pool, 0, "t87XZEqv", "v1", "old", "Kilt", "1", None, "[]", "[]",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bridges(&pool, cluster_id).await, 0);
+
+        upsert_provider_release(
+            &pool, 0, "t87XZEqv", "v1", "new", "Kilt", "1", None, "[]", "[]",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bridges(&pool, cluster_id).await, 1);
     }
 }

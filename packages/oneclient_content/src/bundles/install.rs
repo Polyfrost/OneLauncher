@@ -794,15 +794,16 @@ async fn supersede_outdated_user_copies(
     }
 
     let rows = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let tracked_projects: std::collections::HashSet<String> = rows
+        .iter()
+        .filter_map(|row| row.package_id.clone())
+        .collect();
     let tracked: std::collections::HashSet<String> = rows.into_iter().map(|row| row.hash).collect();
-    let (mine, theirs): (Vec<LinkedArtifactInfo>, Vec<LinkedArtifactInfo>) =
-        PackageStore::list_linked_artifacts(cluster_id, ctx)
-            .await?
-            .into_iter()
-            .partition(|info| !tracked.contains(&info.hash));
-    let tracked_packages: std::collections::HashSet<PackageKey> =
-        theirs.iter().filter_map(PackageKey::of).collect();
-    let mine: Vec<LinkedArtifactInfo> = mine.into_iter().filter(|info| info.enabled).collect();
+    let mine: Vec<LinkedArtifactInfo> = PackageStore::list_linked_artifacts(cluster_id, ctx)
+        .await?
+        .into_iter()
+        .filter(|info| info.enabled && !tracked.contains(&info.hash))
+        .collect();
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let suppressors =
@@ -827,10 +828,10 @@ async fn supersede_outdated_user_copies(
         else {
             continue;
         };
-        let shipped_package = PackageKey::native(*provider, project_id.clone());
-        if tracked_packages.contains(&shipped_package) {
+        if tracked_projects.contains(project_id) {
             continue;
         }
+        let shipped_package = PackageKey::native(*provider, project_id.clone());
         let Some(copy) = mine
             .iter()
             .find(|info| PackageKey::of(info).as_ref() == Some(&shipped_package))

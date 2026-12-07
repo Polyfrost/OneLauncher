@@ -33,6 +33,18 @@ impl Bridge {
         }
     }
 
+    /// The projects seeded into the `bridge_projects` table
+    #[must_use]
+    pub fn of_project(provider: ProviderId, project_id: &str) -> Option<Self> {
+        match (provider, project_id) {
+            (ProviderId::Modrinth, "t87XZEqv") => Some(Self::Kilt),
+            (ProviderId::Modrinth, "u58R1TMW") | (ProviderId::CurseForge, "890127") => {
+                Some(Self::Connector)
+            }
+            _ => None,
+        }
+    }
+
     fn of_mod(id: &str, manifest_text: Option<&str>) -> Option<Self> {
         match id.to_ascii_lowercase().as_str() {
             "kilt" => Some(Self::Kilt),
@@ -99,14 +111,14 @@ impl Bridging {
         self.bridges & bridge.bit() != 0
     }
 
-    fn loads_natively(&self, build: GameLoader) -> bool {
+    pub(crate) fn loads_natively(&self, build: GameLoader) -> bool {
         self.loader.compatible_with(build)
             || (self.loader == GameLoader::NeoForge
                 && build == GameLoader::Forge
                 && self.legacy_forge)
     }
 
-    fn carries(&self, build: GameLoader) -> bool {
+    pub(crate) fn carries(&self, build: GameLoader) -> bool {
         match self.loader {
             GameLoader::Fabric | GameLoader::Quilt => {
                 self.has(Bridge::Kilt) && matches!(build, GameLoader::Forge | GameLoader::NeoForge)
@@ -217,7 +229,7 @@ pub async fn jar_bridge(jar: &Path, manifest: &JarManifest) -> Option<Bridge> {
         Some(id) if manifest.loaders.contains(&GameLoader::Fabric) => {
             Bridge::of_mod(id, None).filter(|bridge| *bridge == Bridge::Kilt)
         }
-        Some(_) => None,
+        Some(id) => Bridge::of_mod(id, None).filter(|bridge| *bridge == Bridge::Connector),
         None => read_jarjar_mods(jar)
             .await
             .iter()

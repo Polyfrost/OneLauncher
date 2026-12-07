@@ -267,15 +267,6 @@ pub async fn set_takes_bundles(pool: &SqlitePool, id: i64) -> Result<(), sqlx::E
     Ok(())
 }
 
-pub async fn add_bridges(pool: &SqlitePool, id: i64, bridges: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE clusters SET bridges = bridges | ? WHERE id = ?")
-        .bind(bridges)
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 pub async fn touch_last_played(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     set_last_played(pool, id, Some(&Utc::now().to_rfc3339())).await
 }

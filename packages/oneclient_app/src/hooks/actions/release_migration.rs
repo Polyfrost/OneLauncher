@@ -817,6 +817,13 @@ impl Actions {
 
             let mut migrated = 0usize;
             let mut blocked: HashSet<String> = HashSet::new();
+            let (bridges, others): (Vec<_>, Vec<_>) =
+                packages.iter().partition(|package| package.is_bridge());
+            for package in bridges {
+                if migrate_package(target.id, package, &session, &content).await {
+                    migrated += 1;
+                }
+            }
             for (dependency, enabled) in &dependencies {
                 let child = session.child(
                     dependency.project.name.clone(),
@@ -845,31 +852,24 @@ impl Actions {
                 child.finish();
             }
 
-            for package in &packages {
-                let child = session.child(
-                    package.display_name.clone(),
-                    1,
-                    oneclient_events::TaskCategory::Packages,
-                );
+            for package in others {
                 if blocked.contains(&package.source_hash) {
                     tracing::warn!(
                         package = %package.display_name,
                         "skipping release migration for a package whose dependency failed"
                     );
-                    child.finish();
+                    session
+                        .child(
+                            package.display_name.clone(),
+                            1,
+                            oneclient_events::TaskCategory::Packages,
+                        )
+                        .finish();
                     continue;
                 }
-                match apply_release_migration_package(target.id, package, Some(&child), &content)
-                    .await
-                {
-                    Ok(_) => migrated += 1,
-                    Err(err) => tracing::warn!(
-                        package = %package.display_name,
-                        error = %err,
-                        "release migration failed for package"
-                    ),
+                if migrate_package(target.id, package, &session, &content).await {
+                    migrated += 1;
                 }
-                child.finish();
             }
 
             if !waitlisted {
@@ -931,4 +931,31 @@ impl Actions {
             super::super::invalidate_cluster_queries().await;
         });
     }
+}
+
+async fn migrate_package(
+    target_id: i64,
+    package: &ReleaseMigrationPackage,
+    session: &oneclient_events::GroupedProgressSession,
+    content: &oneclient_content::ContentCtx,
+) -> bool {
+    let child = session.child(
+        package.display_name.clone(),
+        1,
+        oneclient_events::TaskCategory::Packages,
+    );
+    let migrated =
+        match apply_release_migration_package(target_id, package, Some(&child), content).await {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(
+                    package = %package.display_name,
+                    error = %err,
+                    "release migration failed for package"
+                );
+                false
+            }
+        };
+    child.finish();
+    migrated
 }

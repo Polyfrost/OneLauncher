@@ -71,7 +71,6 @@ impl Component for SettingsLauncher {
             move || v
         });
 
-<<<<<<< HEAD
         let mut cloud_first = use_state(|| true);
         let cloud_dispatch = dispatch.clone();
         use_side_effect(move || {
@@ -84,11 +83,11 @@ impl Component for SettingsLauncher {
             if on {
                 cloud_dispatch.sync_everything_now();
             }
-=======
+        });
+
         let auto_update = use_state({
             let v = settings.auto_update;
             move || v
->>>>>>> 7b27c784 (Surface the automatic update toggle in settings)
         });
 
         let mut first = use_state(|| true);
@@ -144,7 +143,6 @@ impl Component for SettingsLauncher {
                 resettable(toggle(discord_rpc), discord_rpc, defaults.discord_enabled),
             ))
             .child(settings_row(
-<<<<<<< HEAD
                 IconType::DownloadCloud02,
                 t("oneclient.settings.launcher.cloud_sync.title"),
                 t("oneclient.settings.launcher.cloud_sync.description"),
@@ -153,12 +151,12 @@ impl Component for SettingsLauncher {
                     cloud_sync,
                     defaults.cloud_sync.unwrap_or(false),
                 ),
-=======
+            ))
+            .child(settings_row(
                 IconType::RefreshCw01,
                 t("oneclient.settings.launcher.auto_update.title"),
                 t("oneclient.settings.launcher.auto_update.description"),
                 resettable(toggle(auto_update), auto_update, defaults.auto_update),
->>>>>>> 7b27c784 (Surface the automatic update toggle in settings)
             ))
             .child(settings_row(
                 IconType::AlertTriangle,

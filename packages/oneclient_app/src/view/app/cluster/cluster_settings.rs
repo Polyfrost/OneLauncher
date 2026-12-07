@@ -40,12 +40,7 @@ use crate::view::app::launch_syncing;
 use crate::view::app::settings::{
     section_header, settings_row, settings_row_danger, settings_row_disabled,
 };
-<<<<<<< HEAD
-use oneclient_core::clusters::{DirTarget, rank_migration_sources, rank_migration_targets};
-=======
-use crate::state::MigrationDirection;
 use oneclient_core::clusters::{ClusterKind, DirTarget, rank_migration_sources, rank_migration_targets};
->>>>>>> 71142611 (Hide Edit on default OneClient clusters)
 
 use super::cluster_not_found;
 use super::imported_modpacks::ImportedModpacksSection;

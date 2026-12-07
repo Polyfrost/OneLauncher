@@ -7,12 +7,8 @@ use oneclient_content::packages::ContentType;
 use crate::components::{Button, Icon, IconType, TabBar, TabItem};
 use crate::hooks::{
     cluster_content_items, query_is_loading, use_bisect, use_cluster, use_cluster_content,
-<<<<<<< HEAD
     use_dispatch, use_game_snapshot, use_launcher, use_version_metadata,
-=======
-    use_dispatch, use_game_snapshot, use_launcher, use_settings_snapshot, use_version_metadata,
     version_display_description,
->>>>>>> 2cfa1b96 (Make the curated version names and descriptions translatable)
 };
 use crate::i18n::t;
 use crate::routes::Route;

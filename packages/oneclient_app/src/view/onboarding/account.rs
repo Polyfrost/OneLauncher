@@ -1,18 +1,9 @@
 use freya::prelude::*;
 use oneclient_auth::MinecraftAccount;
 
-<<<<<<< HEAD
 use crate::components::{Avatar, Button, Icon, IconType, use_microsoft_login};
 use crate::hooks::{try_default_account, use_current_account};
 use crate::i18n::t;
-=======
-use crate::components::{Avatar, Button, Icon, IconType, TextInput, use_microsoft_login};
-use crate::hooks::{
-    AddOfflineAccountKeys, has_migration_data, try_default_account, use_add_offline_account,
-    use_current_account, use_migration,
-};
-use crate::i18n::{t, tf};
->>>>>>> d7679dfe (Move the language step right after the welcome screen)
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::view::onboarding::{

@@ -15,12 +15,8 @@ use crate::components::{
 };
 use crate::hooks::{
     settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_game_snapshot,
-<<<<<<< HEAD
-    use_launcher, use_version_metadata, use_view_state,
-=======
-    use_launcher, use_settings_snapshot, use_version_metadata, use_view_state,
-    version_display_description, version_display_name,
->>>>>>> 2cfa1b96 (Make the curated version names and descriptions translatable)
+    use_launcher, use_version_metadata, use_view_state, version_display_description,
+    version_display_name,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;

@@ -549,11 +549,7 @@ impl GroupedTasks {
                     )
                 });
             }
-<<<<<<< HEAD
-            let phase = phase.unwrap_or(downloading);
-=======
-            let phase = localize_task_phase_label(phase);
->>>>>>> 5b7efc6e (Translate hardcoded notification phases)
+            let phase = localize_task_phase_label(phase.unwrap_or(downloading));
             return Some(if minecraft {
                 tf("oneclient.notifications.phase.minecraft", &[&phase])
             } else {

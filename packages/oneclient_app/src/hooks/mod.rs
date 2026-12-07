@@ -102,22 +102,14 @@ pub use queries::{
     use_package_versions_when, use_packs_folder_watch, use_player_profile, use_player_skin,
     use_project_web_urls,
     use_provider_versions, use_refresh_account, use_refresh_all_accounts, use_remove_account,
-<<<<<<< HEAD
     use_screenshot_action, use_screenshot_folder_watch, use_set_default_account, use_shadowed_mods,
     use_shared_groups, use_storage_action, use_storage_report, use_terms, use_upload_log,
     use_version_art, use_version_art_gallery, use_version_loaders, use_version_metadata,
-    use_versions, version_list, versions_metadata, versions_total,
+    use_versions, version_display_description, version_display_name, version_list,
+    versions_metadata, versions_total,
 };
 pub use queries::{
     BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation,
-=======
-    use_screenshot_action, use_screenshot_folder_watch, use_set_default_account,
-    use_set_offline_appearance, use_shadowed_mods, use_shared_groups, use_storage_action,
-    use_storage_report, use_terms, use_upload_log, use_version_art, use_version_art_gallery,
-    use_version_loaders, use_version_metadata, use_versions, version_display_description,
-    version_display_name, version_list, versions_metadata,
-    versions_total,
->>>>>>> 2cfa1b96 (Make the curated version names and descriptions translatable)
 };
 pub use queries::{GraphicsBackendQuery, use_graphics_backend, use_has_game_options};
 pub use queries::ClusterSchematicsQuery;

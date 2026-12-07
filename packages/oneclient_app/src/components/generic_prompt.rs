@@ -5,7 +5,9 @@ use freya::prelude::*;
 use oneclient_events::{Answer, ChoiceInput, ChoiceStyle};
 use oneclient_java::JAVA_CHOICE_DOWNLOAD;
 
-use crate::account_prompt::{ACCOUNT_CHOICE_SWITCH, NICK_MARK, nick_paragraph};
+use crate::account_prompt::{
+    ACCOUNT_CHOICE_NEVER, ACCOUNT_CHOICE_SWITCH, NICK_MARK, nick_paragraph,
+};
 use crate::components::{Button, OVERLAY_BASE_LEVEL, OverlayPopup};
 use crate::hooks::{use_dispatch, use_notifications_snapshot};
 use crate::microsoft_java::MICROSOFT_JAVA_CHOICE_INSTALL;
@@ -51,6 +53,7 @@ impl Component for GenericPromptOverlay {
         let mut primary = rect().horizontal().spacing(8.);
 
         let mut dismiss_button = None;
+        let mut trailing_button = None;
         if let Some(dismiss) = prompt.dismiss.clone() {
             let cancel = dispatch.clone();
             let button = Button::new()
@@ -72,7 +75,9 @@ impl Component for GenericPromptOverlay {
             let button = Button::new()
                 .alt(choice.label.replace(NICK_MARK, ""))
                 .child(nick_paragraph(&choice.label).max_lines(1));
+            let trailing = stacked && id == ACCOUNT_CHOICE_NEVER;
             let (button, is_secondary) = match choice.style {
+                _ if trailing => (button.ghost(), true),
                 ChoiceStyle::Primary => (button.primary(), false),
                 ChoiceStyle::Danger => (button.danger(), false),
                 ChoiceStyle::Secondary => (button.secondary(), true),
@@ -104,7 +109,9 @@ impl Component for GenericPromptOverlay {
                 }
                 None => dispatch.answer_prompt(Answer::new(id)),
             });
-            if stacked {
+            if trailing {
+                trailing_button = Some(button.width(Size::fill()));
+            } else if stacked {
                 stack = stack.child(button.width(Size::fill()));
             } else if is_secondary {
                 secondary = secondary.child(button);
@@ -121,7 +128,9 @@ impl Component for GenericPromptOverlay {
             .child(secondary)
             .child(primary);
         let buttons = if stacked {
-            stack.maybe_child(dismiss_button)
+            stack
+                .maybe_child(dismiss_button)
+                .maybe_child(trailing_button)
         } else {
             buttons
         };

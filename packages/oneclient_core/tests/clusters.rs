@@ -237,3 +237,27 @@ async fn picking_a_loader_keeps_a_custom_cluster_update_choice() {
         PackageUpdateMode::Skip
     );
 }
+
+#[tokio::test]
+async fn picking_the_newest_loader_keeps_auto_update() {
+    use oneclient_common::domain::PackageUpdateMode;
+    use oneclient_core::clusters::{
+        ClusterKind, available_loader_update, loader_update_policy, set_loader_version,
+    };
+
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let mut cluster = loader_cluster(&state, ClusterKind::OneClient).await;
+    cluster.mc_loader_version = None;
+    let newest = available_loader_update(&state, &cluster)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let cluster = set_loader_version(&state, cluster.id, newest)
+        .await
+        .unwrap();
+    assert_eq!(
+        loader_update_policy(&state, &cluster).await.unwrap(),
+        PackageUpdateMode::Automatic
+    );
+}

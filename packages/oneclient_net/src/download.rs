@@ -42,6 +42,7 @@ const SLOW_WINDOW: Duration = if cfg!(test) {
 const SLOW_FLOOR_BYTES_PER_SEC: u64 = 64 * 1024;
 const MAX_SLOW_RECONNECTS: u32 = 3;
 const MAX_PART_RESUMES: u32 = 5;
+const RESUME_PROGRESS_BYTES: u64 = 1024 * 1024;
 
 fn part_resume_delay(drops: u32) -> Duration {
     let base = if cfg!(test) {
@@ -50,6 +51,11 @@ fn part_resume_delay(drops: u32) -> Duration {
         Duration::from_secs(1)
     };
     base * (1 << drops.saturating_sub(1).min(4))
+}
+
+fn worth_resuming(err: &reqwest::Error) -> bool {
+    (err.is_connect() || err.is_timeout() || err.is_request())
+        && crate::error::classify_network_failure(err) == crate::error::NetworkFailure::Generic
 }
 
 fn file_request(url: &str, range: Option<(u64, u64)>) -> Result<HttpRequest, RequestError> {
@@ -437,7 +443,9 @@ async fn download_part(
                     .await
                 {
                     Ok(response) => response,
-                    Err(RequestError::ReqwestError(err)) if drops < MAX_PART_RESUMES => {
+                    Err(RequestError::ReqwestError(err))
+                        if drops < MAX_PART_RESUMES && worth_resuming(&err) =>
+                    {
                         drops += 1;
                         tracing::debug!(%url, start, end, got, drops, "range request failed, retrying: {err}");
                         tokio::time::sleep(part_resume_delay(drops)).await;
@@ -510,7 +518,7 @@ async fn download_part(
             break;
         }
         if !slow {
-            if got > connected_at {
+            if got - connected_at >= RESUME_PROGRESS_BYTES {
                 drops = 0;
             }
             if drops >= MAX_PART_RESUMES {
@@ -1017,7 +1025,11 @@ mod tests {
         assert!(!written);
     }
 
-    async fn serve_dropping_first_probe(body: Arc<Vec<u8>>, probes: Arc<AtomicUsize>) -> String {
+    async fn serve_dropping_first_probe(
+        body: Arc<Vec<u8>>,
+        probes: Arc<AtomicUsize>,
+        range_cap: usize,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1052,7 +1064,7 @@ mod tests {
                                 body.len()
                             );
                             let _ = socket.write_all(head.as_bytes()).await;
-                            let _ = socket.write_all(&body[a..=b]).await;
+                            let _ = socket.write_all(&body[a..=b.min(a + range_cap - 1)]).await;
                         }
                         None => {
                             probes.fetch_add(1, Ordering::Relaxed);
@@ -1078,7 +1090,7 @@ mod tests {
                 .collect(),
         );
         let probes = Arc::new(AtomicUsize::new(0));
-        let url = serve_dropping_first_probe(body.clone(), probes.clone()).await;
+        let url = serve_dropping_first_probe(body.clone(), probes.clone(), usize::MAX / 2).await;
 
         let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1095,6 +1107,48 @@ mod tests {
         result.unwrap();
         assert!(written.unwrap() == *body);
         assert_eq!(probes.load(Ordering::Relaxed), 1, "the download restarted");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_keeps_dropping_gives_up() {
+        let body: Arc<Vec<u8>> = Arc::new(
+            (0..RESUMABLE_MIN_SIZE as usize * 2)
+                .map(|i| (i % 251) as u8)
+                .collect(),
+        );
+        let url = serve_dropping_first_probe(body.clone(), Arc::new(AtomicUsize::new(0)), 1).await;
+
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let dest =
+            std::env::temp_dir().join(format!("oneclient-trickle-{}.jar", std::process::id()));
+        let expected = Checksum::sha1(polyio::sha1_bytes(&body));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            download_verified(&client, &events, &url, &dest, Some(&expected), 0, None),
+        )
+        .await
+        .expect("a byte per connection must not keep the download alive forever");
+
+        assert!(result.is_err());
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_worth_resuming() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let err = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+
+        assert!(worth_resuming(&err), "{err:?}");
     }
 
     async fn serve_ignoring_ranges(body: Arc<Vec<u8>>) -> String {

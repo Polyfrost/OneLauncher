@@ -75,6 +75,7 @@ pub async fn install_package(
     ));
     let _ = polyio::remove_dir_all(&staging).await;
 
+    let mut renamed = false;
     let installed = async {
         match package.archive {
             PackageArchive::Zip => polyio::extract_zip(&archive_path, &staging).await?,
@@ -92,6 +93,7 @@ pub async fn install_package(
             polyio::remove_dir_all(&extract_root).await?;
         }
         polyio::rename(&staging, &extract_root).await?;
+        renamed = true;
 
         // Walks the extract root and stats candidates, so it stays off the caller's
         // executor for the same reason the extraction above does
@@ -111,6 +113,9 @@ pub async fn install_package(
 
     if installed.is_err() {
         let _ = polyio::remove_dir_all(&staging).await;
+        if renamed {
+            let _ = polyio::remove_dir_all(&extract_root).await;
+        }
     }
     let _ = polyio::remove_file(&archive_path).await;
     let executable = installed?;
@@ -351,6 +356,57 @@ mod tests {
         let executable = bin.join("java");
         std::fs::write(&executable, b"").unwrap();
         (install, executable)
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_download_keeps_the_existing_install() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let java_dir = java_dir();
+        let existing = java_dir.join("zulu21-corrupt");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("marker"), b"").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let body = b"not a zip";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let mut socket = reader.into_inner();
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            }
+        });
+
+        let package = JavaPackage {
+            download_url: format!("http://{addr}/zulu21-corrupt.zip"),
+            name: "zulu21-corrupt.zip".to_string(),
+            java_version: vec![21],
+            vendor: crate::vendors::JavaVendor::Zulu,
+            archive: PackageArchive::Zip,
+            checksum: None,
+            size: None,
+        };
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+
+        let result = install_package(&package, &net, &events, None).await;
+
+        assert!(result.is_err());
+        assert!(existing.join("marker").exists());
+        assert!(!java_dir.join("zulu21-corrupt.extracting").exists());
+        assert!(!java_dir.join("zulu21-corrupt.zip").exists());
+        std::fs::remove_dir_all(&existing).unwrap();
     }
 
     #[test]

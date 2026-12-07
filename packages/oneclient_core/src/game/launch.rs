@@ -27,7 +27,7 @@ use oneclient_auth::MinecraftAccount;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
-use oneclient_db::dao::java::retarget_profiles;
+use oneclient_db::dao::java::{list_all, pinned_paths, retarget_profiles};
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage, Signal};
 use oneclient_mc::{
@@ -715,7 +715,9 @@ async fn start(
             Err(err) => Exit::Failed(err.to_string()),
         };
 
-        let missing_library = crash_watch.missing_system_library();
+        let missing_library = matches!(outcome, Exit::Observed { success: false, .. })
+            .then(|| crash_watch.missing_system_library())
+            .flatten();
 
         finalize_session(
             &state,
@@ -762,8 +764,9 @@ async fn repair_damaged_java(
         .await
     {
         Ok(Some(fresh)) => {
-            if fresh.absolute_path != java_path
+            if !oneclient_java::same_install(Path::new(java_path), Path::new(&fresh.absolute_path))
                 && retarget_java(state, java_path, &fresh.absolute_path).await
+                && !install_still_used(state, java_path).await
                 && let Err(err) = state.java.remove_runtime(java_path).await
             {
                 tracing::warn!(path = %java_path, "could not remove the damaged Java runtime: {err}");
@@ -793,6 +796,21 @@ async fn repair_damaged_java(
             .error()
             .send(),
     }
+}
+
+async fn install_still_used(state: &LauncherState, java_path: &str) -> bool {
+    let db = &state.services.db;
+    let (Ok(pins), Ok(rows)) = (pinned_paths(db).await, list_all(db).await) else {
+        return true;
+    };
+    let global = state.settings.read().global_game_settings.java_path.clone();
+    pins.into_iter()
+        .chain(global)
+        .chain(rows.into_iter().map(|row| row.absolute_path))
+        .any(|path| {
+            path != java_path
+                && oneclient_java::same_install(Path::new(&path), Path::new(java_path))
+        })
 }
 
 async fn retarget_java(state: &LauncherState, from: &str, to: &str) -> bool {

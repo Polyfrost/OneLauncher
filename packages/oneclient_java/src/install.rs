@@ -106,7 +106,7 @@ pub async fn install_package(
     Ok(executable)
 }
 
-fn retired_path(root: &Path) -> PathBuf {
+pub(crate) fn retired_path(root: &Path) -> PathBuf {
     let mut name = root.file_name().unwrap_or_default().to_os_string();
     name.push(".old");
     root.with_file_name(name)
@@ -121,7 +121,11 @@ async fn retire_and_remove(root: &Path, retired: &Path) -> JavaResult<()> {
     Ok(())
 }
 
-async fn swap_into_place(staging: &Path, extract_root: &Path, retired: &Path) -> JavaResult<()> {
+pub(crate) async fn swap_into_place(
+    staging: &Path,
+    extract_root: &Path,
+    retired: &Path,
+) -> JavaResult<()> {
     let _ = polyio::remove_dir_all(retired).await;
 
     let replacing = polyio::try_exists(extract_root).await.unwrap_or(false);
@@ -204,6 +208,15 @@ fn managed_install_root(executable: &Path) -> JavaResult<Option<PathBuf>> {
 #[must_use]
 pub fn is_launcher_managed(executable: &Path) -> bool {
     managed_install_root(executable).is_ok_and(|root| root.is_some())
+}
+
+#[must_use]
+pub fn same_install(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (managed_install_root(a), managed_install_root(b)),
+            (Ok(Some(a)), Ok(Some(b))) if a == b
+        )
 }
 
 #[must_use]
@@ -398,6 +411,18 @@ mod tests {
         let executable = bin.join("java");
         std::fs::write(&executable, b"").unwrap();
         (install, executable)
+    }
+
+    #[test]
+    fn executables_in_one_install_share_it() {
+        let java_dir = java_dir();
+        let (_, java) = install_runtime(&java_dir);
+        let javaw = java.with_file_name("javaw");
+        std::fs::write(&javaw, b"").unwrap();
+        let (_, other) = install_runtime(&java_dir);
+
+        assert!(same_install(&java, &javaw));
+        assert!(!same_install(&java, &other));
     }
 
     #[test]

@@ -115,6 +115,14 @@ pub async fn retarget_profiles(pool: &SqlitePool, from: &str, to: &str) -> Resul
     Ok(result.rows_affected())
 }
 
+pub async fn pinned_paths(pool: &SqlitePool) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT java_path FROM setting_profiles WHERE java_path IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn list_all(pool: &SqlitePool) -> Result<Vec<JavaVersionRow>, DbError> {
     let rows = sqlx::query_as!(
         JavaVersionRow,

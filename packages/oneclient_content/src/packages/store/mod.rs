@@ -606,10 +606,17 @@ impl PackageStore {
     ) -> ContentResult<LocalImportReport> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
+        // A zip handed over as a mod is a container of jars rather than a mod
+        // itself: pull the jars out and import those, leaving zips without any
+        // jars alone.
+        let temp_root =
+            std::env::temp_dir().join(format!("oneclient-mods-zip-{}", std::process::id()));
+        let files = expand_mod_zips(files, &temp_root).await;
+
         let mut report = LocalImportReport::default();
         let mut stored = Vec::with_capacity(files.len());
 
-        for (path, content_type) in files {
+        for (path, content_type) in &files {
             match store_local_file(path, None, *content_type, &cluster, ctx).await {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));
@@ -623,6 +630,9 @@ impl PackageStore {
         }
 
         describe_imports(&stored, ctx).await;
+        if polyio::try_exists(&temp_root).await.unwrap_or(false) {
+            let _ = polyio::remove_dir_all(&temp_root).await;
+        }
         Ok(report)
     }
 
@@ -696,6 +706,98 @@ pub(crate) async fn ensure_mods_unlocked(
         return Err(PackageError::DiagnosticsRunning.into());
     }
     Ok(())
+}
+
+/// Replaces zip entries handed over as mods with the jars they contain. Zips
+/// without any jar entry (a resource pack dropped on the mods page, say) and
+/// zips that cannot be read are handed over untouched, like before.
+async fn expand_mod_zips(
+    files: &[(PathBuf, ContentType)],
+    temp_root: &Path,
+) -> Vec<(PathBuf, ContentType)> {
+    let mut expanded = Vec::with_capacity(files.len());
+    for (path, content_type) in files {
+        let is_zip = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        if *content_type != ContentType::Mod || !is_zip {
+            expanded.push((path.clone(), *content_type));
+            continue;
+        }
+        match extract_mod_jars(path, temp_root).await {
+            Ok(jars) if !jars.is_empty() => {
+                tracing::debug!(
+                    zip = %path.display(),
+                    count = jars.len(),
+                    "importing the jars inside a dropped zip"
+                );
+                expanded.extend(jars.into_iter().map(|jar| (jar, ContentType::Mod)));
+            }
+            Ok(_) => expanded.push((path.clone(), *content_type)),
+            Err(err) => {
+                tracing::warn!(
+                    zip = %path.display(),
+                    %err,
+                    "could not open the dropped zip as a mod container"
+                );
+                expanded.push((path.clone(), *content_type));
+            }
+        }
+    }
+    expanded
+}
+
+/// Writes every jar entry of a zip into a fresh folder under `temp_root`, one
+/// temp file per jar and named after the jar so the imported artifacts keep
+/// their original file names.
+async fn extract_mod_jars(zip: &Path, temp_root: &Path) -> ContentResult<Vec<PathBuf>> {
+    let jar_names: Vec<String> = polyio::zip_entry_names(zip)
+        .await?
+        .into_iter()
+        .filter(|name| {
+            !name.ends_with('/')
+                && Path::new(name)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        })
+        .collect();
+    if jar_names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let stem = zip
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("zip");
+    let dir = temp_root.join(polyio::sanitize_path(stem));
+    polyio::create_dir_all(&dir).await?;
+
+    let mut cursor =
+        polyio::ZipEntryCursor::open(zip, |name| jar_names.iter().any(|jar| jar == name)).await?;
+    let mut jars = Vec::with_capacity(jar_names.len());
+    let mut used = std::collections::HashSet::new();
+    for name in jar_names {
+        let bytes = cursor.read(&name).await?;
+        // Keep the jar's own name so the imported artifact is named after it,
+        // suffixing a copy from a nested folder whose name collides.
+        let base = Path::new(&name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| name.clone());
+        let mut file_name = base.clone();
+        let mut attempt = 1;
+        while !used.insert(file_name.clone()) {
+            file_name = format!("{base}.{attempt}.jar");
+            attempt += 1;
+        }
+        let target = dir.join(polyio::sanitize_path(&file_name));
+        polyio::write(&target, &bytes).await?;
+        jars.push(target);
+    }
+    Ok(jars)
 }
 
 /// Copies the file into the cache unless an identical one is already there and
@@ -1037,6 +1139,20 @@ pub(crate) mod tests {
     use crate::packages::types::PackageBody;
     use chrono::Utc;
 
+    async fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = tokio::fs::File::create(path).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        for (name, bytes) in entries {
+            let builder =
+                async_zip::ZipEntryBuilder::new((*name).into(), async_zip::Compression::Deflate);
+            writer
+                .write_entry_whole(builder, bytes)
+                .await
+                .unwrap();
+        }
+        writer.close().await.unwrap();
+    }
+
     fn project(content_type: ContentType) -> ProjectDetail {
         ProjectDetail {
             id: "p".into(),
@@ -1213,5 +1329,58 @@ pub(crate) mod tests {
         let read = tokio::fs::read(&cached).await;
         let _ = std::fs::remove_dir_all(cached.parent().unwrap());
         assert_eq!(read.unwrap(), wanted);
+#[tokio::test]
+    async fn a_zip_of_mods_expands_to_its_jars() {
+        let root = polyio::testing::ScratchDir::new("mods_zip_expands");
+        polyio::create_dir_all(root.path()).await.unwrap();
+        let zip = root.path().join("pack of mods.zip");
+        write_zip(
+            &zip,
+            &[
+                ("sodium.jar", b"first".as_slice()),
+                ("nested/deep/flashback.jar", b"second".as_slice()),
+                ("pack.mcmeta", b"not a jar".as_slice()),
+            ],
+        )
+        .await;
+
+        let temp_root = root.path().join("temp");
+        let jars = extract_mod_jars(&zip, &temp_root).await.unwrap();
+
+        assert_eq!(jars.len(), 2);
+        let mut names: Vec<String> = jars
+            .iter()
+            .map(|jar| jar.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["flashback.jar", "sodium.jar"]);
+        for jar in &jars {
+            let name = jar.file_name().unwrap().to_string_lossy();
+            let expected: &[u8] = if name == "sodium.jar" {
+                b"first"
+            } else {
+                b"second"
+            };
+            assert_eq!(polyio::read(jar).await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_zip_without_jars_stays_whole() {
+        let root = polyio::testing::ScratchDir::new("mods_zip_without_jars");
+        polyio::create_dir_all(root.path()).await.unwrap();
+        let zip = root.path().join("resource.zip");
+        write_zip(&zip, &[("pack.mcmeta", b"{}".as_slice())]).await;
+        let temp_root = root.path().join("temp");
+
+        let files = expand_mod_zips(
+            &[(zip.clone(), ContentType::Mod), (zip.clone(), ContentType::ResourcePack)],
+            &temp_root,
+        )
+        .await;
+
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0], (zip.clone(), ContentType::Mod));
+        assert_eq!(files[1], (zip.clone(), ContentType::ResourcePack));
     }
 }

@@ -208,6 +208,7 @@ impl Component for ContextMenu {
         OverlayPopup::new()
             .backdrop(false)
             .overlay_level(self.overlay_level)
+            .dismiss_when_covered()
             .position(Position::new_global().top(y).left(x))
             .on_close(move |_| on_close.call(()))
             .child(panel.into_element())
@@ -272,5 +273,100 @@ impl Component for ContextMenuRow {
                     .max_lines(1)
                     .color(color),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use freya_testing::prelude::*;
+
+    use super::*;
+    use crate::components::cluster_menu::open_menu_at;
+
+    const BUTTON: (f64, f64) = (20., 20.);
+    const CARD: (f64, f64) = (20., 150.);
+
+    #[derive(Clone, Copy)]
+    struct Scene {
+        modal: State<bool>,
+        menu: State<Option<(f32, f32)>>,
+    }
+
+    fn app() -> impl IntoElement {
+        let scene = use_consume::<Scene>();
+        let mut modal = scene.modal;
+        let mut menu = scene.menu;
+        rect()
+            .width(Size::fill())
+            .height(Size::fill())
+            .child(
+                rect()
+                    .width(Size::px(100.))
+                    .height(Size::px(40.))
+                    .background(Color::GREEN)
+                    .on_press(move |_| modal.set(true)),
+            )
+            .child(
+                rect()
+                    .position(Position::new_absolute().top(100.).left(0.))
+                    .width(Size::px(150.))
+                    .height(Size::px(100.))
+                    .background(Color::BLUE)
+                    .on_secondary_down(open_menu_at(menu))
+                    .maybe_child((*menu.read()).map(|(x, y)| {
+                        ContextMenu::new(x, y)
+                            .action(IconType::Pin01, "Pin", |()| {})
+                            .on_close(move |_| menu.set(None))
+                            .into_element()
+                    })),
+            )
+            .maybe_child(modal.read().then(|| {
+                OverlayPopup::new()
+                    .on_close(move |_| modal.set(false))
+                    .into_element()
+            }))
+    }
+
+    fn mouse(test: &mut TestingRunner, name: MouseEventName, at: (f64, f64), button: MouseButton) {
+        test.send_event(PlatformEvent::Mouse {
+            name,
+            cursor: at.into(),
+            button: Some(button),
+        });
+    }
+
+    /// Issue #163: open the new instance prompt and right-click a version
+    /// before the prompt's scrim is laid out.
+    #[test]
+    fn a_menu_opened_in_the_same_frame_as_a_modal_closes() {
+        let (mut test, scene) = TestingRunner::new(
+            app,
+            Size2D::new(400., 300.),
+            |runner| {
+                runner.provide_root_context(|| Scene {
+                    modal: State::create(false),
+                    menu: State::create(None),
+                })
+            },
+            1.,
+        );
+        test.sync_and_update();
+
+        mouse(&mut test, MouseEventName::MouseDown, BUTTON, MouseButton::Left);
+        test.sync_and_update();
+        // Both are hit-tested against the layout without the modal.
+        mouse(&mut test, MouseEventName::MouseUp, BUTTON, MouseButton::Left);
+        mouse(&mut test, MouseEventName::MouseDown, CARD, MouseButton::Right);
+        for _ in 0..6 {
+            test.handle_events_immediately();
+            test.sync_and_update();
+        }
+
+        assert!(test.run_in(|| *scene.modal.peek()), "the prompt opens");
+        assert_eq!(
+            test.run_in(|| *scene.menu.peek()),
+            None,
+            "the menu behind it closes"
+        );
     }
 }

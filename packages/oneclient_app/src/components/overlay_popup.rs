@@ -5,7 +5,7 @@ use freya::{
     prelude::*,
 };
 
-use crate::hooks::use_overlay_claim;
+use crate::hooks::{use_enclosing_overlays, use_overlay_claim};
 use crate::theme::{colors, rounded};
 
 const SCRIM_ALPHA: f32 = 90.;
@@ -22,6 +22,8 @@ pub const OVERLAY_MAX_LEVEL: u8 = 16;
 
 thread_local! {
     static OPEN_LEVELS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Every mounted [`OverlayPopup`], each of which spans the window with a scrim.
+    static OPEN_POPUPS: RefCell<Vec<ScopeId>> = const { RefCell::new(Vec::new()) };
 }
 
 /// True while no open overlay sits above `level`. Freya dispatches
@@ -83,6 +85,7 @@ pub struct OverlayPopup {
     position: Position,
     backdrop: bool,
     overlay_level: u8,
+    dismiss_when_covered: bool,
     key: DiffKey,
 }
 
@@ -100,6 +103,7 @@ impl OverlayPopup {
             position: Position::new_global().top(0.).left(0.),
             backdrop: true,
             overlay_level: OVERLAY_BASE_LEVEL,
+            dismiss_when_covered: false,
             key: DiffKey::None,
         }
     }
@@ -127,6 +131,16 @@ impl OverlayPopup {
         self.on_close = Some(on_close.into());
         self
     }
+
+    /// Hide and close this popup when another popup that does not enclose it is
+    /// open, for transient popups such as context menus. A right-click landing
+    /// in the same frame as the press that opens a modal is hit-tested before
+    /// the modal's scrim is laid out, so a menu can open from behind it and
+    /// would otherwise share its overlay level and interleave with it.
+    pub fn dismiss_when_covered(mut self) -> Self {
+        self.dismiss_when_covered = true;
+        self
+    }
 }
 
 impl ChildrenExt for OverlayPopup {
@@ -152,10 +166,29 @@ impl Component for OverlayPopup {
 
         use_open_level(level);
 
+        let owner = use_hook(current_scope_id);
+        use_hook(move || OPEN_POPUPS.with_borrow_mut(|open| open.push(owner)));
+        use_drop(move || OPEN_POPUPS.with_borrow_mut(|open| open.retain(|&other| other != owner)));
+        // Includes this popup, which claimed itself above.
+        let enclosing = use_enclosing_overlays();
+        let covered = self.dismiss_when_covered
+            && OPEN_POPUPS.with_borrow(|open| open.iter().any(|&other| !enclosing.contains(other)));
+        let dismissed = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
+        if covered && !dismissed.replace(true) {
+            // Closing writes the parent's state, so leave the render first.
+            if let Some(on_close) = self.on_close.clone() {
+                spawn(async move { on_close.call(()) });
+            }
+        }
+
         let fade = use_animation(|conf| {
             conf.on_creation(OnCreation::Run);
             AnimNum::new(0., 1.).time(180).ease(Ease::Out)
         });
+
+        if covered {
+            return rect();
+        }
 
         let scrim_alpha = if self.backdrop { SCRIM_ALPHA } else { 0. };
         let alpha = ((fade.read().value() * scrim_alpha) as u8).max(SCRIM_MIN_ALPHA);

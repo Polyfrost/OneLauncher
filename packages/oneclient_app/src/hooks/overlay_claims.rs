@@ -19,6 +19,11 @@ impl EnclosingOverlays {
             .last()
             .is_none_or(|top| self.0.contains(top))
     }
+
+    /// Whether `owner` is one of these, i.e. the component sits inside it.
+    pub fn contains(&self, owner: ScopeId) -> bool {
+        self.0.contains(&owner)
+    }
 }
 
 impl OverlayClaims {

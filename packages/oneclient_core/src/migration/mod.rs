@@ -163,7 +163,6 @@ pub(crate) async fn target_dir(
             } else {
                 let dir = cluster.dir()?;
                 polyio::create_dir_all(&dir).await?;
-                // Mark dedicated so game_dir() resolves to this cluster's own dir
                 polyio::write(cluster.dedicated_marker()?, Vec::new()).await?;
                 dir
             }

@@ -790,7 +790,14 @@ impl Actions {
 
             match state.java.remove_runtime(&path).await {
                 Ok(()) => super::invalidate_java_queries().await,
-                Err(err) => tracing::error!("failed to remove java runtime: {err:#}"),
+                Err(err) => {
+                    tracing::error!("failed to remove java runtime: {err:#}");
+                    events
+                        .notify(t("oneclient.actions.java.remove_failed"))
+                        .body(err.to_string())
+                        .error()
+                        .send();
+                }
             }
         });
     }

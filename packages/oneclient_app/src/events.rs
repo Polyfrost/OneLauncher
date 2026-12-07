@@ -371,7 +371,18 @@ impl EventPump {
             spawn_global(async move { crate::hooks::invalidate_cluster_queries().await });
         }
         if folded.java {
-            spawn_global(async move { crate::hooks::invalidate_java_queries().await });
+            let mut station = self.station;
+            spawn_global(async move {
+                crate::hooks::invalidate_java_queries().await;
+                if let Ok(state) = crate::launcher::state() {
+                    let settings = state.settings.read().clone();
+                    station
+                        .write_channel(AppChannel::Settings)
+                        .settings
+                        .settings = settings;
+                }
+                crate::hooks::invalidate_profile_queries().await;
+            });
         }
         if folded.accounts {
             spawn_global(async move { crate::hooks::invalidate_auth_queries(None).await });

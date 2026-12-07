@@ -21,13 +21,16 @@ use crate::game::shared_dir::{cluster_mods, jar_bundled_mod_ids, jar_mod_id};
 use crate::game::tail::spawn_log_tail;
 use crate::game::{DirBusy, GameError};
 use crate::settings::GameSettingsProfile;
+use crate::settings::store::save_current_settings;
 use crate::state::{LauncherServices, LauncherState};
 use oneclient_auth::MinecraftAccount;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
+use oneclient_db::dao::java::{list_all, pinned_paths, retarget_profiles};
 use oneclient_discord::Presence;
-use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
+use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage, Signal};
+use oneclient_java::MissingJavaFile;
 use oneclient_mc::{
     self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
     game_files_missing, get_loader_version, resolve_minecraft_version,
@@ -693,6 +696,7 @@ async fn start(
 
     let state = Arc::clone(state);
     let post_hook = profile.hook_post.clone();
+    let java_path = java.absolute_path.clone();
     tokio::spawn(async move {
         let cluster = cluster;
         let (status, stopped) = tokio::select! {
@@ -712,6 +716,10 @@ async fn start(
             Err(err) => Exit::Failed(err.to_string()),
         };
 
+        let missing_file = matches!(outcome, Exit::Observed { success: false, .. })
+            .then(|| crash_watch.missing_java_file())
+            .flatten();
+
         finalize_session(
             &state,
             &cluster,
@@ -729,9 +737,119 @@ async fn start(
             },
         )
         .await;
+
+        if let Some(missing) = missing_file {
+            repair_damaged_java(&state, &java_path, &missing).await;
+        }
     });
 
     Ok(LaunchedGame { cluster_id, pid })
+}
+
+pub(crate) async fn repair_reported_java(state: &Arc<LauncherState>, missing: &MissingJavaFile) {
+    match state.java.damaged_runtime(missing).await {
+        Ok(Some(path)) => repair_damaged_java(state, &path, missing).await,
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(file = %missing.name(), "could not look up the damaged Java runtime: {err}")
+        }
+    }
+}
+
+async fn repair_damaged_java(
+    state: &Arc<LauncherState>,
+    java_path: &str,
+    missing: &MissingJavaFile,
+) {
+    let launch_slot = state.games.try_launch_slot();
+    if launch_slot.is_none() || !state.games.active_ids().is_empty() {
+        tracing::info!(path = %java_path, file = %missing.name(), "another game is running or launching; leaving the damaged Java for the next crash");
+        return;
+    }
+
+    let events = &state.services.events;
+    match state
+        .java
+        .repair_damaged(java_path, missing)
+        .await
+    {
+        Ok(Some(fresh)) => {
+            if !oneclient_java::same_install(Path::new(java_path), Path::new(&fresh.absolute_path))
+                && retarget_java(state, java_path, &fresh.absolute_path).await
+                && !install_still_used(state, java_path).await
+                && let Err(err) = state.java.remove_runtime(java_path).await
+            {
+                tracing::warn!(path = %java_path, "could not remove the damaged Java runtime: {err}");
+            }
+            events.signal(Signal::JavaChanged);
+            events
+                .notify(format!("Repaired Java {}", fresh.major))
+                .body(format!(
+                    "Java {} was missing some of its files, so it was downloaded again.",
+                    fresh.major
+                ))
+                .send();
+        }
+        Ok(None) => {}
+        Err(err @ oneclient_java::JavaError::StillDamaged { .. }) => events
+            .notify("Java is still missing files")
+            .body(format!(
+                "A fresh download did not fix it, so it was left as is. Pick another Java in this cluster's settings. ({err})"
+            ))
+            .error()
+            .send(),
+        Err(err) => events
+            .notify("Could not repair Java")
+            .body(format!(
+                "The Java this game used is missing some of its files and could not be downloaded again. It will be retried after the next crash. ({err})"
+            ))
+            .error()
+            .send(),
+    }
+}
+
+async fn install_still_used(state: &LauncherState, java_path: &str) -> bool {
+    let db = &state.services.db;
+    let (Ok(pins), Ok(rows)) = (pinned_paths(db).await, list_all(db).await) else {
+        return true;
+    };
+    let global = state.settings.read().global_game_settings.java_path.clone();
+    pins.into_iter()
+        .chain(global)
+        .chain(rows.into_iter().map(|row| row.absolute_path))
+        .any(|path| {
+            path != java_path
+                && oneclient_java::same_install(Path::new(&path), Path::new(java_path))
+        })
+}
+
+async fn retarget_java(state: &LauncherState, from: &str, to: &str) -> bool {
+    let profiles_moved = retarget_profiles(&state.services.db, from, to)
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(
+                from,
+                to,
+                "could not move Java pins to the repaired runtime: {err}"
+            );
+        })
+        .is_ok();
+
+    let global_pinned = {
+        let mut settings = state.settings.write();
+        let java_path = &mut settings.global_game_settings.java_path;
+        let pinned = java_path.as_deref() == Some(from);
+        if pinned {
+            *java_path = Some(to.to_string());
+        }
+        pinned
+    };
+    let global_saved = !global_pinned
+        || save_current_settings(&state.settings)
+            .await
+            .inspect_err(|err| tracing::warn!("could not save the global Java pin: {err}"))
+            .is_ok();
+    profiles_moved && global_saved
 }
 
 async fn running_cluster_name(state: &Arc<LauncherState>, cluster_id: i64) -> String {

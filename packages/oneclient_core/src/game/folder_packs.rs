@@ -422,16 +422,16 @@ mod tests {
                 .unwrap();
         }
 
-        set_enabled_in(&[first.clone()], RP, "Faithful", false, None)
+        set_enabled_in(std::slice::from_ref(&first), RP, "Faithful", false, None)
             .await
             .unwrap();
         assert!(shared.join(STASH_DIR).join("Faithful").is_dir());
-        assert!(!list_in(&[second.clone()], RP, None).await[0].enabled);
+        assert!(!list_in(std::slice::from_ref(&second), RP, None).await[0].enabled);
 
-        set_enabled_in(&[second.clone()], RP, "Faithful", true, None)
+        set_enabled_in(std::slice::from_ref(&second), RP, "Faithful", true, None)
             .await
             .unwrap();
-        assert!(list_in(&[first.clone()], RP, None).await[0].enabled);
+        assert!(list_in(std::slice::from_ref(&first), RP, None).await[0].enabled);
     }
 
     #[tokio::test]

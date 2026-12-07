@@ -208,8 +208,27 @@ async fn deleting_a_cluster_drops_its_own_profile_but_not_a_shared_one() {
             .unwrap();
     }
 
+    let lender = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Lender", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    let lent_profile = lender.setting_profile_name.clone().unwrap();
+    state
+        .clusters
+        .update(
+            second.id,
+            oneclient_core::ClusterUpdate::default().setting_profile(lent_profile.clone()),
+        )
+        .await
+        .unwrap();
+
     state.clusters.delete(own.id, true).await.unwrap();
     state.clusters.delete(first.id, true).await.unwrap();
+    state.clusters.delete(lender.id, true).await.unwrap();
 
     let names: Vec<String> = oneclient_cluster::profiles::list_named_profiles(db)
         .await
@@ -219,4 +238,5 @@ async fn deleting_a_cluster_drops_its_own_profile_but_not_a_shared_one() {
         .collect();
     assert!(!names.contains(&own_profile), "{names:?}");
     assert!(names.contains(&"Shared".to_string()), "{names:?}");
+    assert!(names.contains(&lent_profile), "{names:?}");
 }

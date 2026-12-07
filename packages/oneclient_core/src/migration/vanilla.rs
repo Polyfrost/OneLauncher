@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::LauncherResult;
-use oneclient_common::domain::GameLoader;
+use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_common::paths;
 
 use super::{ImportTarget, MigrationDetection, MigrationSource, SourceInstance};
@@ -126,9 +126,116 @@ pub async fn import_game_dir(
     Ok(())
 }
 
+pub async fn pack_files(
+    content_type: ContentType,
+) -> LauncherResult<Option<(PathBuf, Vec<PathBuf>)>> {
+    let Some(root) = old_root() else {
+        return Ok(None);
+    };
+    let files = list_archives(&root, content_type).await?;
+    Ok(Some((root.join(content_type.folder_name()), files)))
+}
+
+async fn list_archives(root: &Path, content_type: ContentType) -> LauncherResult<Vec<PathBuf>> {
+    let folder = root.join(content_type.folder_name());
+    if !folder.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut entries = polyio::read_dir(&folder).await?;
+    let mut files = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let is_zip = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        if is_zip && tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
+            while let Some(entry) = entries.next_entry().await.unwrap() {
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                if entry.file_type().await.unwrap().is_dir() {
+                    out.push((relative, Vec::new()));
+                    stack.push(path);
+                } else {
+                    out.push((relative, tokio::fs::read(&path).await.unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn pack_listing_reads_only_the_pack_folder_and_writes_nothing() {
+        let root = polyio::tempdir().await.expect("root dir");
+        let root = root.dir_path();
+
+        for file in [
+            "resourcepacks/Faithful 32x.zip",
+            "resourcepacks/LOUD.ZIP",
+            "resourcepacks/notes.txt",
+            "resourcepacks/unzipped/pack.mcmeta",
+            "resourcepacks/nested/inner.zip",
+            "shaderpacks/BSL_v8.2.09.zip",
+            "shaderpacks/BSL_v8.2.09.zip.txt",
+            "mods/sodium.jar",
+            "saves/world/level.dat",
+            "options.txt",
+        ] {
+            let path = root.join(file);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(path, file.as_bytes().to_vec()).await.unwrap();
+        }
+        let before = snapshot(root).await;
+
+        let packs = list_archives(root, ContentType::ResourcePack)
+            .await
+            .unwrap();
+        assert_eq!(
+            packs,
+            vec![
+                root.join("resourcepacks/Faithful 32x.zip"),
+                root.join("resourcepacks/LOUD.ZIP"),
+            ]
+        );
+
+        let shaders = list_archives(root, ContentType::Shader).await.unwrap();
+        assert_eq!(shaders, vec![root.join("shaderpacks/BSL_v8.2.09.zip")]);
+
+        assert_eq!(snapshot(root).await, before);
+    }
+
+    #[tokio::test]
+    async fn pack_listing_without_a_pack_folder_is_empty() {
+        let root = polyio::tempdir().await.expect("root dir");
+        let root = root.dir_path();
+
+        assert!(
+            list_archives(root, ContentType::ResourcePack)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(snapshot(root).await.is_empty());
+    }
 
     #[tokio::test]
     async fn import_copies_user_data_and_skips_the_rest() {

@@ -207,21 +207,21 @@ lto = false
 strip = false
 
 [patch.crates-io]
-freya = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-android = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-animation = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-borderless-plugin = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-clipboard = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-components = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-core = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-edit = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-engine = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-markdown = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-metrics-plugin = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-query = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-radio = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-router = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-router-macro = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-sdk = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-testing = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
-freya-winit = { git = "https://github.com/Polyfrost/freya", rev = "030788f51ed1ca3f4675ce9491cbfe9129f4dd6e" }
+freya = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-android = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-animation = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-borderless-plugin = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-clipboard = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-components = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-core = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-edit = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-engine = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-markdown = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-metrics-plugin = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-query = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-radio = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-router = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-router-macro = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-sdk = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-testing = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }
+freya-winit = { git = "https://github.com/Polyfrost/freya", rev = "ceac998d1ed4d474b717445d1f4b24a71b0aae87" }

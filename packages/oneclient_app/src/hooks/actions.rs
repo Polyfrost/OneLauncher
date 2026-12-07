@@ -42,7 +42,7 @@ use oneclient_events::{Answer, Level};
 use tokio::sync::mpsc;
 
 use crate::components::IconType;
-use crate::hooks::{GraphicsBackendQuery, PackageUpdatesQuery};
+use crate::hooks::{ClusterContentQuery, GraphicsBackendQuery, PackageUpdatesQuery};
 use crate::i18n::{t, tf};
 use crate::install::IncompatibleMode;
 use crate::launcher::off_ui;
@@ -1199,6 +1199,7 @@ impl Actions {
         })
         .await;
         QueriesStorage::<PackageUpdatesQuery>::invalidate_all().await;
+        QueriesStorage::<ClusterContentQuery>::invalidate_all().await;
 
         let check = match check {
             Ok(check) => check,

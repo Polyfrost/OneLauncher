@@ -51,6 +51,11 @@ pub fn plan_launch_updates(
     match mode {
         // The cache was already written skipping only affects what is shown
         PackageUpdateMode::Skip => LaunchUpdatePlan::Nothing,
+        // A retarget installs a build for another game version or loader:
+        // automatic updates do not silently move a mod between builds
+        PackageUpdateMode::Automatic if pending.iter().any(|update| update.retarget) => {
+            LaunchUpdatePlan::Prompt(pending)
+        }
         PackageUpdateMode::Automatic => LaunchUpdatePlan::Apply(pending),
         PackageUpdateMode::Prompt => LaunchUpdatePlan::Prompt(pending),
     }
@@ -273,7 +278,18 @@ mod tests {
             latest_version_name: "2.0".into(),
             display_name: "Sodium".into(),
             skipped: false,
+            retarget: false,
         }
+    }
+
+    #[test]
+    fn automatic_mode_asks_before_switching_to_another_build() {
+        let mut swap = update("b");
+        swap.retarget = true;
+        assert_eq!(
+            plan_launch_updates(PackageUpdateMode::Automatic, vec![update("a"), swap.clone()]),
+            LaunchUpdatePlan::Prompt(vec![update("a"), swap]),
+        );
     }
 
     #[test]

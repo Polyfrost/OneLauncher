@@ -163,14 +163,14 @@ mod tests {
         let mut settings_opened = scene.settings_opened;
         rect()
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
-                match app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta()) {
+                match app_shortcut(&e.key, e.code, e.modifiers) {
                     Some(AppShortcut::FocusSearch) => {
                         if targets.focus(&claims) {
                             e.prevent_default();
                         }
                     }
                     Some(AppShortcut::OpenSettings) => *settings_opened.write() += 1,
-                    None => {}
+                    _ => {}
                 }
             })
             .child(field(SHELL, true))

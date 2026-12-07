@@ -3,9 +3,13 @@ use freya::prelude::*;
 use freya::router::*;
 
 use super::app_shell::{appshell_overlay, back_button, hides_overlay, navigate_back};
+use super::cluster_shell::route_cluster;
 use crate::Route;
-use crate::hooks::{use_overlay_claims, use_search_targets};
-use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
+use crate::hooks::{
+    settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_game_snapshot,
+    use_overlay_claims, use_search_targets, use_settings_snapshot,
+};
+use crate::keyboard_shortcuts::{AppShortcut, app_shortcut, apply_keybind_settings};
 use crate::theme;
 use crate::ui::entrance_motion_layer;
 
@@ -26,6 +30,7 @@ fn is_sidebar_route(route: &Route) -> bool {
             | Route::SettingsMinecraft {}
             | Route::SettingsAccounts {}
             | Route::SettingsLauncher {}
+            | Route::SettingsKeybinds {}
             | Route::SettingsJava {}
             | Route::SettingsStorage {}
             | Route::SettingsApis {}
@@ -117,6 +122,15 @@ impl Component for AnimatedAppOutlet {
         let at_home = matches!(&route, Route::Home {});
         let escape = escape_action(&route);
         let search_targets = use_search_targets();
+        let dispatch = use_dispatch();
+        apply_keybind_settings(&use_settings_snapshot().settings);
+        let running: Vec<i64> = use_game_snapshot().running_clusters().collect();
+        let clusters = settled_or_loading(&use_clusters()).unwrap_or_default();
+        let active_cluster = *use_active_cluster_id().read();
+        // The instance on screen, else the one Home would play
+        let target_cluster = route_cluster(&route).map(|(id, _)| id).or_else(|| {
+            crate::utils::default_cluster(clusters, active_cluster).map(|cluster| cluster.id)
+        });
 
         let mut origin_route = use_state(|| route.clone());
         let mut last_route = use_state(|| route.clone());
@@ -148,7 +162,7 @@ impl Component for AnimatedAppOutlet {
                 return;
             }
 
-            match app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta()) {
+            match app_shortcut(&e.key, e.code, e.modifiers) {
                 Some(AppShortcut::OpenSettings) => {
                     if let Some(settings) = settings_shortcut(&route, key_claims.any()) {
                         let _ = RouterContext::get().push(settings);
@@ -161,7 +175,43 @@ impl Component for AnimatedAppOutlet {
                     }
                     return;
                 }
-                None => {}
+                Some(_) if key_claims.any() => return,
+                Some(AppShortcut::Back) => {
+                    navigate_back(at_home);
+                    return;
+                }
+                Some(AppShortcut::Forward) => {
+                    let router = RouterContext::get();
+                    if router.can_go_forward() {
+                        router.go_forward();
+                    }
+                    return;
+                }
+                Some(AppShortcut::StartInstance) => {
+                    if is_text_entry(focused_node.peek().role()) {
+                        return;
+                    }
+                    if let Some(cluster_id) = target_cluster {
+                        dispatch.launch_cluster(cluster_id);
+                    }
+                    return;
+                }
+                Some(AppShortcut::StopInstance) => {
+                    let stop = target_cluster
+                        .filter(|id| running.contains(id))
+                        .or_else(|| running.first().copied());
+                    if let Some(cluster_id) = stop {
+                        dispatch.kill_cluster(cluster_id);
+                    }
+                    return;
+                }
+                Some(AppShortcut::EditInstance) => {
+                    if let Some(cluster_id) = target_cluster {
+                        let _ = RouterContext::get().push(Route::ClusterSettings { cluster_id });
+                    }
+                    return;
+                }
+                Some(AppShortcut::Navbar(_)) | None => {}
             }
 
             if e.key != Key::Named(NamedKey::Escape) || key_claims.any() {

@@ -483,10 +483,10 @@ pub async fn download(url: &str) -> Result<Bytes, PlusError> {
     Ok(response.bytes().await?)
 }
 
-pub async fn cape_texture(url: &str) -> Result<Bytes, PlusError> {
+pub async fn cape_texture(url: &str) -> Result<(Bytes, Option<Bytes>), PlusError> {
     let bytes = download(url).await?;
     if !bytes.starts_with(b"PK") {
-        return Ok(bytes);
+        return Ok((bytes, None));
     }
 
     let entries = polyio::read_zip_bytes_entries(bytes.to_vec(), |name| {
@@ -510,13 +510,11 @@ pub async fn cape_texture(url: &str) -> Result<Bytes, PlusError> {
         entries
             .iter()
             .find(|(name, _)| name == wanted)
-            .map(|(_, data)| data.as_slice())
+            .map(|(_, data)| Bytes::copy_from_slice(data))
     };
     let base = data(texture).unwrap_or_default();
     let glow = cape_glow(&names, texture).and_then(data);
-    Ok(glow
-        .and_then(|glow| with_glow(base, glow))
-        .unwrap_or_else(|| Bytes::copy_from_slice(base)))
+    Ok((base, glow))
 }
 
 const CAPE_GLOW_SUFFIXES: [&str; 4] = ["_glow.png", ".glow.png", "_emissive.png", ".emissive.png"];
@@ -551,11 +549,13 @@ pub fn cape_glow<'a>(names: &[&'a str], texture: &str) -> Option<&'a str> {
         .map(|(name, _)| *name)
 }
 
-fn with_glow(base: &[u8], glow: &[u8]) -> Option<Bytes> {
-    let mut base = image::load_from_memory(base).ok()?.to_rgba8();
-    let glow = image::load_from_memory(glow).ok()?.to_rgba8();
+pub fn add_glow(base: &mut image::RgbaImage, glow: &[u8]) -> bool {
+    let Ok(glow) = image::load_from_memory(glow) else {
+        return false;
+    };
+    let glow = glow.to_rgba8();
     if base.dimensions() != glow.dimensions() {
-        return None;
+        return false;
     }
     for (pixel, add) in base.pixels_mut().zip(glow.pixels()) {
         let [r, g, b, a] = pixel.0.map(f32::from);
@@ -571,9 +571,7 @@ fn with_glow(base: &[u8], glow: &[u8]) -> Option<Bytes> {
         };
         pixel.0 = [channel(r, gr), channel(g, gg), channel(b, gb), alpha as u8];
     }
-    let mut png = std::io::Cursor::new(Vec::new());
-    base.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    Some(Bytes::from(png.into_inner()))
+    true
 }
 
 pub async fn bundle_files(url: &str) -> Result<Vec<(String, Bytes)>, PlusError> {
@@ -972,16 +970,19 @@ const MAX_STRIPES: usize = 3;
 const MIN_STRIPE_SHARE: f32 = 0.08;
 
 pub async fn swatch_art(url: &str, cape: bool) -> Result<SwatchArt, PlusError> {
-    let bytes = cape_texture(url).await?;
-    tokio::task::spawn_blocking(move || build_swatch(&bytes, cape))
+    let (bytes, glow) = cape_texture(url).await?;
+    tokio::task::spawn_blocking(move || build_swatch(&bytes, glow.as_deref(), cape))
         .await
         .map_err(|err| PlusError::Asset(err.to_string()))?
 }
 
-pub fn build_swatch(bytes: &[u8], cape: bool) -> Result<SwatchArt, PlusError> {
-    let image = image::load_from_memory(bytes)
+pub fn build_swatch(bytes: &[u8], glow: Option<&[u8]>, cape: bool) -> Result<SwatchArt, PlusError> {
+    let mut image = image::load_from_memory(bytes)
         .map_err(|err| PlusError::Asset(err.to_string()))?
         .to_rgba8();
+    if let Some(glow) = glow {
+        add_glow(&mut image, glow);
+    }
     if cape {
         let unit = if image.width() as f32 >= CAPE_TEXTURE_WIDTH {
             image.width() as f32 / CAPE_TEXTURE_WIDTH
@@ -1165,14 +1166,14 @@ mod tests {
         cape.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let bytes = png.into_inner();
 
-        match build_swatch(&bytes, true).unwrap() {
+        match build_swatch(&bytes, None, true).unwrap() {
             SwatchArt::Picture(front) => {
                 let decoded = image::load_from_memory(&front).unwrap();
                 assert_eq!((decoded.width(), decoded.height()), (10, 16));
             }
             other => panic!("expected a picture, got {other:?}"),
         }
-        match build_swatch(&bytes, false).unwrap() {
+        match build_swatch(&bytes, None, false).unwrap() {
             SwatchArt::Stripes(colors) => assert_eq!(colors, vec![[0xC8, 0x18, 0x18]]),
             other => panic!("expected stripes, got {other:?}"),
         }
@@ -1306,29 +1307,21 @@ mod tests {
 
     #[test]
     fn swatches_add_the_glow() {
-        let png = |pixel: [u8; 4]| {
-            let mut png = std::io::Cursor::new(Vec::new());
-            image::RgbaImage::from_pixel(2, 1, image::Rgba(pixel))
-                .write_to(&mut png, image::ImageFormat::Png)
-                .unwrap();
-            png.into_inner()
+        let image = |pixel: [u8; 4]| image::RgbaImage::from_pixel(2, 1, image::Rgba(pixel));
+        let mut glow = std::io::Cursor::new(Vec::new());
+        image([200, 100, 50, 255])
+            .write_to(&mut glow, image::ImageFormat::Png)
+            .unwrap();
+        let glow = glow.into_inner();
+        let added = |pixel: [u8; 4]| {
+            let mut base = image(pixel);
+            assert!(add_glow(&mut base, &glow));
+            base.get_pixel(0, 0).0
         };
-        let read = |bytes: &[u8]| {
-            image::load_from_memory(bytes)
-                .unwrap()
-                .to_rgba8()
-                .get_pixel(0, 0)
-                .0
-        };
-        let glow = png([200, 100, 50, 255]);
-        assert_eq!(
-            read(&with_glow(&png([0, 0, 0, 0]), &glow).unwrap()),
-            [200, 100, 50, 255]
-        );
-        assert_eq!(
-            read(&with_glow(&png([100, 200, 0, 255]), &glow).unwrap()),
-            [255, 255, 50, 255]
-        );
-        assert!(with_glow(&png([0; 4]), &png([0; 4])[..]).is_some());
+        assert_eq!(added([0, 0, 0, 0]), [200, 100, 50, 255]);
+        assert_eq!(added([100, 200, 0, 255]), [255, 255, 50, 255]);
+
+        assert!(!add_glow(&mut image::RgbaImage::new(4, 4), &glow));
+        assert!(!add_glow(&mut image([0; 4]), b"not a png"));
     }
 }

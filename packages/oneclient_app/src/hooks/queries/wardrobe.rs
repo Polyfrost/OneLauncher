@@ -756,7 +756,7 @@ impl QueryCapability for SwatchQuery {
         let bundle = CosmeticBundleQuery.run(&Some(bundle)).await?;
         tokio::task::spawn_blocking(move || {
             let texture = bundle.swatch().ok_or("No texture")?;
-            api::build_swatch(&texture, cape).map_err(|err| err.to_string())
+            api::build_swatch(&texture, bundle.glow.as_deref(), cape).map_err(|err| err.to_string())
         })
         .await
         .map_err(|err| err.to_string())?

@@ -258,7 +258,14 @@ impl CosmeticBundle {
             bundle.engine = Some(Arc::new(load_engine(&files, &manifest, variant)?));
             return Ok(bundle);
         }
-        let all: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        let all: Vec<&str> = files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| {
+                let file = name.rsplit('/').next().unwrap_or(name);
+                !name.contains("__MACOSX") && !file.starts_with("._")
+            })
+            .collect();
         bundle.glow = texture
             .and_then(|texture| api::cape_glow(&all, texture))
             .and_then(&file);
@@ -473,6 +480,32 @@ mod tests {
         let bundle = CosmeticBundle::read(files, None).unwrap();
         assert_eq!(bundle.texture.unwrap(), "cape");
         assert_eq!(bundle.glow.unwrap(), "glow");
+    }
+
+    #[test]
+    fn variant_swatches_include_the_glow() {
+        let png = |pixel: [u8; 4]| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(64, 32, image::Rgba(pixel))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            Bytes::from(png.into_inner())
+        };
+        let files = vec![
+            file("cape_blue.png", png([0, 0, 0, 0])),
+            file("cape_red.png", png([0, 0, 0, 0])),
+            file("cape_red_glow.png", png([200, 20, 20, 255])),
+            file("__MACOSX/._cape_red_glow.png", "resource fork"),
+        ];
+        let bundle = CosmeticBundle::read(files, Some("red")).unwrap();
+        let texture = bundle.swatch().unwrap();
+
+        let swatch = api::build_swatch(&texture, bundle.glow.as_deref(), true).unwrap();
+        let api::SwatchArt::Picture(front) = swatch else {
+            panic!("expected a picture");
+        };
+        let front = image::load_from_memory(&front).unwrap().to_rgba8();
+        assert_eq!(front.get_pixel(0, 0).0, [200, 20, 20, 255]);
     }
 
     #[test]

@@ -1469,7 +1469,6 @@
   "oneclient.components.control_center.discord_rpc": "Discord RPC",
   "oneclient.components.control_center.loading": "Loading…",
   "oneclient.components.control_center.microsoft_account": "Microsoft account",
-  "oneclient.components.control_center.microsoft_required": "Microsoft Account required",
   "oneclient.components.control_center.no_account": "No account selected",
   "oneclient.components.control_center.not_signed_in": "Not signed in",
   "oneclient.components.control_center.offline_account": "Offline account",

@@ -17,21 +17,30 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Sync from Polyfrost/OneLauncher
-        uses: aormsby/gh-action-sync-upstream-action@v3.4
+      # The fork carries its own merge history (the 2.14.1 sync merged
+      # upstream/main into main), so new upstream work comes in as ordinary
+      # merge commits on top of it. Nothing here resets, rewinds or
+      # force-pushes: an upstream commit that is already an ancestor is a
+      # no-op, and anything new lands as a single merge commit on main.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          upstream_sync_repo: Polyfrost/OneLauncher
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-          git_config_user: github-actions[bot]
-          git_config_email: 41898282+github-actions[bot]@users.noreply.github.com
-          shallow_since: "2025-01-01"
+          fetch-depth: 0
+          ref: main
 
-      - name: Report result
+      - name: Merge new upstream commits
         run: |
-          if [ -n "$(git log HEAD --not --remotes=origin/main --oneline 2>/dev/null)" ]; then
-            echo "::notice::Synced new upstream commits to main."
-          else
-            echo "Already up to date."
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/Polyfrost/OneLauncher.git
+          git fetch upstream main --no-tags
+
+          if git merge-base --is-ancestor upstream/main main; then
+            echo "Already up to date - upstream main is an ancestor of main."
+            exit 0
           fi
+
+          git merge --no-ff upstream/main \
+            -m "Merge Polyfrost/OneLauncher main (scheduled sync)"
+          git push origin main
+          echo "::notice::Merged new upstream commits into main."

@@ -1,7 +1,9 @@
 pub mod categories;
 pub mod graphics_api;
+pub mod mod_metadata;
 pub mod world_routing;
 
+use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 
 use oneclient_common::domain::GraphicsBackend;
@@ -18,12 +20,21 @@ pub use graphics_api::{
     ApiComparisonScope, GraphicsApiPlan, GraphicsApiTestToggle, VulkanToggleMechanism,
     apply_graphics_backend_to_options, resolve_graphics_api_plan,
 };
+pub use mod_metadata::{
+    IMPLICIT_MOD_IDS, ParsedModMetadata, apply_fabric_dependency_overrides, inspect_mod_jar,
+    inspect_mod_jar_bytes, is_implicit_mod_dependency, parse_fabric_mod_json,
+    parse_forge_mods_toml, parse_legacy_mcmod_info, parse_quilt_mod_json,
+    resolve_required_dependency_closure,
+};
 pub use world_routing::{
     AutoLoadRoute, AutoLoadStrategy, BENCHMARK_TEMP_MARKER, BENCHMARK_WORLD_FOLDER, InjectedWorld,
     LEGACY_AUTOJOIN_CONFIG_FILE, LEGACY_AUTOJOIN_JVM_PROP, PreparedLegacyAutoJoin,
-    WorldInjectionSource, cleanup_injected_world, cleanup_legacy_autojoin, inject_benchmark_world,
-    prepare_legacy_autojoin, resolve_auto_load_route, resolve_benchmark_world_template,
-    supports_native_quick_play,
+    WorldInjectionSource, WorldVersionSpec, cleanup_injected_world, cleanup_legacy_autojoin,
+    inject_benchmark_world, inject_benchmark_world_with_versions_dir, prepare_legacy_autojoin,
+    probe_client_jar_bytes_world_version, probe_client_jar_world_version,
+    probe_versions_dir_world_version, read_level_dat_data_version, resolve_auto_load_route,
+    resolve_benchmark_world_template, resolve_world_version_spec, supports_native_quick_play,
+    synthesize_split_world_gen_settings_dat, synthesize_versioned_level_dat,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -310,10 +321,17 @@ pub fn build_benchmark_plan(
 fn build_standard_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
     let all_ids: Vec<String> = active_mods.iter().map(|m| m.id.clone()).collect();
 
+    let safe_seeds: HashSet<String> = active_mods
+        .iter()
+        .filter(|m| m.category == ModCategory::CorePerformance || m.pinned_for_benchmark)
+        .map(|m| m.id.clone())
+        .collect();
+    let safe_kept = resolve_required_dependency_closure(active_mods, &safe_seeds);
+
     let mut safe_enabled = Vec::new();
     let mut safe_disabled = Vec::new();
     for m in active_mods {
-        if m.category == ModCategory::CorePerformance || m.pinned_for_benchmark {
+        if safe_kept.contains(&m.id) {
             safe_enabled.push(m.id.clone());
         } else {
             safe_disabled.push(m.id.clone());
@@ -399,13 +417,20 @@ fn build_advanced_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
         .into_iter()
         .enumerate()
         .map(|(idx, (id, label, kind, excluded))| {
+            let seeds: HashSet<String> = active_mods
+                .iter()
+                .filter(|m| m.pinned_for_benchmark || !excluded.contains(&m.category))
+                .map(|m| m.id.clone())
+                .collect();
+            let kept = resolve_required_dependency_closure(active_mods, &seeds);
+
             let mut enabled_mods = Vec::new();
             let mut disabled_mods = Vec::new();
             for m in active_mods {
-                if !m.pinned_for_benchmark && excluded.contains(&m.category) {
-                    disabled_mods.push(m.id.clone());
-                } else {
+                if kept.contains(&m.id) {
                     enabled_mods.push(m.id.clone());
+                } else {
+                    disabled_mods.push(m.id.clone());
                 }
             }
             BenchmarkPass {
@@ -605,5 +630,73 @@ mod tests {
         assert!(seq.is_complete());
         let report = seq.into_report().expect("complete report");
         assert_eq!(report.results.len(), 3);
+    }
+
+    #[test]
+    fn standard_safe_mode_recursively_retains_dependencies_of_core_and_pinned_mods() {
+        let igpu = hardware(GpuTopology::IntegratedOnly);
+        let mods = vec![
+            ModEntry {
+                id: "artifact:polydium".to_string(),
+                name: "Polydium".to_string(),
+                file_name: "polydium.jar".to_string(),
+                enabled: true,
+                category: ModCategory::CorePerformance,
+                pinned_for_benchmark: false,
+                provided_mod_ids: vec!["polydium".to_string()],
+                required_dependencies: vec!["fabric-language-kotlin".to_string()],
+            },
+            ModEntry {
+                id: "artifact:oneconfig".to_string(),
+                name: "OneConfig".to_string(),
+                file_name: "oneconfig.jar".to_string(),
+                enabled: true,
+                category: ModCategory::Uncategorized,
+                pinned_for_benchmark: true,
+                provided_mod_ids: vec!["oneconfig".to_string()],
+                required_dependencies: vec![
+                    "polycompose".to_string(),
+                    "fabric-language-kotlin".to_string(),
+                ],
+            },
+            ModEntry {
+                id: "artifact:polycompose".to_string(),
+                name: "PolyCompose".to_string(),
+                file_name: "polycompose.jar".to_string(),
+                enabled: true,
+                category: ModCategory::Uncategorized,
+                pinned_for_benchmark: false,
+                provided_mod_ids: vec!["polycompose".to_string()],
+                required_dependencies: vec!["fabric-language-kotlin".to_string()],
+            },
+            ModEntry {
+                id: "artifact:flk".to_string(),
+                name: "Fabric Language Kotlin".to_string(),
+                file_name: "fabric-language-kotlin.jar".to_string(),
+                enabled: true,
+                category: ModCategory::Uncategorized,
+                pinned_for_benchmark: false,
+                provided_mod_ids: vec!["fabric-language-kotlin".to_string()],
+                required_dependencies: Vec::new(),
+            },
+            ModEntry {
+                id: "artifact:jade".to_string(),
+                name: "Jade".to_string(),
+                file_name: "Jade.jar".to_string(),
+                enabled: true,
+                category: ModCategory::Hud,
+                pinned_for_benchmark: false,
+                provided_mod_ids: vec!["jade".to_string()],
+                required_dependencies: Vec::new(),
+            },
+        ];
+
+        let plan = build_benchmark_plan(&igpu, &mods, &BenchmarkRunConfig::default());
+        let pass2 = &plan.passes[1];
+        assert!(pass2.enabled_mods.contains(&"artifact:polydium".to_string()));
+        assert!(pass2.enabled_mods.contains(&"artifact:oneconfig".to_string()));
+        assert!(pass2.enabled_mods.contains(&"artifact:polycompose".to_string()));
+        assert!(pass2.enabled_mods.contains(&"artifact:flk".to_string()));
+        assert!(pass2.disabled_mods.contains(&"artifact:jade".to_string()));
     }
 }

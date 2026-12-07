@@ -1,8 +1,12 @@
+#![allow(deprecated)]
+
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use async_zip::base::read::seek::ZipFileReader;
 use directories::BaseDirs;
+use futures_lite::AsyncReadExt as _;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::version::parse_mc_version;
 use serde::{Deserialize, Serialize};
@@ -11,6 +15,19 @@ pub const BENCHMARK_WORLD_FOLDER: &str = "oneclient_perf_benchmark";
 pub const BENCHMARK_TEMP_MARKER: &str = ".oneclient_diag_temp";
 pub const LEGACY_AUTOJOIN_CONFIG_FILE: &str = "oneclient_diag_autojoin.json";
 pub const LEGACY_AUTOJOIN_JVM_PROP: &str = "oneclient.diag.autoJoinWorld";
+
+/// Split `world_gen_settings.dat` (`SavedDataType("minecraft:world_gen_settings")`) was
+/// introduced alongside the 26.1 world file-format overhaul (`DataVersion >= 4760`).
+const SPLIT_WORLD_GEN_MIN_DATA_VERSION: i32 = 4760;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldVersionSpec {
+    pub version_name: String,
+    pub data_version: Option<i32>,
+    pub series_id: String,
+    pub is_snapshot: bool,
+    pub uses_split_world_gen_saved_data: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -233,6 +250,20 @@ pub fn inject_benchmark_world(
     explicit_template: Option<&Path>,
     mc_version: &str,
 ) -> std::io::Result<InjectedWorld> {
+    inject_benchmark_world_with_versions_dir(game_dir, explicit_template, mc_version, None)
+}
+
+/// Injects the disposable benchmark world into `<game_dir>/saves/oneclient_perf_benchmark`.
+///
+/// When `versions_dir` is provided, `version.json` inside the installed client `.jar` is probed
+/// first to obtain the exact `world_version` / `DataVersion` (avoiding any "Create a backup before
+/// upgrading this world?" screen). Otherwise a built-in table covering 1.7.10 through 26.x is used.
+pub fn inject_benchmark_world_with_versions_dir(
+    game_dir: &Path,
+    explicit_template: Option<&Path>,
+    mc_version: &str,
+    versions_dir: Option<&Path>,
+) -> std::io::Result<InjectedWorld> {
     let saves_dir = game_dir.join("saves");
     fs::create_dir_all(&saves_dir)?;
 
@@ -241,16 +272,28 @@ pub fn inject_benchmark_world(
         fs::remove_dir_all(&destination)?;
     }
 
+    let version_spec = resolve_world_version_spec(mc_version, versions_dir);
+
     let source = if let Some(template) = resolve_benchmark_world_template(explicit_template, mc_version) {
         copy_dir_recursive(&template, &destination)?;
         WorldInjectionSource::CustomTemplate(template)
-    } else if let Some(existing_save) = find_reusable_save(&saves_dir) {
+    } else if let Some(existing_save) = find_reusable_save(&saves_dir, &version_spec) {
         copy_dir_recursive(&existing_save, &destination)?;
         WorldInjectionSource::ClonedExistingSave(existing_save)
     } else {
         fs::create_dir_all(&destination)?;
-        let level_dat = synthesize_minimal_flat_level_dat();
+        let level_dat = synthesize_versioned_level_dat(&version_spec);
         fs::write(destination.join("level.dat"), level_dat)?;
+
+        if version_spec.uses_split_world_gen_saved_data
+            && let Some(data_version) = version_spec.data_version
+        {
+            let wg_dir = destination.join("data").join("minecraft");
+            fs::create_dir_all(&wg_dir)?;
+            let wg_bytes = synthesize_split_world_gen_settings_dat(data_version);
+            fs::write(wg_dir.join("world_gen_settings.dat"), wg_bytes)?;
+        }
+
         WorldInjectionSource::SynthesizedMinimalFlat
     };
 
@@ -343,7 +386,247 @@ fn resolve_legacy_autojoin_jar(helper_jar_name: &str) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-fn find_reusable_save(saves_dir: &Path) -> Option<PathBuf> {
+/// Resolves the [`WorldVersionSpec`] for `mc_version`, checking installed client JAR `version.json`
+/// under `versions_dir` first and falling back to an offline Minecraft `DataVersion` lookup table.
+#[must_use]
+pub fn resolve_world_version_spec(
+    mc_version: &str,
+    versions_dir: Option<&Path>,
+) -> WorldVersionSpec {
+    if let Some(dir) = versions_dir
+        && let Some(probed) = probe_versions_dir_world_version(dir, mc_version)
+    {
+        return probed;
+    }
+    lookup_builtin_world_version(mc_version)
+}
+
+/// Scans `versions_dir` for `<mc_version>/<mc_version>.jar` or `<mc_version>-*/*.jar` and reads
+/// `version.json` from the client JAR to extract the exact `world_version` / `DataVersion`.
+#[must_use]
+pub fn probe_versions_dir_world_version(
+    versions_dir: &Path,
+    mc_version: &str,
+) -> Option<WorldVersionSpec> {
+    let clean = mc_version.trim();
+    if clean.is_empty() {
+        return None;
+    }
+
+    let exact_jar = versions_dir.join(clean).join(format!("{clean}.jar"));
+    if exact_jar.is_file()
+        && let Some(spec) = probe_client_jar_world_version(&exact_jar)
+    {
+        return Some(spec);
+    }
+
+    let prefix = format!("{clean}-");
+    let Ok(entries) = fs::read_dir(versions_dir) else {
+        return None;
+    };
+    let mut matching_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name == clean || name.starts_with(&prefix))
+        })
+        .collect();
+    matching_dirs.sort();
+
+    for dir in matching_dirs {
+        let Some(folder_name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let jar = dir.join(format!("{folder_name}.jar"));
+        if jar.is_file()
+            && let Some(spec) = probe_client_jar_world_version(&jar)
+        {
+            return Some(spec);
+        }
+    }
+
+    None
+}
+
+/// Reads `version.json` from an on-disk Minecraft client `.jar`.
+#[must_use]
+pub fn probe_client_jar_world_version(jar_path: &Path) -> Option<WorldVersionSpec> {
+    let bytes = fs::read(jar_path).ok()?;
+    probe_client_jar_bytes_world_version(&bytes)
+}
+
+/// Parses `version.json` inside raw Minecraft client `.jar` bytes.
+#[must_use]
+pub fn probe_client_jar_bytes_world_version(jar_bytes: &[u8]) -> Option<WorldVersionSpec> {
+    futures_lite::future::block_on(async {
+        let cursor = futures_lite::io::Cursor::new(jar_bytes);
+        let mut reader = ZipFileReader::new(cursor).await.ok()?;
+        let index = reader
+            .file()
+            .entries()
+            .iter()
+            .position(|entry| entry.filename().as_bytes() == b"version.json")?;
+        let declared = reader.file().entries()[index].uncompressed_size();
+        if declared > 1024 * 1024 {
+            return None;
+        }
+        let entry_reader = reader.reader_without_entry(index).await.ok()?;
+        let mut data = Vec::with_capacity(usize::try_from(declared).unwrap_or_default());
+        entry_reader.take(1024 * 1024 + 1).read_to_end(&mut data).await.ok()?;
+        let json: serde_json::Value = serde_json::from_slice(&data).ok()?;
+        parse_version_json_spec(&json)
+    })
+}
+
+fn parse_version_json_spec(json: &serde_json::Value) -> Option<WorldVersionSpec> {
+    let data_version = json
+        .get("world_version")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok());
+    let version_name = json
+        .get("name")
+        .or_else(|| json.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let series_id = json
+        .get("series_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string();
+    let is_snapshot = json
+        .get("stable")
+        .and_then(|v| v.as_bool())
+        .is_some_and(|stable| !stable);
+    let parsed_major = parse_mc_version(&version_name).map_or(0, |v| v.major);
+    let uses_split_world_gen_saved_data =
+        data_version.is_some_and(|dv| dv >= SPLIT_WORLD_GEN_MIN_DATA_VERSION) || parsed_major >= 26;
+
+    Some(WorldVersionSpec {
+        version_name,
+        data_version,
+        series_id,
+        is_snapshot,
+        uses_split_world_gen_saved_data,
+    })
+}
+
+fn lookup_builtin_world_version(mc_version: &str) -> WorldVersionSpec {
+    let clean = mc_version.trim();
+    let version_name = if clean.is_empty() {
+        "1.21.11".to_string()
+    } else {
+        clean.to_string()
+    };
+
+    let base = clean.split('-').next().unwrap_or(clean);
+    let mut parts = base.split('.').filter_map(|p| p.parse::<u32>().ok());
+    let first = parts.next();
+    let second = parts.next().unwrap_or(0);
+    let third = parts.next().unwrap_or(0);
+
+    let (data_version, split_world_gen) = match first {
+        // Year-based versioning (26.1+, 27.x, ...)
+        Some(year) if year >= 26 => {
+            let dv = match (year, second, third) {
+                (26, 1, 0) => 4788,
+                (26, 1, p) => 4788 + i32::try_from(p).unwrap_or(0),
+                (26, 2, p) => 4905 + i32::try_from(p).unwrap_or(0),
+                (26, 3, p) => 5023 + i32::try_from(p).unwrap_or(0),
+                (26, 4, p) => 5140 + i32::try_from(p).unwrap_or(0),
+                _ => {
+                    let year_offset = i32::try_from(year.saturating_sub(26)).unwrap_or(0);
+                    let minor_offset = i32::try_from(second.saturating_sub(1)).unwrap_or(0);
+                    4788 + year_offset * 480 + minor_offset * 117
+                }
+            };
+            (Some(dv), true)
+        }
+        // 1.x releases
+        Some(1) => {
+            let dv = match (second, third) {
+                (0..=8, _) => None,
+                (9, 0) => Some(169),
+                (9, 1..=2) => Some(176),
+                (9, _) => Some(184),
+                (10, _) => Some(512),
+                (11, 0) => Some(819),
+                (11, _) => Some(922),
+                (12, 0) => Some(1139),
+                (12, 1) => Some(1241),
+                (12, _) => Some(1343),
+                (13, 0) => Some(1519),
+                (13, 1) => Some(1628),
+                (13, _) => Some(1631),
+                (14, 0..=2) => Some(1957),
+                (14, 3) => Some(1968),
+                (14, _) => Some(1976),
+                (15, 0..=1) => Some(2225),
+                (15, _) => Some(2230),
+                (16, 0..=1) => Some(2567),
+                (16, 2..=3) => Some(2578),
+                (16, _) => Some(2586),
+                (17, 0) => Some(2724),
+                (17, _) => Some(2730),
+                (18, 0..=1) => Some(2865),
+                (18, _) => Some(2975),
+                (19, 0..=2) => Some(3120),
+                (19, 3) => Some(3218),
+                (19, _) => Some(3337),
+                (20, 0..=1) => Some(3465),
+                (20, 2) => Some(3578),
+                (20, 3..=4) => Some(3700),
+                (20, _) => Some(3839),
+                (21, 0..=1) => Some(3955),
+                (21, 2..=3) => Some(4082),
+                (21, 4) => Some(4189),
+                (21, 5) => Some(4325),
+                (21, 6) => Some(4435),
+                (21, 7..=8) => Some(4440),
+                (21, 9..=10) => Some(4556),
+                (21, 11) => Some(4671),
+                (21, extra) => Some(4671 + i32::try_from(extra.saturating_sub(11)).unwrap_or(0)),
+                (minor, _) if minor >= 22 => Some(4671 + i32::try_from(minor - 21).unwrap_or(0) * 120),
+                _ => Some(3465),
+            };
+            (dv, dv.is_some_and(|v| v >= SPLIT_WORLD_GEN_MIN_DATA_VERSION))
+        }
+        // Snapshot strings like `25w45a` or `24w14a`
+        _ => {
+            if let Some((year, week)) = parse_weekly_snapshot(clean) {
+                let dv = match year {
+                    0..=23 => 3465,
+                    24 => 3700 + i32::try_from(week).unwrap_or(0) * 10,
+                    25 => 4200 + i32::try_from(week).unwrap_or(0) * 10,
+                    y => 4788 + i32::try_from(y.saturating_sub(26)).unwrap_or(0) * 480 + i32::try_from(week).unwrap_or(0) * 10,
+                };
+                (Some(dv), dv >= SPLIT_WORLD_GEN_MIN_DATA_VERSION)
+            } else {
+                (Some(3465), false)
+            }
+        }
+    };
+
+    WorldVersionSpec {
+        version_name,
+        data_version,
+        series_id: "main".to_string(),
+        is_snapshot: clean.to_ascii_lowercase().contains("snapshot")
+            || clean.to_ascii_lowercase().contains("pre")
+            || clean.to_ascii_lowercase().contains("rc")
+            || parse_weekly_snapshot(clean).is_some(),
+        uses_split_world_gen_saved_data: split_world_gen,
+    }
+}
+
+fn find_reusable_save(saves_dir: &Path, spec: &WorldVersionSpec) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = fs::read_dir(saves_dir)
         .ok()?
         .flatten()
@@ -356,7 +639,97 @@ fn find_reusable_save(saves_dir: &Path) -> Option<PathBuf> {
         })
         .collect();
     candidates.sort();
-    candidates.into_iter().next()
+
+    for candidate in candidates {
+        let level_dat = candidate.join("level.dat");
+        match spec.data_version {
+            // For < 1.9 instances, avoid cloning a modern (DataVersion-tagged) world which would fail to load.
+            None => {
+                if read_level_dat_data_version(&level_dat).is_none() {
+                    return Some(candidate);
+                }
+            }
+            // For modern instances, ONLY clone an existing save if its DataVersion matches the target version.
+            Some(target_dv) => {
+                if read_level_dat_data_version(&level_dat) == Some(target_dv) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Reads `Data.DataVersion` from uncompressed or gzip-stored `level.dat` bytes when present.
+#[must_use]
+pub fn read_level_dat_data_version(level_dat_path: &Path) -> Option<i32> {
+    let raw = fs::read(level_dat_path).ok()?;
+    let nbt = unwrap_gzip_if_stored(&raw)?;
+    extract_data_version_from_nbt(&nbt)
+}
+
+fn unwrap_gzip_if_stored(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.starts_with(&[0x1f, 0x8b, 0x08]) {
+        // Parse RFC 1952 header + RFC 1951 stored blocks (`BTYPE == 00`), common for synthetic/uncompressed saves.
+        if bytes.len() < 10 {
+            return None;
+        }
+        let flg = bytes[3];
+        let mut pos = 10usize;
+        if flg & 0x04 != 0 {
+            let xlen = u16::from_le_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]) as usize;
+            pos += 2 + xlen;
+        }
+        for flag in [0x08u8, 0x10u8] {
+            if flg & flag != 0 {
+                while *bytes.get(pos)? != 0 {
+                    pos += 1;
+                }
+                pos += 1;
+            }
+        }
+        if flg & 0x02 != 0 {
+            pos += 2;
+        }
+
+        let mut out = Vec::new();
+        loop {
+            let header = *bytes.get(pos)?;
+            pos += 1;
+            let bfinal = header & 0x01;
+            let btype = (header >> 1) & 0x03;
+            if btype != 0 {
+                return None;
+            }
+            let len = u16::from_le_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]) as usize;
+            let nlen = u16::from_le_bytes([*bytes.get(pos + 2)?, *bytes.get(pos + 3)?]);
+            if (len as u16) != !nlen {
+                return None;
+            }
+            pos += 4;
+            let slice = bytes.get(pos..pos + len)?;
+            out.extend_from_slice(slice);
+            pos += len;
+            if bfinal == 1 {
+                break;
+            }
+        }
+        Some(out)
+    } else if bytes.first() == Some(&0x0a) {
+        Some(bytes.to_vec())
+    } else {
+        None
+    }
+}
+
+fn extract_data_version_from_nbt(nbt: &[u8]) -> Option<i32> {
+    // Searches inside `Data` for TAG_Int (`0x03`) named `"DataVersion"`.
+    const KEY: &[u8] = b"\x03\x00\x0bDataVersion";
+    let pos = nbt.windows(KEY.len()).position(|w| w == KEY)?;
+    let val_start = pos + KEY.len();
+    let val_bytes: [u8; 4] = nbt.get(val_start..val_start + 4)?.try_into().ok()?;
+    Some(i32::from_be_bytes(val_bytes))
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -378,29 +751,159 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Generates a minimal valid gzip-compressed NBT `level.dat` for a flat creative peaceful world.
-fn synthesize_minimal_flat_level_dat() -> Vec<u8> {
-    let mut nbt = Vec::with_capacity(192);
+/// Generates a version-matched gzip-compressed NBT `level.dat` for a flat creative peaceful
+/// benchmark world so Minecraft loads it directly without an upgrade/backup prompt.
+#[must_use]
+pub fn synthesize_versioned_level_dat(spec: &WorldVersionSpec) -> Vec<u8> {
+    let mut nbt = Vec::with_capacity(1024);
     // Root TAG_Compound ("")
-    nbt.push(0x0a);
-    nbt.extend_from_slice(&0u16.to_be_bytes());
+    push_compound_start(&mut nbt, "");
     // Child TAG_Compound ("Data")
-    nbt.push(0x0a);
-    push_nbt_string_bytes(&mut nbt, "Data");
+    push_compound_start(&mut nbt, "Data");
 
     push_nbt_int(&mut nbt, "version", 19133);
     push_nbt_string_tag(&mut nbt, "LevelName", "OneClient Perf Benchmark");
     push_nbt_int(&mut nbt, "GameType", 1);
     push_nbt_byte(&mut nbt, "Difficulty", 0);
-    push_nbt_string_tag(&mut nbt, "generatorName", "flat");
-    push_nbt_long(&mut nbt, "RandomSeed", 1_234_567_890);
-    push_nbt_long(&mut nbt, "DayTime", 6000);
+    push_nbt_byte(&mut nbt, "DifficultyLocked", 0);
+    push_nbt_byte(&mut nbt, "allowCommands", 1);
+    push_nbt_byte(&mut nbt, "hardcore", 0);
     push_nbt_byte(&mut nbt, "initialized", 1);
+    push_nbt_long(&mut nbt, "Time", 6000);
+    push_nbt_long(&mut nbt, "DayTime", 6000);
+    push_nbt_long(&mut nbt, "LastPlayed", 1_700_000_000_000);
+    push_nbt_int(&mut nbt, "SpawnX", 0);
+    push_nbt_int(&mut nbt, "SpawnY", 4);
+    push_nbt_int(&mut nbt, "SpawnZ", 0);
 
-    nbt.push(0x00); // End "Data"
-    nbt.push(0x00); // End root
+    match spec.data_version {
+        None => {
+            // Minecraft < 1.9 (e.g., 1.8.9, 1.7.10): legacy Anvil format without DataVersion/Version.
+            push_nbt_string_tag(&mut nbt, "generatorName", "flat");
+            push_nbt_int(&mut nbt, "generatorVersion", 0);
+            push_nbt_string_tag(
+                &mut nbt,
+                "generatorOptions",
+                "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;1;",
+            );
+            push_nbt_long(&mut nbt, "RandomSeed", 1_234_567_890);
+            push_nbt_byte(&mut nbt, "MapFeatures", 0);
+        }
+        Some(dv) => {
+            push_nbt_int(&mut nbt, "DataVersion", dv);
+
+            push_compound_start(&mut nbt, "Version");
+            push_nbt_int(&mut nbt, "Id", dv);
+            push_nbt_string_tag(&mut nbt, "Name", &spec.version_name);
+            push_nbt_string_tag(&mut nbt, "Series", &spec.series_id);
+            push_nbt_byte(&mut nbt, "Snapshot", i8::from(spec.is_snapshot));
+            push_compound_end(&mut nbt);
+
+            if dv < 2566 {
+                // 1.9 – 1.15.2
+                push_nbt_string_tag(&mut nbt, "generatorName", "flat");
+                push_nbt_int(&mut nbt, "generatorVersion", 0);
+                let flat_opts = if dv >= 1519 {
+                    "minecraft:bedrock,2*minecraft:dirt,minecraft:grass_block;minecraft:plains"
+                } else {
+                    "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;1;"
+                };
+                push_nbt_string_tag(&mut nbt, "generatorOptions", flat_opts);
+                push_nbt_long(&mut nbt, "RandomSeed", 1_234_567_890);
+                push_nbt_byte(&mut nbt, "MapFeatures", 0);
+            } else {
+                push_compound_start(&mut nbt, "DataPacks");
+                push_nbt_string_list(&mut nbt, "Enabled", &["vanilla"]);
+                push_nbt_string_list(&mut nbt, "Disabled", &[]);
+                push_compound_end(&mut nbt);
+
+                if !spec.uses_split_world_gen_saved_data {
+                    // 1.16 – 1.21.11 store WorldGenSettings inline inside level.dat Data.
+                    push_compound_start(&mut nbt, "WorldGenSettings");
+                    push_world_gen_settings_fields(&mut nbt, dv);
+                    push_compound_end(&mut nbt);
+                }
+            }
+        }
+    }
+
+    push_compound_end(&mut nbt); // End "Data"
+    push_compound_end(&mut nbt); // End root
 
     wrap_gzip_stored(&nbt)
+}
+
+/// Generates `<world>/data/minecraft/world_gen_settings.dat` used by Minecraft 26.1+ (`DataVersion >= 4760`).
+#[must_use]
+pub fn synthesize_split_world_gen_settings_dat(data_version: i32) -> Vec<u8> {
+    let mut nbt = Vec::with_capacity(512);
+    push_compound_start(&mut nbt, "");
+    push_nbt_int(&mut nbt, "DataVersion", data_version);
+    push_compound_start(&mut nbt, "data");
+    push_world_gen_settings_fields(&mut nbt, data_version);
+    push_compound_end(&mut nbt); // End "data"
+    push_compound_end(&mut nbt); // End root
+    wrap_gzip_stored(&nbt)
+}
+
+fn push_world_gen_settings_fields(nbt: &mut Vec<u8>, data_version: i32) {
+    push_nbt_byte(nbt, "bonus_chest", 0);
+    if data_version >= 3218 {
+        push_nbt_byte(nbt, "generate_structures", 0);
+    } else {
+        push_nbt_byte(nbt, "generate_features", 0);
+    }
+    push_nbt_long(nbt, "seed", 1_234_567_890);
+
+    push_compound_start(nbt, "dimensions");
+    push_compound_start(nbt, "minecraft:overworld");
+    push_nbt_string_tag(nbt, "type", "minecraft:overworld");
+    push_compound_start(nbt, "generator");
+    push_nbt_string_tag(nbt, "type", "minecraft:flat");
+    push_compound_start(nbt, "settings");
+    push_nbt_string_tag(nbt, "biome", "minecraft:plains");
+    push_nbt_byte(nbt, "features", 0);
+    push_nbt_byte(nbt, "lakes", 0);
+    push_nbt_string_list(nbt, "structure_overrides", &[]);
+
+    // Flat layers: 1 bedrock, 2 dirt, 1 grass_block
+    nbt.push(0x09); // TAG_List
+    push_nbt_string_bytes(nbt, "layers");
+    nbt.push(0x0a); // element type = TAG_Compound
+    nbt.extend_from_slice(&3i32.to_be_bytes());
+    for (block, height) in [
+        ("minecraft:bedrock", 1),
+        ("minecraft:dirt", 2),
+        ("minecraft:grass_block", 1),
+    ] {
+        push_nbt_string_tag(nbt, "block", block);
+        push_nbt_int(nbt, "height", height);
+        push_compound_end(nbt);
+    }
+
+    push_compound_end(nbt); // End settings
+    push_compound_end(nbt); // End generator
+    push_compound_end(nbt); // End minecraft:overworld
+    push_compound_end(nbt); // End dimensions
+}
+
+fn push_compound_start(buf: &mut Vec<u8>, name: &str) {
+    buf.push(0x0a);
+    push_nbt_string_bytes(buf, name);
+}
+
+fn push_compound_end(buf: &mut Vec<u8>) {
+    buf.push(0x00);
+}
+
+fn push_nbt_string_list(buf: &mut Vec<u8>, name: &str, items: &[&str]) {
+    buf.push(0x09); // TAG_List
+    push_nbt_string_bytes(buf, name);
+    buf.push(0x08); // TAG_String elements
+    buf.extend_from_slice(&(items.len() as i32).to_be_bytes());
+    for item in items {
+        push_nbt_string_bytes(buf, item);
+    }
 }
 
 fn push_nbt_string_bytes(buf: &mut Vec<u8>, s: &str) {
@@ -434,19 +937,32 @@ fn push_nbt_string_tag(buf: &mut Vec<u8>, name: &str, value: &str) {
 }
 
 fn wrap_gzip_stored(payload: &[u8]) -> Vec<u8> {
-    let len = payload.len() as u16;
-    let nlen = !len;
     let crc = crc32_ieee(payload);
     let isize_le = (payload.len() as u32).to_le_bytes();
 
-    let mut gz = Vec::with_capacity(10 + 5 + payload.len() + 8);
+    let mut gz = Vec::with_capacity(10 + payload.len() + 16);
     // RFC 1952 GZIP header
     gz.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
-    // RFC 1951 final uncompressed DEFLATE block
-    gz.push(0x01);
-    gz.extend_from_slice(&len.to_le_bytes());
-    gz.extend_from_slice(&nlen.to_le_bytes());
-    gz.extend_from_slice(payload);
+    // RFC 1951 uncompressed DEFLATE blocks (65535-byte max per block)
+    if payload.is_empty() {
+        gz.push(0x01);
+        gz.extend_from_slice(&0u16.to_le_bytes());
+        gz.extend_from_slice(&0xffffu16.to_le_bytes());
+    } else {
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let end = (offset + usize::from(u16::MAX)).min(payload.len());
+            let chunk = &payload[offset..end];
+            let is_final = u8::from(end == payload.len());
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            gz.push(is_final);
+            gz.extend_from_slice(&len.to_le_bytes());
+            gz.extend_from_slice(&nlen.to_le_bytes());
+            gz.extend_from_slice(chunk);
+            offset = end;
+        }
+    }
     gz.extend_from_slice(&crc.to_le_bytes());
     gz.extend_from_slice(&isize_le);
     gz
@@ -595,5 +1111,117 @@ mod tests {
         );
         cleanup_injected_world(&injected_t1).unwrap();
         assert!(!injected_t1.world_dir.exists());
+    }
+
+    #[test]
+    fn synthesizes_version_matched_level_dat_and_split_world_gen_for_modern_versions() {
+        let scratch = Scratch::new("versioned");
+        let game_dir = scratch.path().join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        // 1.8.9: legacy format, no DataVersion
+        let injected_legacy = inject_benchmark_world(&game_dir, None, "1.8.9").unwrap();
+        assert_eq!(read_level_dat_data_version(&injected_legacy.world_dir.join("level.dat")), None);
+        assert!(!injected_legacy.world_dir.join("data").join("minecraft").join("world_gen_settings.dat").exists());
+        cleanup_injected_world(&injected_legacy).unwrap();
+
+        // 1.20.1: DataVersion = 3465, inline WorldGenSettings
+        let injected_120 = inject_benchmark_world(&game_dir, None, "1.20.1").unwrap();
+        assert_eq!(read_level_dat_data_version(&injected_120.world_dir.join("level.dat")), Some(3465));
+        assert!(!injected_120.world_dir.join("data").join("minecraft").join("world_gen_settings.dat").exists());
+        cleanup_injected_world(&injected_120).unwrap();
+
+        // 1.21.11: DataVersion = 4671
+        let injected_121 = inject_benchmark_world(&game_dir, None, "1.21.11").unwrap();
+        assert_eq!(read_level_dat_data_version(&injected_121.world_dir.join("level.dat")), Some(4671));
+        cleanup_injected_world(&injected_121).unwrap();
+
+        // 26.3: DataVersion = 5023 + split data/minecraft/world_gen_settings.dat
+        let injected_263 = inject_benchmark_world(&game_dir, None, "26.3").unwrap();
+        assert_eq!(read_level_dat_data_version(&injected_263.world_dir.join("level.dat")), Some(5023));
+        let split_wg = injected_263
+            .world_dir
+            .join("data")
+            .join("minecraft")
+            .join("world_gen_settings.dat");
+        assert!(split_wg.is_file(), "26.3 must emit data/minecraft/world_gen_settings.dat");
+        assert_eq!(read_level_dat_data_version(&split_wg), Some(5023));
+        cleanup_injected_world(&injected_263).unwrap();
+    }
+
+    #[test]
+    fn skips_outdated_existing_saves_and_probes_client_jar_version_json() {
+        let scratch = Scratch::new("outdated_and_probe");
+        let game_dir = scratch.path().join("game");
+        let outdated_save = game_dir.join("saves").join("Old262World");
+        fs::create_dir_all(&outdated_save).unwrap();
+        let spec_262 = resolve_world_version_spec("26.2", None);
+        fs::write(outdated_save.join("level.dat"), synthesize_versioned_level_dat(&spec_262)).unwrap();
+
+        // Build a synthetic `versions/26.3-0.20.1/26.3-0.20.1.jar` containing `version.json` (`world_version = 5023`)
+        let versions_dir = scratch.path().join("versions");
+        let ver_folder = versions_dir.join("26.3-0.20.1");
+        fs::create_dir_all(&ver_folder).unwrap();
+        let version_json = br#"{"id":"26.3","name":"26.3","world_version":5023,"series_id":"main","stable":true}"#;
+        let jar_bytes = {
+            let name_bytes = b"version.json";
+            let crc = crc32_ieee(version_json);
+            let size = version_json.len() as u32;
+            let mut zip = Vec::new();
+            zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&crc.to_le_bytes());
+            zip.extend_from_slice(&size.to_le_bytes());
+            zip.extend_from_slice(&size.to_le_bytes());
+            zip.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name_bytes);
+            zip.extend_from_slice(version_json);
+            let cd_offset = zip.len() as u32;
+            zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&crc.to_le_bytes());
+            zip.extend_from_slice(&size.to_le_bytes());
+            zip.extend_from_slice(&size.to_le_bytes());
+            zip.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(name_bytes);
+            let cd_size = (zip.len() as u32) - cd_offset;
+            zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&1u16.to_le_bytes());
+            zip.extend_from_slice(&1u16.to_le_bytes());
+            zip.extend_from_slice(&cd_size.to_le_bytes());
+            zip.extend_from_slice(&cd_offset.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip
+        };
+        fs::write(ver_folder.join("26.3-0.20.1.jar"), jar_bytes).unwrap();
+
+        let probed = probe_versions_dir_world_version(&versions_dir, "26.3").expect("probe 26.3");
+        assert_eq!(probed.data_version, Some(5023));
+        assert!(probed.uses_split_world_gen_saved_data);
+
+        // Injecting for 26.3 skips Old262World (DataVersion 4905 != 5023) and synthesizes a 5023 flat world.
+        let injected =
+            inject_benchmark_world_with_versions_dir(&game_dir, None, "26.3", Some(&versions_dir))
+                .unwrap();
+        assert_eq!(injected.source, WorldInjectionSource::SynthesizedMinimalFlat);
+        assert_eq!(read_level_dat_data_version(&injected.world_dir.join("level.dat")), Some(5023));
     }
 }

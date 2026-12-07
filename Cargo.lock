@@ -4881,14 +4881,17 @@ name = "oneclient_diagnostics"
 version = "2.14.1"
 dependencies = [
  "arboard",
+ "async_zip",
  "chrono",
  "directories",
+ "futures-lite",
  "oneclient_common",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
  "sysinfo",
  "thiserror 2.0.21",
+ "toml",
  "tracing",
 ]
 

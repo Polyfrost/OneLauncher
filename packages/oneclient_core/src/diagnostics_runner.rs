@@ -7,17 +7,20 @@ use oneclient_auth::MinecraftAccount;
 use oneclient_cluster::logs::cluster_output_log;
 use oneclient_common::domain::{ContentType, GameLoader, GraphicsBackend};
 use oneclient_common::paths;
+use oneclient_content::packages::store::artifact_absolute_path;
 use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
+use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_diagnostics::{
     ApiComparisonScope, AutoLoadRoute, AutoLoadStrategy, BENCHMARK_WORLD_FOLDER, BenchmarkMode,
     BenchmarkPass, BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig, BenchmarkSequencer,
     DiagnosticPayload, EnvironmentAudit, GraphicsApiPlan, GraphicsApiTestToggle, HardwareProfile,
     InjectedWorld, LauncherSource, ModEntry, PayloadFormat, PublishOutcome, SparkTelemetrySummary,
-    VulkanToggleMechanism, WorldInjectionSource, build_benchmark_plan, classify_mod,
-    cleanup_injected_world, cleanup_legacy_autojoin, copy_to_clipboard, discover_mods_in_dir,
-    inject_benchmark_world, is_benchmark_pinned_mod, prepare_legacy_autojoin,
-    refresh_environment_audit, resolve_auto_load_route, resolve_graphics_api_plan,
-    run_environment_audit, scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
+    VulkanToggleMechanism, WorldInjectionSource, apply_fabric_dependency_overrides,
+    build_benchmark_plan, classify_mod, cleanup_injected_world, cleanup_legacy_autojoin,
+    copy_to_clipboard, discover_mods_in_dir, inject_benchmark_world_with_versions_dir,
+    inspect_mod_jar, is_benchmark_pinned_mod, prepare_legacy_autojoin, refresh_environment_audit,
+    resolve_auto_load_route, resolve_graphics_api_plan, run_environment_audit,
+    scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
 };
 use oneclient_events::Signal;
 use tokio::sync::watch;
@@ -402,13 +405,19 @@ pub async fn run_cluster_diagnostics(
     progress.status_message = format!("Injecting benchmark world ({})...", route.summary);
     let _ = progress_tx.send(progress.clone());
 
-    // 3. Inject static benchmark world into `<game_dir>/saves/oneclient_perf_benchmark`
+    // 3. Inject version-matched benchmark world into `<game_dir>/saves/oneclient_perf_benchmark`
     let game_dir_world = game_dir.clone();
     let template_opt = options.benchmark_world_template.clone();
     let mc_ver_world = cluster.mc_version.clone();
+    let versions_dir = paths::versions_dir().ok();
     let mut cancelled = false;
     let injected_world = match spawn_blocking_cancellable(&mut cancel_rx, move || {
-        inject_benchmark_world(&game_dir_world, template_opt.as_deref(), &mc_ver_world)
+        inject_benchmark_world_with_versions_dir(
+            &game_dir_world,
+            template_opt.as_deref(),
+            &mc_ver_world,
+            versions_dir.as_deref(),
+        )
     })
     .await
     {
@@ -890,16 +899,52 @@ async fn collect_cluster_mods(
     let mut mods = Vec::new();
     let mut linked_restore = Vec::new();
     let mut tracked_file_names = HashSet::new();
+    let mut pending_jar_paths = Vec::with_capacity(linked.len());
 
-    for info in linked {
+    for info in &linked {
+        let on_disk = mods_dir.join(&info.cluster_file_name);
+        let on_disk_disabled = PathBuf::from(format!("{}.disabled", on_disk.display()));
+        let jar_path = if on_disk.is_file() {
+            Some(on_disk)
+        } else if on_disk_disabled.is_file() {
+            Some(on_disk_disabled)
+        } else if let Ok(Some(row)) =
+            artifact_dao::get_artifact_by_hash(&state.services.db, &info.hash).await
+        {
+            artifact_absolute_path(&row.path).ok().filter(|p| p.is_file())
+        } else {
+            None
+        };
+        pending_jar_paths.push(jar_path);
+    }
+
+    let inspected_linked = tokio::task::spawn_blocking(move || {
+        pending_jar_paths
+            .into_iter()
+            .map(|path_opt| path_opt.and_then(|path| inspect_mod_jar(&path)))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+
+    for (idx, info) in linked.into_iter().enumerate() {
+        let parsed_meta = inspected_linked.get(idx).and_then(Clone::clone);
         let id = format!("artifact:{}", info.hash);
         let display_name = info
             .display_name
             .clone()
+            .or_else(|| parsed_meta.as_ref().and_then(|m| m.display_name.clone()))
             .unwrap_or_else(|| info.cluster_file_name.clone());
-        let category = classify_mod(&format!("{display_name} {}", info.cluster_file_name), None);
-        let pinned = is_benchmark_pinned_mod(&display_name)
-            || is_benchmark_pinned_mod(&info.cluster_file_name);
+        let classify_key = match parsed_meta.as_ref().and_then(|m| m.primary_id.as_deref()) {
+            Some(mod_id) => format!("{mod_id} {display_name} {}", info.cluster_file_name),
+            None => format!("{display_name} {}", info.cluster_file_name),
+        };
+        let category = classify_mod(&classify_key, None);
+        let pinned = is_benchmark_pinned_mod(&classify_key);
+        let (provided_mod_ids, required_dependencies) = match parsed_meta {
+            Some(meta) => (meta.provided_mod_ids, meta.required_dependencies),
+            None => (Vec::new(), Vec::new()),
+        };
 
         tracked_file_names.insert(info.cluster_file_name.to_ascii_lowercase());
         linked_restore.push((id.clone(), info.hash.clone(), info.enabled));
@@ -911,6 +956,8 @@ async fn collect_cluster_mods(
             enabled: info.enabled,
             category,
             pinned_for_benchmark: pinned,
+            provided_mod_ids,
+            required_dependencies,
         });
     }
 
@@ -934,6 +981,23 @@ async fn collect_cluster_mods(
         unmanaged_restore.push((id.clone(), full_path, entry.enabled));
         entry.id = id;
         mods.push(entry);
+    }
+
+    // Apply cluster/game-dir `config/fabric_loader_dependencies.json` overrides if present.
+    let mut override_paths = Vec::new();
+    if let Ok(cluster_dir) = cluster.dir() {
+        override_paths.push(cluster_dir.join("config").join("fabric_loader_dependencies.json"));
+    }
+    if let Ok(game_dir) = cluster.game_dir() {
+        let game_overrides = game_dir.join("config").join("fabric_loader_dependencies.json");
+        if !override_paths.contains(&game_overrides) {
+            override_paths.push(game_overrides);
+        }
+    }
+    for override_path in override_paths {
+        if let Ok(overrides_json) = tokio::fs::read_to_string(&override_path).await {
+            apply_fabric_dependency_overrides(&mut mods, &overrides_json);
+        }
     }
 
     (mods, linked_restore, unmanaged_restore)

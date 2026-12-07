@@ -3,6 +3,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::mod_metadata::{inspect_mod_jar, normalize_mod_id};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModCategory {
@@ -35,6 +37,10 @@ pub struct ModEntry {
     pub enabled: bool,
     pub category: ModCategory,
     pub pinned_for_benchmark: bool,
+    #[serde(default)]
+    pub provided_mod_ids: Vec<String>,
+    #[serde(default)]
+    pub required_dependencies: Vec<String>,
 }
 
 #[must_use]
@@ -206,17 +212,39 @@ pub fn discover_mods_in_dir(mods_dir: &Path) -> Vec<ModEntry> {
             continue;
         };
 
+        let meta = inspect_mod_jar(&path);
         let id = stem.to_ascii_lowercase();
-        let category = classify_mod(stem, None);
-        let pinned_for_benchmark = is_benchmark_pinned_mod(stem);
+        let display_name = meta
+            .as_ref()
+            .and_then(|m| m.display_name.clone())
+            .unwrap_or_else(|| stem.to_string());
+        let classify_key = match meta.as_ref().and_then(|m| m.primary_id.as_deref()) {
+            Some(primary_id) => format!("{primary_id} {display_name} {stem}"),
+            None => format!("{display_name} {stem}"),
+        };
+        let category = classify_mod(&classify_key, None);
+        let pinned_for_benchmark = is_benchmark_pinned_mod(&classify_key);
+        let (provided_mod_ids, required_dependencies) = match meta {
+            Some(parsed) => {
+                let provided = if parsed.provided_mod_ids.is_empty() {
+                    vec![normalize_mod_id(stem)]
+                } else {
+                    parsed.provided_mod_ids
+                };
+                (provided, parsed.required_dependencies)
+            }
+            None => (vec![normalize_mod_id(stem)], Vec::new()),
+        };
 
         mods.push(ModEntry {
             id,
-            name: stem.to_string(),
+            name: display_name,
             file_name,
             enabled,
             category,
             pinned_for_benchmark,
+            provided_mod_ids,
+            required_dependencies,
         });
     }
 
@@ -252,6 +280,8 @@ pub fn sample_diagnostic_mod_set() -> Vec<ModEntry> {
             enabled: true,
             category,
             pinned_for_benchmark: pinned,
+            provided_mod_ids: vec![id.to_string()],
+            required_dependencies: Vec::new(),
         })
         .collect()
 }

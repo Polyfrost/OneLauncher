@@ -942,10 +942,10 @@ async fn settle_bundle_file(
     cluster_id: i64,
     hash: &str,
     suppression: Option<OverrideType>,
-    on_before: &HashSet<String>,
+    already_on: bool,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
-    if on_before.contains(hash) {
+    if already_on {
         PackageStore::set_artifact_enabled_to(cluster_id, hash, true, ctx).await?;
     } else {
         set_artifact_enabled_to(cluster_id, hash, !disable_was_deliberate(suppression), ctx)
@@ -964,7 +964,8 @@ async fn reconcile_update(
 ) -> ContentResult<()> {
     let file_id = update.new_file.kind.package_id();
     let suppression = find_user_suppression(overrides, &file_id);
-    settle_bundle_file(update.cluster_id, hash, suppression, on_before, ctx).await?;
+    let already_on = on_before.contains(hash) || on_before.contains(&update.installed_hash);
+    settle_bundle_file(update.cluster_id, hash, suppression, already_on, ctx).await?;
 
     if hash != update.installed_hash {
         artifact_dao::set_seen_status(&ctx.db, update.cluster_id, hash, SeenStatus::Updated)
@@ -985,7 +986,14 @@ async fn reconcile_addition(
 ) -> ContentResult<()> {
     let file_id = addition.new_file.kind.package_id();
     let suppression = find_user_suppression(overrides, &file_id);
-    settle_bundle_file(addition.cluster_id, hash, suppression, on_before, ctx).await?;
+    settle_bundle_file(
+        addition.cluster_id,
+        hash,
+        suppression,
+        on_before.contains(hash),
+        ctx,
+    )
+    .await?;
 
     artifact_dao::set_seen_status(&ctx.db, addition.cluster_id, hash, SeenStatus::New).await?;
 

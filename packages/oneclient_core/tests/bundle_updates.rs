@@ -4072,3 +4072,111 @@ async fn a_bundle_update_keeps_the_running_copy_another_bundle_drops() {
         (true, true)
     );
 }
+
+#[tokio::test]
+async fn the_running_copy_stays_on_through_a_second_bundle_update() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let v2: Vec<u8> = b"github-mod v2 twice".to_vec();
+    let v2_sha1 = polyio::sha1_bytes(&v2);
+    let (v2_url, _) = serve_jar(v2.clone(), None).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![github_mod_served(&v2_url, &v2_sha1, v2.len() as u64)]),
+    )
+    .await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let db = &state.services.db;
+
+    artifact_dao::insert_artifact(
+        db,
+        GITHUB_OLD_HASH,
+        ContentType::Mod as i64,
+        "artifacts/github-mod.jar",
+        "github-mod.jar",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(db, cluster_id, GITHUB_OLD_HASH, "github-mod.jar")
+        .await
+        .unwrap();
+    artifact_dao::update_cluster_artifact(db, cluster_id, GITHUB_OLD_HASH, "github-mod.jar", 0)
+        .await
+        .unwrap();
+    bundle_dao::track_bundle_artifact(
+        db,
+        cluster_id,
+        GITHUB_OLD_HASH,
+        BUNDLE,
+        GITHUB_OLD_HASH,
+        GITHUB_MOD_ID,
+    )
+    .await
+    .unwrap();
+    bundle_dao::save_override(
+        db,
+        cluster_id,
+        BUNDLE,
+        GITHUB_MOD_ID,
+        OverrideType::Disabled,
+    )
+    .await
+    .unwrap();
+
+    let relative = "artifacts/own-github-mod-twice.jar";
+    let path = oneclient_common::paths::data_dir().unwrap().join(relative);
+    tokio::fs::create_dir_all(path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&path, &v2).await.unwrap();
+    artifact_dao::insert_artifact(
+        db,
+        &v2_sha1,
+        ContentType::Mod as i64,
+        relative,
+        "github-mod-v2.jar",
+        Some(v2.len() as i64),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(db, cluster_id, &v2_sha1, "github-mod-v2.jar")
+        .await
+        .unwrap();
+
+    let ctx = state.services.content();
+    let first = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &ctx,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.updates_applied.len(), 1, "{first:?}");
+
+    let v3: Vec<u8> = b"github-mod v3 twice".to_vec();
+    let v3_sha1 = polyio::sha1_bytes(&v3);
+    let (v3_url, _) = serve_jar(v3.clone(), None).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![github_mod_served(&v3_url, &v3_sha1, v3.len() as u64)]),
+    )
+    .await;
+    let second = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &ctx,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.updates_applied.len(), 1, "{second:?}");
+
+    let v3_enabled = artifact_dao::get_cluster_artifact(db, cluster_id, &v3_sha1)
+        .await
+        .unwrap()
+        .expect("the second update is linked")
+        .enabled
+        != 0;
+    assert!(v3_enabled);
+}

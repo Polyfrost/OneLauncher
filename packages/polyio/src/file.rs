@@ -994,6 +994,29 @@ pub async fn read_link(path: impl AsRef<std::path::Path>) -> PolyIOResult<std::p
     Ok(target)
 }
 
+#[tracing::instrument(
+    level = "debug",
+    skip(original, link),
+    fields(
+        original = %original.as_ref().display(),
+        link = %link.as_ref().display()
+    )
+)]
+pub async fn hard_link_file(
+    original: impl AsRef<std::path::Path>,
+    link: impl AsRef<std::path::Path>,
+) -> PolyIOResult<()> {
+    let original = resolved_target(original.as_ref());
+    let link = link.as_ref();
+
+    tokio::fs::hard_link(&original, link)
+        .await
+        .map_err(|e| IOError::PathIOError {
+            source: e,
+            path: link.to_string_lossy().to_string(),
+        })
+}
+
 /// Like [`read_link`], with a relative target resolved against the link's folder
 pub async fn read_link_resolved(
     path: impl AsRef<std::path::Path>,

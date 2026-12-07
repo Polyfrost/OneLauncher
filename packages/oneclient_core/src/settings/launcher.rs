@@ -97,9 +97,17 @@ pub struct LauncherSettings {
     pub data_dir: Option<PathBuf>,
     pub previous_data_dir: Option<PathBuf>,
     pub data_dir_adopted: bool,
+    /// Set once the database has been opened in `data_dir`, so a later start
+    /// that finds it gone knows the folder is missing rather than new
+    pub data_dir_seen: bool,
 }
 
 impl LauncherSettings {
+    #[must_use]
+    pub fn expects_game_data(&self) -> bool {
+        self.data_dir_adopted || self.data_dir_seen
+    }
+
     pub fn view_state(&self, key: &str) -> ViewState {
         self.view_states.get(key).cloned().unwrap_or_default()
     }
@@ -174,6 +182,7 @@ impl Default for LauncherSettings {
             data_dir: None,
             previous_data_dir: None,
             data_dir_adopted: false,
+            data_dir_seen: false,
         }
     }
 }

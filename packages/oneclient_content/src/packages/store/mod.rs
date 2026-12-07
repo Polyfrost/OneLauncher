@@ -14,7 +14,7 @@ pub use gc::{
 pub use link::{
     LiveSync, drop_unmanaged_mod, link_or_copy, materialize_file, materialized_root, remove_entry,
     sharing_cluster_ids, sharing_with, sweep_staging_files, try_link_materialized,
-    try_unlink_materialized,
+    try_unlink_materialized, use_hard_links,
 };
 pub use paths::{artifact_absolute_path, cache_file_path, relative_cache_path};
 

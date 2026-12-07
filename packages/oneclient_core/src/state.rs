@@ -67,10 +67,10 @@ impl LauncherState {
     #[tracing::instrument(skip(events))]
     pub async fn new(events: EventBus) -> LauncherResult<Arc<Self>> {
         let saved = store::load_settings(None).await;
-        if let Some(dir) = saved.data_dir
-            && crate::settings::data_dir::unavailable(&dir, saved.data_dir_adopted)
+        if let Some(dir) = &saved.data_dir
+            && crate::settings::data_dir::unavailable(dir, saved.expects_game_data())
         {
-            return Err(LauncherError::DataDirUnavailable(dir));
+            return Err(LauncherError::DataDirUnavailable(dir.clone()));
         }
 
         let services = LauncherServices {
@@ -83,7 +83,13 @@ impl LauncherState {
             prefetches: Arc::default(),
         };
 
-        let settings = store::load_settings(Some(&services.events)).await;
+        let mut settings = store::load_settings(Some(&services.events)).await;
+        if settings.data_dir.is_some() && !settings.data_dir_seen {
+            settings.data_dir_seen = true;
+            if let Err(err) = store::save_settings(&settings).await {
+                tracing::warn!("could not note that the data folder holds game data: {err}");
+            }
+        }
 
         oneclient_common::consent::init(settings.declined_tos);
         let net_config = crate::settings::net_config(&settings);
@@ -95,6 +101,9 @@ impl LauncherState {
             tracing::warn!("Java runtimes are not tagged with this install: {err}");
             String::new()
         });
+        oneclient_content::packages::store::use_hard_links(
+            crate::relocate::current_dir_shared(settings.data_dir_adopted, &host).await,
+        );
         let java = JavaService::new(
             std::sync::Arc::new(crate::java_store::SqlJavaStore::new(services.db.clone())),
             services.requester.clone(),

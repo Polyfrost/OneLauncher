@@ -85,12 +85,12 @@ pub enum DataDirWait {
     Unanswered,
 }
 
-pub fn wait_for_data_dir(dir: &Path, adopted: bool) -> DataDirWait {
+pub fn wait_for_data_dir(dir: &Path, expects_game_data: bool) -> DataDirWait {
     let settings = oneclient_common::paths::settings_file()
         .map(|path| path.display().to_string())
         .unwrap_or_default();
 
-    while oneclient_core::settings::data_dir::unavailable(dir, adopted) {
+    while oneclient_core::settings::data_dir::unavailable(dir, expects_game_data) {
         let message = tf(
             "oneclient.recovery.data_dir_missing.body",
             &[&dir.display(), &settings],

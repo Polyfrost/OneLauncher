@@ -302,6 +302,7 @@ async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<Relocati
     let already_claimed = holds_claim(&plan.to, &id).await;
     claim(&plan.to, &id).await?;
 
+    let was_seen = state.settings.read().data_dir_seen;
     let (settled, was_adopted) = settle_switch(&mut state.settings.write(), &plan.to);
 
     if let Err(err) = save_current_settings(&state.settings).await {
@@ -309,6 +310,7 @@ async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<Relocati
             let mut settings = state.settings.write();
             settings.data_dir = settled;
             settings.data_dir_adopted = was_adopted;
+            settings.data_dir_seen = was_seen;
         }
         if !already_claimed {
             release(&plan.to, &id).await;
@@ -500,6 +502,7 @@ async fn repoint_links(root: &Path, old: &Path, raw_old: &Path) -> Result<(), po
                 .strip_prefix(old)
                 .or_else(|_| target.strip_prefix(raw_old))
             {
+                Ok(_) if relative => continue,
                 Ok(rest) => root.join(rest),
                 Err(_) if relative => target,
                 Err(_) => continue,
@@ -919,6 +922,7 @@ async fn commit(state: &LauncherState, from: &Path, to: &Path) -> Result<(), Str
 }
 
 fn settle_switch(settings: &mut LauncherSettings, to: &Path) -> (Option<PathBuf>, bool) {
+    settings.data_dir_seen = true;
     (
         settings.data_dir.replace(to.to_path_buf()),
         std::mem::replace(&mut settings.data_dir_adopted, true),
@@ -927,6 +931,7 @@ fn settle_switch(settings: &mut LauncherSettings, to: &Path) -> (Option<PathBuf>
 
 fn settle_move(settings: &mut LauncherSettings, from: &Path, to: &Path) -> bool {
     settings.data_dir = Some(to.to_path_buf());
+    settings.data_dir_seen = true;
     let adopted = std::mem::take(&mut settings.data_dir_adopted);
     if !adopted {
         settings.previous_data_dir = Some(from.to_path_buf());
@@ -1058,6 +1063,18 @@ async fn leave(from: &Path, to: &Path, id: &str, moved: bool) {
 
     if let Err(err) = claim(to, id).await {
         tracing::warn!(path = %to.display(), %err, "could not claim the new folder");
+    }
+}
+
+/// Whether another install also uses the current data folder, so content
+/// links there have to open on another OS too
+pub(crate) async fn current_dir_shared(adopted: bool, id: &str) -> bool {
+    if adopted {
+        return true;
+    }
+    match current_dir() {
+        Ok(dir) => claimed_by_others(&dir, id).await,
+        Err(_) => false,
     }
 }
 
@@ -1425,6 +1442,7 @@ mod tests {
         assert_eq!(settled.as_deref(), Some(ours.as_path()));
         assert!(!was_adopted);
         assert!(settings.data_dir_adopted);
+        assert!(settings.expects_game_data());
         assert_eq!(settings.previous_data_dir, None);
         leave(&ours, &shared, "linux-install", false).await;
 
@@ -1433,6 +1451,10 @@ mod tests {
         assert_eq!(settings.data_dir.as_deref(), Some(next.as_path()));
         assert_eq!(settings.previous_data_dir, None);
         assert!(!settings.data_dir_adopted);
+        assert!(
+            settings.expects_game_data(),
+            "an unmounted folder moved into must not start empty"
+        );
         leave(&shared, &next, "linux-install", mark).await;
         assert_eq!(
             names_in(&shared).await,
@@ -1557,8 +1579,18 @@ mod tests {
         std::os::unix::fs::symlink("../../../metadata/b.jar", mods.join("b.jar")).unwrap();
         std::os::unix::fs::symlink("../../../../outside.jar", mods.join("o.jar")).unwrap();
         std::fs::remove_dir_all(&old).unwrap();
+        let inode = |name: &str| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(mods.join(name)).unwrap().ino()
+        };
+        let untouched = inode("b.jar");
 
         repoint_links(&new, &old, &old).await.unwrap();
+        assert_eq!(
+            inode("b.jar"),
+            untouched,
+            "a relative link inside the folder already lands right"
+        );
 
         for (name, body) in [
             ("a.jar", b"a".as_slice()),

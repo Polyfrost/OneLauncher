@@ -737,7 +737,7 @@ impl JavaService {
 
     fn recorded_here(&self, runtime: &JavaRuntime) -> bool {
         Path::new(&runtime.absolute_path).is_absolute()
-            && (runtime.host.is_empty() || self.host.is_empty() || runtime.host == self.host)
+            && (runtime.host.is_empty() || runtime.host == self.host)
     }
 }
 
@@ -943,6 +943,20 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert_eq!(store.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_install_without_an_id_keeps_runtimes_others_recorded() {
+        let missing = std::env::temp_dir().join("oneclient-java-no-host/bin/java");
+        let store = crate::store::MemoryJavaStore::new();
+        store
+            .upsert(&recorded(&missing, "other-install"))
+            .await
+            .unwrap();
+        let service = hosted_service(store.clone(), "");
+
+        assert!(service.list_runtimes().await.unwrap().is_empty());
         assert_eq!(store.list().await.unwrap().len(), 1);
     }
 

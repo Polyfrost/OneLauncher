@@ -68,8 +68,8 @@ pub fn holds_game_data(dir: &Path) -> bool {
 }
 
 #[must_use]
-pub fn unavailable(dir: &Path, adopted: bool) -> bool {
-    !dir.is_dir() || (adopted && !holds_game_data(dir))
+pub fn unavailable(dir: &Path, expects_game_data: bool) -> bool {
+    !dir.is_dir() || (expects_game_data && !holds_game_data(dir))
 }
 
 pub async fn resolve(picked: &Path) -> PathBuf {
@@ -252,6 +252,25 @@ mod tests {
 
         std::fs::write(dir.join(paths::DATABASE_FILE), b"").unwrap();
         assert!(!unavailable(&dir, true));
+    }
+
+    #[test]
+    fn an_empty_mount_point_of_a_folder_used_before_is_unavailable() {
+        let root = polyio::testing::ScratchDir::new("data_dir_unmounted");
+        let mount = root.path().join("games");
+        std::fs::create_dir_all(&mount).unwrap();
+        let mut settings = LauncherSettings {
+            data_dir: Some(mount.clone()),
+            ..LauncherSettings::default()
+        };
+
+        assert!(!unavailable(&mount, settings.expects_game_data()));
+
+        settings.data_dir_seen = true;
+        assert!(
+            unavailable(&mount, settings.expects_game_data()),
+            "the partition is not mounted, so a fresh database would land on the mount point"
+        );
     }
 
     // Drive-letter paths only parse as separate folders on Windows

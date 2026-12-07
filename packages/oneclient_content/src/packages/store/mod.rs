@@ -26,7 +26,7 @@ use oneclient_db::models::{ArtifactRow, ClusterRow, SeenStatus};
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 // `paths` alone is this module's own cache-path helpers
-use super::bridge::{Bridging, PackageKey, record_jar_bridge};
+use super::bridge::{Bridging, PackageKey};
 use super::error::PackageError;
 use super::file_identity::FileIdentity;
 use super::types::{
@@ -881,7 +881,6 @@ async fn record_manifest(
 
     let jar = artifact_absolute_path(&row.path)?;
     let manifest = local_manifest::read_jar_manifest(&jar).await;
-    record_jar_bridge(&row.hash, &jar, &manifest, ctx).await;
 
     let icon = match &manifest.icon_entry {
         Some(entry) => store_local_icon(&row.hash, &jar, entry).await,

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use oneclient_content::packages::release_migration::{
     ReleaseMigrationDependency, ReleaseMigrationPackage, ReleaseMigrationPlan,
     ReleaseMigrationSkip, SkipReason, add_to_waitlist, apply_release_migration_dependency,
-    apply_release_migration_package, hold_unbridged, plan_release_migrations, process_waitlist,
+    apply_release_migration_package, plan_release_migrations, process_waitlist,
 };
 use oneclient_content::packages::{
     ContentType, GameLoader, PackageBody, ProjectDetail, ProviderId, VersionDetail, VersionFile,
@@ -132,7 +132,6 @@ fn fake_package(
         enabled,
         provider: ProviderId::Modrinth,
         project_id: project_id.to_string(),
-        bridged: None,
         content_type,
         display_name: name.to_string(),
         version: fake_version(name, project_id, 2_400_000),
@@ -147,7 +146,6 @@ fn fake_skip(name: &str, project_id: &str, reason: SkipReason) -> ReleaseMigrati
         enabled: true,
         provider: ProviderId::Modrinth,
         project_id: project_id.to_string(),
-        bridged: None,
         content_type: ContentType::Mod,
         display_name: name.to_string(),
         reason,
@@ -162,7 +160,6 @@ fn fake_dependency(
     let now = chrono::Utc::now();
     ReleaseMigrationDependency {
         provider: ProviderId::Modrinth,
-        bridged: None,
         project: ProjectDetail {
             id: project_id.to_string(),
             slug: project_id.to_string(),
@@ -800,17 +797,6 @@ impl Actions {
             let Ok(state) = launcher::state() else { return };
             let content = state.services.content();
             let source = copy_configs_too.then_some(source);
-            let (packages, held) = hold_unbridged(target.id, packages, &content).await;
-            let kept: HashSet<String> = packages
-                .iter()
-                .map(|package| package.source_hash.clone())
-                .collect();
-            let dependencies: Vec<_> = dependencies
-                .into_iter()
-                .filter(|(dependency, _)| dependency.is_needed_by(&kept))
-                .collect();
-            let mut unavailable = unavailable;
-            unavailable.extend(held);
             let total = packages.len() + dependencies.len();
 
             let session = oneclient_events::GroupedProgressSession::start(
@@ -828,13 +814,6 @@ impl Actions {
 
             let mut migrated = 0usize;
             let mut blocked: HashSet<String> = HashSet::new();
-            let (bridges, others): (Vec<_>, Vec<_>) =
-                packages.iter().partition(|package| package.is_bridge());
-            for package in bridges {
-                if migrate_package(target.id, package, &session, &content).await {
-                    migrated += 1;
-                }
-            }
             for (dependency, enabled) in &dependencies {
                 let child = session.child(
                     dependency.project.name.clone(),
@@ -863,24 +842,31 @@ impl Actions {
                 child.finish();
             }
 
-            for package in others {
+            for package in &packages {
+                let child = session.child(
+                    package.display_name.clone(),
+                    1,
+                    oneclient_events::TaskCategory::Packages,
+                );
                 if blocked.contains(&package.source_hash) {
                     tracing::warn!(
                         package = %package.display_name,
                         "skipping release migration for a package whose dependency failed"
                     );
-                    session
-                        .child(
-                            package.display_name.clone(),
-                            1,
-                            oneclient_events::TaskCategory::Packages,
-                        )
-                        .finish();
+                    child.finish();
                     continue;
                 }
-                if migrate_package(target.id, package, &session, &content).await {
-                    migrated += 1;
+                match apply_release_migration_package(target.id, package, Some(&child), &content)
+                    .await
+                {
+                    Ok(_) => migrated += 1,
+                    Err(err) => tracing::warn!(
+                        package = %package.display_name,
+                        error = %err,
+                        "release migration failed for package"
+                    ),
                 }
+                child.finish();
             }
 
             if !waitlisted {
@@ -942,31 +928,4 @@ impl Actions {
             super::super::invalidate_cluster_queries().await;
         });
     }
-}
-
-async fn migrate_package(
-    target_id: i64,
-    package: &ReleaseMigrationPackage,
-    session: &oneclient_events::GroupedProgressSession,
-    content: &oneclient_content::ContentCtx,
-) -> bool {
-    let child = session.child(
-        package.display_name.clone(),
-        1,
-        oneclient_events::TaskCategory::Packages,
-    );
-    let migrated =
-        match apply_release_migration_package(target_id, package, Some(&child), content).await {
-            Ok(_) => true,
-            Err(err) => {
-                tracing::warn!(
-                    package = %package.display_name,
-                    error = %err,
-                    "release migration failed for package"
-                );
-                false
-            }
-        };
-    child.finish();
-    migrated
 }

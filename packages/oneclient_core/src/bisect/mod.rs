@@ -9,6 +9,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
 
 use oneclient_common::domain::ContentType;
+use oneclient_content::packages::bridge::{Bridging, PackageKey};
 use oneclient_content::packages::store::artifact_absolute_path;
 use oneclient_content::packages::types::DependencyKind;
 use oneclient_content::packages::{
@@ -456,7 +457,8 @@ pub async fn start_bisect(
         return Err(BisectError::RunningElsewhere { name }.into());
     }
 
-    let linked = PackageStore::list_linked_artifacts(cluster_id, &state.services.content()).await?;
+    let (bridging, linked) =
+        PackageStore::list_linked_with_bridging(cluster_id, &state.services.content()).await?;
     let mut all: Vec<&LinkedArtifactInfo> = linked
         .iter()
         .filter(|info| info.content_type == ContentType::Mod)
@@ -496,7 +498,11 @@ pub async fn start_bisect(
             flags.kept_off = true;
         }
     }
-    for loser in duplicate_losers(&all) {
+    let losers = MOD_META
+        .lock()
+        .map(|cache| duplicate_losers(&all, &cache, &bridging))
+        .unwrap_or_default();
+    for loser in losers {
         if let Some(flags) = saved.flags.get_mut(&loser) {
             flags.kept_off = true;
         }
@@ -538,19 +544,21 @@ pub async fn start_bisect(
     started
 }
 
-fn duplicate_losers(all: &[&LinkedArtifactInfo]) -> Vec<String> {
-    let cache = MOD_META.lock().ok();
-    let mut by_id: HashMap<String, Vec<(&LinkedArtifactInfo, ModMeta)>> = HashMap::new();
+fn duplicate_losers(
+    all: &[&LinkedArtifactInfo],
+    metas: &HashMap<String, ModMeta>,
+    bridging: &Bridging,
+) -> Vec<String> {
+    let mut by_id: HashMap<PackageKey, Vec<(&LinkedArtifactInfo, &ModMeta)>> = HashMap::new();
     for info in all.iter().filter(|info| info.enabled) {
-        if let Some(meta) = cache
-            .as_ref()
-            .and_then(|c| c.get(&info.hash))
-            .filter(|meta| !meta.loose_id)
-        {
+        if let Some(meta) = metas.get(&info.hash).filter(|meta| !meta.loose_id) {
+            let bridged = info
+                .bridged
+                .or_else(|| bridging.bridged_loader(ContentType::Mod, &meta.loaders));
             by_id
-                .entry(meta.id.clone())
+                .entry(PackageKey::of_mod(&meta.id, bridged))
                 .or_default()
-                .push((info, meta.clone()));
+                .push((info, meta));
         }
     }
     let mut losers = Vec::new();
@@ -2298,5 +2306,47 @@ mod tests {
         assert!(can_undo(&saved));
         saved.state = State::new(hashes(&["b"]), 2);
         assert!(!can_undo(&saved));
+    }
+
+    #[test]
+    fn both_loader_builds_of_a_mod_under_kilt_are_not_duplicates() {
+        use oneclient_common::domain::GameLoader;
+        use oneclient_content::packages::bridge::Bridge;
+
+        let link = |hash: &str| LinkedArtifactInfo {
+            hash: hash.into(),
+            cluster_file_name: format!("{hash}.jar"),
+            enabled: true,
+            content_type: ContentType::Mod,
+            file_name: format!("{hash}.jar"),
+            size_bytes: None,
+            project_id: None,
+            version_id: None,
+            display_name: None,
+            display_version: None,
+            provider: None,
+            published_at: None,
+            added_at: None,
+            seen_status: oneclient_db::models::SeenStatus::Seen,
+            bridged: None,
+        };
+        let meta = |loader: GameLoader| {
+            let mut meta = ModMeta::library("resourcefullib.jar");
+            meta.id = "resourcefullib".into();
+            meta.loaders = vec![loader];
+            meta
+        };
+        let fabric = link("fabric");
+        let neoforge = link("neoforge");
+        let all = [&fabric, &neoforge];
+        let metas = HashMap::from([
+            ("fabric".to_string(), meta(GameLoader::Fabric)),
+            ("neoforge".to_string(), meta(GameLoader::NeoForge)),
+        ]);
+
+        let kilt = Bridging::new(GameLoader::Fabric, "1.21.1", Bridge::Kilt.bit());
+        assert!(duplicate_losers(&all, &metas, &kilt).is_empty());
+        let plain = Bridging::new(GameLoader::Fabric, "1.21.1", 0);
+        assert_eq!(duplicate_losers(&all, &metas, &plain).len(), 1);
     }
 }

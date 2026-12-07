@@ -756,27 +756,22 @@ enum BridgeJar {
 }
 
 impl BridgeJar {
-    async fn write(&self, dir: &std::path::Path) -> (&'static str, Vec<u8>) {
+    async fn write(&self, dir: &std::path::Path) -> (&'static str, &'static str, Vec<u8>) {
         let scratch = dir.join("bridge-scratch.jar");
         let out = match self {
             Self::Kilt => {
                 versioned_jar(&scratch, "kilt", "21.1.21").await;
-                ("Kilt-21.1.21.jar", std::fs::read(&scratch).unwrap())
-            }
-            Self::Connector => {
-                let inner = neoforge_jar(
-                    &scratch,
-                    "connector",
-                    "issueTrackerURL=\"https://github.com/Sinytra/Connector/issues\"",
+                (
+                    "Kilt-21.1.21.jar",
+                    "t87XZEqv",
+                    std::fs::read(&scratch).unwrap(),
                 )
-                .await;
-                common::write_archive(
-                    &scratch,
-                    vec![("META-INF/jarjar/org.sinytra.connector-2.0.0-mod.jar", inner)],
-                )
-                .await;
-                ("connector-2.0.0.jar", std::fs::read(&scratch).unwrap())
             }
+            Self::Connector => (
+                "connector-2.0.0.jar",
+                "u58R1TMW",
+                neoforge_jar(&scratch, "connectormod", "").await,
+            ),
         };
         std::fs::remove_file(&scratch).unwrap();
         out
@@ -814,8 +809,22 @@ async fn bridge_cluster(
     };
 
     if let Some(bridge) = bridge {
-        let (file_name, bytes) = bridge.write(&cluster_dir).await;
-        import(file_name, bytes).await;
+        let (file_name, project_id, bytes) = bridge.write(&cluster_dir).await;
+        let hash = import(file_name, bytes).await;
+        artifact_dao::upsert_provider_release(
+            &state.services.db,
+            ProviderId::Modrinth as i64,
+            project_id,
+            "bridge",
+            &hash,
+            file_name,
+            "1",
+            None,
+            r#"["1.21.1"]"#,
+            "[]",
+        )
+        .await
+        .unwrap();
     }
     let scratch = cluster_dir.join("rl-scratch.jar");
     versioned_jar(&scratch, "resourcefullib", "3.0.12").await;

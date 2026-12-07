@@ -755,19 +755,6 @@ pub async fn list_cluster_project_loaders(
     .await
 }
 
-pub async fn record_bridge_artifact(
-    pool: &SqlitePool,
-    hash: &str,
-    bridge: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT OR IGNORE INTO bridge_artifacts (hash, bridge) VALUES (?, ?)")
-        .bind(hash)
-        .bind(bridge)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 pub async fn is_cluster_linked(
     pool: &SqlitePool,
     cluster_id: i64,
@@ -1304,7 +1291,20 @@ mod tests {
             .unwrap();
         assert_eq!(bridges(&pool, cluster_id).await, 1);
 
-        record_bridge_artifact(&pool, "connector", 2).await.unwrap();
+        upsert_provider_release(
+            &pool,
+            0,
+            "u58R1TMW",
+            "v1",
+            "connector",
+            "Connector",
+            "1",
+            None,
+            "[]",
+            "[]",
+        )
+        .await
+        .unwrap();
         link_cluster_artifact(&pool, cluster_id, "connector", "connector.jar")
             .await
             .unwrap();

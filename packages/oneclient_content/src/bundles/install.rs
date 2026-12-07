@@ -1525,7 +1525,7 @@ pub async fn enabled_bundle_projects(
     cluster_id: i64,
     bundles: &BundlesManager,
     ctx: &ContentCtx,
-) -> ContentResult<std::collections::HashSet<PackageKey>> {
+) -> ContentResult<std::collections::HashSet<String>> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     if !cluster.uses_bundles() {
         return Ok(std::collections::HashSet::new());
@@ -1549,12 +1549,7 @@ pub async fn enabled_bundle_projects(
         let bundle_name = &archive.manifest.name;
         let taken = takes_bundle(archive, &accepted);
         for file in &archive.manifest.files {
-            let BundleFileKind::Managed {
-                provider,
-                project_id,
-                ..
-            } = &file.kind
-            else {
+            let BundleFileKind::Managed { project_id, .. } = &file.kind else {
                 continue;
             };
             if wants_file(
@@ -1563,7 +1558,7 @@ pub async fn enabled_bundle_projects(
                     .or_else(|| find_user_suppression(&suppressors, project_id)),
                 taken,
             ) {
-                projects.insert(PackageKey::native(*provider, project_id.clone()));
+                projects.insert(project_id.clone());
             }
         }
     }

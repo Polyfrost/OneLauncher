@@ -98,7 +98,7 @@ pub async fn read_jar_manifest(jar: &Path) -> JarManifest {
     out
 }
 
-fn manifest_loaders<'a>(names: impl Iterator<Item = &'a str>) -> Vec<GameLoader> {
+pub fn manifest_loaders<'a>(names: impl Iterator<Item = &'a str>) -> Vec<GameLoader> {
     let mut loaders: Vec<GameLoader> = names
         .filter_map(|name| match name {
             FABRIC => Some(GameLoader::Fabric),
@@ -132,42 +132,6 @@ pub async fn read_jar_mod_id(jar: &Path) -> Option<JarModId> {
     })?;
     id.loaders = manifest_loaders(entries.iter().map(|(name, _)| name.as_str()));
     Some(id)
-}
-
-#[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
-pub async fn read_jarjar_mods(jar: &Path) -> Vec<(JarModId, String)> {
-    let Ok(mut cursor) = polyio::ZipEntryCursor::open(jar, |name| {
-        name.starts_with("META-INF/jarjar/") && name.ends_with(".jar")
-    })
-    .await
-    else {
-        return Vec::new();
-    };
-    let nested: Vec<String> = cursor.names().take(MAX_BUNDLED_JARS).cloned().collect();
-
-    let mut found = Vec::new();
-    for file in &nested {
-        let Ok(bytes) = cursor.read(file).await else {
-            continue;
-        };
-        for (wanted, loader) in [(NEOFORGE, GameLoader::NeoForge), (FORGE, GameLoader::Forge)] {
-            let Ok(manifest) =
-                polyio::try_read_zip_entry_bytes(std::io::Cursor::new(&bytes), wanted).await
-            else {
-                continue;
-            };
-            let Ok(text) = String::from_utf8(manifest) else {
-                continue;
-            };
-            if let Some(mut id) = parse_mod(wanted, &text) {
-                id.loaders = vec![loader];
-                found.push((id, text));
-                break;
-            }
-        }
-    }
-
-    found
 }
 
 const MAX_BUNDLED_JARS: usize = 64;

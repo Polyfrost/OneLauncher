@@ -462,6 +462,17 @@ pub async fn pick_version(
     installed: Option<&str>,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<VersionSummary>> {
+    pick_version_where(provider, project_id, cluster, installed, |_| true, ctx).await
+}
+
+pub(crate) async fn pick_version_where(
+    provider: &dyn PackageProvider,
+    project_id: &str,
+    cluster: &ClusterRow,
+    installed: Option<&str>,
+    keep: impl Fn(&VersionSummary) -> bool,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<VersionSummary>> {
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
     let loader_filter = loader.is_modded().then_some(loader);
 
@@ -492,6 +503,7 @@ pub async fn pick_version(
             .items;
     }
 
+    candidates.retain(|version| keep(version));
     Ok(choose_version(candidates, cluster, loader, installed))
 }
 

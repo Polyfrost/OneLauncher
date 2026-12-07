@@ -1,12 +1,7 @@
-use std::path::Path;
-
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
-use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::models::ClusterRow;
 
-use crate::ctx::ContentCtx;
 use crate::packages::dependencies::base_game_version;
-use crate::packages::local_manifest::{JarManifest, read_jarjar_mods};
 use crate::packages::types::LinkedArtifactInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,32 +27,6 @@ impl Bridge {
             _ => None,
         }
     }
-
-    #[must_use]
-    pub fn of_project(provider: ProviderId, project_id: &str) -> Option<Self> {
-        match (provider, project_id) {
-            (ProviderId::Modrinth, "t87XZEqv") => Some(Self::Kilt),
-            (ProviderId::Modrinth, "u58R1TMW") | (ProviderId::CurseForge, "890127") => {
-                Some(Self::Connector)
-            }
-            _ => None,
-        }
-    }
-
-    fn of_mod(id: &str, manifest_text: Option<&str>) -> Option<Self> {
-        match id.to_ascii_lowercase().as_str() {
-            "kilt" => Some(Self::Kilt),
-            "connectormod" => Some(Self::Connector),
-            "connector" if manifest_text.is_some_and(is_sinytra) => Some(Self::Connector),
-            _ => None,
-        }
-    }
-}
-
-fn is_sinytra(manifest_text: &str) -> bool {
-    manifest_text
-        .to_ascii_lowercase()
-        .contains("github.com/sinytra/connector")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,12 +69,6 @@ impl Bridging {
         self.bridges != 0
     }
 
-    #[must_use]
-    pub fn with(mut self, bridge: Bridge) -> Self {
-        self.bridges |= bridge.bit();
-        self
-    }
-
     fn has(&self, bridge: Bridge) -> bool {
         self.bridges & bridge.bit() != 0
     }
@@ -119,7 +82,7 @@ impl Bridging {
 
     pub(crate) fn carries(&self, build: GameLoader) -> bool {
         match self.loader {
-            GameLoader::Fabric | GameLoader::Quilt => {
+            GameLoader::Fabric => {
                 self.has(Bridge::Kilt) && matches!(build, GameLoader::Forge | GameLoader::NeoForge)
             }
             GameLoader::NeoForge => self.has(Bridge::Connector) && build == GameLoader::Fabric,
@@ -223,59 +186,34 @@ impl PackageKey {
     }
 }
 
-pub async fn jar_bridge(jar: &Path, manifest: &JarManifest) -> Option<Bridge> {
-    match manifest.mod_id.as_deref() {
-        Some(id) if manifest.loaders.contains(&GameLoader::Fabric) => {
-            Bridge::of_mod(id, None).filter(|bridge| *bridge == Bridge::Kilt)
-        }
-        Some(id) => Bridge::of_mod(id, None).filter(|bridge| *bridge == Bridge::Connector),
-        None => read_jarjar_mods(jar)
-            .await
-            .iter()
-            .find_map(|(id, text)| Bridge::of_mod(&id.id, Some(text))),
-    }
-}
-
-pub(crate) async fn record_jar_bridge(
-    hash: &str,
-    jar: &Path,
-    manifest: &JarManifest,
-    ctx: &ContentCtx,
-) {
-    let Some(bridge) = jar_bridge(jar, manifest).await else {
-        return;
-    };
-    tracing::info!(hash, ?bridge, "recognised a mod loader bridge by its jar");
-    if let Err(err) = artifact_dao::record_bridge_artifact(&ctx.db, hash, bridge.bit()).await {
-        tracing::warn!(hash, %err, "could not record a mod loader bridge");
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn kilt_on_fabric() -> Bridging {
-        Bridging::new(GameLoader::Fabric, "1.21.1", 0).with(Bridge::Kilt)
+        Bridging::new(GameLoader::Fabric, "1.21.1", Bridge::Kilt.bit())
     }
 
     #[test]
-    fn kilt_carries_forge_and_neoforge_builds_on_fabric_and_quilt() {
-        for loader in [GameLoader::Fabric, GameLoader::Quilt] {
-            let kilt = Bridging::new(loader, "1.21.1", Bridge::Kilt.bit());
-            assert_eq!(
-                kilt.bridged_loader(ContentType::Mod, &[GameLoader::NeoForge]),
-                Some(GameLoader::NeoForge)
-            );
-            assert_eq!(
-                kilt.bridged_loader(ContentType::Mod, &[GameLoader::Forge]),
-                Some(GameLoader::Forge)
-            );
-            assert_eq!(
-                kilt.bridged_loader(ContentType::Mod, &[GameLoader::Fabric]),
-                None
-            );
-        }
+    fn kilt_carries_forge_and_neoforge_builds_on_fabric_only() {
+        let kilt = kilt_on_fabric();
+        assert_eq!(
+            kilt.bridged_loader(ContentType::Mod, &[GameLoader::NeoForge]),
+            Some(GameLoader::NeoForge)
+        );
+        assert_eq!(
+            kilt.bridged_loader(ContentType::Mod, &[GameLoader::Forge]),
+            Some(GameLoader::Forge)
+        );
+        assert_eq!(
+            kilt.bridged_loader(ContentType::Mod, &[GameLoader::Fabric]),
+            None
+        );
+        let quilt = Bridging::new(GameLoader::Quilt, "1.21.1", Bridge::Kilt.bit());
+        assert_eq!(
+            quilt.bridged_loader(ContentType::Mod, &[GameLoader::NeoForge]),
+            None
+        );
     }
 
     #[test]
@@ -370,27 +308,5 @@ pub(crate) mod tests {
             PackageKey::of_mod("ResourcefulLib", None),
             PackageKey::of_mod("resourcefullib", None)
         );
-    }
-
-    #[test]
-    fn bridge_mod_ids_are_matched_exactly() {
-        assert_eq!(Bridge::of_mod("kilt", None), Some(Bridge::Kilt));
-        assert_eq!(
-            Bridge::of_mod("connectormod", None),
-            Some(Bridge::Connector)
-        );
-        assert_eq!(
-            Bridge::of_mod(
-                "connector",
-                Some(r#"issueTrackerURL="https://github.com/Sinytra/Connector/issues""#)
-            ),
-            Some(Bridge::Connector)
-        );
-        assert_eq!(
-            Bridge::of_mod("connector", Some(r#"displayName="Some Connector""#)),
-            None
-        );
-        assert_eq!(Bridge::of_mod("connector", None), None);
-        assert_eq!(Bridge::of_mod("kiltlib", None), None);
     }
 }

@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use oneclient_common::domain::GameLoader;
+use oneclient_content::packages::local_manifest::manifest_loaders;
+
 use super::version::{Predicate, Version, maven_range, maven_version};
 
 pub type Ranges = BTreeMap<String, Vec<Predicate>>;
@@ -17,6 +20,7 @@ pub struct ModMeta {
     pub conflicts: Ranges,
     pub nested: Vec<ModMeta>,
     pub loose_id: bool,
+    pub loaders: Vec<GameLoader>,
 }
 
 impl ModMeta {
@@ -39,6 +43,7 @@ impl ModMeta {
             conflicts: Ranges::new(),
             nested: Vec::new(),
             loose_id: false,
+            loaders: Vec::new(),
         }
     }
 
@@ -109,6 +114,7 @@ async fn from_entries(entries: Vec<(String, Vec<u8>)>, file_name: &str, depth: u
         }
     });
     let mut meta = parsed.unwrap_or_else(|| ModMeta::library(file_name));
+    meta.loaders = manifest_loaders(entries.iter().map(|(name, _)| name.as_str()));
 
     if depth < MAX_NESTED_DEPTH {
         for (name, bytes) in entries {

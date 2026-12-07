@@ -21,8 +21,8 @@ use oneclient_events::GroupedProgressChild;
 
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::bridge::{PackageKey, resolve_as};
-use crate::packages::dependencies::{pick_version, resolve_required, resolves_dependencies};
+use crate::packages::bridge::{Bridging, resolve_as};
+use crate::packages::dependencies::{pick_version_where, resolve_required, resolves_dependencies};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -96,12 +96,6 @@ pub(crate) struct Candidate {
     pub(crate) published_at: Option<DateTime<Utc>>,
     pub(crate) enabled: bool,
     pub(crate) bridged: Option<GameLoader>,
-}
-
-impl Candidate {
-    pub(crate) fn package(&self) -> PackageKey {
-        PackageKey::new(self.provider, self.project_id.clone(), self.bridged)
-    }
 }
 
 pub(crate) fn bundle_projects(tracked: &[BundleTrackedArtifactRow]) -> HashSet<String> {
@@ -303,12 +297,18 @@ async fn latest_for(
     ctx: &ContentCtx,
 ) -> ContentResult<Option<(String, String)>> {
     let provider = ctx.providers.get(candidate.provider)?;
-    let cluster = resolve_as(cluster, candidate.bridged);
-    let Some(latest) = pick_version(
+    let bridging = Bridging::of(cluster);
+    let Some(latest) = pick_version_where(
         provider,
         &candidate.project_id,
-        &cluster,
+        &resolve_as(cluster, candidate.bridged),
         Some(&candidate.version_id),
+        |version| {
+            candidate.bridged.is_none()
+                || bridging
+                    .bridged_loader(ContentType::Mod, &version.loaders)
+                    .is_some()
+        },
         ctx,
     )
     .await?

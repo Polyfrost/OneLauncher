@@ -362,6 +362,8 @@ pub struct LinkedArtifactInfo {
     pub added_at: Option<String>,
     /// Drives the new/updated badge in the package manager
     pub seen_status: SeenStatus,
+    #[serde(default)]
+    pub bridged: Option<GameLoader>,
 }
 
 #[cfg(test)]

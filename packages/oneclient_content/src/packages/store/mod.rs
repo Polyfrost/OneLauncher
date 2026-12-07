@@ -26,6 +26,7 @@ use oneclient_db::models::{ArtifactRow, ClusterRow, SeenStatus};
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 // `paths` alone is this module's own cache-path helpers
+use super::bridge::{Bridging, PackageKey, record_jar_bridge};
 use super::error::PackageError;
 use super::file_identity::FileIdentity;
 use super::types::{
@@ -37,6 +38,7 @@ use crate::error::{ContentError, ContentResult};
 use oneclient_common::paths as common_paths;
 use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub struct PackageStore;
@@ -141,14 +143,7 @@ impl PackageStore {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
         if !skip_compatibility {
-            let target = super::bridge::compatibility_target(
-                project.content_type,
-                &version.loaders,
-                &cluster,
-                ctx,
-            )
-            .await?;
-            ensure_compatible(project, version, &target)?;
+            ensure_compatible(project, version, &cluster)?;
         }
 
         let artifact =
@@ -157,8 +152,14 @@ impl PackageStore {
 
         let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
-        Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
-            .await?;
+        Self::replace_other_versions(
+            &cluster,
+            provider_id,
+            &project.id,
+            (&artifact.hash, project.content_type, &version.loaders),
+            ctx,
+        )
+        .await?;
 
         let live = if enabled {
             link::try_link_materialized(&cluster, &artifact, &artifact.file_name).await
@@ -173,12 +174,13 @@ impl PackageStore {
     /// unlinking one here would have the next bundle sync put it straight back
     #[tracing::instrument(level = "debug", skip(ctx))]
     pub async fn replace_other_versions(
-        cluster_id: i64,
+        cluster: &ClusterRow,
         provider: ProviderId,
         project_id: &str,
-        keep_hash: &str,
+        (keep_hash, content_type, keep_loaders): (&str, ContentType, &[GameLoader]),
         ctx: &ContentCtx,
     ) -> ContentResult<()> {
+        let cluster_id = cluster.id;
         let others = artifact_dao::list_cluster_artifacts_for_project(
             &ctx.db,
             cluster_id,
@@ -188,16 +190,33 @@ impl PackageStore {
         )
         .await?;
 
-        let other_hashes: Vec<String> = others.iter().map(|link| link.hash.clone()).collect();
-        let other_packages =
-            super::bridge::other_packages(cluster_id, project_id, keep_hash, &other_hashes, ctx)
-                .await?;
+        let bridging = Bridging::of(cluster);
+        let kept = PackageKey::new(
+            provider,
+            project_id,
+            bridging.bridged_loader(content_type, keep_loaders),
+        );
+        let loaders: HashMap<String, String> = if bridging.any() && !others.is_empty() {
+            artifact_dao::list_cluster_project_loaders(
+                &ctx.db,
+                cluster_id,
+                provider as i64,
+                project_id,
+            )
+            .await?
+            .into_iter()
+            .collect()
+        } else {
+            HashMap::new()
+        };
 
         for link in others {
-            if other_packages.contains(&link.hash) {
+            let other = bridging
+                .bridged_loader_of(content_type, loaders.get(&link.hash).map(String::as_str));
+            if PackageKey::new(provider, project_id, other) != kept {
                 tracing::debug!(
                     hash = %link.hash,
-                    "leaving the project's build for another loader in place"
+                    "leaving the project's build for the other side of the loader bridge in place"
                 );
                 continue;
             }
@@ -336,26 +355,45 @@ impl PackageStore {
         cluster_id: i64,
         ctx: &ContentCtx,
     ) -> ContentResult<Vec<LinkedArtifactInfo>> {
+        Ok(Self::list_linked_with_bridging(cluster_id, ctx).await?.1)
+    }
+
+    #[tracing::instrument(level = "debug", skip(ctx))]
+    pub async fn list_linked_with_bridging(
+        cluster_id: i64,
+        ctx: &ContentCtx,
+    ) -> ContentResult<(Bridging, Vec<LinkedArtifactInfo>)> {
         let rows = artifact_dao::list_cluster_artifacts_detailed(&ctx.db, cluster_id).await?;
+        let bridging = rows.first().map_or_else(Bridging::none, |row| {
+            Bridging::new(
+                GameLoader::from_repr(row.cluster_loader as u8).unwrap_or(GameLoader::Vanilla),
+                &row.cluster_version,
+                row.cluster_bridges,
+            )
+        });
 
         let mut linked: Vec<LinkedArtifactInfo> = rows
             .into_iter()
-            .map(|row| LinkedArtifactInfo {
-                hash: row.hash,
-                cluster_file_name: row.cluster_file_name,
-                enabled: row.enabled != 0,
-                content_type: ContentType::from_repr(row.content_type as u8)
-                    .unwrap_or(ContentType::Mod),
-                file_name: row.file_name,
-                size_bytes: row.size_bytes.map(|s| s as u64),
-                project_id: row.project_id,
-                version_id: row.version_id,
-                display_name: row.display_name,
-                display_version: row.display_version,
-                provider: row.provider.and_then(|p| ProviderId::from_repr(p as u8)),
-                published_at: row.published_at,
-                added_at: row.added_at,
-                seen_status: SeenStatus::from_repr(row.seen_status).unwrap_or_default(),
+            .map(|row| {
+                let content_type =
+                    ContentType::from_repr(row.content_type as u8).unwrap_or(ContentType::Mod);
+                LinkedArtifactInfo {
+                    bridged: bridging.bridged_loader_of(content_type, row.mc_loaders.as_deref()),
+                    hash: row.hash,
+                    cluster_file_name: row.cluster_file_name,
+                    enabled: row.enabled != 0,
+                    content_type,
+                    file_name: row.file_name,
+                    size_bytes: row.size_bytes.map(|s| s as u64),
+                    project_id: row.project_id,
+                    version_id: row.version_id,
+                    display_name: row.display_name,
+                    display_version: row.display_version,
+                    provider: row.provider.and_then(|p| ProviderId::from_repr(p as u8)),
+                    published_at: row.published_at,
+                    added_at: row.added_at,
+                    seen_status: SeenStatus::from_repr(row.seen_status).unwrap_or_default(),
+                }
             })
             .collect();
 
@@ -373,7 +411,7 @@ impl PackageStore {
             }
         }
 
-        Ok(linked)
+        Ok((bridging, linked))
     }
 
     async fn file_added_at(hash: &str, ctx: &ContentCtx) -> Option<String> {
@@ -843,6 +881,7 @@ async fn record_manifest(
 
     let jar = artifact_absolute_path(&row.path)?;
     let manifest = local_manifest::read_jar_manifest(&jar).await;
+    record_jar_bridge(&row.hash, &jar, &manifest, ctx).await;
 
     let icon = match &manifest.icon_entry {
         Some(entry) => store_local_icon(&row.hash, &jar, entry).await,
@@ -933,6 +972,9 @@ fn ensure_compatible(
                 .loaders
                 .iter()
                 .any(|l| cluster_loader.compatible_with(*l))
+            && Bridging::of(cluster)
+                .bridged_loader(project.content_type, &version.loaders)
+                .is_none()
         {
             return Err(PackageError::IncompatibleLoader.into());
         }
@@ -1025,6 +1067,7 @@ mod tests {
             tags: "[]".into(),
             cover_path: None,
             takes_bundles: 0,
+            bridges: 0,
         }
     }
 

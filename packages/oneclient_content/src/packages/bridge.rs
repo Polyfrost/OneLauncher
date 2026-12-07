@@ -1,323 +1,122 @@
-use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::models::ClusterRow;
 
 use crate::ctx::ContentCtx;
-use crate::error::ContentResult;
-use crate::packages::dependencies::{artifact_path, base_game_version};
-use crate::packages::local_manifest::{read_jar_mod_id, read_jarjar_mod_ids};
-use crate::packages::store::PackageStore;
+use crate::packages::dependencies::base_game_version;
+use crate::packages::local_manifest::{JarManifest, read_jarjar_mods};
 use crate::packages::types::LinkedArtifactInfo;
 
-struct Bridge {
-    projects: &'static [(ProviderId, &'static str)],
-    file_prefix: &'static str,
-    mod_ids: &'static [&'static str],
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Bridge {
+    Kilt,
+    Connector,
 }
-
-const KILT: Bridge = Bridge {
-    projects: &[(ProviderId::Modrinth, "t87XZEqv")],
-    file_prefix: "kilt-",
-    mod_ids: &["kilt"],
-};
-
-const CONNECTOR: Bridge = Bridge {
-    projects: &[
-        (ProviderId::Modrinth, "u58R1TMW"),
-        (ProviderId::CurseForge, "890127"),
-    ],
-    file_prefix: "connector-",
-    mod_ids: &["connector", "connectormod"],
-};
 
 impl Bridge {
-    fn is_project(
-        &self,
-        provider: Option<ProviderId>,
-        project_id: Option<&str>,
-        file: &str,
-    ) -> bool {
-        match (provider, project_id) {
-            (Some(provider), Some(project_id)) if provider != ProviderId::Local => self
-                .projects
-                .iter()
-                .any(|(known, id)| *known == provider && *id == project_id),
-            _ => file.to_ascii_lowercase().starts_with(self.file_prefix),
-        }
-    }
-
-    fn is_mod_id(&self, id: &str) -> bool {
-        self.mod_ids
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(id))
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Bridges {
-    kilt: bool,
-    connector: bool,
-}
-
-impl Bridges {
     #[must_use]
-    pub fn from_linked(linked: &[LinkedArtifactInfo]) -> Self {
-        let mut bridges = Self::default();
-        for info in linked
-            .iter()
-            .filter(|info| info.enabled && info.content_type == ContentType::Mod)
-        {
-            let project_id = info.project_id.as_deref();
-            bridges.kilt |= KILT.is_project(info.provider, project_id, &info.file_name);
-            bridges.connector |= CONNECTOR.is_project(info.provider, project_id, &info.file_name);
+    pub const fn bit(self) -> i64 {
+        match self {
+            Self::Kilt => 1,
+            Self::Connector => 2,
         }
-        bridges
     }
 
     #[must_use]
-    pub fn with_mod_ids<'a>(mut self, ids: impl IntoIterator<Item = &'a str>) -> Self {
-        for id in ids {
-            self.kilt |= KILT.is_mod_id(id);
-            self.connector |= CONNECTOR.is_mod_id(id);
+    pub const fn carrying(loader: GameLoader) -> Option<Self> {
+        match loader {
+            GameLoader::Forge | GameLoader::NeoForge => Some(Self::Kilt),
+            GameLoader::Fabric => Some(Self::Connector),
+            _ => None,
         }
-        self
     }
 
-    pub async fn detect(linked: &[LinkedArtifactInfo], ctx: &ContentCtx) -> Self {
-        let mut bridges = Self::from_linked(linked);
-        if bridges.any() {
-            return bridges;
+    fn of_mod(id: &str, manifest_text: Option<&str>) -> Option<Self> {
+        match id.to_ascii_lowercase().as_str() {
+            "kilt" => Some(Self::Kilt),
+            "connectormod" => Some(Self::Connector),
+            "connector" if manifest_text.is_some_and(is_sinytra) => Some(Self::Connector),
+            _ => None,
         }
+    }
+}
 
-        let unidentified: Vec<String> = linked
-            .iter()
-            .filter(|info| {
-                info.enabled
-                    && info.content_type == ContentType::Mod
-                    && info
-                        .provider
-                        .is_none_or(|provider| provider == ProviderId::Local)
-            })
-            .map(|info| info.hash.clone())
-            .collect();
-        for hash in unidentified {
-            let Some(jar) = artifact_path(&hash, ctx).await else {
-                continue;
-            };
-            let top = read_jar_mod_id(&jar).await;
-            let nested = read_jarjar_mod_ids(&jar).await;
-            bridges = bridges.with_mod_ids(top.iter().chain(&nested).map(|id| id.id.as_str()));
-            if bridges.any() {
-                break;
-            }
+fn is_sinytra(manifest_text: &str) -> bool {
+    manifest_text
+        .to_ascii_lowercase()
+        .contains("github.com/sinytra/connector")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bridging {
+    loader: GameLoader,
+    legacy_forge: bool,
+    bridges: i64,
+}
+
+impl Bridging {
+    #[must_use]
+    pub fn new(loader: GameLoader, mc_version: &str, bridges: i64) -> Self {
+        Self {
+            loader,
+            legacy_forge: base_game_version(mc_version) == "1.20.1",
+            bridges,
         }
-        bridges
     }
 
     #[must_use]
-    pub fn any(self) -> bool {
-        self.kilt || self.connector
-    }
-
-    fn carries(self, game: Game<'_>, build: GameLoader) -> bool {
-        match game.loader {
-            GameLoader::Fabric | GameLoader::Quilt => {
-                self.kilt && matches!(build, GameLoader::Forge | GameLoader::NeoForge)
-            }
-            GameLoader::NeoForge => self.connector && build == GameLoader::Fabric,
-            GameLoader::Forge => self.connector && build == GameLoader::Fabric && game.is_1_20_1(),
-            _ => false,
+    pub fn none() -> Self {
+        Self {
+            loader: GameLoader::Vanilla,
+            legacy_forge: false,
+            bridges: 0,
         }
     }
-}
 
-#[derive(Debug, Clone, Copy)]
-pub struct Game<'a> {
-    pub loader: GameLoader,
-    pub mc_version: &'a str,
-}
-
-impl<'a> Game<'a> {
     #[must_use]
-    pub fn new(loader: GameLoader, mc_version: &'a str) -> Self {
-        Self { loader, mc_version }
-    }
-
-    fn is_1_20_1(self) -> bool {
-        base_game_version(self.mc_version) == "1.20.1"
-    }
-}
-
-impl<'a> From<&'a ClusterRow> for Game<'a> {
-    fn from(cluster: &'a ClusterRow) -> Self {
+    pub fn of(cluster: &ClusterRow) -> Self {
         Self::new(
             GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla),
             &cluster.mc_version,
+            cluster.bridges,
         )
     }
-}
 
-#[must_use]
-pub fn loads_on(game: Game<'_>, build: GameLoader) -> bool {
-    game.loader.compatible_with(build)
-        || (game.loader == GameLoader::NeoForge && build == GameLoader::Forge && game.is_1_20_1())
-}
-
-#[must_use]
-pub fn may_need_bridge(content_type: ContentType, loaders: &[GameLoader], game: Game<'_>) -> bool {
-    content_type == ContentType::Mod
-        && game.loader.is_modded()
-        && !loaders.is_empty()
-        && !loaders.iter().any(|loader| loads_on(game, *loader))
-}
-
-#[must_use]
-pub fn bridged_loader(
-    content_type: ContentType,
-    loaders: &[GameLoader],
-    game: Game<'_>,
-    bridges: Bridges,
-) -> Option<GameLoader> {
-    if !bridges.any() || !may_need_bridge(content_type, loaders, game) {
-        return None;
-    }
-    loaders
-        .iter()
-        .copied()
-        .find(|loader| bridges.carries(game, *loader))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PackageKey {
-    id: String,
-    bridged: bool,
-}
-
-impl PackageKey {
     #[must_use]
-    pub fn new(
-        id: impl Into<String>,
-        content_type: ContentType,
-        loaders: &[GameLoader],
-        game: Game<'_>,
-        bridges: Bridges,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            bridged: bridged_loader(content_type, loaders, game, bridges).is_some(),
-        }
+    pub fn any(&self) -> bool {
+        self.bridges != 0
     }
-}
 
-#[must_use]
-pub fn same_package(a: &PackageKey, b: &PackageKey) -> bool {
-    a == b
-}
-
-pub struct LazyBridges<'a> {
-    linked: &'a [LinkedArtifactInfo],
-    game: Game<'a>,
-    found: Option<Bridges>,
-}
-
-impl<'a> LazyBridges<'a> {
     #[must_use]
-    pub fn new(linked: &'a [LinkedArtifactInfo], game: Game<'a>) -> Self {
-        Self {
-            linked,
-            game,
-            found: None,
-        }
+    pub fn with(mut self, bridge: Bridge) -> Self {
+        self.bridges |= bridge.bit();
+        self
     }
 
-    pub async fn key(
-        &mut self,
-        id: &str,
-        content_type: ContentType,
-        loaders: &[GameLoader],
-        ctx: &ContentCtx,
-    ) -> PackageKey {
-        let bridges = if may_need_bridge(content_type, loaders, self.game) {
-            match self.found {
-                Some(found) => found,
-                None => {
-                    let found = Bridges::detect(self.linked, ctx).await;
-                    self.found = Some(found);
-                    found
-                }
+    fn has(&self, bridge: Bridge) -> bool {
+        self.bridges & bridge.bit() != 0
+    }
+
+    fn loads_natively(&self, build: GameLoader) -> bool {
+        self.loader.compatible_with(build)
+            || (self.loader == GameLoader::NeoForge
+                && build == GameLoader::Forge
+                && self.legacy_forge)
+    }
+
+    fn carries(&self, build: GameLoader) -> bool {
+        match self.loader {
+            GameLoader::Fabric | GameLoader::Quilt => {
+                self.has(Bridge::Kilt) && matches!(build, GameLoader::Forge | GameLoader::NeoForge)
             }
-        } else {
-            Bridges::default()
-        };
-        PackageKey::new(id, content_type, loaders, self.game, bridges)
-    }
-}
-
-pub struct Packages<'a> {
-    game: Game<'a>,
-    bridges: Bridges,
-    loaders: HashMap<String, Vec<GameLoader>>,
-}
-
-impl<'a> Packages<'a> {
-    #[must_use]
-    pub fn unbridged(game: Game<'a>) -> Self {
-        Self::new(game, Bridges::default(), HashMap::new())
-    }
-
-    #[must_use]
-    pub fn new(
-        game: Game<'a>,
-        bridges: Bridges,
-        loaders: HashMap<String, Vec<GameLoader>>,
-    ) -> Self {
-        Self {
-            game,
-            bridges,
-            loaders,
+            GameLoader::NeoForge => self.has(Bridge::Connector) && build == GameLoader::Fabric,
+            GameLoader::Forge => {
+                self.has(Bridge::Connector) && build == GameLoader::Fabric && self.legacy_forge
+            }
+            _ => false,
         }
-    }
-
-    pub async fn load(
-        game: Game<'a>,
-        linked: &[LinkedArtifactInfo],
-        hashes: Vec<String>,
-        ctx: &ContentCtx,
-    ) -> Self {
-        let loaders = recorded_loaders_of(hashes, ctx).await;
-        let candidate = linked.iter().any(|info| {
-            loaders
-                .get(&info.hash)
-                .is_some_and(|loaders| may_need_bridge(info.content_type, loaders, game))
-        });
-        let bridges = if candidate {
-            Bridges::detect(linked, ctx).await
-        } else {
-            Bridges::default()
-        };
-        Self::new(game, bridges, loaders)
-    }
-
-    #[must_use]
-    pub fn key(&self, id: &str, hash: &str, content_type: ContentType) -> PackageKey {
-        let loaders = self
-            .loaders
-            .get(hash)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        self.key_for(id, content_type, loaders)
-    }
-
-    #[must_use]
-    pub fn key_for(
-        &self,
-        id: &str,
-        content_type: ContentType,
-        loaders: &[GameLoader],
-    ) -> PackageKey {
-        PackageKey::new(id, content_type, loaders, self.game, self.bridges)
     }
 
     #[must_use]
@@ -326,392 +125,261 @@ impl<'a> Packages<'a> {
         content_type: ContentType,
         loaders: &[GameLoader],
     ) -> Option<GameLoader> {
-        bridged_loader(content_type, loaders, self.game, self.bridges)
+        if !self.any()
+            || content_type != ContentType::Mod
+            || loaders.iter().any(|loader| self.loads_natively(*loader))
+        {
+            return None;
+        }
+        loaders.iter().copied().find(|loader| self.carries(*loader))
     }
 
     #[must_use]
-    pub fn bridged_loader_of(&self, hash: &str, content_type: ContentType) -> Option<GameLoader> {
-        let loaders = self
-            .loaders
-            .get(hash)
-            .map(Vec::as_slice)
+    pub fn bridged_loader_of(
+        &self,
+        content_type: ContentType,
+        mc_loaders: Option<&str>,
+    ) -> Option<GameLoader> {
+        if !self.any() {
+            return None;
+        }
+        let loaders: Vec<GameLoader> = mc_loaders
+            .and_then(|json| serde_json::from_str(json).ok())
             .unwrap_or_default();
-        self.bridged_loader(content_type, loaders)
+        self.bridged_loader(content_type, &loaders)
+    }
+}
+
+#[must_use]
+pub fn resolve_as(cluster: &ClusterRow, bridged: Option<GameLoader>) -> ClusterRow {
+    match bridged {
+        Some(loader) => ClusterRow {
+            mc_loader: loader as i64,
+            ..cluster.clone()
+        },
+        None => cluster.clone(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PackageKey {
+    provider: Option<ProviderId>,
+    id: String,
+    bridge: Option<Bridge>,
+}
+
+impl PackageKey {
+    #[must_use]
+    pub fn new(provider: ProviderId, id: impl Into<String>, bridged: Option<GameLoader>) -> Self {
+        Self {
+            provider: Some(provider),
+            id: id.into(),
+            bridge: bridged.and_then(Bridge::carrying),
+        }
     }
 
     #[must_use]
-    pub fn bridges(&self) -> Bridges {
-        self.bridges
+    pub fn native(provider: ProviderId, id: impl Into<String>) -> Self {
+        Self::new(provider, id, None)
+    }
+
+    #[must_use]
+    pub fn of(info: &LinkedArtifactInfo) -> Option<Self> {
+        Some(Self::new(
+            info.provider?,
+            info.project_id.clone()?,
+            info.bridged,
+        ))
+    }
+
+    #[must_use]
+    pub fn of_mod(id: &str, bridged: Option<GameLoader>) -> Self {
+        Self {
+            provider: None,
+            id: id.to_lowercase(),
+            bridge: bridged.and_then(Bridge::carrying),
+        }
+    }
+
+    #[must_use]
+    pub fn bridge(&self) -> Option<Bridge> {
+        self.bridge
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
     }
 }
 
-pub(crate) async fn other_packages(
-    cluster_id: i64,
-    project_id: &str,
-    keep_hash: &str,
-    others: &[String],
+pub async fn jar_bridge(jar: &Path, manifest: &JarManifest) -> Option<Bridge> {
+    match manifest.mod_id.as_deref() {
+        Some(id) if manifest.loaders.contains(&GameLoader::Fabric) => {
+            Bridge::of_mod(id, None).filter(|bridge| *bridge == Bridge::Kilt)
+        }
+        Some(_) => None,
+        None => read_jarjar_mods(jar)
+            .await
+            .iter()
+            .find_map(|(id, text)| Bridge::of_mod(&id.id, Some(text))),
+    }
+}
+
+pub(crate) async fn record_jar_bridge(
+    hash: &str,
+    jar: &Path,
+    manifest: &JarManifest,
     ctx: &ContentCtx,
-) -> ContentResult<HashSet<String>> {
-    if others.is_empty() {
-        return Ok(HashSet::new());
+) {
+    let Some(bridge) = jar_bridge(jar, manifest).await else {
+        return;
+    };
+    tracing::info!(hash, ?bridge, "recognised a mod loader bridge by its jar");
+    if let Err(err) = artifact_dao::record_bridge_artifact(&ctx.db, hash, bridge.bit()).await {
+        tracing::warn!(hash, %err, "could not record a mod loader bridge");
     }
-    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    let content_type = linked
-        .iter()
-        .find(|info| info.hash == keep_hash)
-        .map_or(ContentType::Mod, |info| info.content_type);
-    let hashes = std::iter::once(keep_hash.to_owned())
-        .chain(others.iter().cloned())
-        .collect();
-    let packages = Packages::load(Game::from(&cluster), &linked, hashes, ctx).await;
-    Ok(split_packages(
-        project_id,
-        content_type,
-        keep_hash,
-        others,
-        &packages,
-    ))
-}
-
-pub(crate) fn split_packages(
-    project_id: &str,
-    content_type: ContentType,
-    keep_hash: &str,
-    others: &[String],
-    packages: &Packages<'_>,
-) -> HashSet<String> {
-    let keep = packages.key(project_id, keep_hash, content_type);
-    others
-        .iter()
-        .filter(|hash| !same_package(&keep, &packages.key(project_id, hash, content_type)))
-        .cloned()
-        .collect()
-}
-
-pub(crate) fn as_loader(cluster: &ClusterRow, loader: GameLoader) -> ClusterRow {
-    ClusterRow {
-        mc_loader: loader as i64,
-        ..cluster.clone()
-    }
-}
-
-pub async fn recorded_loaders(hash: &str, ctx: &ContentCtx) -> Vec<GameLoader> {
-    artifact_dao::get_release_by_hash(&ctx.db, hash)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|release| serde_json::from_str(&release.mc_loaders).ok())
-        .unwrap_or_default()
-}
-
-pub async fn recorded_loaders_of(
-    hashes: Vec<String>,
-    ctx: &ContentCtx,
-) -> HashMap<String, Vec<GameLoader>> {
-    let mut out = HashMap::new();
-    for hash in hashes {
-        let loaders = recorded_loaders(&hash, ctx).await;
-        out.insert(hash, loaders);
-    }
-    out
-}
-
-pub(crate) async fn compatibility_target(
-    content_type: ContentType,
-    loaders: &[GameLoader],
-    cluster: &ClusterRow,
-    ctx: &ContentCtx,
-) -> ContentResult<ClusterRow> {
-    if !may_need_bridge(content_type, loaders, cluster.into()) {
-        return Ok(cluster.clone());
-    }
-    let linked = PackageStore::list_linked_artifacts(cluster.id, ctx).await?;
-    let bridges = Bridges::detect(&linked, ctx).await;
-    Ok(
-        match bridged_loader(content_type, loaders, cluster.into(), bridges) {
-            Some(loader) => as_loader(cluster, loader),
-            None => cluster.clone(),
-        },
-    )
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use oneclient_db::models::SeenStatus;
 
-    pub(crate) fn cluster(loader: GameLoader, mc_version: &str) -> ClusterRow {
-        ClusterRow {
-            id: 1,
-            name: "c".into(),
-            folder_name: "c".into(),
-            setting_profile_name: None,
-            mc_version: mc_version.into(),
-            mc_loader: loader as i64,
-            stage: 0,
-            mc_loader_version: None,
-            created_at: None,
-            last_played: None,
-            overall_played: None,
-            linked_modpack_hash: None,
-            kind: 0,
-            user_created: 0,
-            description: None,
-            tags: "[]".into(),
-            cover_path: None,
-            takes_bundles: 0,
-        }
+    pub(crate) fn kilt_on_fabric() -> Bridging {
+        Bridging::new(GameLoader::Fabric, "1.21.1", 0).with(Bridge::Kilt)
     }
 
-    pub(crate) fn kilt() -> Bridges {
-        Bridges {
-            kilt: true,
-            connector: false,
-        }
-    }
-
-    pub(crate) fn connector() -> Bridges {
-        Bridges {
-            kilt: false,
-            connector: true,
-        }
-    }
-
-    fn linked(
-        provider: Option<ProviderId>,
-        project_id: Option<&str>,
-        file: &str,
-    ) -> LinkedArtifactInfo {
-        LinkedArtifactInfo {
-            hash: file.into(),
-            cluster_file_name: file.into(),
-            enabled: true,
-            content_type: ContentType::Mod,
-            file_name: file.into(),
-            size_bytes: None,
-            project_id: project_id.map(Into::into),
-            version_id: None,
-            display_name: None,
-            display_version: None,
-            provider,
-            published_at: None,
-            added_at: None,
-            seen_status: SeenStatus::Seen,
+    #[test]
+    fn kilt_carries_forge_and_neoforge_builds_on_fabric_and_quilt() {
+        for loader in [GameLoader::Fabric, GameLoader::Quilt] {
+            let kilt = Bridging::new(loader, "1.21.1", Bridge::Kilt.bit());
+            assert_eq!(
+                kilt.bridged_loader(ContentType::Mod, &[GameLoader::NeoForge]),
+                Some(GameLoader::NeoForge)
+            );
+            assert_eq!(
+                kilt.bridged_loader(ContentType::Mod, &[GameLoader::Forge]),
+                Some(GameLoader::Forge)
+            );
+            assert_eq!(
+                kilt.bridged_loader(ContentType::Mod, &[GameLoader::Fabric]),
+                None
+            );
         }
     }
 
     #[test]
-    fn kilt_and_connector_are_found_by_project_or_file_name() {
-        let found = Bridges::from_linked(&[linked(
-            Some(ProviderId::Modrinth),
-            Some("t87XZEqv"),
-            "whatever.jar",
-        )]);
-        assert_eq!(found, kilt());
-
-        let found = Bridges::from_linked(&[linked(None, None, "Kilt-21.1.21.jar")]);
-        assert_eq!(found, kilt());
-
-        let found = Bridges::from_linked(&[linked(
-            Some(ProviderId::CurseForge),
-            Some("890127"),
-            "x.jar",
-        )]);
-        assert_eq!(found, connector());
-
-        let found = Bridges::from_linked(&[linked(
-            Some(ProviderId::Modrinth),
-            Some("AANobbMI"),
-            "kilt-lookalike.jar",
-        )]);
-        assert!(!found.any());
-    }
-
-    #[test]
-    fn kilt_and_connector_are_found_by_mod_id() {
-        assert_eq!(Bridges::default().with_mod_ids(["kilt"]), kilt());
-        assert_eq!(Bridges::default().with_mod_ids(["connector"]), connector());
+    fn a_build_that_also_runs_natively_is_not_bridged() {
         assert_eq!(
-            Bridges::default().with_mod_ids(["ConnectorMod"]),
-            connector()
-        );
-        assert!(!Bridges::default().with_mod_ids(["resourcefullib"]).any());
-    }
-
-    #[test]
-    fn a_switched_off_bridge_bridges_nothing() {
-        let mut off = linked(None, None, "Kilt-21.1.21.jar");
-        off.enabled = false;
-        assert!(!Bridges::from_linked(&[off]).any());
-    }
-
-    #[test]
-    fn a_neoforge_build_is_bridged_on_fabric_only_with_kilt() {
-        let fabric = cluster(GameLoader::Fabric, "1.21.1");
-        let game = Game::from(&fabric);
-        let neo = [GameLoader::NeoForge];
-
-        assert_eq!(
-            bridged_loader(ContentType::Mod, &neo, game, kilt()),
-            Some(GameLoader::NeoForge)
-        );
-        assert_eq!(
-            bridged_loader(ContentType::Mod, &neo, game, Bridges::default()),
-            None
-        );
-        assert_eq!(
-            bridged_loader(ContentType::Mod, &neo, game, connector()),
-            None
-        );
-        assert_eq!(
-            bridged_loader(ContentType::Mod, &[GameLoader::Fabric], game, kilt()),
-            None
-        );
-        assert_eq!(
-            bridged_loader(
+            kilt_on_fabric().bridged_loader(
                 ContentType::Mod,
-                &[GameLoader::NeoForge, GameLoader::Fabric],
-                game,
-                kilt()
+                &[GameLoader::Fabric, GameLoader::NeoForge]
             ),
             None
         );
+    }
+
+    #[test]
+    fn connector_carries_fabric_builds_on_neoforge_and_on_forge_only_for_1_20_1() {
+        let neoforge = Bridging::new(GameLoader::NeoForge, "1.21.1", Bridge::Connector.bit());
         assert_eq!(
-            bridged_loader(ContentType::ResourcePack, &neo, game, kilt()),
+            neoforge.bridged_loader(ContentType::Mod, &[GameLoader::Fabric]),
+            Some(GameLoader::Fabric)
+        );
+        let forge_1_20_1 = Bridging::new(GameLoader::Forge, "1.20.1", Bridge::Connector.bit());
+        assert_eq!(
+            forge_1_20_1.bridged_loader(ContentType::Mod, &[GameLoader::Fabric]),
+            Some(GameLoader::Fabric)
+        );
+        let forge_1_19 = Bridging::new(GameLoader::Forge, "1.19.2", Bridge::Connector.bit());
+        assert_eq!(
+            forge_1_19.bridged_loader(ContentType::Mod, &[GameLoader::Fabric]),
             None
         );
     }
 
     #[test]
-    fn connector_bridges_fabric_on_neoforge_and_on_forge_1_20_1() {
-        let fabric = [GameLoader::Fabric];
-        for (loader, mc_version, bridged) in [
-            (GameLoader::NeoForge, "1.21.1", true),
-            (GameLoader::NeoForge, "1.20.1", true),
-            (GameLoader::Forge, "1.20.1", true),
-            (GameLoader::Forge, "1.19.2", false),
-        ] {
-            let row = cluster(loader, mc_version);
-            assert_eq!(
-                bridged_loader(ContentType::Mod, &fabric, Game::from(&row), connector()).is_some(),
-                bridged,
-                "{loader:?} {mc_version}"
-            );
-        }
-        let neoforge = cluster(GameLoader::NeoForge, "1.21.1");
+    fn forge_builds_on_neoforge_1_20_1_are_native() {
+        let connector = Bridging::new(GameLoader::NeoForge, "1.20.1", Bridge::Connector.bit());
         assert_eq!(
-            bridged_loader(ContentType::Mod, &fabric, Game::from(&neoforge), kilt()),
+            connector.bridged_loader(ContentType::Mod, &[GameLoader::Forge]),
             None
         );
     }
 
     #[test]
-    fn forge_builds_load_on_neoforge_1_20_1() {
-        let game = |loader, version| cluster(loader, version);
-        assert!(loads_on(
-            Game::from(&game(GameLoader::NeoForge, "1.20.1")),
-            GameLoader::Forge
-        ));
-        assert!(!loads_on(
-            Game::from(&game(GameLoader::NeoForge, "1.21.1")),
-            GameLoader::Forge
-        ));
-        assert!(!loads_on(
-            Game::from(&game(GameLoader::Forge, "1.20.1")),
-            GameLoader::NeoForge
-        ));
-    }
-
-    #[test]
-    fn the_package_check_splits_only_bridged_builds() {
-        let fabric = cluster(GameLoader::Fabric, "1.21.1");
-        let game = Game::from(&fabric);
-        let key = |loaders: &[GameLoader], bridges| {
-            PackageKey::new("resourcefullib", ContentType::Mod, loaders, game, bridges)
-        };
-
-        assert!(!same_package(
-            &key(&[GameLoader::Fabric], kilt()),
-            &key(&[GameLoader::NeoForge], kilt())
-        ));
-        assert!(same_package(
-            &key(&[GameLoader::Fabric], Bridges::default()),
-            &key(&[GameLoader::NeoForge], Bridges::default())
-        ));
-        assert!(same_package(
-            &key(&[GameLoader::NeoForge], kilt()),
-            &key(&[GameLoader::Forge], kilt())
-        ));
-    }
-
-    #[test]
-    fn forge_and_neoforge_copies_on_neoforge_1_20_1_are_one_package() {
-        let neoforge = cluster(GameLoader::NeoForge, "1.20.1");
-        let game = Game::from(&neoforge);
-        let key = |loaders: &[GameLoader]| {
-            PackageKey::new("jei", ContentType::Mod, loaders, game, connector())
-        };
-
-        assert!(same_package(
-            &key(&[GameLoader::Forge]),
-            &key(&[GameLoader::NeoForge])
-        ));
-    }
-
-    fn split(
-        game: Game<'static>,
-        bridges: Bridges,
-        keep: &str,
-        others: &[&str],
-    ) -> HashSet<String> {
-        let loaders = [
-            ("fabric", GameLoader::Fabric),
-            ("fabric-new", GameLoader::Fabric),
-            ("neo", GameLoader::NeoForge),
-            ("neo-new", GameLoader::NeoForge),
-            ("forge", GameLoader::Forge),
-        ]
-        .into_iter()
-        .map(|(hash, loader)| (hash.to_string(), vec![loader]))
-        .collect();
-        let others: Vec<String> = others.iter().map(|hash| (*hash).to_string()).collect();
-        split_packages(
-            "resourcefullib",
-            ContentType::Mod,
-            keep,
-            &others,
-            &Packages::new(game, bridges, loaders),
-        )
-    }
-
-    #[test]
-    fn with_kilt_installing_one_loader_keeps_the_other_loaders_copy() {
-        let game = Game::new(GameLoader::Fabric, "1.21.1");
-
+    fn nothing_is_bridged_without_a_bridge_or_for_other_content() {
+        let plain = Bridging::new(GameLoader::Fabric, "1.21.1", 0);
         assert_eq!(
-            split(game, kilt(), "fabric-new", &["neo", "fabric"]),
-            HashSet::from(["neo".to_string()]),
-            "a Fabric install replaces only the Fabric copy"
+            plain.bridged_loader(ContentType::Mod, &[GameLoader::NeoForge]),
+            None
         );
         assert_eq!(
-            split(game, kilt(), "neo-new", &["neo", "fabric"]),
-            HashSet::from(["fabric".to_string()]),
-            "a NeoForge install replaces only the NeoForge copy"
+            kilt_on_fabric().bridged_loader(ContentType::ResourcePack, &[GameLoader::NeoForge]),
+            None
+        );
+        assert_eq!(kilt_on_fabric().bridged_loader(ContentType::Mod, &[]), None);
+        let wrong_bridge = Bridging::new(GameLoader::Fabric, "1.21.1", Bridge::Connector.bit());
+        assert_eq!(
+            wrong_bridge.bridged_loader(ContentType::Mod, &[GameLoader::NeoForge]),
+            None
         );
     }
 
     #[test]
-    fn without_a_bridge_every_copy_is_replaced() {
-        let game = Game::new(GameLoader::Fabric, "1.21.1");
-
-        assert!(split(game, Bridges::default(), "neo", &["fabric"]).is_empty());
+    fn recorded_loaders_are_only_parsed_with_a_bridge() {
+        assert_eq!(
+            kilt_on_fabric().bridged_loader_of(ContentType::Mod, Some(r#"["NeoForge"]"#)),
+            Some(GameLoader::NeoForge)
+        );
+        assert_eq!(
+            Bridging::none().bridged_loader_of(ContentType::Mod, Some(r#"["NeoForge"]"#)),
+            None
+        );
+        assert_eq!(
+            kilt_on_fabric().bridged_loader_of(ContentType::Mod, Some("not json")),
+            None
+        );
     }
 
     #[test]
-    fn a_forge_copy_on_neoforge_1_20_1_is_replaced_by_a_neoforge_install() {
-        let game = Game::new(GameLoader::NeoForge, "1.20.1");
+    fn forge_and_neoforge_builds_under_kilt_are_one_package() {
+        assert_eq!(
+            PackageKey::new(ProviderId::Modrinth, "rl", Some(GameLoader::Forge)),
+            PackageKey::new(ProviderId::Modrinth, "rl", Some(GameLoader::NeoForge))
+        );
+        assert_ne!(
+            PackageKey::new(ProviderId::Modrinth, "rl", Some(GameLoader::NeoForge)),
+            PackageKey::native(ProviderId::Modrinth, "rl")
+        );
+        assert_ne!(
+            PackageKey::native(ProviderId::Modrinth, "rl"),
+            PackageKey::native(ProviderId::CurseForge, "rl")
+        );
+        assert_eq!(
+            PackageKey::of_mod("ResourcefulLib", None),
+            PackageKey::of_mod("resourcefullib", None)
+        );
+    }
 
-        assert!(split(game, connector(), "neo", &["forge"]).is_empty());
+    #[test]
+    fn bridge_mod_ids_are_matched_exactly() {
+        assert_eq!(Bridge::of_mod("kilt", None), Some(Bridge::Kilt));
+        assert_eq!(
+            Bridge::of_mod("connectormod", None),
+            Some(Bridge::Connector)
+        );
+        assert_eq!(
+            Bridge::of_mod(
+                "connector",
+                Some(r#"issueTrackerURL="https://github.com/Sinytra/Connector/issues""#)
+            ),
+            Some(Bridge::Connector)
+        );
+        assert_eq!(
+            Bridge::of_mod("connector", Some(r#"displayName="Some Connector""#)),
+            None
+        );
+        assert_eq!(Bridge::of_mod("connector", None), None);
+        assert_eq!(Bridge::of_mod("kiltlib", None), None);
     }
 }

@@ -7,13 +7,13 @@ use oneclient_events::VersionRange;
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::bridge::{Game, Packages, as_loader, same_package};
+use crate::packages::bridge::{Bridge, Bridging, PackageKey, resolve_as};
 use crate::packages::local_manifest::read_jar_mod_id;
 use crate::packages::provider::PackageProvider;
 use crate::packages::store::{PackageStore, artifact_absolute_path};
 use crate::packages::types::{
-    DependencyKind, LinkedArtifactInfo, ProjectDetail, ReleaseType, SearchFilters,
-    VersionDependency, VersionDetail, VersionSummary,
+    DependencyKind, ProjectDetail, ReleaseType, SearchFilters, VersionDependency, VersionDetail,
+    VersionSummary,
 };
 
 /// Caps the transitive walk so a provider serving a cycle can't spin forever
@@ -57,21 +57,13 @@ pub async fn resolve_required(
 
     let provider = ctx.providers.get(provider_id)?;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    let packages = Packages::load(
-        Game::from(&cluster),
-        &linked,
-        linked.iter().map(|info| info.hash.clone()).collect(),
-        ctx,
-    )
-    .await;
-    let resolve_on = match packages.bridged_loader(ContentType::Mod, &root.loaders) {
-        Some(loader) => as_loader(&cluster, loader),
-        None => cluster.clone(),
-    };
+    let bridging = Bridging::of(&cluster);
+    let bridged = bridging.bridged_loader(ContentType::Mod, &root.loaders);
+    let side = bridged.and_then(Bridge::carrying);
+    let cluster = resolve_as(&cluster, bridged);
 
     // Seeded with installed projects and the root against refetches and self-referencing graphs
-    let mut seen = installed_project_ids(provider_id, &linked, &packages, &root.loaders);
+    let mut seen = installed_project_ids(provider_id, cluster_id, side, ctx).await?;
     seen.insert(root.project_id.clone());
 
     // Read only once something fails to resolve, it opens every jar in the cluster
@@ -91,13 +83,13 @@ pub async fn resolve_required(
             continue;
         }
 
-        let resolved = match resolve_one(provider, &dep, &resolve_on, ctx).await {
+        let resolved = match resolve_one(provider, &dep, &cluster, ctx).await {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
                 if !installed_under_mod_id(
                     provider,
                     &dep,
-                    (&linked, &packages, &root.loaders),
+                    (cluster_id, side),
                     &mut installed_mod_ids,
                     ctx,
                 )
@@ -112,7 +104,7 @@ pub async fn resolve_required(
                 if !installed_under_mod_id(
                     provider,
                     &dep,
-                    (&linked, &packages, &root.loaders),
+                    (cluster_id, side),
                     &mut installed_mod_ids,
                     ctx,
                 )
@@ -545,24 +537,20 @@ fn fits_cluster(version: &VersionSummary, cluster: &ClusterRow, loader: GameLoad
     version.loaders.is_empty() || version.loaders.iter().any(|l| loader.compatible_with(*l))
 }
 
-fn installed_project_ids(
+async fn installed_project_ids(
     provider_id: ProviderId,
-    linked: &[LinkedArtifactInfo],
-    packages: &Packages<'_>,
-    root_loaders: &[GameLoader],
-) -> HashSet<String> {
-    linked
+    cluster_id: i64,
+    side: Option<Bridge>,
+    ctx: &ContentCtx,
+) -> ContentResult<HashSet<String>> {
+    Ok(PackageStore::list_linked_artifacts(cluster_id, ctx)
+        .await?
         .iter()
         .filter(|linked| linked.provider == Some(provider_id))
-        .filter_map(|linked| {
-            let project_id = linked.project_id.as_deref()?;
-            same_package(
-                &packages.key(project_id, &linked.hash, linked.content_type),
-                &packages.key_for(project_id, ContentType::Mod, root_loaders),
-            )
-            .then(|| project_id.to_owned())
-        })
-        .collect()
+        .filter_map(PackageKey::of)
+        .filter(|key| key.bridge() == side)
+        .map(|key| key.id().to_owned())
+        .collect())
 }
 
 /// Bundles can ship a library from outside the provider, like Fabric Language Kotlin on 1.8.9
@@ -572,7 +560,7 @@ fn installed_project_ids(
 async fn installed_under_mod_id(
     provider: &dyn PackageProvider,
     dep: &VersionDependency,
-    side: (&[LinkedArtifactInfo], &Packages<'_>, &[GameLoader]),
+    (cluster_id, side): (i64, Option<Bridge>),
     installed: &mut Option<HashSet<String>>,
     ctx: &ContentCtx,
 ) -> bool {
@@ -584,7 +572,7 @@ async fn installed_under_mod_id(
     };
 
     if installed.is_none() {
-        *installed = Some(installed_mod_ids(side, ctx).await);
+        *installed = Some(installed_mod_ids(cluster_id, side, ctx).await);
     }
     installed
         .as_ref()
@@ -592,9 +580,15 @@ async fn installed_under_mod_id(
 }
 
 async fn installed_mod_ids(
-    (linked, packages, root_loaders): (&[LinkedArtifactInfo], &Packages<'_>, &[GameLoader]),
+    cluster_id: i64,
+    side: Option<Bridge>,
     ctx: &ContentCtx,
 ) -> HashSet<String> {
+    let Ok((bridging, linked)) = PackageStore::list_linked_with_bridging(cluster_id, ctx).await
+    else {
+        return HashSet::new();
+    };
+
     let mut ids = HashSet::new();
     for artifact in linked
         .iter()
@@ -606,10 +600,10 @@ async fn installed_mod_ids(
         let Some(id) = read_jar_mod_id(&jar).await else {
             continue;
         };
-        if same_package(
-            &packages.key_for(&id.id, ContentType::Mod, &id.loaders),
-            &packages.key_for(&id.id, ContentType::Mod, root_loaders),
-        ) {
+        let bridged = artifact
+            .bridged
+            .or_else(|| bridging.bridged_loader(ContentType::Mod, &id.loaders));
+        if bridged.and_then(Bridge::carrying) == side {
             ids.insert(id.id);
         }
     }
@@ -710,6 +704,7 @@ mod tests {
             tags: "[]".into(),
             cover_path: None,
             takes_bundles: 0,
+            bridges: 0,
         }
     }
 

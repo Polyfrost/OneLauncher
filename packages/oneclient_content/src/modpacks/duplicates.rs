@@ -8,11 +8,9 @@ use oneclient_db::dao::cluster_bundle as bundle_dao;
 use crate::bundles::compare_version_like;
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::bridge::{Bridges, Game, PackageKey, may_need_bridge};
-use crate::packages::local_manifest::JarManifest;
+use crate::packages::bridge::PackageKey;
 use crate::packages::read_jar_manifest;
 use crate::packages::store::{PackageStore, artifact_absolute_path};
-use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::ContentType;
 
 struct Copy {
@@ -85,9 +83,9 @@ pub(super) async fn disable_older_duplicates(
             .map(|row| (row.hash, row.bundle_name))
             .collect();
 
-    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    let mut found = Vec::new();
-    for info in &linked {
+    let (bridging, linked) = PackageStore::list_linked_with_bridging(cluster_id, ctx).await?;
+    let mut groups: HashMap<PackageKey, Vec<Copy>> = HashMap::new();
+    for info in linked {
         if !info.enabled || info.content_type != ContentType::Mod {
             continue;
         }
@@ -98,26 +96,40 @@ pub(super) async fn disable_older_duplicates(
             continue;
         };
         let manifest = read_jar_manifest(&path).await;
-        if manifest.mod_id.is_some() {
-            found.push((info, manifest));
-        }
+        let Some(mod_id) = manifest.mod_id else {
+            continue;
+        };
+
+        let bridged = info
+            .bridged
+            .or_else(|| bridging.bridged_loader(ContentType::Mod, &manifest.loaders));
+
+        let owner = owners.get(&info.hash).and_then(Option::as_deref);
+        let from_pack = owner == Some(bundle_name);
+        let switchable = from_pack || owner.is_none();
+        groups
+            .entry(PackageKey::of_mod(&mod_id, bridged))
+            .or_default()
+            .push(Copy {
+                name: info
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| info.file_name.clone()),
+                published: info
+                    .published_at
+                    .as_deref()
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .map(|at| at.timestamp()),
+                version: manifest.version,
+                hash: info.hash,
+                from_pack,
+                switchable,
+            });
     }
 
-    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    let game = Game::from(&cluster);
-    let candidate = found
-        .iter()
-        .any(|(_, manifest)| may_need_bridge(ContentType::Mod, &manifest.loaders, game));
-    let bridges = if candidate {
-        mod_id_bridges(&linked, &found, ctx).await
-    } else {
-        Bridges::default()
-    };
-
-    let groups = group_by_package(found, &owners, bundle_name, game, bridges);
-
     let mut disabled = Vec::new();
-    for (mod_id, copies) in groups.into_values() {
+    for (key, copies) in groups {
+        let mod_id = key.id();
         if copies.len() < 2 || !copies.iter().any(|copy| copy.from_pack) {
             continue;
         }
@@ -153,64 +165,9 @@ pub(super) async fn disable_older_duplicates(
     Ok(disabled)
 }
 
-fn group_by_package(
-    found: Vec<(&LinkedArtifactInfo, JarManifest)>,
-    owners: &HashMap<String, Option<String>>,
-    bundle_name: &str,
-    game: Game<'_>,
-    bridges: Bridges,
-) -> HashMap<PackageKey, (String, Vec<Copy>)> {
-    let mut groups: HashMap<PackageKey, (String, Vec<Copy>)> = HashMap::new();
-    for (info, manifest) in found {
-        let Some(mod_id) = manifest.mod_id else {
-            continue;
-        };
-        let mod_id = mod_id.to_lowercase();
-        let key = PackageKey::new(&*mod_id, ContentType::Mod, &manifest.loaders, game, bridges);
-
-        let owner = owners.get(&info.hash).and_then(Option::as_deref);
-        let from_pack = owner == Some(bundle_name);
-        let switchable = from_pack || owner.is_none();
-        let group = &mut groups.entry(key).or_insert_with(|| (mod_id, Vec::new())).1;
-        group.push(Copy {
-            name: info
-                .display_name
-                .clone()
-                .unwrap_or_else(|| info.file_name.clone()),
-            published: info
-                .published_at
-                .as_deref()
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .map(|at| at.timestamp()),
-            version: manifest.version,
-            hash: info.hash.clone(),
-            from_pack,
-            switchable,
-        });
-    }
-    groups
-}
-
-async fn mod_id_bridges(
-    linked: &[LinkedArtifactInfo],
-    found: &[(&LinkedArtifactInfo, JarManifest)],
-    ctx: &ContentCtx,
-) -> Bridges {
-    let bridges = Bridges::from_linked(linked).with_mod_ids(
-        found
-            .iter()
-            .filter_map(|(_, manifest)| manifest.mod_id.as_deref()),
-    );
-    if bridges.any() {
-        return bridges;
-    }
-    Bridges::detect(linked, ctx).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oneclient_common::domain::GameLoader;
 
     fn copy(version: Option<&str>, published: Option<i64>, from_pack: bool) -> Copy {
         Copy {
@@ -262,70 +219,5 @@ mod tests {
     fn nothing_to_compare_changes_nothing() {
         let copies = [copy(None, None, true), copy(Some("2.0"), None, false)];
         assert_eq!(keeper(&copies), None);
-    }
-    fn linked(hash: &str, project_id: &str) -> LinkedArtifactInfo {
-        LinkedArtifactInfo {
-            hash: hash.into(),
-            cluster_file_name: format!("{hash}.jar"),
-            enabled: true,
-            content_type: ContentType::Mod,
-            file_name: format!("{hash}.jar"),
-            size_bytes: None,
-            project_id: Some(project_id.into()),
-            version_id: Some(format!("v-{hash}")),
-            display_name: None,
-            display_version: None,
-            provider: Some(oneclient_common::domain::ProviderId::Modrinth),
-            published_at: None,
-            added_at: None,
-            seen_status: oneclient_db::models::SeenStatus::Seen,
-        }
-    }
-
-    fn jar(id: &str, version: &str, loader: GameLoader) -> JarManifest {
-        JarManifest {
-            mod_id: Some(id.into()),
-            version: Some(version.into()),
-            loaders: vec![loader],
-            ..JarManifest::default()
-        }
-    }
-
-    fn groups_on_fabric(bridges: Bridges) -> Vec<usize> {
-        let fabric = linked("rl-fabric", "resourcefullib");
-        let neoforge = linked("rl-neoforge", "resourcefullib");
-        let found = vec![
-            (&fabric, jar("resourcefullib", "3.0.12", GameLoader::Fabric)),
-            (
-                &neoforge,
-                jar("resourcefullib", "3.0.12", GameLoader::NeoForge),
-            ),
-        ];
-        let owners = HashMap::from([("rl-fabric".to_string(), Some("pack".to_string()))]);
-        let mut sizes: Vec<usize> = group_by_package(
-            found,
-            &owners,
-            "pack",
-            Game::new(GameLoader::Fabric, "1.21.1"),
-            bridges,
-        )
-        .into_values()
-        .map(|(_, copies)| copies.len())
-        .collect();
-        sizes.sort_unstable();
-        sizes
-    }
-
-    #[test]
-    fn with_kilt_a_packs_fabric_and_neoforge_copies_are_not_duplicates() {
-        assert_eq!(
-            groups_on_fabric(Bridges::default().with_mod_ids(["kilt"])),
-            vec![1, 1]
-        );
-    }
-
-    #[test]
-    fn without_a_bridge_a_packs_fabric_and_neoforge_copies_are_duplicates() {
-        assert_eq!(groups_on_fabric(Bridges::default()), vec![2]);
     }
 }

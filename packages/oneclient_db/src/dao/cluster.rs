@@ -10,7 +10,7 @@ pub async fn get_by_id(pool: &SqlitePool, id: i64) -> Result<Option<ClusterRow>,
 		SELECT
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path, takes_bundles
+			kind, user_created, description, tags, cover_path, takes_bundles, bridges
 		FROM clusters
 		WHERE id = ?
 		"#,
@@ -30,7 +30,7 @@ pub async fn get_by_folder_name(
 		SELECT
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path, takes_bundles
+			kind, user_created, description, tags, cover_path, takes_bundles, bridges
 		FROM clusters
 		WHERE folder_name = ?
 		"#,
@@ -47,7 +47,7 @@ pub async fn list_all(pool: &SqlitePool) -> Result<Vec<ClusterRow>, sqlx::Error>
 		SELECT
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path, takes_bundles
+			kind, user_created, description, tags, cover_path, takes_bundles, bridges
 		FROM clusters
 		ORDER BY last_played IS NULL, last_played DESC, name ASC
 		"#
@@ -67,7 +67,7 @@ pub async fn find_by_version_loader(
 		SELECT
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path, takes_bundles
+			kind, user_created, description, tags, cover_path, takes_bundles, bridges
 		FROM clusters
 		WHERE mc_version = ? AND mc_loader = ? AND user_created = 0
 		LIMIT 1
@@ -122,7 +122,7 @@ pub async fn insert(pool: &SqlitePool, new: &NewCluster<'_>) -> Result<ClusterRo
 		RETURNING
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path, takes_bundles
+			kind, user_created, description, tags, cover_path, takes_bundles, bridges
 		"#,
         new.name,
         new.folder_name,
@@ -181,7 +181,7 @@ pub async fn update(
 		RETURNING
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path, takes_bundles
+			kind, user_created, description, tags, cover_path, takes_bundles, bridges
 		"#,
         name,
         setting_profile_name,
@@ -223,7 +223,7 @@ pub async fn migrate_version_if_unchanged(
 		RETURNING
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path, takes_bundles
+			kind, user_created, description, tags, cover_path, takes_bundles, bridges
 		"#,
     )
     .bind(migration.mc_version)
@@ -250,7 +250,7 @@ pub async fn set_stage(pool: &SqlitePool, id: i64, stage: i64) -> Result<Cluster
 		RETURNING
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path, takes_bundles
+			kind, user_created, description, tags, cover_path, takes_bundles, bridges
 		"#,
         stage,
         id
@@ -261,6 +261,15 @@ pub async fn set_stage(pool: &SqlitePool, id: i64, stage: i64) -> Result<Cluster
 
 pub async fn set_takes_bundles(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE clusters SET takes_bundles = 1 WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn add_bridges(pool: &SqlitePool, id: i64, bridges: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clusters SET bridges = bridges | ? WHERE id = ?")
+        .bind(bridges)
         .bind(id)
         .execute(pool)
         .await?;
@@ -301,7 +310,7 @@ pub async fn add_playtime(
 		RETURNING
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path, takes_bundles
+			kind, user_created, description, tags, cover_path, takes_bundles, bridges
 		"#,
         seconds,
         now,

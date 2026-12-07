@@ -126,7 +126,9 @@ pub fn bundle_packages(
     let mut by_project: HashMap<&str, &LinkedArtifactInfo> = HashMap::new();
     let mut by_hash: HashMap<&str, &LinkedArtifactInfo> = HashMap::new();
     for info in &content {
-        if let Some(pid) = &info.project_id {
+        if let Some(pid) = &info.project_id
+            && info.bridged.is_none()
+        {
             by_project.insert(pid.as_str(), info);
         }
         by_hash.insert(info.hash.as_str(), info);
@@ -267,7 +269,8 @@ pub fn bundle_packages(
     }
 
     for info in &content {
-        let in_bundle = info.project_id.as_deref().is_some_and(|p| seen.contains(p))
+        let in_bundle = (info.bridged.is_none()
+            && info.project_id.as_deref().is_some_and(|p| seen.contains(p)))
             || seen.contains(&info.hash);
         if in_bundle {
             continue;
@@ -406,6 +409,7 @@ pub(crate) fn make_row(
         modpack: None,
         added_at: installed_info.and_then(|i| i.added_at.clone()),
         published_at: installed_info.and_then(|i| i.published_at.clone()),
+        bridged: installed_info.and_then(|i| i.bridged),
     }
 }
 
@@ -1050,6 +1054,7 @@ impl Component for PackageManager {
 mod tests {
     use super::*;
     use crate::view::onboarding::test_support::{archive, file};
+    use oneclient_content::packages::GameLoader;
     use oneclient_core::{BundleFile, FileUpdateStatus};
 
     fn bundle(category: &str, opted_in: bool, files: Vec<BundleFile>) -> BundleWithUpdateStatus {
@@ -1136,6 +1141,7 @@ mod tests {
             added_at: None,
             seen_status: oneclient_core::SeenStatus::Seen,
             size_bytes: None,
+            bridged: None,
         }
     }
 
@@ -1255,6 +1261,47 @@ mod tests {
             bundled_delete_action(installed, 1),
             Some(ClusterAction::SetBundlePackageRemoved { removed: true, .. })
         ));
+    }
+
+    #[test]
+    fn a_bridged_build_of_a_bundle_mod_gets_its_own_row() {
+        let managed = BundleFile {
+            kind: BundleFileKind::Managed {
+                provider: ProviderId::Modrinth,
+                project_id: "rl".to_string(),
+                version_id: "fabric".to_string(),
+                sha1: "rl-fabric".to_string(),
+            },
+            ..file("rl", true, false)
+        };
+        let remote = |hash: &str, bridged: Option<GameLoader>| LinkedArtifactInfo {
+            enabled: true,
+            project_id: Some("rl".to_string()),
+            provider: Some(ProviderId::Modrinth),
+            bridged,
+            ..installed_off(hash)
+        };
+        let rows = bundle_packages(
+            vec![
+                remote("rl-fabric", None),
+                remote("rl-neoforge", Some(GameLoader::NeoForge)),
+            ],
+            &[bundle("Taken", true, vec![managed])],
+            &HashMap::new(),
+            &PackageMetaMap::new(),
+            &HashSet::new(),
+            ContentType::Mod,
+        );
+
+        let hashes: Vec<(Option<&str>, bool)> = rows
+            .iter()
+            .map(|p| (p.hash.as_deref(), p.in_bundle()))
+            .collect();
+        assert_eq!(
+            hashes,
+            [(Some("rl-fabric"), true), (Some("rl-neoforge"), false)]
+        );
+        assert_eq!(rows[1].bridged, Some(GameLoader::NeoForge));
     }
 
     #[test]

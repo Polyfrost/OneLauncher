@@ -4,11 +4,9 @@
 
 use std::collections::HashMap;
 
-use oneclient_common::domain::ProviderId;
-
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::bridge::{Game, PackageKey, Packages};
+use crate::packages::bridge::PackageKey;
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -26,19 +24,7 @@ pub async fn reconcile_duplicate_activity(
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
     let mut switched_off = Vec::new();
 
-    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    let game = Game::from(&cluster);
-    let shared: Vec<String> = group_duplicates(&linked, &Packages::unbridged(game))
-        .into_iter()
-        .flat_map(|(_, copies)| copies.into_iter().map(|copy| copy.hash))
-        .collect();
-    let packages = if shared.is_empty() {
-        Packages::unbridged(game)
-    } else {
-        Packages::load(game, &linked, shared, ctx).await
-    };
-
-    for hash in duplicates_to_disable(&linked, &packages) {
+    for hash in duplicates_to_disable(&linked) {
         tracing::info!(
             cluster_id,
             %hash,
@@ -52,10 +38,10 @@ pub async fn reconcile_duplicate_activity(
     Ok(switched_off)
 }
 
-fn duplicates_to_disable(linked: &[LinkedArtifactInfo], packages: &Packages<'_>) -> Vec<String> {
+fn duplicates_to_disable(linked: &[LinkedArtifactInfo]) -> Vec<String> {
     let mut out = Vec::new();
 
-    for (_, copies) in group_duplicates(linked, packages) {
+    for (_, copies) in group_duplicates(linked) {
         let live: Vec<&Copy> = copies.iter().filter(|copy| copy.enabled).collect();
         if live.len() < 2 {
             continue;
@@ -78,28 +64,19 @@ fn duplicates_to_disable(linked: &[LinkedArtifactInfo], packages: &Packages<'_>)
 /// Local files and a bundle's external files have no project to group on so
 /// they are left out
 /// two of those are two packages not two copies
-fn group_duplicates(
-    linked: &[LinkedArtifactInfo],
-    packages: &Packages<'_>,
-) -> Vec<((ProviderId, PackageKey), Vec<Copy>)> {
-    let mut by_project: HashMap<(ProviderId, PackageKey), Vec<Copy>> = HashMap::new();
+fn group_duplicates(linked: &[LinkedArtifactInfo]) -> Vec<(PackageKey, Vec<Copy>)> {
+    let mut by_project: HashMap<PackageKey, Vec<Copy>> = HashMap::new();
 
     for info in linked {
-        let (Some(provider), Some(project_id)) = (info.provider, info.project_id.as_deref()) else {
+        let Some(key) = PackageKey::of(info) else {
             continue;
         };
 
-        by_project
-            .entry((
-                provider,
-                packages.key(project_id, &info.hash, info.content_type),
-            ))
-            .or_default()
-            .push(Copy {
-                hash: info.hash.clone(),
-                enabled: info.enabled,
-                published_at: info.published_at.clone(),
-            });
+        by_project.entry(key).or_default().push(Copy {
+            hash: info.hash.clone(),
+            enabled: info.enabled,
+            published_at: info.published_at.clone(),
+        });
     }
 
     by_project.retain(|_, copies| copies.len() > 1);
@@ -117,16 +94,8 @@ fn newest<'a>(copies: impl IntoIterator<Item = &'a Copy>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
-    use crate::packages::GameLoader;
-    use crate::packages::bridge::tests::{connector, kilt};
-
-    fn plain() -> Packages<'static> {
-        Packages::unbridged(Game::new(GameLoader::Fabric, "1.21.1"))
-    }
-    use oneclient_common::domain::ContentType;
+    use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
     use oneclient_db::models::SeenStatus;
 
     fn info(
@@ -150,6 +119,7 @@ mod tests {
             published_at: published_at.map(Into::into),
             added_at: None,
             seen_status: SeenStatus::Seen,
+            bridged: None,
         }
     }
 
@@ -201,43 +171,34 @@ mod tests {
 
     #[test]
     fn only_projects_with_several_copies_are_reconciled() {
-        let groups = group_duplicates(
-            &[
-                info(Some("sodium"), "s1", true, None),
-                info(Some("sodium"), "s2", true, None),
-                info(Some("lithium"), "l1", true, None),
-            ],
-            &plain(),
-        );
+        let groups = group_duplicates(&[
+            info(Some("sodium"), "s1", true, None),
+            info(Some("sodium"), "s2", true, None),
+            info(Some("lithium"), "l1", true, None),
+        ]);
 
         assert_eq!(groups.len(), 1, "a single copy is nothing to resolve");
-        assert_eq!(groups[0].0.1, plain().key("sodium", "s1", ContentType::Mod));
+        assert_eq!(groups[0].0.id(), "sodium");
         assert_eq!(groups[0].1.len(), 2);
     }
 
     #[test]
     fn the_newest_live_copy_survives_and_the_rest_go_quiet() {
-        let mut disable = duplicates_to_disable(
-            &[
-                info(Some("sodium"), "old", true, Some("2026-01-01T00:00:00Z")),
-                info(Some("sodium"), "new", true, Some("2026-06-01T00:00:00Z")),
-                info(Some("sodium"), "middle", true, Some("2026-03-01T00:00:00Z")),
-            ],
-            &plain(),
-        );
+        let mut disable = duplicates_to_disable(&[
+            info(Some("sodium"), "old", true, Some("2026-01-01T00:00:00Z")),
+            info(Some("sodium"), "new", true, Some("2026-06-01T00:00:00Z")),
+            info(Some("sodium"), "middle", true, Some("2026-03-01T00:00:00Z")),
+        ]);
         disable.sort();
         assert_eq!(disable, vec!["middle".to_string(), "old".to_string()]);
     }
 
     #[test]
     fn a_copy_that_is_already_off_is_not_counted_as_a_conflict() {
-        let disable = duplicates_to_disable(
-            &[
-                info(Some("sodium"), "live", true, Some("2026-01-01T00:00:00Z")),
-                info(Some("sodium"), "off", false, Some("2026-06-01T00:00:00Z")),
-            ],
-            &plain(),
-        );
+        let disable = duplicates_to_disable(&[
+            info(Some("sodium"), "live", true, Some("2026-01-01T00:00:00Z")),
+            info(Some("sodium"), "off", false, Some("2026-06-01T00:00:00Z")),
+        ]);
 
         assert!(
             disable.is_empty(),
@@ -247,18 +208,15 @@ mod tests {
 
     #[test]
     fn the_user_disabling_the_newest_copy_is_left_standing() {
-        let disable = duplicates_to_disable(
-            &[
-                info(Some("sodium"), "chosen", true, Some("2026-01-01T00:00:00Z")),
-                info(
-                    Some("sodium"),
-                    "newest",
-                    false,
-                    Some("2026-06-01T00:00:00Z"),
-                ),
-            ],
-            &plain(),
-        );
+        let disable = duplicates_to_disable(&[
+            info(Some("sodium"), "chosen", true, Some("2026-01-01T00:00:00Z")),
+            info(
+                Some("sodium"),
+                "newest",
+                false,
+                Some("2026-06-01T00:00:00Z"),
+            ),
+        ]);
 
         assert!(
             disable.is_empty(),
@@ -269,26 +227,20 @@ mod tests {
 
     #[test]
     fn a_project_with_no_live_copy_at_all_is_left_alone() {
-        let disable = duplicates_to_disable(
-            &[
-                info(Some("sodium"), "a", false, Some("2026-01-01T00:00:00Z")),
-                info(Some("sodium"), "b", false, Some("2026-06-01T00:00:00Z")),
-            ],
-            &plain(),
-        );
+        let disable = duplicates_to_disable(&[
+            info(Some("sodium"), "a", false, Some("2026-01-01T00:00:00Z")),
+            info(Some("sodium"), "b", false, Some("2026-06-01T00:00:00Z")),
+        ]);
 
         assert!(disable.is_empty());
     }
 
     #[test]
     fn content_with_no_project_is_left_alone() {
-        let groups = group_duplicates(
-            &[
-                info(None, "local-1", true, None),
-                info(None, "local-2", true, None),
-            ],
-            &plain(),
-        );
+        let groups = group_duplicates(&[
+            info(None, "local-1", true, None),
+            info(None, "local-2", true, None),
+        ]);
 
         assert!(
             groups.is_empty(),
@@ -296,130 +248,57 @@ mod tests {
         );
     }
 
-    fn resourcefullib() -> Vec<LinkedArtifactInfo> {
-        vec![
-            info(Some("kilt"), "kilt", true, None),
-            info(
-                Some("resourcefullib"),
-                "rl-fabric",
-                true,
-                Some("2026-01-01T00:00:00Z"),
-            ),
-            info(
-                Some("resourcefullib"),
-                "rl-neoforge",
-                true,
-                Some("2026-06-01T00:00:00Z"),
-            ),
-        ]
-    }
-
-    fn loaders(pairs: &[(&str, GameLoader)]) -> HashMap<String, Vec<GameLoader>> {
-        pairs
-            .iter()
-            .map(|(hash, loader)| ((*hash).to_string(), vec![*loader]))
-            .collect()
-    }
-
-    fn on_fabric(
-        bridges: crate::packages::bridge::Bridges,
-        known: &[(&str, GameLoader)],
-    ) -> Packages<'static> {
-        Packages::new(
-            Game::new(GameLoader::Fabric, "1.21.1"),
-            bridges,
-            loaders(known),
-        )
+    fn bridged(mut info: LinkedArtifactInfo, loader: GameLoader) -> LinkedArtifactInfo {
+        info.bridged = Some(loader);
+        info
     }
 
     #[test]
-    fn with_kilt_both_loader_builds_stay_on() {
-        let packages = on_fabric(
-            kilt(),
-            &[
-                ("rl-fabric", GameLoader::Fabric),
-                ("rl-neoforge", GameLoader::NeoForge),
-            ],
-        );
+    fn a_bridged_build_is_its_own_package() {
+        let disable = duplicates_to_disable(&[
+            info(Some("rl"), "rl-fabric", true, Some("2026-01-01T00:00:00Z")),
+            bridged(
+                info(
+                    Some("rl"),
+                    "rl-neoforge",
+                    true,
+                    Some("2026-06-01T00:00:00Z"),
+                ),
+                GameLoader::NeoForge,
+            ),
+        ]);
 
         assert!(
-            duplicates_to_disable(&resourcefullib(), &packages).is_empty(),
-            "nothing is switched off, so the launch cleanup leaves both jars in mods"
+            disable.is_empty(),
+            "the Fabric build stays on beside the NeoForge one Kilt loads"
         );
     }
 
     #[test]
-    fn without_a_bridge_the_older_loader_build_is_switched_off() {
-        let packages = on_fabric(
-            Default::default(),
-            &[
-                ("rl-fabric", GameLoader::Fabric),
-                ("rl-neoforge", GameLoader::NeoForge),
-            ],
-        );
-
-        assert_eq!(
-            duplicates_to_disable(&resourcefullib(), &packages),
-            vec!["rl-fabric".to_string()]
-        );
-    }
-
-    #[test]
-    fn with_kilt_two_neoforge_builds_still_resolve_to_the_newest() {
-        let mut linked = resourcefullib();
-        linked.push(info(
-            Some("resourcefullib"),
-            "rl-neoforge-old",
-            true,
-            Some("2026-03-01T00:00:00Z"),
-        ));
-        let packages = on_fabric(
-            kilt(),
-            &[
-                ("rl-fabric", GameLoader::Fabric),
-                ("rl-neoforge", GameLoader::NeoForge),
-                ("rl-neoforge-old", GameLoader::NeoForge),
-            ],
-        );
-
-        assert_eq!(
-            duplicates_to_disable(&linked, &packages),
-            vec!["rl-neoforge-old".to_string()]
-        );
-    }
-
-    #[test]
-    fn forge_and_neoforge_copies_on_neoforge_1_20_1_still_dedup() {
-        let linked = vec![
-            info(Some("connector"), "connector", true, None),
-            info(Some("jei"), "jei-forge", true, Some("2026-01-01T00:00:00Z")),
-            info(
-                Some("jei"),
-                "jei-neoforge",
-                true,
-                Some("2026-06-01T00:00:00Z"),
+    fn two_bridged_builds_still_resolve_to_the_newest() {
+        let mut disable = duplicates_to_disable(&[
+            info(Some("rl"), "rl-fabric", true, Some("2026-01-01T00:00:00Z")),
+            bridged(
+                info(
+                    Some("rl"),
+                    "rl-neoforge",
+                    true,
+                    Some("2026-06-01T00:00:00Z"),
+                ),
+                GameLoader::NeoForge,
             ),
-        ];
-        let packages = Packages::new(
-            Game::new(GameLoader::NeoForge, "1.20.1"),
-            connector(),
-            loaders(&[
-                ("jei-forge", GameLoader::Forge),
-                ("jei-neoforge", GameLoader::NeoForge),
-            ]),
-        );
+            bridged(
+                info(
+                    Some("rl"),
+                    "rl-forge-old",
+                    true,
+                    Some("2026-03-01T00:00:00Z"),
+                ),
+                GameLoader::Forge,
+            ),
+        ]);
+        disable.sort();
 
-        assert_eq!(
-            duplicates_to_disable(&linked, &packages),
-            vec!["jei-forge".to_string()]
-        );
-    }
-
-    #[test]
-    fn the_disabled_set_is_unchanged_without_any_bridge_candidate() {
-        let disabled: HashSet<String> = duplicates_to_disable(&resourcefullib(), &plain())
-            .into_iter()
-            .collect();
-        assert_eq!(disabled, HashSet::from(["rl-fabric".to_string()]));
+        assert_eq!(disable, vec!["rl-forge-old".to_string()]);
     }
 }

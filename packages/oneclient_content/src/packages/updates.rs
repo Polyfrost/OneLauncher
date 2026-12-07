@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 
-use oneclient_common::domain::{ContentType, ProviderId};
+use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::browser_package_update as update_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
@@ -19,7 +19,7 @@ use oneclient_events::GroupedProgressChild;
 
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::bridge::{Game, Packages, as_loader};
+use crate::packages::bridge::{PackageKey, resolve_as};
 use crate::packages::dependencies::{pick_version, resolve_required, resolves_dependencies};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
@@ -93,25 +93,40 @@ pub(crate) struct Candidate {
     pub(crate) display_version: String,
     pub(crate) published_at: Option<DateTime<Utc>>,
     pub(crate) enabled: bool,
+    pub(crate) bridged: Option<GameLoader>,
+}
+
+impl Candidate {
+    pub(crate) fn package(&self) -> PackageKey {
+        PackageKey::new(self.provider, self.project_id.clone(), self.bridged)
+    }
+}
+
+pub(crate) fn bundle_packages(
+    linked: &[LinkedArtifactInfo],
+    bundle_hashes: &HashSet<String>,
+) -> HashSet<PackageKey> {
+    linked
+        .iter()
+        .filter(|info| bundle_hashes.contains(&info.hash))
+        .filter_map(PackageKey::of)
+        .collect()
 }
 
 fn bundle_owned(
     info: &LinkedArtifactInfo,
     bundle_hashes: &HashSet<String>,
-    bundle_projects: &HashSet<String>,
+    bundle_projects: &HashSet<PackageKey>,
 ) -> bool {
     bundle_hashes.contains(&info.hash)
-        || info
-            .project_id
-            .as_ref()
-            .is_some_and(|id| bundle_projects.contains(id))
+        || PackageKey::of(info).is_some_and(|key| bundle_projects.contains(&key))
 }
 
 /// A missing bundle tracking row is the marker for "the user added this themselves"
 pub(crate) fn browser_installed_any(
     linked: &[LinkedArtifactInfo],
     bundle_hashes: &HashSet<String>,
-    bundle_projects: &HashSet<String>,
+    bundle_projects: &HashSet<PackageKey>,
 ) -> Vec<Candidate> {
     linked
         .iter()
@@ -134,6 +149,7 @@ pub(crate) fn browser_installed_any(
                 display_version: info.display_version.clone().unwrap_or_default(),
                 published_at: info.published_at.as_deref().and_then(parse_published),
                 enabled: info.enabled,
+                bridged: info.bridged,
             })
         })
         .collect()
@@ -160,23 +176,10 @@ async fn check_updates(
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
 
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
-    let bundle_projects: HashSet<String> = tracked
-        .iter()
-        .filter_map(|row| row.package_id.clone())
-        .collect();
     let bundle_hashes: HashSet<String> = tracked.into_iter().map(|row| row.hash).collect();
+    let bundle_projects = bundle_packages(&linked, &bundle_hashes);
 
     let installed = browser_installed_any(&linked, &bundle_hashes, &bundle_projects);
-    let packages = Packages::load(
-        Game::from(&cluster),
-        &linked,
-        installed
-            .iter()
-            .map(|candidate| candidate.hash.clone())
-            .collect(),
-        ctx,
-    )
-    .await;
     let mut check = BrowserUpdateCheck {
         cluster_id,
         ..Default::default()
@@ -202,9 +205,8 @@ async fn check_updates(
 
     let results = futures_util::stream::iter(candidates.into_iter().map(|candidate| {
         let cluster = &cluster;
-        let packages = &packages;
         async move {
-            let outcome = latest_for(&candidate, cluster, packages, ctx).await;
+            let outcome = latest_for(&candidate, cluster, ctx).await;
             (candidate, outcome)
         }
     }))
@@ -296,17 +298,14 @@ fn is_upgrade(installed_published: Option<DateTime<Utc>>, latest_published: Date
 async fn latest_for(
     candidate: &Candidate,
     cluster: &ClusterRow,
-    packages: &Packages<'_>,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<(String, String)>> {
     let provider = ctx.providers.get(candidate.provider)?;
-    let bridged = packages
-        .bridged_loader_of(&candidate.hash, candidate.content_type)
-        .map(|loader| as_loader(cluster, loader));
+    let cluster = resolve_as(cluster, candidate.bridged);
     let Some(latest) = pick_version(
         provider,
         &candidate.project_id,
-        bridged.as_ref().unwrap_or(cluster),
+        &cluster,
         Some(&candidate.version_id),
         ctx,
     )
@@ -593,6 +592,7 @@ mod tests {
             published_at: None,
             added_at: None,
             seen_status: SeenStatus::Seen,
+            bridged: None,
         }
     }
 
@@ -796,5 +796,42 @@ mod tests {
 
         let found = browser_installed_any(&[info], &HashSet::new(), &HashSet::new());
         assert_eq!(found[0].published_at, None);
+    }
+
+    #[test]
+    fn a_bridged_build_of_a_bundle_project_is_the_users_own() {
+        let bundle = linked("a", Some(ProviderId::Modrinth), Some("rl"), Some("v1"));
+        let mut neoforge = linked("b", Some(ProviderId::Modrinth), Some("rl"), Some("v2"));
+        neoforge.bridged = Some(GameLoader::NeoForge);
+        let linked = [bundle, neoforge];
+        let bundle_hashes: HashSet<String> = ["a".to_string()].into_iter().collect();
+
+        let found = browser_installed_any(
+            &linked,
+            &bundle_hashes,
+            &bundle_packages(&linked, &bundle_hashes),
+        );
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].hash, "b");
+        assert_eq!(found[0].bridged, Some(GameLoader::NeoForge));
+    }
+
+    #[test]
+    fn a_native_copy_of_a_bundle_project_stays_bundle_owned() {
+        let linked = [
+            linked("a", Some(ProviderId::Modrinth), Some("rl"), Some("v1")),
+            linked("b", Some(ProviderId::Modrinth), Some("rl"), Some("v2")),
+        ];
+        let bundle_hashes: HashSet<String> = ["a".to_string()].into_iter().collect();
+
+        assert!(
+            browser_installed_any(
+                &linked,
+                &bundle_hashes,
+                &bundle_packages(&linked, &bundle_hashes)
+            )
+            .is_empty()
+        );
     }
 }

@@ -56,6 +56,7 @@ pub struct ClusterRow {
     pub tags: String,
     pub cover_path: Option<String>,
     pub takes_bundles: i64,
+    pub bridges: i64,
 }
 
 impl ClusterRow {

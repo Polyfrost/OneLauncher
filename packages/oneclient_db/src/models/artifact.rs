@@ -78,6 +78,10 @@ pub struct LinkedArtifactRow {
     pub display_version: Option<String>,
     pub published_at: Option<String>,
     pub added_at: Option<String>,
+    pub mc_loaders: Option<String>,
+    pub cluster_bridges: i64,
+    pub cluster_loader: i64,
+    pub cluster_version: String,
 }
 
 // used for resourcepacks and shaders

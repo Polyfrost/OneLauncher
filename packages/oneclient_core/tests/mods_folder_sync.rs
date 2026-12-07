@@ -737,3 +737,179 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
     );
     assert_eq!(override_ids(&state, cluster.id).await, vec!["orphan"]);
 }
+
+async fn neoforge_jar(path: &std::path::Path, mod_id: &str, extra: &str) -> Vec<u8> {
+    let toml = format!(
+        "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\n{extra}\n[[mods]]\nmodId=\"{mod_id}\"\nversion=\"1.0.0\"\n"
+    );
+    common::write_archive(
+        path,
+        vec![("META-INF/neoforge.mods.toml", toml.into_bytes())],
+    )
+    .await;
+    std::fs::read(path).unwrap()
+}
+
+enum BridgeJar {
+    Kilt,
+    Connector,
+}
+
+impl BridgeJar {
+    async fn write(&self, dir: &std::path::Path) -> (&'static str, Vec<u8>) {
+        let scratch = dir.join("bridge-scratch.jar");
+        let out = match self {
+            Self::Kilt => {
+                versioned_jar(&scratch, "kilt", "21.1.21").await;
+                ("Kilt-21.1.21.jar", std::fs::read(&scratch).unwrap())
+            }
+            Self::Connector => {
+                let inner = neoforge_jar(
+                    &scratch,
+                    "connector",
+                    "issueTrackerURL=\"https://github.com/Sinytra/Connector/issues\"",
+                )
+                .await;
+                common::write_archive(
+                    &scratch,
+                    vec![("META-INF/jarjar/org.sinytra.connector-2.0.0-mod.jar", inner)],
+                )
+                .await;
+                ("connector-2.0.0.jar", std::fs::read(&scratch).unwrap())
+            }
+        };
+        std::fs::remove_file(&scratch).unwrap();
+        out
+    }
+}
+
+async fn bridge_cluster(
+    state: &LauncherState,
+    name: &str,
+    loader: GameLoader,
+    bridge: Option<BridgeJar>,
+) -> Vec<String> {
+    use oneclient_common::domain::ProviderId;
+    use oneclient_db::dao::artifact as artifact_dao;
+
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(&global, CreateClusterOptions::new(name, "1.21.1", loader))
+        .await
+        .unwrap();
+    let game_dir = cluster.game_dir().unwrap();
+    let cluster_dir = cluster.dir().unwrap();
+    let ctx = state.services.content();
+    let import = async |file_name: &str, bytes: Vec<u8>| {
+        let source = cluster_dir.join(file_name);
+        std::fs::write(&source, bytes).unwrap();
+        let hash =
+            PackageStore::import_local_file(&source, None, ContentType::Mod, cluster.id, &ctx)
+                .await
+                .unwrap()
+                .hash;
+        std::fs::remove_file(&source).unwrap();
+        hash
+    };
+
+    if let Some(bridge) = bridge {
+        let (file_name, bytes) = bridge.write(&cluster_dir).await;
+        import(file_name, bytes).await;
+    }
+    let scratch = cluster_dir.join("rl-scratch.jar");
+    versioned_jar(&scratch, "resourcefullib", "3.0.12").await;
+    let fabric = import("rl-fabric.jar", std::fs::read(&scratch).unwrap()).await;
+    let neoforge = import(
+        "rl-neoforge.jar",
+        neoforge_jar(&scratch, "resourcefullib", "").await,
+    )
+    .await;
+    std::fs::remove_file(&scratch).unwrap();
+    for (hash, version, published, loaders) in [
+        (&fabric, "fabric", "2026-01-01T00:00:00Z", r#"["Fabric"]"#),
+        (
+            &neoforge,
+            "neoforge",
+            "2026-02-01T00:00:00Z",
+            r#"["NeoForge"]"#,
+        ),
+    ] {
+        artifact_dao::upsert_provider_release(
+            &state.services.db,
+            ProviderId::Modrinth as i64,
+            "G1hIVOrD",
+            version,
+            hash,
+            "Resourceful Lib",
+            "3.0.12",
+            Some(published),
+            r#"["1.21.1"]"#,
+            loaders,
+        )
+        .await
+        .unwrap();
+    }
+
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &game_dir,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut files: Vec<String> = std::fs::read_dir(cluster_dir.join("mods"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    dematerialize_content(&state.services, &cluster, &game_dir)
+        .await
+        .unwrap();
+    files
+}
+
+#[tokio::test]
+async fn kilt_keeps_both_builds_of_a_mod_in_the_mods_folder() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+
+    let files = bridge_cluster(&state, "Kilt", GameLoader::Fabric, Some(BridgeJar::Kilt)).await;
+
+    assert_eq!(
+        files,
+        ["Kilt-21.1.21.jar", "rl-fabric.jar", "rl-neoforge.jar"]
+    );
+}
+
+#[tokio::test]
+async fn connector_keeps_both_builds_of_a_mod_in_the_mods_folder() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+
+    let files = bridge_cluster(
+        &state,
+        "Connector",
+        GameLoader::NeoForge,
+        Some(BridgeJar::Connector),
+    )
+    .await;
+
+    assert_eq!(
+        files,
+        ["connector-2.0.0.jar", "rl-fabric.jar", "rl-neoforge.jar"]
+    );
+}
+
+#[tokio::test]
+async fn without_a_bridge_only_the_newest_build_of_a_mod_is_loaded() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+
+    let files = bridge_cluster(&state, "Plain", GameLoader::Fabric, None).await;
+
+    assert_eq!(files, ["rl-neoforge.jar"]);
+}

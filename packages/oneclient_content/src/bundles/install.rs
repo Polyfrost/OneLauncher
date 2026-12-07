@@ -17,7 +17,7 @@ use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
-use crate::packages::bridge::{Game, Packages, same_package};
+use crate::packages::bridge::PackageKey;
 use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
@@ -794,26 +794,15 @@ async fn supersede_outdated_user_copies(
     }
 
     let rows = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
-    let tracked_projects: std::collections::HashSet<String> = rows
-        .iter()
-        .filter_map(|row| row.package_id.clone())
-        .collect();
     let tracked: std::collections::HashSet<String> = rows.into_iter().map(|row| row.hash).collect();
-    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    let mine: Vec<LinkedArtifactInfo> = linked
-        .iter()
-        .filter(|info| info.enabled && !tracked.contains(&info.hash))
-        .cloned()
-        .collect();
-    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    let native = [GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla)];
-    let packages = Packages::load(
-        Game::from(&cluster),
-        &linked,
-        mine.iter().map(|info| info.hash.clone()).collect(),
-        ctx,
-    )
-    .await;
+    let (mine, theirs): (Vec<LinkedArtifactInfo>, Vec<LinkedArtifactInfo>) =
+        PackageStore::list_linked_artifacts(cluster_id, ctx)
+            .await?
+            .into_iter()
+            .partition(|info| !tracked.contains(&info.hash));
+    let tracked_packages: std::collections::HashSet<PackageKey> =
+        theirs.iter().filter_map(PackageKey::of).collect();
+    let mine: Vec<LinkedArtifactInfo> = mine.into_iter().filter(|info| info.enabled).collect();
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let suppressors =
@@ -838,10 +827,14 @@ async fn supersede_outdated_user_copies(
         else {
             continue;
         };
-        if tracked_projects.contains(project_id) {
+        let shipped_package = PackageKey::native(*provider, project_id.clone());
+        if tracked_packages.contains(&shipped_package) {
             continue;
         }
-        let Some(copy) = same_package_copy(&mine, *provider, project_id, &native, &packages) else {
+        let Some(copy) = mine
+            .iter()
+            .find(|info| PackageKey::of(info).as_ref() == Some(&shipped_package))
+        else {
             continue;
         };
         if copy.version_id.as_deref() == Some(version_id.as_str()) {
@@ -857,11 +850,6 @@ async fn supersede_outdated_user_copies(
                 continue;
             }
         };
-        if same_package_copy(&mine, *provider, project_id, &shipped.loaders, &packages)
-            .is_none_or(|matched| matched.hash != copy.hash)
-        {
-            continue;
-        }
         if !ships_newer(&shipped, copy) {
             continue;
         }
@@ -880,23 +868,6 @@ async fn supersede_outdated_user_copies(
     }
 
     Ok(())
-}
-
-fn same_package_copy<'a>(
-    mine: &'a [LinkedArtifactInfo],
-    provider: ProviderId,
-    project_id: &str,
-    loaders: &[GameLoader],
-    packages: &Packages<'_>,
-) -> Option<&'a LinkedArtifactInfo> {
-    mine.iter().find(|info| {
-        info.provider == Some(provider)
-            && info.project_id.as_deref() == Some(project_id)
-            && same_package(
-                &packages.key(project_id, &info.hash, info.content_type),
-                &packages.key_for(project_id, info.content_type, loaders),
-            )
-    })
 }
 
 fn ships_newer(shipped: &VersionDetail, copy: &LinkedArtifactInfo) -> bool {
@@ -1274,7 +1245,7 @@ async fn link_file(
 }
 
 pub(crate) struct PresentContent {
-    projects: std::collections::HashSet<String>,
+    packages: std::collections::HashSet<PackageKey>,
     hashes: std::collections::HashSet<String>,
     tracked_ids: std::collections::HashSet<String>,
 }
@@ -1287,10 +1258,10 @@ impl PresentContent {
             tracked.iter().map(|row| row.hash.as_str()).collect();
 
         Ok(Self {
-            projects: linked
+            packages: linked
                 .iter()
                 .filter(|info| info.enabled || tracked_hashes.contains(info.hash.as_str()))
-                .filter_map(|info| info.project_id.clone())
+                .filter_map(PackageKey::of)
                 .collect(),
             tracked_ids: tracked
                 .iter()
@@ -1306,7 +1277,13 @@ impl PresentContent {
 
     pub(crate) fn contains(&self, file: &BundleFile) -> bool {
         match &file.kind {
-            BundleFileKind::Managed { project_id, .. } => self.projects.contains(project_id),
+            BundleFileKind::Managed {
+                provider,
+                project_id,
+                ..
+            } => self
+                .packages
+                .contains(&PackageKey::native(*provider, project_id.clone())),
             BundleFileKind::External { file: ext, id, .. } => {
                 self.hashes.contains(&ext.sha1)
                     || id.as_ref().is_some_and(|id| self.tracked_ids.contains(id))
@@ -1547,7 +1524,7 @@ pub async fn enabled_bundle_projects(
     cluster_id: i64,
     bundles: &BundlesManager,
     ctx: &ContentCtx,
-) -> ContentResult<std::collections::HashSet<String>> {
+) -> ContentResult<std::collections::HashSet<PackageKey>> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     if !cluster.uses_bundles() {
         return Ok(std::collections::HashSet::new());
@@ -1571,7 +1548,12 @@ pub async fn enabled_bundle_projects(
         let bundle_name = &archive.manifest.name;
         let taken = takes_bundle(archive, &accepted);
         for file in &archive.manifest.files {
-            let BundleFileKind::Managed { project_id, .. } = &file.kind else {
+            let BundleFileKind::Managed {
+                provider,
+                project_id,
+                ..
+            } = &file.kind
+            else {
                 continue;
             };
             if wants_file(
@@ -1580,7 +1562,7 @@ pub async fn enabled_bundle_projects(
                     .or_else(|| find_user_suppression(&suppressors, project_id)),
                 taken,
             ) {
-                projects.insert(project_id.clone());
+                projects.insert(PackageKey::native(*provider, project_id.clone()));
             }
         }
     }
@@ -2000,7 +1982,6 @@ mod tests {
     use crate::bundles::types::BundleFileType;
     use oneclient_common::domain::ContentType;
     use oneclient_db::models::ClusterBundleOverrideRow;
-    use std::collections::HashMap;
 
     fn file(enabled: bool) -> BundleFile {
         BundleFile {
@@ -2501,82 +2482,5 @@ mod tests {
                 .unwrap();
 
         assert!(!version.primary_file().unwrap().url.is_empty());
-    }
-    fn linked(hash: &str, project_id: &str) -> LinkedArtifactInfo {
-        LinkedArtifactInfo {
-            hash: hash.into(),
-            cluster_file_name: format!("{hash}.jar"),
-            enabled: true,
-            content_type: ContentType::Mod,
-            file_name: format!("{hash}.jar"),
-            size_bytes: None,
-            project_id: Some(project_id.into()),
-            version_id: Some(format!("v-{hash}")),
-            display_name: None,
-            display_version: None,
-            provider: Some(ProviderId::Modrinth),
-            published_at: None,
-            added_at: None,
-            seen_status: oneclient_db::models::SeenStatus::Seen,
-        }
-    }
-
-    fn on_fabric(bridges: crate::packages::bridge::Bridges) -> Packages<'static> {
-        Packages::new(
-            Game::new(GameLoader::Fabric, "1.21.1"),
-            bridges,
-            HashMap::from([
-                ("rl-neoforge".to_string(), vec![GameLoader::NeoForge]),
-                ("rl-fabric".to_string(), vec![GameLoader::Fabric]),
-            ]),
-        )
-    }
-
-    #[test]
-    fn with_kilt_a_bundle_supersedes_only_the_users_copy_for_its_loader() {
-        let mine = [
-            linked("rl-neoforge", "resourcefullib"),
-            linked("rl-fabric", "resourcefullib"),
-        ];
-        let kilt = crate::packages::bridge::Bridges::default().with_mod_ids(["kilt"]);
-
-        let picked = same_package_copy(
-            &mine,
-            ProviderId::Modrinth,
-            "resourcefullib",
-            &[GameLoader::Fabric],
-            &on_fabric(kilt),
-        );
-        assert_eq!(picked.map(|info| info.hash.as_str()), Some("rl-fabric"));
-
-        let neoforge_only = [linked("rl-neoforge", "resourcefullib")];
-        assert!(
-            same_package_copy(
-                &neoforge_only,
-                ProviderId::Modrinth,
-                "resourcefullib",
-                &[GameLoader::Fabric],
-                &on_fabric(kilt),
-            )
-            .is_none(),
-            "the NeoForge copy Kilt loads is never switched off for the bundle's Fabric one"
-        );
-    }
-
-    #[test]
-    fn without_a_bridge_a_bundle_supersedes_the_first_copy_of_the_project() {
-        let mine = [
-            linked("rl-neoforge", "resourcefullib"),
-            linked("rl-fabric", "resourcefullib"),
-        ];
-
-        let picked = same_package_copy(
-            &mine,
-            ProviderId::Modrinth,
-            "resourcefullib",
-            &[GameLoader::Fabric],
-            &on_fabric(Default::default()),
-        );
-        assert_eq!(picked.map(|info| info.hash.as_str()), Some("rl-neoforge"));
     }
 }

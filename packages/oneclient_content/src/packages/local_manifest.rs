@@ -135,7 +135,7 @@ pub async fn read_jar_mod_id(jar: &Path) -> Option<JarModId> {
 }
 
 #[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
-pub async fn read_jarjar_mod_ids(jar: &Path) -> Vec<JarModId> {
+pub async fn read_jarjar_mods(jar: &Path) -> Vec<(JarModId, String)> {
     let Ok(mut cursor) = polyio::ZipEntryCursor::open(jar, |name| {
         name.starts_with("META-INF/jarjar/") && name.ends_with(".jar")
     })
@@ -156,12 +156,12 @@ pub async fn read_jarjar_mod_ids(jar: &Path) -> Vec<JarModId> {
             else {
                 continue;
             };
-            if let Some(mut id) = std::str::from_utf8(&manifest)
-                .ok()
-                .and_then(|text| parse_mod(wanted, text))
-            {
+            let Ok(text) = String::from_utf8(manifest) else {
+                continue;
+            };
+            if let Some(mut id) = parse_mod(wanted, &text) {
                 id.loaders = vec![loader];
-                found.push(id);
+                found.push((id, text));
                 break;
             }
         }

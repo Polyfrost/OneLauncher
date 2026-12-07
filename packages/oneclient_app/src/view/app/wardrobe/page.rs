@@ -1298,7 +1298,7 @@ impl Component for WardrobeBody {
                             })
                             .maybe_child(
                                 data.plus_available()
-                                    .then(|| RedeemGiftCode { account, shared }),
+                                    .then_some(RedeemGiftCode { account, shared }),
                             ),
                     )
                     .child(

@@ -1820,7 +1820,7 @@ mod tests {
 
     #[test]
     fn cape_faces_back() {
-        let picked = Selection::MojangCape(uuid::Uuid::new_v4());
+        let picked = Selection::MojangCape(uuid::Uuid::new_v4().to_string());
         assert!(faces_back(Some(&picked), None));
     }
 }

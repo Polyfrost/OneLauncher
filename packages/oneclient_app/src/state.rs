@@ -852,13 +852,13 @@ mod tests {
     fn a_taken_shared_dir_blocks_only_an_idle_cluster() {
         let mut game = GameState::default();
         assert_eq!(
-            launch_button_state(&game, 1, false, true),
+            launch_button_state(&game, 1, false, true, false),
             ("Folder in use", false)
         );
 
         game.stages.insert(1, LaunchStage::Running);
         assert_eq!(
-            launch_button_state(&game, 1, false, true),
+            launch_button_state(&game, 1, false, true, false),
             ("Running", false)
         );
     }

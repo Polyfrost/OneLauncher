@@ -481,7 +481,9 @@ impl Component for StyleCard {
                             .text_overflow(TextOverflow::Ellipsis)
                             .font_size(text_size(13.))
                             .font_weight(FontWeight::SEMI_BOLD)
-                            .color(colors::fg_primary()),
+                            // The footer shares the card with the miniature, so it draws in the
+                            // previewed theme's colors instead of the active one
+                            .color(theme.colors.text.0),
                     )
                     .maybe_child((!dense).then(|| {
                         label()
@@ -491,7 +493,7 @@ impl Component for StyleCard {
                             .line_height(1.3)
                             .text_overflow(TextOverflow::Ellipsis)
                             .font_size(text_size(11.))
-                            .color(colors::fg_secondary())
+                            .color(theme.colors.text_secondary.0)
                             .into_element()
                     })),
             )
@@ -540,13 +542,13 @@ impl Component for StyleCard {
                     .width(Size::fill())
                     .corner_radius(CornerRadius::new_all((outer_radius - CARD_RING).max(0.)))
                     .overflow(Overflow::Clip)
-                    .background(colors::card())
+                    .background(theme.colors.card.0)
                     .child(miniature(theme, pixel, dense))
                     .child(
                         rect()
                             .width(Size::fill())
                             .height(Size::px(1.))
-                            .background(colors::component_border()),
+                            .background(theme.colors.border.0),
                     )
                     .child(footer),
             );

@@ -222,16 +222,13 @@ impl JavaService {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, searched))]
+    #[tracing::instrument(skip(self))]
     pub async fn repair_damaged(
         &self,
         absolute_path: &str,
-        library: &str,
-        searched: &[PathBuf],
+        missing: &crate::install::MissingJavaFile,
     ) -> JavaResult<Option<JavaRuntime>> {
-        if crate::install::damaged_install_root(Path::new(absolute_path), library, searched)
-            .is_none()
-        {
+        if crate::install::damaged_install_root(Path::new(absolute_path), missing).is_none() {
             return Ok(None);
         }
         let Some(runtime) = self.store.get_by_path(absolute_path).await? else {
@@ -245,14 +242,14 @@ impl JavaService {
         {
             return Err(JavaError::StillDamaged {
                 path: absolute_path.to_string(),
-                library: library.to_string(),
+                file: missing.name(),
             });
         }
 
         tracing::warn!(
             path = %absolute_path,
-            library,
-            "reinstalling a Java runtime with missing library files"
+            file = %missing.name(),
+            "reinstalling a Java runtime with missing files"
         );
         let fresh = self.reinstall(&runtime).await?;
 

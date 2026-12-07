@@ -202,8 +202,11 @@ mod tests {
 
         assert!(!h.drain()[0].contains("TailPathOwner"));
         assert_eq!(
-            watch.missing_system_library(),
-            Some(("awt".to_string(), vec![PathBuf::from(bin)]))
+            watch.missing_java_file(),
+            Some(oneclient_java::MissingJavaFile::Library {
+                name: "awt".to_string(),
+                searched: vec![PathBuf::from(bin)]
+            })
         );
     }
 

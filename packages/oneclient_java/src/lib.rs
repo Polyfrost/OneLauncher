@@ -16,7 +16,7 @@ pub mod vendors;
 pub use checker::{JavaCheckInfo, check_java_runtime};
 pub use data::{JavaPackage, JavaRuntime, PackageArchive, java_executable_relative_path};
 pub use error::{JavaError, JavaResult};
-pub use install::{install_package, is_launcher_managed, same_install};
+pub use install::{MissingJavaFile, install_package, is_launcher_managed, same_install};
 pub use locate::{LocatedJava, best_for_major, locate_java};
 pub use platform::{
     HostArch, HostOs, HostTarget, legacy_gl_executable, set_gpu_preference, wrong_arch_for_game,

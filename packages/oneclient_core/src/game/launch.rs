@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_db::dao::java::{list_all, pinned_paths, retarget_profiles};
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage, Signal};
+use oneclient_java::MissingJavaFile;
 use oneclient_mc::{
     self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
     game_files_missing, get_loader_version, resolve_minecraft_version,
@@ -715,8 +716,8 @@ async fn start(
             Err(err) => Exit::Failed(err.to_string()),
         };
 
-        let missing_library = matches!(outcome, Exit::Observed { success: false, .. })
-            .then(|| crash_watch.missing_system_library())
+        let missing_file = matches!(outcome, Exit::Observed { success: false, .. })
+            .then(|| crash_watch.missing_java_file())
             .flatten();
 
         finalize_session(
@@ -737,8 +738,8 @@ async fn start(
         )
         .await;
 
-        if let Some((library, searched)) = missing_library {
-            repair_damaged_java(&state, &java_path, &library, &searched).await;
+        if let Some(missing) = missing_file {
+            repair_damaged_java(&state, &java_path, &missing).await;
         }
     });
 
@@ -748,19 +749,18 @@ async fn start(
 async fn repair_damaged_java(
     state: &Arc<LauncherState>,
     java_path: &str,
-    library: &str,
-    searched: &[PathBuf],
+    missing: &MissingJavaFile,
 ) {
     let launch_slot = state.games.try_launch_slot();
     if launch_slot.is_none() || !state.games.active_ids().is_empty() {
-        tracing::info!(path = %java_path, library, "another game is running or launching; leaving the damaged Java for the next crash");
+        tracing::info!(path = %java_path, file = %missing.name(), "another game is running or launching; leaving the damaged Java for the next crash");
         return;
     }
 
     let events = &state.services.events;
     match state
         .java
-        .repair_damaged(java_path, library, searched)
+        .repair_damaged(java_path, missing)
         .await
     {
         Ok(Some(fresh)) => {

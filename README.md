@@ -75,6 +75,11 @@ cargo run -p oneclient_app
 cargo build -p oneclient_app --release
 ```
 
+Game sandboxing uses [`modrinth-sandbox`](https://github.com/modrinth/code/tree/main/packages/modrinth-sandbox),
+which builds a small Java agent with Gradle. Building needs JDK 17+ and network access
+for that step. On Linux it also links `libseccomp` (`libseccomp-dev` on Debian/Ubuntu),
+and running a sandboxed game needs `bubblewrap`.
+
 
 ### Packaging / Releasing
 

@@ -38,6 +38,7 @@ oneclient_protocol = {path = "./packages/oneclient_protocol"}
 polyio = {path = "./packages/polyio"}
 
 # core (extra)
+modrinth-sandbox = {git = "https://github.com/modrinth/code", rev = "b3d458164d081a069ea86ab615e6383de1baf743"}
 discord-rich-presence = {version = "=1.1.0"}
 interfrost = {version = "=1.5.0"}
 

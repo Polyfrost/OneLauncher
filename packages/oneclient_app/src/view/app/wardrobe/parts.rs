@@ -1052,15 +1052,19 @@ impl Component for LookThumb {
                 .unwrap_or_else(|| default_skin(*slim));
             (bytes, *slim)
         });
-        let cape = match (&mojang_url, &plus_keys) {
-            (Some(url), _) => {
-                loaded_image(Some(url.as_str()), &mojang_query).map(|(_, bytes)| bytes)
-            }
-            (None, Some(keys)) => settled_or_loading(&plus_query).and_then(|bundle| {
-                let colors = keys.colors.clone();
-                CosmeticBundle { colors, ..bundle }.cape()
-            }),
-            (None, None) => None,
+        let (cape, cape_glow) = match (&mojang_url, &plus_keys) {
+            (Some(url), _) => (
+                loaded_image(Some(url.as_str()), &mojang_query).map(|(_, bytes)| bytes),
+                None,
+            ),
+            (None, Some(keys)) => settled_or_loading(&plus_query)
+                .map(|bundle| {
+                    let colors = keys.colors.clone();
+                    let bundle = CosmeticBundle { colors, ..bundle };
+                    (bundle.cape(), bundle.glow)
+                })
+                .unwrap_or_default(),
+            (None, None) => (None, None),
         };
         let cosmetics = COSMETIC_SLOTS
             .iter()
@@ -1084,6 +1088,7 @@ impl Component for LookThumb {
         PlayerModel::new(self.uuid.clone())
             .skin(skin)
             .cape(cape)
+            .cape_glow(cape_glow)
             .cosmetics(cosmetics)
             .emote(emote)
             .particle_color(self.particle_color)

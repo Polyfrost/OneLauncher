@@ -489,21 +489,91 @@ pub async fn cape_texture(url: &str) -> Result<Bytes, PlusError> {
         return Ok(bytes);
     }
 
-    let entry = polyio::read_zip_bytes_entry(bytes.to_vec(), |name| {
+    let entries = polyio::read_zip_bytes_entries(bytes.to_vec(), |name| {
         let file = name.rsplit('/').next().unwrap_or(name);
-        let texture = !name.contains("__MACOSX")
+        !name.contains("__MACOSX")
             && !file.starts_with("._")
             && file.to_ascii_lowercase().ends_with(".png")
-            && !file.to_ascii_lowercase().ends_with(".idx.png");
-        let preferred = name.starts_with("textures/") || name.contains("/textures/");
-        texture.then_some(u8::from(!preferred))
+            && !file.to_ascii_lowercase().ends_with(".idx.png")
     })
     .await
     .map_err(|err| PlusError::Asset(err.to_string()))?;
+    let mut names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    let texture = names
+        .iter()
+        .copied()
+        .filter(|name| cape_glow_stem(name).is_none())
+        .min_by_key(|name| !(name.starts_with("textures/") || name.contains("/textures/")))
+        .ok_or_else(|| PlusError::Asset("the cape has no texture".into()))?;
+    let data = |wanted: &str| {
+        entries
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, data)| data.as_slice())
+    };
+    let base = data(texture).unwrap_or_default();
+    let glow = cape_glow(&names, texture).and_then(data);
+    Ok(glow
+        .and_then(|glow| with_glow(base, glow))
+        .unwrap_or_else(|| Bytes::copy_from_slice(base)))
+}
 
-    entry
-        .map(|(_, data)| Bytes::from(data))
-        .ok_or_else(|| PlusError::Asset("the cape has no texture".into()))
+const CAPE_GLOW_SUFFIXES: [&str; 4] = ["_glow.png", ".glow.png", "_emissive.png", ".emissive.png"];
+
+pub fn cape_glow_stem(path: &str) -> Option<String> {
+    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    CAPE_GLOW_SUFFIXES
+        .iter()
+        .find_map(|suffix| file.strip_suffix(suffix).map(str::to_string))
+}
+
+pub fn cape_glow<'a>(names: &[&'a str], texture: &str) -> Option<&'a str> {
+    let stem = |path: &str| {
+        let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+        match file.rsplit_once('.') {
+            Some((stem, _)) => stem.to_string(),
+            None => file,
+        }
+    };
+    let mut sorted = names.to_vec();
+    sorted.sort_unstable();
+    let glows: Vec<(&str, String)> = sorted
+        .iter()
+        .filter_map(|name| Some((*name, cape_glow_stem(name)?)))
+        .collect();
+    let stems: Vec<String> = sorted.iter().map(|name| stem(name)).collect();
+    let texture = stem(texture);
+    glows
+        .iter()
+        .find(|(_, glow)| *glow == texture)
+        .or_else(|| glows.iter().find(|(_, glow)| !stems.contains(glow)))
+        .map(|(name, _)| *name)
+}
+
+fn with_glow(base: &[u8], glow: &[u8]) -> Option<Bytes> {
+    let mut base = image::load_from_memory(base).ok()?.to_rgba8();
+    let glow = image::load_from_memory(glow).ok()?.to_rgba8();
+    if base.dimensions() != glow.dimensions() {
+        return None;
+    }
+    for (pixel, add) in base.pixels_mut().zip(glow.pixels()) {
+        let [r, g, b, a] = pixel.0.map(f32::from);
+        let [gr, gg, gb, ga] = add.0.map(f32::from);
+        let alpha = (a + ga).min(255.);
+        if alpha == 0. {
+            continue;
+        }
+        let channel = |base: f32, glow: f32| {
+            ((base * a + glow * ga).min(255. * 255.) / alpha)
+                .round()
+                .min(255.) as u8
+        };
+        pixel.0 = [channel(r, gr), channel(g, gg), channel(b, gb), alpha as u8];
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    base.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(Bytes::from(png.into_inner()))
 }
 
 pub async fn bundle_files(url: &str) -> Result<Vec<(String, Bytes)>, PlusError> {
@@ -1211,5 +1281,54 @@ mod tests {
             Some(hash)
         );
         assert_eq!(texture_hash("https://example.com/not-a-hash"), None);
+    }
+
+    #[test]
+    fn picks_the_glow_named_after_the_cape() {
+        let names = ["cape.png", "cape_glow.png", "zzz_glow.png"];
+        assert_eq!(cape_glow(&names, "cape.png"), Some("cape_glow.png"));
+        let named = [
+            "cape_red.png",
+            "cape_red_glow.png",
+            "cape_blue.png",
+            "cape_blue.emissive.png",
+        ];
+        assert_eq!(
+            cape_glow(&named, "cape_blue.png"),
+            Some("cape_blue.emissive.png")
+        );
+        assert_eq!(
+            cape_glow(&["art.png", "art_glow.png", "cape.png"], "cape.png"),
+            None
+        );
+        assert_eq!(cape_glow(&["cape.png"], "cape.png"), None);
+    }
+
+    #[test]
+    fn swatches_add_the_glow() {
+        let png = |pixel: [u8; 4]| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(2, 1, image::Rgba(pixel))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            png.into_inner()
+        };
+        let read = |bytes: &[u8]| {
+            image::load_from_memory(bytes)
+                .unwrap()
+                .to_rgba8()
+                .get_pixel(0, 0)
+                .0
+        };
+        let glow = png([200, 100, 50, 255]);
+        assert_eq!(
+            read(&with_glow(&png([0, 0, 0, 0]), &glow).unwrap()),
+            [200, 100, 50, 255]
+        );
+        assert_eq!(
+            read(&with_glow(&png([100, 200, 0, 255]), &glow).unwrap()),
+            [255, 255, 50, 255]
+        );
+        assert!(with_glow(&png([0; 4]), &png([0; 4])[..]).is_some());
     }
 }

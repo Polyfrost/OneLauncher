@@ -522,6 +522,11 @@ async fn start(
     }
 
     jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
+    #[cfg(target_os = "linux")]
+    jvm_args.extend(wayland_only_jvm_args(
+        std::env::var_os("DISPLAY"),
+        std::env::var_os("WAYLAND_DISPLAY"),
+    ));
 
     let crash_dir = cluster.dir()?.join("crash-reports");
     polyio::create_dir_all(&crash_dir).await.ok();
@@ -1105,6 +1110,22 @@ pub async fn repair_cluster(state: &Arc<LauncherState>, cluster_id: i64) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn wayland_only_jvm_args(
+    display: Option<std::ffi::OsString>,
+    wayland_display: Option<std::ffi::OsString>,
+) -> Vec<String> {
+    let has_x11 = display.is_some_and(|d| !d.is_empty());
+    let has_wayland = wayland_display.is_some_and(|d| !d.is_empty());
+    if has_x11 || !has_wayland {
+        return Vec::new();
+    }
+    vec![
+        "-DMC_DEBUG_ENABLED=true".to_owned(),
+        "-DMC_DEBUG_PREFER_WAYLAND=true".to_owned(),
+    ]
+}
+
 fn base_command(profile: &GameSettingsProfile, java_path: &str) -> (Command, Option<String>) {
     let wrapper = profile
         .hook_wrapper
@@ -1418,5 +1439,26 @@ mod jvm_arg_tests {
         assert_eq!(jvm_args_with(None, Some("-Da=1")), "-Da=1");
         assert_eq!(jvm_args_with(Some("-Xss2m"), None), "-Xss2m");
         assert_eq!(jvm_args_with(None, None), "");
+    }
+}
+
+#[cfg(test)]
+mod wayland_tests {
+    use super::wayland_only_jvm_args;
+
+    #[test]
+    fn prefers_wayland_only_when_there_is_no_x_server() {
+        let wayland = Some("wayland-1".into());
+        assert_eq!(
+            wayland_only_jvm_args(None, wayland.clone()),
+            ["-DMC_DEBUG_ENABLED=true", "-DMC_DEBUG_PREFER_WAYLAND=true"]
+        );
+        assert_eq!(
+            wayland_only_jvm_args(Some("".into()), wayland.clone()).len(),
+            2
+        );
+        assert!(wayland_only_jvm_args(Some(":0".into()), wayland).is_empty());
+        assert!(wayland_only_jvm_args(Some(":0".into()), None).is_empty());
+        assert!(wayland_only_jvm_args(None, None).is_empty());
     }
 }

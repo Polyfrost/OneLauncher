@@ -323,7 +323,7 @@ async fn start(
         Some(runtime) if !oneclient_java::wrong_arch_for_game(&runtime.os_arch, native_ok) => {
             state
                 .java
-                .replace_below_floor(runtime, native_ok, search_for_java, Some(&progress))
+                .replace_below_floor(runtime, Some(&progress))
                 .await
         }
         pinned => {
@@ -424,7 +424,11 @@ async fn start(
     .await
     {
         Ok(()) => {}
-        Err(err @ crate::LauncherError::GameError(GameError::ModCopyFailed(_))) => {
+        Err(
+            err @ crate::LauncherError::GameError(
+                GameError::ModCopyFailed(_) | GameError::ModLinkFailed(_),
+            ),
+        ) => {
             return Err(err);
         }
         Err(err) => {

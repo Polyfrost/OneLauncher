@@ -40,7 +40,12 @@ use crate::view::app::launch_syncing;
 use crate::view::app::settings::{
     section_header, settings_row, settings_row_danger, settings_row_disabled,
 };
+<<<<<<< HEAD
 use oneclient_core::clusters::{DirTarget, rank_migration_sources, rank_migration_targets};
+=======
+use crate::state::MigrationDirection;
+use oneclient_core::clusters::{ClusterKind, DirTarget, rank_migration_sources, rank_migration_targets};
+>>>>>>> 71142611 (Hide Edit on default OneClient clusters)
 
 use super::cluster_not_found;
 use super::imported_modpacks::ImportedModpacksSection;
@@ -109,6 +114,7 @@ impl Component for ClusterSettings {
                     mc_version: cluster.mc_version.clone(),
                     mc_loader: cluster.mc_loader,
                     kind: cluster.kind,
+                    user_created: cluster.user_created,
                     modpack: cluster.linked_modpack_hash.is_some(),
                 },
             }
@@ -558,16 +564,21 @@ impl Component for InstanceRow {
         let mutation = use_cluster_mutation();
         let duplicating = mutation_is_running(&mutation);
 
-        let buttons = rect()
-            .horizontal()
-            .spacing(8.)
-            .child(
+        // Default OneClient clusters stay branded, so they don't offer editing; every
+        // other instance does
+        let editable = self.facts.user_created || self.facts.kind != ClusterKind::OneClient;
+
+        let mut buttons = rect().horizontal().spacing(8.);
+        if editable {
+            buttons = buttons.child(
                 Button::new()
                     .small()
                     .secondary()
                     .on_press(move |_| editing.set(true))
                     .text(t("oneclient.common.edit")),
-            )
+            );
+        }
+        let buttons = buttons
             .child(
                 Button::new()
                     .small()

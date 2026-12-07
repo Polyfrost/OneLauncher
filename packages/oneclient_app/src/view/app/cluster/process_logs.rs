@@ -166,6 +166,22 @@ impl LiveLogFilter {
     }
 }
 
+
+fn not_running() -> Element {
+    rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .center()
+        .child(
+            label()
+                .text(t("oneclient.cluster.process_logs.not_running"))
+                .font_size(text_size(14.))
+                .color(colors::fg_secondary()),
+        )
+        .into_element()
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,18 +222,4 @@ mod tests {
             &filter.update(&next, "", LevelFilter::All).0
         ));
     }
-}
-
-fn not_running() -> Element {
-    rect()
-        .width(Size::fill())
-        .height(Size::fill())
-        .center()
-        .child(
-            label()
-                .text(t("oneclient.cluster.process_logs.not_running"))
-                .font_size(text_size(14.))
-                .color(colors::fg_secondary()),
-        )
-        .into_element()
 }

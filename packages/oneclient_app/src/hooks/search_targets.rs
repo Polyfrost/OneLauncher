@@ -141,7 +141,7 @@ mod tests {
 
     fn popup_view(with_search: bool) -> Element {
         OverlayPopup::new()
-            .maybe_child(with_search.then(|| SearchField(POPUP)))
+            .maybe_child(with_search.then_some(SearchField(POPUP)))
             .into_element()
     }
 

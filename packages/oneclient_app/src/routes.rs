@@ -1,3 +1,9 @@
+// The Routable derive expands to code the compiler sees as unreachable, and
+// its nested layouts each need their own #[end_layout], which trips
+// duplicated_attributes. Lint attributes on the enum do not reach the derive
+// output, so this is allowed for the whole module.
+#![allow(unreachable_code, clippy::duplicated_attributes)]
+
 use freya::prelude::*;
 use freya::router::*;
 
@@ -31,10 +37,6 @@ use crate::view::{
     },
 };
 
-// dioxus-router expands to a match the compiler sees as unreachable, and the
-// nested layouts each need their own #[end_layout], which trips
-// duplicated_attributes.
-#[allow(unreachable_code, clippy::duplicated_attributes)]
 #[derive(Routable, Debug, Clone, PartialEq)]
 #[rustfmt::skip]
 pub enum Route {

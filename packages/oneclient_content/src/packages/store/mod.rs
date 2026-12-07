@@ -589,7 +589,7 @@ impl PackageStore {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
         let row = store_local_file(path, hash, content_type, &cluster, ctx).await?;
 
-        describe_imports(&[(row.clone(), content_type)], ctx).await;
+        describe_imports(&[(row.clone(), content_type)], &cluster, ctx).await;
         Ok(row)
     }
 
@@ -629,16 +629,20 @@ impl PackageStore {
             }
         }
 
-        describe_imports(&stored, ctx).await;
+        describe_imports(&stored, &cluster, ctx).await;
         if polyio::try_exists(&temp_root).await.unwrap_or(false) {
             let _ = polyio::remove_dir_all(&temp_root).await;
         }
         Ok(report)
     }
 
-    #[tracing::instrument(level = "debug", skip(artifacts, ctx), fields(files = artifacts.len()))]
-    pub async fn describe_artifacts(artifacts: &[(ArtifactRow, ContentType)], ctx: &ContentCtx) {
-        describe_imports(artifacts, ctx).await;
+    #[tracing::instrument(level = "debug", skip(artifacts, cluster, ctx), fields(files = artifacts.len()))]
+    pub async fn describe_artifacts(
+        artifacts: &[(ArtifactRow, ContentType)],
+        cluster: &ClusterRow,
+        ctx: &ContentCtx,
+    ) {
+        describe_imports(artifacts, cluster, ctx).await;
     }
 
     #[tracing::instrument(level = "debug", skip(ctx, progress))]
@@ -883,7 +887,7 @@ async fn cache_hashed_file(
 ///
 /// Never fails an unidentified mod is still a perfectly good import
 #[tracing::instrument(level = "debug", skip(imports, ctx), fields(files = imports.len()))]
-async fn describe_imports(imports: &[(ArtifactRow, ContentType)], ctx: &ContentCtx) {
+async fn describe_imports(imports: &[(ArtifactRow, ContentType)], cluster: &ClusterRow, ctx: &ContentCtx) {
     let mut unknown = Vec::new();
     for (row, content_type) in imports {
         if !already_described(row, ctx).await {
@@ -910,11 +914,21 @@ async fn describe_imports(imports: &[(ArtifactRow, ContentType)], ctx: &ContentC
 
     for (row, content_type) in unknown {
         if let Some((provider, version)) = found.get(&row.hash) {
-            match record_release(*provider, version, &row.hash, ctx).await {
-                Ok(()) => continue,
-                Err(err) => {
-                    tracing::debug!("could not record a release for {}: {err}", row.file_name);
+            // A hash can identify a project whose matched build has nothing to do
+            // with the cluster the file was dropped into; that jar is a local file
+            // and must not end up under the provider as an installable release
+            if version_matches_cluster(version, content_type, cluster) {
+                match record_release(*provider, version, &row.hash, ctx).await {
+                    Ok(()) => continue,
+                    Err(err) => {
+                        tracing::debug!("could not record a release for {}: {err}", row.file_name);
+                    }
                 }
+            } else {
+                tracing::debug!(
+                    file = row.file_name,
+                    "matched release does not fit the cluster, keeping the file local"
+                );
             }
         }
 
@@ -922,6 +936,30 @@ async fn describe_imports(imports: &[(ArtifactRow, ContentType)], ctx: &ContentC
             tracing::debug!("could not read {} for metadata: {err}", row.file_name);
         }
     }
+}
+
+/// Whether the identified build fits the cluster it was imported into, the same
+/// loader and game version checks a download has to pass
+fn version_matches_cluster(
+    version: &VersionDetail,
+    content_type: ContentType,
+    cluster: &ClusterRow,
+) -> bool {
+    if content_type == ContentType::Mod {
+        let cluster_loader =
+            GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
+
+        if !version.loaders.is_empty()
+            && !version
+                .loaders
+                .iter()
+                .any(|l| cluster_loader.compatible_with(*l))
+        {
+            return false;
+        }
+    }
+
+    crate::packages::dependencies::supports_game_version(&version.game_versions, &cluster.mc_version)
 }
 
 /// The same file may already have arrived through the browser or an earlier

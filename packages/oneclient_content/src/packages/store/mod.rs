@@ -188,25 +188,13 @@ impl PackageStore {
         )
         .await?;
 
-        let keep_type = if others.is_empty() {
-            None
-        } else {
-            artifact_dao::get_artifact_by_hash(&ctx.db, keep_hash)
-                .await?
-                .and_then(|artifact| ContentType::from_repr(artifact.content_type as u8))
-        };
-        let other_loader = match keep_type {
-            Some(content_type) => {
-                let hashes: Vec<String> = others.iter().map(|link| link.hash.clone()).collect();
-                let cluster = Self::get_cluster(cluster_id, ctx).await?;
-                super::bridge::other_side_copies(&cluster, content_type, keep_hash, &hashes, ctx)
-                    .await?
-            }
-            None => Default::default(),
-        };
+        let other_hashes: Vec<String> = others.iter().map(|link| link.hash.clone()).collect();
+        let other_packages =
+            super::bridge::other_packages(cluster_id, project_id, keep_hash, &other_hashes, ctx)
+                .await?;
 
         for link in others {
-            if other_loader.contains(&link.hash) {
+            if other_packages.contains(&link.hash) {
                 tracing::debug!(
                     hash = %link.hash,
                     "leaving the project's build for another loader in place"

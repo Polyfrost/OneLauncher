@@ -7,7 +7,7 @@ use oneclient_events::VersionRange;
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::bridge::{Bridges, as_loader, bridged_loader, recorded_bridged_loader};
+use crate::packages::bridge::{Game, Packages, as_loader, same_package};
 use crate::packages::local_manifest::read_jar_mod_id;
 use crate::packages::provider::PackageProvider;
 use crate::packages::store::{PackageStore, artifact_absolute_path};
@@ -58,23 +58,20 @@ pub async fn resolve_required(
     let provider = ctx.providers.get(provider_id)?;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    let bridges = Bridges::from_linked(&linked);
-    let root_bridged = bridged_loader(ContentType::Mod, &root.loaders, &cluster, bridges);
-
-    // Seeded with installed projects and the root against refetches and self-referencing graphs
-    let mut seen = installed_project_ids(
-        provider_id,
-        linked,
-        &cluster,
-        bridges,
-        root_bridged.is_some(),
+    let packages = Packages::load(
+        Game::from(&cluster),
+        &linked,
+        linked.iter().map(|info| info.hash.clone()).collect(),
         ctx,
     )
     .await;
-    let cluster = match root_bridged {
+    let resolve_on = match packages.bridged_loader(ContentType::Mod, &root.loaders) {
         Some(loader) => as_loader(&cluster, loader),
-        None => cluster,
+        None => cluster.clone(),
     };
+
+    // Seeded with installed projects and the root against refetches and self-referencing graphs
+    let mut seen = installed_project_ids(provider_id, &linked, &packages, &root.loaders);
     seen.insert(root.project_id.clone());
 
     // Read only once something fails to resolve, it opens every jar in the cluster
@@ -94,11 +91,17 @@ pub async fn resolve_required(
             continue;
         }
 
-        let resolved = match resolve_one(provider, &dep, &cluster, ctx).await {
+        let resolved = match resolve_one(provider, &dep, &resolve_on, ctx).await {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
-                if !installed_under_mod_id(provider, &dep, cluster_id, &mut installed_mod_ids, ctx)
-                    .await
+                if !installed_under_mod_id(
+                    provider,
+                    &dep,
+                    (&linked, &packages, &root.loaders),
+                    &mut installed_mod_ids,
+                    ctx,
+                )
+                .await
                 {
                     tracing::warn!(?dep, "no compatible version for dependency");
                     resolution.unresolved.push(dependency_label(&dep));
@@ -106,8 +109,14 @@ pub async fn resolve_required(
                 continue;
             }
             Err(err) => {
-                if !installed_under_mod_id(provider, &dep, cluster_id, &mut installed_mod_ids, ctx)
-                    .await
+                if !installed_under_mod_id(
+                    provider,
+                    &dep,
+                    (&linked, &packages, &root.loaders),
+                    &mut installed_mod_ids,
+                    ctx,
+                )
+                .await
                 {
                     tracing::warn!(?dep, %err, "failed to resolve dependency");
                     resolution.unresolved.push(dependency_label(&dep));
@@ -536,31 +545,24 @@ fn fits_cluster(version: &VersionSummary, cluster: &ClusterRow, loader: GameLoad
     version.loaders.is_empty() || version.loaders.iter().any(|l| loader.compatible_with(*l))
 }
 
-async fn installed_project_ids(
+fn installed_project_ids(
     provider_id: ProviderId,
-    linked: Vec<LinkedArtifactInfo>,
-    cluster: &ClusterRow,
-    bridges: Bridges,
-    root_bridged: bool,
-    ctx: &ContentCtx,
+    linked: &[LinkedArtifactInfo],
+    packages: &Packages<'_>,
+    root_loaders: &[GameLoader],
 ) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for linked in linked
-        .into_iter()
+    linked
+        .iter()
         .filter(|linked| linked.provider == Some(provider_id))
-    {
-        let Some(project_id) = linked.project_id else {
-            continue;
-        };
-        let bridged =
-            recorded_bridged_loader(&linked.hash, linked.content_type, cluster, bridges, ctx)
-                .await
-                .is_some();
-        if bridged == root_bridged {
-            ids.insert(project_id);
-        }
-    }
-    ids
+        .filter_map(|linked| {
+            let project_id = linked.project_id.as_deref()?;
+            same_package(
+                &packages.key(project_id, &linked.hash, linked.content_type),
+                &packages.key_for(project_id, ContentType::Mod, root_loaders),
+            )
+            .then(|| project_id.to_owned())
+        })
+        .collect()
 }
 
 /// Bundles can ship a library from outside the provider, like Fabric Language Kotlin on 1.8.9
@@ -570,7 +572,7 @@ async fn installed_project_ids(
 async fn installed_under_mod_id(
     provider: &dyn PackageProvider,
     dep: &VersionDependency,
-    cluster_id: i64,
+    side: (&[LinkedArtifactInfo], &Packages<'_>, &[GameLoader]),
     installed: &mut Option<HashSet<String>>,
     ctx: &ContentCtx,
 ) -> bool {
@@ -582,25 +584,33 @@ async fn installed_under_mod_id(
     };
 
     if installed.is_none() {
-        *installed = Some(installed_mod_ids(cluster_id, ctx).await);
+        *installed = Some(installed_mod_ids(side, ctx).await);
     }
     installed
         .as_ref()
         .is_some_and(|ids| ids.contains(&project.slug))
 }
 
-async fn installed_mod_ids(cluster_id: i64, ctx: &ContentCtx) -> HashSet<String> {
-    let Ok(linked) = PackageStore::list_linked_artifacts(cluster_id, ctx).await else {
-        return HashSet::new();
-    };
-
+async fn installed_mod_ids(
+    (linked, packages, root_loaders): (&[LinkedArtifactInfo], &Packages<'_>, &[GameLoader]),
+    ctx: &ContentCtx,
+) -> HashSet<String> {
     let mut ids = HashSet::new();
     for artifact in linked
         .iter()
         .filter(|a| a.enabled && a.content_type == ContentType::Mod)
     {
-        if let Some(id) = artifact_mod_id(&artifact.hash, ctx).await {
-            ids.insert(id);
+        let Some(jar) = artifact_path(&artifact.hash, ctx).await else {
+            continue;
+        };
+        let Some(id) = read_jar_mod_id(&jar).await else {
+            continue;
+        };
+        if same_package(
+            &packages.key_for(&id.id, ContentType::Mod, &id.loaders),
+            &packages.key_for(&id.id, ContentType::Mod, root_loaders),
+        ) {
+            ids.insert(id.id);
         }
     }
     ids

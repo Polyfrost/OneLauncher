@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod bad_modpacks;
 pub mod bad_mods;
+pub mod bridge;
 pub mod dependencies;
 pub mod dependents;
 pub mod error;
@@ -13,7 +14,6 @@ pub mod store;
 pub mod types;
 pub mod updates;
 
-mod bridge;
 mod file_identity;
 pub mod markdown;
 

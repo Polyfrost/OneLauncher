@@ -17,6 +17,7 @@ use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
+use crate::packages::bridge::{Game, Packages, same_package};
 use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
@@ -798,11 +799,21 @@ async fn supersede_outdated_user_copies(
         .filter_map(|row| row.package_id.clone())
         .collect();
     let tracked: std::collections::HashSet<String> = rows.into_iter().map(|row| row.hash).collect();
-    let mine: Vec<LinkedArtifactInfo> = PackageStore::list_linked_artifacts(cluster_id, ctx)
-        .await?
-        .into_iter()
+    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+    let mine: Vec<LinkedArtifactInfo> = linked
+        .iter()
         .filter(|info| info.enabled && !tracked.contains(&info.hash))
+        .cloned()
         .collect();
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let native = [GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla)];
+    let packages = Packages::load(
+        Game::from(&cluster),
+        &linked,
+        mine.iter().map(|info| info.hash.clone()).collect(),
+        ctx,
+    )
+    .await;
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let suppressors =
@@ -830,9 +841,7 @@ async fn supersede_outdated_user_copies(
         if tracked_projects.contains(project_id) {
             continue;
         }
-        let Some(copy) = mine.iter().find(|info| {
-            info.provider == Some(*provider) && info.project_id.as_deref() == Some(project_id)
-        }) else {
+        let Some(copy) = same_package_copy(&mine, *provider, project_id, &native, &packages) else {
             continue;
         };
         if copy.version_id.as_deref() == Some(version_id.as_str()) {
@@ -848,6 +857,11 @@ async fn supersede_outdated_user_copies(
                 continue;
             }
         };
+        if same_package_copy(&mine, *provider, project_id, &shipped.loaders, &packages)
+            .is_none_or(|matched| matched.hash != copy.hash)
+        {
+            continue;
+        }
         if !ships_newer(&shipped, copy) {
             continue;
         }
@@ -866,6 +880,23 @@ async fn supersede_outdated_user_copies(
     }
 
     Ok(())
+}
+
+fn same_package_copy<'a>(
+    mine: &'a [LinkedArtifactInfo],
+    provider: ProviderId,
+    project_id: &str,
+    loaders: &[GameLoader],
+    packages: &Packages<'_>,
+) -> Option<&'a LinkedArtifactInfo> {
+    mine.iter().find(|info| {
+        info.provider == Some(provider)
+            && info.project_id.as_deref() == Some(project_id)
+            && same_package(
+                &packages.key(project_id, &info.hash, info.content_type),
+                &packages.key_for(project_id, info.content_type, loaders),
+            )
+    })
 }
 
 fn ships_newer(shipped: &VersionDetail, copy: &LinkedArtifactInfo) -> bool {
@@ -1969,6 +2000,7 @@ mod tests {
     use crate::bundles::types::BundleFileType;
     use oneclient_common::domain::ContentType;
     use oneclient_db::models::ClusterBundleOverrideRow;
+    use std::collections::HashMap;
 
     fn file(enabled: bool) -> BundleFile {
         BundleFile {
@@ -2469,5 +2501,82 @@ mod tests {
                 .unwrap();
 
         assert!(!version.primary_file().unwrap().url.is_empty());
+    }
+    fn linked(hash: &str, project_id: &str) -> LinkedArtifactInfo {
+        LinkedArtifactInfo {
+            hash: hash.into(),
+            cluster_file_name: format!("{hash}.jar"),
+            enabled: true,
+            content_type: ContentType::Mod,
+            file_name: format!("{hash}.jar"),
+            size_bytes: None,
+            project_id: Some(project_id.into()),
+            version_id: Some(format!("v-{hash}")),
+            display_name: None,
+            display_version: None,
+            provider: Some(ProviderId::Modrinth),
+            published_at: None,
+            added_at: None,
+            seen_status: oneclient_db::models::SeenStatus::Seen,
+        }
+    }
+
+    fn on_fabric(bridges: crate::packages::bridge::Bridges) -> Packages<'static> {
+        Packages::new(
+            Game::new(GameLoader::Fabric, "1.21.1"),
+            bridges,
+            HashMap::from([
+                ("rl-neoforge".to_string(), vec![GameLoader::NeoForge]),
+                ("rl-fabric".to_string(), vec![GameLoader::Fabric]),
+            ]),
+        )
+    }
+
+    #[test]
+    fn with_kilt_a_bundle_supersedes_only_the_users_copy_for_its_loader() {
+        let mine = [
+            linked("rl-neoforge", "resourcefullib"),
+            linked("rl-fabric", "resourcefullib"),
+        ];
+        let kilt = crate::packages::bridge::Bridges::default().with_mod_ids(["kilt"]);
+
+        let picked = same_package_copy(
+            &mine,
+            ProviderId::Modrinth,
+            "resourcefullib",
+            &[GameLoader::Fabric],
+            &on_fabric(kilt),
+        );
+        assert_eq!(picked.map(|info| info.hash.as_str()), Some("rl-fabric"));
+
+        let neoforge_only = [linked("rl-neoforge", "resourcefullib")];
+        assert!(
+            same_package_copy(
+                &neoforge_only,
+                ProviderId::Modrinth,
+                "resourcefullib",
+                &[GameLoader::Fabric],
+                &on_fabric(kilt),
+            )
+            .is_none(),
+            "the NeoForge copy Kilt loads is never switched off for the bundle's Fabric one"
+        );
+    }
+
+    #[test]
+    fn without_a_bridge_a_bundle_supersedes_the_first_copy_of_the_project() {
+        let mine = [
+            linked("rl-neoforge", "resourcefullib"),
+            linked("rl-fabric", "resourcefullib"),
+        ];
+
+        let picked = same_package_copy(
+            &mine,
+            ProviderId::Modrinth,
+            "resourcefullib",
+            &[GameLoader::Fabric],
+            &on_fabric(Default::default()),
+        );
+        assert_eq!(picked.map(|info| info.hash.as_str()), Some("rl-neoforge"));
     }
 }

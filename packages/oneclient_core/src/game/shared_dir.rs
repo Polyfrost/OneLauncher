@@ -17,6 +17,9 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_content::bundles::{BundlesManager, hidden_bundle_hashes};
 use oneclient_content::packages::PackageStore;
+use oneclient_content::packages::bridge::{
+    Game, LazyBridges, PackageKey, may_need_bridge, recorded_loaders, same_package,
+};
 use oneclient_content::packages::fabric_version;
 use oneclient_content::packages::local_manifest::JarModId;
 use oneclient_content::packages::store::manifest::{
@@ -1914,10 +1917,10 @@ async fn desired_linked(
             .await?
             .into_iter()
             .partition(|link| link.enabled);
-    let live_projects: HashSet<String> = linked
+    let live_mods: Vec<oneclient_content::packages::LinkedArtifactInfo> = linked
         .iter()
         .filter(|link| link.content_type == ContentType::Mod)
-        .filter_map(|link| link.project_id.clone())
+        .cloned()
         .collect();
     let mut desired = Vec::with_capacity(linked.len());
 
@@ -1961,7 +1964,8 @@ async fn desired_linked(
     if let Some(mods_dir) = parked_in
         && wanted.contains(&ContentType::Mod)
     {
-        let parked = parked_mods(services, mods_dir, disabled, live_projects, &desired).await?;
+        let parked =
+            parked_mods(services, cluster, mods_dir, disabled, &live_mods, &desired).await?;
         desired.extend(parked);
     }
     Ok(desired)
@@ -1969,33 +1973,58 @@ async fn desired_linked(
 
 async fn parked_mods(
     services: &LauncherServices,
+    cluster: &Cluster,
     mods_dir: &Path,
     disabled: Vec<oneclient_content::packages::LinkedArtifactInfo>,
-    mut projects: HashSet<String>,
+    live_mods: &[oneclient_content::packages::LinkedArtifactInfo],
     live: &[Desired],
 ) -> LauncherResult<Vec<Desired>> {
+    let content = services.content();
+    let mut bridges =
+        LazyBridges::new(live_mods, Game::new(cluster.mc_loader, &cluster.mc_version));
     let live = live
         .iter()
         .filter(|item| item.content_type == ContentType::Mod);
     let mut names: HashSet<String> = live.clone().map(|item| item.file_name.clone()).collect();
-    let mut ids: HashSet<String> =
+    let mut ids: Vec<JarModId> =
         futures_util::future::join_all(live.map(|item| cached_mod_id(&item.hash, &item.src)))
             .await
             .into_iter()
             .flatten()
-            .map(|id| id.id)
             .collect();
+    let mut projects: Vec<(String, String)> = live_mods
+        .iter()
+        .filter_map(|link| Some((link.project_id.clone()?, link.hash.clone())))
+        .collect();
     let mut parked = Vec::new();
 
     for link in disabled {
-        if link.content_type != ContentType::Mod
-            || names.contains(&link.cluster_file_name)
-            || link
-                .project_id
-                .as_ref()
-                .is_some_and(|project| projects.contains(project))
-        {
+        if link.content_type != ContentType::Mod || names.contains(&link.cluster_file_name) {
             continue;
+        }
+        if let Some(project) = &link.project_id
+            && projects.iter().any(|(live, _)| live == project)
+        {
+            let loaders = recorded_loaders(&link.hash, &content).await;
+            let key = bridges
+                .key(project, ContentType::Mod, &loaders, &content)
+                .await;
+            let mut taken = false;
+            let rivals: Vec<String> = projects
+                .iter()
+                .filter(|(live, _)| live == project)
+                .map(|(_, hash)| hash.clone())
+                .collect();
+            for hash in rivals {
+                let loaders = recorded_loaders(&hash, &content).await;
+                let other = bridges
+                    .key(project, ContentType::Mod, &loaders, &content)
+                    .await;
+                taken |= same_package(&key, &other);
+            }
+            if taken {
+                continue;
+            }
         }
         let Some(artifact) = artifact_dao::get_artifact_by_hash(&services.db, &link.hash).await?
         else {
@@ -2010,13 +2039,32 @@ async fn parked_mods(
         {
             continue;
         }
-        let id = cached_mod_id(&link.hash, &src).await.map(|id| id.id);
-        if id.as_ref().is_some_and(|id| ids.contains(id)) {
-            continue;
+        let id = cached_mod_id(&link.hash, &src).await;
+        if let Some(id) = &id {
+            let key = bridges
+                .key(&id.id, ContentType::Mod, &id.loaders, &content)
+                .await;
+            let mut taken = false;
+            let rivals: Vec<JarModId> = ids
+                .iter()
+                .filter(|other| other.id == id.id)
+                .cloned()
+                .collect();
+            for other in rivals {
+                let other = bridges
+                    .key(&other.id, ContentType::Mod, &other.loaders, &content)
+                    .await;
+                taken |= same_package(&key, &other);
+            }
+            if taken {
+                continue;
+            }
         }
 
         names.insert(link.cluster_file_name.clone());
-        projects.extend(link.project_id);
+        if let Some(project) = link.project_id {
+            projects.push((project, link.hash.clone()));
+        }
         ids.extend(id);
         parked.push(Desired {
             content_type: ContentType::Mod,
@@ -2246,12 +2294,44 @@ async fn shadowed_bundle_hashes(
                 hash: hash.clone(),
                 bundled: bundle_pass,
                 mod_id: cached_mod_id(hash, jar).await,
+                key: None,
             }))
             .await,
         );
 
         if !bundle_pass && copies.iter().all(|copy| copy.mod_id.is_none()) {
             return DuplicateMods::default();
+        }
+    }
+
+    let cluster = cluster_dao::get_by_id(&services.db, cluster_id)
+        .await
+        .ok()
+        .flatten();
+    let game = cluster
+        .as_ref()
+        .map_or(Game::new(GameLoader::Vanilla, ""), Game::from);
+    let candidate = copies.iter().any(|copy| {
+        copy.mod_id
+            .as_ref()
+            .is_some_and(|id| may_need_bridge(ContentType::Mod, &id.loaders, game))
+    });
+    let content = services.content();
+    let linked = if candidate {
+        PackageStore::list_linked_artifacts(cluster_id, &content)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut bridges = LazyBridges::new(&linked, game);
+    for copy in &mut copies {
+        if let Some(id) = &copy.mod_id {
+            copy.key = Some(
+                bridges
+                    .key(&id.id, ContentType::Mod, &id.loaders, &content)
+                    .await,
+            );
         }
     }
 
@@ -2287,6 +2367,7 @@ struct ModCopy {
     hash: String,
     bundled: bool,
     mod_id: Option<JarModId>,
+    key: Option<PackageKey>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2301,14 +2382,18 @@ fn shadowed_bundle_copies(mods: &[ModCopy], loader_picks_newer: bool) -> Duplica
     let mut duplicates = DuplicateMods::default();
 
     for copy in mods.iter().filter(|copy| copy.bundled) {
-        let Some(bundle) = &copy.mod_id else {
+        let (Some(bundle), Some(bundle_key)) = (&copy.mod_id, &copy.key) else {
             continue;
         };
         let users: Vec<(&str, &JarModId)> = mods
             .iter()
             .filter(|copy| !copy.bundled)
+            .filter(|copy| {
+                copy.key
+                    .as_ref()
+                    .is_some_and(|key| same_package(key, bundle_key))
+            })
             .filter_map(|copy| Some((copy.hash.as_str(), copy.mod_id.as_ref()?)))
-            .filter(|(_, user)| user.id == bundle.id)
             .collect();
         if users.is_empty() {
             continue;
@@ -3800,6 +3885,7 @@ mod tests {
     }
 
     use super::*;
+    use oneclient_content::packages::bridge::Bridges;
 
     fn link(file_name: &str, enabled: bool) -> oneclient_content::packages::LinkedArtifactInfo {
         oneclient_content::packages::LinkedArtifactInfo {
@@ -4445,15 +4531,95 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_bundle_mod_the_user_added_their_own_copy_of_is_skipped() {
-        let versioned = |hash: &str, bundled: bool, id: &str, version: Option<&str>| ModCopy {
+    fn mod_copy(
+        hash: &str,
+        bundled: bool,
+        id: &str,
+        version: Option<&str>,
+        loader: GameLoader,
+        bridges: Bridges,
+    ) -> ModCopy {
+        let game = Game::new(GameLoader::Fabric, "1.21.1");
+        ModCopy {
             hash: hash.into(),
             bundled,
             mod_id: Some(JarModId {
                 id: id.into(),
                 version: version.map(Into::into),
+                loaders: vec![loader],
             }),
+            key: Some(PackageKey::new(
+                id,
+                ContentType::Mod,
+                &[loader],
+                game,
+                bridges,
+            )),
+        }
+    }
+
+    #[test]
+    fn with_kilt_a_users_neoforge_copy_does_not_shadow_the_bundles_fabric_one() {
+        let kilt = Bridges::default().with_mod_ids(["kilt"]);
+        let copies = [
+            mod_copy(
+                "bundle-rl",
+                true,
+                "resourcefullib",
+                None,
+                GameLoader::Fabric,
+                kilt,
+            ),
+            mod_copy(
+                "user-rl-neo",
+                false,
+                "resourcefullib",
+                None,
+                GameLoader::NeoForge,
+                kilt,
+            ),
+        ];
+        assert_eq!(
+            shadowed_bundle_copies(&copies, true),
+            DuplicateMods::default()
+        );
+
+        let none = Bridges::default();
+        let copies = [
+            mod_copy(
+                "bundle-rl",
+                true,
+                "resourcefullib",
+                None,
+                GameLoader::Fabric,
+                none,
+            ),
+            mod_copy(
+                "user-rl-neo",
+                false,
+                "resourcefullib",
+                None,
+                GameLoader::NeoForge,
+                none,
+            ),
+        ];
+        assert_eq!(
+            shadowed_bundle_copies(&copies, true).shadowed,
+            HashSet::from(["bundle-rl".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_bundle_mod_the_user_added_their_own_copy_of_is_skipped() {
+        let versioned = |hash: &str, bundled: bool, id: &str, version: Option<&str>| {
+            mod_copy(
+                hash,
+                bundled,
+                id,
+                version,
+                GameLoader::Fabric,
+                Bridges::default(),
+            )
         };
         let copy = |hash: &str, bundled: bool, mod_id: Option<&str>| match mod_id {
             Some(id) => versioned(hash, bundled, id, None),
@@ -4461,6 +4627,7 @@ mod tests {
                 hash: hash.into(),
                 bundled,
                 mod_id: None,
+                key: None,
             },
         };
 

@@ -19,7 +19,7 @@ use oneclient_events::GroupedProgressChild;
 
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::bridge::{Bridges, as_loader, recorded_bridged_loader};
+use crate::packages::bridge::{Game, Packages, as_loader};
 use crate::packages::dependencies::{pick_version, resolve_required, resolves_dependencies};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
@@ -167,7 +167,16 @@ async fn check_updates(
     let bundle_hashes: HashSet<String> = tracked.into_iter().map(|row| row.hash).collect();
 
     let installed = browser_installed_any(&linked, &bundle_hashes, &bundle_projects);
-    let bridges = Bridges::from_linked(&linked);
+    let packages = Packages::load(
+        Game::from(&cluster),
+        &linked,
+        installed
+            .iter()
+            .map(|candidate| candidate.hash.clone())
+            .collect(),
+        ctx,
+    )
+    .await;
     let mut check = BrowserUpdateCheck {
         cluster_id,
         ..Default::default()
@@ -193,8 +202,9 @@ async fn check_updates(
 
     let results = futures_util::stream::iter(candidates.into_iter().map(|candidate| {
         let cluster = &cluster;
+        let packages = &packages;
         async move {
-            let outcome = latest_for(&candidate, cluster, bridges, ctx).await;
+            let outcome = latest_for(&candidate, cluster, packages, ctx).await;
             (candidate, outcome)
         }
     }))
@@ -286,19 +296,13 @@ fn is_upgrade(installed_published: Option<DateTime<Utc>>, latest_published: Date
 async fn latest_for(
     candidate: &Candidate,
     cluster: &ClusterRow,
-    bridges: Bridges,
+    packages: &Packages<'_>,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<(String, String)>> {
     let provider = ctx.providers.get(candidate.provider)?;
-    let bridged = recorded_bridged_loader(
-        &candidate.hash,
-        candidate.content_type,
-        cluster,
-        bridges,
-        ctx,
-    )
-    .await
-    .map(|loader| as_loader(cluster, loader));
+    let bridged = packages
+        .bridged_loader_of(&candidate.hash, candidate.content_type)
+        .map(|loader| as_loader(cluster, loader));
     let Some(latest) = pick_version(
         provider,
         &candidate.project_id,

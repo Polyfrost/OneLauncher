@@ -120,17 +120,16 @@ fn clusters_pinned_to_java(
     clusters: &[Cluster],
     absolute_path: &str,
 ) -> Vec<String> {
-    profiles
+    clusters
         .iter()
-        .filter(|profile| profile.java_path.as_deref() == Some(absolute_path))
-        .map(|profile| {
-            clusters
-                .iter()
-                .find(|cluster| {
-                    cluster.setting_profile_name.as_deref() == Some(profile.name.as_str())
+        .filter(|cluster| {
+            cluster.setting_profile_name.as_deref().is_some_and(|name| {
+                profiles.iter().any(|profile| {
+                    profile.name == name && profile.java_path.as_deref() == Some(absolute_path)
                 })
-                .map_or_else(|| profile.name.clone(), |cluster| cluster.name.clone())
+            })
         })
+        .map(|cluster| cluster.name.clone())
         .collect()
 }
 
@@ -3394,12 +3393,28 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_no_cluster_claims_falls_back_to_its_own_name() {
-        let profiles = vec![profile("orphaned", Some(JDK_25))];
+    fn the_profile_of_a_deleted_cluster_does_not_hold_the_runtime() {
+        let profiles = vec![
+            profile("1.8.9 Forge", Some(JDK_25)),
+            profile("26.2 Fabric", None),
+        ];
+        let clusters = vec![cluster(1, "26.2 Fabric", Some("26.2 Fabric"))];
+
+        assert!(clusters_pinned_to_java(&profiles, &clusters, JDK_25).is_empty());
+        assert!(clusters_pinned_to_java(&profiles, &[], JDK_25).is_empty());
+    }
+
+    #[test]
+    fn every_cluster_sharing_a_pinned_profile_is_named() {
+        let profiles = vec![profile("shared", Some(JDK_25))];
+        let clusters = vec![
+            cluster(1, "Alpha", Some("shared")),
+            cluster(2, "Beta", Some("shared")),
+        ];
 
         assert_eq!(
-            clusters_pinned_to_java(&profiles, &[], JDK_25),
-            vec!["orphaned".to_string()],
+            clusters_pinned_to_java(&profiles, &clusters, JDK_25),
+            vec!["Alpha".to_string(), "Beta".to_string()],
         );
     }
 }

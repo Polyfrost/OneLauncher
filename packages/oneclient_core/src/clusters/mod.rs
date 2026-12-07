@@ -12,7 +12,9 @@ mod share;
 mod unlink_legacy;
 
 pub use java_override::apply_bundle_java_override;
-pub use last_account::{last_account, set_last_account};
+pub use last_account::{
+    account_prompt_skipped, last_account, set_account_prompt_skipped, set_last_account,
+};
 pub use loader_update::{
     apply_loader_update, auto_update_loader, available_loader_update, loader_update_policy,
     set_loader_update_policy,

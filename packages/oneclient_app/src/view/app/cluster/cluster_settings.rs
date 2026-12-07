@@ -11,6 +11,7 @@ use oneclient_core::settings::{GameSettingsProfile, PackageUpdateMode, ProfileUp
 use oneclient_core::sync::SyncStatus;
 use oneclient_java::JavaRuntime;
 
+use crate::account_prompt::{load_account_prompt_skipped, save_account_prompt_skipped};
 use crate::components::{
     Button, ContextMenu, Dropdown, FileChoice, Icon, IconType, OverlayPopup, ScrollArea,
     SwitchSide, TextInput, kebab_button, memory_field, pill_switch, settings_file_picker, toggle,
@@ -252,6 +253,7 @@ impl Component for ClusterSettings {
                         }
                         .into_element(),
                     )
+                    .child(AccountPromptRow { cluster_id }.into_element())
                     .append_children(sync_row)
                     .child(section_header(t(
                         "oneclient.cluster.settings.section.sharing",
@@ -879,6 +881,47 @@ impl Component for SharedPacksRow {
             IconType::PaintPour,
             t("oneclient.cluster.settings.shared_packs.title"),
             t("oneclient.cluster.settings.shared_packs.description"),
+            toggle_controlled(enabled, on_toggle),
+        )
+    }
+}
+
+#[derive(PartialEq)]
+struct AccountPromptRow {
+    cluster_id: i64,
+}
+
+impl Component for AccountPromptRow {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let game = use_game_snapshot();
+        let launching = game.is_launch_pending(cluster_id) || game.is_active(cluster_id);
+        let mut asking = use_state(|| true);
+        let mut saving = use_state(|| false);
+        use_side_effect_with_deps(&launching, move |_| {
+            spawn(async move {
+                asking.set(!load_account_prompt_skipped(cluster_id).await);
+            });
+        });
+
+        let enabled = *asking.read();
+        let on_toggle: EventHandler<()> = (move |()| {
+            if *saving.peek() {
+                return;
+            }
+            saving.set(true);
+            asking.set(!enabled);
+            spawn(async move {
+                save_account_prompt_skipped(cluster_id, enabled).await;
+                saving.set(false);
+            });
+        })
+        .into();
+
+        settings_row(
+            IconType::Users01,
+            t("oneclient.cluster.settings.account_prompt.title"),
+            t("oneclient.cluster.settings.account_prompt.description"),
             toggle_controlled(enabled, on_toggle),
         )
     }

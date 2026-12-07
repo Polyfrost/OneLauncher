@@ -2992,6 +2992,7 @@ fn hashes_linked_here(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn import_from_dir(
     services: &LauncherServices,
     cluster: &Cluster,

@@ -1155,6 +1155,10 @@ fn base_command(profile: &GameSettingsProfile, java_path: &str) -> (Command, Opt
         .map(str::trim)
         .filter(|hook| !hook.is_empty());
     #[cfg(target_os = "linux")]
+    let mangohud = mangohud_wrapper(profile, wrapper);
+    #[cfg(target_os = "linux")]
+    let wrapper = mangohud.as_deref().or(wrapper);
+    #[cfg(target_os = "linux")]
     let gamemode = gamemode_wrapper(profile, wrapper);
     #[cfg(target_os = "linux")]
     let wrapper = gamemode.as_deref().or(wrapper);
@@ -1179,18 +1183,61 @@ fn gamemode_wrapper(profile: &GameSettingsProfile, wrapper: Option<&str>) -> Opt
         .os_extra
         .as_ref()
         .is_none_or(|extra| extra.enable_gamemode != Some(false));
-    if !enabled || wrapper.is_some_and(|w| w.split_whitespace().any(|p| p.ends_with("gamemoderun")))
-    {
-        return None;
+    wrap_with("gamemoderun", enabled, wrapper)
+}
+
+#[cfg(target_os = "linux")]
+fn mangohud_wrapper(profile: &GameSettingsProfile, wrapper: Option<&str>) -> Option<String> {
+    let enabled = profile
+        .os_extra
+        .as_ref()
+        .is_some_and(|extra| extra.enable_mangohud == Some(true));
+    wrap_with("mangohud", enabled, wrapper)
+}
+
+/// Puts `tool` in front of the wrapper when it is turned on and installed
+#[cfg(target_os = "linux")]
+fn wrap_with(tool: &str, enabled: bool, wrapper: Option<&str>) -> Option<String> {
+    let already = wrapper.is_some_and(|w| w.split_whitespace().any(|p| p.ends_with(tool)));
+    (enabled && !already && on_path(tool)).then(|| prefix_wrapper(tool, wrapper))
+}
+
+#[cfg(target_os = "linux")]
+fn on_path(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
+}
+
+#[cfg(target_os = "linux")]
+fn prefix_wrapper(tool: &str, wrapper: Option<&str>) -> String {
+    match wrapper {
+        Some(wrapper) => format!("{tool} {wrapper}"),
+        None => tool.to_string(),
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .any(|dir| dir.join("gamemoderun").is_file())
-        .then_some(())?;
-    Some(match wrapper {
-        Some(wrapper) => format!("gamemoderun {wrapper}"),
-        None => "gamemoderun".to_string(),
-    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod wrapper_tests {
+    use super::{prefix_wrapper, wrap_with};
+
+    #[test]
+    fn tools_go_in_front_of_the_user_wrapper() {
+        assert_eq!(prefix_wrapper("mangohud", None), "mangohud");
+        assert_eq!(
+            prefix_wrapper("gamemoderun", Some("mangohud gamescope")),
+            "gamemoderun mangohud gamescope"
+        );
+    }
+
+    #[test]
+    fn a_tool_that_is_off_or_already_there_is_not_added() {
+        assert_eq!(wrap_with("mangohud", false, None), None);
+        assert_eq!(wrap_with("mangohud", true, Some("/usr/bin/mangohud")), None);
+        assert_eq!(
+            wrap_with("gamemoderun", true, Some("gamemoderun gamescope")),
+            None
+        );
+    }
 }
 
 fn is_secret_key(key: &str) -> bool {

@@ -313,6 +313,15 @@ pub fn cleanup_injected_world(injected: &InjectedWorld) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Removes the marker-guarded disposable benchmark save folder under `<game_dir>/saves/` if it exists.
+pub fn force_remove_injected_world_dir(game_dir: &Path) -> std::io::Result<()> {
+    let dest = game_dir.join("saves").join(BENCHMARK_WORLD_FOLDER);
+    if dest.exists() && dest.join(BENCHMARK_TEMP_MARKER).is_file() {
+        fs::remove_dir_all(&dest)?;
+    }
+    Ok(())
+}
+
 pub fn prepare_legacy_autojoin(
     game_dir: &Path,
     mods_dir: &Path,
@@ -627,6 +636,13 @@ fn lookup_builtin_world_version(mc_version: &str) -> WorldVersionSpec {
 }
 
 fn find_reusable_save(saves_dir: &Path, spec: &WorldVersionSpec) -> Option<PathBuf> {
+    // Modern Minecraft tracks mod/worldgen registries inside saves; cloning any existing save
+    // risks triggering "Missing content detected!" in Pass 2 (Vanilla) or Pass 3 (Safe Mode).
+    // Always synthesize a clean pure-vanilla flat world on modern versions.
+    if spec.data_version.is_some() {
+        return None;
+    }
+
     let mut candidates: Vec<PathBuf> = fs::read_dir(saves_dir)
         .ok()?
         .flatten()
@@ -642,19 +658,8 @@ fn find_reusable_save(saves_dir: &Path, spec: &WorldVersionSpec) -> Option<PathB
 
     for candidate in candidates {
         let level_dat = candidate.join("level.dat");
-        match spec.data_version {
-            // For < 1.9 instances, avoid cloning a modern (DataVersion-tagged) world which would fail to load.
-            None => {
-                if read_level_dat_data_version(&level_dat).is_none() {
-                    return Some(candidate);
-                }
-            }
-            // For modern instances, ONLY clone an existing save if its DataVersion matches the target version.
-            Some(target_dv) => {
-                if read_level_dat_data_version(&level_dat) == Some(target_dv) {
-                    return Some(candidate);
-                }
-            }
+        if read_level_dat_data_version(&level_dat).is_none() {
+            return Some(candidate);
         }
     }
 

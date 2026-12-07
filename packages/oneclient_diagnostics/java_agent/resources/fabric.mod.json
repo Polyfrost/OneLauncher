@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "oneclient_diag_bench",
+  "version": "1.0.0",
+  "name": "OneClient Diagnostics Auto-Benchmark",
+  "description": "Temporary launcher-injected diagnostic mod that bypasses world confirmation screens, records FPS/MSPT/heap metrics, and closes cleanly after 30s.",
+  "environment": "client",
+  "entrypoints": {
+    "preLaunch": [
+      "oneclient.diag.BenchModInit"
+    ]
+  },
+  "mixins": [
+    "oneclient_diag.mixins.json"
+  ],
+  "depends": {}
+}

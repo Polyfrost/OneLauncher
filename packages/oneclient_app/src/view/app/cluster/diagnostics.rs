@@ -608,7 +608,7 @@ fn render_idle_view(
                                 .height(34.)
                                 .segment(
                                     Segment::new(BenchmarkMode::Standard)
-                                        .label("Standard (2-Pass)"),
+                                        .label("Standard (3-Pass)"),
                                 )
                                 .segment(
                                     Segment::new(BenchmarkMode::AdvancedDiagnostics)
@@ -619,7 +619,7 @@ fn render_idle_view(
                             label()
                                 .text(match *mode.read() {
                                     BenchmarkMode::Standard => {
-                                        "Pass 1: Current profile -> Pass 2: Safe Mode (Sodium/Polydium & Core Performance only)."
+                                        "Pass 1: Current profile -> Pass 2: Vanilla (no external mods) -> Pass 3: Safe Mode (Core Performance + deps)."
                                     }
                                     BenchmarkMode::AdvancedDiagnostics => {
                                         "5-pass category isolation: Current -> No External/Online -> No HUD -> No QOL -> No Utility."
@@ -972,13 +972,17 @@ fn pass_row(entry: &PassProgressEntry) -> Element {
         GraphicsBackend::Vulkan => "Vulkan",
     };
 
+    let fps_part = entry
+        .avg_fps
+        .map_or_else(String::new, |fps| format!(" · {fps:.1} FPS"));
+
     let detail = match (entry.duration_secs, &entry.spark_url) {
         (Some(secs), Some(url)) => format!(
-            "{backend_text} · {} active / {} off · {secs}s · {url}",
+            "{backend_text} · {} active / {} off{fps_part} · {secs}s · {url}",
             entry.enabled_mod_count, entry.disabled_mod_count
         ),
         (Some(secs), None) => format!(
-            "{backend_text} · {} active / {} off · {secs}s",
+            "{backend_text} · {} active / {} off{fps_part} · {secs}s",
             entry.enabled_mod_count, entry.disabled_mod_count
         ),
         _ => format!(

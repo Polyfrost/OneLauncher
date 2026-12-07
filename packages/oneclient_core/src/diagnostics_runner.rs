@@ -14,13 +14,14 @@ use oneclient_diagnostics::{
     ApiComparisonScope, AutoLoadRoute, AutoLoadStrategy, BENCHMARK_WORLD_FOLDER, BenchmarkMode,
     BenchmarkPass, BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig, BenchmarkSequencer,
     DiagnosticPayload, EnvironmentAudit, GraphicsApiPlan, GraphicsApiTestToggle, HardwareProfile,
-    InjectedWorld, LauncherSource, ModEntry, PayloadFormat, PublishOutcome, SparkTelemetrySummary,
+    LauncherSource, ModEntry, PayloadFormat, PublishOutcome, SparkTelemetrySummary,
     VulkanToggleMechanism, WorldInjectionSource, apply_fabric_dependency_overrides,
-    build_benchmark_plan, classify_mod, cleanup_injected_world, cleanup_legacy_autojoin,
-    copy_to_clipboard, discover_mods_in_dir, inject_benchmark_world_with_versions_dir,
-    inspect_mod_jar, is_benchmark_pinned_mod, prepare_legacy_autojoin, refresh_environment_audit,
-    resolve_auto_load_route, resolve_graphics_api_plan, run_environment_audit,
-    scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
+    build_benchmark_plan, classify_mod, cleanup_benchmark_agent, cleanup_legacy_autojoin,
+    copy_to_clipboard, discover_mods_in_dir, force_remove_injected_world_dir,
+    inject_benchmark_world_with_versions_dir, inspect_mod_jar, is_benchmark_pinned_mod,
+    prepare_legacy_autojoin, prepare_pass_benchmark_agent, read_pass_telemetry,
+    refresh_environment_audit, resolve_auto_load_route, resolve_graphics_api_plan,
+    run_environment_audit, scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
 };
 use oneclient_events::Signal;
 use tokio::sync::watch;
@@ -104,6 +105,7 @@ pub struct PassProgressEntry {
     pub disabled_mod_count: usize,
     pub state: PassExecutionState,
     pub spark_url: Option<String>,
+    pub avg_fps: Option<f32>,
     pub duration_secs: Option<u64>,
     pub note: Option<String>,
 }
@@ -396,258 +398,296 @@ pub async fn run_cluster_diagnostics(
             disabled_mod_count: pass.disabled_mods.len(),
             state: PassExecutionState::Pending,
             spark_url: None,
+            avg_fps: None,
             duration_secs: None,
             note: None,
         })
         .collect();
-    progress.phase = DiagnosticsPhase::PreparingWorld;
-    progress.progress_pct = 18.0;
-    progress.status_message = format!("Injecting benchmark world ({})...", route.summary);
+    progress.progress_pct = 20.0;
+    progress.status_message = format!("Benchmark plan ready ({} passes)...", plan.passes.len());
     let _ = progress_tx.send(progress.clone());
 
-    // 3. Inject version-matched benchmark world into `<game_dir>/saves/oneclient_perf_benchmark`
-    let game_dir_world = game_dir.clone();
-    let template_opt = options.benchmark_world_template.clone();
-    let mc_ver_world = cluster.mc_version.clone();
+    // 3. Sequential Multi-Pass Execution Loop (with fresh world & temporary benchmark mod per pass)
     let versions_dir = paths::versions_dir().ok();
-    let mut cancelled = false;
-    let injected_world = match spawn_blocking_cancellable(&mut cancel_rx, move || {
-        inject_benchmark_world_with_versions_dir(
-            &game_dir_world,
-            template_opt.as_deref(),
-            &mc_ver_world,
-            versions_dir.as_deref(),
-        )
-    })
-    .await
-    {
-        Ok(Ok(Ok(world))) => {
-            progress.world_source = Some(world.source.clone());
-            progress.progress_pct = 24.0;
-            let _ = progress_tx.send(progress.clone());
-            Some(world)
-        }
-        Ok(Ok(Err(err))) => {
-            tracing::warn!(cluster_id, error = %err, "failed to inject benchmark world; continuing anyway");
-            None
-        }
-        Ok(Err(err)) => {
-            tracing::warn!(cluster_id, error = %err, "world injection task panicked");
-            None
-        }
-        Err(()) => {
-            cancelled = true;
-            None
-        }
-    };
-
-    // 4. Sequential Multi-Pass Execution Loop
     let mut sequencer = BenchmarkSequencer::new(plan.clone());
+    let mut cancelled = false;
     let mut fatal_error: Option<String> = None;
 
     let total_passes = plan.passes.len().max(1);
-    let pass_span = 62.0 / total_passes as f32;
+    let pass_span = 66.0 / total_passes as f32;
 
-    if !cancelled {
-        for idx in 0..plan.passes.len() {
-            if is_cancelled(&cancel_rx) {
+    for idx in 0..plan.passes.len() {
+        if is_cancelled(&cancel_rx) {
+            cancelled = true;
+            break;
+        }
+
+        let pass = plan.passes[idx].clone();
+        progress.current_pass_index = pass.index;
+        progress.phase = DiagnosticsPhase::PreparingWorld;
+        progress.progress_pct = 20.0 + (idx as f32) * pass_span;
+        progress.status_message = format!(
+            "Injecting fresh clean benchmark world for {} ({}/{})...",
+            pass.label,
+            pass.index,
+            plan.passes.len(),
+        );
+        if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+            entry.state = PassExecutionState::Preparing;
+        }
+        let _ = progress_tx.send(progress.clone());
+
+        // Delete any world state from previous pass and re-inject a fresh vanilla world
+        let game_dir_world = game_dir.clone();
+        let template_opt = options.benchmark_world_template.clone();
+        let mc_ver_world = cluster.mc_version.clone();
+        let versions_dir_pass = versions_dir.clone();
+        match spawn_blocking_cancellable(&mut cancel_rx, move || {
+            let _ = force_remove_injected_world_dir(&game_dir_world);
+            inject_benchmark_world_with_versions_dir(
+                &game_dir_world,
+                template_opt.as_deref(),
+                &mc_ver_world,
+                versions_dir_pass.as_deref(),
+            )
+        })
+        .await
+        {
+            Ok(Ok(Ok(world))) => {
+                progress.world_source = Some(world.source.clone());
+            }
+            Ok(Ok(Err(err))) => {
+                tracing::warn!(cluster_id, pass = %pass.id, error = %err, "failed to inject fresh benchmark world; continuing anyway");
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(cluster_id, pass = %pass.id, error = %err, "world injection task panicked");
+            }
+            Err(()) => {
                 cancelled = true;
                 break;
             }
+        }
 
-            let pass = plan.passes[idx].clone();
-            progress.current_pass_index = pass.index;
-            progress.phase = DiagnosticsPhase::PreparingPass;
-            progress.progress_pct = 24.0 + (idx as f32) * pass_span;
-            progress.status_message = format!(
-                "Preparing {} ({}/{}) — syncing {} active / {} disabled mods...",
-                pass.label,
-                pass.index,
-                plan.passes.len(),
-                pass.enabled_mods.len(),
-                pass.disabled_mods.len()
-            );
+        if is_cancelled(&cancel_rx) {
+            cancelled = true;
+            break;
+        }
+
+        progress.phase = DiagnosticsPhase::PreparingPass;
+        progress.status_message = format!(
+            "Preparing {} ({}/{}) — syncing {} active / {} disabled mods...",
+            pass.label,
+            pass.index,
+            plan.passes.len(),
+            pass.enabled_mods.len(),
+            pass.disabled_mods.len()
+        );
+        let _ = progress_tx.send(progress.clone());
+
+        if let Err(err) = apply_pass_mod_state(&state, cluster_id, &restore_state, &pass).await {
+            fatal_error = Some(format!("Failed to swap mods for {}: {err:#}", pass.label));
             if let Some(entry) = progress.pass_statuses.get_mut(idx) {
-                entry.state = PassExecutionState::Preparing;
+                entry.state = PassExecutionState::Failed;
+                entry.note = fatal_error.clone();
             }
-            let _ = progress_tx.send(progress.clone());
+            break;
+        }
 
-            if let Err(err) = apply_pass_mod_state(&state, cluster_id, &restore_state, &pass).await
-            {
-                fatal_error = Some(format!("Failed to swap mods for {}: {err:#}", pass.label));
+        if is_cancelled(&cancel_rx) {
+            cancelled = true;
+            if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+                entry.state = PassExecutionState::Skipped;
+                entry.note = Some("Cancelled by user".to_string());
+            }
+            break;
+        }
+
+        if plan.api_plan.mechanism == VulkanToggleMechanism::NativeOptionsTxt
+            && let Err(err) = write_graphics_backend(&game_dir, pass.graphics_backend).await
+        {
+            tracing::debug!(
+                cluster_id,
+                backend = %pass.graphics_backend,
+                error = %err,
+                "could not update preferredGraphicsBackend before pass"
+            );
+        }
+
+        let legacy_hook = {
+            let gd = game_dir.clone();
+            let md = mods_dir.clone();
+            let rt = route.clone();
+            let pid = pass.id.clone();
+            let dur = plan.sample_duration_secs;
+            tokio::task::spawn_blocking(move || prepare_legacy_autojoin(&gd, &md, &rt, &pid, dur))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        };
+
+        let agent_prep = {
+            let gd = game_dir.clone();
+            let loader = cluster.mc_loader;
+            let pid = pass.id.clone();
+            let warmup = plan.warmup_secs;
+            let dur = plan.sample_duration_secs;
+            tokio::task::spawn_blocking(move || {
+                prepare_pass_benchmark_agent(&gd, loader, &pid, warmup, dur)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+        };
+
+        let (route_jvm_arg, extra_game_args) = launch_args_for_route(&route);
+        let merged_jvm_arg = merge_jvm_args(
+            route_jvm_arg.as_deref(),
+            agent_prep.as_ref().map(|a| a.jvm_args.as_str()),
+        );
+
+        progress.phase = DiagnosticsPhase::LaunchingPass;
+        progress.status_message = format!(
+            "Launching {} ({}/{}) with {}...",
+            pass.label,
+            pass.index,
+            plan.passes.len(),
+            pass.graphics_backend
+        );
+        if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+            entry.state = PassExecutionState::Running;
+        }
+        let _ = progress_tx.send(progress.clone());
+
+        let pass_start = Instant::now();
+        let launch_outcome = tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut cancel_rx) => None,
+            res = launch_cluster_with_extra_args(
+                &state,
+                cluster_id,
+                &account,
+                true,
+                merged_jvm_arg.as_deref(),
+                &extra_game_args,
+                None,
+                true,
+            ) => Some(res),
+        };
+
+        match launch_outcome {
+            None => {
+                if let Some(ref hook) = legacy_hook {
+                    cleanup_legacy_autojoin(hook);
+                }
+                kill_cluster_game(&state, cluster_id).await;
+                cancelled = true;
+                if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+                    entry.state = PassExecutionState::Skipped;
+                    entry.note = Some("Cancelled by user".to_string());
+                }
+                break;
+            }
+            Some(Err(err)) => {
+                if let Some(ref hook) = legacy_hook {
+                    cleanup_legacy_autojoin(hook);
+                }
+                fatal_error = Some(format!("Launch failed on {}: {err:#}", pass.label));
                 if let Some(entry) = progress.pass_statuses.get_mut(idx) {
                     entry.state = PassExecutionState::Failed;
                     entry.note = fatal_error.clone();
                 }
                 break;
             }
-
-            if is_cancelled(&cancel_rx) {
-                cancelled = true;
-                if let Some(entry) = progress.pass_statuses.get_mut(idx) {
-                    entry.state = PassExecutionState::Skipped;
-                    entry.note = Some("Cancelled by user".to_string());
-                }
-                break;
-            }
-
-            if plan.api_plan.mechanism == VulkanToggleMechanism::NativeOptionsTxt
-                && let Err(err) = write_graphics_backend(&game_dir, pass.graphics_backend).await
-            {
-                tracing::debug!(
-                    cluster_id,
-                    backend = %pass.graphics_backend,
-                    error = %err,
-                    "could not update preferredGraphicsBackend before pass"
-                );
-            }
-
-            let legacy_hook = {
-                let gd = game_dir.clone();
-                let md = mods_dir.clone();
-                let rt = route.clone();
-                let pid = pass.id.clone();
-                let dur = plan.sample_duration_secs;
-                tokio::task::spawn_blocking(move || {
-                    prepare_legacy_autojoin(&gd, &md, &rt, &pid, dur)
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-            };
-
-            let (extra_jvm_arg, extra_game_args) = launch_args_for_route(&route);
-
-            progress.phase = DiagnosticsPhase::LaunchingPass;
-            progress.status_message = format!(
-                "Launching {} ({}/{}) with {}...",
-                pass.label,
-                pass.index,
-                plan.passes.len(),
-                pass.graphics_backend
-            );
-            if let Some(entry) = progress.pass_statuses.get_mut(idx) {
-                entry.state = PassExecutionState::Running;
-            }
-            let _ = progress_tx.send(progress.clone());
-
-            let pass_start = Instant::now();
-            let launch_outcome = tokio::select! {
-                biased;
-                () = wait_for_cancel(&mut cancel_rx) => None,
-                res = launch_cluster_with_extra_args(
-                    &state,
-                    cluster_id,
-                    &account,
-                    true,
-                    extra_jvm_arg.as_deref(),
-                    &extra_game_args,
-                    None,
-                    true,
-                ) => Some(res),
-            };
-
-            match launch_outcome {
-                None => {
-                    if let Some(ref hook) = legacy_hook {
-                        cleanup_legacy_autojoin(hook);
-                    }
-                    kill_cluster_game(&state, cluster_id).await;
-                    cancelled = true;
-                    if let Some(entry) = progress.pass_statuses.get_mut(idx) {
-                        entry.state = PassExecutionState::Skipped;
-                        entry.note = Some("Cancelled by user".to_string());
-                    }
-                    break;
-                }
-                Some(Err(err)) => {
-                    if let Some(ref hook) = legacy_hook {
-                        cleanup_legacy_autojoin(hook);
-                    }
-                    fatal_error = Some(format!("Launch failed on {}: {err:#}", pass.label));
-                    if let Some(entry) = progress.pass_statuses.get_mut(idx) {
-                        entry.state = PassExecutionState::Failed;
-                        entry.note = fatal_error.clone();
-                    }
-                    break;
-                }
-                Some(Ok(_launched)) => {}
-            }
-
-            progress.phase = DiagnosticsPhase::WaitingForGameExit;
-            progress.progress_pct = 24.0 + (idx as f32 + 0.35) * pass_span;
-            progress.status_message = format!(
-                "{} is running — close Minecraft after capturing telemetry to continue to the next pass.",
-                pass.label
-            );
-            let _ = progress_tx.send(progress.clone());
-
-            let aborted = wait_for_game_exit(&state, cluster_id, &mut cancel_rx).await;
-
-            if let Some(ref hook) = legacy_hook {
-                cleanup_legacy_autojoin(hook);
-            }
-
-            if aborted {
-                cancelled = true;
-                if let Some(entry) = progress.pass_statuses.get_mut(idx) {
-                    entry.state = PassExecutionState::Skipped;
-                    entry.note = Some("Cancelled by user".to_string());
-                }
-                break;
-            }
-
-            let elapsed_secs = pass_start.elapsed().as_secs();
-            let spark_urls = read_spark_urls_from_cluster_log(&cluster).await;
-            let primary_spark = spark_urls.last().cloned();
-            let mut notes = vec![format!("Completed in {elapsed_secs}s")];
-            if let Some(ref url) = primary_spark {
-                notes.push(format!("Captured Spark report: {url}"));
-            }
-
-            let pass_result = BenchmarkPassResult {
-                pass_id: pass.id.clone(),
-                graphics_backend: pass.graphics_backend,
-                succeeded: true,
-                telemetry: SparkTelemetrySummary {
-                    spark_report_url: primary_spark.clone(),
-                    ..SparkTelemetrySummary::default()
-                },
-                notes,
-            };
-
-            if let Err(err) = sequencer.record_result(pass_result) {
-                fatal_error = Some(err.to_string());
-                break;
-            }
-
-            progress.progress_pct = 24.0 + (idx as f32 + 1.0) * pass_span;
-            if let Some(entry) = progress.pass_statuses.get_mut(idx) {
-                entry.state = PassExecutionState::Completed;
-                entry.spark_url = primary_spark;
-                entry.duration_secs = Some(elapsed_secs);
-            }
-            let _ = progress_tx.send(progress.clone());
+            Some(Ok(_launched)) => {}
         }
+
+        progress.phase = DiagnosticsPhase::WaitingForGameExit;
+        progress.progress_pct = 20.0 + (idx as f32 + 0.35) * pass_span;
+        progress.status_message = format!(
+            "{} is running automated {}s telemetry capture — confirmations & exit are handled automatically.",
+            pass.label, plan.sample_duration_secs
+        );
+        let _ = progress_tx.send(progress.clone());
+
+        let aborted = wait_for_game_exit(&state, cluster_id, &mut cancel_rx).await;
+
+        if let Some(ref hook) = legacy_hook {
+            cleanup_legacy_autojoin(hook);
+        }
+
+        if aborted {
+            cancelled = true;
+            if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+                entry.state = PassExecutionState::Skipped;
+                entry.note = Some("Cancelled by user".to_string());
+            }
+            break;
+        }
+
+        let elapsed_secs = pass_start.elapsed().as_secs();
+        let gd_tel = game_dir.clone();
+        let recorded = tokio::task::spawn_blocking(move || {
+            let metrics = read_pass_telemetry(&gd_tel);
+            let _ = force_remove_injected_world_dir(&gd_tel);
+            metrics
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let spark_urls = read_spark_urls_from_cluster_log(&cluster).await;
+        let primary_spark = spark_urls.last().cloned();
+        let mut notes = vec![format!("Completed in {elapsed_secs}s")];
+        if let Some(ref m) = recorded
+            && let Some(fps) = m.avg_fps
+        {
+            notes.push(format!("Avg FPS: {fps:.1}"));
+        }
+        if let Some(ref url) = primary_spark {
+            notes.push(format!("Captured Spark report: {url}"));
+        }
+
+        let telemetry = SparkTelemetrySummary {
+            spark_report_url: primary_spark.clone(),
+            avg_fps: recorded.as_ref().and_then(|m| m.avg_fps),
+            one_percent_low_fps: recorded.as_ref().and_then(|m| m.one_percent_low_fps),
+            mspt_avg: recorded.as_ref().and_then(|m| m.mspt_avg),
+            gc_pause_ms_max: recorded.as_ref().and_then(|m| m.gc_pause_ms_max),
+            peak_heap_mb: recorded.as_ref().and_then(|m| m.peak_heap_mb),
+        };
+        let recorded_avg_fps = telemetry.avg_fps;
+
+        let pass_result = BenchmarkPassResult {
+            pass_id: pass.id.clone(),
+            graphics_backend: pass.graphics_backend,
+            succeeded: true,
+            telemetry,
+            notes,
+        };
+
+        if let Err(err) = sequencer.record_result(pass_result) {
+            fatal_error = Some(err.to_string());
+            break;
+        }
+
+        progress.progress_pct = 20.0 + (idx as f32 + 1.0) * pass_span;
+        if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+            entry.state = PassExecutionState::Completed;
+            entry.spark_url = primary_spark;
+            entry.avg_fps = recorded_avg_fps;
+            entry.duration_secs = Some(elapsed_secs);
+        }
+        let _ = progress_tx.send(progress.clone());
     }
 
-    // 5. Always restore original cluster state (mods, graphics backend, injected benchmark world)
+    // 5. Always restore original cluster state (mods, graphics backend, injected benchmark world & agent)
     progress.phase = DiagnosticsPhase::RestoringCluster;
     progress.progress_pct = 90.0;
     progress.status_message = "Restoring original mods, settings, and saves...".to_string();
     let _ = progress_tx.send(progress.clone());
 
-    // Even if cancellation arrived right before world cleanup finished, ensure injected temporary save is removed
-    let world_for_cleanup = injected_world.clone().or_else(|| {
-        let candidate = game_dir.join("saves").join(BENCHMARK_WORLD_FOLDER);
-        candidate.exists().then_some(InjectedWorld {
-            world_dir: candidate,
-            world_folder: BENCHMARK_WORLD_FOLDER.to_string(),
-            source: WorldInjectionSource::SynthesizedMinimalFlat,
-        })
-    });
-    restore_cluster_state(&state, cluster_id, &restore_state, world_for_cleanup.as_ref()).await;
+    restore_cluster_state(&state, cluster_id, &restore_state).await;
 
     if cancelled {
         progress.phase = DiagnosticsPhase::Cancelled;
@@ -737,6 +777,15 @@ pub async fn run_cluster_diagnostics(
     }
 
     let _ = progress_tx.send(progress);
+}
+
+fn merge_jvm_args(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    match (a.map(str::trim).filter(|s| !s.is_empty()), b.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(x), Some(y)) => Some(format!("{x} {y}")),
+        (Some(x), None) => Some(x.to_string()),
+        (None, Some(y)) => Some(y.to_string()),
+        (None, None) => None,
+    }
 }
 
 fn launch_args_for_route(route: &AutoLoadRoute) -> (Option<String>, Vec<String>) {
@@ -1036,7 +1085,6 @@ async fn restore_cluster_state(
     state: &Arc<LauncherState>,
     cluster_id: i64,
     restore: &ModRestoreState,
-    injected_world: Option<&InjectedWorld>,
 ) {
     let ctx = state.services.content();
     for (_id, hash, was_enabled) in &restore.linked_artifacts {
@@ -1064,13 +1112,16 @@ async fn restore_cluster_state(
         tracing::warn!(cluster_id, error = %err, "failed to restore graphics backend");
     }
 
-    if let Some(world) = injected_world {
-        let world_clone = world.clone();
-        if let Err(err) =
-            tokio::task::spawn_blocking(move || cleanup_injected_world(&world_clone)).await
-        {
+    let game_dir_cleanup = restore.game_dir.clone();
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        cleanup_benchmark_agent(&game_dir_cleanup);
+        if let Err(err) = force_remove_injected_world_dir(&game_dir_cleanup) {
             tracing::warn!(cluster_id, error = %err, "failed to clean up injected benchmark world");
         }
+    })
+    .await
+    {
+        tracing::warn!(cluster_id, error = %err, "benchmark cleanup task panicked");
     }
 
     state.services.events.signal(Signal::ClustersChanged);

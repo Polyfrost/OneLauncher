@@ -1,3 +1,4 @@
+pub mod bench_agent;
 pub mod categories;
 pub mod graphics_api;
 pub mod mod_metadata;
@@ -12,6 +13,12 @@ use thiserror::Error;
 
 use crate::env_audit::HardwareProfile;
 
+pub use bench_agent::{
+    BENCHMARK_AGENT_CONFIG_FILE, BENCHMARK_AGENT_DIR_NAME, BENCHMARK_AGENT_JAR_BYTES,
+    BENCHMARK_AGENT_JAR_NAME, BENCHMARK_TELEMETRY_FILE, PreparedBenchmarkAgent,
+    RecordedPassTelemetry, cleanup_benchmark_agent, inspect_embedded_agent_entries,
+    prepare_pass_benchmark_agent, read_pass_telemetry,
+};
 pub use categories::{
     ModCategory, ModEntry, classify_mod, discover_mods_in_dir, is_benchmark_pinned_mod,
     sample_diagnostic_mod_set,
@@ -30,7 +37,8 @@ pub use world_routing::{
     AutoLoadRoute, AutoLoadStrategy, BENCHMARK_TEMP_MARKER, BENCHMARK_WORLD_FOLDER, InjectedWorld,
     LEGACY_AUTOJOIN_CONFIG_FILE, LEGACY_AUTOJOIN_JVM_PROP, PreparedLegacyAutoJoin,
     WorldInjectionSource, WorldVersionSpec, cleanup_injected_world, cleanup_legacy_autojoin,
-    inject_benchmark_world, inject_benchmark_world_with_versions_dir, prepare_legacy_autojoin,
+    force_remove_injected_world_dir, inject_benchmark_world,
+    inject_benchmark_world_with_versions_dir, prepare_legacy_autojoin,
     probe_client_jar_bytes_world_version, probe_client_jar_world_version,
     probe_versions_dir_world_version, read_level_dat_data_version, resolve_auto_load_route,
     resolve_benchmark_world_template, resolve_world_version_spec, supports_native_quick_play,
@@ -40,7 +48,8 @@ pub use world_routing::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BenchmarkMode {
-    /// Two-pass baseline: Pass 1 = Current profile, Pass 2 = Safe Mode (Core Performance only).
+    /// Three-pass baseline: Pass 1 = Current profile, Pass 2 = Vanilla (no external mods),
+    /// Pass 3 = Safe Mode (Core Performance + required dependencies only).
     #[default]
     Standard,
     /// Five-pass cumulative category search:
@@ -51,7 +60,7 @@ pub enum BenchmarkMode {
 impl fmt::Display for BenchmarkMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Standard => "Standard (Two-Pass Baseline)",
+            Self::Standard => "Standard (Three-Pass: Current -> Vanilla -> Safe Mode)",
             Self::AdvancedDiagnostics => "Advanced Diagnostics (5-Pass Category Search)",
         })
     }
@@ -61,6 +70,7 @@ impl fmt::Display for BenchmarkMode {
 #[serde(rename_all = "snake_case")]
 pub enum BenchmarkPassKind {
     StandardCurrent,
+    StandardVanilla,
     StandardSafeMode,
     AdvancedCurrent,
     AdvancedNoExternalOnline,
@@ -87,8 +97,8 @@ impl Default for BenchmarkRunConfig {
             api_toggle: GraphicsApiTestToggle::Auto,
             api_scope: ApiComparisonScope::BaselineOnly,
             mc_version: None,
-            sample_duration_secs: 60,
-            warmup_secs: 15,
+            sample_duration_secs: 30,
+            warmup_secs: 3,
         }
     }
 }
@@ -346,14 +356,32 @@ fn build_standard_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
             kind: BenchmarkPassKind::StandardCurrent,
             graphics_backend: GraphicsBackend::OpenGl,
             excluded_categories: Vec::new(),
-            enabled_mods: all_ids,
+            enabled_mods: all_ids.clone(),
             disabled_mods: Vec::new(),
             safe_mode_only: false,
         },
         BenchmarkPass {
             index: 2,
-            id: "standard_pass_2_safe_mode".to_string(),
-            label: "Pass 2: Safe Mode (Core Performance Only)".to_string(),
+            id: "standard_pass_2_vanilla".to_string(),
+            label: "Pass 2: Vanilla (No External Mods)".to_string(),
+            kind: BenchmarkPassKind::StandardVanilla,
+            graphics_backend: GraphicsBackend::OpenGl,
+            excluded_categories: vec![
+                ModCategory::CorePerformance,
+                ModCategory::ExternalOnline,
+                ModCategory::Hud,
+                ModCategory::Qol,
+                ModCategory::Utility,
+                ModCategory::Uncategorized,
+            ],
+            enabled_mods: Vec::new(),
+            disabled_mods: all_ids,
+            safe_mode_only: false,
+        },
+        BenchmarkPass {
+            index: 3,
+            id: "standard_pass_3_safe_mode".to_string(),
+            label: "Pass 3: Safe Mode (Core Performance + Dependencies)".to_string(),
             kind: BenchmarkPassKind::StandardSafeMode,
             graphics_backend: GraphicsBackend::OpenGl,
             excluded_categories: vec![
@@ -522,7 +550,7 @@ mod tests {
         let plan = build_benchmark_plan(&igpu, &mods, &config);
         assert!(!plan.api_plan.vulkan_enabled);
         assert!(plan.api_plan.vulkan_disabled_by_igpu_default);
-        assert_eq!(plan.passes.len(), 2);
+        assert_eq!(plan.passes.len(), 3);
 
         let pass1 = &plan.passes[0];
         assert_eq!(pass1.kind, BenchmarkPassKind::StandardCurrent);
@@ -530,15 +558,20 @@ mod tests {
         assert_eq!(pass1.enabled_mods.len(), mods.len());
 
         let pass2 = &plan.passes[1];
-        assert_eq!(pass2.kind, BenchmarkPassKind::StandardSafeMode);
-        assert!(pass2.safe_mode_only);
-        assert!(pass2.enabled_mods.contains(&"sodium".to_string()));
-        assert!(pass2.enabled_mods.contains(&"polydium".to_string()));
-        assert!(pass2.enabled_mods.contains(&"spark".to_string()));
-        assert!(pass2.disabled_mods.contains(&"essential".to_string()));
-        assert!(pass2.disabled_mods.contains(&"appleskin".to_string()));
-        assert!(pass2.disabled_mods.contains(&"continuity".to_string()));
-        assert!(pass2.disabled_mods.contains(&"debugify".to_string()));
+        assert_eq!(pass2.kind, BenchmarkPassKind::StandardVanilla);
+        assert!(pass2.enabled_mods.is_empty());
+        assert_eq!(pass2.disabled_mods.len(), mods.len());
+
+        let pass3 = &plan.passes[2];
+        assert_eq!(pass3.kind, BenchmarkPassKind::StandardSafeMode);
+        assert!(pass3.safe_mode_only);
+        assert!(pass3.enabled_mods.contains(&"sodium".to_string()));
+        assert!(pass3.enabled_mods.contains(&"polydium".to_string()));
+        assert!(pass3.enabled_mods.contains(&"spark".to_string()));
+        assert!(pass3.disabled_mods.contains(&"essential".to_string()));
+        assert!(pass3.disabled_mods.contains(&"appleskin".to_string()));
+        assert!(pass3.disabled_mods.contains(&"continuity".to_string()));
+        assert!(pass3.disabled_mods.contains(&"debugify".to_string()));
     }
 
     #[test]
@@ -593,8 +626,8 @@ mod tests {
 
         let plan = build_benchmark_plan(&igpu, &mods, &config);
         assert!(plan.api_plan.vulkan_enabled);
-        assert_eq!(plan.passes.len(), 3);
-        assert_eq!(plan.passes[2].graphics_backend, GraphicsBackend::Vulkan);
+        assert_eq!(plan.passes.len(), 4);
+        assert_eq!(plan.passes[3].graphics_backend, GraphicsBackend::Vulkan);
 
         let mut seq = BenchmarkSequencer::new(plan);
         assert!(!seq.is_complete());
@@ -629,7 +662,7 @@ mod tests {
 
         assert!(seq.is_complete());
         let report = seq.into_report().expect("complete report");
-        assert_eq!(report.results.len(), 3);
+        assert_eq!(report.results.len(), 4);
     }
 
     #[test]
@@ -692,11 +725,16 @@ mod tests {
         ];
 
         let plan = build_benchmark_plan(&igpu, &mods, &BenchmarkRunConfig::default());
-        let pass2 = &plan.passes[1];
-        assert!(pass2.enabled_mods.contains(&"artifact:polydium".to_string()));
-        assert!(pass2.enabled_mods.contains(&"artifact:oneconfig".to_string()));
-        assert!(pass2.enabled_mods.contains(&"artifact:polycompose".to_string()));
-        assert!(pass2.enabled_mods.contains(&"artifact:flk".to_string()));
-        assert!(pass2.disabled_mods.contains(&"artifact:jade".to_string()));
+        let pass2_vanilla = &plan.passes[1];
+        assert_eq!(pass2_vanilla.kind, BenchmarkPassKind::StandardVanilla);
+        assert!(pass2_vanilla.enabled_mods.is_empty());
+
+        let pass3_safe = &plan.passes[2];
+        assert_eq!(pass3_safe.kind, BenchmarkPassKind::StandardSafeMode);
+        assert!(pass3_safe.enabled_mods.contains(&"artifact:polydium".to_string()));
+        assert!(pass3_safe.enabled_mods.contains(&"artifact:oneconfig".to_string()));
+        assert!(pass3_safe.enabled_mods.contains(&"artifact:polycompose".to_string()));
+        assert!(pass3_safe.enabled_mods.contains(&"artifact:flk".to_string()));
+        assert!(pass3_safe.disabled_mods.contains(&"artifact:jade".to_string()));
     }
 }

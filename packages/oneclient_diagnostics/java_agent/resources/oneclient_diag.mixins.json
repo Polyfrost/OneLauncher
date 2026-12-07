@@ -1,0 +1,16 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "oneclient.diag.mixin",
+  "plugin": "oneclient.diag.mixin.BenchMixinPlugin",
+  "compatibilityLevel": "JAVA_17",
+  "client": [
+    "BackupConfirmScreenMixin",
+    "ConfirmExperimentalFeaturesScreenMixin",
+    "DatapackLoadFailureScreenMixin",
+    "MinecraftBenchMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

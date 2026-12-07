@@ -635,7 +635,7 @@ mod tests {
         let parsed: DiagnosticPayload =
             serde_json::from_str(&json).expect("round-trip DiagnosticPayload");
         assert_eq!(parsed.schema_version, DIAGNOSTIC_SCHEMA_VERSION);
-        assert_eq!(parsed.benchmark_results.len(), 2);
-        assert_eq!(parsed.spark_profile_urls.len(), 2);
+        assert_eq!(parsed.benchmark_results.len(), 3);
+        assert_eq!(parsed.spark_profile_urls.len(), 3);
     }
 }

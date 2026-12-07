@@ -552,7 +552,10 @@ pub(crate) async fn install_new_dependencies(
         let dependency_child = child.map(|child| {
             child.sibling(
                 dependency.project.name.clone(),
-                dependency.version.primary_file().map_or(0, |file| file.size),
+                dependency
+                    .version
+                    .primary_file()
+                    .map_or(0, |file| file.size),
                 oneclient_events::TaskCategory::Packages,
             )
         });

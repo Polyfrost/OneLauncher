@@ -371,12 +371,22 @@ pub async fn install_package(
         ));
     }
 
-    if incompatible == IncompatibleMode::Ask {
-        match PackageStore::check_compatible(&project, &version, cluster_id, &content).await {
-            Ok(true) => {}
-            Ok(false) => return Err(InstallBlocked::Incompatible { name: project.name }),
-            Err(err) => return Ok(PackageInstall::failed(err.into())),
+    match incompatible {
+        IncompatibleMode::Ask => {
+            match PackageStore::check_compatible(&project, &version, cluster_id, &content).await {
+                Ok(true) => {}
+                Ok(false) => return Err(InstallBlocked::Incompatible { name: project.name }),
+                Err(err) => return Ok(PackageInstall::failed(err.into())),
+            }
         }
+        IncompatibleMode::Refuse => {
+            if let Err(err) =
+                PackageStore::ensure_installable(&project, &version, cluster_id, &content).await
+            {
+                return Ok(PackageInstall::failed(err.into()));
+            }
+        }
+        IncompatibleMode::Allow => {}
     }
 
     let session = oneclient_events::GroupedProgressSession::start(

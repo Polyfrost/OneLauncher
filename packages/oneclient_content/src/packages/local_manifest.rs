@@ -15,6 +15,8 @@ const FORGE: &str = "META-INF/mods.toml";
 const LEGACY_FORGE: &str = "mcmod.info";
 
 const MANIFESTS: [&str; 5] = [FABRIC, QUILT, NEOFORGE, FORGE, LEGACY_FORGE];
+const JAR_MANIFEST: &str = "META-INF/MANIFEST.MF";
+const JAR_VERSION_PLACEHOLDER: &str = "${file.jarVersion}";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct JarManifest {
@@ -526,22 +528,24 @@ fn predicate_range(predicate: &str) -> Option<VersionRange> {
             return None;
         }
         let version = version.to_owned();
+        let mut term = VersionRange::default();
         match op {
             ">=" | ">" => {
-                range.min = Some(version);
-                range.min_inclusive = op == ">=";
+                term.min = Some(version);
+                term.min_inclusive = op == ">=";
             }
             "<=" | "<" => {
-                range.max = Some(version);
-                range.max_inclusive = op == "<=";
+                term.max = Some(version);
+                term.max_inclusive = op == "<=";
             }
             _ => {
-                range.max = Some(next_breaking(&version, op == "^")?);
-                range.max_inclusive = false;
-                range.min = Some(version);
-                range.min_inclusive = true;
+                term.max = Some(next_breaking(&version, op == "^")?);
+                term.max_inclusive = false;
+                term.min = Some(version);
+                term.min_inclusive = true;
             }
         }
+        intersect(&mut range, term);
     }
     range.min.is_some().then_some(range)
 }
@@ -593,16 +597,34 @@ impl JarDependencies {
     }
 
     fn add_minimum(&mut self, id: String, range: VersionRange) {
-        let higher = |known: &VersionRange| match (&known.min, &range.min) {
-            (Some(known), Some(min)) => {
-                crate::packages::fabric_version::compare(min, known).is_gt()
-            }
-            _ => false,
-        };
         match self.minimums.iter_mut().find(|(known, _)| *known == id) {
-            Some((_, known)) if higher(known) => *known = range,
-            Some(_) => {}
+            Some((_, known)) => intersect(known, range),
             None => self.minimums.push((id, range)),
+        }
+    }
+}
+
+fn intersect(known: &mut VersionRange, range: VersionRange) {
+    use crate::packages::fabric_version::compare;
+
+    if let Some(min) = range.min {
+        let tighter = known.min.as_deref().is_none_or(|known_min| {
+            let ordering = compare(&min, known_min);
+            ordering.is_gt() || (ordering.is_eq() && !range.min_inclusive)
+        });
+        if tighter {
+            known.min = Some(min);
+            known.min_inclusive = range.min_inclusive;
+        }
+    }
+    if let Some(max) = range.max {
+        let tighter = known.max.as_deref().is_none_or(|known_max| {
+            let ordering = compare(&max, known_max);
+            ordering.is_lt() || (ordering.is_eq() && !range.max_inclusive)
+        });
+        if tighter {
+            known.max = Some(max);
+            known.max_inclusive = range.max_inclusive;
         }
     }
 }
@@ -627,7 +649,10 @@ pub(crate) async fn verified_jar_dependencies(jar: &Path) -> Option<JarDependenc
 async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> {
     const JARJAR_METADATA: &str = "META-INF/jarjar/metadata.json";
     let entries = match polyio::read_zip_file_entries(jar, |name| {
-        MANIFESTS.contains(&name) || is_nested_jar(name) || (verify && name == JARJAR_METADATA)
+        MANIFESTS.contains(&name)
+            || name == JAR_MANIFEST
+            || is_nested_jar(name)
+            || (verify && name == JARJAR_METADATA)
     })
     .await
     {
@@ -638,8 +663,15 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
         }
     };
 
+    let jar_version = entries
+        .iter()
+        .find(|(name, _)| name == JAR_MANIFEST)
+        .and_then(|(_, bytes)| implementation_version(std::str::from_utf8(bytes).ok()?));
     let mut out = JarDependencies::default();
     for (name, bytes) in &entries {
+        if name == JAR_MANIFEST {
+            continue;
+        }
         if is_nested_jar(name) || name == JARJAR_METADATA {
             if verify {
                 return None;
@@ -658,7 +690,7 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
         let Ok(text) = std::str::from_utf8(bytes) else {
             continue;
         };
-        if let Some(parsed) = parse_dependencies(name, text) {
+        if let Some(parsed) = parse_dependencies(name, text, jar_version.as_deref()) {
             out.provides.extend(parsed.provides.iter().cloned());
             out.requires.extend(parsed.requires.iter().cloned());
             out.absorb(parsed);
@@ -733,6 +765,10 @@ fn manifest_can_verify_dependencies(name: &str, text: &str) -> bool {
 }
 
 async fn nested_dependencies(bytes: &[u8]) -> JarDependencies {
+    let jar_version = polyio::try_read_zip_entry_bytes(std::io::Cursor::new(bytes), JAR_MANIFEST)
+        .await
+        .ok()
+        .and_then(|data| implementation_version(std::str::from_utf8(&data).ok()?));
     let mut out = JarDependencies::default();
     for wanted in MANIFESTS {
         let Ok(data) = polyio::try_read_zip_entry_bytes(std::io::Cursor::new(bytes), wanted).await
@@ -742,7 +778,7 @@ async fn nested_dependencies(bytes: &[u8]) -> JarDependencies {
         let Ok(text) = std::str::from_utf8(&data) else {
             continue;
         };
-        if let Some(parsed) = parse_dependencies(wanted, text) {
+        if let Some(parsed) = parse_dependencies(wanted, text, jar_version.as_deref()) {
             out.provides.extend(parsed.provides.iter().cloned());
             out.absorb(parsed);
         }
@@ -750,7 +786,11 @@ async fn nested_dependencies(bytes: &[u8]) -> JarDependencies {
     out
 }
 
-fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
+fn parse_dependencies(
+    manifest: &str,
+    text: &str,
+    jar_version: Option<&str>,
+) -> Option<JarDependencies> {
     let mut versions: Vec<(String, Option<String>)> = Vec::new();
     let mut minimums: Vec<(String, Option<VersionRange>)> = Vec::new();
     let (provides, requires) =
@@ -827,7 +867,13 @@ fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
                     .flatten();
                 for m in mods.clone() {
                     if let Some(id) = m.get("modId").and_then(|v| v.as_str()) {
-                        let version = m.get("version").and_then(|v| v.as_str()).map(str::to_owned);
+                        let version =
+                            m.get("version")
+                                .and_then(|v| v.as_str())
+                                .and_then(|v| match v {
+                                    JAR_VERSION_PLACEHOLDER => jar_version.map(str::to_owned),
+                                    v => Some(v.to_owned()),
+                                });
                         versions.push((id.to_owned(), version));
                     }
                 }
@@ -905,6 +951,25 @@ fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
     Some(out)
 }
 
+fn implementation_version(manifest: &str) -> Option<String> {
+    let mut value: Option<String> = None;
+    for line in manifest.lines() {
+        if line.is_empty() {
+            break;
+        }
+        match (line.strip_prefix(' '), &mut value) {
+            (Some(rest), Some(value)) => value.push_str(rest),
+            (None, Some(_)) => break,
+            (_, None) => {
+                value = line
+                    .strip_prefix("Implementation-Version:")
+                    .map(str::to_owned);
+            }
+        }
+    }
+    real_version(value)
+}
+
 /// A Maven version range as Forge metadata writes it, when it has a lower bound
 /// and is a single interval
 fn maven_range(spec: &str) -> Option<VersionRange> {
@@ -954,6 +1019,25 @@ fn normalize_id(id: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn merged_bounds_are_intersected() {
+        let mut deps = JarDependencies::default();
+        deps.add_minimum("lib".into(), predicate_range(">=1 <2").unwrap());
+        deps.add_minimum("lib".into(), predicate_range(">=1.5 <3").unwrap());
+        deps.add_minimum("lib".into(), predicate_range(">1.5").unwrap());
+        assert_eq!(
+            bounds(&deps),
+            [("lib", Some("1.5"), false, Some("2"), false)]
+        );
+    }
+
+    #[test]
+    fn predicate_terms_are_intersected() {
+        let mut deps = JarDependencies::default();
+        deps.add_minimum("lib".into(), predicate_range(">=2 >=1 <3 <=4").unwrap());
+        assert_eq!(bounds(&deps), [("lib", Some("2"), true, Some("3"), false)]);
+    }
+
     type Bound<'a> = (&'a str, Option<&'a str>, bool, Option<&'a str>, bool);
 
     fn bounds(found: &JarDependencies) -> Vec<Bound<'_>> {
@@ -994,11 +1078,17 @@ mod tests {
         }"#;
 
         assert_eq!(
-            bounds(&parse_dependencies(FABRIC, text).unwrap()),
+            bounds(&parse_dependencies(FABRIC, text, None).unwrap()),
             [
                 ("caret", Some("1.2.0"), true, Some("2.0.0"), false),
                 ("fabricloader", Some("0.16.0"), true, None, false),
-                ("kotlin", Some("1.14.1+kotlin.2.4.20"), true, Some("1.15.0"), false),
+                (
+                    "kotlin",
+                    Some("1.14.1+kotlin.2.4.20"),
+                    true,
+                    Some("1.15.0"),
+                    false
+                ),
                 ("oneconfigv1", Some("1.10.0"), true, None, false),
                 ("polycompose", Some("3.0.10"), false, Some("4"), false),
             ]
@@ -1010,6 +1100,7 @@ mod tests {
         let fabric = parse_dependencies(
             FABRIC,
             r#"{"id": "oneconfig", "version": "1.9.5", "provides": ["oneconfigv1"]}"#,
+            None,
         )
         .unwrap();
         assert_eq!(fabric.versions["oneconfig"], "1.9.5");
@@ -1022,6 +1113,7 @@ mod tests {
                 {"id": "opt", "versions": ">=9", "optional": true},
                 "plain"
             ]}}"#,
+            None,
         )
         .unwrap();
         assert_eq!(quilt.versions["qmod"], "2.0.0");
@@ -1053,9 +1145,10 @@ mod tests {
             type = "optional"
             versionRange = "[5,)"
             "#,
+            Some("4.2.0"),
         )
         .unwrap();
-        assert!(!forge.versions.contains_key("fmod"));
+        assert_eq!(forge.versions["fmod"], "4.2.0");
         assert_eq!(forge.versions["fother"], "3.1.0");
         assert_eq!(
             bounds(&forge),
@@ -1065,24 +1158,70 @@ mod tests {
         let legacy = parse_dependencies(
             LEGACY_FORGE,
             r#"[{"modid": "old", "version": "1.0", "requiredMods": ["lib@[2.1,)", "Forge", "pinned@[1.0]"]}]"#,
+            None,
         )
         .unwrap();
         assert_eq!(legacy.versions["old"], "1.0");
         assert_eq!(bounds(&legacy), [("lib", Some("2.1"), true, None, false)]);
     }
 
+    async fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = async_zip::base::write::ZipFileWriter::new(Vec::new());
+        for (name, bytes) in entries {
+            let entry =
+                async_zip::ZipEntryBuilder::new((*name).into(), async_zip::Compression::Stored);
+            writer.write_entry_whole(entry, bytes).await.unwrap();
+        }
+        writer.close().await.unwrap()
+    }
+
+    #[test]
+    fn implementation_version_reads_the_main_section() {
+        let manifest = "Manifest-Version: 1.0\r\nImplementation-Version: 21.1.0+build.\r\n 42\r\nImplementation-Title: lib\r\n\r\nName: other\r\nImplementation-Version: 9\r\n";
+        assert_eq!(
+            implementation_version(manifest).as_deref(),
+            Some("21.1.0+build.42")
+        );
+        assert_eq!(
+            implementation_version("Manifest-Version: 1.0\n\nName: a\nImplementation-Version: 9\n"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn forge_jar_versions_come_from_the_jar_manifest() {
+        let mods_toml =
+            |id: &str| format!("[[mods]]\nmodId = \"{id}\"\nversion = \"${{file.jarVersion}}\"\n");
+        let nested = zip(&[
+            (NEOFORGE, mods_toml("lib").as_bytes()),
+            (
+                JAR_MANIFEST,
+                b"Manifest-Version: 1.0\nImplementation-Version: 2.3.1\n",
+            ),
+        ])
+        .await;
+        let outer = zip(&[
+            (NEOFORGE, mods_toml("outer").as_bytes()),
+            (
+                JAR_MANIFEST,
+                b"Manifest-Version: 1.0\nImplementation-Version: 1.4.0\n",
+            ),
+            ("META-INF/jarjar/lib.jar", &nested),
+        ])
+        .await;
+
+        let dir = polyio::testing::ScratchDir::new("forge_jar_version");
+        polyio::create_dir_all(dir.path()).await.unwrap();
+        let jar = dir.path().join("outer.jar");
+        tokio::fs::write(&jar, outer).await.unwrap();
+
+        let found = read_jar_dependencies(&jar).await;
+        assert_eq!(found.versions["outer"], "1.4.0");
+        assert_eq!(found.versions["lib"], "2.3.1");
+    }
+
     #[tokio::test]
     async fn nested_jars_add_their_versions_and_lower_bounds() {
-        async fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-            let mut writer = async_zip::base::write::ZipFileWriter::new(Vec::new());
-            for (name, bytes) in entries {
-                let entry =
-                    async_zip::ZipEntryBuilder::new((*name).into(), async_zip::Compression::Stored);
-                writer.write_entry_whole(entry, bytes).await.unwrap();
-            }
-            writer.close().await.unwrap()
-        }
-
         let nested = zip(&[(
             FABRIC,
             br#"{"id": "oneconfig", "version": "1.10.0", "depends": {"polycompose": ">=3.1.0", "outer": ">=9"}}"#,
@@ -1433,6 +1572,7 @@ credits="Thanks to everyone"
         let parsed = parse_dependencies(
             FABRIC,
             r#"{"id":"Sodium-Extra","provides":["extras"],"depends":{"sodium":"*","fabric-api":"*"},"recommends":{"modmenu":"*"}}"#,
+            None,
         )
         .unwrap();
         assert_eq!(parsed.provides, ["sodium-extra", "extras"]);
@@ -1449,6 +1589,7 @@ credits="Thanks to everyone"
         let parsed = parse_dependencies(
             QUILT,
             r#"{"quilt_loader":{"id":"a","depends":["b",{"id":"c"},{"id":"d","optional":true}]}}"#,
+            None,
         )
         .unwrap();
         assert_eq!(parsed.provides, ["a"]);
@@ -1479,6 +1620,7 @@ credits="Thanks to everyone"
             modId = "emi"
             type = "optional"
             "#,
+            None,
         )
         .unwrap();
         assert_eq!(parsed.provides, ["examplemod2"]);
@@ -1490,6 +1632,7 @@ credits="Thanks to everyone"
         let parsed = parse_dependencies(
             LEGACY_FORGE,
             r#"[{"modid":"skyblockaddons","requiredMods":["oneconfig@[1.0,)"]}]"#,
+            None,
         )
         .unwrap();
         assert_eq!(parsed.provides, ["skyblockaddons"]);

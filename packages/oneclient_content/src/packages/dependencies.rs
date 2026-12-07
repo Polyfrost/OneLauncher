@@ -273,8 +273,8 @@ fn needs_raise(copies: &[InstalledCopy], mod_id: &str, range: &VersionRange) -> 
 }
 
 /// The project for `mod_id`: the one an installed copy came from, else the one
-/// the root's provider listing names for it. A local jar has no listing, so it
-/// falls back to the same search the missing-mod install uses.
+/// the root's provider listing names for it, else the same search the
+/// missing-mod install uses.
 #[allow(clippy::too_many_arguments)]
 async fn raise_target(
     provider: &dyn PackageProvider,
@@ -291,10 +291,13 @@ async fn raise_target(
         .filter(|copy| copy.provider == Some(provider_id))
         .filter(|copy| copy.deps.provides.iter().any(|id| id == mod_id))
         .find_map(|copy| copy.project_id.clone());
-    let project_id = match (installed, root) {
-        (Some(project_id), _) => Some(project_id),
+    let listed = match (&installed, root) {
         (None, Some(root)) => listed_project(provider, root, mod_id, ctx).await,
-        (None, None) => find_mod_for_cluster(provider, mod_id, None, Some(range), cluster.id, ctx)
+        _ => None,
+    };
+    let project_id = match installed.or(listed) {
+        Some(project_id) => Some(project_id),
+        None => find_mod_for_cluster(provider, mod_id, None, Some(range), cluster.id, ctx)
             .await?
             .map(|target| target.project_id),
     };

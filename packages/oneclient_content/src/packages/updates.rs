@@ -111,8 +111,6 @@ pub(crate) fn bundle_projects(tracked: &[BundleTrackedArtifactRow]) -> HashSet<S
         .collect()
 }
 
-/// A bridged build is never shipped by a bundle, so only native copies share
-/// the bundle's project
 fn bundle_owned(
     info: &LinkedArtifactInfo,
     bundle_hashes: &HashSet<String>,

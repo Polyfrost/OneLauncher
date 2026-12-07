@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use oneclient_content::packages::release_migration::{
     ReleaseMigrationDependency, ReleaseMigrationPackage, ReleaseMigrationPlan,
     ReleaseMigrationSkip, SkipReason, add_to_waitlist, apply_release_migration_dependency,
-    apply_release_migration_package, plan_release_migrations, process_waitlist,
+    apply_release_migration_package, hold_unbridged, plan_release_migrations, process_waitlist,
 };
 use oneclient_content::packages::{
     ContentType, GameLoader, PackageBody, ProjectDetail, ProviderId, VersionDetail, VersionFile,
@@ -800,6 +800,17 @@ impl Actions {
             let Ok(state) = launcher::state() else { return };
             let content = state.services.content();
             let source = copy_configs_too.then_some(source);
+            let (packages, held) = hold_unbridged(target.id, packages, &content).await;
+            let kept: HashSet<String> = packages
+                .iter()
+                .map(|package| package.source_hash.clone())
+                .collect();
+            let dependencies: Vec<_> = dependencies
+                .into_iter()
+                .filter(|(dependency, _)| dependency.is_needed_by(&kept))
+                .collect();
+            let mut unavailable = unavailable;
+            unavailable.extend(held);
             let total = packages.len() + dependencies.len();
 
             let session = oneclient_events::GroupedProgressSession::start(

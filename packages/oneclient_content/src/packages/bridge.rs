@@ -33,7 +33,6 @@ impl Bridge {
         }
     }
 
-    /// The projects seeded into the `bridge_projects` table
     #[must_use]
     pub fn of_project(provider: ProviderId, project_id: &str) -> Option<Self> {
         match (provider, project_id) {

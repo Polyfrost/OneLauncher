@@ -83,8 +83,6 @@ impl ReleaseMigrationPackage {
         PackageKey::new(self.provider, self.project_id.clone(), self.bridged)
     }
 
-    /// Bridges go in before anything else so the bridged builds that follow
-    /// find them in the target
     #[must_use]
     pub fn is_bridge(&self) -> bool {
         self.bridged.is_none() && Bridge::of_project(self.provider, &self.project_id).is_some()
@@ -246,8 +244,9 @@ pub async fn has_packages_to_migrate(
     if candidates.is_empty() {
         return Ok(false);
     }
+    let target = PackageStore::get_cluster(target_cluster_id, ctx).await?;
     let present = target_projects(target_cluster_id, bundles, ctx).await?;
-    Ok(candidates
+    Ok(native_on_target(candidates, Bridging::of(&target))
         .iter()
         .any(|candidate| !present.contains(&candidate.package())))
 }
@@ -263,8 +262,6 @@ async fn target_projects(
             .iter()
             .filter_map(PackageKey::of)
             .collect();
-    // The tracking row stores only the project id, so it stands for a native
-    // copy from either provider
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, target_cluster_id).await?;
     for project_id in bundle_projects(&tracked) {
         projects.insert(PackageKey::native(ProviderId::Modrinth, project_id.clone()));
@@ -462,11 +459,13 @@ async fn plan_release_migration_cached(
     let target = PackageStore::get_cluster(target_cluster_id, ctx).await?;
     let present = target_projects(target_cluster_id, bundles, ctx).await?;
 
-    let candidates: Vec<Candidate> = migratable_candidates(source_cluster_id, ctx)
-        .await?
-        .into_iter()
-        .filter(|candidate| !present.contains(&candidate.package()))
-        .collect();
+    let candidates: Vec<Candidate> = native_on_target(
+        migratable_candidates(source_cluster_id, ctx).await?,
+        Bridging::of(&target),
+    )
+    .into_iter()
+    .filter(|candidate| !present.contains(&candidate.package()))
+    .collect();
 
     let evaluation = evaluate_candidates(candidates, &target, &present, cache, ctx).await;
 
@@ -586,8 +585,6 @@ async fn evaluate_candidates(
     resolve_migration_packages(offered, target, present, cache, ctx, evaluation).await
 }
 
-/// A build the target loads by itself is migrated as a native copy. When the
-/// source also has a native copy of that project, only one of them is kept.
 fn native_on_target(candidates: Vec<Candidate>, target: Bridging) -> Vec<Candidate> {
     let mut seen: HashSet<PackageKey> = HashSet::new();
     candidates
@@ -605,9 +602,6 @@ fn native_on_target(candidates: Vec<Candidate>, target: Bridging) -> Vec<Candida
         .collect()
 }
 
-/// A bridged build only works once its bridge is in the target, either already
-/// or as a package of the same migration. Otherwise it waits with the
-/// bridge for a build of the new version.
 fn split_unbridged(
     offered: Vec<ReleaseMigrationPackage>,
     target: Bridging,
@@ -1122,8 +1116,20 @@ pub async fn apply_release_migration_package(
     Ok(installed.hash)
 }
 
-/// A bridged build installed without its bridge would count as the native
-/// copy and replace it
+pub async fn hold_unbridged(
+    target_cluster_id: i64,
+    packages: Vec<ReleaseMigrationPackage>,
+    ctx: &ContentCtx,
+) -> (Vec<ReleaseMigrationPackage>, Vec<ReleaseMigrationSkip>) {
+    match PackageStore::get_cluster(target_cluster_id, ctx).await {
+        Ok(target) => split_unbridged(packages, Bridging::of(&target)),
+        Err(err) => {
+            tracing::warn!(target_cluster_id, %err, "could not read the target's bridges");
+            (packages, Vec::new())
+        }
+    }
+}
+
 async fn ensure_bridged(
     target_cluster_id: i64,
     bridged: Option<GameLoader>,

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use oneclient_events::{Choice, EventBus, GroupedProgressSession, Prompt};
+use oneclient_events::{Choice, EventBus, GroupedProgressSession, Prompt, Signal};
 use oneclient_net::RequestClient;
 
 use crate::checker::{self, JavaCheckInfo};
@@ -126,6 +126,7 @@ impl JavaService {
                 "forgetting recorded Java runtime: the executable is gone"
             );
             self.store.delete_by_path(&runtime.absolute_path).await?;
+            self.events.signal(Signal::JavaChanged);
             return Ok(None);
         }
 

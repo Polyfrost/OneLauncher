@@ -442,7 +442,6 @@ impl ClusterManager {
         }
 
         remove_mods_link(&cluster.folder_name).await;
-        self.drop_own_profile(&cluster).await;
 
         if let Some(trashed) = trashed {
             if let Err(err) = polyio::remove_dir_all(&trashed).await {
@@ -462,29 +461,6 @@ impl ClusterManager {
 
         tracing::info!(cluster_id, remove_files, "deleted cluster");
         Ok(())
-    }
-
-    async fn drop_own_profile(&self, cluster: &Cluster) {
-        let Some(name) = cluster.setting_profile_name.as_deref() else {
-            return;
-        };
-        if name != cluster.folder_name {
-            return;
-        }
-        match self.list().await {
-            Ok(others)
-                if !others
-                    .iter()
-                    .any(|other| other.setting_profile_name.as_deref() == Some(name)) => {}
-            Ok(_) => return,
-            Err(err) => {
-                tracing::warn!(cluster_id = cluster.id, error = %err, "could not check who else uses the deleted cluster's profile");
-                return;
-            }
-        }
-        if let Err(err) = crate::profiles::delete_named_profile(&self.db, name).await {
-            tracing::warn!(cluster_id = cluster.id, error = %err, "failed to remove the deleted cluster's profile");
-        }
     }
 
     /// Pack rows cascade away with the cluster, so a pack only this cluster

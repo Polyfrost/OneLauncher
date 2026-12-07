@@ -2,6 +2,7 @@ pub mod logs;
 mod overview;
 pub(crate) mod package_manager;
 
+mod account_prompt_row;
 mod bisect;
 mod cluster_settings;
 mod datapacks;

@@ -40,6 +40,7 @@ use crate::view::app::settings::{
 };
 use oneclient_core::clusters::{DirTarget, rank_migration_sources, rank_migration_targets};
 
+use super::account_prompt_row::AccountPromptRow;
 use super::cluster_not_found;
 use super::imported_modpacks::ImportedModpacksSection;
 use super::modpack_settings::{ModpackRepairRow, ModpackUpdateRow};
@@ -304,6 +305,7 @@ impl Component for ClusterSettings {
                     }
                     .into_element(),
                 )
+                .child(AccountPromptRow { cluster_id }.into_element())
                 .append_children(sync_row)
                 .child(section_header(t(
                     "oneclient.cluster.settings.section.sharing",

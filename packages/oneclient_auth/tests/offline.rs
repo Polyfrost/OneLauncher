@@ -5,24 +5,19 @@ use oneclient_auth::{
 };
 use uuid::Uuid;
 
-// The launcher dir overrides are process globals and only the first
-// `set_launcher_dir` lands, so every test here ends up sharing one directory.
-// The mutex keeps their saves from stepping on each other, the fixed path
-// makes the shared directory predictable, and each test starts by dropping
-// the previous one's state. It is a tokio mutex because the guard is held
-// across the tests' await points and a std one trips `await_holding_lock`.
+// The launcher dir override is a process global, so tests running in
+// parallel race on which directory `auth_file` resolves while a save and
+// its reload pass through it. The mutex keeps one test's save and reload
+// together across its await points - a std mutex would trip
+// `await_holding_lock` - and each test still gets its own directory.
 static LAUNCHER_DIR: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn isolate_launcher_dir() -> tokio::sync::MutexGuard<'static, ()> {
     let guard = LAUNCHER_DIR.lock().await;
-    reset_shared_dir();
+    oneclient_common::paths::set_launcher_dir(
+        std::env::temp_dir().join(format!("oneclient-auth-test-{}", Uuid::new_v4())),
+    );
     guard
-}
-
-fn reset_shared_dir() {
-    let dir = std::env::temp_dir().join("oneclient-auth-test");
-    oneclient_common::paths::set_launcher_dir(dir.clone());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn fake_microsoft_account(username: &str) -> oneclient_auth::MinecraftAccount {

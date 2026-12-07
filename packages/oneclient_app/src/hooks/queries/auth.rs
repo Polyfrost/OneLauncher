@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use freya::query::{
     Mutation, MutationCapability, MutationStateData, QueriesStorage, Query, QueryCapability,
@@ -26,7 +26,9 @@ fn login_page_copy() -> LoginPageCopy {
 static HANDLED_LOGIN_CODE: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn login_code_already_handled(user_code: &str) -> bool {
-    let mut handled = HANDLED_LOGIN_CODE.lock().unwrap();
+    let mut handled = HANDLED_LOGIN_CODE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if handled.as_deref() == Some(user_code) {
         return true;
     }
@@ -35,7 +37,9 @@ pub fn login_code_already_handled(user_code: &str) -> bool {
 }
 
 pub fn reset_login_code_dedup() {
-    *HANDLED_LOGIN_CODE.lock().unwrap() = None;
+    *HANDLED_LOGIN_CODE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

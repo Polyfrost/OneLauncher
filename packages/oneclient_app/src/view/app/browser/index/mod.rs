@@ -19,7 +19,6 @@ use crate::components::{
     Dropdown, Icon, IconType, Pagination, ScrollArea, Segment, SegmentedControl, TabBar, TabItem,
     TextInput,
 };
-use crate::hooks::use_cluster;
 use crate::hooks::{
     BROWSE_PAGE_SIZE, BrowserUiState, bundle_overrides_map, bundles_with_status_items,
     category_list, cluster_content_items, content_type_for_slug, pick_version_metadata,
@@ -28,6 +27,7 @@ use crate::hooks::{
     use_cluster_content, use_clusters, use_debounced, use_package_categories, use_package_search,
     use_versions, use_view_state, versions_metadata,
 };
+use crate::hooks::{SearchOverride, use_cluster};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
@@ -37,7 +37,8 @@ use crate::view::app::clusters::ClusterPickerButton;
 
 use super::{
     EnableButton, EnableVariant, InstallSource, Installed, ModpackVersionPrompt, PackageBanner,
-    Thumbnail, WorldInstallPrompt, installed_map, minecraft_choices, preferred_version,
+    Thumbnail, WorldInstallPrompt, install_pick, installed_map, minecraft_choices,
+    preferred_version, uses_loader, versions_request,
 };
 use crate::utils::abbreviate_number;
 
@@ -273,7 +274,7 @@ impl Component for BrowserBody {
         let cats = selected_categories.read().clone();
 
         let targets_cluster = content_type != ContentType::Modpack;
-        let overridden = search_override.read().clone().filter(|_| targets_cluster);
+        let overridden = search_override.read().clone().filter(|_| !cluster_modpacks);
         let compat_cluster = cluster
             .as_ref()
             .filter(|_| compat && (targets_cluster || cluster_modpacks) && overridden.is_none());
@@ -287,13 +288,12 @@ impl Component for BrowserBody {
             || compat_cluster.is_some_and(|c| {
                 content_type == ContentType::Mod || (cluster_modpacks && c.mc_loader.is_modded())
             });
-        let loader_filterable =
-            matches!(content_type, ContentType::Mod | ContentType::Modpack) && !loader_fixed;
+        let loader_filterable = uses_loader(content_type) && !loader_fixed;
         let picked_loader = (*loader.read()).filter(|_| loader_filterable);
         let loaders = match (&overridden, compat_cluster) {
             (Some(o), _) => o
                 .loader
-                .filter(|_| content_type == ContentType::Mod)
+                .filter(|_| uses_loader(content_type))
                 .into_iter()
                 .collect(),
             (None, Some(c)) if loader_fixed => vec![c.mc_loader],
@@ -392,7 +392,14 @@ impl Component for BrowserBody {
             .padding(Gaps::new(0., SCROLLBAR_GUTTER, 0., 0.));
 
         let pkg = package_type.clone();
-        let ovr = overridden.clone();
+        let ovr = overridden.clone().or_else(|| {
+            picked_loader
+                .filter(|_| content_type == ContentType::Modpack)
+                .map(|loader| SearchOverride {
+                    loader: Some(loader),
+                    version: None,
+                })
+        });
         let results = if !packages.is_empty() {
             match mode {
                 ViewLayout::Grid => {
@@ -466,11 +473,13 @@ impl Component for BrowserBody {
                     package_type: package_type.clone(),
                     disabled: !targets_cluster,
                 }),
-                targets_cluster.then(|| OverrideButton {
+                (!cluster_modpacks).then(|| OverrideButton {
                     content_type,
                     search_override,
+                    picked_loader,
                     cluster: cluster
                         .as_ref()
+                        .filter(|_| targets_cluster)
                         .map(|c| (c.mc_loader, c.mc_version.clone())),
                 }),
                 provider,
@@ -626,6 +635,8 @@ fn header(
         )
         .child(
             TextInput::new(query)
+                .search()
+                .clearable()
                 .width(Size::px(search_width))
                 .placeholder(t("oneclient.browser.index.search"))
                 .leading(
@@ -805,7 +816,7 @@ impl Component for SidePicker {
 /// Falls back to the bare version while the manifest hasn't arrived or doesn't cover it
 fn version_name(metadata: &[VersionMetadata], cluster: &Cluster) -> String {
     if cluster.user_created {
-        return format!("{} {}", cluster.mc_version, cluster.mc_loader);
+        return cluster.default_name();
     }
     parse_mc_version(&cluster.mc_version)
         .and_then(|parsed| {

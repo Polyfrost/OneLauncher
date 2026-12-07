@@ -254,9 +254,6 @@ pub fn format_memory_gb(mb: u32) -> String {
 }
 
 /// `45` -> `45s` `540` -> `9m` `7200` -> `2h` `7384` -> `2h 3m` `180000` -> `2d 2h`
-///
-/// The unit letters come from the locale, so a translation only has to supply
-/// the abbreviations (`d` `h` `m` `s` in English) and the count order stays fixed
 pub fn format_duration(secs: i64) -> String {
     if secs <= 0 {
         return format!("0{}", t("oneclient.ui.duration.minutes"));
@@ -273,10 +270,10 @@ pub fn format_duration(secs: i64) -> String {
 
     match (days, hours, minutes) {
         (0, 0, 0) => format!("{secs}{sec}"),
-        (0, 0, count) => format!("{count}{min}"),
-        (0, count, 0) => format!("{count}{hr}"),
+        (0, 0, m) => format!("{m}{min}"),
+        (0, h, 0) => format!("{h}{hr}"),
         (0, h, m) => format!("{h}{hr} {m}{min}"),
-        (count, 0, _) => format!("{count}{day}"),
+        (d, 0, _) => format!("{d}{day}"),
         (d, h, _) => format!("{d}{day} {h}{hr}"),
     }
 }
@@ -313,6 +310,18 @@ pub fn abbreviate_number(n: u64) -> String {
 
 pub fn count_label(count: usize, one: &str, many: &str) -> String {
     format_placeholders(if count == 1 { one } else { many }, &[&count])
+}
+
+const MAX_LISTED: usize = 3;
+
+/// A short comma-separated list, with longer lists collapsed to "and N more".
+pub fn listed(names: impl Iterator<Item = String>) -> String {
+    let names: Vec<String> = names.collect();
+    let shown = names[..names.len().min(MAX_LISTED)].join(", ");
+    match names.len().saturating_sub(MAX_LISTED) {
+        0 => shown,
+        extra => tf("oneclient.actions.listed.more", &[&shown, &extra]),
+    }
 }
 
 pub fn shorten(text: &str, max_chars: usize, ellipsis: &str) -> String {

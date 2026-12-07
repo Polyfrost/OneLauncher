@@ -288,13 +288,7 @@ impl Component for LogViewer {
                         })
                     }),
             )
-            .maybe_child(
-                streaming.then(|| LogFabs {
-                    scroll,
-                    auto_scroll,
-                }
-                .into_element()),
-            )
+            .maybe_child(streaming.then(|| AutoScrollFab { auto_scroll }.into_element()))
     }
 }
 
@@ -333,54 +327,29 @@ fn toolbar(title: String, actions: Option<Element>) -> impl IntoElement {
 }
 
 #[derive(PartialEq)]
-struct LogFabs {
-    scroll: ScrollController,
+struct AutoScrollFab {
     auto_scroll: State<bool>,
 }
 
-impl Component for LogFabs {
+impl Component for AutoScrollFab {
     fn render(&self) -> impl IntoElement {
-        let mut scroll = self.scroll;
         let mut auto_scroll = self.auto_scroll;
         let on = *auto_scroll.read();
 
-        // Jumping never touches the auto-scroll choice; someone reading with it
-        // off wants a look at the latest lines, not a mode change
-        let jump = Button::new()
-            .icon()
-            .width(Size::px(36.))
-            .height(Size::px(36.))
-            .tooltip(t("oneclient.components.log_viewer.jump_to_bottom"))
-            .tooltip_placement(TooltipPlacement::Left)
-            .on_press(move |_| scroll.scroll_to(ScrollPosition::End, Direction::Vertical))
-            .secondary()
-            .child(Icon::new(IconType::ChevronsDown).size(18.));
-
-        let toggle = Button::new()
+        let button = Button::new()
             .icon()
             .width(Size::px(36.))
             .height(Size::px(36.))
             .tooltip(t("oneclient.components.log_viewer.auto_scroll"))
             .tooltip_placement(TooltipPlacement::Left)
-            .on_press(move |_| {
-                let turning_on = !*auto_scroll.peek();
-                auto_scroll.toggle();
-                // Re-enabling from mid-log has to land on the newest line, not
-                // wait for the next one to arrive
-                if turning_on {
-                    scroll.scroll_to(ScrollPosition::End, Direction::Vertical);
-                }
-            })
+            .on_press(move |_| auto_scroll.toggle())
             .child(Icon::new(IconType::ChevronDown).size(18.));
 
         rect()
             .position(Position::new_absolute().bottom(16.).right(22.))
-            .vertical()
-            .spacing(8.)
             // Above the ScrollArea thumbs (Layer 999) so it paints and takes pointer events on top
             .layer(Layer::Relative(1000))
-            .child(jump)
-            .child(if on { toggle.primary() } else { toggle.secondary() })
+            .child(if on { button.primary() } else { button.secondary() })
     }
 }
 

@@ -731,7 +731,8 @@ impl Component for AccountRow {
             })
             .a11y_role(AccessibilityRole::Button)
             .maybe(!is_default && !signed_out, |el| {
-                el.on_press(move |_| set_default.mutate(SetDefaultAccountKeys { id: Some(id) }))
+                el.cursor(CursorIcon::Pointer)
+                    .on_press(move |_| set_default.mutate(SetDefaultAccountKeys { id: Some(id) }))
             })
             .child(
                 rect().opacity(identity_opacity).child(

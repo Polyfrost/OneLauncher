@@ -978,7 +978,7 @@ mod tests {
         let own = Uuid::from_u128(9);
         let mut chat = ChatState {
             owner: Some(own),
-            ..Default::default()
+            ..ChatState::default()
         };
 
         let received = chat.receive(7, live(1, own), false, SocialTab::Chat);
@@ -1586,7 +1586,7 @@ mod tests {
 
         let mut chat = ChatState {
             owner: Some(me),
-            ..Default::default()
+            ..ChatState::default()
         };
         assert_eq!(chat.online_count(&members), 0);
 
@@ -1608,7 +1608,7 @@ mod tests {
 
         let mut chat = ChatState {
             owner: Some(me),
-            ..Default::default()
+            ..ChatState::default()
         };
         chat.set_conversations(vec![
             shared_group(1, vec![me, member]),

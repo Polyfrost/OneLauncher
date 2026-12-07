@@ -522,12 +522,12 @@ mod tests {
         let account = |kind| MinecraftAccount {
             id: id(1),
             username: "player".to_string(),
+            appearance: Some(oneclient_auth::AccountAppearance::default()),
             access_token: "token".to_string(),
             refresh_token: String::new(),
             expires: Utc::now(),
             kind,
             signed_out: false,
-            appearance: None,
         };
         let microsoft = oneclient_auth::AccountKind::Microsoft;
         let offline = oneclient_auth::AccountKind::Offline;

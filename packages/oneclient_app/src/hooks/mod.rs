@@ -5,6 +5,7 @@ mod debounce;
 mod hold_countdown;
 mod overlay_claims;
 mod queries;
+mod search_targets;
 mod selection;
 mod shortcut_actions;
 mod sync_actions;
@@ -19,8 +20,11 @@ pub use chat::{
 pub use debounce::use_debounced;
 pub use hold_countdown::use_hold_countdown;
 pub use overlay_claims::{
-    OverlayClaims, use_overlay_claim, use_overlay_claim_when, use_overlay_claims,
-    use_provide_overlay_claims,
+    EnclosingOverlays, OverlayClaims, use_enclosing_overlays, use_overlay_claim,
+    use_overlay_claim_when, use_overlay_claims, use_provide_overlay_claims,
+};
+pub use search_targets::{
+    SearchTargets, use_provide_search_targets, use_search_target, use_search_targets,
 };
 pub use selection::{Selection, use_selection};
 pub use view_state::{PersistedView, use_view_state};
@@ -77,7 +81,8 @@ pub use queries::{
     query_error, query_is_busy, query_is_loading, refresh_version_art_gallery,
     reset_login_code_dedup, resolve_art_url, search_items, search_pending, search_total,
     settled_or_loading, stale_hashes, terms_document, terms_error, terms_is_loading, try_account,
-    try_accounts, try_cluster_analytics, try_cluster_logs, try_cluster_screenshots,
+    try_accounts, try_cluster_analytics, try_cluster_logs, try_cluster_schematics,
+    try_cluster_screenshots, use_cluster_schematics, use_schematic_folder_watch,
     try_default_account, try_game_profile, try_global_analytics, try_leftovers, try_log_content,
     try_storage_report, use_account, use_accounts, use_add_microsoft_account,
     use_add_offline_account, use_available_bundles, use_begin_microsoft_login,
@@ -92,15 +97,17 @@ pub use queries::{
     use_migratable_routes, use_migration, use_modpack_sources, use_mods_folder_sync,
     use_named_profiles, use_onboarding_bundles, use_package_categories, use_package_meta_batch,
     use_package_project, use_package_search, use_package_updates, use_package_versions_when,
-    use_player_profile, use_player_skin, use_project_web_urls, use_provider_versions,
-    use_refresh_account, use_refresh_all_accounts, use_remove_account, use_screenshot_action,
-    use_screenshot_folder_watch, use_set_default_account, use_set_offline_appearance,
-    use_shadowed_mods, use_shared_groups, use_storage_action, use_storage_report, use_terms,
-    use_upload_log, use_version_art, use_version_art_gallery, use_version_loaders,
-    use_version_metadata, use_versions, version_list, versions_metadata, versions_total,
+    use_packs_folder_watch, use_player_profile, use_player_skin, use_project_web_urls,
+    use_provider_versions, use_refresh_account, use_refresh_all_accounts, use_remove_account,
+    use_screenshot_action, use_screenshot_folder_watch, use_set_default_account,
+    use_set_offline_appearance, use_shadowed_mods, use_shared_groups, use_storage_action,
+    use_storage_report, use_terms, use_upload_log, use_version_art, use_version_art_gallery,
+    use_version_loaders, use_version_metadata, use_versions, version_list, versions_metadata,
+    versions_total,
 };
 pub use queries::{BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation};
 pub use queries::{GraphicsBackendQuery, use_graphics_backend, use_has_game_options};
+pub use queries::ClusterSchematicsQuery;
 pub(crate) use queries::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,
 };

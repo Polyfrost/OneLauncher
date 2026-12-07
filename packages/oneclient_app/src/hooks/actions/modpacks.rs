@@ -24,9 +24,7 @@ use crate::notifications::{
     BlockedDownloads, ExistingPackView, FlaggedChoice, ModpackConfirm, ModpackImportView,
 };
 use crate::state::AppChannel;
-use crate::utils::count_label;
-
-const MAX_LISTED: usize = 3;
+use crate::utils::{count_label, listed};
 
 enum JobSlot {
     Idle,
@@ -1125,20 +1123,6 @@ fn notify_outcome(
         ))
         .error()
         .send();
-}
-
-pub(crate) fn listed(names: impl Iterator<Item = String>) -> String {
-    let names: Vec<String> = names.collect();
-    let shown = names
-        .iter()
-        .take(MAX_LISTED)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    match names.len().saturating_sub(MAX_LISTED) {
-        0 => shown,
-        extra => tf("oneclient.actions.listed.more", &[&shown, &extra]),
-    }
 }
 
 #[cfg(test)]

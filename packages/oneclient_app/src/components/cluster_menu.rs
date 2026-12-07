@@ -28,11 +28,7 @@ impl ClusterMenuTarget {
 }
 
 pub fn cluster_title(cluster: &Cluster) -> String {
-    if cluster.user_created {
-        cluster.name.clone()
-    } else {
-        format!("{} {}", cluster.mc_version, cluster.mc_loader)
-    }
+    cluster.name.clone()
 }
 
 pub(crate) fn cluster_menu_entries(cluster_id: i64) -> [(IconType, &'static str, Route); 7] {

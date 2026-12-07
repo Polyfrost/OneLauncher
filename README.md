@@ -18,7 +18,7 @@ Install OneClient Abasing Edition from this repository's [releases](https://gith
 Upstream OneClient installs from [polyfrost.org/projects/oneclient](https://polyfrost.org/projects/oneclient)
 as well as [Polyfrost's GitHub releases](https://github.com/Polyfrost/OneLauncher/releases/latest).
 
-| Windows (x86_64) | macOS (Intel & Apple Silicon) | Linux (x86_64)                                          |
+| Windows (x86_64 & ARM64) | macOS (Intel & Apple Silicon) | Linux (x86_64)                                          |
 |------------------|-------------------------------|---------------------------------------------------------|
 | Installer 🔄      | DMG 🔄                        | AppImage 🔄                                             |
 |                  | App Bundle 🔄                 | DEB                                                     |
@@ -112,7 +112,7 @@ and uses the new entry as the GitHub release body, which is what the launcher's 
 | Workflow | Runs | Produces |
 |---|---|---|
 | CI | every push to `main` and every PR | format check, clippy and the test suite |
-| OneClient Dev Builds (Unsigned) | every push to `main` | a numbered prerelease `oneclient-<version>-dev.N` with installers for Windows x86_64, macOS (Intel & Apple Silicon) and Linux x86_64, plus `SHA256SUMS.txt` |
+| OneClient Dev Builds (Unsigned) | every push to `main` | a numbered prerelease `oneclient-<version>-dev.N` with installers for Windows x86_64 & ARM64, macOS (Intel & Apple Silicon) and Linux x86_64, plus `SHA256SUMS.txt` |
 | OneClient Release Build (Unsigned) | manual dispatch | consumes change files, bumps the version, tags `oneclient-<version>` and publishes installers + `SHA256SUMS.txt` |
 
 Dev builds are cut automatically from `main`: every push lands its own tagged prerelease, so old builds stay

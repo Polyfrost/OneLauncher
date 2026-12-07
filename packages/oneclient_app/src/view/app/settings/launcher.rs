@@ -64,11 +64,6 @@ impl Component for SettingsLauncher {
             move || v
         });
 
-        let allow_parallel = use_state({
-            let v = settings.allow_parallel_running_clusters;
-            move || v
-        });
-
         let auto_update = use_state({
             let v = settings.auto_update;
             move || v
@@ -76,6 +71,11 @@ impl Component for SettingsLauncher {
 
         let skip_drop_prompt = use_state({
             let v = settings.skip_file_drop_prompt;
+            move || v
+        });
+
+        let allow_parallel = use_state({
+            let v = settings.allow_parallel_running_clusters;
             move || v
         });
 
@@ -88,9 +88,9 @@ impl Component for SettingsLauncher {
             let tray = *show_tray_icon.read();
             let behaviour = *launch_behaviour.read();
             let game_log = *open_game_log.read();
-            let parallel = *allow_parallel.read();
             let auto_update = *auto_update.read();
             let skip_drop_prompt = *skip_drop_prompt.read();
+            let parallel = *allow_parallel.read();
             if *first.peek() {
                 first.set(false);
                 return;
@@ -103,9 +103,9 @@ impl Component for SettingsLauncher {
                 next.show_tray_icon = tray;
                 next.launch_behaviour = behaviour;
                 next.open_game_log_on_launch = game_log;
-                next.allow_parallel_running_clusters = parallel;
                 next.auto_update = auto_update;
                 next.skip_file_drop_prompt = skip_drop_prompt;
+                next.allow_parallel_running_clusters = parallel;
             });
         });
 

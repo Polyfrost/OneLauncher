@@ -1,4 +1,5 @@
 pub mod api;
+pub mod colors;
 pub mod instances;
 mod models;
 mod packets;
@@ -53,6 +54,12 @@ pub enum PlusError {
 
     #[error("Poly+ request failed (HTTP {status}): {body}")]
     Api { status: u16, body: String },
+
+    #[error("the Poly+ session isn't connected")]
+    NotConnected,
+
+    #[error("Poly+ refused the request ({code}): {message}")]
+    Rejected { code: String, message: String },
 
     #[error("could not build the Poly+ client: {0}")]
     Client(String),

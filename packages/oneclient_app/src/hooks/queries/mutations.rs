@@ -1,12 +1,13 @@
 use freya::query::{Mutation, MutationCapability, QueriesStorage, UseMutation, use_mutation};
-use oneclient_common::domain::GameLoader;
+use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::LiveSync;
+use oneclient_core::clusters::Cluster;
 use oneclient_db::models::{ClusterId, ClusterKind};
 use std::path::PathBuf;
 
 use super::bundles::{
-    BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery, ImportedModpacksQuery,
-    ModpackSourcesQuery, UNCREATED_CLUSTER, bundle_plan,
+    AvailableBundlesQuery, BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery,
+    ImportedModpacksQuery, ModpackSourcesQuery, UNCREATED_CLUSTER, bundle_plan,
 };
 use super::cluster_content::{
     ClusterContentQuery, FolderPacksQuery, MigratableRoutesQuery, ShadowedModsQuery,
@@ -74,6 +75,11 @@ pub async fn invalidate_cluster_queries() {
     timed(
         "bundle_updates",
         QueriesStorage::<BundleUpdatesQuery>::invalidate_all(),
+    )
+    .await;
+    timed(
+        "available_bundles",
+        QueriesStorage::<AvailableBundlesQuery>::invalidate_all(),
     )
     .await;
     timed(
@@ -266,11 +272,13 @@ pub enum ClusterAction {
     },
     SetFolderPackEnabled {
         cluster_id: ClusterId,
+        content_type: ContentType,
         name: String,
         enabled: bool,
     },
     RemoveFolderPack {
         cluster_id: ClusterId,
+        content_type: ContentType,
         name: String,
         enabled: bool,
     },
@@ -301,6 +309,10 @@ pub enum ClusterAction {
     },
     DeleteSharedGroup {
         name: String,
+    },
+    SetSharedPacks {
+        cluster_id: ClusterId,
+        enabled: bool,
     },
     VerifyFiles {
         cluster_id: ClusterId,
@@ -334,6 +346,14 @@ pub enum ClusterAction {
         cluster_id: ClusterId,
     },
     Batch(Vec<ClusterAction>),
+}
+
+impl ClusterMutation {
+    pub async fn run_detached(action: ClusterAction) -> Result<Option<ClusterId>, String> {
+        let result = Self.run(&action).await;
+        Self.on_settled(&action, &result).await;
+        result
+    }
 }
 
 impl MutationCapability for ClusterMutation {
@@ -398,21 +418,39 @@ impl MutationCapability for ClusterMutation {
             }
             ClusterAction::SetFolderPackEnabled {
                 cluster_id,
+                content_type,
                 name,
                 enabled,
             } => {
-                folder_pack_op(&state, *cluster_id, |dir| async move {
-                    oneclient_core::game::set_folder_pack_enabled(&dir, name, *enabled).await
+                let launcher = state.clone();
+                folder_pack_op(&state, *cluster_id, |cluster| async move {
+                    oneclient_core::game::set_folder_pack_enabled(
+                        &launcher.services,
+                        &cluster,
+                        *content_type,
+                        name,
+                        *enabled,
+                    )
+                    .await
                 })
                 .await
             }
             ClusterAction::RemoveFolderPack {
                 cluster_id,
+                content_type,
                 name,
                 enabled,
             } => {
-                folder_pack_op(&state, *cluster_id, |dir| async move {
-                    oneclient_core::game::remove_folder_pack(&dir, name, *enabled).await
+                let launcher = state.clone();
+                folder_pack_op(&state, *cluster_id, |cluster| async move {
+                    oneclient_core::game::remove_folder_pack(
+                        &launcher.services,
+                        &cluster,
+                        *content_type,
+                        name,
+                        *enabled,
+                    )
+                    .await
                 })
                 .await
             }
@@ -583,6 +621,16 @@ impl MutationCapability for ClusterMutation {
             ClusterAction::DeleteSharedGroup { name } => state
                 .clusters
                 .delete_shared_group(name)
+                .await
+                .map_err(|err| oneclient_content::ContentError::InvalidData {
+                    reason: err.to_string(),
+                }),
+            ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled,
+            } => state
+                .clusters
+                .set_shared_packs(*cluster_id, *enabled)
                 .await
                 .map_err(|err| oneclient_content::ContentError::InvalidData {
                     reason: err.to_string(),
@@ -907,7 +955,7 @@ async fn folder_pack_op<F, Fut>(
     op: F,
 ) -> Result<(), oneclient_content::ContentError>
 where
-    F: FnOnce(PathBuf) -> Fut,
+    F: FnOnce(Cluster) -> Fut,
     Fut: std::future::Future<Output = std::io::Result<()>>,
 {
     let invalid = |err: &dyn std::fmt::Display| oneclient_content::ContentError::InvalidData {
@@ -918,8 +966,7 @@ where
         .get(cluster_id)
         .await
         .map_err(|e| invalid(&e))?;
-    let dir = cluster.game_dir().map_err(|e| invalid(&e))?;
-    op(dir).await.map_err(|e| invalid(&e))
+    op(cluster).await.map_err(|e| invalid(&e))
 }
 
 fn notify_reset(

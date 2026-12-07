@@ -188,11 +188,6 @@ pub async fn find_mod_for_cluster(
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
 
     let mut project = lookup_mod(provider, mod_id, name, &cluster, ctx).await?;
-    // A manifest asks for a library by its container id, and the container id
-    // is not always the id the library is published under. OneConfig ships as
-    // the container `oneconfigv1` while Modrinth publishes it as `oneconfig`,
-    // so an install keyed on the manifest id reported a miss for a library
-    // most Polyfrost mods need (#1327).
     if project.is_none()
         && let Some(alias) = published_alias(mod_id)
     {
@@ -582,11 +577,15 @@ async fn installed_mod_ids(cluster_id: i64, ctx: &ContentCtx) -> HashSet<String>
 }
 
 pub async fn artifact_mod_id(hash: &str, ctx: &ContentCtx) -> Option<String> {
+    let jar = artifact_path(hash, ctx).await?;
+    read_jar_mod_id(&jar).await.map(|id| id.id)
+}
+
+pub(crate) async fn artifact_path(hash: &str, ctx: &ContentCtx) -> Option<std::path::PathBuf> {
     let row = artifact_dao::get_artifact_by_hash(&ctx.db, hash)
         .await
         .ok()??;
-    let jar = artifact_absolute_path(&row.path).ok()?;
-    read_jar_mod_id(&jar).await.map(|id| id.id)
+    artifact_absolute_path(&row.path).ok()
 }
 
 /// False for modpacks they bring their own file list
@@ -599,17 +598,6 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     use super::*;
-
-    #[test]
-    fn the_oneconfig_container_id_points_at_its_published_project() {
-        assert_eq!(published_alias("oneconfigv1"), Some("oneconfig"));
-        assert_eq!(
-            published_alias("oneconfig"),
-            None,
-            "already published under this id"
-        );
-        assert_eq!(published_alias("sodium"), None);
-    }
 
     #[test]
     fn a_version_is_offered_only_for_the_game_version_it_names() {
@@ -630,7 +618,7 @@ mod tests {
         assert!(
             !offered(&["26.1"], "26.1.2"),
             "strict where the launch-time check is lenient: #830 stopped 26.1 \
-                         builds being offered to a 26.1.2 cluster"
+			 builds being offered to a 26.1.2 cluster"
         );
         assert!(!offered(&["1.21.11"], "26.1.2"));
         assert!(

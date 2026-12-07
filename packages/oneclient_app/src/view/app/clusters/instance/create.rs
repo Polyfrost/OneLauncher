@@ -414,9 +414,9 @@ impl Component for CreateInstanceModal {
                 } else if last {
                     if let Some(action) = action.clone() {
                         if let Some(invite_id) = invite {
-                            dispatch.create_cluster_and_join(mutation, action, invite_id);
+                            dispatch.create_cluster_and_join(action, invite_id);
                         } else if let Some(source) = migrate_from {
-                            dispatch.create_cluster_and_migrate(mutation, action, source);
+                            dispatch.create_cluster_and_migrate(action, source);
                         } else {
                             mutation.mutate(action);
                         }

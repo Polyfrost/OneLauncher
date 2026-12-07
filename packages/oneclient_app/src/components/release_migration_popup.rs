@@ -11,8 +11,8 @@ use oneclient_content::packages::release_migration::{
     ReleaseMigrationSkip, SkipReason, WAITLIST_DAYS,
 };
 use oneclient_content::packages::{CachedPackageMeta, ProviderId};
-use oneclient_core::clusters::Cluster;
 
+use crate::components::cluster_menu::cluster_title;
 use crate::components::{
     Button, Dropdown, DynamicArt, Icon, IconType, OverlayPopup, ScrollArea, checkbox_labeled,
 };
@@ -82,10 +82,6 @@ fn blocked_by_route(route: &Route) -> bool {
             | Route::OnboardingBundles {}
             | Route::OnboardingSummary {}
     )
-}
-
-fn cluster_title(cluster: &Cluster) -> String {
-    cluster.name.clone()
 }
 
 fn selection_key(package: &ReleaseMigrationPackage, source_id: i64) -> SelectionKey {

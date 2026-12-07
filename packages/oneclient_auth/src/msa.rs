@@ -17,6 +17,7 @@ use uuid::Uuid;
 use super::data::{AccountKind, BrowserLogin, DeviceCodeLogin, LoginPageCopy, MinecraftAccount};
 use super::error::{MinecraftAuthError, MinecraftAuthStep, friendly_xbox_error};
 use oneclient_common::constants::{MICROSOFT_CLIENT_ID, MINECRAFT_SCOPES};
+use oneclient_common::escape_markup;
 
 const DEVICE_CODE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 
@@ -101,8 +102,7 @@ pub struct PendingBrowserLogin {
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn begin_browser_login(
     page_copy: LoginPageCopy,
-) -> Result<(BrowserLogin, PendingBrowserLogin), MinecraftAuthError>
-{
+) -> Result<(BrowserLogin, PendingBrowserLogin), MinecraftAuthError> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|err| MinecraftAuthError::LoopbackBind(err.to_string()))?;
@@ -251,9 +251,11 @@ fn redirect_page_html(page: RedirectPage, copy: &LoginPageCopy) -> String {
             copy.failed_body.as_str(),
         ),
     };
+    let heading = escape_markup(heading);
+    let detail = escape_markup(detail);
 
     format!(
-        r##"<!doctype html><html lang="en"><head>
+        r##"<!doctype html><html><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OneClient</title>
@@ -292,8 +294,8 @@ p{{font-size:14px;line-height:1.55;color:#6b7280}}
 <body>
   <main class="card">
     <div class="badge">{glyph}</div>
-    <h1>{heading}</h1>
-    <p>{detail}</p>
+    <h1 dir="auto">{heading}</h1>
+    <p dir="auto">{detail}</p>
   </main>
 </body></html>"##
     )

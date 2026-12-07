@@ -16,12 +16,13 @@ use crate::env_audit::HardwareProfile;
 pub use bench_agent::{
     BENCHMARK_AGENT_CONFIG_FILE, BENCHMARK_AGENT_DIR_NAME, BENCHMARK_AGENT_JAR_BYTES,
     BENCHMARK_AGENT_JAR_NAME, BENCHMARK_TELEMETRY_FILE, PreparedBenchmarkAgent,
-    RecordedPassTelemetry, cleanup_benchmark_agent, inspect_embedded_agent_entries,
-    prepare_pass_benchmark_agent, read_pass_telemetry,
+    RecordedPassTelemetry, SPARK_JAVAAGENT_JAR_NAME, cleanup_benchmark_agent,
+    inspect_embedded_agent_entries, prepare_pass_benchmark_agent,
+    prepare_pass_benchmark_agent_with_spark, prepare_spark_javaagent_from_jar, read_pass_telemetry,
 };
 pub use categories::{
     ModCategory, ModEntry, classify_mod, discover_mods_in_dir, is_benchmark_pinned_mod,
-    sample_diagnostic_mod_set,
+    is_oneclient_base_or_spark_mod, sample_diagnostic_mod_set,
 };
 pub use graphics_api::{
     ApiComparisonScope, GraphicsApiPlan, GraphicsApiTestToggle, VulkanToggleMechanism,
@@ -78,6 +79,10 @@ pub enum BenchmarkPassKind {
     AdvancedNoQol,
     AdvancedNoUtility,
     ApiComparison { base_pass_id: String },
+    ExternalClientComparison {
+        launcher: String,
+        instance_name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +138,10 @@ pub struct BenchmarkPassResult {
     pub succeeded: bool,
     pub telemetry: SparkTelemetrySummary,
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub isolated_log_url: Option<String>,
+    #[serde(default)]
+    pub f3_debug_lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +340,28 @@ pub fn build_benchmark_plan(
 fn build_standard_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
     let all_ids: Vec<String> = active_mods.iter().map(|m| m.id.clone()).collect();
 
+    // Pass 2: Base Vanilla — disable external and performance mods, keeping only OneClient core,
+    // Spark, and their recursive required dependencies.
+    let vanilla_seeds: HashSet<String> = active_mods
+        .iter()
+        .filter(|m| {
+            let key = format!("{} {} {}", m.id, m.name, m.file_name);
+            is_oneclient_base_or_spark_mod(&key) || m.pinned_for_benchmark
+        })
+        .map(|m| m.id.clone())
+        .collect();
+    let vanilla_kept = resolve_required_dependency_closure(active_mods, &vanilla_seeds);
+
+    let mut vanilla_enabled = Vec::new();
+    let mut vanilla_disabled = Vec::new();
+    for m in active_mods {
+        if vanilla_kept.contains(&m.id) {
+            vanilla_enabled.push(m.id.clone());
+        } else {
+            vanilla_disabled.push(m.id.clone());
+        }
+    }
+
     let safe_seeds: HashSet<String> = active_mods
         .iter()
         .filter(|m| m.category == ModCategory::CorePerformance || m.pinned_for_benchmark)
@@ -356,14 +387,14 @@ fn build_standard_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
             kind: BenchmarkPassKind::StandardCurrent,
             graphics_backend: GraphicsBackend::OpenGl,
             excluded_categories: Vec::new(),
-            enabled_mods: all_ids.clone(),
+            enabled_mods: all_ids,
             disabled_mods: Vec::new(),
             safe_mode_only: false,
         },
         BenchmarkPass {
             index: 2,
             id: "standard_pass_2_vanilla".to_string(),
-            label: "Pass 2: Vanilla (No External Mods)".to_string(),
+            label: "Pass 2: Base Vanilla (OneClient Core + Spark)".to_string(),
             kind: BenchmarkPassKind::StandardVanilla,
             graphics_backend: GraphicsBackend::OpenGl,
             excluded_categories: vec![
@@ -374,8 +405,8 @@ fn build_standard_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
                 ModCategory::Utility,
                 ModCategory::Uncategorized,
             ],
-            enabled_mods: Vec::new(),
-            disabled_mods: all_ids,
+            enabled_mods: vanilla_enabled,
+            disabled_mods: vanilla_disabled,
             safe_mode_only: false,
         },
         BenchmarkPass {
@@ -559,8 +590,11 @@ mod tests {
 
         let pass2 = &plan.passes[1];
         assert_eq!(pass2.kind, BenchmarkPassKind::StandardVanilla);
-        assert!(pass2.enabled_mods.is_empty());
-        assert_eq!(pass2.disabled_mods.len(), mods.len());
+        assert!(pass2.enabled_mods.contains(&"spark".to_string()));
+        assert!(pass2.enabled_mods.contains(&"fabric-api".to_string()));
+        assert!(pass2.disabled_mods.contains(&"sodium".to_string()));
+        assert!(pass2.disabled_mods.contains(&"polydium".to_string()));
+        assert!(pass2.disabled_mods.contains(&"essential".to_string()));
 
         let pass3 = &plan.passes[2];
         assert_eq!(pass3.kind, BenchmarkPassKind::StandardSafeMode);
@@ -639,6 +673,8 @@ mod tests {
                 succeeded: true,
                 telemetry: SparkTelemetrySummary::default(),
                 notes: Vec::new(),
+                isolated_log_url: None,
+                f3_debug_lines: Vec::new(),
             }),
             Err(BenchmarkError::PassOrderMismatch {
                 expected: "standard_pass_1_current".to_string(),
@@ -656,6 +692,8 @@ mod tests {
                     ..SparkTelemetrySummary::default()
                 },
                 notes: Vec::new(),
+                isolated_log_url: None,
+                f3_debug_lines: Vec::new(),
             })
             .expect("record pass result");
         }
@@ -727,7 +765,11 @@ mod tests {
         let plan = build_benchmark_plan(&igpu, &mods, &BenchmarkRunConfig::default());
         let pass2_vanilla = &plan.passes[1];
         assert_eq!(pass2_vanilla.kind, BenchmarkPassKind::StandardVanilla);
-        assert!(pass2_vanilla.enabled_mods.is_empty());
+        assert!(pass2_vanilla.enabled_mods.contains(&"artifact:oneconfig".to_string()));
+        assert!(pass2_vanilla.enabled_mods.contains(&"artifact:polycompose".to_string()));
+        assert!(pass2_vanilla.enabled_mods.contains(&"artifact:flk".to_string()));
+        assert!(pass2_vanilla.disabled_mods.contains(&"artifact:polydium".to_string()));
+        assert!(pass2_vanilla.disabled_mods.contains(&"artifact:jade".to_string()));
 
         let pass3_safe = &plan.passes[2];
         assert_eq!(pass3_safe.kind, BenchmarkPassKind::StandardSafeMode);

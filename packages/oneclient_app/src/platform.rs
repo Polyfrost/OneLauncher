@@ -87,6 +87,20 @@ pub fn focus_window() {
     });
 }
 
+pub fn maximize_and_focus_window() {
+    let Some(id) = MAIN_WINDOW.get() else {
+        reopen_main_window();
+        return;
+    };
+
+    Platform::get().with_window(id, |win| {
+        win.set_visible(true);
+        win.set_minimized(false);
+        win.set_maximized(true);
+        win.focus_window();
+    });
+}
+
 fn reopen_main_window() {
     if REOPENING.replace(true) {
         return;

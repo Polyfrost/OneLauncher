@@ -27,6 +27,8 @@ pub struct DiagnosticPayload {
     pub benchmark_plan: Option<BenchmarkPlan>,
     pub benchmark_results: Vec<BenchmarkPassResult>,
     pub spark_profile_urls: Vec<String>,
+    #[serde(default)]
+    pub isolated_log_urls: Vec<String>,
 }
 
 impl DiagnosticPayload {
@@ -41,6 +43,7 @@ impl DiagnosticPayload {
             benchmark_plan: None,
             benchmark_results: Vec::new(),
             spark_profile_urls: Vec::new(),
+            isolated_log_urls: Vec::new(),
         }
     }
 
@@ -56,6 +59,9 @@ impl DiagnosticPayload {
         for result in &session.results {
             if let Some(url) = &result.telemetry.spark_report_url {
                 self.push_spark_url(url);
+            }
+            if let Some(log_url) = &result.isolated_log_url {
+                self.push_isolated_log_url(log_url);
             }
         }
         self.benchmark_results = session.results;
@@ -76,6 +82,13 @@ impl DiagnosticPayload {
         }
     }
 
+    fn push_isolated_log_url(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() && !self.isolated_log_urls.iter().any(|u| u == trimmed) {
+            self.isolated_log_urls.push(trimmed.to_string());
+        }
+    }
+
     pub fn render(&self, format: PayloadFormat) -> Result<String, serde_json::Error> {
         match format {
             PayloadFormat::Markdown => Ok(self.render_markdown()),
@@ -90,6 +103,38 @@ impl DiagnosticPayload {
         let _ = writeln!(out, "- **Schema Version:** v{}", self.schema_version);
         let _ = writeln!(out, "- **Launcher Version:** {}", self.launcher_version);
         let _ = writeln!(out, "- **Generated (UTC):** {}", self.generated_at_utc);
+
+        let _ = writeln!(out, "\n## Quick Links\n");
+        if !self.benchmark_results.is_empty() {
+            let _ = writeln!(out, "| Pass | Spark Profile | Isolated `latest.log` |");
+            let _ = writeln!(out, "| --- | --- | --- |");
+            for res in &self.benchmark_results {
+                let pass_label = self
+                    .benchmark_plan
+                    .as_ref()
+                    .and_then(|plan| plan.passes.iter().find(|p| p.id == res.pass_id))
+                    .map_or(res.pass_id.as_str(), |p| p.label.as_str());
+                let spark = res
+                    .telemetry
+                    .spark_report_url
+                    .as_deref()
+                    .unwrap_or("Not captured");
+                let isolated_log = res.isolated_log_url.as_deref().unwrap_or("Not uploaded");
+                let _ = writeln!(out, "| {pass_label} | {spark} | {isolated_log} |");
+            }
+        } else if !self.spark_profile_urls.is_empty() || !self.isolated_log_urls.is_empty() {
+            for url in &self.spark_profile_urls {
+                let _ = writeln!(out, "- **Spark Profile:** {url}");
+            }
+            for url in &self.isolated_log_urls {
+                let _ = writeln!(out, "- **Isolated `latest.log`:** {url}");
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "No Spark profiles or isolated `latest.log` URLs were generated in this session."
+            );
+        }
 
         let hw = &self.environment.hardware;
         let _ = writeln!(out, "\n## 1. Environment & Hardware Audit\n");
@@ -161,29 +206,62 @@ impl DiagnosticPayload {
             let _ = writeln!(out, "- **Live Headroom Warning:** {live}");
         }
 
-        let _ = writeln!(out, "\n## 3. Background Resource Consumers\n");
-        if self.environment.background_processes.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## 3. Background Resource Consumers & Startup Apps\n"
+        );
+        if !self.environment.processes_and_startup_audited {
             let _ = writeln!(
                 out,
-                "No background applications exceeded CPU/RAM thresholds."
+                "_Skipped (opt-in privacy toggle \"Audit background processes & startup apps\" was disabled)._"
             );
         } else {
-            let _ = writeln!(
-                out,
-                "| Application | Instances | CPU % | RAM (MiB) | % Usable | Flags |"
-            );
-            let _ = writeln!(out, "| --- | ---: | ---: | ---: | ---: | --- |");
-            for proc_alert in &self.environment.background_processes {
+            if self.environment.background_processes.is_empty() {
                 let _ = writeln!(
                     out,
-                    "| {} | {} | {:.1}% | {} | {:.1}% | {:?} |",
-                    proc_alert.name,
-                    proc_alert.instance_count,
-                    proc_alert.cpu_percent,
-                    proc_alert.memory_mb,
-                    proc_alert.memory_percent,
-                    proc_alert.reasons
+                    "No background applications exceeded CPU/RAM thresholds."
                 );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "| Application | Instances | CPU % | RAM (MiB) | % Usable | Flags |"
+                );
+                let _ = writeln!(out, "| --- | ---: | ---: | ---: | ---: | --- |");
+                for proc_alert in &self.environment.background_processes {
+                    let _ = writeln!(
+                        out,
+                        "| {} | {} | {:.1}% | {} | {:.1}% | {:?} |",
+                        proc_alert.name,
+                        proc_alert.instance_count,
+                        proc_alert.cpu_percent,
+                        proc_alert.memory_mb,
+                        proc_alert.memory_percent,
+                        proc_alert.reasons
+                    );
+                }
+            }
+
+            let _ = writeln!(
+                out,
+                "\n### Windows Startup Applications (`HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run`)\n"
+            );
+            if self.environment.startup_apps.is_empty() {
+                let _ = writeln!(out, "No `HKCU\\...\\Run` startup entries reported.");
+            } else {
+                let _ = writeln!(out, "| Startup Entry | Heavy | Command | Impact Note |");
+                let _ = writeln!(out, "| --- | :---: | --- | --- |");
+                for app in &self.environment.startup_apps {
+                    let heavy = if app.is_known_heavy { "Yes" } else { "No" };
+                    let note = app.impact_note.as_deref().unwrap_or("-");
+                    let _ = writeln!(
+                        out,
+                        "| {} | {} | `{}` | {} |",
+                        app.name,
+                        heavy,
+                        app.command.replace('`', "'"),
+                        note
+                    );
+                }
             }
         }
 
@@ -318,11 +396,11 @@ impl DiagnosticPayload {
         } else {
             let _ = writeln!(
                 out,
-                "\n| Pass ID | Backend | Status | Avg FPS | 1% Low | Avg MSPT | Max GC (ms) | Peak Heap (MiB) | Spark |"
+                "\n| Pass ID | Backend | Status | Avg FPS | 1% Low | Avg MSPT | Max GC (ms) | Peak Heap (MiB) | Spark | Isolated `latest.log` |"
             );
             let _ = writeln!(
                 out,
-                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |"
+                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"
             );
             for res in &self.benchmark_results {
                 let status = if res.succeeded { "OK" } else { "FAILED" };
@@ -339,11 +417,38 @@ impl DiagnosticPayload {
                     .spark_report_url
                     .as_deref()
                     .unwrap_or("-");
+                let isolated_log = res.isolated_log_url.as_deref().unwrap_or("-");
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
-                    res.pass_id, res.graphics_backend, status, avg_fps, low_fps, mspt, gc, heap, spark
+                    "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    res.pass_id,
+                    res.graphics_backend,
+                    status,
+                    avg_fps,
+                    low_fps,
+                    mspt,
+                    gc,
+                    heap,
+                    spark,
+                    isolated_log
                 );
+            }
+        }
+
+        let passes_with_f3: Vec<&BenchmarkPassResult> = self
+            .benchmark_results
+            .iter()
+            .filter(|res| !res.f3_debug_lines.is_empty())
+            .collect();
+        if !passes_with_f3.is_empty() {
+            let _ = writeln!(out, "\n### F3 Debug Screen Dump\n");
+            for res in passes_with_f3 {
+                let _ = writeln!(out, "#### `{}`\n", res.pass_id);
+                let _ = writeln!(out, "```text");
+                for line in &res.f3_debug_lines {
+                    let _ = writeln!(out, "{line}");
+                }
+                let _ = writeln!(out, "```\n");
             }
         }
 
@@ -522,7 +627,9 @@ mod tests {
         let ram_advice = evaluate_ram_allocation(&hardware, Some(8192));
         let audit = EnvironmentAudit {
             hardware: hardware.clone(),
+            processes_and_startup_audited: false,
             background_processes: Vec::new(),
+            startup_apps: Vec::new(),
             ram_advice,
             warnings: Vec::new(),
         };
@@ -582,6 +689,11 @@ mod tests {
                     peak_heap_mb: Some(2840),
                 },
                 notes: Vec::new(),
+                isolated_log_url: Some(format!("https://mclo.gs/log-{}", pass.id)),
+                f3_debug_lines: vec![
+                    "Minecraft 26.2 (26.2/fabric)".to_string(),
+                    "215 fps T: inf vsyncfast".to_string(),
+                ],
             })
             .expect("record pass");
         }
@@ -612,7 +724,13 @@ mod tests {
         let md = payload.render_markdown();
 
         assert!(md.contains("# OneLauncher Performance Diagnostic Report"));
-        assert!(md.contains("## 1. Environment & Hardware Audit"));
+        let quick_pos = md.find("## Quick Links").expect("Quick Links header");
+        let env_pos = md
+            .find("## 1. Environment & Hardware Audit")
+            .expect("Section 1 header");
+        assert!(quick_pos < env_pos, "Quick Links must appear before Section 1");
+        assert!(md.contains("https://mclo.gs/log-standard_pass_1_current"));
+        assert!(md.contains("opt-in privacy toggle"));
         assert!(md.contains("AMD Ryzen 5 8600G"));
         assert!(md.contains("## 2. Minecraft RAM Allocation Audit"));
         assert!(md.contains("Safe Cap:** 6144 MiB"));
@@ -620,6 +738,8 @@ mod tests {
         assert!(md.contains(r"C:\Users\<USER>\AppData\Roaming\PrismLauncher"));
         assert!(!md.contains("alice"));
         assert!(md.contains("## 6. Benchmark Architecture & Telemetry"));
+        assert!(md.contains("### F3 Debug Screen Dump"));
+        assert!(md.contains("215 fps T: inf vsyncfast"));
         assert!(md.contains("https://spark.lucko.me/standard_pass_1_current"));
         assert!(md.contains("215.4"));
     }
@@ -637,5 +757,6 @@ mod tests {
         assert_eq!(parsed.schema_version, DIAGNOSTIC_SCHEMA_VERSION);
         assert_eq!(parsed.benchmark_results.len(), 3);
         assert_eq!(parsed.spark_profile_urls.len(), 3);
+        assert_eq!(parsed.isolated_log_urls.len(), 3);
     }
 }

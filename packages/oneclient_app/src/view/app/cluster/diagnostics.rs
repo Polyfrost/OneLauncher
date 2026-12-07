@@ -13,8 +13,8 @@ use oneclient_diagnostics::{
 use tokio::sync::watch;
 
 use crate::components::{
-    Button, Icon, IconType, OverlayPopup, ScrollArea, Segment, SegmentedControl, Spinner,
-    popup_surface, progress_track, use_popup_intro,
+    Button, Dropdown, Icon, IconType, OverlayPopup, ScrollArea, Segment, SegmentedControl,
+    Spinner, checkbox_labeled, popup_surface, progress_track, use_popup_intro,
 };
 use crate::hooks::{use_dispatch, use_game_snapshot};
 use crate::launcher::{self, off_ui};
@@ -108,6 +108,11 @@ impl Component for DiagnosticsModal {
         let mut preflight = use_state(|| None::<Result<DiagnosticsPreflight, String>>);
         let mode = use_state(|| BenchmarkMode::Standard);
         let api_toggle = use_state(|| GraphicsApiTestToggle::Auto);
+        // Opt-in privacy & cross-client toggles — all unchecked by default
+        let audit_processes = use_state(|| false);
+        let include_external_configs = use_state(|| false);
+        let run_prism_benchmark = use_state(|| false);
+        let selected_prism_idx = use_state(|| 0usize);
         let mut progress = use_state(|| {
             get_active_run(cluster_id).map(|(rx, _)| rx.borrow().clone())
         });
@@ -219,9 +224,16 @@ impl Component for DiagnosticsModal {
             copied_again.set(false);
             stopping.set(false);
 
+            // Maximize and focus OneClient before launching automated benchmark passes
+            crate::platform::maximize_and_focus_window();
+
             let selected_mode = *mode.read();
             let selected_api = *api_toggle.read();
-            let (cluster_name, preflight_hardware) = match preflight
+            let selected_audit_processes = *audit_processes.read();
+            let selected_include_external = *include_external_configs.read();
+            let selected_run_prism = *run_prism_benchmark.read();
+            let prism_idx = *selected_prism_idx.read();
+            let (cluster_name, preflight_hardware, selected_prism_target) = match preflight
                 .read()
                 .as_ref()
                 .and_then(|res| res.as_ref().ok())
@@ -229,8 +241,16 @@ impl Component for DiagnosticsModal {
                 Some(pre) => (
                     pre.cluster_name.clone(),
                     Some(pre.environment_audit.hardware.clone()),
+                    if selected_run_prism {
+                        pre.prism_targets
+                            .get(prism_idx)
+                            .or_else(|| pre.prism_targets.first())
+                            .cloned()
+                    } else {
+                        None
+                    },
                 ),
-                None => (format!("Cluster {cluster_id}"), None),
+                None => (format!("Cluster {cluster_id}"), None, None),
             };
 
             let state = match launcher::state() {
@@ -317,6 +337,10 @@ impl Component for DiagnosticsModal {
                     payload_format: PayloadFormat::Markdown,
                     auto_upload: true,
                     copy_to_clipboard: true,
+                    audit_processes_and_startup: selected_audit_processes,
+                    include_external_launcher_configs: selected_include_external,
+                    run_cross_client_prism_benchmark: selected_run_prism,
+                    selected_prism_target,
                     benchmark_world_template: None,
                     preflight_hardware,
                 };
@@ -353,6 +377,10 @@ impl Component for DiagnosticsModal {
                 preflight.read().as_ref(),
                 mode,
                 api_toggle,
+                audit_processes,
+                include_external_configs,
+                run_prism_benchmark,
+                selected_prism_idx,
                 start_diagnostics,
                 move |_| open.set(false),
             ),
@@ -512,10 +540,15 @@ impl Component for DiagnosticsModal {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_idle_view(
     preflight: Option<&Result<DiagnosticsPreflight, String>>,
     mode: State<BenchmarkMode>,
     api_toggle: State<GraphicsApiTestToggle>,
+    audit_processes: State<bool>,
+    include_external_configs: State<bool>,
+    run_prism_benchmark: State<bool>,
+    mut selected_prism_idx: State<usize>,
     on_start: impl FnMut(Event<PressEventData>) + 'static,
     on_cancel: impl FnMut(Event<PressEventData>) + 'static,
 ) -> (Element, Element) {
@@ -561,6 +594,19 @@ fn render_idle_view(
             } else {
                 "Auto enables OpenGL vs. Vulkan comparison when supported on this Minecraft version."
             };
+
+            let prism_labels: Vec<String> = pre
+                .prism_targets
+                .iter()
+                .map(|t| t.display_label())
+                .collect();
+            let active_prism_idx = (*selected_prism_idx.read())
+                .min(prism_labels.len().saturating_sub(1));
+            let selected_prism_label = prism_labels
+                .get(active_prism_idx)
+                .cloned()
+                .unwrap_or_else(|| "Select Prism instance".to_string());
+            let show_prism_picker = *run_prism_benchmark.read();
 
             rect()
                 .vertical()
@@ -619,7 +665,7 @@ fn render_idle_view(
                             label()
                                 .text(match *mode.read() {
                                     BenchmarkMode::Standard => {
-                                        "Pass 1: Current profile -> Pass 2: Vanilla (no external mods) -> Pass 3: Safe Mode (Core Performance + deps)."
+                                        "Pass 1: Current Profile -> Pass 2: Base Vanilla (OneClient Core + Spark) -> Pass 3: Safe Mode (Core Performance + deps)."
                                     }
                                     BenchmarkMode::AdvancedDiagnostics => {
                                         "5-pass category isolation: Current -> No External/Online -> No HUD -> No QOL -> No Utility."
@@ -654,6 +700,62 @@ fn render_idle_view(
                                 .color(colors::fg_secondary()),
                         ),
                 )
+                .child(
+                    card_box(None)
+                        .child(section_title("Privacy & Optional Scopes (Opt-In)"))
+                        .child(checkbox_labeled(
+                            audit_processes,
+                            "Audit background processes & startup apps",
+                        ))
+                        .child(
+                            label()
+                                .text("Unchecked by default. Audits high-CPU/RAM apps & HKCU\\...\\Run startup bloatware.")
+                                .font_size(text_size(11.))
+                                .color(colors::fg_secondary()),
+                        )
+                        .child(checkbox_labeled(
+                            include_external_configs,
+                            "Include external launcher configs (Prism, Lunar)",
+                        ))
+                        .child(
+                            label()
+                                .text("Unchecked by default. Scrapes options.txt & culling flags from external launchers.")
+                                .font_size(text_size(11.))
+                                .color(colors::fg_secondary()),
+                        )
+                        .child(checkbox_labeled(
+                            run_prism_benchmark,
+                            "Run cross-client benchmark (Prism)",
+                        ))
+                        .maybe_child(show_prism_picker.then(|| {
+                            if prism_labels.is_empty() {
+                                label()
+                                    .text("No local Prism Launcher instances were detected on this machine.")
+                                    .font_size(text_size(11.))
+                                    .color(colors::code_warn())
+                                    .into_element()
+                            } else {
+                                rect()
+                                    .vertical()
+                                    .width(Size::fill())
+                                    .spacing(4.)
+                                    .child(
+                                        label()
+                                            .text("Shadow-profile target instance (cleaned up automatically after run):")
+                                            .font_size(text_size(11.))
+                                            .color(colors::fg_secondary()),
+                                    )
+                                    .child(
+                                        Dropdown::new(selected_prism_label, prism_labels)
+                                            .outlined()
+                                            .width(Size::fill())
+                                            .height(Size::px(30.))
+                                            .on_select(move |idx| selected_prism_idx.set(idx)),
+                                    )
+                                    .into_element()
+                            }
+                        })),
+                )
                 .child(info_card(
                     "World Injection & Auto-Load Route",
                     format!(
@@ -662,6 +764,7 @@ fn render_idle_view(
                     ),
                     None,
                 ))
+                .child(untouched_input_warning_banner())
                 .into_element()
         }
     };
@@ -707,6 +810,7 @@ fn render_running_view(
         .vertical()
         .width(Size::fill())
         .spacing(14.)
+        .child(untouched_input_warning_banner())
         .child(
             card_box(Some(colors::brand().with_a(120)))
                 .child(
@@ -976,12 +1080,20 @@ fn pass_row(entry: &PassProgressEntry) -> Element {
         .avg_fps
         .map_or_else(String::new, |fps| format!(" · {fps:.1} FPS"));
 
-    let detail = match (entry.duration_secs, &entry.spark_url) {
-        (Some(secs), Some(url)) => format!(
+    let detail = match (entry.duration_secs, &entry.spark_url, &entry.log_url) {
+        (Some(secs), Some(url), Some(log_url)) => format!(
+            "{backend_text} · {} active / {} off{fps_part} · {secs}s · {url} · Log: {log_url}",
+            entry.enabled_mod_count, entry.disabled_mod_count
+        ),
+        (Some(secs), Some(url), None) => format!(
             "{backend_text} · {} active / {} off{fps_part} · {secs}s · {url}",
             entry.enabled_mod_count, entry.disabled_mod_count
         ),
-        (Some(secs), None) => format!(
+        (Some(secs), None, Some(log_url)) => format!(
+            "{backend_text} · {} active / {} off{fps_part} · {secs}s · Log: {log_url}",
+            entry.enabled_mod_count, entry.disabled_mod_count
+        ),
+        (Some(secs), None, None) => format!(
             "{backend_text} · {} active / {} off{fps_part} · {secs}s",
             entry.enabled_mod_count, entry.disabled_mod_count
         ),
@@ -1057,6 +1169,29 @@ fn card_box(border_override: Option<Color>) -> Rect {
             1.,
             border_override.unwrap_or_else(colors::component_border),
         ))
+}
+
+fn untouched_input_warning_banner() -> Element {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .spacing(8.)
+        .padding(Gaps::new_symmetric(10., 12.))
+        .corner_radius(rounded(10.))
+        .background(colors::code_warn().with_a(28))
+        .border(border_all_color(1., colors::code_warn().with_a(160)))
+        .child(
+            rect().vertical().width(Size::flex(1.0)).child(
+                label()
+                    .text("! Please leave your mouse and keyboard untouched during the benchmark for best results. !")
+                    .font_size(text_size(12.))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .color(colors::code_warn()),
+            ),
+        )
+        .into_element()
 }
 
 fn info_card(title: &str, body: String, accent: Option<Color>) -> Element {

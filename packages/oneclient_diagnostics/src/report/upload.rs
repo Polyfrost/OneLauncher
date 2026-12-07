@@ -366,7 +366,9 @@ mod tests {
         let ram_advice = evaluate_ram_allocation(&hw, Some(8192));
         let audit = EnvironmentAudit {
             hardware: hw,
+            processes_and_startup_audited: false,
             background_processes: Vec::new(),
+            startup_apps: Vec::new(),
             ram_advice,
             warnings: Vec::new(),
         };

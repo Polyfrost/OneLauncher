@@ -42,8 +42,8 @@ pub use clusters::{
     estimate_cluster_download, required_java_major,
 };
 pub use diagnostics_runner::{
-    DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress, DiagnosticsRunOptions,
-    PassExecutionState, PassProgressEntry, extract_spark_urls_from_log,
+    DetectedPrismTarget, DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress,
+    DiagnosticsRunOptions, PassExecutionState, PassProgressEntry, extract_spark_urls_from_log,
     preflight_cluster_diagnostics, run_cluster_diagnostics,
 };
 pub use disable_warnings::{DisableWarnings, fetch_disable_warnings};

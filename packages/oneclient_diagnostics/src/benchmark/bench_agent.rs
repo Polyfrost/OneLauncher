@@ -4,11 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use async_zip::base::read::seek::ZipFileReader;
+use async_zip::base::write::ZipFileWriter;
+use async_zip::{Compression, ZipEntryBuilder};
 use oneclient_common::domain::GameLoader;
 use serde::{Deserialize, Serialize};
 
 pub const BENCHMARK_AGENT_DIR_NAME: &str = ".oneclient_diag";
 pub const BENCHMARK_AGENT_JAR_NAME: &str = "oneclient-diag-benchmark.jar";
+pub const SPARK_JAVAAGENT_JAR_NAME: &str = "spark-premain-agent.jar";
 pub const BENCHMARK_AGENT_CONFIG_FILE: &str = "oneclient_diag_bench.json";
 pub const BENCHMARK_TELEMETRY_FILE: &str = "oneclient_diag_telemetry.json";
 
@@ -26,6 +29,7 @@ pub const BENCHMARK_AGENT_JAR_BYTES: &[u8] =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedBenchmarkAgent {
     pub jar_path: PathBuf,
+    pub spark_agent_jar_path: Option<PathBuf>,
     pub config_path: PathBuf,
     pub telemetry_path: PathBuf,
     pub jvm_args: String,
@@ -47,6 +51,83 @@ pub struct RecordedPassTelemetry {
     pub gc_pause_ms_max: Option<f32>,
     #[serde(default)]
     pub peak_heap_mb: Option<u32>,
+    #[serde(default)]
+    pub f3_debug_lines: Vec<String>,
+}
+
+/// Builds a lightweight `-javaagent` wrapper JAR from the active Spark JAR by extracting Spark's
+/// shaded `Installer.class` (`me.lucko.spark.lib.bytebuddy.agent.Installer` or
+/// `net.bytebuddy.agent.Installer`) and writing a valid `META-INF/MANIFEST.MF` with `Premain-Class`.
+///
+/// This prevents JVM startup crashes on raw `spark-*.jar` archives that omit `Premain-Class` while
+/// pre-installing ByteBuddy's `Instrumentation` handle before mods initialize.
+pub fn prepare_spark_javaagent_from_jar(
+    spark_jar_path: &Path,
+    staging_dir: &Path,
+) -> Option<PathBuf> {
+    if !spark_jar_path.is_file() {
+        return None;
+    }
+    let spark_bytes = fs::read(spark_jar_path).ok()?;
+
+    let (installer_entry, installer_bytes): (String, Vec<u8>) = futures_lite::future::block_on(async {
+        let cursor = futures_lite::io::Cursor::new(&spark_bytes);
+        let mut reader = ZipFileReader::new(cursor).await.ok()?;
+        let mut target_idx: Option<(usize, String)> = None;
+        let mut fallback_idx: Option<(usize, String)> = None;
+
+        for (idx, stored) in reader.file().entries().iter().enumerate() {
+            let Ok(name) = std::str::from_utf8(stored.filename().as_bytes()) else {
+                continue;
+            };
+            if name == "me/lucko/spark/lib/bytebuddy/agent/Installer.class" {
+                target_idx = Some((idx, name.to_string()));
+                break;
+            }
+            if name.ends_with("/bytebuddy/agent/Installer.class") || name == "net/bytebuddy/agent/Installer.class" {
+                fallback_idx = Some((idx, name.to_string()));
+            }
+        }
+
+        let (idx, entry_name) = target_idx.or(fallback_idx)?;
+        let mut entry_reader = reader.reader_with_entry(idx).await.ok()?;
+        let mut class_bytes = Vec::new();
+        entry_reader.read_to_end_checked(&mut class_bytes).await.ok()?;
+        Some((entry_name, class_bytes))
+    })?;
+
+    let premain_class = installer_entry.strip_suffix(".class")?.replace('/', ".");
+    let manifest = format!(
+        "Manifest-Version: 1.0\r\n\
+         Premain-Class: {premain_class}\r\n\
+         Agent-Class: {premain_class}\r\n\
+         Can-Redefine-Classes: true\r\n\
+         Can-Retransform-Classes: true\r\n\
+         Can-Set-Native-Method-Prefix: true\r\n\r\n"
+    );
+
+    let agent_jar_bytes: Vec<u8> = futures_lite::future::block_on(async {
+        let mut writer = ZipFileWriter::new(Vec::new());
+        let manifest_builder =
+            ZipEntryBuilder::new("META-INF/MANIFEST.MF".into(), Compression::Stored);
+        writer
+            .write_entry_whole(manifest_builder, manifest.as_bytes())
+            .await
+            .ok()?;
+
+        let class_builder = ZipEntryBuilder::new(installer_entry.into(), Compression::Deflate);
+        writer
+            .write_entry_whole(class_builder, &installer_bytes)
+            .await
+            .ok()?;
+
+        writer.close().await.ok()
+    })?;
+
+    fs::create_dir_all(staging_dir).ok()?;
+    let out_path = staging_dir.join(SPARK_JAVAAGENT_JAR_NAME);
+    fs::write(&out_path, agent_jar_bytes).ok()?;
+    Some(out_path)
 }
 
 /// Extracts [`BENCHMARK_AGENT_JAR_BYTES`] into `<game_dir>/.oneclient_diag/` and writes the
@@ -58,11 +139,34 @@ pub fn prepare_pass_benchmark_agent(
     warmup_secs: u32,
     sample_duration_secs: u32,
 ) -> std::io::Result<PreparedBenchmarkAgent> {
+    prepare_pass_benchmark_agent_with_spark(
+        game_dir,
+        loader,
+        pass_id,
+        warmup_secs,
+        sample_duration_secs,
+        None,
+    )
+}
+
+/// Same as [`prepare_pass_benchmark_agent`], additionally staging `-javaagent:<spark_agent_jar>`
+/// when `spark_jar_path` is provided and exposes ByteBuddy's `Installer.class`.
+pub fn prepare_pass_benchmark_agent_with_spark(
+    game_dir: &Path,
+    loader: GameLoader,
+    pass_id: &str,
+    warmup_secs: u32,
+    sample_duration_secs: u32,
+    spark_jar_path: Option<&Path>,
+) -> std::io::Result<PreparedBenchmarkAgent> {
     let agent_dir = game_dir.join(BENCHMARK_AGENT_DIR_NAME);
     fs::create_dir_all(&agent_dir)?;
 
     let jar_path = agent_dir.join(BENCHMARK_AGENT_JAR_NAME);
     fs::write(&jar_path, BENCHMARK_AGENT_JAR_BYTES)?;
+
+    let spark_agent_jar_path =
+        spark_jar_path.and_then(|spark_jar| prepare_spark_javaagent_from_jar(spark_jar, &agent_dir));
 
     let telemetry_path = game_dir.join(BENCHMARK_TELEMETRY_FILE);
     let _ = fs::remove_file(&telemetry_path);
@@ -97,6 +201,13 @@ pub fn prepare_pass_benchmark_agent(
         }
     }
 
+    if let Some(ref spark_agent) = spark_agent_jar_path {
+        let spark_display = strip_verbatim_prefix(spark_agent);
+        args.push(format!("-javaagent:\"{spark_display}\""));
+        args.push("-XX:+IgnoreUnrecognizedVMOptions".to_string());
+        args.push("-XX:+EnableDynamicAgentLoading".to_string());
+    }
+
     args.push("-Doneclient.diag.active=true".to_string());
     if !sanitized_pass.is_empty() {
         args.push(format!("-Doneclient.diag.passId={sanitized_pass}"));
@@ -109,6 +220,7 @@ pub fn prepare_pass_benchmark_agent(
 
     Ok(PreparedBenchmarkAgent {
         jar_path,
+        spark_agent_jar_path,
         config_path,
         telemetry_path,
         jvm_args: args.join(" "),
@@ -246,5 +358,74 @@ mod tests {
         assert!(!prepared.jar_path.exists());
         assert!(!prepared.config_path.exists());
         assert!(!prepared.telemetry_path.exists());
+    }
+
+    #[test]
+    fn prepares_valid_spark_premain_javaagent_wrapper_from_spark_jar() {
+        let scratch = Scratch::new("spark_agent");
+        let game_dir = scratch.path().join("Instance263");
+        let mods_dir = game_dir.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+
+        let fake_spark_jar = mods_dir.join("spark-1.10.187-fabric.jar");
+        let fake_spark_bytes: Vec<u8> = futures_lite::future::block_on(async {
+            let mut writer = ZipFileWriter::new(Vec::new());
+            writer
+                .write_entry_whole(
+                    ZipEntryBuilder::new("META-INF/MANIFEST.MF".into(), Compression::Stored),
+                    b"Manifest-Version: 1.0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            writer
+                .write_entry_whole(
+                    ZipEntryBuilder::new(
+                        "me/lucko/spark/lib/bytebuddy/agent/Installer.class".into(),
+                        Compression::Stored,
+                    ),
+                    b"\xCA\xFE\xBA\xBEtest-installer-bytecode",
+                )
+                .await
+                .unwrap();
+            writer.close().await.unwrap()
+        });
+        fs::write(&fake_spark_jar, fake_spark_bytes).unwrap();
+
+        let prepared = prepare_pass_benchmark_agent_with_spark(
+            &game_dir,
+            GameLoader::Fabric,
+            "standard_pass_1_current",
+            3,
+            30,
+            Some(&fake_spark_jar),
+        )
+        .expect("prepare with spark");
+
+        let agent_jar = prepared
+            .spark_agent_jar_path
+            .as_ref()
+            .expect("staged spark premain agent");
+        assert!(agent_jar.is_file());
+        assert!(prepared.jvm_args.contains("-javaagent:\""));
+        assert!(prepared.jvm_args.contains("spark-premain-agent.jar"));
+
+        let agent_bytes = fs::read(agent_jar).unwrap();
+        let manifest_text: String = futures_lite::future::block_on(async {
+            let mut reader = ZipFileReader::new(futures_lite::io::Cursor::new(&agent_bytes))
+                .await
+                .unwrap();
+            let idx = reader
+                .file()
+                .entries()
+                .iter()
+                .position(|e| e.filename().as_bytes() == b"META-INF/MANIFEST.MF")
+                .unwrap();
+            let mut er = reader.reader_with_entry(idx).await.unwrap();
+            let mut out = Vec::new();
+            er.read_to_end_checked(&mut out).await.unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        assert!(manifest_text.contains("Premain-Class: me.lucko.spark.lib.bytebuddy.agent.Installer"));
+        assert!(manifest_text.contains("Can-Retransform-Classes: true"));
     }
 }

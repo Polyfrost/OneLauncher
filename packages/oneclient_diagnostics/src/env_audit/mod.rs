@@ -2,6 +2,7 @@ pub mod gpu;
 pub mod hardware;
 pub mod processes;
 pub mod ram_advisor;
+pub mod startup;
 
 use std::fmt::{self, Write as _};
 
@@ -13,11 +14,31 @@ pub use processes::{BackgroundProcessAlert, ProcessAlertReason, ProcessThreshold
 pub use ram_advisor::{
     RamAllocationAdvice, RamAllocationStatus, RamBudgetBreakdown, evaluate_ram_allocation,
 };
+pub use startup::{
+    StartupAppEntry, classify_startup_bloatware, collect_windows_startup_apps,
+    parse_reg_query_run_output,
+};
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditConfig {
     pub configured_mc_ram_mb: Option<u32>,
     pub process_thresholds: ProcessThresholds,
+    #[serde(default = "default_include_processes_and_startup")]
+    pub include_processes_and_startup: bool,
+}
+
+const fn default_include_processes_and_startup() -> bool {
+    true
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            configured_mc_ram_mb: None,
+            process_thresholds: ProcessThresholds::default(),
+            include_processes_and_startup: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,7 +69,11 @@ pub struct AuditWarning {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnvironmentAudit {
     pub hardware: HardwareProfile,
+    #[serde(default)]
+    pub processes_and_startup_audited: bool,
     pub background_processes: Vec<BackgroundProcessAlert>,
+    #[serde(default)]
+    pub startup_apps: Vec<StartupAppEntry>,
     pub ram_advice: RamAllocationAdvice,
     pub warnings: Vec<AuditWarning>,
 }
@@ -130,29 +155,44 @@ impl EnvironmentAudit {
             let _ = writeln!(out, "Live Headroom Warning: {headroom}");
         }
 
-        let _ = writeln!(out, "\n--- Background Resource Consumers ---");
-        if self.background_processes.is_empty() {
+        let _ = writeln!(out, "\n--- Background Resource Consumers & Startup Apps ---");
+        if !self.processes_and_startup_audited {
             let _ = writeln!(
                 out,
-                "No background applications exceeded CPU/RAM thresholds."
+                "Skipped (opt-in privacy toggle \"Audit background processes & startup apps\" is disabled)."
             );
         } else {
-            for proc_alert in &self.background_processes {
-                let instances = if proc_alert.instance_count > 1 {
-                    format!(" ({} processes)", proc_alert.instance_count)
-                } else {
-                    String::new()
-                };
+            if self.background_processes.is_empty() {
                 let _ = writeln!(
                     out,
-                    "  - {}{}: {:.1}% CPU, {} MiB RAM ({:.1}% of usable) [{:?}]",
-                    proc_alert.name,
-                    instances,
-                    proc_alert.cpu_percent,
-                    proc_alert.memory_mb,
-                    proc_alert.memory_percent,
-                    proc_alert.reasons
+                    "No background applications exceeded CPU/RAM thresholds."
                 );
+            } else {
+                for proc_alert in &self.background_processes {
+                    let instances = if proc_alert.instance_count > 1 {
+                        format!(" ({} processes)", proc_alert.instance_count)
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  - {}{}: {:.1}% CPU, {} MiB RAM ({:.1}% of usable) [{:?}]",
+                        proc_alert.name,
+                        instances,
+                        proc_alert.cpu_percent,
+                        proc_alert.memory_mb,
+                        proc_alert.memory_percent,
+                        proc_alert.reasons
+                    );
+                }
+            }
+
+            if !self.startup_apps.is_empty() {
+                let _ = writeln!(out, "Startup Apps (HKCU\\...\\Run): {}", self.startup_apps.len());
+                for app in &self.startup_apps {
+                    let tag = if app.is_known_heavy { "[HEAVY]" } else { "[OK]" };
+                    let _ = writeln!(out, "  - {tag} {}: {}", app.name, app.command);
+                }
             }
         }
 
@@ -182,25 +222,46 @@ pub fn run_environment_audit(configured_mc_ram_mb: Option<u32>) -> EnvironmentAu
 }
 
 #[must_use]
+pub fn run_environment_audit_opt_in(
+    configured_mc_ram_mb: Option<u32>,
+    include_processes_and_startup: bool,
+) -> EnvironmentAudit {
+    run_environment_audit_with(&AuditConfig {
+        configured_mc_ram_mb,
+        include_processes_and_startup,
+        ..AuditConfig::default()
+    })
+}
+
+#[must_use]
 pub fn run_environment_audit_with(config: &AuditConfig) -> EnvironmentAudit {
     let hardware = hardware::collect_hardware_profile();
-    let background_processes = processes::collect_background_process_alerts(
-        hardware.cpu.logical_cores,
-        hardware.memory.total_usable_bytes,
-        &config.process_thresholds,
-    );
+    let (background_processes, startup_apps) = if config.include_processes_and_startup {
+        (
+            processes::collect_background_process_alerts(
+                hardware.cpu.logical_cores,
+                hardware.memory.total_usable_bytes,
+                &config.process_thresholds,
+            ),
+            startup::collect_windows_startup_apps(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let ram_advice = evaluate_ram_allocation(&hardware, config.configured_mc_ram_mb);
-    let warnings = build_warnings(&hardware, &background_processes, &ram_advice);
+    let warnings = build_warnings(&hardware, &background_processes, &startup_apps, &ram_advice);
 
     EnvironmentAudit {
         hardware,
+        processes_and_startup_audited: config.include_processes_and_startup,
         background_processes,
+        startup_apps,
         ram_advice,
         warnings,
     }
 }
 
-/// Re-runs the live RAM and background-process audit using an already-collected
+/// Re-runs the live RAM and optional background-process/startup audit using an already-collected
 /// [`HardwareProfile`], avoiding redundant OS/WMI GPU adapter probes when launching from the UI.
 #[must_use]
 pub fn refresh_environment_audit(
@@ -217,22 +278,47 @@ pub fn refresh_environment_audit(
 }
 
 #[must_use]
+pub fn refresh_environment_audit_opt_in(
+    base_hardware: &HardwareProfile,
+    configured_mc_ram_mb: Option<u32>,
+    include_processes_and_startup: bool,
+) -> EnvironmentAudit {
+    refresh_environment_audit_with(
+        base_hardware,
+        &AuditConfig {
+            configured_mc_ram_mb,
+            include_processes_and_startup,
+            ..AuditConfig::default()
+        },
+    )
+}
+
+#[must_use]
 pub fn refresh_environment_audit_with(
     base_hardware: &HardwareProfile,
     config: &AuditConfig,
 ) -> EnvironmentAudit {
     let hardware = hardware::refresh_hardware_memory(base_hardware);
-    let background_processes = processes::collect_background_process_alerts(
-        hardware.cpu.logical_cores,
-        hardware.memory.total_usable_bytes,
-        &config.process_thresholds,
-    );
+    let (background_processes, startup_apps) = if config.include_processes_and_startup {
+        (
+            processes::collect_background_process_alerts(
+                hardware.cpu.logical_cores,
+                hardware.memory.total_usable_bytes,
+                &config.process_thresholds,
+            ),
+            startup::collect_windows_startup_apps(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let ram_advice = evaluate_ram_allocation(&hardware, config.configured_mc_ram_mb);
-    let warnings = build_warnings(&hardware, &background_processes, &ram_advice);
+    let warnings = build_warnings(&hardware, &background_processes, &startup_apps, &ram_advice);
 
     EnvironmentAudit {
         hardware,
+        processes_and_startup_audited: config.include_processes_and_startup,
         background_processes,
+        startup_apps,
         ram_advice,
         warnings,
     }
@@ -241,6 +327,7 @@ pub fn refresh_environment_audit_with(
 fn build_warnings(
     hardware: &HardwareProfile,
     background_processes: &[BackgroundProcessAlert],
+    startup_apps: &[StartupAppEntry],
     ram_advice: &RamAllocationAdvice,
 ) -> Vec<AuditWarning> {
     let mut warnings = Vec::new();
@@ -302,6 +389,28 @@ fn build_warnings(
         });
     }
 
+    let heavy_startup: Vec<&str> = startup_apps
+        .iter()
+        .filter(|app| app.is_known_heavy)
+        .map(|app| app.name.as_str())
+        .collect();
+    if !heavy_startup.is_empty() {
+        let severity = if hardware.memory.total_usable_mb <= 16_384 {
+            WarningSeverity::Warning
+        } else {
+            WarningSeverity::Info
+        };
+        warnings.push(AuditWarning {
+            code: "STARTUP_BLOATWARE_DETECTED".to_string(),
+            severity,
+            message: format!(
+                "Detected {} heavy Windows startup entry/entries in HKCU\\...\\Run ({}). Disabling unnecessary startup apps frees headroom for Minecraft & iGPU shared memory.",
+                heavy_startup.len(),
+                heavy_startup.join(", ")
+            ),
+        });
+    }
+
     warnings
 }
 
@@ -358,13 +467,22 @@ mod tests {
         }];
 
         let ram_advice = evaluate_ram_allocation(&hardware, Some(8192));
-        let warnings = build_warnings(&hardware, &processes, &ram_advice);
+        let startup_apps = Vec::new();
+        let warnings = build_warnings(&hardware, &processes, &startup_apps, &ram_advice);
         let audit = EnvironmentAudit {
-            hardware,
+            hardware: hardware.clone(),
+            processes_and_startup_audited: true,
             background_processes: processes,
+            startup_apps,
             ram_advice,
             warnings,
         };
+
+        let opt_out = refresh_environment_audit_opt_in(&hardware, Some(4096), false);
+        assert!(!opt_out.processes_and_startup_audited);
+        assert!(opt_out.background_processes.is_empty());
+        assert!(opt_out.startup_apps.is_empty());
+        assert!(opt_out.format_summary().contains("opt-in privacy toggle"));
 
         let json = serde_json::to_string_pretty(&audit).expect("serialize audit");
         assert!(json.contains("AMD Ryzen 5 8600G"));

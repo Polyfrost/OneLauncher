@@ -4,16 +4,23 @@ import java.io.File;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
+import java.lang.management.MemoryUsage;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -391,6 +398,7 @@ public final class BenchRuntime {
             Double msptAvg = msptCount > 0 ? (msptSum / msptCount) : null;
             Double gcMax = Double.valueOf(maxGcTickDeltaMs);
             Long peakHeapMb = peakHeapBytes > 0 ? Long.valueOf(peakHeapBytes / (1024L * 1024L)) : null;
+            List<String> f3Lines = captureF3DebugLines(mc, avgFps, msptAvg);
 
             StringBuilder sb = new StringBuilder();
             sb.append("{\n");
@@ -400,7 +408,16 @@ public final class BenchRuntime {
             sb.append("  \"one_percent_low_fps\": ").append(fmtOpt(onePercentLow)).append(",\n");
             sb.append("  \"mspt_avg\": ").append(fmtOpt(msptAvg)).append(",\n");
             sb.append("  \"gc_pause_ms_max\": ").append(fmtOpt(gcMax)).append(",\n");
-            sb.append("  \"peak_heap_mb\": ").append(peakHeapMb == null ? "null" : peakHeapMb).append("\n");
+            sb.append("  \"peak_heap_mb\": ").append(peakHeapMb == null ? "null" : peakHeapMb).append(",\n");
+            sb.append("  \"f3_debug_lines\": [\n");
+            for (int i = 0; i < f3Lines.size(); i++) {
+                sb.append("    \"").append(escapeJson(f3Lines.get(i))).append("\"");
+                if (i + 1 < f3Lines.size()) {
+                    sb.append(",");
+                }
+                sb.append("\n");
+            }
+            sb.append("  ]\n");
             sb.append("}\n");
 
             Files.write(outPath, sb.toString().getBytes(StandardCharsets.UTF_8));
@@ -413,6 +430,8 @@ public final class BenchRuntime {
                             + fmtOpt(onePercentLow)
                             + ", mspt="
                             + fmtOpt(msptAvg)
+                            + ", f3Lines="
+                            + f3Lines.size()
                             + ")");
         } catch (Throwable err) {
             System.err.println("[OneClient-Diag] Failed to write telemetry file: " + err);
@@ -494,11 +513,302 @@ public final class BenchRuntime {
         }
     }
 
+    private static List<String> captureF3DebugLines(
+            Minecraft mc, Double avgFps, Double msptAvg) {
+        Set<String> collected = new LinkedHashSet<>();
+
+        try {
+            Object overlay = resolveDebugOverlay(mc);
+            if (overlay != null) {
+                // Attempt 1: MC 1.20 - 1.21 / modded methods on DebugScreenOverlay
+                appendStringCollection(collected, invokeZeroArg(overlay, "getDebugInfo"));
+                appendStringCollection(collected, invokeZeroArg(overlay, "getGameInformation"));
+                appendStringCollection(collected, invokeZeroArg(overlay, "getSystemInformation"));
+
+                // Attempt 2: MC 26.x DebugScreenEntries + DebugScreenDisplayer
+                if (collected.isEmpty()) {
+                    collectModern26DebugEntries(mc, overlay, collected);
+                }
+            }
+        } catch (Throwable err) {
+            System.err.println("[OneClient-Diag] F3 overlay capture fallback: " + err);
+        }
+
+        // Guarantee key runtime F3 diagnostics if overlay extraction was minimal or stripped
+        if (collected.size() < 4) {
+            try {
+                Field fpsStringField = findFieldByName(mc.getClass(), "fpsString");
+                if (fpsStringField != null) {
+                    fpsStringField.setAccessible(true);
+                    Object val = fpsStringField.get(mc);
+                    if (val instanceof String && !((String) val).trim().isEmpty()) {
+                        collected.add((String) val);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (avgFps != null) {
+                collected.add(
+                        String.format(Locale.ROOT, "Benchmark Avg FPS: %.1f (mc.getFps=%d)", avgFps, mc.getFps()));
+            }
+            if (msptAvg != null) {
+                collected.add(String.format(Locale.ROOT, "Integrated Server Avg MSPT: %.2f ms", msptAvg));
+            }
+            try {
+                MemoryUsage heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+                long usedMb = heap.getUsed() / (1024L * 1024L);
+                long maxMb = heap.getMax() / (1024L * 1024L);
+                collected.add(
+                        "Java: "
+                                + System.getProperty("java.version", "unknown")
+                                + " ("
+                                + System.getProperty("os.arch", "unknown")
+                                + ") | Heap: "
+                                + usedMb
+                                + " / "
+                                + maxMb
+                                + " MiB");
+            } catch (Throwable ignored) {
+            }
+        }
+
+        List<String> out = new ArrayList<>();
+        for (String line : collected) {
+            if (line == null) {
+                continue;
+            }
+            String clean = stripMcFormattingCodes(line).trim();
+            if (!clean.isEmpty()) {
+                out.add(clean);
+                if (out.size() >= 80) {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static Object resolveDebugOverlay(Minecraft mc) {
+        Object direct = invokeZeroArg(mc, "getDebugOverlay");
+        if (direct != null) {
+            return direct;
+        }
+        for (Method m : mc.getClass().getMethods()) {
+            if (m.getParameterCount() == 0
+                    && m.getReturnType().getName().contains("DebugScreenOverlay")) {
+                try {
+                    return m.invoke(mc);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        for (Field f : mc.getClass().getDeclaredFields()) {
+            if (f.getType().getName().contains("DebugScreenOverlay")) {
+                try {
+                    f.setAccessible(true);
+                    return f.get(mc);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void collectModern26DebugEntries(
+            Minecraft mc, Object overlay, Set<String> collected) {
+        try {
+            ClassLoader cl = mc.getClass().getClassLoader();
+            Class<?> entriesClass =
+                    Class.forName("net.minecraft.client.gui.components.debug.DebugScreenEntries", false, cl);
+            Class<?> displayerClass =
+                    Class.forName("net.minecraft.client.gui.components.debug.DebugScreenDisplayer", false, cl);
+            Class<?> entryClass =
+                    Class.forName("net.minecraft.client.gui.components.debug.DebugScreenEntry", false, cl);
+
+            Object allEntriesObj = entriesClass.getMethod("allEntries").invoke(null);
+            if (!(allEntriesObj instanceof Map<?, ?>)) {
+                return;
+            }
+            @SuppressWarnings("unchecked")
+            Map<Object, Object> allEntries = (Map<Object, Object>) allEntriesObj;
+
+            Object level = null;
+            try {
+                Field levelField = findFieldByName(mc.getClass(), "level");
+                if (levelField != null) {
+                    levelField.setAccessible(true);
+                    level = levelField.get(mc);
+                }
+            } catch (Throwable ignored) {
+            }
+            Object clientChunk = invokeZeroArg(overlay, "getClientChunk");
+            Object serverChunk = invokeZeroArg(overlay, "getServerChunk");
+
+            final List<String> priorityLines = new ArrayList<>();
+            final List<String> regularLines = new ArrayList<>();
+            final List<String> groupLines = new ArrayList<>();
+
+            Object displayerProxy =
+                    Proxy.newProxyInstance(
+                            cl,
+                            new Class<?>[] {displayerClass},
+                            (proxy, method, args) -> {
+                                String name = method.getName();
+                                if (args != null) {
+                                    if ("addPriorityLine".equals(name) && args.length == 1 && args[0] instanceof String) {
+                                        priorityLines.add((String) args[0]);
+                                    } else if ("addLine".equals(name) && args.length == 1 && args[0] instanceof String) {
+                                        regularLines.add((String) args[0]);
+                                    } else if ("addToGroup".equals(name) && args.length == 2) {
+                                        if (args[1] instanceof String) {
+                                            groupLines.add((String) args[1]);
+                                        } else if (args[1] instanceof Collection<?>) {
+                                            for (Object item : (Collection<?>) args[1]) {
+                                                if (item instanceof String) {
+                                                    groupLines.add((String) item);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                return null;
+                            });
+
+            Method displayMethod = null;
+            for (Method m : entryClass.getMethods()) {
+                if ("display".equals(m.getName()) && m.getParameterCount() == 4) {
+                    displayMethod = m;
+                    break;
+                }
+            }
+            if (displayMethod == null) {
+                return;
+            }
+
+            List<Object> orderedEntries = new ArrayList<>();
+            try {
+                Field debugEntriesField = findFieldByName(mc.getClass(), "debugEntries");
+                if (debugEntriesField != null) {
+                    debugEntriesField.setAccessible(true);
+                    Object entryList = debugEntriesField.get(mc);
+                    Object enabledIds = invokeZeroArg(entryList, "getCurrentlyEnabled");
+                    if (enabledIds instanceof Collection<?>) {
+                        for (Object id : (Collection<?>) enabledIds) {
+                            Object entry = allEntries.get(id);
+                            if (entry != null) {
+                                orderedEntries.add(entry);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (orderedEntries.isEmpty()) {
+                orderedEntries.addAll(allEntries.values());
+            }
+
+            for (Object entry : orderedEntries) {
+                try {
+                    displayMethod.invoke(entry, displayerProxy, level, clientChunk, serverChunk);
+                } catch (Throwable ignored) {
+                }
+            }
+
+            collected.addAll(priorityLines);
+            collected.addAll(regularLines);
+            collected.addAll(groupLines);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Object invokeZeroArg(Object target, String methodName) {
+        if (target == null) {
+            return null;
+        }
+        Class<?> cls = target.getClass();
+        while (cls != null) {
+            try {
+                Method m = cls.getDeclaredMethod(methodName);
+                m.setAccessible(true);
+                return m.invoke(target);
+            } catch (NoSuchMethodException ignored) {
+                cls = cls.getSuperclass();
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static Field findFieldByName(Class<?> cls, String name) {
+        Class<?> cur = cls;
+        while (cur != null) {
+            try {
+                return cur.getDeclaredField(name);
+            } catch (NoSuchFieldException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static void appendStringCollection(Set<String> target, Object maybeCollection) {
+        if (!(maybeCollection instanceof Collection<?>)) {
+            return;
+        }
+        for (Object item : (Collection<?>) maybeCollection) {
+            if (item instanceof String) {
+                target.add((String) item);
+            }
+        }
+    }
+
+    private static String stripMcFormattingCodes(String s) {
+        StringBuilder out = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == '\u00A7' && i + 1 < s.length()) {
+                i++;
+                continue;
+            }
+            out.append(ch);
+        }
+        return out.toString();
+    }
+
     private static String fmtOpt(Double val) {
         return val == null ? "null" : String.format(Locale.ROOT, "%.2f", val);
     }
 
     private static String escapeJson(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\\':
+                    sb.append("\\\\");
+                    break;
+                case '"':
+                    sb.append("\\\"");
+                    break;
+                case '\n':
+                    sb.append("\\n");
+                    break;
+                case '\r':
+                    sb.append("\\r");
+                    break;
+                case '\t':
+                    sb.append("\\t");
+                    break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                    break;
+            }
+        }
+        return sb.toString();
     }
 }

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use oneclient_auth::MinecraftAccount;
 use oneclient_cluster::logs::cluster_output_log;
+use oneclient_cluster::{ClusterKind, CreateClusterOptions};
 use oneclient_common::domain::{ContentType, GameLoader, GraphicsBackend};
 use oneclient_common::paths;
 use oneclient_content::packages::store::artifact_absolute_path;
@@ -12,16 +13,17 @@ use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_diagnostics::{
     ApiComparisonScope, AutoLoadRoute, AutoLoadStrategy, BENCHMARK_WORLD_FOLDER, BenchmarkMode,
-    BenchmarkPass, BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig, BenchmarkSequencer,
-    DiagnosticPayload, EnvironmentAudit, GraphicsApiPlan, GraphicsApiTestToggle, HardwareProfile,
-    LauncherSource, ModEntry, PayloadFormat, PublishOutcome, SparkTelemetrySummary,
-    VulkanToggleMechanism, WorldInjectionSource, apply_fabric_dependency_overrides,
-    build_benchmark_plan, classify_mod, cleanup_benchmark_agent, cleanup_legacy_autojoin,
-    copy_to_clipboard, discover_mods_in_dir, force_remove_injected_world_dir,
-    inject_benchmark_world_with_versions_dir, inspect_mod_jar, is_benchmark_pinned_mod,
-    prepare_legacy_autojoin, prepare_pass_benchmark_agent, read_pass_telemetry,
-    refresh_environment_audit, resolve_auto_load_route, resolve_graphics_api_plan,
-    run_environment_audit, scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
+    BenchmarkPass, BenchmarkPassKind, BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig,
+    BenchmarkSequencer, ConfigScanReport, DiagnosticPayload, EnvironmentAudit, GraphicsApiPlan,
+    GraphicsApiTestToggle, HardwareProfile, LauncherSource, ModEntry, PayloadFormat,
+    PublishOutcome, SparkTelemetrySummary, VulkanToggleMechanism, WorldInjectionSource,
+    apply_fabric_dependency_overrides, build_benchmark_plan, classify_mod, cleanup_benchmark_agent,
+    cleanup_legacy_autojoin, copy_to_clipboard, discover_mods_in_dir,
+    force_remove_injected_world_dir, inject_benchmark_world_with_versions_dir, inspect_mod_jar,
+    is_benchmark_pinned_mod, prepare_legacy_autojoin, prepare_pass_benchmark_agent_with_spark,
+    read_pass_telemetry, redact_sensitive_paths, refresh_environment_audit_opt_in,
+    resolve_auto_load_route, resolve_graphics_api_plan, run_environment_audit_opt_in,
+    scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
 };
 use oneclient_events::Signal;
 use tokio::sync::watch;
@@ -31,11 +33,33 @@ use crate::game::{
     launch_cluster_with_extra_args, read_graphics_backend, uses_cluster_mods_folder,
     write_graphics_backend,
 };
+use crate::migration::launchers::{ExternalDetection, ExternalLauncher, prism};
 use crate::state::LauncherState;
 use crate::LauncherResult;
 
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedPrismTarget {
+    pub id: String,
+    pub name: String,
+    pub mc_version: String,
+    pub loader: GameLoader,
+    pub loader_version: Option<String>,
+    pub game_dir: PathBuf,
+    pub mod_count: usize,
+}
+
+impl DetectedPrismTarget {
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        format!(
+            "{} (MC {} · {} · {} mods)",
+            self.name, self.mc_version, self.loader, self.mod_count
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticsRunOptions {
@@ -45,6 +69,10 @@ pub struct DiagnosticsRunOptions {
     pub payload_format: PayloadFormat,
     pub auto_upload: bool,
     pub copy_to_clipboard: bool,
+    pub audit_processes_and_startup: bool,
+    pub include_external_launcher_configs: bool,
+    pub run_cross_client_prism_benchmark: bool,
+    pub selected_prism_target: Option<DetectedPrismTarget>,
     pub benchmark_world_template: Option<PathBuf>,
     pub preflight_hardware: Option<HardwareProfile>,
 }
@@ -58,6 +86,10 @@ impl Default for DiagnosticsRunOptions {
             payload_format: PayloadFormat::Markdown,
             auto_upload: true,
             copy_to_clipboard: true,
+            audit_processes_and_startup: false,
+            include_external_launcher_configs: false,
+            run_cross_client_prism_benchmark: false,
+            selected_prism_target: None,
             benchmark_world_template: None,
             preflight_hardware: None,
         }
@@ -105,6 +137,7 @@ pub struct PassProgressEntry {
     pub disabled_mod_count: usize,
     pub state: PassExecutionState,
     pub spark_url: Option<String>,
+    pub log_url: Option<String>,
     pub avg_fps: Option<f32>,
     pub duration_secs: Option<u64>,
     pub note: Option<String>,
@@ -162,6 +195,7 @@ pub struct DiagnosticsPreflight {
     pub environment_audit: EnvironmentAudit,
     pub auto_load_route: AutoLoadRoute,
     pub default_api_plan: GraphicsApiPlan,
+    pub prism_targets: Vec<DetectedPrismTarget>,
 }
 
 #[tracing::instrument(skip(state))]
@@ -182,17 +216,20 @@ pub async fn preflight_cluster_diagnostics(
     let (mods, _, _) = collect_cluster_mods(state, &cluster, &mods_dir).await;
     let enabled_count = mods.iter().filter(|m| m.enabled).count();
 
+    // Privacy-first preflight: skip process/startup enumeration until user opts in.
     let environment_audit = match tokio::task::spawn_blocking(move || {
-        run_environment_audit(Some(configured_ram_mb))
+        run_environment_audit_opt_in(Some(configured_ram_mb), false)
     })
     .await
     {
         Ok(audit) => audit,
         Err(err) => {
             tracing::warn!(cluster_id, error = %err, "preflight environment audit task panicked; retrying on blocking worker");
-            tokio::task::spawn_blocking(move || run_environment_audit(Some(configured_ram_mb)))
-                .await
-                .expect("environment audit worker panicked")
+            tokio::task::spawn_blocking(move || {
+                run_environment_audit_opt_in(Some(configured_ram_mb), false)
+            })
+            .await
+            .expect("environment audit worker panicked")
         }
     };
 
@@ -210,6 +247,7 @@ pub async fn preflight_cluster_diagnostics(
         vulkanmod_available,
         GraphicsApiTestToggle::Auto,
     );
+    let prism_targets = detect_prism_targets(&cluster.mc_version, cluster.mc_loader).await;
 
     Ok(DiagnosticsPreflight {
         cluster_name: cluster.name,
@@ -220,6 +258,7 @@ pub async fn preflight_cluster_diagnostics(
         environment_audit,
         auto_load_route,
         default_api_plan,
+        prism_targets,
     })
 }
 
@@ -290,9 +329,17 @@ pub async fn run_cluster_diagnostics(
 
     // 1. Environment Audit (Module 1) — executed on Tokio's blocking pool and raced against cancel_rx
     let cached_hw = options.preflight_hardware.clone();
+    let include_proc = options.audit_processes_and_startup;
+    progress.status_message = if include_proc {
+        "Auditing hardware, RAM budget, background processes, and HKCU startup apps...".to_string()
+    } else {
+        "Auditing hardware and RAM budget (process/startup scan opted out)...".to_string()
+    };
+    let _ = progress_tx.send(progress.clone());
+
     let audit = match spawn_blocking_cancellable(&mut cancel_rx, move || match cached_hw {
-        Some(hw) => refresh_environment_audit(&hw, Some(configured_ram_mb)),
-        None => run_environment_audit(Some(configured_ram_mb)),
+        Some(hw) => refresh_environment_audit_opt_in(&hw, Some(configured_ram_mb), include_proc),
+        None => run_environment_audit_opt_in(Some(configured_ram_mb), include_proc),
     })
     .await
     {
@@ -314,14 +361,23 @@ pub async fn run_cluster_diagnostics(
 
     progress.environment_audit = Some(audit.clone());
     progress.progress_pct = 12.0;
-    progress.status_message = "Scraping instance configs and building benchmark plan...".to_string();
+    progress.status_message = if options.include_external_launcher_configs {
+        "Scraping OneClient + external launcher (Prism, Lunar) configs and building plan...".to_string()
+    } else {
+        "Scraping active OneClient cluster configs and building benchmark plan...".to_string()
+    };
     let _ = progress_tx.send(progress.clone());
 
     // 2. Config Scraping + Mod Discovery + Plan Building (Module 2)
     let game_dir_scrape = game_dir.clone();
     let cluster_name_scrape = cluster.name.clone();
+    let include_external_configs = options.include_external_launcher_configs;
     let config_report = match spawn_blocking_cancellable(&mut cancel_rx, move || {
-        let mut report = scan_standard_launchers();
+        let mut report = if include_external_configs {
+            scan_standard_launchers()
+        } else {
+            ConfigScanReport::default()
+        };
         let active_scraped = scrape_instance_dir(
             LauncherSource::OneClient,
             cluster_name_scrape,
@@ -339,7 +395,7 @@ pub async fn run_cluster_diagnostics(
     .await
     {
         Ok(Ok(report)) => report,
-        Ok(Err(_)) => Default::default(),
+        Ok(Err(_)) => ConfigScanReport::default(),
         Err(()) => {
             progress.phase = DiagnosticsPhase::Cancelled;
             progress.status_message = "Diagnostics cancelled.".to_string();
@@ -365,7 +421,7 @@ pub async fn run_cluster_diagnostics(
         return;
     }
 
-    let plan = build_benchmark_plan(
+    let mut plan = build_benchmark_plan(
         &audit.hardware,
         &mods,
         &BenchmarkRunConfig {
@@ -376,6 +432,39 @@ pub async fn run_cluster_diagnostics(
             ..BenchmarkRunConfig::default()
         },
     );
+
+    let prism_target = if options.run_cross_client_prism_benchmark {
+        match options.selected_prism_target.clone() {
+            Some(target) => Some(target),
+            None => detect_prism_targets(&cluster.mc_version, cluster.mc_loader)
+                .await
+                .into_iter()
+                .next(),
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref target) = prism_target {
+        let next_idx = plan.passes.len() + 1;
+        plan.passes.push(BenchmarkPass {
+            index: next_idx,
+            id: "cross_client_prism_shadow".to_string(),
+            label: format!(
+                "Pass {}: Cross-Client Prism ({} · MC {} {})",
+                next_idx, target.name, target.mc_version, target.loader
+            ),
+            kind: BenchmarkPassKind::ExternalClientComparison {
+                launcher: "Prism Launcher".to_string(),
+                instance_name: target.name.clone(),
+            },
+            graphics_backend: GraphicsBackend::OpenGl,
+            excluded_categories: Vec::new(),
+            enabled_mods: vec![format!("{} ({} mods)", target.name, target.mod_count)],
+            disabled_mods: Vec::new(),
+            safe_mode_only: false,
+        });
+    }
 
     let route = resolve_auto_load_route(
         &cluster.mc_version,
@@ -398,6 +487,7 @@ pub async fn run_cluster_diagnostics(
             disabled_mod_count: pass.disabled_mods.len(),
             state: PassExecutionState::Pending,
             spark_url: None,
+            log_url: None,
             avg_fps: None,
             duration_secs: None,
             note: None,
@@ -406,6 +496,9 @@ pub async fn run_cluster_diagnostics(
     progress.progress_pct = 20.0;
     progress.status_message = format!("Benchmark plan ready ({} passes)...", plan.passes.len());
     let _ = progress_tx.send(progress.clone());
+
+    // Locate the cluster's Spark JAR (if installed) so compatible passes and the shadow pass can reuse it
+    let cluster_spark_jar = find_cluster_spark_jar(&state, &mods_dir, &mods, &restore_state).await;
 
     // 3. Sequential Multi-Pass Execution Loop (with fresh world & temporary benchmark mod per pass)
     let versions_dir = paths::versions_dir().ok();
@@ -423,6 +516,80 @@ pub async fn run_cluster_diagnostics(
         }
 
         let pass = plan.passes[idx].clone();
+        if matches!(pass.kind, BenchmarkPassKind::ExternalClientComparison { .. }) {
+            let Some(ref target) = prism_target else {
+                let _ = sequencer.record_result(BenchmarkPassResult {
+                    pass_id: pass.id.clone(),
+                    graphics_backend: pass.graphics_backend,
+                    succeeded: false,
+                    telemetry: SparkTelemetrySummary::default(),
+                    notes: vec!["No Prism Launcher instance selected or found.".to_string()],
+                    isolated_log_url: None,
+                    f3_debug_lines: Vec::new(),
+                });
+                if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+                    entry.state = PassExecutionState::Skipped;
+                    entry.note = Some("No Prism instance found".to_string());
+                }
+                continue;
+            };
+
+            let outcome = execute_prism_shadow_pass(
+                &state,
+                &account,
+                &cluster,
+                configured_ram_mb,
+                target,
+                &pass,
+                idx,
+                plan.passes.len(),
+                pass_span,
+                plan.warmup_secs,
+                plan.sample_duration_secs,
+                options.auto_upload,
+                options.benchmark_world_template.as_deref(),
+                versions_dir.as_deref(),
+                cluster_spark_jar.as_deref(),
+                &mut progress,
+                &progress_tx,
+                &mut cancel_rx,
+            )
+            .await;
+
+            match outcome {
+                PrismShadowOutcome::Cancelled => {
+                    cancelled = true;
+                    if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+                        entry.state = PassExecutionState::Skipped;
+                        entry.note = Some("Cancelled by user".to_string());
+                    }
+                    break;
+                }
+                PrismShadowOutcome::Finished(pass_result) => {
+                    if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+                        entry.state = if pass_result.succeeded {
+                            PassExecutionState::Completed
+                        } else {
+                            PassExecutionState::Failed
+                        };
+                        entry.spark_url = pass_result.telemetry.spark_report_url.clone();
+                        entry.log_url = pass_result.isolated_log_url.clone();
+                        entry.avg_fps = pass_result.telemetry.avg_fps;
+                        if !pass_result.succeeded {
+                            entry.note = pass_result.notes.first().cloned();
+                        }
+                    }
+                    if let Err(err) = sequencer.record_result(pass_result) {
+                        fatal_error = Some(err.to_string());
+                        break;
+                    }
+                    progress.progress_pct = 20.0 + (idx as f32 + 1.0) * pass_span;
+                    let _ = progress_tx.send(progress.clone());
+                    continue;
+                }
+            }
+        }
+
         progress.current_pass_index = pass.index;
         progress.phase = DiagnosticsPhase::PreparingWorld;
         progress.progress_pct = 20.0 + (idx as f32) * pass_span;
@@ -526,6 +693,7 @@ pub async fn run_cluster_diagnostics(
                 .flatten()
         };
 
+        let pass_spark_jar = cluster_spark_jar.clone().filter(|p| p.is_file());
         let agent_prep = {
             let gd = game_dir.clone();
             let loader = cluster.mc_loader;
@@ -533,7 +701,14 @@ pub async fn run_cluster_diagnostics(
             let warmup = plan.warmup_secs;
             let dur = plan.sample_duration_secs;
             tokio::task::spawn_blocking(move || {
-                prepare_pass_benchmark_agent(&gd, loader, &pid, warmup, dur)
+                prepare_pass_benchmark_agent_with_spark(
+                    &gd,
+                    loader,
+                    &pid,
+                    warmup,
+                    dur,
+                    pass_spark_jar.as_deref(),
+                )
             })
             .await
             .ok()
@@ -626,45 +801,16 @@ pub async fn run_cluster_diagnostics(
         }
 
         let elapsed_secs = pass_start.elapsed().as_secs();
-        let gd_tel = game_dir.clone();
-        let recorded = tokio::task::spawn_blocking(move || {
-            let metrics = read_pass_telemetry(&gd_tel);
-            let _ = force_remove_injected_world_dir(&gd_tel);
-            metrics
-        })
-        .await
-        .ok()
-        .flatten();
-
-        let spark_urls = read_spark_urls_from_cluster_log(&cluster).await;
-        let primary_spark = spark_urls.last().cloned();
-        let mut notes = vec![format!("Completed in {elapsed_secs}s")];
-        if let Some(ref m) = recorded
-            && let Some(fps) = m.avg_fps
-        {
-            notes.push(format!("Avg FPS: {fps:.1}"));
-        }
-        if let Some(ref url) = primary_spark {
-            notes.push(format!("Captured Spark report: {url}"));
-        }
-
-        let telemetry = SparkTelemetrySummary {
-            spark_report_url: primary_spark.clone(),
-            avg_fps: recorded.as_ref().and_then(|m| m.avg_fps),
-            one_percent_low_fps: recorded.as_ref().and_then(|m| m.one_percent_low_fps),
-            mspt_avg: recorded.as_ref().and_then(|m| m.mspt_avg),
-            gc_pause_ms_max: recorded.as_ref().and_then(|m| m.gc_pause_ms_max),
-            peak_heap_mb: recorded.as_ref().and_then(|m| m.peak_heap_mb),
-        };
-        let recorded_avg_fps = telemetry.avg_fps;
-
-        let pass_result = BenchmarkPassResult {
-            pass_id: pass.id.clone(),
-            graphics_backend: pass.graphics_backend,
-            succeeded: true,
-            telemetry,
-            notes,
-        };
+        let (pass_result, primary_spark, isolated_log_url, recorded_avg_fps) =
+            collect_finished_pass_result(
+                &game_dir,
+                &cluster,
+                &pass,
+                elapsed_secs,
+                options.auto_upload,
+                &mut cancel_rx,
+            )
+            .await;
 
         if let Err(err) = sequencer.record_result(pass_result) {
             fatal_error = Some(err.to_string());
@@ -675,6 +821,7 @@ pub async fn run_cluster_diagnostics(
         if let Some(entry) = progress.pass_statuses.get_mut(idx) {
             entry.state = PassExecutionState::Completed;
             entry.spark_url = primary_spark;
+            entry.log_url = isolated_log_url;
             entry.avg_fps = recorded_avg_fps;
             entry.duration_secs = Some(elapsed_secs);
         }
@@ -777,6 +924,686 @@ pub async fn run_cluster_diagnostics(
     }
 
     let _ = progress_tx.send(progress);
+}
+
+enum PrismShadowOutcome {
+    Cancelled,
+    Finished(BenchmarkPassResult),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_prism_shadow_pass(
+    state: &Arc<LauncherState>,
+    account: &MinecraftAccount,
+    reference_cluster: &Cluster,
+    configured_ram_mb: u32,
+    target: &DetectedPrismTarget,
+    pass: &BenchmarkPass,
+    idx: usize,
+    total_passes: usize,
+    pass_span: f32,
+    warmup_secs: u32,
+    sample_duration_secs: u32,
+    auto_upload: bool,
+    benchmark_world_template: Option<&Path>,
+    versions_dir: Option<&Path>,
+    cluster_spark_jar: Option<&Path>,
+    progress: &mut DiagnosticsProgress,
+    progress_tx: &watch::Sender<DiagnosticsProgress>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> PrismShadowOutcome {
+    progress.current_pass_index = pass.index;
+    progress.phase = DiagnosticsPhase::PreparingPass;
+    progress.progress_pct = 20.0 + (idx as f32) * pass_span;
+    progress.status_message = format!(
+        "Mounting temporary Prism shadow profile for '{}' ({}/{})...",
+        target.name, pass.index, total_passes
+    );
+    if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+        entry.state = PassExecutionState::Preparing;
+    }
+    let _ = progress_tx.send(progress.clone());
+
+    let global = state.settings.read().global_game_settings.clone();
+    let shadow_kind = if target.loader == GameLoader::Vanilla {
+        ClusterKind::Vanilla
+    } else {
+        ClusterKind::Modded
+    };
+    let short_name: String = target
+        .name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+        .take(20)
+        .collect();
+    let mut create_opts = CreateClusterOptions::new(
+        format!("Diag Shadow {}", short_name.trim()),
+        &target.mc_version,
+        target.loader,
+    )
+    .kind(shadow_kind)
+    .user_created(true)
+    .modpack(true);
+    create_opts.mc_loader_version = target.loader_version.clone();
+    create_opts.mem_max = Some(configured_ram_mb);
+
+    let shadow_cluster = match state.clusters.create(&global, create_opts).await {
+        Ok(c) => c,
+        Err(err) => {
+            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+                pass_id: pass.id.clone(),
+                graphics_backend: pass.graphics_backend,
+                succeeded: false,
+                telemetry: SparkTelemetrySummary::default(),
+                notes: vec![format!(
+                    "Failed to create Prism shadow profile for '{}': {err:#}",
+                    target.name
+                )],
+                isolated_log_url: None,
+                f3_debug_lines: Vec::new(),
+            });
+        }
+    };
+    let shadow_id = shadow_cluster.id;
+
+    let inner_outcome = run_prism_shadow_pass_inner(
+        state,
+        account,
+        reference_cluster,
+        &shadow_cluster,
+        target,
+        pass,
+        idx,
+        total_passes,
+        pass_span,
+        warmup_secs,
+        sample_duration_secs,
+        auto_upload,
+        benchmark_world_template,
+        versions_dir,
+        cluster_spark_jar,
+        progress,
+        progress_tx,
+        cancel_rx,
+    )
+    .await;
+
+    cleanup_shadow_cluster(state, shadow_id).await;
+    inner_outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_prism_shadow_pass_inner(
+    state: &Arc<LauncherState>,
+    account: &MinecraftAccount,
+    reference_cluster: &Cluster,
+    shadow_cluster: &Cluster,
+    target: &DetectedPrismTarget,
+    pass: &BenchmarkPass,
+    idx: usize,
+    total_passes: usize,
+    pass_span: f32,
+    warmup_secs: u32,
+    sample_duration_secs: u32,
+    auto_upload: bool,
+    benchmark_world_template: Option<&Path>,
+    versions_dir: Option<&Path>,
+    cluster_spark_jar: Option<&Path>,
+    progress: &mut DiagnosticsProgress,
+    progress_tx: &watch::Sender<DiagnosticsProgress>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> PrismShadowOutcome {
+    let shadow_game_dir = match shadow_cluster.game_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+                pass_id: pass.id.clone(),
+                graphics_backend: pass.graphics_backend,
+                succeeded: false,
+                telemetry: SparkTelemetrySummary::default(),
+                notes: vec![format!("Failed to resolve shadow game_dir: {err:#}")],
+                isolated_log_url: None,
+                f3_debug_lines: Vec::new(),
+            });
+        }
+    };
+    let shadow_mods_dir = match resolve_active_mods_dir(shadow_cluster, &shadow_game_dir, "") {
+        Ok(dir) => dir,
+        Err(err) => {
+            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+                pass_id: pass.id.clone(),
+                graphics_backend: pass.graphics_backend,
+                succeeded: false,
+                telemetry: SparkTelemetrySummary::default(),
+                notes: vec![format!("Failed to resolve shadow mods dir: {err:#}")],
+                isolated_log_url: None,
+                f3_debug_lines: Vec::new(),
+            });
+        }
+    };
+
+    let src_game_dir = target.game_dir.clone();
+    let dst_game_dir = shadow_game_dir.clone();
+    let dst_mods_dir = shadow_mods_dir.clone();
+    let compatible_spark = cluster_spark_jar
+        .filter(|_| {
+            target.mc_version == reference_cluster.mc_version
+                && target.loader == reference_cluster.mc_loader
+        })
+        .map(Path::to_path_buf);
+
+    let mount_res = spawn_blocking_cancellable(cancel_rx, move || {
+        mount_prism_files_into_shadow(
+            &src_game_dir,
+            &dst_game_dir,
+            &dst_mods_dir,
+            compatible_spark.as_deref(),
+        )
+    })
+    .await;
+
+    let shadow_spark_jar = match mount_res {
+        Err(()) => return PrismShadowOutcome::Cancelled,
+        Ok(Err(err)) => {
+            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+                pass_id: pass.id.clone(),
+                graphics_backend: pass.graphics_backend,
+                succeeded: false,
+                telemetry: SparkTelemetrySummary::default(),
+                notes: vec![format!("Prism shadow file mount task panicked: {err}")],
+                isolated_log_url: None,
+                f3_debug_lines: Vec::new(),
+            });
+        }
+        Ok(Ok(Err(err))) => {
+            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+                pass_id: pass.id.clone(),
+                graphics_backend: pass.graphics_backend,
+                succeeded: false,
+                telemetry: SparkTelemetrySummary::default(),
+                notes: vec![format!("Failed to copy Prism mods/options into shadow profile: {err}")],
+                isolated_log_url: None,
+                f3_debug_lines: Vec::new(),
+            });
+        }
+        Ok(Ok(Ok(spark_opt))) => spark_opt,
+    };
+
+    let gd_world = shadow_game_dir.clone();
+    let template_opt = benchmark_world_template.map(Path::to_path_buf);
+    let mc_ver_world = target.mc_version.clone();
+    let versions_dir_opt = versions_dir.map(Path::to_path_buf);
+    match spawn_blocking_cancellable(cancel_rx, move || {
+        let _ = force_remove_injected_world_dir(&gd_world);
+        inject_benchmark_world_with_versions_dir(
+            &gd_world,
+            template_opt.as_deref(),
+            &mc_ver_world,
+            versions_dir_opt.as_deref(),
+        )
+    })
+    .await
+    {
+        Err(()) => return PrismShadowOutcome::Cancelled,
+        Ok(Ok(Ok(world))) => progress.world_source = Some(world.source),
+        Ok(_) => {}
+    }
+
+    let route = resolve_auto_load_route(&target.mc_version, target.loader, BENCHMARK_WORLD_FOLDER);
+    let legacy_hook = {
+        let gd = shadow_game_dir.clone();
+        let md = shadow_mods_dir.clone();
+        let rt = route.clone();
+        let pid = pass.id.clone();
+        tokio::task::spawn_blocking(move || {
+            prepare_legacy_autojoin(&gd, &md, &rt, &pid, sample_duration_secs)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+    };
+
+    let agent_prep = {
+        let gd = shadow_game_dir.clone();
+        let loader = target.loader;
+        let pid = pass.id.clone();
+        tokio::task::spawn_blocking(move || {
+            prepare_pass_benchmark_agent_with_spark(
+                &gd,
+                loader,
+                &pid,
+                warmup_secs,
+                sample_duration_secs,
+                shadow_spark_jar.as_deref(),
+            )
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+    };
+
+    let (route_jvm_arg, extra_game_args) = launch_args_for_route(&route);
+    let merged_jvm_arg = merge_jvm_args(
+        route_jvm_arg.as_deref(),
+        agent_prep.as_ref().map(|a| a.jvm_args.as_str()),
+    );
+
+    progress.phase = DiagnosticsPhase::LaunchingPass;
+    progress.status_message = format!(
+        "Launching {} ({}/{})...",
+        pass.label, pass.index, total_passes
+    );
+    if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+        entry.state = PassExecutionState::Running;
+    }
+    let _ = progress_tx.send(progress.clone());
+
+    let pass_start = Instant::now();
+    let launch_outcome = tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel_rx) => None,
+        res = launch_cluster_with_extra_args(
+            state,
+            shadow_cluster.id,
+            account,
+            true,
+            merged_jvm_arg.as_deref(),
+            &extra_game_args,
+            None,
+            true,
+        ) => Some(res),
+    };
+
+    match launch_outcome {
+        None => {
+            if let Some(ref hook) = legacy_hook {
+                cleanup_legacy_autojoin(hook);
+            }
+            kill_cluster_game(state, shadow_cluster.id).await;
+            return PrismShadowOutcome::Cancelled;
+        }
+        Some(Err(err)) => {
+            if let Some(ref hook) = legacy_hook {
+                cleanup_legacy_autojoin(hook);
+            }
+            let log_url = upload_isolated_pass_log(
+                &shadow_game_dir,
+                shadow_cluster,
+                &pass.label,
+                auto_upload,
+                cancel_rx,
+            )
+            .await;
+            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+                pass_id: pass.id.clone(),
+                graphics_backend: pass.graphics_backend,
+                succeeded: false,
+                telemetry: SparkTelemetrySummary::default(),
+                notes: vec![format!("Prism shadow pass launch failed: {err:#}")],
+                isolated_log_url: log_url,
+                f3_debug_lines: Vec::new(),
+            });
+        }
+        Some(Ok(_)) => {}
+    }
+
+    progress.phase = DiagnosticsPhase::WaitingForGameExit;
+    progress.progress_pct = 20.0 + (idx as f32 + 0.35) * pass_span;
+    progress.status_message = format!(
+        "{} is running automated {}s telemetry capture...",
+        pass.label, sample_duration_secs
+    );
+    let _ = progress_tx.send(progress.clone());
+
+    let aborted = wait_for_game_exit(state, shadow_cluster.id, cancel_rx).await;
+    if let Some(ref hook) = legacy_hook {
+        cleanup_legacy_autojoin(hook);
+    }
+    if aborted {
+        return PrismShadowOutcome::Cancelled;
+    }
+
+    let elapsed_secs = pass_start.elapsed().as_secs();
+    let (pass_result, _, _, _) = collect_finished_pass_result(
+        &shadow_game_dir,
+        shadow_cluster,
+        pass,
+        elapsed_secs,
+        auto_upload,
+        cancel_rx,
+    )
+    .await;
+
+    PrismShadowOutcome::Finished(pass_result)
+}
+
+async fn cleanup_shadow_cluster(state: &Arc<LauncherState>, shadow_id: i64) {
+    kill_cluster_game(state, shadow_id).await;
+    if let Err(err) = state.clusters.delete(shadow_id, true).await {
+        tracing::warn!(shadow_id, error = %err, "failed to delete temporary Prism shadow cluster");
+    }
+}
+
+fn mount_prism_files_into_shadow(
+    src_game_dir: &Path,
+    dst_game_dir: &Path,
+    dst_mods_dir: &Path,
+    fallback_spark_jar: Option<&Path>,
+) -> std::io::Result<Option<PathBuf>> {
+    std::fs::create_dir_all(dst_game_dir)?;
+    std::fs::create_dir_all(dst_mods_dir)?;
+
+    let src_options = src_game_dir.join("options.txt");
+    if src_options.is_file() {
+        let _ = std::fs::copy(&src_options, dst_game_dir.join("options.txt"));
+    }
+
+    let src_config = src_game_dir.join("config");
+    if src_config.is_dir() {
+        copy_dir_shallow_and_configs(&src_config, &dst_game_dir.join("config"), 2);
+    }
+
+    let mut found_spark_jar: Option<PathBuf> = None;
+    let src_mods = src_game_dir.join("mods");
+    if src_mods.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&src_mods)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.to_ascii_lowercase().ends_with(".jar") {
+                continue;
+            }
+            let dest = dst_mods_dir.join(&name);
+            let _ = std::fs::copy(&path, &dest);
+            if name.to_ascii_lowercase().contains("spark") {
+                found_spark_jar = Some(dest);
+            }
+        }
+    }
+
+    if found_spark_jar.is_none()
+        && let Some(spark_src) = fallback_spark_jar
+        && spark_src.is_file()
+        && let Some(file_name) = spark_src.file_name()
+    {
+        let dest = dst_mods_dir.join(file_name);
+        if std::fs::copy(spark_src, &dest).is_ok() {
+            found_spark_jar = Some(dest);
+        }
+    }
+
+    Ok(found_spark_jar)
+}
+
+fn copy_dir_shallow_and_configs(src: &Path, dst: &Path, depth_left: usize) {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let dest_path = dst.join(entry.file_name());
+        if path.is_file() {
+            let _ = std::fs::copy(&path, &dest_path);
+        } else if path.is_dir() && depth_left > 0 {
+            copy_dir_shallow_and_configs(&path, &dest_path, depth_left - 1);
+        }
+    }
+}
+
+async fn detect_prism_targets(
+    cluster_mc_version: &str,
+    cluster_loader: GameLoader,
+) -> Vec<DetectedPrismTarget> {
+    let mut targets = Vec::new();
+    let mut seen_roots = HashSet::new();
+
+    for (launcher, root) in prism::default_roots() {
+        if launcher != ExternalLauncher::Prism || !seen_roots.insert(root.clone()) {
+            continue;
+        }
+        let Ok(Some(ExternalDetection { instances, .. })) = prism::detect_at(launcher, &root).await
+        else {
+            continue;
+        };
+        for inst in instances {
+            if inst.unsupported_loader.is_some() {
+                continue;
+            }
+            let mods_dir = inst.game_dir.join("mods");
+            let mod_count = tokio::task::spawn_blocking(move || {
+                std::fs::read_dir(&mods_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| {
+                        e.path().is_file()
+                            && e.file_name()
+                                .to_string_lossy()
+                                .to_ascii_lowercase()
+                                .ends_with(".jar")
+                    })
+                    .count()
+            })
+            .await
+            .unwrap_or(0);
+
+            targets.push(DetectedPrismTarget {
+                id: inst.id,
+                name: inst.name,
+                mc_version: inst.mc_version,
+                loader: inst.loader,
+                loader_version: inst.loader_version,
+                game_dir: inst.game_dir,
+                mod_count,
+            });
+        }
+    }
+
+    let cluster_major = cluster_mc_version.split('.').next().unwrap_or("");
+    targets.sort_by(|a, b| {
+        let score = |t: &DetectedPrismTarget| -> (u8, usize, String) {
+            let exact = u8::from(t.mc_version == cluster_mc_version && t.loader == cluster_loader);
+            let same_ver = u8::from(t.mc_version == cluster_mc_version);
+            let same_major = u8::from(
+                !cluster_major.is_empty() && t.mc_version.split('.').next() == Some(cluster_major),
+            );
+            let same_loader = u8::from(t.loader == cluster_loader);
+            let tier = exact * 8 + same_ver * 4 + same_major * 2 + same_loader;
+            (tier, t.mod_count, t.name.to_ascii_lowercase())
+        };
+        let sa = score(a);
+        let sb = score(b);
+        sb.0.cmp(&sa.0)
+            .then_with(|| sb.1.cmp(&sa.1))
+            .then_with(|| sa.2.cmp(&sb.2))
+    });
+
+    targets
+}
+
+async fn find_cluster_spark_jar(
+    state: &Arc<LauncherState>,
+    mods_dir: &Path,
+    mods: &[ModEntry],
+    restore_state: &ModRestoreState,
+) -> Option<PathBuf> {
+    if let Ok(mut entries) = tokio::fs::read_dir(mods_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".jar") && name.contains("spark") && entry.path().is_file() {
+                return Some(entry.path());
+            }
+        }
+    }
+
+    for m in mods {
+        let lower = format!("{} {}", m.id, m.file_name).to_ascii_lowercase();
+        if !lower.contains("spark") {
+            continue;
+        }
+        let disk = mods_dir.join(&m.file_name);
+        if disk.is_file() {
+            return Some(disk);
+        }
+        if let Some((_, hash, _)) = restore_state
+            .linked_artifacts
+            .iter()
+            .find(|(id, _, _)| id == &m.id)
+            && let Ok(Some(row)) = artifact_dao::get_artifact_by_hash(&state.services.db, hash).await
+            && let Ok(path) = artifact_absolute_path(&row.path)
+            && path.is_file()
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+async fn collect_finished_pass_result(
+    game_dir: &Path,
+    cluster: &Cluster,
+    pass: &BenchmarkPass,
+    elapsed_secs: u64,
+    auto_upload: bool,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> (BenchmarkPassResult, Option<String>, Option<String>, Option<f32>) {
+    let gd_tel = game_dir.to_path_buf();
+    let recorded = tokio::task::spawn_blocking(move || {
+        let metrics = read_pass_telemetry(&gd_tel);
+        let _ = force_remove_injected_world_dir(&gd_tel);
+        metrics
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let (raw_log, spark_urls) = read_pass_log_and_spark_urls(game_dir, cluster).await;
+    let primary_spark = spark_urls.last().cloned();
+    let isolated_log_url = if auto_upload {
+        upload_log_text_to_mclogs(raw_log.as_deref(), &pass.label, cancel_rx).await
+    } else {
+        None
+    };
+
+    let mut notes = vec![format!("Completed in {elapsed_secs}s")];
+    if let Some(ref m) = recorded
+        && let Some(fps) = m.avg_fps
+    {
+        notes.push(format!("Avg FPS: {fps:.1}"));
+    }
+    if let Some(ref url) = primary_spark {
+        notes.push(format!("Captured Spark report: {url}"));
+    }
+    if let Some(ref log_url) = isolated_log_url {
+        notes.push(format!("Isolated latest.log: {log_url}"));
+    }
+
+    let telemetry = SparkTelemetrySummary {
+        spark_report_url: primary_spark.clone(),
+        avg_fps: recorded.as_ref().and_then(|m| m.avg_fps),
+        one_percent_low_fps: recorded.as_ref().and_then(|m| m.one_percent_low_fps),
+        mspt_avg: recorded.as_ref().and_then(|m| m.mspt_avg),
+        gc_pause_ms_max: recorded.as_ref().and_then(|m| m.gc_pause_ms_max),
+        peak_heap_mb: recorded.as_ref().and_then(|m| m.peak_heap_mb),
+    };
+    let recorded_avg_fps = telemetry.avg_fps;
+    let f3_debug_lines = recorded.map_or_else(Vec::new, |m| m.f3_debug_lines);
+
+    let result = BenchmarkPassResult {
+        pass_id: pass.id.clone(),
+        graphics_backend: pass.graphics_backend,
+        succeeded: true,
+        telemetry,
+        notes,
+        isolated_log_url: isolated_log_url.clone(),
+        f3_debug_lines,
+    };
+
+    (result, primary_spark, isolated_log_url, recorded_avg_fps)
+}
+
+async fn read_pass_log_and_spark_urls(
+    game_dir: &Path,
+    cluster: &Cluster,
+) -> (Option<String>, Vec<String>) {
+    let latest_log_path = game_dir.join("logs").join("latest.log");
+    let latest_text = tokio::fs::read_to_string(&latest_log_path)
+        .await
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let output_text = match cluster_output_log(cluster) {
+        Ok(path) => tokio::fs::read_to_string(&path)
+            .await
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+        Err(_) => None,
+    };
+
+    let mut urls = Vec::new();
+    if let Some(ref txt) = output_text {
+        for url in extract_spark_urls_from_log(txt) {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+    }
+    if let Some(ref txt) = latest_text {
+        for url in extract_spark_urls_from_log(txt) {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+    }
+
+    (latest_text.or(output_text), urls)
+}
+
+async fn upload_isolated_pass_log(
+    game_dir: &Path,
+    cluster: &Cluster,
+    pass_label: &str,
+    auto_upload: bool,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<String> {
+    if !auto_upload {
+        return None;
+    }
+    let (raw_log, _) = read_pass_log_and_spark_urls(game_dir, cluster).await;
+    upload_log_text_to_mclogs(raw_log.as_deref(), pass_label, cancel_rx).await
+}
+
+async fn upload_log_text_to_mclogs(
+    raw_log: Option<&str>,
+    pass_label: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<String> {
+    let raw = raw_log?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let formatted = format!("# OneLauncher Isolated Game Log - {pass_label}\n{trimmed}");
+    let sanitized = redact_sensitive_paths(&formatted);
+
+    let outcome = tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel_rx) => return None,
+        res = upload_to_mclogs(&sanitized) => res,
+    };
+    match outcome {
+        Ok(res) => Some(res.url),
+        Err(err) => {
+            tracing::warn!(pass = pass_label, error = %err, "isolated pass latest.log upload to mclo.gs failed");
+            None
+        }
+    }
 }
 
 fn merge_jvm_args(a: Option<&str>, b: Option<&str>) -> Option<String> {
@@ -1137,16 +1964,6 @@ async fn set_unmanaged_jar_enabled(original_enabled_path: &Path, enabled: bool) 
         tokio::fs::rename(original_enabled_path, &disabled_path).await?;
     }
     Ok(())
-}
-
-async fn read_spark_urls_from_cluster_log(cluster: &Cluster) -> Vec<String> {
-    let Ok(log_path) = cluster_output_log(cluster) else {
-        return Vec::new();
-    };
-    let Ok(contents) = tokio::fs::read_to_string(&log_path).await else {
-        return Vec::new();
-    };
-    extract_spark_urls_from_log(&contents)
 }
 
 #[must_use]

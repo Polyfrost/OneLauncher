@@ -261,6 +261,20 @@ impl JavaService {
         Ok(Some(fresh))
     }
 
+    #[tracing::instrument(skip(self))]
+    pub async fn damaged_runtime(
+        &self,
+        missing: &crate::install::MissingJavaFile,
+    ) -> JavaResult<Option<String>> {
+        Ok(self
+            .store
+            .list()
+            .await?
+            .into_iter()
+            .map(|runtime| runtime.absolute_path)
+            .find(|path| crate::install::damaged_install_root(Path::new(path), missing).is_some()))
+    }
+
     #[cfg(test)]
     pub(crate) fn mark_repaired(&self, absolute_path: &str) {
         if let Ok(mut repaired) = self.repaired.lock() {

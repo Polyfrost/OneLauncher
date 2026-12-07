@@ -702,6 +702,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_library_names_the_runtime_it_belongs_to() {
+        let java_dir = java_dir();
+        let (_, executable) = install_runtime(&java_dir);
+        let bin = executable.parent().unwrap().to_path_buf();
+        library(&bin, "net");
+        let runtime = runtime_at(&executable, crate::vendors::JavaVendor::Microsoft);
+        let (service, _) = service_with(&runtime).await;
+
+        assert_eq!(
+            service
+                .damaged_runtime(&missing_library("awt", &bin))
+                .await
+                .unwrap(),
+            Some(runtime.absolute_path.clone())
+        );
+        assert_eq!(
+            service
+                .damaged_runtime(&missing_library("net", &bin))
+                .await
+                .unwrap(),
+            None
+        );
+        let elsewhere = java_dir.parent().unwrap().to_path_buf();
+        assert_eq!(
+            service
+                .damaged_runtime(&missing_library("awt", &elsewhere))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn a_runtime_repaired_once_is_not_downloaded_again() {
         let java_dir = java_dir();
         let (install, executable) = install_runtime(&java_dir);

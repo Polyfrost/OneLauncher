@@ -746,6 +746,16 @@ async fn start(
     Ok(LaunchedGame { cluster_id, pid })
 }
 
+pub(crate) async fn repair_reported_java(state: &Arc<LauncherState>, missing: &MissingJavaFile) {
+    match state.java.damaged_runtime(missing).await {
+        Ok(Some(path)) => repair_damaged_java(state, &path, missing).await,
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(file = %missing.name(), "could not look up the damaged Java runtime: {err}")
+        }
+    }
+}
+
 async fn repair_damaged_java(
     state: &Arc<LauncherState>,
     java_path: &str,

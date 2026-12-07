@@ -850,7 +850,7 @@ fn relative_target(original: &std::path::Path, link_dir: &std::path::Path) -> Op
     (lands == original).then_some(relative)
 }
 
-fn resolve_lexically(dir: &std::path::Path, target: &std::path::Path) -> PathBuf {
+pub fn resolve_lexically(dir: &std::path::Path, target: &std::path::Path) -> PathBuf {
     use std::path::Component;
 
     let mut out = PathBuf::new();
@@ -991,6 +991,16 @@ pub async fn read_link(path: impl AsRef<std::path::Path>) -> PolyIOResult<std::p
         }
     }
 
+    Ok(target)
+}
+
+/// Like [`read_link`], with a relative target resolved against the link's folder
+pub async fn read_link_resolved(
+    path: impl AsRef<std::path::Path>,
+) -> PolyIOResult<std::path::PathBuf> {
+    let path = path.as_ref();
+    let target = read_link(path).await?;
+
     match path.parent() {
         Some(dir) if target.is_relative() => Ok(resolve_lexically(dir, &target)),
         _ => Ok(target),
@@ -1126,7 +1136,7 @@ mod tests {
             Path::new("../../../metadata/mods/a.jar")
         );
         assert_eq!(
-            read_link(&link).await.unwrap(),
+            read_link_resolved(&link).await.unwrap(),
             resolve_lexically(
                 link.parent().unwrap(),
                 Path::new("../../../metadata/mods/a.jar")
@@ -1143,7 +1153,7 @@ mod tests {
             .join("a.jar");
         assert_eq!(std::fs::read(&moved).unwrap(), b"jar");
         assert_eq!(
-            read_link(&moved).await.unwrap(),
+            read_link_resolved(&moved).await.unwrap(),
             elsewhere.join("metadata").join("mods").join("a.jar")
         );
 
@@ -1166,7 +1176,7 @@ mod tests {
 
         assert_eq!(std::fs::read(&link).unwrap(), b"jar");
         assert_eq!(
-            read_link(&link).await.unwrap(),
+            read_link_resolved(&link).await.unwrap(),
             crate::canonicalize(&artifact).unwrap()
         );
 

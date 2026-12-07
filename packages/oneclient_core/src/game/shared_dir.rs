@@ -1410,7 +1410,7 @@ async fn cache_link_hash(
     name: &str,
     linked: &[oneclient_content::packages::LinkedArtifactInfo],
 ) -> Option<String> {
-    let target = polyio::read_link(path).await.ok()?;
+    let target = polyio::read_link_resolved(path).await.ok()?;
 
     for link in linked.iter().filter(|link| link.cluster_file_name == name) {
         let Some(artifact) = artifact_dao::get_artifact_by_hash(&services.db, &link.hash)
@@ -1431,7 +1431,7 @@ async fn cache_link_hash(
 }
 
 async fn detach_overwritten_link(services: &LauncherServices, path: &Path, old_hash: &str) -> bool {
-    let Ok(target) = polyio::read_link(path).await else {
+    let Ok(target) = polyio::read_link_resolved(path).await else {
         return false;
     };
     let cached = artifact_dao::get_artifact_by_hash(&services.db, old_hash)
@@ -1737,7 +1737,7 @@ async fn parked_mods(
 
 async fn still_parked(path: &Path, hash: &str) -> bool {
     hash_matches(path, hash).await
-        || (polyio::read_link(path).await.is_ok()
+        || (polyio::read_link_resolved(path).await.is_ok()
             && !polyio::try_exists(path).await.unwrap_or(true))
 }
 
@@ -1748,7 +1748,7 @@ async fn hash_matches(path: &Path, hash: &str) -> bool {
 }
 
 async fn ours_or_free(dest: &Path, src: &Path, hash: &str) -> bool {
-    if polyio::read_link(dest)
+    if polyio::read_link_resolved(dest)
         .await
         .is_ok_and(|target| target == src)
     {
@@ -2889,7 +2889,10 @@ async fn ensure_mods_link(cluster: &Cluster) {
 }
 
 async fn points_into_clusters_dir(path: &Path) -> bool {
-    let (Ok(target), Ok(root)) = (polyio::read_link(path).await, paths::clusters_dir()) else {
+    let (Ok(target), Ok(root)) = (
+        polyio::read_link_resolved(path).await,
+        paths::clusters_dir(),
+    ) else {
         return false;
     };
 

@@ -491,20 +491,26 @@ async fn repoint_links(root: &Path, old: &Path, raw_old: &Path) -> Result<(), po
             let Ok(target) = polyio::read_link(&path).await else {
                 continue;
             };
-            let Ok(rest) = target
+            let relative = target.is_relative();
+            let target = match dir.strip_prefix(root) {
+                Ok(inner) if relative => polyio::resolve_lexically(&old.join(inner), &target),
+                _ => target,
+            };
+            let target = match target
                 .strip_prefix(old)
                 .or_else(|_| target.strip_prefix(raw_old))
-            else {
-                continue;
+            {
+                Ok(rest) => root.join(rest),
+                Err(_) if relative => target,
+                Err(_) => continue,
             };
 
-            let target = root.join(rest);
             if target.is_dir() {
                 polyio::remove_symlink_dir(&path).await?;
                 polyio::symlink_dir(&target, &path).await?;
             } else {
                 polyio::remove_file(&path).await?;
-                polyio::symlink_file(&target, &path).await?;
+                polyio::symlink_file_relative(&target, &path).await?;
             }
         }
     }
@@ -964,6 +970,12 @@ async fn read_or_create_install_id() -> Result<String, String> {
             "{} is empty. Delete it and restart OneClient.",
             file.display()
         ));
+    }
+
+    if let Some(parent) = file.parent() {
+        polyio::create_dir_all(parent)
+            .await
+            .map_err(|err| format!("Couldn't create {}: {err}", parent.display()))?;
     }
 
     let id = uuid::Uuid::new_v4().to_string();
@@ -1522,6 +1534,41 @@ mod tests {
             names.is_empty(),
             "settings only stay behind when the source folder is the one holding them"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn moved_links_are_repointed_with_relative_targets() {
+        let scratch = polyio::testing::ScratchDir::new("relocate_repoint");
+        let base = polyio::canonicalize(scratch.path()).unwrap();
+        let old = base.join("old");
+        let new = base.join("new");
+        let outside = base.join("outside.jar");
+        std::fs::write(&outside, b"outside").unwrap();
+
+        for dir in [&old, &new] {
+            std::fs::create_dir_all(dir.join("metadata")).unwrap();
+            std::fs::create_dir_all(dir.join("clusters").join("c").join("mods")).unwrap();
+            std::fs::write(dir.join("metadata").join("a.jar"), b"a").unwrap();
+            std::fs::write(dir.join("metadata").join("b.jar"), b"b").unwrap();
+        }
+        let mods = new.join("clusters").join("c").join("mods");
+        std::os::unix::fs::symlink(old.join("metadata").join("a.jar"), mods.join("a.jar")).unwrap();
+        std::os::unix::fs::symlink("../../../metadata/b.jar", mods.join("b.jar")).unwrap();
+        std::os::unix::fs::symlink("../../../../outside.jar", mods.join("o.jar")).unwrap();
+        std::fs::remove_dir_all(&old).unwrap();
+
+        repoint_links(&new, &old, &old).await.unwrap();
+
+        for (name, body) in [
+            ("a.jar", b"a".as_slice()),
+            ("b.jar", b"b"),
+            ("o.jar", b"outside"),
+        ] {
+            let link = mods.join(name);
+            assert!(std::fs::read_link(&link).unwrap().is_relative(), "{name}");
+            assert_eq!(std::fs::read(&link).unwrap(), body, "{name}");
+        }
     }
 
     #[tokio::test]

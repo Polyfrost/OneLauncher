@@ -307,7 +307,7 @@ async fn detach_symlinks(original: &Path, moved: &Path) {
             continue;
         };
         let target = match original.parent() {
-            Some(parent) if target.is_relative() => parent.join(target),
+            Some(parent) if target.is_relative() => polyio::resolve_lexically(parent, &target),
             _ => target,
         };
         // Linked folders stay links, copying one could pull in a whole shared tree
@@ -328,4 +328,33 @@ async fn copy_over_link(target: &Path, link: &Path) -> Result<(), polyio::IOErro
     polyio::copy(target, &staging).await?;
     polyio::remove_file(link).await?;
     polyio::rename(&staging, link).await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_backup_keeps_a_copy_of_a_relatively_linked_mod() {
+        let scratch = polyio::testing::ScratchDir::new("reset_relative_link");
+        let root = scratch.path();
+        let artifact = root.join("metadata").join("a.jar");
+        let mods = root.join("clusters").join("c").join("mods");
+        let backup = root.join("backups").join("mods");
+        std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(&artifact, b"jar").unwrap();
+        std::os::unix::fs::symlink("../../../metadata/a.jar", mods.join("a.jar")).unwrap();
+
+        move_into_backup(&mods, &backup).await.unwrap();
+
+        let kept = backup.join("a.jar");
+        assert!(
+            !std::fs::symlink_metadata(&kept)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), b"jar");
+    }
 }

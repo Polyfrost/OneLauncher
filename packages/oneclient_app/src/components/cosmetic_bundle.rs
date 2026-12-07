@@ -232,12 +232,17 @@ impl CosmeticBundle {
     }
 
     pub fn read(files: Vec<(String, Bytes)>, variant: Option<&str>) -> Result<Self, String> {
-        let names: Vec<&str> = files
+        let mut names: Vec<&str> = files
             .iter()
             .map(|(name, _)| name.as_str())
             .filter(|name| !name.to_ascii_lowercase().ends_with(".idx.png"))
-            .filter(|name| api::cape_glow_stem(name).is_none())
             .collect();
+        let has_base = names.iter().any(|name| {
+            name.to_ascii_lowercase().ends_with(".png") && api::cape_glow_stem(name).is_none()
+        });
+        if has_base {
+            names.retain(|name| api::cape_glow_stem(name).is_none());
+        }
         let parts = bundle::parts(&names);
         let file = |name: &str| {
             files
@@ -480,6 +485,13 @@ mod tests {
         let bundle = CosmeticBundle::read(files, None).unwrap();
         assert_eq!(bundle.texture.unwrap(), "cape");
         assert_eq!(bundle.glow.unwrap(), "glow");
+    }
+
+    #[test]
+    fn a_lone_glow_texture_stays_the_texture() {
+        let bundle = CosmeticBundle::read(vec![file("halo_glow.png", "halo")], None).unwrap();
+        assert_eq!(bundle.texture.unwrap(), "halo");
+        assert!(bundle.glow.is_none());
     }
 
     #[test]

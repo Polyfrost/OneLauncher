@@ -500,11 +500,13 @@ pub async fn cape_texture(url: &str) -> Result<(Bytes, Option<Bytes>), PlusError
     .map_err(|err| PlusError::Asset(err.to_string()))?;
     let mut names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
     names.sort_unstable();
+    let preferred = |name: &&str| !(name.starts_with("textures/") || name.contains("/textures/"));
     let texture = names
         .iter()
         .copied()
         .filter(|name| cape_glow_stem(name).is_none())
-        .min_by_key(|name| !(name.starts_with("textures/") || name.contains("/textures/")))
+        .min_by_key(preferred)
+        .or_else(|| names.iter().copied().min_by_key(preferred))
         .ok_or_else(|| PlusError::Asset("the cape has no texture".into()))?;
     let data = |wanted: &str| {
         entries
@@ -538,6 +540,7 @@ pub fn cape_glow<'a>(names: &[&'a str], texture: &str) -> Option<&'a str> {
     sorted.sort_unstable();
     let glows: Vec<(&str, String)> = sorted
         .iter()
+        .filter(|name| **name != texture)
         .filter_map(|name| Some((*name, cape_glow_stem(name)?)))
         .collect();
     let stems: Vec<String> = sorted.iter().map(|name| stem(name)).collect();
@@ -1303,6 +1306,7 @@ mod tests {
             None
         );
         assert_eq!(cape_glow(&["cape.png"], "cape.png"), None);
+        assert_eq!(cape_glow(&["halo_glow.png"], "halo_glow.png"), None);
     }
 
     #[test]

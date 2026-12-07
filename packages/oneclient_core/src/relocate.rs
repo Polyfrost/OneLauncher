@@ -510,7 +510,7 @@ async fn repoint_links(root: &Path, old: &Path, raw_old: &Path) -> Result<(), po
 
             if target.is_dir() {
                 polyio::remove_symlink_dir(&path).await?;
-                polyio::symlink_dir(&target, &path).await?;
+                polyio::symlink_dir_relative(&target, &path).await?;
             } else {
                 polyio::remove_file(&path).await?;
                 polyio::symlink_file_relative(&target, &path).await?;

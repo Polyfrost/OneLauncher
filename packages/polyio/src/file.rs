@@ -968,6 +968,71 @@ pub async fn symlink_dir(
 
 #[tracing::instrument(
     level = "debug",
+    skip(original, link),
+    fields(
+        original = %original.as_ref().display(),
+        link = %link.as_ref().display()
+    )
+)]
+pub async fn symlink_dir_relative(
+    original: impl AsRef<std::path::Path>,
+    link: impl AsRef<std::path::Path>,
+) -> PolyIOResult<()> {
+    #[cfg(windows)]
+    {
+        symlink_dir(original, link).await
+    }
+
+    #[cfg(not(windows))]
+    {
+        let original = resolved_target(original.as_ref());
+        let link = link.as_ref();
+        let target = link
+            .parent()
+            .and_then(|dir| relative_target(&original, dir))
+            .unwrap_or(original);
+
+        tokio::fs::symlink(&target, link)
+            .await
+            .map_err(|e| IOError::PathIOError {
+                source: e,
+                path: link.to_string_lossy().to_string(),
+            })
+    }
+}
+
+const INTERIX_LINK_TAG: &[u8; 8] = b"IntxLNK\x01";
+const INTERIX_LINK_MAX_LEN: u64 = 8 + 2 * 4096;
+
+pub async fn is_interix_link(path: impl AsRef<std::path::Path>) -> bool {
+    use tokio::io::AsyncReadExt;
+
+    let path = path.as_ref();
+    let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() <= 8 || meta.len() > INTERIX_LINK_MAX_LEN {
+        return false;
+    }
+
+    let mut tag = [0u8; 8];
+    match tokio::fs::File::open(path).await {
+        Ok(mut file) => file.read_exact(&mut tag).await.is_ok() && &tag == INTERIX_LINK_TAG,
+        Err(_) => false,
+    }
+}
+
+pub async fn is_any_link(path: impl AsRef<std::path::Path>) -> bool {
+    let path = path.as_ref();
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.file_type().is_symlink() => true,
+        Ok(meta) if meta.is_file() => is_interix_link(path).await,
+        _ => false,
+    }
+}
+
+#[tracing::instrument(
+    level = "debug",
     skip(path),
     fields(path = %path.as_ref().display())
 )]
@@ -1039,7 +1104,10 @@ pub async fn remove_symlink_dir(path: impl AsRef<std::path::Path>) -> PolyIOResu
     let path = path.as_ref();
 
     #[cfg(windows)]
-    let res = tokio::fs::remove_dir(path).await;
+    let res = match tokio::fs::remove_dir(path).await {
+        Err(err) if is_any_link(path).await => tokio::fs::remove_file(path).await.map_err(|_| err),
+        res => res,
+    };
 
     #[cfg(not(windows))]
     let res = tokio::fs::remove_file(path).await;
@@ -1139,6 +1207,47 @@ mod tests {
         assert_eq!(read_link(&link).await.unwrap(), missing);
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_link_is_written_relative() {
+        let root = scratch("relative-dir");
+        let data = root.join("mnt").join("OneClient");
+        let target = data.join("clusters").join("c").join("mods");
+        let link = data.join("shared").join("mods").join("c");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+
+        symlink_dir_relative(&target, &link).await.unwrap();
+
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            Path::new("../../clusters/c/mods")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ntfs3g_link_file_counts_as_a_link() {
+        let root = scratch("interix");
+        let tagged = root.join("tagged");
+        let mut body = b"IntxLNK\x01".to_vec();
+        for unit in "../../clusters/c/mods".encode_utf16() {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&tagged, &body).unwrap();
+        let plain = root.join("plain");
+        std::fs::write(&plain, b"IntxLNK\x02 not a link").unwrap();
+        let tag_only = root.join("tag-only");
+        std::fs::write(&tag_only, b"IntxLNK\x01").unwrap();
+
+        assert!(is_interix_link(&tagged).await);
+        assert!(is_any_link(&tagged).await);
+        assert!(!is_any_link(&plain).await);
+        assert!(!is_any_link(&tag_only).await);
+        assert!(!is_any_link(&root).await);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]

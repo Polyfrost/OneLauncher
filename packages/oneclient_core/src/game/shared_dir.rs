@@ -546,41 +546,54 @@ async fn ensure_global_links(game_dir: &Path, global_root: &Path) {
         let target = global_root.join(content_type.folder_name());
         polyio::create_dir_all(&target).await.ok();
 
-        match polyio::symlink_metadata(&link).await {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let aimed_right = matches!(
-                    (polyio::canonicalize(&link), polyio::canonicalize(&target)),
-                    (Ok(from), Ok(to)) if from == to
-                );
-                if aimed_right {
-                    continue;
-                }
-
-                polyio::remove_symlink_dir(&link).await.ok();
-            }
-
-            Ok(meta) if meta.is_dir() => {
-                if polyio::remove_dir(&link).await.is_err() {
-                    tracing::warn!(
-                        dir = %link.display(),
-                        "cannot clear the cluster's own pack folder; leaving it unlinked"
-                    );
-                    continue;
-                }
-            }
-
-            Ok(_) => continue,
-            Err(_) => {}
-        }
-
-        if let Err(err) = polyio::symlink_dir(&target, &link).await {
-            tracing::warn!(
+        match link_dir(&link, &target, true).await {
+            Ok(DirLink::Blocked) => tracing::warn!(
+                dir = %link.display(),
+                "cannot clear the cluster's own pack folder; leaving it unlinked"
+            ),
+            Ok(_) => {}
+            Err(err) => tracing::warn!(
                 dir = %link.display(),
                 error = %err,
                 "failed to link the shared pack folder into the game directory"
-            );
+            ),
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirLink {
+    Kept,
+    Linked,
+    Blocked,
+}
+
+async fn link_dir(link: &Path, target: &Path, take_empty_dir: bool) -> LauncherResult<DirLink> {
+    match polyio::symlink_metadata(link).await {
+        Ok(_) if polyio::is_any_link(link).await => {
+            let aimed_right = matches!(
+                (polyio::canonicalize(link), polyio::canonicalize(target)),
+                (Ok(from), Ok(to)) if from == to
+            );
+            if aimed_right {
+                return Ok(DirLink::Kept);
+            }
+
+            polyio::remove_symlink_dir(link).await?;
+        }
+
+        Ok(meta) if meta.is_dir() && take_empty_dir => {
+            if polyio::remove_dir(link).await.is_err() {
+                return Ok(DirLink::Blocked);
+            }
+        }
+
+        Ok(_) => return Ok(DirLink::Blocked),
+        Err(_) => {}
+    }
+
+    polyio::symlink_dir_relative(target, link).await?;
+    Ok(DirLink::Linked)
 }
 
 pub async fn leave_shared_folder(
@@ -613,9 +626,7 @@ async fn leave_global_folders(
 
     for content_type in GLOBAL_TYPES {
         let link = game_dir.join(content_type.folder_name());
-        let is_link = polyio::symlink_metadata(&link)
-            .await
-            .is_ok_and(|meta| meta.file_type().is_symlink());
+        let is_link = polyio::is_any_link(&link).await;
         if !is_link && !every_type {
             continue;
         }
@@ -2849,42 +2860,23 @@ async fn ensure_mods_link(cluster: &Cluster) {
         return;
     };
 
-    match polyio::symlink_metadata(&link).await {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let aimed_right = matches!(
-                (polyio::canonicalize(&link), polyio::canonicalize(&target)),
-                (Ok(from), Ok(to)) if from == to
-            );
-            if aimed_right {
-                return;
-            }
-
-            polyio::remove_symlink_dir(&link).await.ok();
-        }
-
-        Ok(_) => {
-            tracing::warn!(
-                folder = %cluster.folder_name,
-                "shared mods folder holds a real entry under this name; not linking"
-            );
-            return;
-        }
-
-        Err(_) => {}
-    }
-
     if let Some(parent) = link.parent() {
         polyio::create_dir_all(parent).await.ok();
         ensure_links_note(parent).await;
     }
     polyio::create_dir_all(&target).await.ok();
 
-    if let Err(err) = polyio::symlink_dir(&target, &link).await {
-        tracing::warn!(
+    match link_dir(&link, &target, false).await {
+        Ok(DirLink::Blocked) => tracing::warn!(
+            folder = %cluster.folder_name,
+            "shared mods folder holds a real entry under this name; not linking"
+        ),
+        Ok(_) => {}
+        Err(err) => tracing::warn!(
             folder = %cluster.folder_name,
             error = %err,
             "failed to link cluster mods into the shared minecraft folder"
-        );
+        ),
     }
 }
 
@@ -3129,7 +3121,9 @@ async fn restore_stashed(
 
         let dest = dir.join(&name);
         let result = if file_type.is_dir() {
-            polyio::symlink_dir(&path, &dest).await.map_err(Into::into)
+            polyio::symlink_dir_relative(&path, &dest)
+                .await
+                .map_err(Into::into)
         } else {
             link_or_copy(&path, &dest).await
         };
@@ -3265,7 +3259,7 @@ async fn redirect_dir(shared: &Path, target: &Path) -> LauncherResult<()> {
     polyio::create_dir_all(target).await.ok();
 
     match polyio::symlink_metadata(shared).await {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(_) if polyio::is_any_link(shared).await => {
             polyio::remove_symlink_dir(shared).await?;
         }
 
@@ -3286,7 +3280,7 @@ async fn redirect_dir(shared: &Path, target: &Path) -> LauncherResult<()> {
     if let Some(parent) = shared.parent() {
         polyio::create_dir_all(parent).await.ok();
     }
-    polyio::symlink_dir(target, shared).await?;
+    polyio::symlink_dir_relative(target, shared).await?;
     Ok(())
 }
 
@@ -3296,7 +3290,7 @@ pub async fn unlink_cluster_logs(game_dir: &Path) {
         let shared = game_dir.join(name);
 
         match polyio::symlink_metadata(&shared).await {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(_) if polyio::is_any_link(&shared).await => {
                 if let Err(err) = polyio::remove_symlink_dir(&shared).await {
                     tracing::warn!(dir = name, error = %err, "failed to unlink shared log dir");
                 }
@@ -3354,6 +3348,121 @@ async fn sync_fabric_dep_overrides(cluster: &Cluster, game_dir: &Path) -> Launch
 
 #[cfg(test)]
 mod tests {
+
+    fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, String> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let kind = if meta.file_type().is_symlink() {
+                    format!("link {}", std::fs::read_link(&path).unwrap().display())
+                } else if meta.is_dir() {
+                    stack.push(path.clone());
+                    "dir".to_owned()
+                } else {
+                    format!("file {:?}", std::fs::read(&path).unwrap())
+                };
+                out.insert(path.strip_prefix(root).unwrap().to_path_buf(), kind);
+            }
+        }
+        out
+    }
+
+    fn interix_link(path: &std::path::Path, target: &str) {
+        let mut body = b"IntxLNK\x01".to_vec();
+        for unit in target.encode_utf16() {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn folder_links_in_a_shared_folder_touch_only_the_link() {
+        use super::*;
+
+        let root = polyio::testing::ScratchDir::new("link_dir");
+        let data = root.path().join("mnt").join("OneClient");
+        let target = data.join("clusters").join("c").join("mods");
+        let links = data.join("shared").join("mods");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::write(target.join("user.jar"), b"user").unwrap();
+        std::fs::write(links.join("loose.jar"), b"loose").unwrap();
+
+        let fresh = links.join("fresh");
+        let relative_right = links.join("relative-right");
+        let absolute_right = links.join("absolute-right");
+        let windows_junction = links.join("windows-junction");
+        let ntfs3g = links.join("ntfs-3g");
+        let real_dir = links.join("real-dir");
+        let empty_dir = links.join("empty-dir");
+        let real_file = links.join("real-file");
+        std::os::unix::fs::symlink("../../clusters/c/mods", &relative_right).unwrap();
+        std::os::unix::fs::symlink(&target, &absolute_right).unwrap();
+        std::os::unix::fs::symlink(
+            r"C:\Users\me\AppData\Roaming\OneClient\clusters\c\mods",
+            &windows_junction,
+        )
+        .unwrap();
+        interix_link(&ntfs3g, "../../clusters/c/mods");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(real_dir.join("mine.jar"), b"mine").unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(&real_file, b"real").unwrap();
+
+        let before = snapshot(root.path());
+        let cases = [
+            (&fresh, false, DirLink::Linked),
+            (&relative_right, false, DirLink::Kept),
+            (&absolute_right, false, DirLink::Kept),
+            (&windows_junction, false, DirLink::Linked),
+            (&ntfs3g, false, DirLink::Linked),
+            (&real_dir, true, DirLink::Blocked),
+            (&empty_dir, false, DirLink::Blocked),
+            (&real_file, true, DirLink::Blocked),
+        ];
+        for (link, take_empty_dir, expected) in cases {
+            assert_eq!(
+                link_dir(link, &target, take_empty_dir).await.unwrap(),
+                expected,
+                "{}",
+                link.display()
+            );
+        }
+        let after = snapshot(root.path());
+
+        let relink = format!("link {}", Path::new("../../clusters/c/mods").display());
+        let changed: Vec<_> = before
+            .keys()
+            .chain(after.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|path| before.get(*path) != after.get(*path))
+            .collect();
+        let rel = |path: &Path| path.strip_prefix(root.path()).unwrap().to_path_buf();
+        assert_eq!(
+            changed,
+            [rel(&fresh), rel(&ntfs3g), rel(&windows_junction)]
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        for link in [&fresh, &ntfs3g, &windows_junction] {
+            assert_eq!(after[&rel(link)], relink);
+        }
+        assert_eq!(std::fs::read(target.join("user.jar")).unwrap(), b"user");
+        assert_eq!(std::fs::read(fresh.join("user.jar")).unwrap(), b"user");
+
+        let empty = links.join("empty-dir");
+        assert_eq!(
+            link_dir(&empty, &target, true).await.unwrap(),
+            DirLink::Linked
+        );
+        assert_eq!(std::fs::read(empty.join("user.jar")).unwrap(), b"user");
+    }
+
     #[tokio::test]
     async fn copy_mode_copies_only_mods_and_keeps_an_unchanged_copy() {
         use super::*;

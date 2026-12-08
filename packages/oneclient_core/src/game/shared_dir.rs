@@ -3926,6 +3926,7 @@ mod tests {
             display_version: None,
             provider: None,
             published_at: None,
+            targets: Vec::new(),
             added_at: None,
             seen_status: oneclient_db::models::SeenStatus::Seen,
         }

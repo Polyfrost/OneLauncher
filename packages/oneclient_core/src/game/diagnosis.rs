@@ -260,6 +260,11 @@ fn jar_in(line: &str) -> Option<String> {
     file_name_of(token.trim_end_matches(['.', ',', ':']))
 }
 
+/// Vanilla catches a zip error on a pack, logs this line before it and skips
+/// the pack, so the game keeps running and the error is not the crash cause
+const PACK_OPEN_FAILURE: &str = "Failed to open pack ";
+const PACK_FAILURE_LOOKBACK: usize = 2;
+
 fn file_name_of(path: &str) -> Option<String> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
 
@@ -569,7 +574,15 @@ const CRASH_REPORT_MARKERS: [&str; 2] = [
 
 const SUSPECT_MARKER: &str = "Suspected Mods:";
 const SUSPECT_NOTHING: [&str; 3] = ["unknown", "none", "n/a"];
-const SUSPECT_IGNORED: [&str; 1] = ["minecraft"];
+/// The game and its loader sit in almost every stack, and neither can be removed
+/// from the mods folder, so naming them points the player nowhere
+const SUSPECT_IGNORED: [&str; 5] = [
+    "minecraft",
+    "fabricloader",
+    "quilt_loader",
+    "forge",
+    "neoforge",
+];
 const MAX_SUSPECTS: usize = 6;
 
 #[must_use]
@@ -759,6 +772,9 @@ impl Watched {
         let Some(diagnosis) = diagnose(line) else {
             return;
         };
+        if matches!(diagnosis, CrashDiagnosis::CorruptArchive { .. }) && self.after_skipped_pack() {
+            return;
+        }
         self.load_failed |= diagnosis.is_fatal();
 
         let damage_behind_load_failure = self.problems.is_empty()
@@ -786,6 +802,15 @@ impl Watched {
         tracing::warn!(?diagnosis, "recognised a crash cause in the game log");
 
         self.anchor(diagnosis, line);
+    }
+
+    fn after_skipped_pack(&self) -> bool {
+        self.lines
+            .iter()
+            .rev()
+            .skip(1)
+            .take(PACK_FAILURE_LOOKBACK)
+            .any(|earlier| earlier.contains(PACK_OPEN_FAILURE))
     }
 
     fn anchor(&mut self, diagnosis: CrashDiagnosis, line: &str) {
@@ -1172,6 +1197,7 @@ mod tests {
             "Suspected Mods: None",
             "Suspected Mods:",
             "Suspected Mods: Minecraft (minecraft)",
+            "Suspected Mods: Minecraft (minecraft), Fabric Loader (fabricloader)",
         ] {
             assert_eq!(suspected_mods(line), None, "{line}");
         }
@@ -1184,6 +1210,57 @@ mod tests {
         assert_eq!(
             suspected_mods(line),
             Some(vec!["Biomes O' Plenty (biomesoplenty)".to_string()])
+        );
+    }
+
+    #[test]
+    fn loaders_are_dropped_but_the_mods_beside_them_are_kept() {
+        for (loader, id) in [
+            ("Fabric Loader", "fabricloader"),
+            ("Quilt Loader", "quilt_loader"),
+            ("Forge", "forge"),
+            ("NeoForge", "neoforge"),
+        ] {
+            let line = format!("\tSuspected Mods: {loader} ({id}), Sodium (sodium)\r");
+
+            assert_eq!(
+                suspected_mods(&line),
+                Some(vec!["Sodium (sodium)".to_string()]),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pack_vanilla_skipped_is_not_the_crash_cause() {
+        let watch = CrashWatch::new();
+        watch.observe("[12:07:59] [Render thread/ERROR]: Couldn't load tcdcommons pack\r");
+        watch.observe(
+            "[12:07:59] [Render thread/ERROR]: Failed to open pack C:\\Users\\Some User\\AppData\\Roaming\\OneClient\\clusters\\Fabric 1.21.11\\mods\\tcdcommons-5.1.0+fabric-1.21.11.jar\r",
+        );
+        watch.observe(
+            "java.util.zip.ZipException: invalid CEN header (bad entry name or comment)\r",
+        );
+        watch.observe("\tat java.base/java.util.zip.ZipFile$Source.zerror(ZipFile.java:1781)");
+
+        assert_eq!(watch.take(), None);
+
+        watch.observe("java.lang.OutOfMemoryError: Java heap space");
+
+        assert_eq!(watch.take(), Some(CrashDiagnosis::OutOfMemory));
+    }
+
+    #[test]
+    fn a_pack_failure_far_above_the_zip_error_does_not_hide_it() {
+        let watch = CrashWatch::new();
+        watch.observe("[Render thread/ERROR]: Failed to open pack /packs/old.zip");
+        watch.observe("[Render thread/INFO]: Reloading ResourceManager");
+        watch.observe("[Render thread/INFO]: Loaded 12 packs");
+        watch.observe("java.util.zip.ZipException: zip END header not found");
+
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { file: None })
         );
     }
 

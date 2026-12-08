@@ -48,8 +48,8 @@ use crate::hooks::{GraphicsBackendQuery, PackageUpdatesQuery};
 use crate::i18n::{t, tf};
 use crate::launcher::off_ui;
 use crate::notifications::{
-    BundleChoices, ClusterUpdateSummary, NotificationAction, NotificationSpec, OptionalModRef,
-    OptionalModsGroup, OptionalModsOutcome, PackageUpdateGroup, PendingPrompt,
+    BundleChoices, BundleUpdateConfirm, ClusterUpdateSummary, NotificationAction, NotificationSpec,
+    OptionalModRef, OptionalModsGroup, OptionalModsOutcome, PackageUpdateGroup, PendingPrompt,
 };
 use crate::state::{
     AppChannel, AppState, AsyncStatus, FlaggedInstallPrompt, IncompatibleInstallPrompt, MissingModInstall,
@@ -940,6 +940,10 @@ impl Actions {
         self.with_engine(move |state| state.notifications.finish_bundle_choices(chosen));
     }
 
+    pub fn close_bundle_update_confirm(&self, proceed: bool) {
+        self.with_engine(move |state| state.notifications.finish_bundle_update_confirm(proceed));
+    }
+
     pub fn close_optional_mods(&self, outcome: OptionalModsOutcome) {
         self.with_engine(move |state| state.notifications.finish_optional_mods(outcome));
     }
@@ -1293,7 +1297,7 @@ impl Actions {
                             .body(t("oneclient.actions.update_check.failed.body"))
                             .error()
                             .send(),
-                        Some(check) if !check.found => actions
+                        Some(check) if !check.found && !check.declined => actions
                             .notify(t("oneclient.actions.update_check.none.title"))
                             .body(t("oneclient.actions.update_check.none.body"))
                             .send(),
@@ -2257,6 +2261,26 @@ impl Actions {
             .launcher
             .syncing_bundles = false;
 
+        let ask_first = manual && state.settings.read().confirm_bundle_updates;
+        if ask_first {
+            match self.confirm_bundle_updates(state, cluster_id).await {
+                Some(true) => {}
+                Some(false) => {
+                    return Some(UpdateCheck {
+                        declined: true,
+                        failed: !synced,
+                        ..UpdateCheck::default()
+                    });
+                }
+                None => {
+                    return Some(UpdateCheck {
+                        failed: true,
+                        ..UpdateCheck::default()
+                    });
+                }
+            }
+        }
+
         // Bundle content is forced, so the update mode never gates it and the
         // modal never lists it
         // A failed update leaves the cluster half updated, e.g. a mod that
@@ -2315,6 +2339,7 @@ impl Actions {
                     );
                     return Some(UpdateCheck {
                         found: changed,
+                        declined: false,
                         failed: true,
                         bundle_budget: budget_left(),
                     });
@@ -2345,6 +2370,7 @@ impl Actions {
             }
             return Some(UpdateCheck {
                 found: changed,
+                declined: false,
                 failed: incomplete,
                 bundle_budget: budget_left(),
             });
@@ -2376,6 +2402,69 @@ impl Actions {
             .error()
             .send();
         None
+    }
+
+    async fn confirm_bundle_updates(
+        &self,
+        state: &Arc<oneclient_core::LauncherState>,
+        cluster_id: ClusterId,
+    ) -> Option<bool> {
+        if oneclient_db::dao::cluster_bisect::is_active(&state.services.db, cluster_id)
+            .await
+            .unwrap_or(false)
+        {
+            return Some(true);
+        }
+        let check = off_ui({
+            let state = state.clone();
+            async move {
+                oneclient_core::check_bundle_updates(
+                    cluster_id,
+                    state.bundles.as_ref(),
+                    &state.services.content(),
+                )
+                .await
+            }
+        })
+        .await;
+        let changes = match check {
+            Ok(check) => crate::install::bundle_changes(&check),
+            Err(err) => {
+                tracing::warn!(cluster_id, error = %err, "could not list bundle changes to confirm, holding the update");
+                return None;
+            }
+        };
+        if changes.is_empty() {
+            return Some(true);
+        }
+
+        let confirm = BundleUpdateConfirm {
+            cluster_name: crate::install::cluster_display_name(cluster_id, &state.services).await,
+            changes: changes.clone(),
+            versions: HashMap::new(),
+            versions_loading: true,
+        };
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.with_engine(move |app| {
+            app.notifications.open_bundle_update_confirm(confirm, done);
+            app.center_open = false;
+        });
+
+        let actions = self.clone();
+        let content = state.services.content();
+        spawn_global(async move {
+            let versions = off_ui(crate::install::bundle_change_versions(
+                changes.clone(),
+                content,
+            ))
+            .await;
+            actions.with_engine(move |app| {
+                app.notifications
+                    .set_bundle_update_versions(&changes, versions);
+            });
+        });
+
+        Some(wait.await.unwrap_or(false))
     }
 
     /// The check runs and the cache is written whatever the mode says keeping
@@ -2462,6 +2551,7 @@ impl Actions {
         Some(UpdateCheck {
             found: loader == Some(true) || bundles.found || packages == Some(true),
             failed: loader.is_none() || bundles.failed || packages.is_none(),
+            declined: bundles.declined,
             bundle_budget: bundles.bundle_budget,
         })
     }
@@ -2874,6 +2964,7 @@ async fn cluster_busy_elsewhere(cluster_id: ClusterId) -> Option<(&'static str, 
 struct UpdateCheck {
     found: bool,
     failed: bool,
+    declined: bool,
     bundle_budget: Option<Duration>,
 }
 

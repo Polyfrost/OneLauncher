@@ -483,7 +483,7 @@ pub async fn download(url: &str) -> Result<Bytes, PlusError> {
     Ok(response.bytes().await?)
 }
 
-pub async fn cape_texture(url: &str) -> Result<(Bytes, Option<Bytes>), PlusError> {
+pub async fn cape_texture(url: &str, cape: bool) -> Result<(Bytes, Option<Bytes>), PlusError> {
     let bytes = download(url).await?;
     if !bytes.starts_with(b"PK") {
         return Ok((bytes, None));
@@ -501,11 +501,16 @@ pub async fn cape_texture(url: &str) -> Result<(Bytes, Option<Bytes>), PlusError
     let mut names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
     names.sort_unstable();
     let preferred = |name: &&str| !(name.starts_with("textures/") || name.contains("/textures/"));
-    let texture = names
-        .iter()
-        .copied()
-        .filter(|name| cape_glow_stem(name).is_none())
-        .min_by_key(preferred)
+    let texture = cape
+        .then(|| cape_base(&names))
+        .flatten()
+        .or_else(|| {
+            names
+                .iter()
+                .copied()
+                .filter(|name| !cape || cape_glow_stem(name).is_none())
+                .min_by_key(preferred)
+        })
         .or_else(|| names.iter().copied().min_by_key(preferred))
         .ok_or_else(|| PlusError::Asset("the cape has no texture".into()))?;
     let data = |wanted: &str| {
@@ -515,8 +520,22 @@ pub async fn cape_texture(url: &str) -> Result<(Bytes, Option<Bytes>), PlusError
             .map(|(_, data)| Bytes::copy_from_slice(data))
     };
     let base = data(texture).unwrap_or_default();
-    let glow = cape_glow(&names, texture).and_then(data);
+    let glow = cape
+        .then(|| cape_glow(&names, texture))
+        .flatten()
+        .and_then(data);
     Ok((base, glow))
+}
+
+pub fn cape_base<'a>(names: &[&'a str]) -> Option<&'a str> {
+    names
+        .iter()
+        .copied()
+        .filter(|name| {
+            let file = name.rsplit('/').next().unwrap_or(name);
+            file.eq_ignore_ascii_case("cape.png")
+        })
+        .min()
 }
 
 const CAPE_GLOW_SUFFIXES: [&str; 4] = ["_glow.png", ".glow.png", "_emissive.png", ".emissive.png"];
@@ -973,7 +992,7 @@ const MAX_STRIPES: usize = 3;
 const MIN_STRIPE_SHARE: f32 = 0.08;
 
 pub async fn swatch_art(url: &str, cape: bool) -> Result<SwatchArt, PlusError> {
-    let (bytes, glow) = cape_texture(url).await?;
+    let (bytes, glow) = cape_texture(url, cape).await?;
     tokio::task::spawn_blocking(move || build_swatch(&bytes, glow.as_deref(), cape))
         .await
         .map_err(|err| PlusError::Asset(err.to_string()))?

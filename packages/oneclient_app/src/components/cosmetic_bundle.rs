@@ -237,10 +237,11 @@ impl CosmeticBundle {
             .map(|(name, _)| name.as_str())
             .filter(|name| !name.to_ascii_lowercase().ends_with(".idx.png"))
             .collect();
+        let cape = bundle::parts(&names).geometry.is_none();
         let has_base = names.iter().any(|name| {
             name.to_ascii_lowercase().ends_with(".png") && api::cape_glow_stem(name).is_none()
         });
-        if has_base {
+        if cape && has_base {
             names.retain(|name| api::cape_glow_stem(name).is_none());
         }
         let parts = bundle::parts(&names);
@@ -251,8 +252,9 @@ impl CosmeticBundle {
                 .map(|(_, data)| data.clone())
         };
         let pick = |index: Option<usize>| index.and_then(|index| file(names[index]));
-        let texture =
-            variant_texture(&names, variant).or_else(|| parts.texture.map(|index| names[index]));
+        let texture = variant_texture(&names, variant)
+            .or_else(|| cape.then(|| api::cape_base(&names)).flatten())
+            .or_else(|| parts.texture.map(|index| names[index]));
         let mut bundle = Self {
             texture: texture.and_then(&file),
             sheet: pick(parts.sheet),
@@ -272,6 +274,7 @@ impl CosmeticBundle {
             })
             .collect();
         bundle.glow = texture
+            .filter(|_| cape)
             .and_then(|texture| api::cape_glow(&all, texture))
             .and_then(&file);
         bundle.geometry = pick(parts.geometry);
@@ -485,12 +488,34 @@ mod tests {
         let bundle = CosmeticBundle::read(files, None).unwrap();
         assert_eq!(bundle.texture.unwrap(), "cape");
         assert_eq!(bundle.glow.unwrap(), "glow");
+
+        let files = vec![
+            file("cape.png", "cape"),
+            file("cape_glow.png", "glow"),
+            file("textures/icon.png", "icon"),
+            file("__MACOSX/._cape.geo.json", "resource fork"),
+        ];
+        let bundle = CosmeticBundle::read(files, None).unwrap();
+        assert_eq!(bundle.texture.unwrap(), "cape");
+        assert_eq!(bundle.glow.unwrap(), "glow");
     }
 
     #[test]
     fn a_lone_glow_texture_stays_the_texture() {
         let bundle = CosmeticBundle::read(vec![file("halo_glow.png", "halo")], None).unwrap();
         assert_eq!(bundle.texture.unwrap(), "halo");
+        assert!(bundle.glow.is_none());
+    }
+
+    #[test]
+    fn other_cosmetics_keep_a_glow_named_texture() {
+        let files = vec![
+            file("hat.geo.json", "{}"),
+            file("icon.png", "icon"),
+            file("textures/hat_glow.png", "hat"),
+        ];
+        let bundle = CosmeticBundle::read(files, None).unwrap();
+        assert_eq!(bundle.texture.unwrap(), "hat");
         assert!(bundle.glow.is_none());
     }
 

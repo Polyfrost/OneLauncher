@@ -371,7 +371,10 @@ impl EventPump {
             spawn_global(async move { crate::hooks::invalidate_cluster_queries().await });
         }
         if folded.java {
-            spawn_global(async move { crate::hooks::invalidate_java_queries().await });
+            spawn_global(async move {
+                crate::hooks::invalidate_java_queries().await;
+                crate::hooks::invalidate_profile_queries().await;
+            });
         }
         if folded.accounts {
             spawn_global(async move { crate::hooks::invalidate_auth_queries(None).await });

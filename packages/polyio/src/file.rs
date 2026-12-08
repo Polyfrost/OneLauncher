@@ -534,6 +534,267 @@ pub async fn copy_dir(src: &Path, dst: &Path, exclude_top: &[&str]) -> PolyIORes
     copy_dir_inner(src, dst, exclude_top, false).await
 }
 
+#[derive(Debug, Default)]
+pub struct MissingCopy {
+    pub kept: Vec<PathBuf>,
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+#[tracing::instrument(level = "debug", skip(exclude_top, merge_top))]
+pub async fn copy_dir_missing(
+    src: &Path,
+    dst: &Path,
+    exclude_top: &[&str],
+    merge_top: &[&str],
+) -> PolyIOResult<MissingCopy> {
+    let named = |list: &[&str], name: &std::ffi::OsStr| {
+        name.to_str()
+            .is_some_and(|name| list.iter().any(|e| e.eq_ignore_ascii_case(name)))
+    };
+
+    create_dir_all(dst).await?;
+    clear_staging(dst).await;
+    for name in merge_top {
+        clear_staging(&dst.join(name)).await;
+    }
+    let mut outcome = MissingCopy::default();
+    let mut top = read_dir(src).await?;
+    while let Some(entry) = top.next_entry().await? {
+        let name = entry.file_name();
+        if named(exclude_top, &name) {
+            continue;
+        }
+
+        let target = dst.join(&name);
+        let file_type = entry.file_type().await?;
+        if is_absent(&target).await {
+            outcome
+                .place(&entry.path(), &target, file_type, PathBuf::from(&name))
+                .await;
+            continue;
+        }
+        let both_dirs = file_type.is_dir()
+            && tokio::fs::metadata(&target)
+                .await
+                .is_ok_and(|meta| meta.is_dir());
+        if !both_dirs || !named(merge_top, &name) {
+            outcome.kept.push(PathBuf::from(&name));
+            continue;
+        }
+
+        let mut children = match read_dir(entry.path()).await {
+            Ok(children) => children,
+            Err(err) => {
+                outcome.failed.push((PathBuf::from(&name), err.to_string()));
+                continue;
+            }
+        };
+        while let Some(child) = children.next_entry().await? {
+            let relative = PathBuf::from(&name).join(child.file_name());
+            let child_target = target.join(child.file_name());
+            if !is_absent(&child_target).await {
+                outcome.kept.push(relative);
+                continue;
+            }
+            match child.file_type().await {
+                Ok(child_type) => {
+                    outcome
+                        .place(&child.path(), &child_target, child_type, relative)
+                        .await
+                }
+                Err(err) => outcome.failed.push((relative, err.to_string())),
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
+impl MissingCopy {
+    async fn place(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        file_type: std::fs::FileType,
+        relative: PathBuf,
+    ) {
+        match copy_staged(src, dst, file_type).await {
+            Ok(Placed::Copied) => {}
+            Ok(Placed::AlreadyThere) => self.kept.push(relative),
+            Err(err) => self.failed.push((relative, err.to_string())),
+        }
+    }
+}
+
+async fn clear_staging(dir: &Path) {
+    let Ok(mut entries) = read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(STAGING_PREFIX)
+        {
+            let path = entry.path();
+            let _ = tokio::fs::remove_dir_all(&path).await;
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+const STAGING_PREFIX: &str = ".oc-import-";
+
+async fn is_absent(path: &Path) -> bool {
+    matches!(
+        tokio::fs::symlink_metadata(path).await,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+enum Placed {
+    Copied,
+    AlreadyThere,
+}
+
+async fn copy_staged(src: &Path, dst: &Path, file_type: std::fs::FileType) -> PolyIOResult<Placed> {
+    if !file_type.is_dir() && !file_type.is_file() {
+        return Err(std::io::Error::other("not a regular file or folder").into());
+    }
+
+    let mut staged_name = std::ffi::OsString::from(STAGING_PREFIX);
+    staged_name.push(dst.file_name().unwrap_or_default());
+    let staged = dst.with_file_name(staged_name);
+    let clear = |path: PathBuf| async move {
+        let _ = tokio::fs::remove_dir_all(&path).await;
+        let _ = tokio::fs::remove_file(&path).await;
+    };
+    clear(staged.clone()).await;
+
+    let copied = if file_type.is_dir() {
+        match create_dir_all(&staged).await {
+            Ok(()) => copy_dir(src, &staged, &[]).await,
+            Err(err) => Err(err),
+        }
+    } else {
+        copy(src, &staged).await.map(|_| ())
+    };
+    let placed = match copied {
+        Ok(()) => rename_no_replace(&staged, dst).await,
+        Err(err) => Err(err),
+    };
+    match placed {
+        Ok(true) => Ok(Placed::Copied),
+        Ok(false) => {
+            clear(staged).await;
+            Ok(Placed::AlreadyThere)
+        }
+        Err(err) => {
+            clear(staged).await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn rename_no_replace(from: &Path, to: &Path) -> PolyIOResult<bool> {
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    let result = tokio::task::spawn_blocking({
+        let (from, to) = (from.clone(), to.clone());
+        move || rename_no_replace_blocking(&from, &to)
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    match result {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) if to.is_dir() && err.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        Err(source) => Err(IOError::PathIOError {
+            source,
+            path: from.to_string_lossy().to_string(),
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rename_no_replace_blocking(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    let code = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if code == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => rename_by_link(from, to),
+        _ => Err(err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_no_replace_blocking(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    let code = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
+    if code == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOTSUP) => rename_by_link(from, to),
+        _ => Err(err),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn rename_no_replace_blocking(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_by_link(from, to)
+}
+
+#[cfg(unix)]
+fn rename_by_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(from)?.is_dir() {
+        std::fs::create_dir(to)?;
+        return std::fs::rename(from, to).inspect_err(|_| {
+            let _ = std::fs::remove_dir(to);
+        });
+    }
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
+}
+
+#[cfg(windows)]
+fn rename_no_replace_blocking(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (from_w, to_w) = (wide(from), wide(to));
+    let moved = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0)
+    };
+    if moved != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 #[tracing::instrument(level = "debug", skip(exclude_top))]
 pub async fn copy_dir_replacing(
     src: &Path,
@@ -1281,6 +1542,192 @@ mod tests {
         assert!(
             resolved.is_some(),
             "a missing root must not shadow a real one"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_dir_missing_never_touches_what_is_already_there() {
+        let dir = scratch("copy-dir-missing");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        let write = |path: PathBuf, body: &[u8]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write(src.join("options.txt"), b"old options");
+        write(src.join("servers.dat"), b"old servers");
+        write(src.join("mods").join("old.jar"), b"old");
+        write(src.join("config").join("old.json"), b"old config");
+        write(
+            src.join("saves").join("Shared").join("level.dat"),
+            b"old level",
+        );
+        write(
+            src.join("saves")
+                .join("Shared")
+                .join("region")
+                .join("r.0.0.mca"),
+            b"old region",
+        );
+        write(
+            src.join("saves").join("Only Old").join("level.dat"),
+            b"old only",
+        );
+        write(src.join("screenshots").join("old.png"), b"old shot");
+        write(dst.join("options.txt"), b"new options");
+        write(dst.join("config").join("new.json"), b"new config");
+        write(
+            dst.join("saves").join("Shared").join("level.dat"),
+            b"new level",
+        );
+        write(dst.join("screenshots").join("new.png"), b"new shot");
+        write(
+            dst.join("saves").join(".oc-import-Stale").join("level.dat"),
+            b"left by a killed run",
+        );
+
+        let outcome = copy_dir_missing(&src, &dst, &["mods"], &["saves", "screenshots"])
+            .await
+            .unwrap();
+        let mut kept = outcome.kept;
+        kept.sort();
+        assert!(outcome.failed.is_empty());
+
+        let read = |path: PathBuf| std::fs::read(path).unwrap();
+        assert_eq!(
+            kept,
+            vec![
+                PathBuf::from("config"),
+                PathBuf::from("options.txt"),
+                PathBuf::from("saves").join("Shared"),
+            ]
+        );
+        assert_eq!(read(dst.join("options.txt")), b"new options");
+        assert_eq!(read(dst.join("servers.dat")), b"old servers");
+        assert!(!dst.join("mods").exists());
+        assert!(!dst.join("config").join("old.json").exists());
+        assert_eq!(
+            read(dst.join("saves").join("Shared").join("level.dat")),
+            b"new level"
+        );
+        assert!(!dst.join("saves").join("Shared").join("region").exists());
+        assert_eq!(
+            read(dst.join("saves").join("Only Old").join("level.dat")),
+            b"old only"
+        );
+        assert_eq!(read(dst.join("screenshots").join("new.png")), b"new shot");
+        assert_eq!(read(dst.join("screenshots").join("old.png")), b"old shot");
+        assert!(!dst.join("saves").join(".oc-import-Stale").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_no_replace_never_replaces_an_existing_path() {
+        let dir = scratch("rename-no-replace");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from_file, to_file) = (dir.join("staged.dat"), dir.join("servers.dat"));
+        std::fs::write(&from_file, b"import").unwrap();
+        std::fs::write(&to_file, b"mine").unwrap();
+        assert!(!rename_no_replace(&from_file, &to_file).await.unwrap());
+        assert_eq!(std::fs::read(&to_file).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&from_file).unwrap(), b"import");
+
+        let (from_dir, to_dir) = (dir.join("staged-world"), dir.join("World"));
+        std::fs::create_dir_all(&from_dir).unwrap();
+        std::fs::write(from_dir.join("level.dat"), b"import").unwrap();
+        std::fs::create_dir_all(&to_dir).unwrap();
+        std::fs::write(to_dir.join("level.dat"), b"mine").unwrap();
+        assert!(!rename_no_replace(&from_dir, &to_dir).await.unwrap());
+        assert_eq!(std::fs::read(to_dir.join("level.dat")).unwrap(), b"mine");
+
+        std::fs::remove_dir_all(&to_dir).unwrap();
+        assert!(rename_no_replace(&from_dir, &to_dir).await.unwrap());
+        assert_eq!(std::fs::read(to_dir.join("level.dat")).unwrap(), b"import");
+        assert!(!from_dir.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_dir_missing_merges_into_a_linked_folder() {
+        let dir = scratch("copy-dir-missing-link");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(src.join("resourcepacks")).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("resourcepacks").join("old.zip"), b"old").unwrap();
+        std::fs::write(src.join("resourcepacks").join("both.zip"), b"old").unwrap();
+        std::fs::write(shared.join("both.zip"), b"new").unwrap();
+        std::os::unix::fs::symlink(&shared, dst.join("resourcepacks")).unwrap();
+
+        let outcome = copy_dir_missing(&src, &dst, &[], &["resourcepacks"])
+            .await
+            .unwrap();
+
+        assert!(outcome.failed.is_empty());
+        assert_eq!(
+            outcome.kept,
+            vec![PathBuf::from("resourcepacks").join("both.zip")]
+        );
+        assert!(
+            std::fs::symlink_metadata(dst.join("resourcepacks"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(shared.join("old.zip")).unwrap(), b"old");
+        assert_eq!(std::fs::read(shared.join("both.zip")).unwrap(), b"new");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_dir_missing_leaves_nothing_behind_when_a_copy_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("copy-dir-missing-fail");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        let world = src.join("saves").join("Broken");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join("level.dat"), b"level").unwrap();
+        let locked = world.join("session.lock");
+        std::fs::write(&locked, b"lock").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::create_dir_all(dst.join("saves")).unwrap();
+
+        std::fs::create_dir_all(src.join("saves").join("Fine")).unwrap();
+        std::fs::write(src.join("saves").join("Fine").join("level.dat"), b"fine").unwrap();
+
+        let result = copy_dir_missing(&src, &dst, &[], &["saves"]).await;
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let outcome = result.unwrap();
+        assert_eq!(
+            outcome
+                .failed
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
+            vec![PathBuf::from("saves").join("Broken")]
+        );
+        assert!(outcome.kept.is_empty());
+        assert_eq!(
+            std::fs::read(dst.join("saves").join("Fine").join("level.dat")).unwrap(),
+            b"fine"
+        );
+        std::fs::remove_dir_all(dst.join("saves").join("Fine")).unwrap();
+        let left: Vec<_> = std::fs::read_dir(dst.join("saves")).unwrap().collect();
+        assert!(
+            left.is_empty(),
+            "no half-copied world and no staging folder"
         );
 
         std::fs::remove_dir_all(&dir).unwrap();

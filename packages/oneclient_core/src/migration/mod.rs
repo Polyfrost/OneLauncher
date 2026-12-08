@@ -1,13 +1,15 @@
 pub mod launchers;
 pub mod oneclient_v1;
+mod servers;
 pub mod vanilla;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::LauncherResult;
 use oneclient_common::domain::GameLoader;
+use oneclient_common::paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MigrationSource {
@@ -84,6 +86,92 @@ pub enum ImportTarget {
     Dedicated { new_cluster_id: i64 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExistingFiles {
+    Replace,
+    Keep,
+}
+
+const MERGE_TOP: &[&str] = &["saves", "resourcepacks", "screenshots"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub kept: Vec<String>,
+    pub failed: Vec<String>,
+    pub servers_added: usize,
+}
+
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+impl ExistingFiles {
+    pub(crate) async fn copy(
+        self,
+        src: &Path,
+        dest: &Path,
+        exclude_top: &[&str],
+    ) -> LauncherResult<ImportReport> {
+        if self == Self::Replace {
+            polyio::copy_dir(src, dest, exclude_top).await?;
+            return Ok(ImportReport::default());
+        }
+
+        let outcome = polyio::copy_dir_missing(src, dest, exclude_top, MERGE_TOP).await?;
+        let mut report = ImportReport {
+            kept: Vec::new(),
+            failed: Vec::new(),
+            servers_added: 0,
+        };
+        for (path, err) in &outcome.failed {
+            tracing::warn!(path = %path.display(), "import could not copy: {err}");
+            report.failed.push(display_path(path));
+        }
+        for path in &outcome.kept {
+            if !path.as_os_str().eq_ignore_ascii_case("servers.dat") {
+                report.kept.push(display_path(path));
+                continue;
+            }
+            match servers::merge_servers_file(&src.join(path), &dest.join(path)).await {
+                Ok(added) => report.servers_added = added,
+                Err(err) => {
+                    tracing::warn!("import could not merge servers.dat: {err}");
+                    report.failed.push(display_path(path));
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+pub(crate) async fn target_dir(
+    state: &std::sync::Arc<crate::LauncherState>,
+    target: &ImportTarget,
+    existing: ExistingFiles,
+) -> LauncherResult<PathBuf> {
+    let dest = match target {
+        ImportTarget::Shared => paths::shared_minecraft_dir()?,
+        ImportTarget::Dedicated { new_cluster_id } => {
+            let cluster = state.clusters.get(*new_cluster_id).await?;
+            if existing == ExistingFiles::Keep {
+                if !cluster.uses_dedicated_dir() {
+                    return Err(
+                        std::io::Error::other("this cluster uses the shared game folder").into(),
+                    );
+                }
+                cluster.game_dir()?
+            } else {
+                let dir = cluster.dir()?;
+                polyio::create_dir_all(&dir).await?;
+                polyio::write(cluster.dedicated_marker()?, Vec::new()).await?;
+                dir
+            }
+        }
+    };
+    polyio::create_dir_all(&dest).await?;
+    Ok(dest)
+}
+
 #[tracing::instrument]
 pub async fn detect() -> LauncherResult<Option<MigrationDetection>> {
     for source in MigrationSource::ALL.iter().copied() {
@@ -107,13 +195,20 @@ pub async fn import_game_dir(
     source: MigrationSource,
     folder_name: &str,
     target: ImportTarget,
-) -> LauncherResult<()> {
-    match source {
+    existing: ExistingFiles,
+) -> LauncherResult<Option<ImportReport>> {
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_running) = RUNNING.try_lock() else {
+        return Ok(None);
+    };
+
+    let report = match source {
         MigrationSource::OneClientV1 => {
-            oneclient_v1::import_game_dir(state, folder_name, target).await
+            oneclient_v1::import_game_dir(state, folder_name, target, existing).await?
         }
-        MigrationSource::Vanilla => vanilla::import_game_dir(state, target).await,
-    }
+        MigrationSource::Vanilla => vanilla::import_game_dir(state, target, existing).await?,
+    };
+    Ok(Some(report))
 }
 
 #[cfg(test)]

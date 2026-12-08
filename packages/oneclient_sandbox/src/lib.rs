@@ -219,6 +219,9 @@ pub(crate) fn write_roots(policy: &SandboxPolicy) -> Vec<PathBuf> {
         .iter()
         .chain(&policy.extra_read_write)
         .chain([&policy.home, &policy.temp])
+        // every path starts with an empty one, which would stand in for all
+        // the others
+        .filter(|dir| !dir.as_os_str().is_empty())
         .cloned()
         .collect();
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -324,6 +327,21 @@ pub fn forget_instance(instance_id: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unset_folder_grants_nothing_and_hides_nothing() {
+        let instance = PathBuf::from("/data/clusters/a");
+        let policy = SandboxPolicy {
+            runtime: vec![PathBuf::from("/data/metadata")],
+            read_write: vec![instance.clone()],
+            ..Default::default()
+        };
+        assert_eq!(write_roots(&policy), [instance]);
+        assert_eq!(
+            outside_write_roots(&policy.runtime, &policy),
+            [PathBuf::from("/data/metadata")]
+        );
+    }
 
     #[test]
     fn folders_inside_the_instance_are_never_granted_on_their_own() {

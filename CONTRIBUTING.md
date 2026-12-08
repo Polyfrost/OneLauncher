@@ -68,11 +68,18 @@ Releases are cut by dispatching the `OneClient Release Build` GitHub Actions
 workflow. See the **Packaging / Releasing** section of the [README] for details
 and per-OS prerequisites.
 
+### AI-Generated Contributions
+
+We don't accept fully AI-generated ("vibecoded") pull requests. You can use AI tools while you work, but you need to understand every change you submit, be able to explain it and answer review questions about it yourself. PRs that are mostly the output of an AI tool will be closed.
+
+If you're planning a large change, open an issue first, so you know it's wanted before you spend time on it.
+
 ### Pull Request
 
 Once you have finished making your changes, create a pull request (PR) to submit them.
 
 - Fill out the template to help reviewers understand your changes and the purpose of your PR.
+- Make sure your PR follows our policy on [AI-generated contributions](#ai-generated-contributions).
 - If your change is user-facing, add a change file with `knope document-change`, or create `.changeset/<anything>.md` by hand:
   ```md
   ---

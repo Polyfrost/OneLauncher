@@ -444,6 +444,7 @@
   "oneclient.browser.override.button": "Overrides",
   "oneclient.browser.override.description": "Search and install content made for another loader or Minecraft version.",
   "oneclient.browser.override.loaders": "LOADER",
+  "oneclient.browser.override.snapshots": "SNAPSHOT",
   "oneclient.browser.override.title": "Override search filters",
   "oneclient.browser.override.versions": "VERSION",
   "oneclient.browser.modpack_prompt.instance.description": "Its mods are added next to the ones already in the instance. Only instances with a matching Minecraft version and loader are listed.",

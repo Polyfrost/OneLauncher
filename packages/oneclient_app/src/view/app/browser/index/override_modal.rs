@@ -96,14 +96,23 @@ impl Component for OverrideModal {
         let mut open = self.open;
         let mut search_override = self.search_override;
 
-        let versions: Vec<String> = game_versions(&use_game_versions())
-            .map(|all| {
-                all.iter()
-                    .filter(|v| v.kind == GameVersionKind::Release)
-                    .map(|v| v.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Snapshots join the list so a mod pinned to e.g. an rc of the
+        // installed release is findable; betas and alphas stay out of the way
+        let (versions, snapshots): (Vec<String>, Vec<String>) =
+            game_versions(&use_game_versions())
+                .map(|all| {
+                    let mut releases = Vec::new();
+                    let mut snapshots = Vec::new();
+                    for version in all.iter() {
+                        match version.kind {
+                            GameVersionKind::Release => releases.push(version.id.clone()),
+                            GameVersionKind::Snapshot => snapshots.push(version.id.clone()),
+                            GameVersionKind::Beta | GameVersionKind::Alpha => {}
+                        }
+                    }
+                    (releases, snapshots)
+                })
+                .unwrap_or_default();
 
         let loader_rows =
             std::iter::once((None, t("oneclient.browser.index.loader.any").to_string()))
@@ -120,23 +129,56 @@ impl Component for OverrideModal {
                     .into_element()
                 });
 
-        let version_rows = std::iter::once((
+        let mut rows = vec![(
             None,
             t("oneclient.browser.override.any_version").to_string(),
-        ))
-        .chain(versions.into_iter().map(|v| (Some(v.clone()), v)))
-        .map(move |(value, name)| {
-            let mut draft = draft;
-            let selected = draft.read().version == value;
-            CategoryRow {
-                name: name.clone(),
-                selected,
-                on_toggle: (move |()| draft.write().version = value.clone()).into(),
-                key: DiffKey::None,
+        )];
+        rows.extend(versions.into_iter().map(|v| (Some(v.clone()), v)));
+        let mut version_rows: Vec<Element> = rows
+            .into_iter()
+            .map(move |(value, name)| {
+                let mut draft = draft;
+                let selected = draft.read().version == value;
+                CategoryRow {
+                    name: name.clone(),
+                    selected,
+                    on_toggle: (move |()| draft.write().version = value.clone()).into(),
+                    key: DiffKey::None,
+                }
+                .key(name)
+                .into_element()
+            })
+            .collect();
+        if !snapshots.is_empty() {
+            version_rows.push(
+                rect()
+                    .margin(Gaps::new(8., 0., 2., 0.))
+                    .child(
+                        label()
+                            .text(t("oneclient.browser.override.snapshots"))
+                            .font_size(text_size(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .letter_spacing(1.4)
+                            .color(colors::fg_secondary()),
+                    )
+                    .into_element(),
+            );
+            for snapshot in snapshots {
+                let mut draft = draft;
+                let value = Some(snapshot.clone());
+                let selected = draft.read().version == value;
+                version_rows.push(
+                    CategoryRow {
+                        name: snapshot.clone(),
+                        selected,
+                        on_toggle: (move |()| draft.write().version = value.clone()).into(),
+                        key: DiffKey::None,
+                    }
+                    .key(snapshot)
+                    .into_element(),
+                );
             }
-            .key(name)
-            .into_element()
-        });
+        }
 
         let control = rect()
             .horizontal()
@@ -151,7 +193,7 @@ impl Component for OverrideModal {
             }))
             .child(column(
                 t("oneclient.browser.override.versions"),
-                version_rows.collect(),
+                version_rows,
             ))
             .into_element();
 

@@ -76,6 +76,23 @@ fn apply_curseforge_auth(
     Ok(())
 }
 
+fn use_current_mojang_host(url: &mut reqwest::Url) {
+    if url.scheme() != "https" {
+        return;
+    }
+
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    let current = match host.trim_end_matches('.').to_ascii_lowercase().as_str() {
+        "launchermeta.mojang.com" => "piston-meta.mojang.com",
+        "launcher.mojang.com" if url.path().starts_with("/v1/objects/") => "piston-data.mojang.com",
+        _ => return,
+    };
+
+    let _ = url.set_host(Some(current));
+}
+
 #[derive(Clone)]
 pub struct RequestClient {
     client: reqwest::Client,
@@ -141,6 +158,7 @@ impl RequestClient {
             return Err(RequestError::ConsentRequired { url });
         }
 
+        use_current_mojang_host(request.request.url_mut());
         apply_curseforge_auth(&mut request.request, &self.config.load().curseforge_api_key)?;
 
         let cloned_backup = request.request.try_clone();
@@ -320,6 +338,44 @@ impl RequestClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rewritten(url: &str) -> String {
+        let mut url: reqwest::Url = url.parse().unwrap();
+        use_current_mojang_host(&mut url);
+        url.to_string()
+    }
+
+    #[test]
+    fn moves_legacy_mojang_hosts_to_piston() {
+        assert_eq!(
+            rewritten(
+                "https://launchermeta.mojang.com/v1/packages/f6ad102bcaa53b1a58358f16e376d548d44933ec/1.8.json"
+            ),
+            "https://piston-meta.mojang.com/v1/packages/f6ad102bcaa53b1a58358f16e376d548d44933ec/1.8.json"
+        );
+        assert_eq!(
+            rewritten("https://LauncherMeta.Mojang.com./mc/game/version_manifest.json"),
+            "https://piston-meta.mojang.com/mc/game/version_manifest.json"
+        );
+        assert_eq!(
+            rewritten(
+                "https://launcher.mojang.com/v1/objects/3870888a6c3d349d3771a3e9d16c9bf5e076b908/client.jar"
+            ),
+            "https://piston-data.mojang.com/v1/objects/3870888a6c3d349d3771a3e9d16c9bf5e076b908/client.jar"
+        );
+    }
+
+    #[test]
+    fn leaves_other_mojang_urls_alone() {
+        for url in [
+            "https://launcher.mojang.com/download/MinecraftInstaller.msi",
+            "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
+            "https://libraries.minecraft.net/org/lwjgl/lwjgl/lwjgl/2.9.4/lwjgl-2.9.4.jar",
+            "http://launchermeta.mojang.com/mc/game/version_manifest.json",
+        ] {
+            assert_eq!(rewritten(url), url);
+        }
+    }
 
     fn request(url: &str) -> reqwest::Request {
         reqwest::Request::new(reqwest::Method::GET, url.parse().unwrap())

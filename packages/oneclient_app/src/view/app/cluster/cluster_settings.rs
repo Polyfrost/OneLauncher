@@ -1811,6 +1811,16 @@ impl Component for CloudSyncRow {
         }
 
         let on = status.is_some();
+        if cloud.service_off {
+            return settings_row_disabled(
+                IconType::DownloadCloud02,
+                t("oneclient.cluster.settings.cloud_sync.title"),
+                t("oneclient.cluster.settings.cloud_sync.unavailable"),
+                toggle_controlled(on, (|()| {}).into()),
+            )
+            .into_element();
+        }
+
         let busy = matches!(status, Some(SyncStatus::Syncing));
         let description = match &status {
             None => t("oneclient.cluster.settings.cloud_sync.off").to_string(),

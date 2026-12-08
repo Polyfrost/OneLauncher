@@ -424,7 +424,11 @@ async fn start(
     .await
     {
         Ok(()) => {}
-        Err(err @ crate::LauncherError::GameError(GameError::ModCopyFailed(_))) => {
+        Err(
+            err @ crate::LauncherError::GameError(
+                GameError::ModCopyFailed(_) | GameError::ModLinkFailed(_),
+            ),
+        ) => {
             return Err(err);
         }
         Err(err) => {

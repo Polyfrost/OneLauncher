@@ -31,7 +31,7 @@ use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
 use oneclient_cluster::profiles::list_named_profiles;
 use oneclient_cluster::{
-    Cluster, ClusterStage, ClusterUpdate, GameSettingsProfile, PackageUpdateMode, ProfileUpdate,
+    Cluster, ClusterStage, GameSettingsProfile, PackageUpdateMode, ProfileUpdate,
 };
 use oneclient_common::domain::{ContentType, GraphicsBackend, ProviderId};
 use oneclient_content::packages::{LiveSync, LocalImportReport};
@@ -655,10 +655,8 @@ impl Actions {
         let version = version.into();
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
-            if let Err(err) = state
-                .clusters
-                .update(cluster_id, ClusterUpdate::default().loader_version(version))
-                .await
+            if let Err(err) =
+                oneclient_core::clusters::set_loader_version(&state, cluster_id, version).await
             {
                 tracing::error!("failed to set loader version: {err:#}");
                 return;

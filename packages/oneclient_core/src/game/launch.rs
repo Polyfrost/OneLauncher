@@ -1882,7 +1882,7 @@ async fn protect_launch(
             .filter(|g| !g.write)
             .map(|g| g.path.clone())
             .collect();
-        let extra_read_write = grants
+        let extra_read_write: Vec<PathBuf> = grants
             .iter()
             .filter(|g| g.write)
             .map(|g| g.path.clone())

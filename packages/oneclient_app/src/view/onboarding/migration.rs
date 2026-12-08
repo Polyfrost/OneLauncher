@@ -146,7 +146,7 @@ impl Component for OnboardingMigration {
             .child(migration_nav(bundles_loaded, move || {
                 categories.set(Some(migrated_categories(&detection.instances)));
 
-                let _ = RouterContext::get().replace(Route::OnboardingLanguage {});
+                let _ = RouterContext::get().replace(Route::OnboardingAccount {});
             }))
             .into_element()
     }

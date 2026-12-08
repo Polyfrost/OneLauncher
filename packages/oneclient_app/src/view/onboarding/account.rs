@@ -1,9 +1,18 @@
 use freya::prelude::*;
 use oneclient_auth::MinecraftAccount;
 
+<<<<<<< HEAD
 use crate::components::{Avatar, Button, Icon, IconType, use_microsoft_login};
 use crate::hooks::{try_default_account, use_current_account};
 use crate::i18n::t;
+=======
+use crate::components::{Avatar, Button, Icon, IconType, TextInput, use_microsoft_login};
+use crate::hooks::{
+    AddOfflineAccountKeys, has_migration_data, try_default_account, use_add_offline_account,
+    use_current_account, use_migration,
+};
+use crate::i18n::{t, tf};
+>>>>>>> d7679dfe (Move the language step right after the welcome screen)
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::view::onboarding::{
@@ -17,6 +26,12 @@ impl Component for OnboardingAccount {
     fn render(&self) -> impl IntoElement {
         let account_query = use_current_account();
         let msa = use_microsoft_login();
+        let migration_query = use_migration();
+        let back = if has_migration_data(&migration_query) {
+            Route::OnboardingMigration {}
+        } else {
+            Route::OnboardingTerms {}
+        };
 
         let account = try_default_account(&account_query);
         let has_account = account.is_some();
@@ -43,7 +58,7 @@ impl Component for OnboardingAccount {
             onboarding_illustration(IconType::OnboardingAccount),
             content,
             onboarding_nav(
-                Some(Route::OnboardingLanguage {}),
+                Some(back),
                 Route::OnboardingBundlePicker {},
                 has_account,
             ),

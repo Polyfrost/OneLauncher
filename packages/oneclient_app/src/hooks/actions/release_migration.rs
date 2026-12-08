@@ -3,18 +3,20 @@ use std::collections::HashMap;
 use freya::prelude::spawn_global;
 use std::collections::HashSet;
 
+use oneclient_content::modpacks::disable_added_duplicates;
 use oneclient_content::packages::release_migration::{
     ReleaseMigrationDependency, ReleaseMigrationPackage, ReleaseMigrationPlan,
     ReleaseMigrationSkip, SkipReason, add_to_waitlist, apply_release_migration_dependency,
     apply_release_migration_package, plan_release_migrations, process_waitlist,
 };
 use oneclient_content::packages::{
-    ContentType, GameLoader, PackageBody, ProjectDetail, ProviderId, VersionDetail, VersionFile,
+    ContentType, GameLoader, PackageBody, PackageStore, ProjectDetail, ProviderId, VersionDetail,
+    VersionFile,
 };
 use oneclient_core::ReleaseTarget;
 use oneclient_core::clusters::{
-    Cluster, OfferLookup, ReleaseMigrationOffer, copy_configs, manual_migration_partners,
-    record_new_versions, release_migration_offer,
+    Cluster, OfferLookup, ReleaseMigrationOffer, carry_bundle_choices, copy_configs,
+    manual_migration_partners, record_new_versions, release_migration_offer,
 };
 use oneclient_events::Level;
 
@@ -28,6 +30,7 @@ use crate::state::{
     AppChannel, MigrationDirection, PromptOrigin, ReleaseMigrationPrompt, ReleasePlanState,
     opening_direction,
 };
+use crate::utils::listed;
 
 fn release_key(cluster: &Cluster) -> String {
     ReleaseTarget {
@@ -46,7 +49,7 @@ enum SourcePlan {
 fn classify(plan: Result<ReleaseMigrationPlan, oneclient_content::ContentError>) -> SourcePlan {
     match plan {
         Ok(plan) if plan.unreachable => SourcePlan::Unreachable,
-        Ok(plan) if plan.packages.is_empty() => SourcePlan::Nothing,
+        Ok(plan) if plan.packages.is_empty() && plan.bundle_choices == 0 => SourcePlan::Nothing,
         Ok(plan) => SourcePlan::Offer(plan),
         Err(err) => {
             tracing::warn!(error = %err, "release migration plan failed");
@@ -228,6 +231,7 @@ fn fake_plan(source_cluster_id: i64, target_cluster_id: i64) -> ReleaseMigration
         ],
         packages,
         unreachable: false,
+        bundle_choices: 0,
     }
 }
 
@@ -752,23 +756,6 @@ impl Actions {
         }
 
         let (source_id, target_id) = (source.id, target.id);
-        spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
-            if let Err(err) = oneclient_content::bundles::inherit_bundle_choices(
-                source_id,
-                target_id,
-                &state.services.content(),
-            )
-            .await
-            {
-                tracing::warn!(error = %err, "could not carry the bundle choices over to the target");
-            }
-        });
-
-        if packages.is_empty() {
-            return;
-        }
-
         let chosen: HashSet<String> = packages
             .iter()
             .map(|package| package.source_hash.clone())
@@ -795,6 +782,9 @@ impl Actions {
         spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
+            if let Err(err) = carry_bundle_choices(&state, source_id, target_id).await {
+                tracing::warn!(error = %err, "could not carry the bundle choices over to the target");
+            }
             let content = state.services.content();
             let source = copy_configs_too.then_some(source);
             let total = packages.len() + dependencies.len();
@@ -812,6 +802,17 @@ impl Actions {
                 total as u64,
             );
 
+            let linked_before: HashSet<String> = match PackageStore::list_linked_artifacts(
+                target.id, &content,
+            )
+            .await
+            {
+                Ok(linked) => linked.into_iter().map(|info| info.hash).collect(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not list the target's content before migrating");
+                    HashSet::new()
+                }
+            };
             let mut migrated = 0usize;
             let mut blocked: HashSet<String> = HashSet::new();
             for (dependency, enabled) in &dependencies {
@@ -869,6 +870,18 @@ impl Actions {
                 child.finish();
             }
 
+            let duplicates = if migrated > 0 {
+                match disable_added_duplicates(target.id, &linked_before, &content).await {
+                    Ok(names) => names,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not check the migrated mods for duplicates");
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+
             if !waitlisted {
                 tracing::info!(
                     target_cluster_id = target.id,
@@ -888,27 +901,41 @@ impl Actions {
 
             let failed = total - migrated;
             let session_id = session.detach();
-            let spec = Some(NotificationSpec {
+            let spec = (total > 0).then(|| NotificationSpec {
                 title: tf(
                     "oneclient.actions.release_migration.migrated.title",
                     &[&target.name],
                 ),
-                body: if failed == 0 && migrated == 1 {
-                    tf(
-                        "oneclient.actions.release_migration.migrated.body.one",
-                        &[&migrated, &target.name],
-                    )
-                } else if failed == 0 {
-                    tf(
-                        "oneclient.actions.release_migration.migrated.body.other",
-                        &[&migrated, &target.name],
-                    )
-                } else {
-                    tf(
-                        "oneclient.actions.release_migration.migrated.partial",
-                        &[&migrated, &total, &failed],
-                    )
-                },
+                body: format!(
+                    "{}{}",
+                    if failed == 0 && migrated == 1 {
+                        tf(
+                            "oneclient.actions.release_migration.migrated.body.one",
+                            &[&migrated, &target.name],
+                        )
+                    } else if failed == 0 {
+                        tf(
+                            "oneclient.actions.release_migration.migrated.body.other",
+                            &[&migrated, &target.name],
+                        )
+                    } else {
+                        tf(
+                            "oneclient.actions.release_migration.migrated.partial",
+                            &[&migrated, &total, &failed],
+                        )
+                    },
+                    if duplicates.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " {}",
+                            tf(
+                                "oneclient.actions.modpacks.duplicates",
+                                &[&listed(duplicates.into_iter())],
+                            )
+                        )
+                    }
+                ),
                 level: if failed == 0 {
                     Level::Info
                 } else {

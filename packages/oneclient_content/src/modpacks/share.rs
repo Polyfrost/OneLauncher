@@ -16,8 +16,8 @@ use super::{
     LooseFile, MODPACK_BUNDLE_NAME, ModpackInstallReport, ModpackManifest, is_safe_relative_path,
     tracked_content_type, zip_entry,
 };
-use crate::bundles::BundleFileKind;
 use crate::bundles::overrides::{OverrideLayers, sync_layered_overrides};
+use crate::bundles::{BundleFile, BundleFileKind, BundleFileType};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
 use crate::packages::FileIdentity;
@@ -950,6 +950,48 @@ pub async fn install_shared_content(
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
 ) -> ContentResult<ModpackInstallReport> {
+    install_shared(
+        archive_path,
+        manifest,
+        share,
+        cluster_id,
+        true,
+        progress,
+        ctx,
+    )
+    .await
+}
+
+#[tracing::instrument(skip(manifest, share, progress, ctx), fields(name = %share.name))]
+pub async fn add_shared_content(
+    archive_path: &Path,
+    manifest: &ModpackManifest,
+    share: &ClusterShare,
+    cluster_id: i64,
+    progress: Option<&GroupedProgressSession>,
+    ctx: &ContentCtx,
+) -> ContentResult<ModpackInstallReport> {
+    install_shared(
+        archive_path,
+        manifest,
+        share,
+        cluster_id,
+        false,
+        progress,
+        ctx,
+    )
+    .await
+}
+
+async fn install_shared(
+    archive_path: &Path,
+    manifest: &ModpackManifest,
+    share: &ClusterShare,
+    cluster_id: i64,
+    write_files: bool,
+    progress: Option<&GroupedProgressSession>,
+    ctx: &ContentCtx,
+) -> ContentResult<ModpackInstallReport> {
     let _mutation = crate::packages::package_mutation_guard().await;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let linked_before: HashSet<String> = PackageStore::list_linked_artifacts(cluster_id, ctx)
@@ -1010,7 +1052,11 @@ pub async fn install_shared_content(
     PackageStore::describe_artifacts(&stored, ctx).await;
 
     import_embedded(archive_path, cluster_id, &mut report, ctx).await?;
-    if cluster.is_isolated()
+    disable_shared_files(&cluster, share, &linked_before, ctx).await?;
+    if !write_files {
+        report.disabled_duplicates =
+            super::duplicates::disable_added_duplicates(cluster_id, &linked_before, ctx).await?;
+    } else if cluster.is_isolated()
         || oneclient_common::paths::cluster_uses_dedicated_dir(&cluster.folder_name)
     {
         apply_shared_files(archive_path, manifest, &cluster, progress, &mut report, ctx).await?;
@@ -1019,17 +1065,6 @@ pub async fn install_shared_content(
         .failed
         .extend(manifest.contents.unresolved.iter().cloned());
 
-    for hash in &share.disabled {
-        let hash = polyio::normalize_hash(hash);
-        if linked_before.contains(&hash) || !keeps_disabled_locally(&cluster, &hash, ctx).await? {
-            continue;
-        }
-        if let Err(err) = PackageStore::set_artifact_enabled_to(cluster_id, &hash, false, ctx).await
-        {
-            tracing::warn!(hash, error = %err, "could not disable a shared file");
-        }
-    }
-
     tracing::info!(
         cluster_id,
         installed = report.installed,
@@ -1037,6 +1072,99 @@ pub async fn install_shared_content(
         "shared instance content installed"
     );
     Ok(report)
+}
+
+async fn disable_shared_files(
+    cluster: &ClusterRow,
+    share: &ClusterShare,
+    linked_before: &HashSet<String>,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    for hash in &share.disabled {
+        let hash = polyio::normalize_hash(hash);
+        if linked_before.contains(&hash) || !keeps_disabled_locally(cluster, &hash, ctx).await? {
+            continue;
+        }
+        if let Err(err) = PackageStore::set_artifact_enabled_to(cluster.id, &hash, false, ctx).await
+        {
+            tracing::warn!(hash, error = %err, "could not disable a shared file");
+        }
+    }
+    Ok(())
+}
+
+#[must_use]
+pub fn share_download_files(share: &ClusterShare) -> Vec<BundleFile> {
+    share
+        .downloads
+        .iter()
+        .filter(|download| trusted_download(&download.url))
+        .filter_map(|download| {
+            let download = SharedDownload {
+                path: download.path.replace('\\', "/"),
+                ..download.clone()
+            };
+            let file = download.external()?;
+            Some(BundleFile {
+                enabled: true,
+                hidden: false,
+                path: download.path,
+                size: download.size,
+                file_type: BundleFileType::Normal,
+                kind: BundleFileKind::External {
+                    file,
+                    id: None,
+                    meta: None,
+                },
+            })
+        })
+        .collect()
+}
+
+#[tracing::instrument(skip(share, linked_before, bundles, ctx), fields(name = %share.name))]
+pub async fn apply_shared_choices(
+    cluster_id: i64,
+    share: &ClusterShare,
+    linked_before: &HashSet<String>,
+    bundles: &crate::bundles::BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<bool> {
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    disable_shared_files(&cluster, share, linked_before, ctx).await?;
+
+    let mut choices = Vec::new();
+    if cluster.uses_bundles() {
+        let chosen: HashSet<String> = bundle_dao::list_bundle_choices(&ctx.db, cluster_id)
+            .await?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        choices = share
+            .bundles
+            .iter()
+            .filter(|choice| choice.accepted && !chosen.contains(&choice.name))
+            .map(|choice| (choice.name.clone(), true))
+            .collect();
+        if !choices.is_empty() {
+            bundle_dao::save_bundle_choices(&ctx.db, cluster_id, &choices).await?;
+        }
+    }
+
+    let decided: HashSet<String> = bundle_dao::list_overrides(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .map(|row| row.package_id)
+        .collect();
+    let overrides: Vec<(String, String, OverrideType)> = share
+        .overrides
+        .iter()
+        .filter(|o| o.bundle != MODPACK_BUNDLE_NAME && !super::is_imported_bundle(&o.bundle))
+        .filter(|o| !decided.contains(&o.package_id))
+        .filter_map(|o| Some((o.bundle.clone(), o.package_id.clone(), o.override_type()?)))
+        .collect();
+    let missing =
+        crate::bundles::apply_bundle_overrides(&cluster, &overrides, bundles, ctx).await?;
+    Ok(missing || !choices.is_empty())
 }
 
 async fn apply_shared_files(
@@ -1096,7 +1224,7 @@ async fn download_and_link(
     result
 }
 
-async fn keeps_disabled_locally(
+pub(crate) async fn keeps_disabled_locally(
     cluster: &ClusterRow,
     hash: &str,
     ctx: &ContentCtx,
@@ -1119,6 +1247,18 @@ async fn keeps_disabled_locally(
     Ok(linking
         .iter()
         .all(|id| *id == cluster.id || !sharing.contains(id)))
+}
+
+pub(crate) async fn set_enabled_here(
+    cluster: &ClusterRow,
+    hash: &str,
+    enabled: bool,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    if keeps_disabled_locally(cluster, hash, ctx).await? {
+        PackageStore::set_artifact_enabled_to(cluster.id, hash, enabled, ctx).await?;
+    }
+    Ok(())
 }
 
 async fn import_embedded(
@@ -1437,6 +1577,39 @@ mod tests {
         let shared: ClusterShare = serde_json::from_value(read(SHARE_ENTRY)).unwrap();
         assert_eq!(shared.downloads.len(), 1);
         assert_eq!(shared.downloads[0].path, "mods/jei.jar");
+    }
+
+    #[test]
+    fn linked_downloads_become_pack_files_only_from_known_hosts() {
+        let download = |path: &str, url: &str| SharedDownload {
+            path: path.into(),
+            sha1: "ABCDEF".into(),
+            size: 7,
+            url: url.into(),
+        };
+        let mut share = share();
+        share.downloads = vec![
+            download(
+                "mods\\cf-mod.jar",
+                "https://edge.forgecdn.net/files/1/2/cf-mod.jar",
+            ),
+            download("mods/evil.jar", "https://example.com/evil.jar"),
+            download(
+                "mods/../escape.jar",
+                "https://edge.forgecdn.net/files/1/2/escape.jar",
+            ),
+        ];
+
+        let files = share_download_files(&share);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "mods/cf-mod.jar");
+        assert!(files[0].enabled);
+        let BundleFileKind::External { file, .. } = &files[0].kind else {
+            panic!("a linked download is an external file");
+        };
+        assert_eq!(file.name, "cf-mod.jar");
+        assert_eq!(file.sha1, "abcdef");
+        assert_eq!(file.content_type, ContentType::Mod);
     }
 
     #[test]

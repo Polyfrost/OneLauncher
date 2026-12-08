@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Instant;
 
 use chrono::DateTime;
@@ -6,8 +7,8 @@ use oneclient_db::dao::applied_migration as migration_dao;
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
-use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 use oneclient_db::models::OverrideType;
+use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 
 use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
@@ -224,6 +225,170 @@ pub async fn inherit_bundle_choices(
 ) -> ContentResult<()> {
     bundle_dao::copy_bundle_choices(&ctx.db, source_cluster_id, target_cluster_id).await?;
     Ok(())
+}
+
+pub async fn bundle_choices_to_inherit(
+    source_cluster_id: i64,
+    target_cluster_id: i64,
+    ctx: &ContentCtx,
+) -> ContentResult<Vec<String>> {
+    if bundle_cluster(target_cluster_id, ctx).await?.is_none() {
+        return Ok(Vec::new());
+    }
+    let decided: HashSet<String> = bundle_dao::list_bundle_choices(&ctx.db, target_cluster_id)
+        .await?
+        .into_iter()
+        .map(|(bundle_name, _)| bundle_name)
+        .collect();
+    Ok(bundle_dao::list_bundle_choices(&ctx.db, source_cluster_id)
+        .await?
+        .into_iter()
+        .filter(|(bundle_name, accepted)| *accepted && !decided.contains(bundle_name))
+        .map(|(bundle_name, _)| bundle_name)
+        .collect())
+}
+
+pub async fn bundle_overrides_to_inherit(
+    source_cluster_id: i64,
+    target_cluster_id: i64,
+    ctx: &ContentCtx,
+) -> ContentResult<Vec<(String, String, OverrideType)>> {
+    if bundle_cluster(target_cluster_id, ctx).await?.is_none() {
+        return Ok(Vec::new());
+    }
+    let decided: HashSet<String> = bundle_dao::list_overrides(&ctx.db, target_cluster_id)
+        .await?
+        .into_iter()
+        .map(|row| row.package_id)
+        .collect();
+    Ok(bundle_dao::list_overrides(&ctx.db, source_cluster_id)
+        .await?
+        .into_iter()
+        .filter(|row| {
+            row.bundle_name != crate::modpacks::MODPACK_BUNDLE_NAME
+                && !crate::modpacks::is_imported_bundle(&row.bundle_name)
+                && !decided.contains(&row.package_id)
+        })
+        .filter_map(|row| {
+            let override_type = OverrideType::parse(&row.override_type)?;
+            Some((row.bundle_name, row.package_id, override_type))
+        })
+        .collect())
+}
+
+#[tracing::instrument(level = "debug", skip(bundles, ctx))]
+pub async fn inherit_bundle_overrides(
+    source_cluster_id: i64,
+    target_cluster_id: i64,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<bool> {
+    let overrides = bundle_overrides_to_inherit(source_cluster_id, target_cluster_id, ctx).await?;
+    let target = PackageStore::get_cluster(target_cluster_id, ctx).await?;
+    apply_bundle_overrides(&target, &overrides, bundles, ctx).await
+}
+
+fn retarget_overrides<'a>(
+    overrides: &[(String, String, OverrideType)],
+    manifests: impl Iterator<Item = &'a BundleManifest> + Clone,
+) -> Vec<(String, String, OverrideType)> {
+    let ships = |manifest: &BundleManifest, package_id: &str| {
+        manifest
+            .files
+            .iter()
+            .any(|file| file.kind.package_id() == package_id)
+    };
+    overrides
+        .iter()
+        .map(|(bundle, package_id, override_type)| {
+            let mut manifests = manifests.clone();
+            if manifests
+                .clone()
+                .any(|manifest| manifest.name == *bundle && ships(manifest, package_id))
+            {
+                return (bundle.clone(), package_id.clone(), *override_type);
+            }
+            let bundle = manifests
+                .find(|manifest| ships(manifest, package_id))
+                .map_or_else(|| bundle.clone(), |manifest| manifest.name.clone());
+            (bundle, package_id.clone(), *override_type)
+        })
+        .collect()
+}
+
+pub async fn apply_bundle_overrides(
+    cluster: &ClusterRow,
+    overrides: &[(String, String, OverrideType)],
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<bool> {
+    if overrides.is_empty() || !cluster.uses_bundles() {
+        return Ok(false);
+    }
+    let cluster_id = cluster.id;
+    let overrides = &match GameLoader::from_repr(cluster.mc_loader as u8) {
+        Some(loader) => match bundles.archives_for(ctx, &cluster.mc_version, loader).await {
+            Ok(archives) => {
+                retarget_overrides(overrides, archives.iter().map(|archive| &archive.manifest))
+            }
+            Err(err) => {
+                tracing::warn!(cluster_id, error = %err, "could not read this instance's bundles");
+                overrides.to_vec()
+            }
+        },
+        None => overrides.to_vec(),
+    };
+
+    for (_, package_id, override_type) in overrides {
+        if *override_type == OverrideType::Enabled {
+            clear_suppressing_overrides(cluster_id, package_id, ctx).await?;
+        }
+    }
+    bundle_dao::save_overrides(&ctx.db, cluster_id, overrides).await?;
+
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let mut missing = false;
+    for (bundle, package_id, override_type) in overrides {
+        let copies: Vec<_> = tracked
+            .iter()
+            .filter(|row| row.package_id.as_deref() == Some(package_id.as_str()))
+            .filter(|row| {
+                row.bundle_name.as_deref().is_none_or(|name| {
+                    name != crate::modpacks::MODPACK_BUNDLE_NAME
+                        && !crate::modpacks::is_imported_bundle(name)
+                })
+            })
+            .collect();
+        match override_type {
+            OverrideType::Removed => {
+                for row in &copies {
+                    if let Err(err) = detach_artifact(cluster_id, &row.hash, ctx).await {
+                        tracing::warn!(bundle, package_id, error = %err, "could not remove a bundle file");
+                    }
+                }
+            }
+            OverrideType::Disabled => {
+                for row in copies.iter().filter(|row| row.enabled != 0) {
+                    if let Err(err) =
+                        crate::modpacks::set_enabled_here(cluster, &row.hash, false, ctx).await
+                    {
+                        tracing::warn!(bundle, package_id, error = %err, "could not switch off a bundle file");
+                    }
+                }
+            }
+            OverrideType::Enabled => {
+                missing |= copies.is_empty();
+                for row in copies.iter().filter(|row| row.enabled == 0) {
+                    if let Err(err) =
+                        crate::modpacks::set_enabled_here(cluster, &row.hash, true, ctx).await
+                    {
+                        tracing::warn!(bundle, package_id, error = %err, "could not switch on a bundle file");
+                    }
+                }
+            }
+        }
+    }
+    Ok(missing)
 }
 
 pub fn effective_enabled(file: &BundleFile, user_override: Option<OverrideType>) -> bool {
@@ -2175,6 +2340,52 @@ mod tests {
 
         assert_eq!(find_user_suppression(&rows, "sodium"), None);
         assert_eq!(find_user_suppression(&rows, "unheard-of"), None);
+    }
+
+    #[test]
+    fn choices_follow_the_package_into_a_renamed_bundle() {
+        let target = [
+            manifest("Utility 1.21.4", true, vec![named("zoom", false)]),
+            manifest("Shared", true, vec![named("sodium", true)]),
+        ];
+        let carried = [
+            (
+                "Utility 1.21.1".to_string(),
+                "zoom".to_string(),
+                OverrideType::Enabled,
+            ),
+            (
+                "Shared".to_string(),
+                "sodium".to_string(),
+                OverrideType::Disabled,
+            ),
+            (
+                "Gone".to_string(),
+                "iris".to_string(),
+                OverrideType::Removed,
+            ),
+        ];
+
+        assert_eq!(
+            retarget_overrides(&carried, target.iter()),
+            [
+                (
+                    "Utility 1.21.4".to_string(),
+                    "zoom".to_string(),
+                    OverrideType::Enabled
+                ),
+                (
+                    "Shared".to_string(),
+                    "sodium".to_string(),
+                    OverrideType::Disabled
+                ),
+                (
+                    "Gone".to_string(),
+                    "iris".to_string(),
+                    OverrideType::Removed
+                ),
+            ]
+        );
     }
 
     #[test]

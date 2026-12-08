@@ -2695,6 +2695,23 @@ const REPAIR_TEXT: oneclient_core::RepairText = oneclient_core::RepairText {
 fn notify_import(events: &oneclient_events::EventBus, report: &LocalImportReport, deferred: bool) {
     let failed = report.failed.len();
 
+    if !report.already_installed.is_empty() {
+        let body = match report.already_installed.as_slice() {
+            [only] => tf(
+                "oneclient.actions.local_import.already.one",
+                &[&only.file_name],
+            ),
+            rows => tf(
+                "oneclient.actions.local_import.already.other",
+                &[&rows.len()],
+            ),
+        };
+        events
+            .notify(t("oneclient.actions.local_import.already.title"))
+            .body(body)
+            .send();
+    }
+
     let Some(mut body) = (match report.imported.as_slice() {
         [] => None,
         [only] => Some(tf(
@@ -2706,6 +2723,9 @@ fn notify_import(events: &oneclient_events::EventBus, report: &LocalImportReport
             &[&rows.len()],
         )),
     }) else {
+        if failed == 0 && !report.already_installed.is_empty() {
+            return;
+        }
         let reason = report.failed.first().map_or_else(
             || t("oneclient.actions.local_import.nothing_read").to_string(),
             |(_, err)| err.to_string(),

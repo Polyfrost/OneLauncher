@@ -51,6 +51,8 @@ pub struct PackageStore;
 pub struct LocalImportReport {
     pub imported: Vec<ArtifactRow>,
     pub failed: Vec<(PathBuf, ContentError)>,
+    /// Copies the instance already had linked before this import
+    pub already_installed: Vec<ArtifactRow>,
 }
 
 impl PackageStore {
@@ -617,7 +619,27 @@ impl PackageStore {
         let mut stored = Vec::with_capacity(files.len());
 
         for (path, content_type) in &files {
-            match store_local_file(path, None, *content_type, &cluster, ctx).await {
+            // Hash up front so a copy the instance already has can be reported
+            // instead of silently stored again; the cache layer hashes the
+            // non-cached remainder anyway, so nothing is hashed twice on the
+            // storing path
+            let hash = match sha1_file(path).await {
+                Ok(hash) => Some(normalize_hash(&hash)),
+                Err(_) => None,
+            };
+
+            if let Some(hash) = hash.as_deref() {
+                let known = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await?;
+                if let Some(row) = known
+                    && artifact_absolute_path(&row.path)?.exists()
+                    && artifact_dao::is_cluster_linked(&ctx.db, cluster_id, hash).await?
+                {
+                    report.already_installed.push(row);
+                    continue;
+                }
+            }
+
+            match store_local_file(path, hash.as_deref(), *content_type, &cluster, ctx).await {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));
                     report.imported.push(row);

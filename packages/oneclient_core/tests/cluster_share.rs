@@ -1086,3 +1086,41 @@ async fn imported_playtime_drops_impossible_sessions() {
     assert_eq!(carried.playtime.session_count, 1);
     assert_eq!(carried.playtime.total_secs, 30 * 60);
 }
+
+#[tokio::test]
+async fn importing_a_copy_the_instance_already_has_reports_it() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+
+    let source = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Local Mods", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+
+    let scratch = polyio::testing::ScratchDir::new("already-installed");
+    let mod_jar = scratch.path().join("betterfps.jar");
+    std::fs::write(&mod_jar, jar("mod")).unwrap();
+
+    let first =
+        PackageStore::import_local_files(&[(mod_jar.clone(), ContentType::Mod)], source.id, &ctx)
+            .await
+            .unwrap();
+    assert_eq!(first.imported.len(), 1);
+    assert!(first.already_installed.is_empty());
+
+    let second = PackageStore::import_local_files(&[(mod_jar, ContentType::Mod)], source.id, &ctx)
+        .await
+        .unwrap();
+    assert!(
+        second.imported.is_empty(),
+        "a linked copy must not be stored again"
+    );
+    assert_eq!(second.already_installed.len(), 1);
+    assert_eq!(second.already_installed[0].file_name, "betterfps.jar");
+    assert!(second.failed.is_empty());
+}

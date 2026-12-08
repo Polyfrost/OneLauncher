@@ -4,7 +4,8 @@ use freya::router::*;
 use oneclient_content::packages::ContentType;
 
 use crate::components::{
-    ART_PREVIEW_EDGE, Button, DynamicArt, Icon, IconType, TooltipPlacement, use_tooltip_anchor,
+    ART_PREVIEW_EDGE, Button, DynamicArt, Icon, IconType, TooltipPlacement,
+    sized_open_folder_button, use_tooltip_anchor,
 };
 use crate::hooks::{
     cluster_content_items, query_is_loading, use_bisect, use_cluster, use_cluster_content,
@@ -385,6 +386,11 @@ impl Component for InstanceHeader {
                             .color(colors::fg_secondary()),
                     ),
             )
+            .maybe_child(cluster.dir().ok().map(|folder| {
+                sized_open_folder_button(folder, ACTION_ICON_SIZE)
+                    .width(Size::px(ACTION_HEIGHT))
+                    .height(Size::px(ACTION_HEIGHT))
+            }))
             .child(
                 Button::new()
                     .secondary()

@@ -355,6 +355,7 @@ fn chosen_tags(state: DetailsState, tags: &[String], open: bool) -> Element {
                     label()
                         .text(tag.clone())
                         .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
                         .font_size(text_size(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .color(colors::on_brand()),

@@ -260,6 +260,11 @@ fn jar_in(line: &str) -> Option<String> {
     file_name_of(token.trim_end_matches(['.', ',', ':']))
 }
 
+/// Vanilla catches a zip error on a pack, logs this line before it and skips
+/// the pack, so the game keeps running and the error is not the crash cause
+const PACK_OPEN_FAILURE: &str = "Failed to open pack ";
+const PACK_FAILURE_LOOKBACK: usize = 2;
+
 fn file_name_of(path: &str) -> Option<String> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
 
@@ -569,7 +574,15 @@ const CRASH_REPORT_MARKERS: [&str; 2] = [
 
 const SUSPECT_MARKER: &str = "Suspected Mods:";
 const SUSPECT_NOTHING: [&str; 3] = ["unknown", "none", "n/a"];
-const SUSPECT_IGNORED: [&str; 1] = ["minecraft"];
+/// The game and its loader sit in almost every stack, and neither can be removed
+/// from the mods folder, so naming them points the player nowhere
+const SUSPECT_IGNORED: [&str; 5] = [
+    "minecraft",
+    "fabricloader",
+    "quilt_loader",
+    "forge",
+    "neoforge",
+];
 const MAX_SUSPECTS: usize = 6;
 
 #[must_use]
@@ -587,6 +600,62 @@ pub fn suspected_mods(line: &str) -> Option<Vec<String>> {
         .collect();
 
     (!mods.is_empty()).then_some(mods)
+}
+
+const MIXIN_FAILURE_MARKERS: [&str; 12] = [
+    "Critical injection failure",
+    "InjectionError",
+    "InvalidInjectionException",
+    "InvalidMixinException",
+    "InvalidAccessorException",
+    "MixinApplyError",
+    "MixinPrepareError",
+    "MixinTransformerError",
+    "Mixin apply for mod",
+    "Mixin prepare for mod",
+    "Mixin apply failed",
+    "FAILED during",
+];
+const MIXIN_MOD_LABELS: [&str; 2] = ["from mod ", "for mod "];
+
+#[must_use]
+pub fn mixin_culprit(line: &str) -> Option<String> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if !MIXIN_FAILURE_MARKERS
+        .iter()
+        .any(|marker| line.contains(marker))
+    {
+        return None;
+    }
+
+    let after = MIXIN_MOD_LABELS
+        .iter()
+        .filter_map(|label| line.find(label).map(|at| at + label.len()))
+        .min()
+        .map(|at| line[at..].trim_start_matches('['))?;
+    let token = after
+        .split(|c: char| c.is_whitespace() || matches!(c, ']' | ')' | ',' | ';' | ':' | '!'))
+        .next()?;
+    let token = token.split("->").next()?.trim_end_matches('.');
+
+    mod_id(token)
+}
+
+fn listed_name(line: &str, id: &str) -> Option<String> {
+    let line = line.trim_end_matches(['\r', '\n']).trim();
+
+    if let Some(rest) = line
+        .strip_prefix(id)
+        .and_then(|rest| rest.strip_prefix(": "))
+    {
+        let name = rest.rsplit_once(' ').map_or(rest, |(name, _)| name).trim();
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+
+    let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+    let at = cells.iter().skip(1).position(|cell| *cell == id)? + 1;
+    let name = cells[at - 1];
+    (!name.is_empty() && !name.ends_with(".jar")).then(|| name.to_string())
 }
 
 fn suspect_id(entry: &str) -> Option<String> {
@@ -614,6 +683,7 @@ struct Watched {
     report_cause: bool,
     pending_frame: bool,
     suspects: Vec<String>,
+    culprits: Vec<(String, Option<String>)>,
     problems: Vec<ModProblem>,
     diagnosis: Option<CrashDiagnosis>,
     load_failed: bool,
@@ -672,6 +742,42 @@ impl Watched {
             tracing::warn!(?suspects, "the crash report named suspected mods");
             self.suspects = suspects;
         }
+    }
+
+    fn capture_culprits(&mut self, line: &str) {
+        if !self.crash_report {
+            return;
+        }
+
+        if let Some(id) = mixin_culprit(line) {
+            if self.culprits.len() < MAX_SUSPECTS
+                && !self.culprits.iter().any(|(known, _)| *known == id)
+            {
+                tracing::warn!(%id, "mixin named the mod whose mixin failed");
+                self.culprits.push((id, None));
+            }
+            return;
+        }
+
+        for (id, name) in &mut self.culprits {
+            if name.is_none() {
+                *name = listed_name(line, id);
+            }
+        }
+    }
+
+    fn suspects(&self) -> Vec<String> {
+        if self.culprits.is_empty() {
+            return self.suspects.clone();
+        }
+
+        self.culprits
+            .iter()
+            .map(|(id, name)| match name {
+                Some(name) => format!("{name} ({id})"),
+                None => id.clone(),
+            })
+            .collect()
     }
 
     fn capture_problems(&mut self, line: &str) {
@@ -759,6 +865,9 @@ impl Watched {
         let Some(diagnosis) = diagnose(line) else {
             return;
         };
+        if matches!(diagnosis, CrashDiagnosis::CorruptArchive { .. }) && self.after_skipped_pack() {
+            return;
+        }
         self.load_failed |= diagnosis.is_fatal();
 
         let damage_behind_load_failure = self.problems.is_empty()
@@ -786,6 +895,15 @@ impl Watched {
         tracing::warn!(?diagnosis, "recognised a crash cause in the game log");
 
         self.anchor(diagnosis, line);
+    }
+
+    fn after_skipped_pack(&self) -> bool {
+        self.lines
+            .iter()
+            .rev()
+            .skip(1)
+            .take(PACK_FAILURE_LOOKBACK)
+            .any(|earlier| earlier.contains(PACK_OPEN_FAILURE))
     }
 
     fn anchor(&mut self, diagnosis: CrashDiagnosis, line: &str) {
@@ -831,6 +949,7 @@ impl CrashWatch {
         watched.buffer(line);
         watched.extend_excerpt(line);
         watched.capture_suspects(line);
+        watched.capture_culprits(line);
         watched.capture_problems(line);
         watched.resolve_native_frame(line);
         watched.capture_diagnosis(line);
@@ -849,8 +968,7 @@ impl CrashWatch {
     }
 
     pub(crate) fn suspects(&self) -> Vec<String> {
-        self.with(|watched| watched.suspects.clone())
-            .unwrap_or_default()
+        self.with(Watched::suspects).unwrap_or_default()
     }
 
     pub(crate) fn document(&self) -> String {
@@ -1172,6 +1290,7 @@ mod tests {
             "Suspected Mods: None",
             "Suspected Mods:",
             "Suspected Mods: Minecraft (minecraft)",
+            "Suspected Mods: Minecraft (minecraft), Fabric Loader (fabricloader)",
         ] {
             assert_eq!(suspected_mods(line), None, "{line}");
         }
@@ -1184,6 +1303,57 @@ mod tests {
         assert_eq!(
             suspected_mods(line),
             Some(vec!["Biomes O' Plenty (biomesoplenty)".to_string()])
+        );
+    }
+
+    #[test]
+    fn loaders_are_dropped_but_the_mods_beside_them_are_kept() {
+        for (loader, id) in [
+            ("Fabric Loader", "fabricloader"),
+            ("Quilt Loader", "quilt_loader"),
+            ("Forge", "forge"),
+            ("NeoForge", "neoforge"),
+        ] {
+            let line = format!("\tSuspected Mods: {loader} ({id}), Sodium (sodium)\r");
+
+            assert_eq!(
+                suspected_mods(&line),
+                Some(vec!["Sodium (sodium)".to_string()]),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pack_vanilla_skipped_is_not_the_crash_cause() {
+        let watch = CrashWatch::new();
+        watch.observe("[12:07:59] [Render thread/ERROR]: Couldn't load tcdcommons pack\r");
+        watch.observe(
+            "[12:07:59] [Render thread/ERROR]: Failed to open pack C:\\Users\\Some User\\AppData\\Roaming\\OneClient\\clusters\\Fabric 1.21.11\\mods\\tcdcommons-5.1.0+fabric-1.21.11.jar\r",
+        );
+        watch.observe(
+            "java.util.zip.ZipException: invalid CEN header (bad entry name or comment)\r",
+        );
+        watch.observe("\tat java.base/java.util.zip.ZipFile$Source.zerror(ZipFile.java:1781)");
+
+        assert_eq!(watch.take(), None);
+
+        watch.observe("java.lang.OutOfMemoryError: Java heap space");
+
+        assert_eq!(watch.take(), Some(CrashDiagnosis::OutOfMemory));
+    }
+
+    #[test]
+    fn a_pack_failure_far_above_the_zip_error_does_not_hide_it() {
+        let watch = CrashWatch::new();
+        watch.observe("[Render thread/ERROR]: Failed to open pack /packs/old.zip");
+        watch.observe("[Render thread/INFO]: Reloading ResourceManager");
+        watch.observe("[Render thread/INFO]: Loaded 12 packs");
+        watch.observe("java.util.zip.ZipException: zip END header not found");
+
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { file: None })
         );
     }
 
@@ -1203,6 +1373,115 @@ mod tests {
         assert_eq!(watch.suspects(), vec!["Skytils (skytils)".to_string()]);
         assert!(watch.reported_crash());
         assert_eq!(watch.take(), Some(CrashDiagnosis::ModLinkage));
+    }
+
+    const TOTEM_PARTY_FAILURE: &str = "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: Constant modifier method party$modifyAnimationDuration1(I)I in tpp.mixins.json:TotemRenderMixin from mod totem-party failed injection check, (0/1) succeeded. Scanned 0 target(s). No refMap loaded.";
+
+    #[test]
+    fn a_failed_mixin_names_its_mod() {
+        for line in [
+            TOTEM_PARTY_FAILURE.to_string(),
+            format!("{TOTEM_PARTY_FAILURE}\r"),
+            "org.spongepowered.asm.mixin.throwables.MixinApplyError: Mixin [tpp.mixins.json:TotemRenderMixin from mod totem-party] from phase [DEFAULT] in config [tpp.mixins.json] FAILED during APPLY".to_string(),
+            "[18:49:14] [Render thread/ERROR]: Mixin apply for mod totem-party failed tpp.mixins.json:TotemRenderMixin from mod totem-party -> net.minecraft.client.renderer.ScreenEffectRenderer: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException".to_string(),
+            "Caused by: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException: Critical injection failure: @Inject annotation on onRender could not find any targets matching 'render' in net.minecraft.client.renderer.ScreenEffectRenderer. [PREINJECT Applicator Phase -> tpp.mixins.json:TotemRenderMixin from mod totem-party -> Prepare Injections -> handler$zza000$onRender]".to_string(),
+        ] {
+            assert_eq!(mixin_culprit(&line), Some("totem-party".to_string()), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_failed_mixin_names_a_bracketed_mod() {
+        assert_eq!(
+            mixin_culprit(
+                "Caused by: org.spongepowered.asm.mixin.throwables.MixinApplyError: Mixin [foo.mixins.json:BarMixin] from phase [DEFAULT] in config [foo.mixins.json] from mod [foo] FAILED during APPLY"
+            ),
+            Some("foo".to_string())
+        );
+    }
+
+    #[test]
+    fn a_failed_mixin_names_a_mod_followed_by_punctuation() {
+        assert_eq!(
+            mixin_culprit(
+                "Caused by: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException: Invalid descriptor on foo.mixins.json:BarMixin from mod foo! Expected (Lnet/minecraft/class_310;)V but found ()V"
+            ),
+            Some("foo".to_string())
+        );
+    }
+
+    #[test]
+    fn mixin_lines_that_are_not_failures_name_nobody() {
+        for line in [
+            "java.lang.RuntimeException: Mixin transformation of net.minecraft.client.renderer.ScreenEffectRenderer failed",
+            "Caused by: org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError: An unexpected critical error was encountered",
+            "[18:49:14] [Render thread/WARN]: @ModifyConstant conflict. Skipping tpp.mixins.json:TotemRenderMixin from mod totem-party->@ModifyConstant::party$modifyAnimationDuration1(I)I with priority 1000, already redirected by totemtweaks.mixins.json:TotemPopRenderMixin from mod totemtweaks",
+            "[18:48:57] [main/WARN]: @Mixin target com.mojang.Foo was not found macos_input_fixes.client.mixins.json:VulkanGpuSurfaceMixin18 from mod macos_input_fixes",
+            "Caused by: org.spongepowered.asm.mixin.throwables.MixinApplyError: Mixin [foo.mixins.json:BarMixin] from phase [DEFAULT] in config [foo.mixins.json] FAILED during APPLY",
+        ] {
+            assert_eq!(mixin_culprit(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_failed_mixins_mod_replaces_the_stack_frame_guesses() {
+        let watch = CrashWatch::new();
+
+        for line in [
+            "[18:49:14] [Render thread/WARN]: @ModifyConstant conflict. Skipping tpp.mixins.json:TotemRenderMixin from mod totem-party->@ModifyConstant::party$modifyAnimationDuration1(I)I with priority 1000, already redirected by totemtweaks.mixins.json:TotemPopRenderMixin from mod totemtweaks",
+            "---- Minecraft Crash Report ----\r",
+            "java.lang.RuntimeException: Mixin transformation of net.minecraft.client.renderer.ScreenEffectRenderer failed\r",
+            "Caused by: org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError: An unexpected critical error was encountered\r",
+            &format!("{TOTEM_PARTY_FAILURE}\r"),
+            "\t\ttotem-party: Totem Party Popper 5.0.0-1.26.1\r",
+            "\t\ttotemcounter: TotemCounter 1.12.1+mc26.1\r",
+            "\t\ttotemtweaks: Totem Tweaks 1.3.0\r",
+            "\tSuspected Mods: Minecraft (minecraft), Fabric Loader (fabricloader), LibJF Unsafe (libjf-unsafe-v0)\r",
+        ] {
+            watch.observe(line);
+        }
+
+        assert_eq!(
+            watch.suspects(),
+            vec!["Totem Party Popper (totem-party)".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_failed_mixins_mod_missing_from_the_mod_list_is_named_by_id() {
+        let watch = CrashWatch::new();
+        watch.observe("---- Minecraft Crash Report ----");
+        watch.observe(TOTEM_PARTY_FAILURE);
+        watch.observe("\tSuspected Mods: Fabric Loader (fabricloader)");
+
+        assert_eq!(watch.suspects(), vec!["totem-party".to_string()]);
+    }
+
+    #[test]
+    fn a_mixin_failure_the_game_survived_does_not_replace_the_reports_suspects() {
+        let watch = CrashWatch::new();
+        watch.observe("[18:49:14] [Render thread/WARN]: Mixin apply for mod totem-party failed tpp.mixins.json:TotemRenderMixin from mod totem-party -> net.minecraft.client.renderer.ScreenEffectRenderer: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException");
+        watch.observe(TOTEM_PARTY_FAILURE);
+        watch.observe("---- Minecraft Crash Report ----");
+        watch.observe("java.lang.NoSuchMethodError: net.minecraft.client.Minecraft.func_71410_x()");
+        watch.observe("\tSuspected Mods: Skytils (skytils)");
+
+        assert_eq!(watch.suspects(), vec!["Skytils (skytils)".to_string()]);
+    }
+
+    #[test]
+    fn a_forge_mod_list_gives_the_failed_mixins_mod_its_name() {
+        assert_eq!(
+            listed_name(
+                "\t\ttotemparty-1.0.jar                |Totem Party Popper            |totem-party                   |5.0.0               |DONE      |Manifest: NOSIGNATURE\r",
+                "totem-party"
+            ),
+            Some("Totem Party Popper".to_string())
+        );
+        assert_eq!(
+            listed_name("\t\ttotemtweaks: Totem Tweaks 1.3.0", "totem-party"),
+            None
+        );
     }
 
     #[test]

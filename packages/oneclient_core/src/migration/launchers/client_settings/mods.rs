@@ -108,6 +108,7 @@ const MANAGED: &[HudKind] = &[
         held_item: None,
         percent: None,
         durability_left: None,
+        durability: None,
     },
     HudKind::Coordinates {
         biome: None,
@@ -315,6 +316,7 @@ fn options(hud: &Hud, out: &mut Map<String, Value>) {
             held_item,
             percent,
             durability_left,
+            durability,
         } => {
             // Lunar lists the pieces top to bottom with their durability
             put("direction", json!(1));
@@ -322,10 +324,13 @@ fn options(hud: &Hud, out: &mut Map<String, Value>) {
             if let Some(held) = held_item {
                 put("showMainHand", json!(held));
             }
-            put(
-                "extraInfo",
-                json!(if percent.unwrap_or(false) { 2 } else { 1 }),
-            );
+            // 0 nothing, 1 points left, 2 percent
+            let info = match (durability.unwrap_or(true), percent.unwrap_or(false)) {
+                (false, _) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+            };
+            put("extraInfo", json!(info));
             let right_side = hud.placement.is_some_and(|p| p.anchor.fx() == 1.0);
             let left = durability_left.unwrap_or(right_side);
             // 0 left of the item, 1 right of it
@@ -675,6 +680,57 @@ fn features(f: &Features, files: &mut ProfileFiles) {
     for (file, key, value, default) in toggles {
         set(files, file, key, json!(value.unwrap_or(default)));
     }
+
+    // Old animations: OverflowAnimations as a whole; off, items and the
+    // tab list move the way the game's own do
+    set(
+        files,
+        "overflowanimations.json",
+        "modEnabled",
+        json!(f.old_animations.unwrap_or(true)),
+    );
+    // Chat: Chatting's slide-in and smooth scrolling, ChatTweaks' stacking
+    let chat_moves = f.chat_animations.unwrap_or(true);
+    set(files, "chatting.json", "smoothChat", json!(chat_moves));
+    set(files, "chatting.json", "smoothScrolling", json!(chat_moves));
+    if let Some(ms) = f.chat_animation_ms.filter(|_| chat_moves) {
+        set(files, "chatting.json", "smoothChatMs", json!(ms.clamp(50.0, 1000.0)));
+    }
+    set(
+        files,
+        "chattweaks.json",
+        "compactChat",
+        json!(f.chat_stacking.unwrap_or(true)),
+    );
+    if let Some(opacity) = f.chat_background {
+        // Written the way the game writes it, `0.0` rather than `0`
+        let opacity = (opacity * 100.0).round() / 100.0;
+        files
+            .global
+            .options
+            .push(("textBackgroundOpacity".into(), format!("{opacity:?}")));
+    }
+    // Menu blur: Blur+ behind inventories, the game's own behind menus
+    if f.menu_blur == Some(false) {
+        set_global(&mut files.global, "blur.json", "blurContainers", json!(false));
+        // Blur+ keeps the game's menu blur too, and puts its own back over options.txt
+        set_global(&mut files.global, "blur.json", "radius", json!(0));
+        files
+            .global
+            .options
+            .push(("menuBackgroundBlurriness".into(), "0".into()));
+    }
+    // Food values: AppleSkin's tooltips and hunger bar preview
+    let food = [
+        ("showFoodValuesInTooltip", f.food_tooltip),
+        ("showFoodValuesInTooltipAlways", f.food_tooltip_always),
+        ("showFoodValuesHudOverlay", f.food_overlay),
+    ];
+    for (key, value) in food {
+        if let Some(value) = value {
+            set_global(&mut files.global, "appleskin.json5", key, json!(value));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -733,6 +789,7 @@ mod tests {
                 held_item: Some(false),
                 percent: None,
                 durability_left: None,
+                durability: None,
             },
             Anchor::BottomRight,
         ))

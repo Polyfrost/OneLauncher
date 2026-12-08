@@ -183,6 +183,44 @@ pub fn handoff_path(game_dir: &Path, launcher: ExternalLauncher) -> PathBuf {
     path.join(format!("{}.json", launcher.id()))
 }
 
+/// Game options OneClient's first start changes unless a handoff sets them
+const KEPT_OPTIONS: &[&str] = &[
+    "enableVsync",
+    "maxFps",
+    "entityShadows",
+    "inactivityFpsLimit",
+    "textureFiltering",
+];
+
+/// The other client's `options.txt` was copied over before the handoff; its
+/// values for [`KEPT_OPTIONS`] are named in the handoff so the game keeps
+/// them rather than putting its own first-start defaults on
+fn keep_copied_options(handoff: &mut Handoff, options: &str) {
+    let already: Vec<&str> = handoff
+        .global
+        .iter()
+        .filter_map(|op| match op {
+            FileOp::SetLines { path, pairs, .. } if path == "options.txt" => Some(pairs),
+            _ => None,
+        })
+        .flatten()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let kept: Vec<(String, String)> = options
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| KEPT_OPTIONS.contains(key) && !already.contains(key))
+        .map(|(key, value)| (key.to_string(), value.trim().to_string()))
+        .collect();
+    if !kept.is_empty() {
+        handoff.global.push(FileOp::SetLines {
+            path: "options.txt".into(),
+            sep: ":".into(),
+            pairs: kept,
+        });
+    }
+}
+
 /// Leaves `profiles` for the game to bring in; replaces a handoff from the
 /// same client that is still waiting
 pub async fn hand_over(
@@ -193,7 +231,10 @@ pub async fn hand_over(
     if profiles.is_empty() {
         return Ok(AppliedSettings::default());
     }
-    let handoff = handoff(launcher, profiles);
+    let mut handoff = handoff(launcher, profiles);
+    if let Ok(options) = polyio::read_to_string(game_dir.join("options.txt")).await {
+        keep_copied_options(&mut handoff, &options);
+    }
     let path = handoff_path(game_dir, launcher);
     if let Some(parent) = path.parent() {
         polyio::create_dir_all(parent).await?;
@@ -258,6 +299,7 @@ mod tests {
                 held_item: None,
                 percent: None,
                 durability_left: None,
+                durability: None,
             },
             Some(corner),
         ))

@@ -98,6 +98,8 @@ pub enum HudKind {
         /// Durability as a percentage rather than points
         percent: Option<bool>,
         durability_left: Option<bool>,
+        /// Durability written next to the pieces at all
+        durability: Option<bool>,
     },
     Coordinates {
         biome: Option<bool>,
@@ -215,6 +217,22 @@ pub struct Features {
     pub item_physics: Option<bool>,
     pub chat_stacking: Option<bool>,
     pub fov_changer: Option<bool>,
+    /// Old (1.7-style) animations; `false` keeps the game's own
+    pub old_animations: Option<bool>,
+    /// Blur behind menus and inventories
+    pub menu_blur: Option<bool>,
+    /// Chat's background opacity, `0.0..=1.0`
+    pub chat_background: Option<f64>,
+    /// Chat messages sliding in and scrolling smoothly
+    pub chat_animations: Option<bool>,
+    /// How long a chat message takes to slide in, in milliseconds
+    pub chat_animation_ms: Option<f64>,
+    /// Food values in item tooltips, at least while shift is held
+    pub food_tooltip: Option<bool>,
+    /// Food values in item tooltips without holding shift
+    pub food_tooltip_always: Option<bool>,
+    /// What the held food would fill, shown on the hunger bar
+    pub food_overlay: Option<bool>,
     /// Chat messages sent with a key, in the order the other client lists them
     pub auto_text: Option<Vec<AutoTextMacro>>,
 }

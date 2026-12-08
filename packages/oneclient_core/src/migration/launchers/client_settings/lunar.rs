@@ -45,6 +45,9 @@ const ON_BY_DEFAULT: &[&str] = &[
     "MENU_BLUR",
     "LIGHTING",
     "WAYPOINTS",
+    "ONE_SEVEN_VISUALS",
+    "HYPIXEL_MOD",
+    "HYPIXEL_BEDWARS",
 ];
 
 /// Child elements that show unless turned off
@@ -76,6 +79,7 @@ const UNMATCHED: &[(&str, &str)] = &[
     ("PACK_DISPLAY", "Pack Display"),
     ("POTION_COUNTER", "Potion Counter"),
     ("RADIO", "Radio"),
+    ("REPLAYMOD", "ReplayMod"),
     ("REWIND", "Rewind"),
     ("SNAPLOOK", "Snaplook"),
     ("STOPWATCH", "Stopwatch"),
@@ -270,6 +274,10 @@ fn hud_for(id: &str, entry: &Map<String, Value>) -> Option<(HudKind, Option<&'st
             durability_left: opt("durabilityPosition")
                 .and_then(Value::as_str)
                 .map(|d| d == "left"),
+            durability: Some(
+                boolean(opt("armorDamage")).unwrap_or(true)
+                    || boolean(opt("itemDamage")).unwrap_or(true),
+            ),
         },
         "COORDINATES" => HudKind::Coordinates {
             biome: Some(child_on(entry, "COORDINATES_BIOME_CHILD", true)),
@@ -434,7 +442,8 @@ fn features(mods: &Map<String, Value>) -> Features {
     // Lunar's hurt cam mod only removes the shake when told to
     f.hurt_cam =
         Some(!(on("HURT_CAM") && boolean(opt("HURT_CAM", "disableHurtCam")).unwrap_or(false)));
-    f.fullbright = Some(on("LIGHTING") && boolean(opt("LIGHTING", "fullBright")).unwrap_or(true));
+    // A new Lunar profile isn't fullbright; it only lightens once asked
+    f.fullbright = Some(on("LIGHTING") && boolean(opt("LIGHTING", "fullBright")).unwrap_or(false));
     f.hit_color = Some(on("HIT_COLOR"));
     f.glint_colorizer = Some(on("GLINT_COLORIZER"));
     f.color_saturation = Some(on("COLOR_SATURATION"));
@@ -445,6 +454,42 @@ fn features(mods: &Map<String, Value>) -> Features {
     f.fov_changer = Some(on("FOV"));
     f.chat_stacking = Some(on("CHAT") && boolean(opt("CHAT", "stackMessages")).unwrap_or(false));
     f.auto_text = on("AUTO_TEXT_HOTKEY").then(|| auto_text(entry("AUTO_TEXT_HOTKEY")));
+
+    // Off, Lunar's nametag mod leaves the game's own: no name over yourself
+    f.nametags_own =
+        Some(on("NAMETAG") && boolean(opt("NAMETAG", "showOwnNametag")).unwrap_or(true));
+    // 1.7 Visuals alone changes nothing; its legacy parts bring the old look
+    let legacy = entry("ONE_SEVEN_VISUALS");
+    f.old_animations = Some(
+        on("ONE_SEVEN_VISUALS")
+            && legacy.iter().any(|(key, child)| {
+                key.starts_with("ONE_SEVEN_")
+                    && child
+                        .as_object()
+                        .and_then(|c| boolean(c.get("enabled")))
+                        .unwrap_or(false)
+            }),
+    );
+    let blur_off = |key: &str| number(opt("MENU_BLUR", key)).is_some_and(|n| n <= 0.0);
+    f.menu_blur = Some(
+        on("MENU_BLUR")
+            && !blur_off("blurStrength")
+            && !(blur_off("blurInventoryBackground") && blur_off("blurPauseBackground")),
+    );
+    f.chat_background = on("CHAT")
+        .then(|| number(opt("CHAT", "chatBackgroundOpacity")))
+        .flatten()
+        .map(|n| n.clamp(0.0, 1.0));
+    // Lunar's chat doesn't slide messages in
+    f.chat_animations = Some(false);
+    let food = on("SATURATION");
+    let tooltip = food && boolean(opt("SATURATION", "showAppleskinTooltip")).unwrap_or(true);
+    f.food_tooltip = Some(tooltip);
+    f.food_tooltip_always = Some(tooltip);
+    f.food_overlay = Some(
+        food && (boolean(opt("SATURATION", "showHeldItemHunger")).unwrap_or(true)
+            || boolean(opt("SATURATION", "showHeldItemSaturation")).unwrap_or(true)),
+    );
     f
 }
 
@@ -610,9 +655,43 @@ mod tests {
         assert_eq!(profile.features.zoom_key.as_deref(), Some("key.keyboard.c"));
         assert_eq!(profile.features.zoom_smooth, Some(true));
         assert_eq!(profile.features.motion_blur, Some(false));
-        assert_eq!(profile.features.fullbright, Some(true));
+        assert_eq!(profile.features.fullbright, Some(false));
+        // A new profile: no name over yourself, the game's own animations,
+        // blurred menus, chat without a slide-in
+        assert_eq!(profile.features.nametags_own, Some(true));
+        assert_eq!(profile.features.old_animations, Some(false));
+        assert_eq!(profile.features.menu_blur, Some(true));
+        assert_eq!(profile.features.chat_animations, Some(false));
+        assert_eq!(profile.features.food_tooltip, Some(true));
+        assert_eq!(profile.features.food_overlay, Some(true));
         // Cooldowns is on by default and OneClient has nothing for it
         assert_eq!(profile.unmatched, vec!["Cooldowns".to_string()]);
+    }
+
+    #[test]
+    fn looks_and_chat_follow_the_profile() {
+        let all = mods(json!({
+            "NAMETAG": {"enabled": false},
+            "ONE_SEVEN_VISUALS": {"ONE_SEVEN_ANIMATIONS_LEGACY": {"enabled": true}},
+            "MENU_BLUR": {"options": {"blurStrength": "0"}},
+            "CHAT": {"options": {"chatBackgroundOpacity": "0.0"}},
+            "SATURATION": {"options": {"showAppleskinTooltip": false, "showHeldItemHunger": false}},
+            "LIGHTING": {"options": {"fullBright": true}},
+            "ARMORSTATUS": {"options": {"armorDamage": false, "itemDamage": false}}
+        }));
+        let f = read_profile("Main", true, true, &all).features;
+        assert_eq!(f.nametags_own, Some(false));
+        assert_eq!(f.old_animations, Some(true));
+        assert_eq!(f.menu_blur, Some(false));
+        assert_eq!(f.chat_background, Some(0.0));
+        assert_eq!(f.food_tooltip, Some(false));
+        assert_eq!(f.food_overlay, Some(true));
+        assert_eq!(f.fullbright, Some(true));
+        let armor = read_profile("Main", true, true, &all);
+        assert!(matches!(
+            hud_of(&armor, "armor").kind,
+            HudKind::Armor { durability: Some(false), .. }
+        ));
     }
 
     #[test]

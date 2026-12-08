@@ -151,6 +151,7 @@ fn hud_kind(id: &str, obj: &Map<String, Value>) -> Option<HudKind> {
             held_item: flag(obj, "mainhand:hudEnabled1"),
             percent: get(obj, "durabilityDisplay").map(|d| d == "percent"),
             durability_left: None,
+            durability: None,
         },
         "coordinates" => HudKind::Coordinates {
             biome: flag(obj, "showBiome"),
@@ -227,7 +228,9 @@ fn features(mods: &Map<String, Value>) -> Features {
     f.zoom = on("zoom");
     if let Some(zoom) = m("zoom").filter(|z| flag(z, "enabled") == Some(true)) {
         f.zoom_key = number(zoom, "keyZoom").and_then(|code| super::keys::from_glfw(code as i64));
-        f.zoom_smooth = flag(zoom, "smoothZoom");
+        // Dawn's smooth zoom only eases the zoom itself; the camera drifts
+        // like the cinematic one with smooth movement
+        f.zoom_smooth = flag(zoom, "smoothMovement");
         f.zoom_scroll = flag(zoom, "scrollZoom");
     }
     if let Some(blur) = m("motionBlur") {
@@ -258,7 +261,30 @@ fn features(mods: &Map<String, Value>) -> Features {
         f.time = number(time, "percentage").map(|p| ((p / 100.0) * 24000.0) as i64 % 24000);
     }
     f.freelook = on("perspective");
-    f.hurt_cam = m("camera").and_then(|c| flag(c, "enabled"));
+    // The shake on taking damage is part of Dawn's animations
+    f.hurt_cam = Some(m("animations").is_none_or(|a| {
+        flag(a, "enabled") != Some(true)
+            || (number(a, "hurtMultiplier").is_none_or(|n| n > 0.0)
+                && get(a, "hurtAnimationMode").is_none_or(|mode| mode != "none"))
+    }));
+    // Dawn's animations are the game's own unless asked for older ones
+    f.old_animations = Some(false);
+    // Off, Dawn's nametags leave the game's own: no name over yourself
+    if on("nametags") == Some(false) {
+        f.nametags_own = Some(false);
+    }
+    if let Some(chat) = m("customChat") {
+        let smooth = flag(chat, "enabled") == Some(true) && flag(chat, "smoothChat") == Some(true);
+        f.chat_animations = Some(smooth);
+        f.chat_animation_ms = number(chat, "speed").filter(|_| smooth);
+    }
+    if let Some(food) = m("saturation") {
+        let on = flag(food, "enabled") == Some(true);
+        let tooltip = get(food, "tooltipFoodValues");
+        f.food_tooltip = Some(on && tooltip != Some("never"));
+        f.food_tooltip_always = Some(on && tooltip == Some("always"));
+        f.food_overlay = Some(on && flag(food, "foodGainOverlay").unwrap_or(true));
+    }
     f.hitboxes = on("hitbox");
     f.fullbright = on("brightness");
     f.glint_colorizer = on("glint");
@@ -436,6 +462,31 @@ mod tests {
         assert_eq!(f.motion_blur_strength, Some(0.5));
         assert_eq!(f.time_changer, Some(true));
         assert_eq!(f.time, Some(12000));
+    }
+
+    #[test]
+    fn animations_chat_and_food_follow_dawn() {
+        let all = mods(
+            r#"{
+            "camera":{"enabled":"true"},
+            "animations":{"enabled":"true","hurtMultiplier":"0.0","hurtAnimationMode":"default"},
+            "zoom":{"enabled":"true","smoothZoom":"true","smoothMovement":"false"},
+            "nametags":{"enabled":"false"},
+            "customChat":{"enabled":"true","smoothChat":"true","speed":"200"},
+            "saturation":{"enabled":"true","tooltipFoodValues":"shiftOnly","foodGainOverlay":"true"}
+        }"#,
+        );
+        let f = features(&all);
+        // The third-person camera mod has nothing to do with the hurt shake
+        assert_eq!(f.hurt_cam, Some(false));
+        assert_eq!(f.zoom_smooth, Some(false));
+        assert_eq!(f.old_animations, Some(false));
+        assert_eq!(f.nametags_own, Some(false));
+        assert_eq!((f.chat_animations, f.chat_animation_ms), (Some(true), Some(200.0)));
+        assert_eq!(
+            (f.food_tooltip, f.food_tooltip_always, f.food_overlay),
+            (Some(true), Some(false), Some(true))
+        );
     }
 
     #[test]

@@ -50,12 +50,15 @@ use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::{Protection, SandboxError, SandboxPolicy, SandboxResult, SpawnSpec};
+
+/// `PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_OFF`
+const STRICT_HANDLE_CHECKS_ALWAYS_OFF: u64 = 0x2 << 24;
 
 /// `SE_GROUP_ENABLED`
 const SE_GROUP_ENABLED: u32 = 4;
@@ -845,14 +848,21 @@ fn spawn_in(container: &Container, spec: SpawnSpec) -> std::io::Result<RawChild>
         Reserved: 0,
     };
 
+    // Windows turns strict handle checks on for AppContainer processes, so
+    // a stale handle (a socket a library closes while another thread still
+    // polls it) kills the JVM instead of failing one call. Games run
+    // without it outside the sandbox, and the container is the boundary,
+    // not the game's own handle hygiene
+    let mitigations: u64 = STRICT_HANDLE_CHECKS_ALWAYS_OFF;
+
     // ---- attribute list
     let mut size = 0usize;
     // SAFETY: size query
-    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size) };
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 3, 0, &mut size) };
     let mut storage = vec![0u64; size.div_ceil(8)];
     let list = storage.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
     // SAFETY: storage is `size` bytes, suitably aligned
-    if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) } == 0 {
+    if unsafe { InitializeProcThreadAttributeList(list, 3, 0, &mut size) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     struct ListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
@@ -881,6 +891,15 @@ fn spawn_in(container: &Container, spec: SpawnSpec) -> std::io::Result<RawChild>
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
                 handles.as_ptr().cast::<c_void>(),
                 handles.len() * size_of::<HANDLE>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ) == 0
+            || UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
+                (&mitigations as *const u64).cast::<c_void>(),
+                size_of::<u64>(),
                 std::ptr::null_mut(),
                 std::ptr::null(),
             ) == 0

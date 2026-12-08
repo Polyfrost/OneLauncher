@@ -264,3 +264,66 @@ async fn the_game_s_connections_are_found_by_its_container() {
         "the sandboxed process's connection wasn't found by its container"
     );
 }
+
+/// The child half of the test below: uses a handle after closing it, as a
+/// library racing another thread over a socket does
+#[test]
+fn use_a_closed_handle() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateEventW(
+            attributes: *const u8,
+            manual: i32,
+            initial: i32,
+            name: *const u16,
+        ) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn SetEvent(handle: isize) -> i32;
+    }
+    let Ok(out) = std::env::var("ONECLIENT_STALE_HANDLE_OUT") else {
+        return;
+    };
+    // SAFETY: plain kernel calls on a handle this test owns, then on the
+    // stale value, which only fails or raises
+    unsafe {
+        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        assert_ne!(event, 0);
+        CloseHandle(event);
+        SetEvent(event);
+        CloseHandle(event);
+    }
+    std::fs::write(out, "survived").unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_handle_does_not_kill_the_game() {
+    let dir = scratch();
+    let instance_id = 9_500_000 + i64::from(std::process::id() % 100_000);
+    let policy = SandboxPolicy {
+        instance_id,
+        read_write: vec![dir.clone()],
+        home: dir.join("home"),
+        temp: dir.join("tmp"),
+        ..Default::default()
+    };
+    let prepared = oneclient_sandbox::prepare(&policy).await.unwrap();
+    // the container can't read the build folder, so it runs a copy of us
+    let exe = dir.join("stale-handle.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let out = dir.join("out.txt");
+    let mut command = std::process::Command::new(&exe);
+    command
+        .args(["use_a_closed_handle", "--exact"])
+        .env("ONECLIENT_STALE_HANDLE_OUT", &out)
+        .current_dir(&dir);
+    let mut child = prepared
+        .spawn(SpawnSpec::from_command(&command, None, None))
+        .unwrap();
+    let status = child.wait().await.unwrap();
+    let written = std::fs::read_to_string(&out).unwrap_or_default();
+    oneclient_sandbox::forget_instance(instance_id);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(status.success(), "{status:?}");
+    assert_eq!(written, "survived");
+}

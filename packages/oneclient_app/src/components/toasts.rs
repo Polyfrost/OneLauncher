@@ -2,7 +2,7 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 use freya::{
     animation::{
-        AnimNum, Ease, Function, OnChange, OnCreation, use_animation,
+        AnimDirection, AnimNum, Ease, Function, OnChange, OnCreation, use_animation,
         use_animation_with_dependencies,
     },
     prelude::*,
@@ -31,6 +31,16 @@ const TOP_PX: f32 = crate::theme::NAVBAR_HEIGHT_PX + 12.;
 const RIGHT_PX: f32 = 24.;
 const DOCKED_GAP_PX: f32 = 12.;
 const LAYER_LEVEL: u8 = 2;
+/// How long a dismissed toast stays on screen sliding back out; matches the
+/// slide animation's 320ms so the exit reads as the entry in reverse
+const EXIT_MS: u64 = 320;
+
+/// A toast whose notice is gone from the inbox, kept mounted while it animates out
+#[derive(Clone, PartialEq)]
+struct ExitingToast {
+    entry: InboxEntry,
+    at: Instant,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Variant {
@@ -79,7 +89,42 @@ impl Component for Toasts {
             .filter_map(|id| snapshot.inbox.iter().find(|e| e.id == *id).cloned())
             .collect();
 
-        if entries.is_empty() {
+        // Notices that left the inbox stay mounted long enough to slide out
+        let mut exiting = use_state(|| Vec::<ExitingToast>::new());
+        let mut shown = use_state(|| Vec::<InboxEntry>::new());
+        {
+            let mut next = exiting.read().clone();
+            let mut pushed = false;
+            for prev in shown.read().iter() {
+                if entries.iter().any(|e| e.id == prev.id)
+                    || next.iter().any(|e| e.entry.id == prev.id)
+                {
+                    continue;
+                }
+                next.push(ExitingToast {
+                    entry: prev.clone(),
+                    at: Instant::now(),
+                });
+                pushed = true;
+            }
+            let before = next.len();
+            next.retain(|e| e.at.elapsed().as_millis() < EXIT_MS as u128);
+            if pushed || next.len() != before {
+                exiting.set(next);
+            }
+            if pushed {
+                let mut exiting_state = exiting.clone();
+                spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(EXIT_MS + 20)).await;
+                    let mut kept = exiting_state.read().clone();
+                    kept.retain(|e| e.at.elapsed().as_millis() < EXIT_MS as u128);
+                    exiting_state.set(kept);
+                });
+            }
+            shown.set(entries.clone());
+        }
+
+        if entries.is_empty() && exiting.read().is_empty() {
             return rect().into_element();
         }
 
@@ -99,6 +144,19 @@ impl Component for Toasts {
             stack = stack.child(
                 ToastCard {
                     entry,
+                    exiting: false,
+                    hovering,
+                    key: DiffKey::None,
+                }
+                .key(id),
+            );
+        }
+        for gone in exiting.read().clone() {
+            let id = gone.entry.id;
+            stack = stack.child(
+                ToastCard {
+                    entry: gone.entry,
+                    exiting: true,
                     hovering,
                     key: DiffKey::None,
                 }
@@ -113,6 +171,8 @@ impl Component for Toasts {
 #[derive(PartialEq)]
 struct ToastCard {
     entry: InboxEntry,
+    /// The notice already left the inbox: slide back out and fade, then unmount
+    exiting: bool,
     hovering: State<usize>,
     key: DiffKey,
 }
@@ -143,6 +203,14 @@ impl Component for ToastCard {
             AnimNum::new(0., 1.).time(260).ease(Ease::Out)
         });
 
+        let mut was_exiting = use_state(|| false);
+        if self.exiting && !*was_exiting.peek() {
+            // Play the entrance backwards so leaving reads like arriving
+            slide.run(AnimDirection::Reverse);
+            fade.run(AnimDirection::Reverse);
+            was_exiting.set(true);
+        }
+
         let animations = use_animations_enabled();
         let paused = *self.hovering.read() > 0;
         let mut was_paused = use_state(|| false);
@@ -162,21 +230,24 @@ impl Component for ToastCard {
         }
 
         let mut ticker = use_state(|| None::<OwnedTaskHandle>);
-        use_side_effect_with_deps(&(animations, paused), move |&(animations, paused)| {
-            if animations || paused {
-                ticker.set(None);
-                return;
-            }
-            let handle = spawn(async move {
-                let window = Platform::get().current_window();
-                loop {
-                    wall_pct.set(remaining_pct(*from_pct.peek(), *run_start.peek()));
-                    window.request_redraw();
-                    tokio::time::sleep(TTL_STEP).await;
+        use_side_effect_with_deps(
+            &(animations, paused, self.exiting),
+            move |&(animations, paused, exiting)| {
+                if animations || paused || exiting {
+                    ticker.set(None);
+                    return;
                 }
-            });
-            ticker.set(Some(handle.owned()));
-        });
+                let handle = spawn(async move {
+                    let window = Platform::get().current_window();
+                    loop {
+                        wall_pct.set(remaining_pct(*from_pct.peek(), *run_start.peek()));
+                        window.request_redraw();
+                        tokio::time::sleep(TTL_STEP).await;
+                    }
+                });
+                ticker.set(Some(handle.owned()));
+            },
+        );
 
         let ttl_bar_anim =
             use_animation_with_dependencies(&(paused, *from_pct.peek()), |conf, deps| {
@@ -230,6 +301,7 @@ impl Component for ToastCard {
             .width(Size::px(TOAST_W))
             .offset_x(offset)
             .opacity(opacity)
+            .interactive(!self.exiting)
             // `enter`/`leave` are exclusive to the deepest node so the close button would
             // read as leaving the toast
             .on_pointer_over(move |_| {

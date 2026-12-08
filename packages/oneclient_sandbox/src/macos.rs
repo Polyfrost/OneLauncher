@@ -145,16 +145,20 @@ mod tests {
 
     #[test]
     fn the_profile_denies_home_then_allows_the_instance() {
+        // resolved on the real disk, so a home that exists nowhere
+        const HOME: &str = "/nonexistent/home";
         let policy = SandboxPolicy {
             runtime: vec![PathBuf::from("/nonexistent/runtime")],
             read_write: vec![PathBuf::from("/nonexistent/instance \"x\"")],
             ..Default::default()
         };
-        let p = profile(&policy, Path::new("/Users/me"));
+        let p = profile(&policy, Path::new(HOME));
         let deny = p
-            .find("(deny file-read* file-write* (subpath \"/Users/me\"))")
-            .unwrap();
-        let allow = p.find("instance \\\"x\\\"").unwrap();
+            .find("(deny file-read* file-write* (subpath \"/nonexistent/home\"))")
+            .unwrap_or_else(|| panic!("no home rule in:\n{p}"));
+        let allow = p
+            .find("instance \\\"x\\\"")
+            .unwrap_or_else(|| panic!("no instance rule in:\n{p}"));
         assert!(deny < allow);
         assert!(p.contains("(deny device-microphone)"));
         assert!(p.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
@@ -163,7 +167,7 @@ mod tests {
                 localhost: true,
                 ..policy
             },
-            Path::new("/Users/me"),
+            Path::new(HOME),
         );
         assert!(!open.contains("localhost"));
         assert!(p.contains(

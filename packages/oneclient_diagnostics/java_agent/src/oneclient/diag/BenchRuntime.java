@@ -43,7 +43,7 @@ public final class BenchRuntime {
     private static final long[] frameTimesNs = new long[MAX_FRAME_SAMPLES];
     private static int frameSampleCount;
     private static long captureFrameCount;
-    private static long lastObservedFrameTimeNs = -1L;
+    private static long lastFrameWallNs = -1L;
 
     private enum Stage {
         WAITING_FOR_WORLD,
@@ -147,20 +147,20 @@ public final class BenchRuntime {
 
     public static void onRenderFrame(long frameTimeNs) {
         if (!active || stage != Stage.CAPTURING) {
+            lastFrameWallNs = -1L;
             return;
         }
-        if (frameTimeNs <= 0L || frameTimeNs > 10_000_000_000L) {
-            return;
+        long nowNs = System.nanoTime();
+        if (lastFrameWallNs > 0L) {
+            long deltaNs = nowNs - lastFrameWallNs;
+            if (deltaNs > 0L && deltaNs < 10_000_000_000L) {
+                captureFrameCount++;
+                if (frameSampleCount < MAX_FRAME_SAMPLES) {
+                    frameTimesNs[frameSampleCount++] = deltaNs;
+                }
+            }
         }
-        // runTick can fire quickly; avoid double-counting an identical cached nano delta if zero-work
-        if (frameTimeNs == lastObservedFrameTimeNs && captureFrameCount > 0) {
-            // still possible at locked FPS, so only skip negative/zero; accept actual positive frame times
-        }
-        lastObservedFrameTimeNs = frameTimeNs;
-        captureFrameCount++;
-        if (frameSampleCount < MAX_FRAME_SAMPLES) {
-            frameTimesNs[frameSampleCount++] = frameTimeNs;
-        }
+        lastFrameWallNs = nowNs;
     }
 
     public static void onClientTick(Minecraft mc) {
@@ -199,12 +199,13 @@ public final class BenchRuntime {
                     stageStartNs = now;
                     frameSampleCount = 0;
                     captureFrameCount = 0;
+                    lastFrameWallNs = -1L;
                     msptSum = 0.0;
                     msptCount = 0;
                     peakHeapBytes = 0;
                     lastTotalGcMs = readTotalGcMillis();
                     maxGcTickDeltaMs = 0;
-                    sparkStarted = tryDispatchServerCommand(mc, "spark profiler start");
+                    sparkStarted = tryDispatchServerCommand(mc, "spark profiler start --thread *");
                     System.out.println(
                             "[OneClient-Diag] Started "
                                     + durationSecs
@@ -235,6 +236,7 @@ public final class BenchRuntime {
 
             case WAITING_FOR_SPARK_UPLOAD:
                 if (now - stageStartNs >= 5_000_000_000L) {
+                    tryDispatchServerCommand(mc, "spark profiler cancel");
                     triggerCleanStop(mc);
                 }
                 break;
@@ -372,16 +374,14 @@ public final class BenchRuntime {
 
             Double avgFps = null;
             Double onePercentLow = null;
-            if (captureFrameCount > 0 && elapsedSecs > 0.5) {
-                avgFps = captureFrameCount / elapsedSecs;
-            } else {
-                int reportedFps = mc.getFps();
-                if (reportedFps > 0) {
-                    avgFps = (double) reportedFps;
-                }
-            }
-
             if (frameSampleCount >= 10) {
+                double totalSampleNs = 0.0;
+                for (int i = 0; i < frameSampleCount; i++) {
+                    totalSampleNs += frameTimesNs[i];
+                }
+                if (totalSampleNs > 0.0) {
+                    avgFps = frameSampleCount / (totalSampleNs / 1_000_000_000.0);
+                }
                 long[] sorted = Arrays.copyOf(frameTimesNs, frameSampleCount);
                 Arrays.sort(sorted);
                 int lowCount = Math.max(1, (int) Math.ceil(frameSampleCount * 0.01));
@@ -392,6 +392,13 @@ public final class BenchRuntime {
                 double slowestAvgNs = slowestSumNs / lowCount;
                 if (slowestAvgNs > 0.0) {
                     onePercentLow = 1_000_000_000.0 / slowestAvgNs;
+                }
+            } else if (captureFrameCount > 0 && elapsedSecs > 0.5) {
+                avgFps = captureFrameCount / elapsedSecs;
+            } else {
+                int reportedFps = mc.getFps();
+                if (reportedFps > 0) {
+                    avgFps = (double) reportedFps;
                 }
             }
 
@@ -449,7 +456,7 @@ public final class BenchRuntime {
                 new Thread(
                         () -> {
                             try {
-                                Thread.sleep(10_000L);
+                                Thread.sleep(15_000L);
                                 System.out.println("[OneClient-Diag] Forcing clean JVM exit after timeout.");
                                 Runtime.getRuntime().halt(0);
                             } catch (InterruptedException ignored) {

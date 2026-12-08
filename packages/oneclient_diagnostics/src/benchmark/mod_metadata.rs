@@ -717,6 +717,7 @@ mod tests {
             enabled: true,
             category,
             pinned_for_benchmark: pinned,
+            is_external: category == ModCategory::ExternalOnline,
             provided_mod_ids: vec![mod_id.to_string()],
             required_dependencies: deps.iter().map(|s| (*s).to_string()).collect(),
         }

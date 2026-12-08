@@ -38,6 +38,8 @@ pub struct ModEntry {
     pub category: ModCategory,
     pub pinned_for_benchmark: bool,
     #[serde(default)]
+    pub is_external: bool,
+    #[serde(default)]
     pub provided_mod_ids: Vec<String>,
     #[serde(default)]
     pub required_dependencies: Vec<String>,
@@ -254,6 +256,7 @@ pub fn discover_mods_in_dir(mods_dir: &Path) -> Vec<ModEntry> {
             enabled,
             category,
             pinned_for_benchmark,
+            is_external: true,
             provided_mod_ids,
             required_dependencies,
         });
@@ -291,6 +294,7 @@ pub fn sample_diagnostic_mod_set() -> Vec<ModEntry> {
             enabled: true,
             category,
             pinned_for_benchmark: pinned,
+            is_external: category == ModCategory::ExternalOnline,
             provided_mod_ids: vec![id.to_string()],
             required_dependencies: Vec::new(),
         })

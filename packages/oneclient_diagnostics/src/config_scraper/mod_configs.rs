@@ -90,7 +90,16 @@ pub fn parse_entityculling_json(json: &str, out: &mut PerformanceModOptions) {
     }
 }
 
+pub(crate) fn is_disabled_shader_pack(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(lower.as_str(), "" | "(off)" | "off" | "none" | "(none)")
+}
+
 pub fn parse_iris_properties(contents: &str, out: &mut PerformanceModOptions) {
+    let mut raw_enable_shaders: Option<bool> = None;
+    let mut raw_shader_pack: Option<String> = None;
+
     for line in contents.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -103,18 +112,29 @@ pub fn parse_iris_properties(contents: &str, out: &mut PerformanceModOptions) {
         let value = raw_value.trim();
 
         match key {
-            "enableShaders" => {
-                out.shaders_enabled = match value.to_ascii_lowercase().as_str() {
-                    "true" => Some(true),
-                    "false" => Some(false),
-                    _ => out.shaders_enabled,
-                };
-            }
-            "shaderPack" if !value.is_empty() => {
-                out.shader_pack = Some(value.to_string());
+            "enableShaders" => match value.to_ascii_lowercase().as_str() {
+                "true" => raw_enable_shaders = Some(true),
+                "false" => raw_enable_shaders = Some(false),
+                _ => {}
+            },
+            "shaderPack" => {
+                raw_shader_pack = Some(value.to_string());
             }
             _ => {}
         }
+    }
+
+    if let Some(pack) = raw_shader_pack {
+        if is_disabled_shader_pack(&pack) {
+            out.shader_pack = None;
+        } else {
+            out.shader_pack = Some(pack);
+        }
+    }
+
+    if raw_enable_shaders.is_some() || out.shader_pack.is_some() {
+        let enabled = raw_enable_shaders == Some(true) && out.shader_pack.is_some();
+        out.shaders_enabled = Some(enabled);
     }
 }
 
@@ -317,6 +337,11 @@ mod tests {
             perf.shader_pack.as_deref(),
             Some("ComplementaryReimagined.zip")
         );
+
+        let mut iris_off = PerformanceModOptions::default();
+        parse_iris_properties("enableShaders=true\nshaderPack=(off)\n", &mut iris_off);
+        assert_eq!(iris_off.shaders_enabled, Some(false));
+        assert_eq!(iris_off.shader_pack, None);
 
         let dynamic_fps = r#"{"states":{"unfocused":{"frame_rate_target":10}}}"#;
         parse_dynamic_fps_json(dynamic_fps, &mut perf);

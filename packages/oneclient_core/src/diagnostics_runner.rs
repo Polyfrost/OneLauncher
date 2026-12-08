@@ -1,16 +1,16 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use oneclient_auth::MinecraftAccount;
 use oneclient_cluster::logs::cluster_output_log;
 use oneclient_cluster::{ClusterKind, CreateClusterOptions};
-use oneclient_common::domain::{ContentType, GameLoader, GraphicsBackend};
+use oneclient_common::domain::{ContentType, GameLoader, GraphicsBackend, Resolution};
 use oneclient_common::paths;
 use oneclient_content::packages::store::artifact_absolute_path;
 use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
-use oneclient_db::dao::artifact as artifact_dao;
+use oneclient_db::dao::{artifact as artifact_dao, cluster_bundle as cluster_bundle_dao};
 use oneclient_diagnostics::{
     ApiComparisonScope, AutoLoadRoute, AutoLoadStrategy, BENCHMARK_WORLD_FOLDER, BenchmarkMode,
     BenchmarkPass, BenchmarkPassKind, BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig,
@@ -39,6 +39,34 @@ use crate::LauncherResult;
 
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
+const GPU_DRIVER_COOLDOWN: Duration = Duration::from_millis(1500);
+
+static ACTIVE_SHADOW_CLUSTERS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+
+fn active_shadow_clusters() -> &'static Mutex<HashSet<i64>> {
+    ACTIVE_SHADOW_CLUSTERS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_shadow_cluster(cluster_id: i64) {
+    if let Ok(mut guard) = active_shadow_clusters().lock() {
+        guard.insert(cluster_id);
+    }
+}
+
+fn unregister_shadow_cluster(cluster_id: i64) {
+    if let Ok(mut guard) = active_shadow_clusters().lock() {
+        guard.remove(&cluster_id);
+    }
+}
+
+/// Returns `true` when `cluster_id` belongs to a temporary diagnostics cross-client shadow
+/// instance so UI listeners do not navigate onto the temporary cluster before deletion.
+#[must_use]
+pub fn is_diagnostics_shadow_cluster(cluster_id: i64) -> bool {
+    active_shadow_clusters()
+        .lock()
+        .is_ok_and(|guard| guard.contains(&cluster_id))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedExternalTarget {
@@ -50,6 +78,10 @@ pub struct DetectedExternalTarget {
     pub loader_version: Option<String>,
     pub game_dir: PathBuf,
     pub java_path: Option<PathBuf>,
+    pub mem_max: Option<u32>,
+    pub jvm_args: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub resolution: Option<(u32, u32)>,
     pub mod_count: usize,
 }
 
@@ -271,6 +303,9 @@ struct ModRestoreState {
     unmanaged_files: Vec<(String, PathBuf, bool)>,
     original_graphics_backend: Option<GraphicsBackend>,
     original_fullscreen: Option<bool>,
+    original_cwb_config: Option<Vec<u8>>,
+    original_spark_config: Option<Vec<u8>>,
+    spark_config_existed: bool,
     game_dir: PathBuf,
 }
 
@@ -413,11 +448,23 @@ pub async fn run_cluster_diagnostics(
         collect_cluster_mods(&state, &cluster, &mods_dir).await;
     let original_graphics_backend = read_graphics_backend(&game_dir).await;
     let original_fullscreen = read_options_fullscreen(&game_dir).await;
+    let game_dir_patch = game_dir.clone();
+    let (original_cwb_config, (original_spark_config, spark_config_existed)) =
+        tokio::task::spawn_blocking(move || {
+            let cwb = patch_cwb_fullscreen(&game_dir_patch);
+            let spark = patch_spark_background_profiler_false(&game_dir_patch);
+            (cwb, spark)
+        })
+        .await
+        .unwrap_or((None, (None, false)));
     let restore_state = ModRestoreState {
         linked_artifacts,
         unmanaged_files,
         original_graphics_backend,
         original_fullscreen,
+        original_cwb_config,
+        original_spark_config,
+        spark_config_existed,
         game_dir: game_dir.clone(),
     };
 
@@ -822,6 +869,11 @@ pub async fn run_cluster_diagnostics(
             break;
         }
 
+        if idx + 1 < plan.passes.len() && wait_gpu_driver_cooldown(&mut cancel_rx).await {
+            cancelled = true;
+            break;
+        }
+
         let elapsed_secs = pass_start.elapsed().as_secs();
         let (pass_result, primary_spark, isolated_log_url, recorded_avg_fps) =
             collect_finished_pass_result(
@@ -998,6 +1050,7 @@ async fn execute_external_shadow_pass(
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
         .take(20)
         .collect();
+    let shadow_ram_mb = target.mem_max.unwrap_or(configured_ram_mb);
     let mut create_opts = CreateClusterOptions::new(
         format!("Diag Shadow {}", short_name.trim()),
         &target.mc_version,
@@ -1007,7 +1060,7 @@ async fn execute_external_shadow_pass(
     .user_created(true)
     .modpack(true);
     create_opts.mc_loader_version = target.loader_version.clone();
-    create_opts.mem_max = Some(configured_ram_mb);
+    create_opts.mem_max = Some(shadow_ram_mb);
 
     let shadow_cluster = match state.clusters.create(&global, create_opts).await {
         Ok(c) => c,
@@ -1027,19 +1080,76 @@ async fn execute_external_shadow_pass(
         }
     };
     let shadow_id = shadow_cluster.id;
+    register_shadow_cluster(shadow_id);
     let temp_profile_name = format!("__oneclient_diag_shadow_{shadow_id}");
 
-    // Pin a dedicated temporary profile with fullscreen=true and the selected instance's own Java
-    // so OneClient never opens the interactive "Java required" dialog mid-benchmark.
+    // Pin a dedicated temporary profile with fullscreen=true and all settings copied verbatim
+    // from the external instance (RAM, Java runtime, JVM flags, environment variables, resolution).
     let mut profile_update = oneclient_cluster::ProfileUpdate {
         force_fullscreen: oneclient_common::patch::Patch::Set(true),
-        mem_max: oneclient_common::patch::Patch::Set(configured_ram_mb),
+        mem_max: oneclient_common::patch::Patch::Set(shadow_ram_mb),
         ..Default::default()
     };
+    if let Some((width, height)) = target.resolution {
+        profile_update.resolution = oneclient_common::patch::Patch::Set(Resolution { width, height });
+    }
+    let mut copied_java_desc = "OneClient managed default Java".to_string();
     if let Some(ref java_path) = target.java_path
         && let Some(resolved_exe) = register_external_java_runtime(state, java_path).await
     {
+        copied_java_desc = resolved_exe.clone();
         profile_update.java_path = oneclient_common::patch::Patch::Set(resolved_exe);
+    }
+    if let Some(ref args) = target.jvm_args {
+        let trimmed = args.trim();
+        if !trimmed.is_empty() {
+            profile_update.launch_args = oneclient_common::patch::Patch::Set(trimmed.to_string());
+        }
+    }
+    if !target.env.is_empty() {
+        let formatted_env = target
+            .env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        profile_update.launch_env = oneclient_common::patch::Patch::Set(formatted_env);
+    }
+
+    let mut copied_runtime_notes = vec![
+        format!(
+            "Copied cross-client source: {} — {} (MC {} {})",
+            target.launcher_name, target.name, target.mc_version, target.loader
+        ),
+        format!(
+            "Copied RAM: {} MiB ({})",
+            shadow_ram_mb,
+            if target.mem_max.is_some() {
+                "from external instance"
+            } else {
+                "OneClient fallback"
+            }
+        ),
+        format!("Copied Java: {copied_java_desc}"),
+    ];
+    if let Some(ref args) = target.jvm_args
+        && !args.trim().is_empty()
+    {
+        copied_runtime_notes.push(format!("Copied JVM args: {}", args.trim()));
+    } else {
+        copied_runtime_notes.push("Copied JVM args: None".to_string());
+    }
+    if !target.env.is_empty() {
+        let keys = target
+            .env
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        copied_runtime_notes.push(format!(
+            "Copied env vars ({}): {keys}",
+            target.env.len()
+        ));
     }
 
     if let Err(err) = state
@@ -1063,6 +1173,7 @@ async fn execute_external_shadow_pass(
         reference_cluster,
         &shadow_cluster,
         target,
+        copied_runtime_notes,
         pass,
         idx,
         total_passes,
@@ -1080,6 +1191,7 @@ async fn execute_external_shadow_pass(
     .await;
 
     cleanup_shadow_cluster(state, shadow_id, Some(&temp_profile_name)).await;
+    unregister_shadow_cluster(shadow_id);
     inner_outcome
 }
 
@@ -1134,6 +1246,7 @@ async fn run_external_shadow_pass_inner(
     reference_cluster: &Cluster,
     shadow_cluster: &Cluster,
     target: &DetectedExternalTarget,
+    mut copied_runtime_notes: Vec<String>,
     pass: &BenchmarkPass,
     idx: usize,
     total_passes: usize,
@@ -1283,6 +1396,12 @@ async fn run_external_shadow_pass_inner(
     if let Err(err) = write_options_fullscreen(&shadow_game_dir, true).await {
         tracing::debug!(shadow_id = shadow_cluster.id, error = %err, "could not set fullscreen:true in shadow options.txt");
     }
+    let shadow_gd_patch = shadow_game_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = patch_cwb_fullscreen(&shadow_gd_patch);
+        let _ = patch_spark_background_profiler_false(&shadow_gd_patch);
+    })
+    .await;
 
     let (route_jvm_arg, mut extra_game_args) = launch_args_for_route(&route);
     ensure_fullscreen_game_arg(&mut extra_game_args);
@@ -1368,8 +1487,12 @@ async fn run_external_shadow_pass_inner(
         return ExternalShadowOutcome::Cancelled;
     }
 
+    if wait_gpu_driver_cooldown(cancel_rx).await {
+        return ExternalShadowOutcome::Cancelled;
+    }
+
     let elapsed_secs = pass_start.elapsed().as_secs();
-    let (pass_result, _, _, _) = collect_finished_pass_result(
+    let (mut pass_result, _, _, _) = collect_finished_pass_result(
         &shadow_game_dir,
         shadow_cluster,
         pass,
@@ -1378,6 +1501,8 @@ async fn run_external_shadow_pass_inner(
         cancel_rx,
     )
     .await;
+    copied_runtime_notes.extend(pass_result.notes);
+    pass_result.notes = copied_runtime_notes;
 
     ExternalShadowOutcome::Finished(pass_result)
 }
@@ -1509,6 +1634,10 @@ async fn detect_external_targets(
                 loader_version: inst.loader_version,
                 game_dir: inst.game_dir,
                 java_path: inst.settings.java_path,
+                mem_max: inst.settings.mem_max,
+                jvm_args: inst.settings.jvm_args,
+                env: inst.settings.env,
+                resolution: inst.settings.resolution,
                 mod_count,
             });
         }
@@ -1880,6 +2009,22 @@ async fn collect_cluster_mods(
             .filter(|info| info.content_type == ContentType::Mod)
             .collect();
 
+    let bundle_tracked_rows = if cluster.uses_bundles() {
+        cluster_bundle_dao::list_bundle_tracked(&state.services.db, cluster.id)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let bundle_tracked_hashes: HashSet<String> = bundle_tracked_rows
+        .iter()
+        .map(|row| row.hash.clone())
+        .collect();
+    let bundle_tracked_files: HashSet<String> = bundle_tracked_rows
+        .iter()
+        .map(|row| row.cluster_file_name.to_ascii_lowercase())
+        .collect();
+
     let mut mods = Vec::new();
     let mut linked_restore = Vec::new();
     let mut tracked_file_names = HashSet::new();
@@ -1925,6 +2070,12 @@ async fn collect_cluster_mods(
         };
         let category = classify_mod(&classify_key, None);
         let pinned = is_benchmark_pinned_mod(&classify_key);
+        let is_external = if cluster.uses_bundles() && !bundle_tracked_hashes.is_empty() {
+            !(bundle_tracked_hashes.contains(&info.hash)
+                || bundle_tracked_files.contains(&info.cluster_file_name.to_ascii_lowercase()))
+        } else {
+            category == oneclient_diagnostics::ModCategory::ExternalOnline
+        };
         let (provided_mod_ids, required_dependencies) = match parsed_meta {
             Some(meta) => (meta.provided_mod_ids, meta.required_dependencies),
             None => (Vec::new(), Vec::new()),
@@ -1940,6 +2091,7 @@ async fn collect_cluster_mods(
             enabled: info.enabled,
             category,
             pinned_for_benchmark: pinned,
+            is_external,
             provided_mod_ids,
             required_dependencies,
         });
@@ -2054,7 +2206,12 @@ async fn restore_cluster_state(
     }
 
     let game_dir_cleanup = restore.game_dir.clone();
+    let cwb_backup = restore.original_cwb_config.clone();
+    let spark_backup = restore.original_spark_config.clone();
+    let spark_existed = restore.spark_config_existed;
     if let Err(err) = tokio::task::spawn_blocking(move || {
+        restore_cwb_config(&game_dir_cleanup, cwb_backup.as_deref());
+        restore_spark_config(&game_dir_cleanup, spark_backup.as_deref(), spark_existed);
         cleanup_benchmark_agent(&game_dir_cleanup);
         if let Err(err) = force_remove_injected_world_dir(&game_dir_cleanup) {
             tracing::warn!(cluster_id, error = %err, "failed to clean up injected benchmark world");
@@ -2066,6 +2223,92 @@ async fn restore_cluster_state(
     }
 
     state.services.events.signal(Signal::ClustersChanged);
+}
+
+async fn wait_gpu_driver_cooldown(cancel_rx: &mut watch::Receiver<bool>) -> bool {
+    if *cancel_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel_rx) => true,
+        () = tokio::time::sleep(GPU_DRIVER_COOLDOWN) => false,
+    }
+}
+
+/// Patches `<game_dir>/config/cwb.json` (Cubes Without Borders) to `"fullscreenMode": "FULLSCREEN"`
+/// so mods that manage borderless/windowed fullscreen do not override `options.txt` and trap passes in 854x480.
+fn patch_cwb_fullscreen(game_dir: &Path) -> Option<Vec<u8>> {
+    let cwb_path = game_dir.join("config").join("cwb.json");
+    if !cwb_path.is_file() {
+        return None;
+    }
+    let original = std::fs::read(&cwb_path).ok()?;
+    let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&original) else {
+        return None;
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return None;
+    };
+    obj.insert(
+        "fullscreenMode".to_string(),
+        serde_json::Value::String("FULLSCREEN".to_string()),
+    );
+    if let Ok(updated) = serde_json::to_vec_pretty(&root) {
+        let _ = std::fs::write(&cwb_path, updated);
+    }
+    Some(original)
+}
+
+fn restore_cwb_config(game_dir: &Path, original: Option<&[u8]>) {
+    if let Some(bytes) = original {
+        let cwb_path = game_dir.join("config").join("cwb.json");
+        let _ = std::fs::write(cwb_path, bytes);
+    }
+}
+
+/// Sets `"backgroundProfiler": false` in `<game_dir>/config/spark/config.json` before launch so Spark's
+/// `BackgroundSamplerManager` does not immediately restart `JavaSampler` after `/spark profiler stop`
+/// and trigger `NullPointerException` storms while the integrated server shuts down.
+fn patch_spark_background_profiler_false(game_dir: &Path) -> (Option<Vec<u8>>, bool) {
+    let spark_cfg = game_dir.join("config").join("spark").join("config.json");
+    let existed = spark_cfg.is_file();
+    let original = if existed {
+        std::fs::read(&spark_cfg).ok()
+    } else {
+        None
+    };
+
+    let mut root = original
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert(
+            "backgroundProfiler".to_string(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    if let Some(parent) = spark_cfg.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(encoded) = serde_json::to_vec_pretty(&root) {
+        let _ = std::fs::write(&spark_cfg, encoded);
+    }
+    (original, existed)
+}
+
+fn restore_spark_config(game_dir: &Path, original: Option<&[u8]>, existed: bool) {
+    let spark_cfg = game_dir.join("config").join("spark").join("config.json");
+    if existed {
+        if let Some(bytes) = original {
+            let _ = std::fs::write(&spark_cfg, bytes);
+        }
+    } else {
+        let _ = std::fs::remove_file(&spark_cfg);
+    }
 }
 
 async fn set_unmanaged_jar_enabled(original_enabled_path: &Path, enabled: bool) -> std::io::Result<()> {
@@ -2393,5 +2636,37 @@ mod tests {
         ensure_fullscreen_game_arg(&mut args);
         ensure_fullscreen_game_arg(&mut args);
         assert_eq!(args.iter().filter(|a| *a == "--fullscreen").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn cwb_and_spark_config_patch_and_restore_roundtrip() {
+        let dir = polyio::tempdir().await.unwrap();
+        let game_dir = dir.dir_path();
+        let cwb_path = game_dir.join("config").join("cwb.json");
+        std::fs::create_dir_all(cwb_path.parent().unwrap()).unwrap();
+        let orig_cwb = br#"{"fullscreenMode":"OFF","preferredFullscreenMode":"BORDERLESS"}"#;
+        std::fs::write(&cwb_path, orig_cwb).unwrap();
+
+        let cwb_backup = patch_cwb_fullscreen(game_dir).expect("cwb backup");
+        let patched_cwb = std::fs::read_to_string(&cwb_path).unwrap();
+        assert!(patched_cwb.contains("\"FULLSCREEN\""));
+        restore_cwb_config(game_dir, Some(&cwb_backup));
+        assert_eq!(std::fs::read(&cwb_path).unwrap(), orig_cwb);
+
+        // When config/spark/config.json does not initially exist, restore removes temporary file.
+        let (spark_backup, existed) = patch_spark_background_profiler_false(game_dir);
+        assert!(!existed);
+        let spark_cfg = game_dir.join("config").join("spark").join("config.json");
+        let patched_spark = std::fs::read_to_string(&spark_cfg).unwrap();
+        assert!(patched_spark.contains("\"backgroundProfiler\": false"));
+        restore_spark_config(game_dir, spark_backup.as_deref(), existed);
+        assert!(!spark_cfg.exists());
+
+        // Shadow cluster registry guard tracks temporary cluster IDs safely.
+        assert!(!is_diagnostics_shadow_cluster(99_999));
+        register_shadow_cluster(99_999);
+        assert!(is_diagnostics_shadow_cluster(99_999));
+        unregister_shadow_cluster(99_999);
+        assert!(!is_diagnostics_shadow_cluster(99_999));
     }
 }

@@ -355,6 +355,13 @@ impl DiagnosticPayload {
                 let _ = writeln!(out, "- **API Advisory:** {advisory}");
             }
 
+            if !plan.skipped_pass_notes.is_empty() {
+                let _ = writeln!(out, "\n### Auto-Skipped Passes\n");
+                for note in &plan.skipped_pass_notes {
+                    let _ = writeln!(out, "- {note}");
+                }
+            }
+
             if !plan.passes.is_empty() {
                 let _ = writeln!(
                     out,
@@ -432,6 +439,21 @@ impl DiagnosticPayload {
                     spark,
                     isolated_log
                 );
+            }
+        }
+
+        let passes_with_notes: Vec<&BenchmarkPassResult> = self
+            .benchmark_results
+            .iter()
+            .filter(|res| !res.notes.is_empty())
+            .collect();
+        if !passes_with_notes.is_empty() {
+            let _ = writeln!(out, "\n### Pass Notes & Copied Runtime Config\n");
+            for res in passes_with_notes {
+                let _ = writeln!(out, "- **`{}`:**", res.pass_id);
+                for note in &res.notes {
+                    let _ = writeln!(out, "  - {note}");
+                }
             }
         }
 

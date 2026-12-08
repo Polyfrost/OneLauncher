@@ -84,6 +84,7 @@ impl Component for AppShell {
             let open_log = station.peek().settings.settings.open_game_log_on_launch;
             if let Some(cluster_id) = *running
                 && open_log
+                && !oneclient_core::is_diagnostics_shadow_cluster(cluster_id)
             {
                 spawn(async move {
                     let _ = RouterContext::get().push(Route::ProcessLogs { cluster_id });

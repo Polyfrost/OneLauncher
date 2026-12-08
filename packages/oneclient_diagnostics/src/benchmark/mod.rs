@@ -124,7 +124,7 @@ impl BuiltInPassId {
     pub const fn description(self) -> &'static str {
         match self {
             Self::CurrentProfile => "All currently enabled mods.",
-            Self::ExternalModsDisabled => "Disables external and performance mods; keeps OneClient core + Spark.",
+            Self::ExternalModsDisabled => "Disables external/user-added mods (online + local); keeps OneClient bundled mods & deps (auto-skipped if none).",
             Self::SafeMode => "Core Performance mods, OneClient core, Spark, and required dependencies only.",
             Self::NoExternalOnline => "Disables External/Online mods (Essential, Voice Chat, Discord, Replay, etc.).",
             Self::NoHud => "Disables External/Online + HUD overlay mods.",
@@ -235,6 +235,8 @@ pub struct BenchmarkPlan {
     pub sample_duration_secs: u32,
     pub warmup_secs: u32,
     pub passes: Vec<BenchmarkPass>,
+    #[serde(default)]
+    pub skipped_pass_notes: Vec<String>,
 }
 
 impl BenchmarkPlan {
@@ -280,6 +282,13 @@ impl BenchmarkPlan {
                 pass.enabled_mods.len(),
                 pass.disabled_mods.len()
             );
+        }
+
+        if !self.skipped_pass_notes.is_empty() {
+            let _ = writeln!(out, "\nSkipped Passes:");
+            for note in &self.skipped_pass_notes {
+                let _ = writeln!(out, "  - {note}");
+            }
         }
 
         out
@@ -394,6 +403,22 @@ pub fn build_benchmark_plan(
         BenchmarkMode::Custom => build_custom_passes(&active_mods, &config.custom_passes),
     };
 
+    let mut skipped_pass_notes = Vec::new();
+    let before_len = base_passes.len();
+    base_passes.retain(|pass| {
+        !(pass.kind == BenchmarkPassKind::StandardVanilla && pass.disabled_mods.is_empty())
+    });
+    if base_passes.len() < before_len {
+        skipped_pass_notes.push(
+            "Skipped External mods disabled pass: no external (user-added online or local) mods are currently enabled.".to_string(),
+        );
+    }
+
+    for (idx, pass) in base_passes.iter_mut().enumerate() {
+        pass.index = idx + 1;
+        pass.label = renumber_pass_label(pass.index, &pass.label);
+    }
+
     if api_plan.vulkan_enabled {
         let extra = match config.api_scope {
             ApiComparisonScope::BaselineOnly => base_passes
@@ -409,6 +434,7 @@ pub fn build_benchmark_plan(
 
     for (idx, pass) in base_passes.iter_mut().enumerate() {
         pass.index = idx + 1;
+        pass.label = renumber_pass_label(pass.index, &pass.label);
     }
 
     BenchmarkPlan {
@@ -418,6 +444,7 @@ pub fn build_benchmark_plan(
         sample_duration_secs: config.sample_duration_secs,
         warmup_secs: config.warmup_secs,
         passes: base_passes,
+        skipped_pass_notes,
     }
 }
 
@@ -455,34 +482,24 @@ fn build_builtin_pass(active_mods: &[&ModEntry], pass_id: BuiltInPassId) -> Benc
             }
         }
         BuiltInPassId::ExternalModsDisabled => {
-            // Pass 2: External mods disabled — disable external and performance mods, keeping only
-            // OneClient core, Spark, and their recursive required dependencies.
-            let vanilla_seeds: HashSet<String> = active_mods
+            // Pass 2: External mods disabled — disable user-added online/local external mods only,
+            // keeping all OneClient bundled mods and their recursive required dependencies active.
+            let non_external_seeds: HashSet<String> = active_mods
                 .iter()
-                .filter(|m| {
-                    let key = format!("{} {} {}", m.id, m.name, m.file_name);
-                    is_oneclient_base_or_spark_mod(&key) || m.pinned_for_benchmark
-                })
+                .filter(|m| !m.is_external || m.pinned_for_benchmark)
                 .map(|m| m.id.clone())
                 .collect();
-            let (vanilla_enabled, vanilla_disabled) =
-                partition_mods_with_closure(active_mods, &vanilla_seeds);
+            let (kept_enabled, external_disabled) =
+                partition_mods_with_closure(active_mods, &non_external_seeds);
             BenchmarkPass {
                 index: 2,
                 id: "standard_pass_2_vanilla".to_string(),
                 label: "Pass 2: External mods disabled".to_string(),
                 kind: BenchmarkPassKind::StandardVanilla,
                 graphics_backend: GraphicsBackend::OpenGl,
-                excluded_categories: vec![
-                    ModCategory::CorePerformance,
-                    ModCategory::ExternalOnline,
-                    ModCategory::Hud,
-                    ModCategory::Qol,
-                    ModCategory::Utility,
-                    ModCategory::Uncategorized,
-                ],
-                enabled_mods: vanilla_enabled,
-                disabled_mods: vanilla_disabled,
+                excluded_categories: vec![ModCategory::ExternalOnline],
+                enabled_mods: kept_enabled,
+                disabled_mods: external_disabled,
                 safe_mode_only: false,
             }
         }
@@ -740,9 +757,11 @@ mod tests {
         assert_eq!(pass2.kind, BenchmarkPassKind::StandardVanilla);
         assert!(pass2.enabled_mods.contains(&"spark".to_string()));
         assert!(pass2.enabled_mods.contains(&"fabric-api".to_string()));
-        assert!(pass2.disabled_mods.contains(&"sodium".to_string()));
-        assert!(pass2.disabled_mods.contains(&"polydium".to_string()));
+        assert!(pass2.enabled_mods.contains(&"sodium".to_string()));
+        assert!(pass2.enabled_mods.contains(&"polydium".to_string()));
         assert!(pass2.disabled_mods.contains(&"essential".to_string()));
+        assert!(pass2.disabled_mods.contains(&"voicechat".to_string()));
+        assert!(plan.skipped_pass_notes.is_empty());
 
         let pass3 = &plan.passes[2];
         assert_eq!(pass3.kind, BenchmarkPassKind::StandardSafeMode);
@@ -862,6 +881,7 @@ mod tests {
                 enabled: true,
                 category: ModCategory::CorePerformance,
                 pinned_for_benchmark: false,
+                is_external: false,
                 provided_mod_ids: vec!["polydium".to_string()],
                 required_dependencies: vec!["fabric-language-kotlin".to_string()],
             },
@@ -872,6 +892,7 @@ mod tests {
                 enabled: true,
                 category: ModCategory::Uncategorized,
                 pinned_for_benchmark: true,
+                is_external: false,
                 provided_mod_ids: vec!["oneconfig".to_string()],
                 required_dependencies: vec![
                     "polycompose".to_string(),
@@ -885,6 +906,7 @@ mod tests {
                 enabled: true,
                 category: ModCategory::Uncategorized,
                 pinned_for_benchmark: false,
+                is_external: false,
                 provided_mod_ids: vec!["polycompose".to_string()],
                 required_dependencies: vec!["fabric-language-kotlin".to_string()],
             },
@@ -895,6 +917,7 @@ mod tests {
                 enabled: true,
                 category: ModCategory::Uncategorized,
                 pinned_for_benchmark: false,
+                is_external: false,
                 provided_mod_ids: vec!["fabric-language-kotlin".to_string()],
                 required_dependencies: Vec::new(),
             },
@@ -905,27 +928,30 @@ mod tests {
                 enabled: true,
                 category: ModCategory::Hud,
                 pinned_for_benchmark: false,
+                is_external: false,
                 provided_mod_ids: vec!["jade".to_string()],
                 required_dependencies: Vec::new(),
             },
         ];
 
+        // When zero external mods are enabled, Pass 2 (External mods disabled) is auto-skipped cleanly.
         let plan = build_benchmark_plan(&igpu, &mods, &BenchmarkRunConfig::default());
-        let pass2_vanilla = &plan.passes[1];
-        assert_eq!(pass2_vanilla.kind, BenchmarkPassKind::StandardVanilla);
-        assert!(pass2_vanilla.enabled_mods.contains(&"artifact:oneconfig".to_string()));
-        assert!(pass2_vanilla.enabled_mods.contains(&"artifact:polycompose".to_string()));
-        assert!(pass2_vanilla.enabled_mods.contains(&"artifact:flk".to_string()));
-        assert!(pass2_vanilla.disabled_mods.contains(&"artifact:polydium".to_string()));
-        assert!(pass2_vanilla.disabled_mods.contains(&"artifact:jade".to_string()));
+        assert_eq!(plan.passes.len(), 2);
+        assert_eq!(plan.skipped_pass_notes.len(), 1);
+        assert_eq!(plan.passes[0].kind, BenchmarkPassKind::StandardCurrent);
 
-        let pass3_safe = &plan.passes[2];
-        assert_eq!(pass3_safe.kind, BenchmarkPassKind::StandardSafeMode);
-        assert!(pass3_safe.enabled_mods.contains(&"artifact:polydium".to_string()));
-        assert!(pass3_safe.enabled_mods.contains(&"artifact:oneconfig".to_string()));
-        assert!(pass3_safe.enabled_mods.contains(&"artifact:polycompose".to_string()));
-        assert!(pass3_safe.enabled_mods.contains(&"artifact:flk".to_string()));
-        assert!(pass3_safe.disabled_mods.contains(&"artifact:jade".to_string()));
+        let pass_safe = &plan.passes[1];
+        assert_eq!(pass_safe.index, 2);
+        assert_eq!(
+            pass_safe.label,
+            "Pass 2: Safe Mode (Core Performance + Dependencies)"
+        );
+        assert_eq!(pass_safe.kind, BenchmarkPassKind::StandardSafeMode);
+        assert!(pass_safe.enabled_mods.contains(&"artifact:polydium".to_string()));
+        assert!(pass_safe.enabled_mods.contains(&"artifact:oneconfig".to_string()));
+        assert!(pass_safe.enabled_mods.contains(&"artifact:polycompose".to_string()));
+        assert!(pass_safe.enabled_mods.contains(&"artifact:flk".to_string()));
+        assert!(pass_safe.disabled_mods.contains(&"artifact:jade".to_string()));
     }
 
     #[test]
@@ -939,6 +965,7 @@ mod tests {
                 enabled: true,
                 category: ModCategory::CorePerformance,
                 pinned_for_benchmark: false,
+                is_external: false,
                 provided_mod_ids: vec!["polydium".to_string()],
                 required_dependencies: vec!["fabric-language-kotlin".to_string()],
             },
@@ -949,6 +976,7 @@ mod tests {
                 enabled: true,
                 category: ModCategory::Uncategorized,
                 pinned_for_benchmark: false,
+                is_external: false,
                 provided_mod_ids: vec!["fabric-language-kotlin".to_string()],
                 required_dependencies: Vec::new(),
             },
@@ -959,6 +987,7 @@ mod tests {
                 enabled: true,
                 category: ModCategory::Utility,
                 pinned_for_benchmark: true,
+                is_external: false,
                 provided_mod_ids: vec!["spark".to_string()],
                 required_dependencies: Vec::new(),
             },
@@ -969,6 +998,7 @@ mod tests {
                 enabled: true,
                 category: ModCategory::Hud,
                 pinned_for_benchmark: false,
+                is_external: true,
                 provided_mod_ids: vec!["jade".to_string()],
                 required_dependencies: Vec::new(),
             },

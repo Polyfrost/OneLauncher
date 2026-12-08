@@ -12,6 +12,7 @@ use oneclient_common::version::parse_mc_version;
 use serde::{Deserialize, Serialize};
 
 pub const BENCHMARK_WORLD_FOLDER: &str = "oneclient_perf_benchmark";
+pub const BENCHMARK_WORLD_SEED: i64 = 1_234_567_890;
 pub const BENCHMARK_TEMP_MARKER: &str = ".oneclient_diag_temp";
 pub const LEGACY_AUTOJOIN_CONFIG_FILE: &str = "oneclient_diag_autojoin.json";
 pub const LEGACY_AUTOJOIN_JVM_PROP: &str = "oneclient.diag.autoJoinWorld";
@@ -79,7 +80,7 @@ impl fmt::Display for WorldInjectionSource {
                 write!(f, "Disposable copy of existing save ({})", path.display())
             }
             Self::SynthesizedMinimalFlat => {
-                f.write_str("Generated minimal flat benchmark world (level.dat)")
+                f.write_str("Generated deterministic Overworld benchmark world (seed 1234567890)")
             }
         }
     }
@@ -756,8 +757,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Generates a version-matched gzip-compressed NBT `level.dat` for a flat creative peaceful
-/// benchmark world so Minecraft loads it directly without an upgrade/backup prompt.
+/// Generates a version-matched gzip-compressed NBT `level.dat` for a deterministic
+/// non-superflat creative peaceful Overworld benchmark world (fixed seed `1234567890`)
+/// so every pass renders identical terrain without an upgrade/backup prompt.
 #[must_use]
 pub fn synthesize_versioned_level_dat(spec: &WorldVersionSpec) -> Vec<u8> {
     let mut nbt = Vec::with_capacity(1024);
@@ -773,26 +775,23 @@ pub fn synthesize_versioned_level_dat(spec: &WorldVersionSpec) -> Vec<u8> {
     push_nbt_byte(&mut nbt, "DifficultyLocked", 0);
     push_nbt_byte(&mut nbt, "allowCommands", 1);
     push_nbt_byte(&mut nbt, "hardcore", 0);
-    push_nbt_byte(&mut nbt, "initialized", 1);
+    // initialized=0 lets Minecraft compute the exact deterministic surface spawn for seed 1234567890.
+    push_nbt_byte(&mut nbt, "initialized", 0);
     push_nbt_long(&mut nbt, "Time", 6000);
     push_nbt_long(&mut nbt, "DayTime", 6000);
     push_nbt_long(&mut nbt, "LastPlayed", 1_700_000_000_000);
     push_nbt_int(&mut nbt, "SpawnX", 0);
-    push_nbt_int(&mut nbt, "SpawnY", 4);
+    push_nbt_int(&mut nbt, "SpawnY", 64);
     push_nbt_int(&mut nbt, "SpawnZ", 0);
 
     match spec.data_version {
         None => {
             // Minecraft < 1.9 (e.g., 1.8.9, 1.7.10): legacy Anvil format without DataVersion/Version.
-            push_nbt_string_tag(&mut nbt, "generatorName", "flat");
-            push_nbt_int(&mut nbt, "generatorVersion", 0);
-            push_nbt_string_tag(
-                &mut nbt,
-                "generatorOptions",
-                "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;1;",
-            );
-            push_nbt_long(&mut nbt, "RandomSeed", 1_234_567_890);
-            push_nbt_byte(&mut nbt, "MapFeatures", 0);
+            push_nbt_string_tag(&mut nbt, "generatorName", "default");
+            push_nbt_int(&mut nbt, "generatorVersion", 1);
+            push_nbt_string_tag(&mut nbt, "generatorOptions", "");
+            push_nbt_long(&mut nbt, "RandomSeed", BENCHMARK_WORLD_SEED);
+            push_nbt_byte(&mut nbt, "MapFeatures", 1);
         }
         Some(dv) => {
             push_nbt_int(&mut nbt, "DataVersion", dv);
@@ -806,16 +805,11 @@ pub fn synthesize_versioned_level_dat(spec: &WorldVersionSpec) -> Vec<u8> {
 
             if dv < 2566 {
                 // 1.9 – 1.15.2
-                push_nbt_string_tag(&mut nbt, "generatorName", "flat");
-                push_nbt_int(&mut nbt, "generatorVersion", 0);
-                let flat_opts = if dv >= 1519 {
-                    "minecraft:bedrock,2*minecraft:dirt,minecraft:grass_block;minecraft:plains"
-                } else {
-                    "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;1;"
-                };
-                push_nbt_string_tag(&mut nbt, "generatorOptions", flat_opts);
-                push_nbt_long(&mut nbt, "RandomSeed", 1_234_567_890);
-                push_nbt_byte(&mut nbt, "MapFeatures", 0);
+                push_nbt_string_tag(&mut nbt, "generatorName", "default");
+                push_nbt_int(&mut nbt, "generatorVersion", 1);
+                push_nbt_string_tag(&mut nbt, "generatorOptions", "");
+                push_nbt_long(&mut nbt, "RandomSeed", BENCHMARK_WORLD_SEED);
+                push_nbt_byte(&mut nbt, "MapFeatures", 1);
             } else {
                 push_compound_start(&mut nbt, "DataPacks");
                 push_nbt_string_list(&mut nbt, "Enabled", &["vanilla"]);
@@ -854,39 +848,32 @@ pub fn synthesize_split_world_gen_settings_dat(data_version: i32) -> Vec<u8> {
 fn push_world_gen_settings_fields(nbt: &mut Vec<u8>, data_version: i32) {
     push_nbt_byte(nbt, "bonus_chest", 0);
     if data_version >= 3218 {
-        push_nbt_byte(nbt, "generate_structures", 0);
+        push_nbt_byte(nbt, "generate_structures", 1);
     } else {
-        push_nbt_byte(nbt, "generate_features", 0);
+        push_nbt_byte(nbt, "generate_features", 1);
     }
-    push_nbt_long(nbt, "seed", 1_234_567_890);
+    push_nbt_long(nbt, "seed", BENCHMARK_WORLD_SEED);
 
     push_compound_start(nbt, "dimensions");
     push_compound_start(nbt, "minecraft:overworld");
     push_nbt_string_tag(nbt, "type", "minecraft:overworld");
     push_compound_start(nbt, "generator");
-    push_nbt_string_tag(nbt, "type", "minecraft:flat");
-    push_compound_start(nbt, "settings");
-    push_nbt_string_tag(nbt, "biome", "minecraft:plains");
-    push_nbt_byte(nbt, "features", 0);
-    push_nbt_byte(nbt, "lakes", 0);
-    push_nbt_string_list(nbt, "structure_overrides", &[]);
-
-    // Flat layers: 1 bedrock, 2 dirt, 1 grass_block
-    nbt.push(0x09); // TAG_List
-    push_nbt_string_bytes(nbt, "layers");
-    nbt.push(0x0a); // element type = TAG_Compound
-    nbt.extend_from_slice(&3i32.to_be_bytes());
-    for (block, height) in [
-        ("minecraft:bedrock", 1),
-        ("minecraft:dirt", 2),
-        ("minecraft:grass_block", 1),
-    ] {
-        push_nbt_string_tag(nbt, "block", block);
-        push_nbt_int(nbt, "height", height);
+    push_nbt_string_tag(nbt, "type", "minecraft:noise");
+    push_nbt_string_tag(nbt, "settings", "minecraft:overworld");
+    if data_version < 2860 {
+        push_nbt_long(nbt, "seed", BENCHMARK_WORLD_SEED);
+        push_compound_start(nbt, "biome_source");
+        push_nbt_string_tag(nbt, "type", "minecraft:vanilla_layered");
+        push_nbt_byte(nbt, "large_biomes", 0);
+        push_nbt_byte(nbt, "legacy_biome_init_layer", 0);
+        push_nbt_long(nbt, "seed", BENCHMARK_WORLD_SEED);
+        push_compound_end(nbt);
+    } else {
+        push_compound_start(nbt, "biome_source");
+        push_nbt_string_tag(nbt, "type", "minecraft:multi_noise");
+        push_nbt_string_tag(nbt, "preset", "minecraft:overworld");
         push_compound_end(nbt);
     }
-
-    push_compound_end(nbt); // End settings
     push_compound_end(nbt); // End generator
     push_compound_end(nbt); // End minecraft:overworld
     push_compound_end(nbt); // End dimensions
@@ -1151,6 +1138,23 @@ mod tests {
             .join("world_gen_settings.dat");
         assert!(split_wg.is_file(), "26.3 must emit data/minecraft/world_gen_settings.dat");
         assert_eq!(read_level_dat_data_version(&split_wg), Some(5023));
+
+        // Verify non-superflat deterministic Overworld NBT payload (stored uncompressed inside gzip)
+        let split_bytes = fs::read(&split_wg).unwrap();
+        assert!(split_bytes.windows(b"minecraft:noise".len()).any(|w| w == b"minecraft:noise"));
+        assert!(split_bytes.windows(b"minecraft:overworld".len()).any(|w| w == b"minecraft:overworld"));
+        assert!(split_bytes.windows(b"minecraft:multi_noise".len()).any(|w| w == b"minecraft:multi_noise"));
+        assert!(split_bytes.windows(8).any(|w| w == BENCHMARK_WORLD_SEED.to_be_bytes()));
+        assert!(!split_bytes.windows(b"minecraft:flat".len()).any(|w| w == b"minecraft:flat"));
+
+        let legacy_bytes = fs::read(inject_benchmark_world(&game_dir, None, "1.8.9").unwrap().world_dir.join("level.dat")).unwrap();
+        assert!(legacy_bytes.windows(b"default".len()).any(|w| w == b"default"));
+        assert!(legacy_bytes.windows(8).any(|w| w == BENCHMARK_WORLD_SEED.to_be_bytes()));
+
+        let level_120_bytes = fs::read(inject_benchmark_world(&game_dir, None, "1.20.1").unwrap().world_dir.join("level.dat")).unwrap();
+        assert!(level_120_bytes.windows(b"minecraft:noise".len()).any(|w| w == b"minecraft:noise"));
+        assert!(level_120_bytes.windows(8).any(|w| w == BENCHMARK_WORLD_SEED.to_be_bytes()));
+
         cleanup_injected_world(&injected_263).unwrap();
     }
 

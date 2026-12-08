@@ -171,7 +171,11 @@ pub fn evaluate_config_findings(
         });
     }
 
-    if perf.shaders_enabled == Some(true) {
+    let shader_pack_active = perf
+        .shader_pack
+        .as_deref()
+        .map_or(true, |p| !mod_configs::is_disabled_shader_pack(p));
+    if perf.shaders_enabled == Some(true) && shader_pack_active {
         findings.push(ConfigFinding {
             code: "SHADERS_ACTIVE".to_string(),
             severity: WarningSeverity::Warning,
@@ -380,5 +384,16 @@ mod tests {
             .expect("lunar PvP121");
         assert_eq!(pvp.video.render_distance, Some(8));
         assert_eq!(pvp.video.max_fps, Some(260));
+    }
+
+    #[test]
+    fn iris_off_shaderpack_does_not_emit_false_shaders_active_warning() {
+        let mut perf = PerformanceModOptions::default();
+        mod_configs::parse_iris_properties("enableShaders=true\nshaderPack=(off)\n", &mut perf);
+        assert_eq!(perf.shaders_enabled, Some(false));
+        assert_eq!(perf.shader_pack, None);
+
+        let findings = evaluate_config_findings(&VideoOptions::default(), &perf);
+        assert!(!findings.iter().any(|f| f.code == "SHADERS_ACTIVE"));
     }
 }

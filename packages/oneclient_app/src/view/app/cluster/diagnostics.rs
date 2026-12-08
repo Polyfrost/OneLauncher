@@ -893,6 +893,16 @@ fn render_running_view(
     for entry in &p.pass_statuses {
         passes_col = passes_col.child(pass_row(entry));
     }
+    if let Some(plan) = &p.plan {
+        for skipped in &plan.skipped_pass_notes {
+            passes_col = passes_col.child(
+                label()
+                    .text(skipped.clone())
+                    .font_size(text_size(11.))
+                    .color(colors::fg_secondary()),
+            );
+        }
+    }
 
     let body = rect()
         .vertical()
@@ -1015,6 +1025,16 @@ fn render_completed_view(
     let mut passes_col = rect().vertical().width(Size::fill()).spacing(8.);
     for entry in &p.pass_statuses {
         passes_col = passes_col.child(pass_row(entry));
+    }
+    if let Some(plan) = &p.plan {
+        for skipped in &plan.skipped_pass_notes {
+            passes_col = passes_col.child(
+                label()
+                    .text(skipped.clone())
+                    .font_size(text_size(11.))
+                    .color(colors::fg_secondary()),
+            );
+        }
     }
 
     let body = rect()

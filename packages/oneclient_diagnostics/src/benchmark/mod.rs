@@ -49,22 +49,101 @@ pub use world_routing::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BenchmarkMode {
-    /// Three-pass baseline: Pass 1 = Current profile, Pass 2 = Vanilla (no external mods),
+    /// Three-pass baseline: Pass 1 = Current profile, Pass 2 = External mods disabled,
     /// Pass 3 = Safe Mode (Core Performance + required dependencies only).
     #[default]
     Standard,
     /// Five-pass cumulative category search:
     /// Current -> No External/Online -> No HUD -> No QOL -> No Utility.
     AdvancedDiagnostics,
+    /// Custom selection of built-in passes (and extensible for custom mod-set passes).
+    Custom,
 }
 
 impl fmt::Display for BenchmarkMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Standard => "Standard (Three-Pass: Current -> External mods disabled -> Safe Mode)",
+            Self::Standard => {
+                "Standard (Three-Pass: Current -> External mods disabled -> Safe Mode)"
+            }
             Self::AdvancedDiagnostics => "Advanced Diagnostics (5-Pass Category Search)",
+            Self::Custom => "Custom (Selected Passes)",
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltInPassId {
+    CurrentProfile,
+    ExternalModsDisabled,
+    SafeMode,
+    NoExternalOnline,
+    NoHud,
+    NoQol,
+    NoUtility,
+}
+
+impl BuiltInPassId {
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::CurrentProfile,
+            Self::ExternalModsDisabled,
+            Self::SafeMode,
+            Self::NoExternalOnline,
+            Self::NoHud,
+            Self::NoQol,
+            Self::NoUtility,
+        ]
+    }
+
+    #[must_use]
+    pub const fn default_custom_selection() -> &'static [Self] {
+        &[
+            Self::CurrentProfile,
+            Self::ExternalModsDisabled,
+            Self::SafeMode,
+        ]
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CurrentProfile => "Current Profile",
+            Self::ExternalModsDisabled => "External mods disabled",
+            Self::SafeMode => "Safe Mode (Core Performance + deps)",
+            Self::NoExternalOnline => "No External/Online Mods",
+            Self::NoHud => "No HUD Mods",
+            Self::NoQol => "No QOL Mods",
+            Self::NoUtility => "No Utility Mods",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::CurrentProfile => "All currently enabled mods.",
+            Self::ExternalModsDisabled => "Disables external and performance mods; keeps OneClient core + Spark.",
+            Self::SafeMode => "Core Performance mods, OneClient core, Spark, and required dependencies only.",
+            Self::NoExternalOnline => "Disables External/Online mods (Essential, Voice Chat, Discord, Replay, etc.).",
+            Self::NoHud => "Disables External/Online + HUD overlay mods.",
+            Self::NoQol => "Disables External/Online + HUD + QOL/shader mods.",
+            Self::NoUtility => "Disables External/Online + HUD + QOL + Utility mods (keeps pinned core).",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CustomPassSpec {
+    BuiltIn { pass: BuiltInPassId },
+    /// Reserved for future user-created custom mod-set passes.
+    CustomModSelection {
+        id: String,
+        label: String,
+        enabled_mod_ids: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -79,6 +158,7 @@ pub enum BenchmarkPassKind {
     AdvancedNoQol,
     AdvancedNoUtility,
     ApiComparison { base_pass_id: String },
+    CustomModSet { name: String },
     ExternalClientComparison {
         launcher: String,
         instance_name: String,
@@ -93,6 +173,8 @@ pub struct BenchmarkRunConfig {
     pub mc_version: Option<String>,
     pub sample_duration_secs: u32,
     pub warmup_secs: u32,
+    #[serde(default)]
+    pub custom_passes: Vec<CustomPassSpec>,
 }
 
 impl Default for BenchmarkRunConfig {
@@ -104,6 +186,7 @@ impl Default for BenchmarkRunConfig {
             mc_version: None,
             sample_duration_secs: 30,
             warmup_secs: 3,
+            custom_passes: Vec::new(),
         }
     }
 }
@@ -308,6 +391,7 @@ pub fn build_benchmark_plan(
     let mut base_passes = match config.mode {
         BenchmarkMode::Standard => build_standard_passes(&active_mods),
         BenchmarkMode::AdvancedDiagnostics => build_advanced_passes(&active_mods),
+        BenchmarkMode::Custom => build_custom_passes(&active_mods, &config.custom_passes),
     };
 
     if api_plan.vulkan_enabled {
@@ -337,163 +421,150 @@ pub fn build_benchmark_plan(
     }
 }
 
-fn build_standard_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
-    let all_ids: Vec<String> = active_mods.iter().map(|m| m.id.clone()).collect();
-
-    // Pass 2: External mods disabled — disable external and performance mods, keeping only
-    // OneClient core, Spark, and their recursive required dependencies.
-    let vanilla_seeds: HashSet<String> = active_mods
-        .iter()
-        .filter(|m| {
-            let key = format!("{} {} {}", m.id, m.name, m.file_name);
-            is_oneclient_base_or_spark_mod(&key) || m.pinned_for_benchmark
-        })
-        .map(|m| m.id.clone())
-        .collect();
-    let vanilla_kept = resolve_required_dependency_closure(active_mods, &vanilla_seeds);
-
-    let mut vanilla_enabled = Vec::new();
-    let mut vanilla_disabled = Vec::new();
+fn partition_mods_with_closure(
+    active_mods: &[&ModEntry],
+    seeds: &HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    let kept = resolve_required_dependency_closure(active_mods, seeds);
+    let mut enabled_mods = Vec::new();
+    let mut disabled_mods = Vec::new();
     for m in active_mods {
-        if vanilla_kept.contains(&m.id) {
-            vanilla_enabled.push(m.id.clone());
+        if kept.contains(&m.id) {
+            enabled_mods.push(m.id.clone());
         } else {
-            vanilla_disabled.push(m.id.clone());
+            disabled_mods.push(m.id.clone());
         }
     }
-
-    let safe_seeds: HashSet<String> = active_mods
-        .iter()
-        .filter(|m| m.category == ModCategory::CorePerformance || m.pinned_for_benchmark)
-        .map(|m| m.id.clone())
-        .collect();
-    let safe_kept = resolve_required_dependency_closure(active_mods, &safe_seeds);
-
-    let mut safe_enabled = Vec::new();
-    let mut safe_disabled = Vec::new();
-    for m in active_mods {
-        if safe_kept.contains(&m.id) {
-            safe_enabled.push(m.id.clone());
-        } else {
-            safe_disabled.push(m.id.clone());
-        }
-    }
-
-    vec![
-        BenchmarkPass {
-            index: 1,
-            id: "standard_pass_1_current".to_string(),
-            label: "Pass 1: Current Profile".to_string(),
-            kind: BenchmarkPassKind::StandardCurrent,
-            graphics_backend: GraphicsBackend::OpenGl,
-            excluded_categories: Vec::new(),
-            enabled_mods: all_ids,
-            disabled_mods: Vec::new(),
-            safe_mode_only: false,
-        },
-        BenchmarkPass {
-            index: 2,
-            id: "standard_pass_2_vanilla".to_string(),
-            label: "Pass 2: External mods disabled".to_string(),
-            kind: BenchmarkPassKind::StandardVanilla,
-            graphics_backend: GraphicsBackend::OpenGl,
-            excluded_categories: vec![
-                ModCategory::CorePerformance,
-                ModCategory::ExternalOnline,
-                ModCategory::Hud,
-                ModCategory::Qol,
-                ModCategory::Utility,
-                ModCategory::Uncategorized,
-            ],
-            enabled_mods: vanilla_enabled,
-            disabled_mods: vanilla_disabled,
-            safe_mode_only: false,
-        },
-        BenchmarkPass {
-            index: 3,
-            id: "standard_pass_3_safe_mode".to_string(),
-            label: "Pass 3: Safe Mode (Core Performance + Dependencies)".to_string(),
-            kind: BenchmarkPassKind::StandardSafeMode,
-            graphics_backend: GraphicsBackend::OpenGl,
-            excluded_categories: vec![
-                ModCategory::ExternalOnline,
-                ModCategory::Hud,
-                ModCategory::Qol,
-                ModCategory::Utility,
-                ModCategory::Uncategorized,
-            ],
-            enabled_mods: safe_enabled,
-            disabled_mods: safe_disabled,
-            safe_mode_only: true,
-        },
-    ]
+    (enabled_mods, disabled_mods)
 }
 
-fn build_advanced_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
-    let stages: [(&str, &str, BenchmarkPassKind, &[ModCategory]); 5] = [
-        (
-            "adv_pass_1_current",
-            "Pass 1: Current Profile",
-            BenchmarkPassKind::AdvancedCurrent,
-            &[],
-        ),
-        (
-            "adv_pass_2_no_external_online",
-            "Pass 2: No External/Online",
-            BenchmarkPassKind::AdvancedNoExternalOnline,
-            &[ModCategory::ExternalOnline],
-        ),
-        (
-            "adv_pass_3_no_hud",
-            "Pass 3: No HUD",
-            BenchmarkPassKind::AdvancedNoHud,
-            &[ModCategory::ExternalOnline, ModCategory::Hud],
-        ),
-        (
-            "adv_pass_4_no_qol",
-            "Pass 4: No QOL",
-            BenchmarkPassKind::AdvancedNoQol,
-            &[
-                ModCategory::ExternalOnline,
-                ModCategory::Hud,
-                ModCategory::Qol,
-            ],
-        ),
-        (
-            "adv_pass_5_no_utility",
-            "Pass 5: No Utility",
-            BenchmarkPassKind::AdvancedNoUtility,
-            &[
-                ModCategory::ExternalOnline,
-                ModCategory::Hud,
-                ModCategory::Qol,
-                ModCategory::Utility,
-            ],
-        ),
-    ];
-
-    stages
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (id, label, kind, excluded))| {
+fn build_builtin_pass(active_mods: &[&ModEntry], pass_id: BuiltInPassId) -> BenchmarkPass {
+    match pass_id {
+        BuiltInPassId::CurrentProfile => {
+            let all_ids: Vec<String> = active_mods.iter().map(|m| m.id.clone()).collect();
+            BenchmarkPass {
+                index: 1,
+                id: "standard_pass_1_current".to_string(),
+                label: "Pass 1: Current Profile".to_string(),
+                kind: BenchmarkPassKind::StandardCurrent,
+                graphics_backend: GraphicsBackend::OpenGl,
+                excluded_categories: Vec::new(),
+                enabled_mods: all_ids,
+                disabled_mods: Vec::new(),
+                safe_mode_only: false,
+            }
+        }
+        BuiltInPassId::ExternalModsDisabled => {
+            // Pass 2: External mods disabled — disable external and performance mods, keeping only
+            // OneClient core, Spark, and their recursive required dependencies.
+            let vanilla_seeds: HashSet<String> = active_mods
+                .iter()
+                .filter(|m| {
+                    let key = format!("{} {} {}", m.id, m.name, m.file_name);
+                    is_oneclient_base_or_spark_mod(&key) || m.pinned_for_benchmark
+                })
+                .map(|m| m.id.clone())
+                .collect();
+            let (vanilla_enabled, vanilla_disabled) =
+                partition_mods_with_closure(active_mods, &vanilla_seeds);
+            BenchmarkPass {
+                index: 2,
+                id: "standard_pass_2_vanilla".to_string(),
+                label: "Pass 2: External mods disabled".to_string(),
+                kind: BenchmarkPassKind::StandardVanilla,
+                graphics_backend: GraphicsBackend::OpenGl,
+                excluded_categories: vec![
+                    ModCategory::CorePerformance,
+                    ModCategory::ExternalOnline,
+                    ModCategory::Hud,
+                    ModCategory::Qol,
+                    ModCategory::Utility,
+                    ModCategory::Uncategorized,
+                ],
+                enabled_mods: vanilla_enabled,
+                disabled_mods: vanilla_disabled,
+                safe_mode_only: false,
+            }
+        }
+        BuiltInPassId::SafeMode => {
+            let safe_seeds: HashSet<String> = active_mods
+                .iter()
+                .filter(|m| m.category == ModCategory::CorePerformance || m.pinned_for_benchmark)
+                .map(|m| m.id.clone())
+                .collect();
+            let (safe_enabled, safe_disabled) =
+                partition_mods_with_closure(active_mods, &safe_seeds);
+            BenchmarkPass {
+                index: 3,
+                id: "standard_pass_3_safe_mode".to_string(),
+                label: "Pass 3: Safe Mode (Core Performance + Dependencies)".to_string(),
+                kind: BenchmarkPassKind::StandardSafeMode,
+                graphics_backend: GraphicsBackend::OpenGl,
+                excluded_categories: vec![
+                    ModCategory::ExternalOnline,
+                    ModCategory::Hud,
+                    ModCategory::Qol,
+                    ModCategory::Utility,
+                    ModCategory::Uncategorized,
+                ],
+                enabled_mods: safe_enabled,
+                disabled_mods: safe_disabled,
+                safe_mode_only: true,
+            }
+        }
+        BuiltInPassId::NoExternalOnline
+        | BuiltInPassId::NoHud
+        | BuiltInPassId::NoQol
+        | BuiltInPassId::NoUtility => {
+            let (id, label, kind, excluded): (
+                &str,
+                &str,
+                BenchmarkPassKind,
+                &[ModCategory],
+            ) = match pass_id {
+                BuiltInPassId::NoExternalOnline => (
+                    "adv_pass_2_no_external_online",
+                    "Pass 2: No External/Online",
+                    BenchmarkPassKind::AdvancedNoExternalOnline,
+                    &[ModCategory::ExternalOnline],
+                ),
+                BuiltInPassId::NoHud => (
+                    "adv_pass_3_no_hud",
+                    "Pass 3: No HUD",
+                    BenchmarkPassKind::AdvancedNoHud,
+                    &[ModCategory::ExternalOnline, ModCategory::Hud],
+                ),
+                BuiltInPassId::NoQol => (
+                    "adv_pass_4_no_qol",
+                    "Pass 4: No QOL",
+                    BenchmarkPassKind::AdvancedNoQol,
+                    &[
+                        ModCategory::ExternalOnline,
+                        ModCategory::Hud,
+                        ModCategory::Qol,
+                    ],
+                ),
+                BuiltInPassId::NoUtility => (
+                    "adv_pass_5_no_utility",
+                    "Pass 5: No Utility",
+                    BenchmarkPassKind::AdvancedNoUtility,
+                    &[
+                        ModCategory::ExternalOnline,
+                        ModCategory::Hud,
+                        ModCategory::Qol,
+                        ModCategory::Utility,
+                    ],
+                ),
+                _ => unreachable!(),
+            };
             let seeds: HashSet<String> = active_mods
                 .iter()
                 .filter(|m| m.pinned_for_benchmark || !excluded.contains(&m.category))
                 .map(|m| m.id.clone())
                 .collect();
-            let kept = resolve_required_dependency_closure(active_mods, &seeds);
-
-            let mut enabled_mods = Vec::new();
-            let mut disabled_mods = Vec::new();
-            for m in active_mods {
-                if kept.contains(&m.id) {
-                    enabled_mods.push(m.id.clone());
-                } else {
-                    disabled_mods.push(m.id.clone());
-                }
-            }
+            let (enabled_mods, disabled_mods) = partition_mods_with_closure(active_mods, &seeds);
             BenchmarkPass {
-                index: idx + 1,
+                index: 0,
                 id: id.to_string(),
                 label: label.to_string(),
                 kind,
@@ -503,8 +574,85 @@ fn build_advanced_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
                 disabled_mods,
                 safe_mode_only: false,
             }
-        })
-        .collect()
+        }
+    }
+}
+
+fn build_standard_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
+    vec![
+        build_builtin_pass(active_mods, BuiltInPassId::CurrentProfile),
+        build_builtin_pass(active_mods, BuiltInPassId::ExternalModsDisabled),
+        build_builtin_pass(active_mods, BuiltInPassId::SafeMode),
+    ]
+}
+
+fn build_advanced_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
+    let mut current = build_builtin_pass(active_mods, BuiltInPassId::CurrentProfile);
+    current.id = "adv_pass_1_current".to_string();
+    current.kind = BenchmarkPassKind::AdvancedCurrent;
+    vec![
+        current,
+        build_builtin_pass(active_mods, BuiltInPassId::NoExternalOnline),
+        build_builtin_pass(active_mods, BuiltInPassId::NoHud),
+        build_builtin_pass(active_mods, BuiltInPassId::NoQol),
+        build_builtin_pass(active_mods, BuiltInPassId::NoUtility),
+    ]
+}
+
+fn build_custom_passes(active_mods: &[&ModEntry], specs: &[CustomPassSpec]) -> Vec<BenchmarkPass> {
+    let mut passes = Vec::with_capacity(specs.len());
+    let mut seen_ids = HashSet::new();
+
+    for spec in specs {
+        let mut pass = match spec {
+            CustomPassSpec::BuiltIn { pass } => build_builtin_pass(active_mods, *pass),
+            CustomPassSpec::CustomModSelection {
+                id,
+                label,
+                enabled_mod_ids,
+            } => {
+                let wanted: HashSet<&str> = enabled_mod_ids.iter().map(String::as_str).collect();
+                let seeds: HashSet<String> = active_mods
+                    .iter()
+                    .filter(|m| m.pinned_for_benchmark || wanted.contains(m.id.as_str()))
+                    .map(|m| m.id.clone())
+                    .collect();
+                let (enabled_mods, disabled_mods) =
+                    partition_mods_with_closure(active_mods, &seeds);
+                BenchmarkPass {
+                    index: 0,
+                    id: id.clone(),
+                    label: label.clone(),
+                    kind: BenchmarkPassKind::CustomModSet {
+                        name: label.clone(),
+                    },
+                    graphics_backend: GraphicsBackend::OpenGl,
+                    excluded_categories: Vec::new(),
+                    enabled_mods,
+                    disabled_mods,
+                    safe_mode_only: false,
+                }
+            }
+        };
+
+        if !seen_ids.insert(pass.id.clone()) {
+            continue;
+        }
+        pass.index = passes.len() + 1;
+        pass.label = renumber_pass_label(pass.index, &pass.label);
+        passes.push(pass);
+    }
+
+    passes
+}
+
+fn renumber_pass_label(index: usize, raw_label: &str) -> String {
+    if let Some(rest) = raw_label.strip_prefix("Pass ")
+        && let Some((_, tail)) = rest.split_once(": ")
+    {
+        return format!("Pass {index}: {tail}");
+    }
+    format!("Pass {index}: {raw_label}")
 }
 
 fn make_vulkan_mirror(base: &BenchmarkPass) -> BenchmarkPass {
@@ -778,5 +926,94 @@ mod tests {
         assert!(pass3_safe.enabled_mods.contains(&"artifact:polycompose".to_string()));
         assert!(pass3_safe.enabled_mods.contains(&"artifact:flk".to_string()));
         assert!(pass3_safe.disabled_mods.contains(&"artifact:jade".to_string()));
+    }
+
+    #[test]
+    fn custom_mode_builds_selected_builtin_passes_and_supports_future_custom_mod_selection() {
+        let discrete = hardware(GpuTopology::DiscreteOnly);
+        let mods = vec![
+            ModEntry {
+                id: "artifact:polydium".to_string(),
+                name: "Polydium".to_string(),
+                file_name: "polydium.jar".to_string(),
+                enabled: true,
+                category: ModCategory::CorePerformance,
+                pinned_for_benchmark: false,
+                provided_mod_ids: vec!["polydium".to_string()],
+                required_dependencies: vec!["fabric-language-kotlin".to_string()],
+            },
+            ModEntry {
+                id: "artifact:flk".to_string(),
+                name: "Fabric Language Kotlin".to_string(),
+                file_name: "fabric-language-kotlin.jar".to_string(),
+                enabled: true,
+                category: ModCategory::Uncategorized,
+                pinned_for_benchmark: false,
+                provided_mod_ids: vec!["fabric-language-kotlin".to_string()],
+                required_dependencies: Vec::new(),
+            },
+            ModEntry {
+                id: "artifact:spark".to_string(),
+                name: "spark".to_string(),
+                file_name: "spark.jar".to_string(),
+                enabled: true,
+                category: ModCategory::Utility,
+                pinned_for_benchmark: true,
+                provided_mod_ids: vec!["spark".to_string()],
+                required_dependencies: Vec::new(),
+            },
+            ModEntry {
+                id: "artifact:jade".to_string(),
+                name: "Jade".to_string(),
+                file_name: "Jade.jar".to_string(),
+                enabled: true,
+                category: ModCategory::Hud,
+                pinned_for_benchmark: false,
+                provided_mod_ids: vec!["jade".to_string()],
+                required_dependencies: Vec::new(),
+            },
+        ];
+
+        let plan = build_benchmark_plan(
+            &discrete,
+            &mods,
+            &BenchmarkRunConfig {
+                mode: BenchmarkMode::Custom,
+                api_toggle: GraphicsApiTestToggle::ForceOpenGlOnly,
+                custom_passes: vec![
+                    CustomPassSpec::BuiltIn {
+                        pass: BuiltInPassId::ExternalModsDisabled,
+                    },
+                    CustomPassSpec::BuiltIn {
+                        pass: BuiltInPassId::NoHud,
+                    },
+                    CustomPassSpec::CustomModSelection {
+                        id: "custom_my_pack".to_string(),
+                        label: "Only Polydium".to_string(),
+                        enabled_mod_ids: vec!["artifact:polydium".to_string()],
+                    },
+                ],
+                ..BenchmarkRunConfig::default()
+            },
+        );
+
+        assert_eq!(plan.passes.len(), 3);
+        assert_eq!(plan.passes[0].index, 1);
+        assert_eq!(plan.passes[0].label, "Pass 1: External mods disabled");
+        assert_eq!(plan.passes[1].index, 2);
+        assert_eq!(plan.passes[1].label, "Pass 2: No HUD");
+        assert_eq!(plan.passes[2].index, 3);
+        assert_eq!(plan.passes[2].label, "Pass 3: Only Polydium");
+        assert_eq!(
+            plan.passes[2].kind,
+            BenchmarkPassKind::CustomModSet {
+                name: "Only Polydium".to_string()
+            }
+        );
+        // CustomModSelection preserves pinned Spark and recursive Polydium deps (`flk`)
+        assert!(plan.passes[2].enabled_mods.contains(&"artifact:polydium".to_string()));
+        assert!(plan.passes[2].enabled_mods.contains(&"artifact:flk".to_string()));
+        assert!(plan.passes[2].enabled_mods.contains(&"artifact:spark".to_string()));
+        assert!(plan.passes[2].disabled_mods.contains(&"artifact:jade".to_string()));
     }
 }

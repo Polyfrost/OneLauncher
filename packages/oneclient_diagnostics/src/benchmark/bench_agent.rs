@@ -306,10 +306,28 @@ mod tests {
         assert!(entries.contains(&"META-INF/MANIFEST.MF".to_string()));
         assert!(entries.contains(&"fabric.mod.json".to_string()));
         assert!(entries.contains(&"oneclient_diag.mixins.json".to_string()));
+        assert!(entries.contains(&"oneclient/diag/BenchAgentPremain.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/BenchModInit.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/BenchRuntime.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/mixin/BackupConfirmScreenMixin.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/mixin/MinecraftBenchMixin.class".to_string()));
+
+        let manifest: String = futures_lite::future::block_on(async {
+            let mut reader = ZipFileReader::new(futures_lite::io::Cursor::new(BENCHMARK_AGENT_JAR_BYTES))
+                .await
+                .unwrap();
+            let idx = reader
+                .file()
+                .entries()
+                .iter()
+                .position(|e| e.filename().as_bytes() == b"META-INF/MANIFEST.MF")
+                .unwrap();
+            let mut er = reader.reader_with_entry(idx).await.unwrap();
+            let mut out = Vec::new();
+            er.read_to_end_checked(&mut out).await.unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        assert!(manifest.contains("Premain-Class: oneclient.diag.BenchAgentPremain"));
     }
 
     #[test]

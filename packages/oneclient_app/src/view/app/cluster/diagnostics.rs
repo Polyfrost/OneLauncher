@@ -8,7 +8,8 @@ use oneclient_core::{
     PassExecutionState, PassProgressEntry, preflight_cluster_diagnostics, run_cluster_diagnostics,
 };
 use oneclient_diagnostics::{
-    ApiComparisonScope, BenchmarkMode, GraphicsApiTestToggle, PayloadFormat, RamAllocationStatus,
+    ApiComparisonScope, BenchmarkMode, BuiltInPassId, CustomPassSpec, GraphicsApiTestToggle,
+    PayloadFormat, RamAllocationStatus,
 };
 use tokio::sync::watch;
 
@@ -107,6 +108,14 @@ impl Component for DiagnosticsModal {
 
         let mut preflight = use_state(|| None::<Result<DiagnosticsPreflight, String>>);
         let mode = use_state(|| BenchmarkMode::Standard);
+        // Selectable built-in passes when BenchmarkMode::Custom is active
+        let custom_current = use_state(|| true);
+        let custom_external_disabled = use_state(|| true);
+        let custom_safe_mode = use_state(|| true);
+        let custom_no_external = use_state(|| false);
+        let custom_no_hud = use_state(|| false);
+        let custom_no_qol = use_state(|| false);
+        let custom_no_utility = use_state(|| false);
         // Graphics API testing: false = Off (keep default), true = On (test OpenGL + Vulkan)
         let graphics_api_testing = use_state(|| false);
         // Opt-in privacy & cross-client toggles — all unchecked by default
@@ -229,6 +238,28 @@ impl Component for DiagnosticsModal {
             crate::platform::maximize_and_focus_window();
 
             let selected_mode = *mode.read();
+            let custom_passes: Vec<CustomPassSpec> = if selected_mode == BenchmarkMode::Custom {
+                [
+                    (BuiltInPassId::CurrentProfile, *custom_current.read()),
+                    (
+                        BuiltInPassId::ExternalModsDisabled,
+                        *custom_external_disabled.read(),
+                    ),
+                    (BuiltInPassId::SafeMode, *custom_safe_mode.read()),
+                    (
+                        BuiltInPassId::NoExternalOnline,
+                        *custom_no_external.read(),
+                    ),
+                    (BuiltInPassId::NoHud, *custom_no_hud.read()),
+                    (BuiltInPassId::NoQol, *custom_no_qol.read()),
+                    (BuiltInPassId::NoUtility, *custom_no_utility.read()),
+                ]
+                .into_iter()
+                .filter_map(|(pass, checked)| checked.then_some(CustomPassSpec::BuiltIn { pass }))
+                .collect()
+            } else {
+                Vec::new()
+            };
             let selected_api = if *graphics_api_testing.read() {
                 GraphicsApiTestToggle::ForceEnableVulkanComparison
             } else {
@@ -337,6 +368,7 @@ impl Component for DiagnosticsModal {
 
                 let options = DiagnosticsRunOptions {
                     mode: selected_mode,
+                    custom_passes,
                     api_toggle: selected_api,
                     api_scope: ApiComparisonScope::BaselineOnly,
                     payload_format: PayloadFormat::Markdown,
@@ -381,6 +413,15 @@ impl Component for DiagnosticsModal {
             None => render_idle_view(
                 preflight.read().as_ref(),
                 mode,
+                [
+                    custom_current,
+                    custom_external_disabled,
+                    custom_safe_mode,
+                    custom_no_external,
+                    custom_no_hud,
+                    custom_no_qol,
+                    custom_no_utility,
+                ],
                 graphics_api_testing,
                 audit_processes,
                 include_external_configs,
@@ -549,6 +590,7 @@ impl Component for DiagnosticsModal {
 fn render_idle_view(
     preflight: Option<&Result<DiagnosticsPreflight, String>>,
     mode: State<BenchmarkMode>,
+    custom_pass_states: [State<bool>; 7],
     graphics_api_testing: State<bool>,
     audit_processes: State<bool>,
     include_external_configs: State<bool>,
@@ -557,6 +599,22 @@ fn render_idle_view(
     on_start: impl FnMut(Event<PressEventData>) + 'static,
     on_cancel: impl FnMut(Event<PressEventData>) + 'static,
 ) -> (Element, Element) {
+    let custom_pass_defs = [
+        (BuiltInPassId::CurrentProfile, custom_pass_states[0]),
+        (BuiltInPassId::ExternalModsDisabled, custom_pass_states[1]),
+        (BuiltInPassId::SafeMode, custom_pass_states[2]),
+        (BuiltInPassId::NoExternalOnline, custom_pass_states[3]),
+        (BuiltInPassId::NoHud, custom_pass_states[4]),
+        (BuiltInPassId::NoQol, custom_pass_states[5]),
+        (BuiltInPassId::NoUtility, custom_pass_states[6]),
+    ];
+    let selected_custom_count = custom_pass_states.iter().filter(|s| *s.read()).count();
+    let is_custom_mode = *mode.read() == BenchmarkMode::Custom;
+    let has_cross_client_pass = *run_cross_client.read()
+        && preflight
+            .and_then(|r| r.as_ref().ok())
+            .is_some_and(|pre| !pre.external_targets.is_empty());
+    let custom_empty_blocked = is_custom_mode && selected_custom_count == 0 && !has_cross_client_pass;
     let body = match preflight {
         None => rect()
             .vertical()
@@ -664,6 +722,9 @@ fn render_idle_view(
                                 .segment(
                                     Segment::new(BenchmarkMode::AdvancedDiagnostics)
                                         .label("Advanced (5-Pass)"),
+                                )
+                                .segment(
+                                    Segment::new(BenchmarkMode::Custom).label("Custom"),
                                 ),
                         )
                         .child(
@@ -675,10 +736,35 @@ fn render_idle_view(
                                     BenchmarkMode::AdvancedDiagnostics => {
                                         "5-pass category isolation: Current -> No External/Online -> No HUD -> No QOL -> No Utility."
                                     }
+                                    BenchmarkMode::Custom => {
+                                        "Choose any subset of built-in benchmark passes to run in sequence."
+                                    }
                                 })
                                 .font_size(text_size(11.))
                                 .color(colors::fg_secondary()),
-                        ),
+                        )
+                        .maybe_child(is_custom_mode.then(|| {
+                            let mut pass_list = rect()
+                                .vertical()
+                                .width(Size::fill())
+                                .padding(Gaps::new(6., 0., 2., 0.))
+                                .spacing(6.);
+                            for (pass_id, state) in custom_pass_defs {
+                                pass_list = pass_list.child(checkbox_labeled(
+                                    state,
+                                    format!("{} — {}", pass_id.label(), pass_id.description()),
+                                ));
+                            }
+                            if custom_empty_blocked {
+                                pass_list = pass_list.child(
+                                    label()
+                                        .text("Select at least one pass (or enable Cross-Client benchmark) to run.")
+                                        .font_size(text_size(11.))
+                                        .color(colors::code_warn()),
+                                );
+                            }
+                            pass_list.into_element()
+                        })),
                 )
                 .child(
                     card_box(None)
@@ -771,7 +857,7 @@ fn render_idle_view(
         }
     };
 
-    let can_start = preflight.is_some_and(Result::is_ok);
+    let can_start = preflight.is_some_and(Result::is_ok) && !custom_empty_blocked;
     let footer = rect()
         .horizontal()
         .width(Size::fill())

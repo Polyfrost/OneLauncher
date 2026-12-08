@@ -14,11 +14,11 @@ use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_diagnostics::{
     ApiComparisonScope, AutoLoadRoute, AutoLoadStrategy, BENCHMARK_WORLD_FOLDER, BenchmarkMode,
     BenchmarkPass, BenchmarkPassKind, BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig,
-    BenchmarkSequencer, ConfigScanReport, DiagnosticPayload, EnvironmentAudit, GraphicsApiPlan,
-    GraphicsApiTestToggle, HardwareProfile, LauncherSource, ModEntry, PayloadFormat,
-    PublishOutcome, SparkTelemetrySummary, VulkanToggleMechanism, WorldInjectionSource,
-    apply_fabric_dependency_overrides, build_benchmark_plan, classify_mod, cleanup_benchmark_agent,
-    cleanup_legacy_autojoin, copy_to_clipboard, discover_mods_in_dir,
+    BenchmarkSequencer, ConfigScanReport, CustomPassSpec, DiagnosticPayload, EnvironmentAudit,
+    GraphicsApiPlan, GraphicsApiTestToggle, HardwareProfile, LauncherSource, ModEntry,
+    PayloadFormat, PublishOutcome, SparkTelemetrySummary, VulkanToggleMechanism,
+    WorldInjectionSource, apply_fabric_dependency_overrides, build_benchmark_plan, classify_mod,
+    cleanup_benchmark_agent, cleanup_legacy_autojoin, copy_to_clipboard, discover_mods_in_dir,
     force_remove_injected_world_dir, inject_benchmark_world_with_versions_dir, inspect_mod_jar,
     is_benchmark_pinned_mod, prepare_legacy_autojoin, prepare_pass_benchmark_agent_with_spark,
     read_pass_telemetry, redact_sensitive_paths, refresh_environment_audit_opt_in,
@@ -66,6 +66,7 @@ impl DetectedExternalTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticsRunOptions {
     pub mode: BenchmarkMode,
+    pub custom_passes: Vec<CustomPassSpec>,
     pub api_toggle: GraphicsApiTestToggle,
     pub api_scope: ApiComparisonScope,
     pub payload_format: PayloadFormat,
@@ -83,6 +84,7 @@ impl Default for DiagnosticsRunOptions {
     fn default() -> Self {
         Self {
             mode: BenchmarkMode::Standard,
+            custom_passes: Vec::new(),
             api_toggle: GraphicsApiTestToggle::ForceOpenGlOnly,
             api_scope: ApiComparisonScope::BaselineOnly,
             payload_format: PayloadFormat::Markdown,
@@ -434,6 +436,7 @@ pub async fn run_cluster_diagnostics(
             api_toggle: options.api_toggle,
             api_scope: options.api_scope,
             mc_version: Some(cluster.mc_version.clone()),
+            custom_passes: options.custom_passes.clone(),
             ..BenchmarkRunConfig::default()
         },
     );
@@ -469,6 +472,14 @@ pub async fn run_cluster_diagnostics(
             disabled_mods: Vec::new(),
             safe_mode_only: false,
         });
+    }
+
+    if plan.passes.is_empty() {
+        progress.phase = DiagnosticsPhase::Failed;
+        progress.error = Some("Select at least one benchmark pass before starting.".to_string());
+        progress.status_message = "No benchmark passes selected.".to_string();
+        let _ = progress_tx.send(progress);
+        return;
     }
 
     let route = resolve_auto_load_route(
@@ -1072,6 +1083,16 @@ async fn execute_external_shadow_pass(
     inner_outcome
 }
 
+fn normalize_java_lookup_key(raw: &str) -> String {
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let unified = stripped.replace('\\', "/");
+    if cfg!(windows) {
+        unified.to_ascii_lowercase()
+    } else {
+        unified
+    }
+}
+
 async fn register_external_java_runtime(
     state: &Arc<LauncherState>,
     java_path: &Path,
@@ -1079,10 +1100,26 @@ async fn register_external_java_runtime(
     if !java_path.exists() {
         return None;
     }
-    if let Ok(runtime) = state.java.add_custom_runtime(java_path.to_path_buf()).await {
+    let canonical = std::fs::canonicalize(java_path).unwrap_or_else(|_| java_path.to_path_buf());
+    let clean_raw = canonical.to_string_lossy();
+    let clean_path = PathBuf::from(clean_raw.strip_prefix(r"\\?\").unwrap_or(&clean_raw));
+
+    let raw_key = normalize_java_lookup_key(&java_path.to_string_lossy());
+    let canonical_key = normalize_java_lookup_key(&clean_path.to_string_lossy());
+
+    if let Ok(existing) = state.java.list_runtimes().await
+        && let Some(found) = existing.into_iter().find(|rt| {
+            let rt_key = normalize_java_lookup_key(&rt.absolute_path);
+            rt_key == canonical_key || rt_key == raw_key
+        })
+    {
+        return Some(found.absolute_path);
+    }
+
+    if let Ok(runtime) = state.java.add_custom_runtime(clean_path.clone()).await {
         return Some(runtime.absolute_path);
     }
-    if let Some(root) = java_path.parent().and_then(Path::parent)
+    if let Some(root) = clean_path.parent().and_then(Path::parent)
         && let Ok(runtime) = state.java.add_custom_runtime(root.to_path_buf()).await
     {
         return Some(runtime.absolute_path);

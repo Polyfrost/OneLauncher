@@ -1,6 +1,6 @@
 Manifest-Version: 1.0
 Fabric-Mapping-Namespace: official
-Premain-Class: oneclient.diag.BenchModInit
+Premain-Class: oneclient.diag.BenchAgentPremain
 Can-Redefine-Classes: false
 Can-Retransform-Classes: false
 

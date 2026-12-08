@@ -15,7 +15,12 @@ use crate::components::{
 };
 use crate::hooks::{
     settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_game_snapshot,
+<<<<<<< HEAD
     use_launcher, use_version_metadata, use_view_state,
+=======
+    use_launcher, use_settings_snapshot, use_version_metadata, use_view_state,
+    version_display_description, version_display_name,
+>>>>>>> 2cfa1b96 (Make the curated version names and descriptions translatable)
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -815,9 +820,11 @@ impl Component for LineSidebar {
         let mut sidebar = self.base.clone();
         if let Some(metadata) = metadata {
             if !self.has_own_name {
-                sidebar.title = metadata.name;
+                sidebar.title = version_display_name(&metadata);
             }
-            sidebar.description = sidebar.description.or(metadata.long_description);
+            sidebar.description = sidebar
+                .description
+                .or_else(|| version_display_description(&metadata));
         }
         sidebar
     }

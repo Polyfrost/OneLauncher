@@ -25,7 +25,7 @@ use crate::hooks::{
     search_items, search_pending, search_total, settled_or_loading, use_browser_compat,
     use_browser_state_store, use_browser_type, use_bundle_overrides, use_bundles_with_status,
     use_cluster_content, use_clusters, use_debounced, use_package_categories, use_package_search,
-    use_versions, use_view_state, versions_metadata,
+    use_versions, use_view_state, version_display_name, versions_metadata,
 };
 use crate::hooks::{SearchOverride, use_cluster};
 use crate::i18n::{t, tf};
@@ -828,7 +828,7 @@ fn version_name(metadata: &[VersionMetadata], cluster: &Cluster) -> String {
                 Some(cluster.mc_loader),
             )
         })
-        .map(|m| m.name)
+        .map(|m| version_display_name(&m))
         .unwrap_or_else(|| cluster.mc_version.clone())
 }
 

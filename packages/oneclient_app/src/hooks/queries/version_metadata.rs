@@ -6,6 +6,7 @@ use oneclient_core::versions::VersionArts;
 
 use freya::query::QueriesStorage;
 
+use crate::i18n;
 use super::use_versions;
 use super::versions::{VersionArtsKeys, VersionArtsQuery, VersionsMetadataQuery, use_version_arts};
 
@@ -45,6 +46,40 @@ pub fn pick_version_metadata(
     list.iter()
         .find(|m| m.major_version == major && m.minor_version.is_none())
         .cloned()
+}
+
+/// The translation table key for a curated version row's name or description.
+/// Minor lines get their own key (`oneclient.versions.21.10.name`); a major
+/// line falls back to the major key (`oneclient.versions.21.name`).
+fn version_translation_key(metadata: &VersionMetadata, field: &str) -> String {
+    match metadata.minor_version {
+        Some(minor) => {
+            format!("oneclient.versions.{}.{}.{field}", metadata.major_version, minor)
+        }
+        None => format!("oneclient.versions.{}.{field}", metadata.major_version),
+    }
+}
+
+/// The curated version row's name, preferring its translation over the
+/// manifest text.
+#[must_use]
+pub fn version_display_name(metadata: &VersionMetadata) -> String {
+    let key = version_translation_key(metadata, "name");
+    match i18n::lookup(&key) {
+        Some(text) => text.to_string(),
+        None => metadata.name.clone(),
+    }
+}
+
+/// The curated version row's description, preferring its translation over the
+/// manifest text.
+#[must_use]
+pub fn version_display_description(metadata: &VersionMetadata) -> Option<String> {
+    let key = version_translation_key(metadata, "description");
+    match i18n::lookup(&key) {
+        Some(text) => Some(text.to_string()),
+        None => metadata.long_description.clone(),
+    }
 }
 
 pub fn use_version_metadata(
@@ -240,5 +275,62 @@ mod tests {
     fn unknown_minor_falls_back_to_major() {
         let hit = pick_version_metadata(&list(), 26, Some((7, None)), Some(GameLoader::Fabric));
         assert_eq!(hit.unwrap().name, "major");
+    }
+
+    #[test]
+    fn minor_rows_use_their_own_translation_key() {
+        let row = entry(21, Some(10), None, None, "The Copper Age");
+        assert_eq!(
+            version_translation_key(&row, "name"),
+            "oneclient.versions.21.10.name"
+        );
+
+        let major = entry(21, None, None, None, "Tricky Trials");
+        assert_eq!(
+            version_translation_key(&major, "description"),
+            "oneclient.versions.21.description"
+        );
+    }
+
+    #[test]
+    fn known_curated_lines_ship_english_keys() {
+        assert_eq!(i18n::lookup("oneclient.versions.8.name"), Some("Bountiful Update"));
+        assert_eq!(i18n::lookup("oneclient.versions.21.name"), Some("Tricky Trials"));
+        assert_eq!(
+            i18n::lookup("oneclient.versions.21.10.name"),
+            Some("The Copper Age")
+        );
+        assert_eq!(
+            i18n::lookup("oneclient.versions.21.11.name"),
+            Some("Mounts of Mayhem")
+        );
+        assert_eq!(
+            i18n::lookup("oneclient.versions.26.name"),
+            Some("Minecraft from 2026")
+        );
+        assert_eq!(i18n::lookup("oneclient.versions.26.1.name"), Some("Tiny Takeover"));
+        assert_eq!(i18n::lookup("oneclient.versions.26.2.name"), Some("Chaos Cubed"));
+        assert_eq!(
+            i18n::lookup("oneclient.versions.26.3.name"),
+            Some("Wilderness Bound")
+        );
+        assert!(i18n::lookup("oneclient.versions.8.description").is_some());
+        assert!(i18n::lookup("oneclient.versions.21.description").is_some());
+        assert!(i18n::lookup("oneclient.versions.26.description").is_some());
+    }
+
+    #[test]
+    fn display_helpers_fall_back_to_the_manifest_text() {
+        let unknown = entry(99, None, None, None, "Manifest Name");
+        assert_eq!(version_display_name(&unknown), "Manifest Name");
+
+        let mut described = entry(99, Some(4), None, None, "Unknown line");
+        described.long_description = Some("Manifest description".to_string());
+        assert_eq!(
+            version_display_description(&described).as_deref(),
+            Some("Manifest description")
+        );
+
+        assert_eq!(version_display_description(&unknown), None);
     }
 }

@@ -21,6 +21,13 @@ use crate::{
 #[derive(PartialEq)]
 pub struct NotificationCenter;
 
+/// Below the navbar plus the cluster header, so opening the center never
+/// covers the header's Launch button
+const PANEL_TOP_PX: f32 = crate::theme::NAVBAR_HEIGHT_PX
+    + crate::layout::BAR_SPACING
+    + crate::layout::HEADER_HEIGHT
+    + 8.;
+
 impl Component for NotificationCenter {
     fn render(&self) -> impl IntoElement {
         let open = use_notifications_snapshot().center_open;
@@ -31,7 +38,7 @@ impl Component for NotificationCenter {
         }
 
         OverlayPopup::new()
-            .position(Position::new_global().top(72.).right(40.))
+            .position(Position::new_global().top(PANEL_TOP_PX).right(40.))
             .on_close(move |()| dispatch.close_notification_center())
             .child(NotificationPanel)
             .into_element()
@@ -540,5 +547,21 @@ fn level_color(level: &Level) -> Color {
     match level {
         Level::Info => colors::fg_primary(),
         Level::Error => colors::danger(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_panel_opens_below_the_cluster_launch_button() {
+        assert!(
+            PANEL_TOP_PX
+                >= crate::theme::NAVBAR_HEIGHT_PX + crate::layout::BAR_SPACING
+                    + crate::layout::HEADER_HEIGHT,
+            "the notification center must drop under the cluster header, \
+             whose right side holds the Launch button"
+        );
     }
 }

@@ -45,6 +45,10 @@ pub struct Theme {
     pub pixel_font_size: Option<f32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pixel_icons: bool,
+    /// Casts a pixel-style shadow behind every label; the Minecraft themes
+    /// turn this on to match the game's own text rendering
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_shadow: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub font_files: BTreeMap<String, Vec<PathBuf>>,
     pub colors: Palette,
@@ -645,5 +649,23 @@ mod tests {
         assert!(parse_theme_file(b"{\"name\": \"Broken\"}").is_err());
         assert!(parse_theme_file(b"[]").is_err());
         assert!(parse_theme_file(&file(serde_json::json!([dark, dark]))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod text_shadow_tests {
+    use super::*;
+
+    fn builtin(id: &str) -> Theme {
+        let json = AppAssets::get_bytes(&format!("themes/{id}.json")).unwrap();
+        parse_theme(id, &json, None).unwrap()
+    }
+
+    #[test]
+    fn minecraft_themes_ask_for_the_text_shadow() {
+        assert!(builtin("minecraft-dark").text_shadow);
+        assert!(builtin("minecraft-light").text_shadow);
+        assert!(!builtin("dark").text_shadow);
+        assert!(!builtin("light").text_shadow);
     }
 }

@@ -172,6 +172,15 @@ impl App for OneClientApp {
             .height(Size::fill())
             .font_family(theme::font())
             .font_size(theme::text_size(16.))
+            // Pixel themes can ask for the game's classic text shadow; the
+            // style is inherited by every label and paragraph below
+            .maybe(theme::colors::active_theme().text_shadow, |el| {
+                el.text_shadow(freya_core::style::text_shadow::TextShadow::new(
+                    Color::BLACK,
+                    (1., 1.),
+                    0.,
+                ))
+            })
             .child(ConfirmLinkOverlay)
             .child(DisableDependentsOverlay)
             .child(EssentialConfirmOverlay)

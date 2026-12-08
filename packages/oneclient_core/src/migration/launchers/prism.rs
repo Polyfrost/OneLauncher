@@ -349,6 +349,7 @@ async fn read_instance(
 
     let mut settings = read_settings(&cfg);
     settings.java_major = java_major(&cfg, source.root).await;
+    settings.java_path = resolve_instance_java_path(&cfg, source.root);
 
     Ok(Some(ExternalInstance {
         launcher,
@@ -410,6 +411,15 @@ async fn java_major(cfg: &Ini, root: &Path) -> Option<u32> {
     }
     let path = cfg.get("JavaPath")?;
     java::major_from_install(&resolve_dir(root, path)).await
+}
+
+fn resolve_instance_java_path(cfg: &Ini, root: &Path) -> Option<PathBuf> {
+    let raw_path = cfg.get("JavaPath")?.trim();
+    if raw_path.is_empty() {
+        return None;
+    }
+    let resolved = resolve_dir(root, raw_path);
+    resolved.exists().then_some(resolved)
 }
 
 fn read_settings(cfg: &Ini) -> ExternalSettings {

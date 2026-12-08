@@ -165,8 +165,9 @@ async fn read_instances(
             .as_ref()
             .map(settings_from_overrides)
             .unwrap_or_default();
-        settings.java_major =
-            java_major(overrides.as_ref().and_then(|v| v["java_path"].as_str())).await;
+        let override_java = overrides.as_ref().and_then(|v| v["java_path"].as_str());
+        settings.java_major = java_major(override_java).await;
+        settings.java_path = existing_java_path(override_java);
 
         let instance = ExternalInstance {
             launcher: ExternalLauncher::ModrinthApp,
@@ -274,6 +275,7 @@ async fn read_legacy_profiles(
 
         let width: Option<i64> = row.try_get("override_mc_game_resolution_x")?;
         let height: Option<i64> = row.try_get("override_mc_game_resolution_y")?;
+        let legacy_java: Option<String> = row.try_get("override_java_path")?;
         let settings = ExternalSettings {
             mem_max: row
                 .try_get::<Option<i64>, _>("override_mc_memory_max")?
@@ -287,11 +289,8 @@ async fn read_legacy_profiles(
             hook_pre: non_empty(row.try_get("override_hook_pre_launch")?),
             hook_wrapper: non_empty(row.try_get("override_hook_wrapper")?),
             hook_post: non_empty(row.try_get("override_hook_post_exit")?),
-            java_major: java_major(
-                row.try_get::<Option<String>, _>("override_java_path")?
-                    .as_deref(),
-            )
-            .await,
+            java_major: java_major(legacy_java.as_deref()).await,
+            java_path: existing_java_path(legacy_java.as_deref()),
         };
 
         let mut groups: Vec<String> = json_column("groups")
@@ -336,6 +335,12 @@ async fn read_legacy_profiles(
 async fn java_major(java_path: Option<&str>) -> Option<u32> {
     let path = java_path.map(str::trim).filter(|p| !p.is_empty())?;
     super::java::major_from_install(Path::new(path)).await
+}
+
+fn existing_java_path(java_path: Option<&str>) -> Option<PathBuf> {
+    let raw = java_path.map(str::trim).filter(|p| !p.is_empty())?;
+    let path = PathBuf::from(raw);
+    path.exists().then_some(path)
 }
 
 fn parse_loader(raw: &str) -> Option<GameLoader> {
@@ -402,6 +407,7 @@ fn settings_from_overrides(value: &Value) -> ExternalSettings {
         hook_wrapper: non_empty(hooks["wrapper"].as_str().map(str::to_string)),
         hook_post: non_empty(hooks["post_exit"].as_str().map(str::to_string)),
         java_major: None,
+        java_path: None,
     }
 }
 

@@ -107,12 +107,13 @@ impl Component for DiagnosticsModal {
 
         let mut preflight = use_state(|| None::<Result<DiagnosticsPreflight, String>>);
         let mode = use_state(|| BenchmarkMode::Standard);
-        let api_toggle = use_state(|| GraphicsApiTestToggle::Auto);
+        // Graphics API testing: false = Off (keep default), true = On (test OpenGL + Vulkan)
+        let graphics_api_testing = use_state(|| false);
         // Opt-in privacy & cross-client toggles — all unchecked by default
         let audit_processes = use_state(|| false);
         let include_external_configs = use_state(|| false);
-        let run_prism_benchmark = use_state(|| false);
-        let selected_prism_idx = use_state(|| 0usize);
+        let run_cross_client = use_state(|| false);
+        let selected_external_idx = use_state(|| 0usize);
         let mut progress = use_state(|| {
             get_active_run(cluster_id).map(|(rx, _)| rx.borrow().clone())
         });
@@ -228,12 +229,16 @@ impl Component for DiagnosticsModal {
             crate::platform::maximize_and_focus_window();
 
             let selected_mode = *mode.read();
-            let selected_api = *api_toggle.read();
+            let selected_api = if *graphics_api_testing.read() {
+                GraphicsApiTestToggle::ForceEnableVulkanComparison
+            } else {
+                GraphicsApiTestToggle::ForceOpenGlOnly
+            };
             let selected_audit_processes = *audit_processes.read();
             let selected_include_external = *include_external_configs.read();
-            let selected_run_prism = *run_prism_benchmark.read();
-            let prism_idx = *selected_prism_idx.read();
-            let (cluster_name, preflight_hardware, selected_prism_target) = match preflight
+            let selected_run_cross_client = *run_cross_client.read();
+            let external_idx = *selected_external_idx.read();
+            let (cluster_name, preflight_hardware, selected_external_target) = match preflight
                 .read()
                 .as_ref()
                 .and_then(|res| res.as_ref().ok())
@@ -241,10 +246,10 @@ impl Component for DiagnosticsModal {
                 Some(pre) => (
                     pre.cluster_name.clone(),
                     Some(pre.environment_audit.hardware.clone()),
-                    if selected_run_prism {
-                        pre.prism_targets
-                            .get(prism_idx)
-                            .or_else(|| pre.prism_targets.first())
+                    if selected_run_cross_client {
+                        pre.external_targets
+                            .get(external_idx)
+                            .or_else(|| pre.external_targets.first())
                             .cloned()
                     } else {
                         None
@@ -339,8 +344,8 @@ impl Component for DiagnosticsModal {
                     copy_to_clipboard: true,
                     audit_processes_and_startup: selected_audit_processes,
                     include_external_launcher_configs: selected_include_external,
-                    run_cross_client_prism_benchmark: selected_run_prism,
-                    selected_prism_target,
+                    run_cross_client_benchmark: selected_run_cross_client,
+                    selected_external_target,
                     benchmark_world_template: None,
                     preflight_hardware,
                 };
@@ -376,11 +381,11 @@ impl Component for DiagnosticsModal {
             None => render_idle_view(
                 preflight.read().as_ref(),
                 mode,
-                api_toggle,
+                graphics_api_testing,
                 audit_processes,
                 include_external_configs,
-                run_prism_benchmark,
-                selected_prism_idx,
+                run_cross_client,
+                selected_external_idx,
                 start_diagnostics,
                 move |_| open.set(false),
             ),
@@ -544,11 +549,11 @@ impl Component for DiagnosticsModal {
 fn render_idle_view(
     preflight: Option<&Result<DiagnosticsPreflight, String>>,
     mode: State<BenchmarkMode>,
-    api_toggle: State<GraphicsApiTestToggle>,
+    graphics_api_testing: State<bool>,
     audit_processes: State<bool>,
     include_external_configs: State<bool>,
-    run_prism_benchmark: State<bool>,
-    mut selected_prism_idx: State<usize>,
+    run_cross_client: State<bool>,
+    mut selected_external_idx: State<usize>,
     on_start: impl FnMut(Event<PressEventData>) + 'static,
     on_cancel: impl FnMut(Event<PressEventData>) + 'static,
 ) -> (Element, Element) {
@@ -590,23 +595,23 @@ fn render_idle_view(
             };
 
             let api_hint = if hw.uses_shared_gpu_memory() {
-                "Auto keeps Vulkan disabled on integrated shared-RAM GPUs; choose Vulkan A/B to opt in."
+                "Off keeps the default graphics API. On tests both OpenGL and Vulkan — enabling this adds an extra benchmark pass to the sequence (integrated shared-RAM GPU detected)."
             } else {
-                "Auto enables OpenGL vs. Vulkan comparison when supported on this Minecraft version."
+                "Off keeps the default graphics API. On tests both OpenGL and Vulkan — enabling this adds an extra benchmark pass to the sequence."
             };
 
-            let prism_labels: Vec<String> = pre
-                .prism_targets
+            let external_labels: Vec<String> = pre
+                .external_targets
                 .iter()
                 .map(|t| t.display_label())
                 .collect();
-            let active_prism_idx = (*selected_prism_idx.read())
-                .min(prism_labels.len().saturating_sub(1));
-            let selected_prism_label = prism_labels
-                .get(active_prism_idx)
+            let active_external_idx = (*selected_external_idx.read())
+                .min(external_labels.len().saturating_sub(1));
+            let selected_external_label = external_labels
+                .get(active_external_idx)
                 .cloned()
-                .unwrap_or_else(|| "Select Prism instance".to_string());
-            let show_prism_picker = *run_prism_benchmark.read();
+                .unwrap_or_else(|| "Select external instance".to_string());
+            let show_external_picker = *run_cross_client.read();
 
             rect()
                 .vertical()
@@ -665,7 +670,7 @@ fn render_idle_view(
                             label()
                                 .text(match *mode.read() {
                                     BenchmarkMode::Standard => {
-                                        "Pass 1: Current Profile -> Pass 2: Base Vanilla (OneClient Core + Spark) -> Pass 3: Safe Mode (Core Performance + deps)."
+                                        "Pass 1: Current Profile -> Pass 2: External mods disabled -> Pass 3: Safe Mode (Core Performance + deps)."
                                     }
                                     BenchmarkMode::AdvancedDiagnostics => {
                                         "5-pass category isolation: Current -> No External/Online -> No HUD -> No QOL -> No Utility."
@@ -679,19 +684,10 @@ fn render_idle_view(
                     card_box(None)
                         .child(section_title("Graphics API Testing"))
                         .child(
-                            SegmentedControl::new(api_toggle)
+                            SegmentedControl::new(graphics_api_testing)
                                 .height(34.)
-                                .segment(
-                                    Segment::new(GraphicsApiTestToggle::Auto).label("Auto"),
-                                )
-                                .segment(
-                                    Segment::new(GraphicsApiTestToggle::ForceOpenGlOnly)
-                                        .label("OpenGL Only"),
-                                )
-                                .segment(
-                                    Segment::new(GraphicsApiTestToggle::ForceEnableVulkanComparison)
-                                        .label("Vulkan A/B"),
-                                ),
+                                .segment(Segment::new(false).label("Off (Default)"))
+                                .segment(Segment::new(true).label("On (OpenGL + Vulkan)")),
                         )
                         .child(
                             label()
@@ -709,28 +705,34 @@ fn render_idle_view(
                         ))
                         .child(
                             label()
-                                .text("Unchecked by default. Audits high-CPU/RAM apps & HKCU\\...\\Run startup bloatware.")
+                                .text("Audits background apps to analyze. Turning it on helps us identify bloatware to increase performance. Only opt-in if you are comfortable sharing this information.")
                                 .font_size(text_size(11.))
                                 .color(colors::fg_secondary()),
                         )
                         .child(checkbox_labeled(
                             include_external_configs,
-                            "Include external launcher configs (Prism, Lunar)",
+                            "Include external launcher configs",
                         ))
                         .child(
                             label()
-                                .text("Unchecked by default. Scrapes options.txt & culling flags from external launchers.")
+                                .text("Scraps options.txt and culling flags to better diagnose performance differences. Turn on for a better diagnosis. Only opt-in if you are comfortable sharing this information.")
                                 .font_size(text_size(11.))
                                 .color(colors::fg_secondary()),
                         )
                         .child(checkbox_labeled(
-                            run_prism_benchmark,
-                            "Run cross-client benchmark (Prism)",
+                            run_cross_client,
+                            "Run cross-client benchmark",
                         ))
-                        .maybe_child(show_prism_picker.then(|| {
-                            if prism_labels.is_empty() {
+                        .child(
+                            label()
+                                .text("Turn this on to also benchmark a selected instance from another client.")
+                                .font_size(text_size(11.))
+                                .color(colors::fg_secondary()),
+                        )
+                        .maybe_child(show_external_picker.then(|| {
+                            if external_labels.is_empty() {
                                 label()
-                                    .text("No local Prism Launcher instances were detected on this machine.")
+                                    .text("No compatible external client instances were detected on this machine.")
                                     .font_size(text_size(11.))
                                     .color(colors::code_warn())
                                     .into_element()
@@ -741,16 +743,16 @@ fn render_idle_view(
                                     .spacing(4.)
                                     .child(
                                         label()
-                                            .text("Shadow-profile target instance (cleaned up automatically after run):")
+                                            .text("Target external instance (runs in a temporary shadow profile using its own Java and cleans up automatically):")
                                             .font_size(text_size(11.))
                                             .color(colors::fg_secondary()),
                                     )
                                     .child(
-                                        Dropdown::new(selected_prism_label, prism_labels)
+                                        Dropdown::new(selected_external_label, external_labels)
                                             .outlined()
                                             .width(Size::fill())
                                             .height(Size::px(30.))
-                                            .on_select(move |idx| selected_prism_idx.set(idx)),
+                                            .on_select(move |idx| selected_external_idx.set(idx)),
                                     )
                                     .into_element()
                             }

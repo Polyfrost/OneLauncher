@@ -33,7 +33,7 @@ use crate::game::{
     launch_cluster_with_extra_args, read_graphics_backend, uses_cluster_mods_folder,
     write_graphics_backend,
 };
-use crate::migration::launchers::{ExternalDetection, ExternalLauncher, prism};
+use crate::migration::launchers::detect_all as detect_external_launchers;
 use crate::state::LauncherState;
 use crate::LauncherResult;
 
@@ -41,22 +41,24 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetectedPrismTarget {
+pub struct DetectedExternalTarget {
+    pub launcher_name: String,
     pub id: String,
     pub name: String,
     pub mc_version: String,
     pub loader: GameLoader,
     pub loader_version: Option<String>,
     pub game_dir: PathBuf,
+    pub java_path: Option<PathBuf>,
     pub mod_count: usize,
 }
 
-impl DetectedPrismTarget {
+impl DetectedExternalTarget {
     #[must_use]
     pub fn display_label(&self) -> String {
         format!(
-            "{} (MC {} · {} · {} mods)",
-            self.name, self.mc_version, self.loader, self.mod_count
+            "{} — {} (MC {} · {} · {} mods)",
+            self.launcher_name, self.name, self.mc_version, self.loader, self.mod_count
         )
     }
 }
@@ -71,8 +73,8 @@ pub struct DiagnosticsRunOptions {
     pub copy_to_clipboard: bool,
     pub audit_processes_and_startup: bool,
     pub include_external_launcher_configs: bool,
-    pub run_cross_client_prism_benchmark: bool,
-    pub selected_prism_target: Option<DetectedPrismTarget>,
+    pub run_cross_client_benchmark: bool,
+    pub selected_external_target: Option<DetectedExternalTarget>,
     pub benchmark_world_template: Option<PathBuf>,
     pub preflight_hardware: Option<HardwareProfile>,
 }
@@ -81,15 +83,15 @@ impl Default for DiagnosticsRunOptions {
     fn default() -> Self {
         Self {
             mode: BenchmarkMode::Standard,
-            api_toggle: GraphicsApiTestToggle::Auto,
+            api_toggle: GraphicsApiTestToggle::ForceOpenGlOnly,
             api_scope: ApiComparisonScope::BaselineOnly,
             payload_format: PayloadFormat::Markdown,
             auto_upload: true,
             copy_to_clipboard: true,
             audit_processes_and_startup: false,
             include_external_launcher_configs: false,
-            run_cross_client_prism_benchmark: false,
-            selected_prism_target: None,
+            run_cross_client_benchmark: false,
+            selected_external_target: None,
             benchmark_world_template: None,
             preflight_hardware: None,
         }
@@ -195,7 +197,7 @@ pub struct DiagnosticsPreflight {
     pub environment_audit: EnvironmentAudit,
     pub auto_load_route: AutoLoadRoute,
     pub default_api_plan: GraphicsApiPlan,
-    pub prism_targets: Vec<DetectedPrismTarget>,
+    pub external_targets: Vec<DetectedExternalTarget>,
 }
 
 #[tracing::instrument(skip(state))]
@@ -247,7 +249,7 @@ pub async fn preflight_cluster_diagnostics(
         vulkanmod_available,
         GraphicsApiTestToggle::Auto,
     );
-    let prism_targets = detect_prism_targets(&cluster.mc_version, cluster.mc_loader).await;
+    let external_targets = detect_external_targets(&cluster.mc_version, cluster.mc_loader).await;
 
     Ok(DiagnosticsPreflight {
         cluster_name: cluster.name,
@@ -258,7 +260,7 @@ pub async fn preflight_cluster_diagnostics(
         environment_audit,
         auto_load_route,
         default_api_plan,
-        prism_targets,
+        external_targets,
     })
 }
 
@@ -266,6 +268,7 @@ struct ModRestoreState {
     linked_artifacts: Vec<(String, String, bool)>,
     unmanaged_files: Vec<(String, PathBuf, bool)>,
     original_graphics_backend: Option<GraphicsBackend>,
+    original_fullscreen: Option<bool>,
     game_dir: PathBuf,
 }
 
@@ -362,7 +365,7 @@ pub async fn run_cluster_diagnostics(
     progress.environment_audit = Some(audit.clone());
     progress.progress_pct = 12.0;
     progress.status_message = if options.include_external_launcher_configs {
-        "Scraping OneClient + external launcher (Prism, Lunar) configs and building plan...".to_string()
+        "Scraping OneClient + external launcher configs and building plan...".to_string()
     } else {
         "Scraping active OneClient cluster configs and building benchmark plan...".to_string()
     };
@@ -407,10 +410,12 @@ pub async fn run_cluster_diagnostics(
     let (mods, linked_artifacts, unmanaged_files) =
         collect_cluster_mods(&state, &cluster, &mods_dir).await;
     let original_graphics_backend = read_graphics_backend(&game_dir).await;
+    let original_fullscreen = read_options_fullscreen(&game_dir).await;
     let restore_state = ModRestoreState {
         linked_artifacts,
         unmanaged_files,
         original_graphics_backend,
+        original_fullscreen,
         game_dir: game_dir.clone(),
     };
 
@@ -433,10 +438,10 @@ pub async fn run_cluster_diagnostics(
         },
     );
 
-    let prism_target = if options.run_cross_client_prism_benchmark {
-        match options.selected_prism_target.clone() {
+    let external_target = if options.run_cross_client_benchmark {
+        match options.selected_external_target.clone() {
             Some(target) => Some(target),
-            None => detect_prism_targets(&cluster.mc_version, cluster.mc_loader)
+            None => detect_external_targets(&cluster.mc_version, cluster.mc_loader)
                 .await
                 .into_iter()
                 .next(),
@@ -445,17 +450,17 @@ pub async fn run_cluster_diagnostics(
         None
     };
 
-    if let Some(ref target) = prism_target {
+    if let Some(ref target) = external_target {
         let next_idx = plan.passes.len() + 1;
         plan.passes.push(BenchmarkPass {
             index: next_idx,
-            id: "cross_client_prism_shadow".to_string(),
+            id: "cross_client_shadow".to_string(),
             label: format!(
-                "Pass {}: Cross-Client Prism ({} · MC {} {})",
+                "Pass {}: Cross-Client ({} · MC {} {})",
                 next_idx, target.name, target.mc_version, target.loader
             ),
             kind: BenchmarkPassKind::ExternalClientComparison {
-                launcher: "Prism Launcher".to_string(),
+                launcher: target.launcher_name.clone(),
                 instance_name: target.name.clone(),
             },
             graphics_backend: GraphicsBackend::OpenGl,
@@ -517,24 +522,24 @@ pub async fn run_cluster_diagnostics(
 
         let pass = plan.passes[idx].clone();
         if matches!(pass.kind, BenchmarkPassKind::ExternalClientComparison { .. }) {
-            let Some(ref target) = prism_target else {
+            let Some(ref target) = external_target else {
                 let _ = sequencer.record_result(BenchmarkPassResult {
                     pass_id: pass.id.clone(),
                     graphics_backend: pass.graphics_backend,
                     succeeded: false,
                     telemetry: SparkTelemetrySummary::default(),
-                    notes: vec!["No Prism Launcher instance selected or found.".to_string()],
+                    notes: vec!["No external client instance selected or found.".to_string()],
                     isolated_log_url: None,
                     f3_debug_lines: Vec::new(),
                 });
                 if let Some(entry) = progress.pass_statuses.get_mut(idx) {
                     entry.state = PassExecutionState::Skipped;
-                    entry.note = Some("No Prism instance found".to_string());
+                    entry.note = Some("No external instance found".to_string());
                 }
                 continue;
             };
 
-            let outcome = execute_prism_shadow_pass(
+            let outcome = execute_external_shadow_pass(
                 &state,
                 &account,
                 &cluster,
@@ -557,7 +562,7 @@ pub async fn run_cluster_diagnostics(
             .await;
 
             match outcome {
-                PrismShadowOutcome::Cancelled => {
+                ExternalShadowOutcome::Cancelled => {
                     cancelled = true;
                     if let Some(entry) = progress.pass_statuses.get_mut(idx) {
                         entry.state = PassExecutionState::Skipped;
@@ -565,7 +570,7 @@ pub async fn run_cluster_diagnostics(
                     }
                     break;
                 }
-                PrismShadowOutcome::Finished(pass_result) => {
+                ExternalShadowOutcome::Finished(pass_result) => {
                     if let Some(entry) = progress.pass_statuses.get_mut(idx) {
                         entry.state = if pass_result.succeeded {
                             PassExecutionState::Completed
@@ -715,7 +720,11 @@ pub async fn run_cluster_diagnostics(
             .and_then(Result::ok)
         };
 
-        let (route_jvm_arg, extra_game_args) = launch_args_for_route(&route);
+        let (route_jvm_arg, mut extra_game_args) = launch_args_for_route(&route);
+        if let Err(err) = write_options_fullscreen(&game_dir, true).await {
+            tracing::debug!(cluster_id, error = %err, "could not set fullscreen:true in options.txt before pass");
+        }
+        ensure_fullscreen_game_arg(&mut extra_game_args);
         let merged_jvm_arg = merge_jvm_args(
             route_jvm_arg.as_deref(),
             agent_prep.as_ref().map(|a| a.jvm_args.as_str()),
@@ -774,7 +783,9 @@ pub async fn run_cluster_diagnostics(
                 }
                 break;
             }
-            Some(Ok(_launched)) => {}
+            Some(Ok(launched)) => {
+                spawn_game_window_focus_task(Arc::clone(&state), cluster_id, launched.pid);
+            }
         }
 
         progress.phase = DiagnosticsPhase::WaitingForGameExit;
@@ -926,18 +937,18 @@ pub async fn run_cluster_diagnostics(
     let _ = progress_tx.send(progress);
 }
 
-enum PrismShadowOutcome {
+enum ExternalShadowOutcome {
     Cancelled,
     Finished(BenchmarkPassResult),
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_prism_shadow_pass(
+async fn execute_external_shadow_pass(
     state: &Arc<LauncherState>,
     account: &MinecraftAccount,
     reference_cluster: &Cluster,
     configured_ram_mb: u32,
-    target: &DetectedPrismTarget,
+    target: &DetectedExternalTarget,
     pass: &BenchmarkPass,
     idx: usize,
     total_passes: usize,
@@ -951,12 +962,12 @@ async fn execute_prism_shadow_pass(
     progress: &mut DiagnosticsProgress,
     progress_tx: &watch::Sender<DiagnosticsProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> PrismShadowOutcome {
+) -> ExternalShadowOutcome {
     progress.current_pass_index = pass.index;
     progress.phase = DiagnosticsPhase::PreparingPass;
     progress.progress_pct = 20.0 + (idx as f32) * pass_span;
     progress.status_message = format!(
-        "Mounting temporary Prism shadow profile for '{}' ({}/{})...",
+        "Mounting temporary cross-client shadow profile for '{}' ({}/{})...",
         target.name, pass.index, total_passes
     );
     if let Some(entry) = progress.pass_statuses.get_mut(idx) {
@@ -990,13 +1001,13 @@ async fn execute_prism_shadow_pass(
     let shadow_cluster = match state.clusters.create(&global, create_opts).await {
         Ok(c) => c,
         Err(err) => {
-            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
                 pass_id: pass.id.clone(),
                 graphics_backend: pass.graphics_backend,
                 succeeded: false,
                 telemetry: SparkTelemetrySummary::default(),
                 notes: vec![format!(
-                    "Failed to create Prism shadow profile for '{}': {err:#}",
+                    "Failed to create cross-client shadow profile for '{}': {err:#}",
                     target.name
                 )],
                 isolated_log_url: None,
@@ -1005,8 +1016,37 @@ async fn execute_prism_shadow_pass(
         }
     };
     let shadow_id = shadow_cluster.id;
+    let temp_profile_name = format!("__oneclient_diag_shadow_{shadow_id}");
 
-    let inner_outcome = run_prism_shadow_pass_inner(
+    // Pin a dedicated temporary profile with fullscreen=true and the selected instance's own Java
+    // so OneClient never opens the interactive "Java required" dialog mid-benchmark.
+    let mut profile_update = oneclient_cluster::ProfileUpdate {
+        force_fullscreen: oneclient_common::patch::Patch::Set(true),
+        mem_max: oneclient_common::patch::Patch::Set(configured_ram_mb),
+        ..Default::default()
+    };
+    if let Some(ref java_path) = target.java_path
+        && let Some(resolved_exe) = register_external_java_runtime(state, java_path).await
+    {
+        profile_update.java_path = oneclient_common::patch::Patch::Set(resolved_exe);
+    }
+
+    if let Err(err) = state
+        .clusters
+        .create_and_assign_profile(&global, shadow_id, &temp_profile_name)
+        .await
+    {
+        tracing::warn!(shadow_id, error = %err, "failed to create temporary shadow profile");
+    } else if let Err(err) = state
+        .clusters
+        .update_profile(shadow_id, profile_update)
+        .await
+    {
+        tracing::warn!(shadow_id, error = %err, "failed to configure temporary shadow profile");
+    }
+
+    let shadow_cluster = state.clusters.get(shadow_id).await.unwrap_or(shadow_cluster);
+    let inner_outcome = run_external_shadow_pass_inner(
         state,
         account,
         reference_cluster,
@@ -1028,17 +1068,35 @@ async fn execute_prism_shadow_pass(
     )
     .await;
 
-    cleanup_shadow_cluster(state, shadow_id).await;
+    cleanup_shadow_cluster(state, shadow_id, Some(&temp_profile_name)).await;
     inner_outcome
 }
 
+async fn register_external_java_runtime(
+    state: &Arc<LauncherState>,
+    java_path: &Path,
+) -> Option<String> {
+    if !java_path.exists() {
+        return None;
+    }
+    if let Ok(runtime) = state.java.add_custom_runtime(java_path.to_path_buf()).await {
+        return Some(runtime.absolute_path);
+    }
+    if let Some(root) = java_path.parent().and_then(Path::parent)
+        && let Ok(runtime) = state.java.add_custom_runtime(root.to_path_buf()).await
+    {
+        return Some(runtime.absolute_path);
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_prism_shadow_pass_inner(
+async fn run_external_shadow_pass_inner(
     state: &Arc<LauncherState>,
     account: &MinecraftAccount,
     reference_cluster: &Cluster,
     shadow_cluster: &Cluster,
-    target: &DetectedPrismTarget,
+    target: &DetectedExternalTarget,
     pass: &BenchmarkPass,
     idx: usize,
     total_passes: usize,
@@ -1052,11 +1110,11 @@ async fn run_prism_shadow_pass_inner(
     progress: &mut DiagnosticsProgress,
     progress_tx: &watch::Sender<DiagnosticsProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> PrismShadowOutcome {
+) -> ExternalShadowOutcome {
     let shadow_game_dir = match shadow_cluster.game_dir() {
         Ok(dir) => dir,
         Err(err) => {
-            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
                 pass_id: pass.id.clone(),
                 graphics_backend: pass.graphics_backend,
                 succeeded: false,
@@ -1070,7 +1128,7 @@ async fn run_prism_shadow_pass_inner(
     let shadow_mods_dir = match resolve_active_mods_dir(shadow_cluster, &shadow_game_dir, "") {
         Ok(dir) => dir,
         Err(err) => {
-            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
                 pass_id: pass.id.clone(),
                 graphics_backend: pass.graphics_backend,
                 succeeded: false,
@@ -1093,7 +1151,7 @@ async fn run_prism_shadow_pass_inner(
         .map(Path::to_path_buf);
 
     let mount_res = spawn_blocking_cancellable(cancel_rx, move || {
-        mount_prism_files_into_shadow(
+        mount_external_files_into_shadow(
             &src_game_dir,
             &dst_game_dir,
             &dst_mods_dir,
@@ -1103,25 +1161,27 @@ async fn run_prism_shadow_pass_inner(
     .await;
 
     let shadow_spark_jar = match mount_res {
-        Err(()) => return PrismShadowOutcome::Cancelled,
+        Err(()) => return ExternalShadowOutcome::Cancelled,
         Ok(Err(err)) => {
-            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
                 pass_id: pass.id.clone(),
                 graphics_backend: pass.graphics_backend,
                 succeeded: false,
                 telemetry: SparkTelemetrySummary::default(),
-                notes: vec![format!("Prism shadow file mount task panicked: {err}")],
+                notes: vec![format!("Cross-client file mount task panicked: {err}")],
                 isolated_log_url: None,
                 f3_debug_lines: Vec::new(),
             });
         }
         Ok(Ok(Err(err))) => {
-            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
                 pass_id: pass.id.clone(),
                 graphics_backend: pass.graphics_backend,
                 succeeded: false,
                 telemetry: SparkTelemetrySummary::default(),
-                notes: vec![format!("Failed to copy Prism mods/options into shadow profile: {err}")],
+                notes: vec![format!(
+                    "Failed to copy external instance mods/options into shadow profile: {err}"
+                )],
                 isolated_log_url: None,
                 f3_debug_lines: Vec::new(),
             });
@@ -1144,7 +1204,7 @@ async fn run_prism_shadow_pass_inner(
     })
     .await
     {
-        Err(()) => return PrismShadowOutcome::Cancelled,
+        Err(()) => return ExternalShadowOutcome::Cancelled,
         Ok(Ok(Ok(world))) => progress.world_source = Some(world.source),
         Ok(_) => {}
     }
@@ -1183,7 +1243,12 @@ async fn run_prism_shadow_pass_inner(
         .and_then(Result::ok)
     };
 
-    let (route_jvm_arg, extra_game_args) = launch_args_for_route(&route);
+    if let Err(err) = write_options_fullscreen(&shadow_game_dir, true).await {
+        tracing::debug!(shadow_id = shadow_cluster.id, error = %err, "could not set fullscreen:true in shadow options.txt");
+    }
+
+    let (route_jvm_arg, mut extra_game_args) = launch_args_for_route(&route);
+    ensure_fullscreen_game_arg(&mut extra_game_args);
     let merged_jvm_arg = merge_jvm_args(
         route_jvm_arg.as_deref(),
         agent_prep.as_ref().map(|a| a.jvm_args.as_str()),
@@ -1221,7 +1286,7 @@ async fn run_prism_shadow_pass_inner(
                 cleanup_legacy_autojoin(hook);
             }
             kill_cluster_game(state, shadow_cluster.id).await;
-            return PrismShadowOutcome::Cancelled;
+            return ExternalShadowOutcome::Cancelled;
         }
         Some(Err(err)) => {
             if let Some(ref hook) = legacy_hook {
@@ -1235,17 +1300,19 @@ async fn run_prism_shadow_pass_inner(
                 cancel_rx,
             )
             .await;
-            return PrismShadowOutcome::Finished(BenchmarkPassResult {
+            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
                 pass_id: pass.id.clone(),
                 graphics_backend: pass.graphics_backend,
                 succeeded: false,
                 telemetry: SparkTelemetrySummary::default(),
-                notes: vec![format!("Prism shadow pass launch failed: {err:#}")],
+                notes: vec![format!("Cross-client shadow pass launch failed: {err:#}")],
                 isolated_log_url: log_url,
                 f3_debug_lines: Vec::new(),
             });
         }
-        Some(Ok(_)) => {}
+        Some(Ok(launched)) => {
+            spawn_game_window_focus_task(Arc::clone(state), shadow_cluster.id, launched.pid);
+        }
     }
 
     progress.phase = DiagnosticsPhase::WaitingForGameExit;
@@ -1261,7 +1328,7 @@ async fn run_prism_shadow_pass_inner(
         cleanup_legacy_autojoin(hook);
     }
     if aborted {
-        return PrismShadowOutcome::Cancelled;
+        return ExternalShadowOutcome::Cancelled;
     }
 
     let elapsed_secs = pass_start.elapsed().as_secs();
@@ -1275,17 +1342,25 @@ async fn run_prism_shadow_pass_inner(
     )
     .await;
 
-    PrismShadowOutcome::Finished(pass_result)
+    ExternalShadowOutcome::Finished(pass_result)
 }
 
-async fn cleanup_shadow_cluster(state: &Arc<LauncherState>, shadow_id: i64) {
+async fn cleanup_shadow_cluster(
+    state: &Arc<LauncherState>,
+    shadow_id: i64,
+    temp_profile_name: Option<&str>,
+) {
     kill_cluster_game(state, shadow_id).await;
     if let Err(err) = state.clusters.delete(shadow_id, true).await {
-        tracing::warn!(shadow_id, error = %err, "failed to delete temporary Prism shadow cluster");
+        tracing::warn!(shadow_id, error = %err, "failed to delete temporary cross-client shadow cluster");
+    }
+    if let Some(profile_name) = temp_profile_name {
+        let _ = oneclient_cluster::profiles::delete_named_profile(&state.services.db, profile_name)
+            .await;
     }
 }
 
-fn mount_prism_files_into_shadow(
+fn mount_external_files_into_shadow(
     src_game_dir: &Path,
     dst_game_dir: &Path,
     dst_mods_dir: &Path,
@@ -1356,23 +1431,17 @@ fn copy_dir_shallow_and_configs(src: &Path, dst: &Path, depth_left: usize) {
     }
 }
 
-async fn detect_prism_targets(
+async fn detect_external_targets(
     cluster_mc_version: &str,
     cluster_loader: GameLoader,
-) -> Vec<DetectedPrismTarget> {
+) -> Vec<DetectedExternalTarget> {
     let mut targets = Vec::new();
-    let mut seen_roots = HashSet::new();
+    let mut seen_dirs = HashSet::new();
 
-    for (launcher, root) in prism::default_roots() {
-        if launcher != ExternalLauncher::Prism || !seen_roots.insert(root.clone()) {
-            continue;
-        }
-        let Ok(Some(ExternalDetection { instances, .. })) = prism::detect_at(launcher, &root).await
-        else {
-            continue;
-        };
-        for inst in instances {
-            if inst.unsupported_loader.is_some() {
+    for detection in detect_external_launchers().await {
+        let launcher_name = detection.launcher.display_name().to_string();
+        for inst in detection.instances {
+            if inst.unsupported_loader.is_some() || !seen_dirs.insert(inst.game_dir.clone()) {
                 continue;
             }
             let mods_dir = inst.game_dir.join("mods");
@@ -1394,13 +1463,15 @@ async fn detect_prism_targets(
             .await
             .unwrap_or(0);
 
-            targets.push(DetectedPrismTarget {
+            targets.push(DetectedExternalTarget {
+                launcher_name: launcher_name.clone(),
                 id: inst.id,
                 name: inst.name,
                 mc_version: inst.mc_version,
                 loader: inst.loader,
                 loader_version: inst.loader_version,
                 game_dir: inst.game_dir,
+                java_path: inst.settings.java_path,
                 mod_count,
             });
         }
@@ -1408,7 +1479,7 @@ async fn detect_prism_targets(
 
     let cluster_major = cluster_mc_version.split('.').next().unwrap_or("");
     targets.sort_by(|a, b| {
-        let score = |t: &DetectedPrismTarget| -> (u8, usize, String) {
+        let score = |t: &DetectedExternalTarget| -> (u8, usize, String) {
             let exact = u8::from(t.mc_version == cluster_mc_version && t.loader == cluster_loader);
             let same_ver = u8::from(t.mc_version == cluster_mc_version);
             let same_major = u8::from(
@@ -1939,6 +2010,12 @@ async fn restore_cluster_state(
         tracing::warn!(cluster_id, error = %err, "failed to restore graphics backend");
     }
 
+    if let Some(fullscreen) = restore.original_fullscreen
+        && let Err(err) = write_options_fullscreen(&restore.game_dir, fullscreen).await
+    {
+        tracing::warn!(cluster_id, error = %err, "failed to restore fullscreen option");
+    }
+
     let game_dir_cleanup = restore.game_dir.clone();
     if let Err(err) = tokio::task::spawn_blocking(move || {
         cleanup_benchmark_agent(&game_dir_cleanup);
@@ -1964,6 +2041,202 @@ async fn set_unmanaged_jar_enabled(original_enabled_path: &Path, enabled: bool) 
         tokio::fs::rename(original_enabled_path, &disabled_path).await?;
     }
     Ok(())
+}
+
+fn ensure_fullscreen_game_arg(game_args: &mut Vec<String>) {
+    if !game_args.iter().any(|arg| arg == "--fullscreen") {
+        game_args.push("--fullscreen".to_string());
+    }
+}
+
+async fn read_options_fullscreen(game_dir: &Path) -> Option<bool> {
+    let options_path = game_dir.join("options.txt");
+    let content = tokio::fs::read_to_string(options_path).await.ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("fullscreen:") {
+            return match val.trim().to_ascii_lowercase().as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+async fn write_options_fullscreen(game_dir: &Path, enabled: bool) -> std::io::Result<()> {
+    let options_path = game_dir.join("options.txt");
+    let existing = match tokio::fs::read_to_string(&options_path).await {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
+    let line_ending = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let target_line = format!("fullscreen:{}", if enabled { "true" } else { "false" });
+    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    let mut updated = false;
+    for line in &mut lines {
+        if line.trim_start().starts_with("fullscreen:") {
+            *line = target_line.clone();
+            updated = true;
+            break;
+        }
+    }
+    if !updated {
+        lines.push(target_line);
+    }
+    let mut output = lines.join(line_ending);
+    if !output.is_empty() {
+        output.push_str(line_ending);
+    }
+    if let Some(parent) = options_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(&options_path, output).await
+}
+
+fn spawn_game_window_focus_task(
+    state: Arc<LauncherState>,
+    cluster_id: i64,
+    pid: Option<u32>,
+) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        win32_focus::allow_set_foreground(pid);
+        tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                if !state.games.is_active(cluster_id) {
+                    return;
+                }
+                let focused = tokio::task::spawn_blocking(move || win32_focus::focus_pid_window(pid))
+                    .await
+                    .unwrap_or(false);
+                if focused {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, cluster_id, pid);
+    }
+}
+
+#[cfg(windows)]
+mod win32_focus {
+    use std::ffi::c_void;
+
+    type Hwnd = isize;
+    type Bool = i32;
+    type Dword = u32;
+    type Lparam = isize;
+
+    const SW_RESTORE: i32 = 9;
+    const SW_SHOW: i32 = 5;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn AllowSetForegroundWindow(dw_process_id: Dword) -> Bool;
+        fn AttachThreadInput(id_attach: Dword, id_attach_to: Dword, f_attach: Bool) -> Bool;
+        fn BringWindowToTop(hwnd: Hwnd) -> Bool;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(Hwnd, Lparam) -> Bool,
+            l_param: Lparam,
+        ) -> Bool;
+        fn GetForegroundWindow() -> Hwnd;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut Dword) -> Dword;
+        fn IsIconic(hwnd: Hwnd) -> Bool;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+        fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> Dword;
+    }
+
+    struct SearchCtx {
+        target_pid: Dword,
+        found_hwnd: Hwnd,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: Lparam) -> Bool {
+        let ctx = unsafe { &mut *(lparam as *mut c_void as *mut SearchCtx) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut window_pid: Dword = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut window_pid);
+        }
+        if window_pid == ctx.target_pid {
+            ctx.found_hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    pub fn allow_set_foreground(pid: u32) {
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
+
+    pub fn focus_pid_window(pid: u32) -> bool {
+        let mut ctx = SearchCtx {
+            target_pid: pid,
+            found_hwnd: 0,
+        };
+        unsafe {
+            EnumWindows(enum_proc, (&mut ctx as *mut SearchCtx as *mut c_void) as Lparam);
+        }
+        let hwnd = ctx.found_hwnd;
+        if hwnd == 0 {
+            return false;
+        }
+
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let fg_hwnd = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if fg_hwnd != 0 {
+                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+
+            if fg_tid != 0 && fg_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 1);
+            }
+            if target_tid != 0 && target_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, target_tid, 1);
+            }
+
+            let ok = SetForegroundWindow(hwnd) != 0;
+            let _ = BringWindowToTop(hwnd);
+
+            if target_tid != 0 && target_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if fg_tid != 0 && fg_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+            ok || GetForegroundWindow() == hwnd
+        }
+    }
 }
 
 #[must_use]
@@ -2057,5 +2330,31 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "cancellation must not wait for 5s blocking work"
         );
+    }
+
+    #[tokio::test]
+    async fn fullscreen_options_roundtrip_and_cli_arg_dedup() {
+        let dir = polyio::tempdir().await.unwrap();
+        let game_dir = dir.dir_path();
+        tokio::fs::write(
+            game_dir.join("options.txt"),
+            "fov:0.0\r\nfullscreen:false\r\nmaxFps:260\r\n",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(read_options_fullscreen(game_dir).await, Some(false));
+        write_options_fullscreen(game_dir, true).await.unwrap();
+        assert_eq!(read_options_fullscreen(game_dir).await, Some(true));
+        let content = tokio::fs::read_to_string(game_dir.join("options.txt"))
+            .await
+            .unwrap();
+        assert!(content.contains("fullscreen:true"));
+        assert!(content.contains("maxFps:260"));
+
+        let mut args = vec!["--quickPlaySingleplayer".to_string(), "world".to_string()];
+        ensure_fullscreen_game_arg(&mut args);
+        ensure_fullscreen_game_arg(&mut args);
+        assert_eq!(args.iter().filter(|a| *a == "--fullscreen").count(), 1);
     }
 }

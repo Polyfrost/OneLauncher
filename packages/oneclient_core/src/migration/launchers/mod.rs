@@ -73,6 +73,9 @@ pub struct ExternalSettings {
     /// The Java major the instance ran on, when the source records one;
     /// `jvm_args` were written for it
     pub java_major: Option<u32>,
+    /// Resolved Java executable/root path recorded by the external launcher.
+    #[serde(default)]
+    pub java_path: Option<PathBuf>,
 }
 
 impl ExternalSettings {
@@ -84,12 +87,13 @@ impl ExternalSettings {
         self.jvm_args = None;
     }
 
-    /// Nothing to write into a settings profile; `java_major` describes the
-    /// source rather than being a setting itself
+    /// Nothing to write into a settings profile; `java_major` / `java_path` describe
+    /// the source rather than being a setting itself
     pub fn is_empty(&self) -> bool {
         *self
             == Self {
                 java_major: self.java_major,
+                java_path: self.java_path.clone(),
                 ..Self::default()
             }
     }

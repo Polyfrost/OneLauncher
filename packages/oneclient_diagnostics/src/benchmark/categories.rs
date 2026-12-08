@@ -52,8 +52,8 @@ pub fn is_benchmark_pinned_mod(name_or_id: &str) -> bool {
 }
 
 /// Identifies OneClient core mods and Spark/Fabric API that must stay enabled in Pass 2
-/// (`Base Vanilla`) so OneClient boots cleanly and Spark captures profiling telemetry while
-/// performance mods and external mods are disabled.
+/// (`External mods disabled`) so OneClient boots cleanly and Spark captures profiling telemetry
+/// while performance mods and external mods are disabled.
 #[must_use]
 pub fn is_oneclient_base_or_spark_mod(name_or_id: &str) -> bool {
     let lower = normalize_mod_token(name_or_id);

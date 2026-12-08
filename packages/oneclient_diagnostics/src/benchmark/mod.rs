@@ -61,7 +61,7 @@ pub enum BenchmarkMode {
 impl fmt::Display for BenchmarkMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Standard => "Standard (Three-Pass: Current -> Vanilla -> Safe Mode)",
+            Self::Standard => "Standard (Three-Pass: Current -> External mods disabled -> Safe Mode)",
             Self::AdvancedDiagnostics => "Advanced Diagnostics (5-Pass Category Search)",
         })
     }
@@ -340,8 +340,8 @@ pub fn build_benchmark_plan(
 fn build_standard_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
     let all_ids: Vec<String> = active_mods.iter().map(|m| m.id.clone()).collect();
 
-    // Pass 2: Base Vanilla — disable external and performance mods, keeping only OneClient core,
-    // Spark, and their recursive required dependencies.
+    // Pass 2: External mods disabled — disable external and performance mods, keeping only
+    // OneClient core, Spark, and their recursive required dependencies.
     let vanilla_seeds: HashSet<String> = active_mods
         .iter()
         .filter(|m| {
@@ -394,7 +394,7 @@ fn build_standard_passes(active_mods: &[&ModEntry]) -> Vec<BenchmarkPass> {
         BenchmarkPass {
             index: 2,
             id: "standard_pass_2_vanilla".to_string(),
-            label: "Pass 2: Base Vanilla (OneClient Core + Spark)".to_string(),
+            label: "Pass 2: External mods disabled".to_string(),
             kind: BenchmarkPassKind::StandardVanilla,
             graphics_backend: GraphicsBackend::OpenGl,
             excluded_categories: vec![

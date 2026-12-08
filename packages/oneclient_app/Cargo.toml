@@ -138,6 +138,13 @@ timestamp-url = "https://timestamp.digicert.com"
 [package.metadata.packager.nsis]
 # Without one the installer ships the stock NSIS icon (upstream never set one).
 installer-icon = "icons/icon.ico"
+# The uninstaller shows an unchecked "delete app data" checkbox listing these.
+# %APPDATA%\Polyfrost\OneClient is the data dir the launcher resolves on Windows;
+# the %LOCALAPPDATA% copy only exists for installs that migrated from 1.x.
+appdata-paths = [
+  "$APPDATA/Polyfrost/OneClient",
+  "$LOCALAPPDATA/Polyfrost/OneClient",
+]
 preinstall-section = """
 Section "-OneClientWaitForExit"
   ; The updater starts this installer unattended and then quits. The packager's own

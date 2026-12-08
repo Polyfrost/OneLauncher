@@ -44,6 +44,7 @@ pub fn memory_field(
         .child(
             TextInput::new(memory)
                 .width(Size::px(90.))
+                .height(Size::px(34.))
                 .placeholder(placeholder.to_string())
                 .on_validate(validate_memory)
                 .trailing(
@@ -53,4 +54,36 @@ pub fn memory_field(
                         .color(colors::fg_secondary()),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use freya_testing::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn the_memory_input_and_dropdown_share_one_height() {
+        let test = launch_test(|| {
+            memory_field(use_state(|| String::new()), "Default", 2048).into_element()
+        });
+        for _ in 0..5 {
+            test.sync_and_update();
+        }
+
+        let height_of = |fill| {
+            test.find(|node, element| {
+                Rect::try_downcast(element)
+                    .filter(|rect| rect.style.background == Fill::Color(fill))
+                    .map(|_| node.layout().area.height())
+            })
+            .unwrap()
+        };
+        let dropdown = height_of(colors::ghost_overlay());
+        let input = height_of(colors::component_bg());
+        assert!(
+            (dropdown - input).abs() <= 1.,
+            "dropdown {dropdown}px and input {input}px must line up"
+        );
+    }
 }

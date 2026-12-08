@@ -208,20 +208,19 @@ impl Actions {
     pub async fn refresh_cloud_sync(&self) {
         let Some(engine) = cloud_engine() else { return };
         let Ok(state) = launcher::state() else { return };
-        let service_off = SERVICE_OFF.load(Ordering::Relaxed);
-        let fresh = off_ui(async move {
+        let mut fresh = off_ui(async move {
             match sync::current_account(&state).await {
                 Ok(account) => match engine.statuses(&account).await {
                     Ok(statuses) => CloudSyncState {
                         signed_in: true,
-                        service_off,
+                        service_off: false,
                         statuses,
                     },
                     Err(err) => {
                         tracing::warn!(error = %err, "could not read the cloud sync state");
                         CloudSyncState {
                             signed_in: true,
-                            service_off,
+                            service_off: false,
                             statuses: HashMap::new(),
                         }
                     }
@@ -230,6 +229,7 @@ impl Actions {
             }
         })
         .await;
+        fresh.service_off = fresh.signed_in && SERVICE_OFF.load(Ordering::Relaxed);
         let mut guard = self.station.clone().write_channel(AppChannel::CloudSync);
         if guard.cloud_sync != fresh {
             guard.cloud_sync = fresh;

@@ -1811,18 +1811,10 @@ impl Component for CloudSyncRow {
         }
 
         let on = status.is_some();
-        if cloud.service_off {
-            return settings_row_disabled(
-                IconType::DownloadCloud02,
-                t("oneclient.cluster.settings.cloud_sync.title"),
-                t("oneclient.cluster.settings.cloud_sync.unavailable"),
-                toggle_controlled(on, (|()| {}).into()),
-            )
-            .into_element();
-        }
-
+        let service_off = cloud.service_off;
         let busy = matches!(status, Some(SyncStatus::Syncing));
         let description = match &status {
+            _ if service_off => t("oneclient.cluster.settings.cloud_sync.unavailable").to_string(),
             None => t("oneclient.cluster.settings.cloud_sync.off").to_string(),
             Some(SyncStatus::Synced) => {
                 t("oneclient.cluster.settings.cloud_sync.synced").to_string()
@@ -1852,9 +1844,11 @@ impl Component for CloudSyncRow {
                 })
                 .into(),
             )
+            .disabled(service_off)
         };
 
         let action = match &status {
+            _ if service_off => None,
             Some(SyncStatus::Conflict { .. }) => {
                 let dispatch = dispatch.clone();
                 Some(
@@ -1899,14 +1893,27 @@ impl Component for CloudSyncRow {
             .maybe_child(action)
             .child(toggle);
 
-        rect()
-            .width(Size::fill())
-            .child(settings_row(
+        let row = if service_off {
+            settings_row_disabled(
                 IconType::DownloadCloud02,
                 t("oneclient.cluster.settings.cloud_sync.title"),
                 description,
                 trailing,
-            ))
+            )
+            .into_element()
+        } else {
+            settings_row(
+                IconType::DownloadCloud02,
+                t("oneclient.cluster.settings.cloud_sync.title"),
+                description,
+                trailing,
+            )
+            .into_element()
+        };
+
+        rect()
+            .width(Size::fill())
+            .child(row)
             .maybe_child(choosing.read().then(|| {
                 SyncFilesModal {
                     cluster_id,

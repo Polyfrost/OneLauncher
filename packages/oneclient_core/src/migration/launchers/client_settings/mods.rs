@@ -24,6 +24,11 @@ const EVERGREEN: &str = "org.polyfrost.evergreenhud.client.hud";
 const VANILLA: &str = "org.polyfrost.vanillahud.hud";
 const SPRINT_HUD: &str = "org.polyfrost.polysprint.client.PolySprintHud";
 
+/// The OneConfig HUD class an element becomes
+pub(super) fn hud_class_name(kind: &HudKind) -> String {
+    hud_class(kind).0
+}
+
 /// The OneConfig HUD class an element becomes, and whether OneConfig keeps
 /// a single copy of it under a fixed file name
 fn hud_class(kind: &HudKind) -> (String, Option<&'static str>) {
@@ -459,6 +464,9 @@ pub(super) fn ticks_to_hours(ticks: i64) -> f64 {
 /// Each feature writes every key it manages, OneClient's default where the
 /// other client said nothing, so all profiles hold the same keys
 fn features(f: &Features, files: &mut ProfileFiles) {
+    if let Some(macros) = &f.auto_text {
+        files.auto_text = macros.clone();
+    }
     // Toggle sprint: PolySprint on 1.8.9, the game's own option on newer
     // versions (what PolyPlus's setup sets too)
     let sprint = f.toggle_sprint.unwrap_or(false);

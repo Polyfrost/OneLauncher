@@ -40,6 +40,22 @@ pub struct HudBox {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// The OneClient HUD it becomes, which the game draws in its place
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud: Option<String>,
+    /// The point of it its position holds to, as fractions of its width
+    /// and height: a HUD of another size grows away from it
+    #[serde(default)]
+    pub ax: f64,
+    #[serde(default)]
+    pub ay: f64,
+    /// Its size against the HUD's own
+    #[serde(default = "unscaled")]
+    pub scale: f64,
+}
+
+fn unscaled() -> f64 {
+    1.
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +145,10 @@ pub fn hud_box(hud: &Hud) -> Option<HudBox> {
         y: round(top / SCREEN_H),
         w: round((w / SCREEN_W).min(1.)),
         h: round((h / SCREEN_H).min(1.)),
+        hud: Some(super::mods::hud_class_name(&hud.kind)),
+        ax: placement.align.fx(),
+        ay: placement.align.fy(),
+        scale: round(scale),
     })
 }
 

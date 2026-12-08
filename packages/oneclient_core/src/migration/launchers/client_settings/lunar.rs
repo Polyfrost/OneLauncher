@@ -20,8 +20,8 @@ use serde_json::{Map, Value};
 use super::crosshair;
 use super::keys;
 use super::model::{
-    Anchor, Argb, BlockOutline, Crosshair, Features, Hud, HudKind, Placement, SettingsProfile,
-    TextStyle,
+    Anchor, Argb, AutoTextMacro, BlockOutline, Crosshair, Features, Hud, HudKind, Placement,
+    SettingsProfile, TextStyle,
 };
 
 /// Mods Lunar turns on in a new profile; every other one starts off
@@ -59,7 +59,6 @@ const HOTBAR_REACH: f64 = 30.0;
 /// menu shows them under
 const UNMATCHED: &[(&str, &str)] = &[
     ("2D_ITEMS", "2D Items"),
-    ("AUTO_TEXT_HOTKEY", "Auto Text Hotkey"),
     ("COOLDOWNS", "Cooldowns"),
     ("F3_DISPLAY", "Custom F3"),
     ("FOG", "Fog Customizer"),
@@ -445,7 +444,50 @@ fn features(mods: &Map<String, Value>) -> Features {
     f.item_physics = Some(on("ITEM_PHYSICS"));
     f.fov_changer = Some(on("FOV"));
     f.chat_stacking = Some(on("CHAT") && boolean(opt("CHAT", "stackMessages")).unwrap_or(false));
+    f.auto_text = on("AUTO_TEXT_HOTKEY").then(|| auto_text(entry("AUTO_TEXT_HOTKEY")));
     f
+}
+
+/// Lunar's hotkeys, `1hotkey`, `2hotkey`... in order. Each holds its text
+/// (`text`, or `value` in older files), its key under its own name, and
+/// `<n>hotkeyShift`/`Control`/`Alt`
+fn auto_text(entry: &Map<String, Value>) -> Vec<AutoTextMacro> {
+    let Some(options) = entry.get("options").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut slots: Vec<(u32, &str, &Map<String, Value>)> = options
+        .iter()
+        .filter_map(|(name, slot)| {
+            let n = name.strip_suffix("hotkey")?.parse().ok()?;
+            Some((n, name.as_str(), slot.as_object()?))
+        })
+        .collect();
+    slots.sort_by_key(|(n, ..)| *n);
+    slots
+        .into_iter()
+        .filter_map(|(_, name, slot)| {
+            let text = slot
+                .get("text")
+                .or_else(|| slot.get("value"))
+                .and_then(Value::as_str)?
+                .trim();
+            if text.is_empty() {
+                return None;
+            }
+            let held = |suffix: &str| {
+                let v = slot.get(&format!("{name}{suffix}"));
+                boolean(v.and_then(|v| v.get("value")).or(v)).unwrap_or(false)
+            };
+            let modifiers = u8::from(held("Shift"))
+                | u8::from(held("Control")) << 1
+                | u8::from(held("Alt")) << 2;
+            Some(AutoTextMacro {
+                text: text.to_string(),
+                key: key_name(slot.get(name)).flatten(),
+                modifiers,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn read_profile(
@@ -669,6 +711,50 @@ mod tests {
             .unwrap();
         assert_eq!(simple.grid.unwrap().size, 9);
         assert!(p.unmatched.contains(&"Snaplook".to_string()));
+    }
+
+    #[test]
+    fn auto_text_hotkeys_come_over_in_order() {
+        // Both of Lunar's layouts: the newer one with modifier switches, and
+        // the older one keeping text and key under `value`
+        let newer = mods(json!({"AUTO_TEXT_HOTKEY": {"enabled": true, "options": {
+            "2hotkey": {"text": "/unnick", "2hotkey": "KEY_PERIOD", "2hotkeyShift": true, "2hotkeyAlt": true},
+            "1hotkey": {"text": "/l", "1hotkey": "KEY_L", "1hotkeyShift": false},
+            "3hotkey": {"text": "  "},
+        }}}));
+        let macros = features(&newer).auto_text.unwrap();
+        assert_eq!(
+            macros,
+            vec![
+                AutoTextMacro {
+                    text: "/l".into(),
+                    key: Some("key.keyboard.l".into()),
+                    modifiers: 0
+                },
+                AutoTextMacro {
+                    text: "/unnick".into(),
+                    key: Some("key.keyboard.period".into()),
+                    modifiers: 0b101
+                },
+            ]
+        );
+        let older = mods(json!({"AUTO_TEXT_HOTKEY": {"enabled": true, "options": {
+            "1hotkey": {"value": "/l", "1hotkey": {"value": "KEY_L"}},
+            "3hotkey": {"value": "/withdraw"},
+        }}}));
+        let macros = features(&older).auto_text.unwrap();
+        assert_eq!(macros[0].key.as_deref(), Some("key.keyboard.l"));
+        assert_eq!(
+            macros[1],
+            AutoTextMacro {
+                text: "/withdraw".into(),
+                key: None,
+                modifiers: 0
+            }
+        );
+        // Off unless turned on, like in Lunar
+        let off = mods(json!({"AUTO_TEXT_HOTKEY": {"options": {"1hotkey": {"value": "/l"}}}}));
+        assert_eq!(features(&off).auto_text, None);
     }
 
     #[test]

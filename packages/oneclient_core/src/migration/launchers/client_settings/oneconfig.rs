@@ -23,7 +23,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::model::SettingsProfile;
+use super::keys;
+use super::model::{AutoTextMacro, SettingsProfile};
 use super::mods;
 use crate::LauncherResult;
 
@@ -53,6 +54,8 @@ pub(super) struct ProfileFiles {
     pub configs: BTreeMap<String, Map<String, Value>>,
     /// Mods OneConfig switches through `disabled-mods`: `true` turns one off
     pub disabled_mods: BTreeMap<String, bool>,
+    /// AutoText's macros, added to the ones there
+    pub auto_text: Vec<AutoTextMacro>,
     /// Files outside OneConfig, read from `config/` whatever profile is
     /// active; only the active profile's are written
     pub global: Global,
@@ -190,6 +193,13 @@ pub enum FileOp {
     },
     /// Writes `text` unless the file is there
     CreateFile { path: String, text: String },
+    /// Adds `macros` to AutoText's in the file and turns AutoText on. Keys
+    /// are names: whoever carries it out turns them into the key codes of
+    /// the game it runs in, which differ between versions
+    AutoText {
+        path: String,
+        macros: Vec<AutoTextMacro>,
+    },
 }
 
 /// Where one source profile lands and what lands there
@@ -303,6 +313,12 @@ fn profile_ops(dir: &str, files: &ProfileFiles) -> Vec<FileOp> {
         ops.push(FileOp::CreateFile {
             path: "config/vanillahud-migration".into(),
             text: VANILLAHUD_MIGRATION.into(),
+        });
+    }
+    if !files.auto_text.is_empty() {
+        ops.push(FileOp::AutoText {
+            path: format!("{dir}/autotext.json"),
+            macros: files.auto_text.clone(),
         });
     }
     if !files.disabled_mods.is_empty() {
@@ -514,7 +530,8 @@ impl Executor {
             | FileOp::SetLines { path, .. }
             | FileOp::EditLineSet { path, .. }
             | FileOp::AddToJsonArray { path, .. }
-            | FileOp::CreateFile { path, .. } => path,
+            | FileOp::CreateFile { path, .. }
+            | FileOp::AutoText { path, .. } => path,
         };
         let Some(path) = self.resolve(relative) else {
             tracing::warn!(
@@ -581,9 +598,58 @@ impl Executor {
                     self.write_text(&path, text.clone()).await?;
                 }
             }
+            FileOp::AutoText { macros, .. } => {
+                let mut base = Self::read_object(&path).await.unwrap_or_default();
+                let before = base.clone();
+                add_auto_text(&mut base, macros, keys::to_glfw);
+                if base != before || !path.is_file() {
+                    self.write_json(&path, &base).await?;
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// AutoText's settings with `macros` added after the ones there, skipping
+/// any whose text it already sends; `code` turns a key name into a key code
+pub(super) fn add_auto_text(
+    config: &mut Map<String, Value>,
+    macros: &[AutoTextMacro],
+    code: impl Fn(&str) -> Option<i64>,
+) {
+    let mut payload: Map<String, Value> = config
+        .get("macrosJson")
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .filter(|p: &Map<String, Value>| p.get("version").and_then(Value::as_i64) == Some(1))
+        .unwrap_or_default();
+    let mut list = payload
+        .remove("macros")
+        .and_then(|m| match m {
+            Value::Array(list) => Some(list),
+            _ => None,
+        })
+        .unwrap_or_default();
+    for (i, m) in macros.iter().enumerate() {
+        if list
+            .iter()
+            .any(|e| e.get("text").and_then(Value::as_str) == Some(m.text.as_str()))
+        {
+            continue;
+        }
+        let keys: Vec<i64> = m.key.as_deref().and_then(&code).into_iter().collect();
+        list.push(json!({
+            "id": format!("imported-{}", i + 1),
+            "text": m.text,
+            "enabled": true,
+            "delivery": "SEND",
+            "binding": {"keys": keys, "mouseButtons": [], "modifiers": m.modifiers},
+        }));
+    }
+    let payload = json!({"version": 1, "macros": list});
+    config.insert("enabled".into(), Value::Bool(true));
+    config.insert("macrosJson".into(), Value::String(payload.to_string()));
 }
 
 /// Replaces each `key<sep>...` line, appending keys not there yet
@@ -754,6 +820,41 @@ mod tests {
             "version:3955\nkey_key.attack:key.mouse.left\ntoggleSprint:true\n"
         );
         assert_eq!(set_lines("", ":", &[("a".into(), "b".into())]), "a:b\n");
+    }
+
+    #[test]
+    fn auto_text_adds_to_the_macros_there() {
+        let existing =
+            json!({"version": 1, "macros": [{"id": "mine", "text": "/l", "enabled": true}]});
+        let mut config = Map::new();
+        config.insert("macrosJson".into(), Value::String(existing.to_string()));
+        let macros = vec![
+            AutoTextMacro {
+                text: "/l".into(),
+                key: Some("key.keyboard.l".into()),
+                modifiers: 0,
+            },
+            AutoTextMacro {
+                text: "/unnick".into(),
+                key: Some("key.keyboard.period".into()),
+                modifiers: 1,
+            },
+            AutoTextMacro {
+                text: "/withdraw".into(),
+                key: None,
+                modifiers: 0,
+            },
+        ];
+        add_auto_text(&mut config, &macros, keys::to_glfw);
+        assert_eq!(config["enabled"], Value::Bool(true));
+        let payload: Value = serde_json::from_str(config["macrosJson"].as_str().unwrap()).unwrap();
+        let list = payload["macros"].as_array().unwrap();
+        assert_eq!(list.len(), 3, "the /l already there is not doubled");
+        assert_eq!(list[0]["id"], "mine");
+        assert_eq!(list[1]["text"], "/unnick");
+        assert_eq!(list[1]["binding"]["keys"], json!([46]));
+        assert_eq!(list[1]["binding"]["modifiers"], 1);
+        assert_eq!(list[2]["binding"]["keys"], json!([]));
     }
 
     #[test]

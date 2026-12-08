@@ -105,6 +105,11 @@ pub(super) fn from_glfw(code: i64) -> Option<String> {
     Some(format!("key.keyboard.{name}"))
 }
 
+/// `key.keyboard.v` → GLFW's code for it, the inverse of [`from_glfw`]
+pub(super) fn to_glfw(name: &str) -> Option<i64> {
+    (1..=348).find(|code| from_glfw(*code).as_deref() == Some(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +140,8 @@ mod tests {
         assert_eq!(from_glfw(341).as_deref(), Some("key.keyboard.left.control"));
         assert_eq!(from_glfw(294).as_deref(), Some("key.keyboard.f5"));
         assert_eq!(from_glfw(0), None);
+        assert_eq!(to_glfw("key.keyboard.l"), Some(76));
+        assert_eq!(to_glfw("key.keyboard.period"), Some(46));
+        assert_eq!(to_glfw("key.keyboard.nonsense"), None);
     }
 }

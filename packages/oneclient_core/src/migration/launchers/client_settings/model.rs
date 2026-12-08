@@ -215,6 +215,18 @@ pub struct Features {
     pub item_physics: Option<bool>,
     pub chat_stacking: Option<bool>,
     pub fov_changer: Option<bool>,
+    /// Chat messages sent with a key, in the order the other client lists them
+    pub auto_text: Option<Vec<AutoTextMacro>>,
+}
+
+/// One message the other client sends when a key is pressed
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoTextMacro {
+    pub text: String,
+    /// `None` when the other client had no key for it
+    pub key: Option<KeyName>,
+    /// Held with the key, as AutoText keeps them: shift 1, control 2, alt 4
+    pub modifiers: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

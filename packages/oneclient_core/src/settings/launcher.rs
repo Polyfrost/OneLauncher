@@ -49,7 +49,9 @@ pub struct ViewState {
     pub filters: BTreeMap<String, String>,
 }
 
-pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+pub const CURRENT_SETTINGS_VERSION: u32 = 3;
+
+const LEGACY_DEFAULT_MEM_MAX: u32 = 4096;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -68,6 +70,9 @@ pub struct LauncherSettings {
     pub show_tray_icon: bool,
     pub dynamic_background_enabled: bool,
     pub start_maximized: bool,
+    /// Windows only: `None` detects whether the GPU needs the frame-style workaround,
+    /// `Some(true)`/`Some(false)` forces it on or off
+    pub window_frame_fix: Option<bool>,
     pub animations_enabled: bool,
     pub theme: String,
     pub accent_color: Option<String>,
@@ -88,6 +93,7 @@ pub struct LauncherSettings {
     pub custom_api_endpoint: Option<String>,
     pub custom_meta_url_base: Option<String>,
     pub custom_plus_endpoint: Option<String>,
+    pub nightly_bundles: bool,
     pub data_dir: Option<PathBuf>,
     pub previous_data_dir: Option<PathBuf>,
 }
@@ -110,7 +116,17 @@ impl LauncherSettings {
             // dedicated clusters plus one shared cluster may now run together
             self.allow_parallel_running_clusters = true;
         }
+        if self.settings_version < 3 {
+            self.forget_stored_default_memory(oneclient_common::default_mem_max());
+        }
         self.settings_version = CURRENT_SETTINGS_VERSION;
+    }
+
+    fn forget_stored_default_memory(&mut self, default_mb: u32) {
+        let mem_max = &mut self.global_game_settings.mem_max;
+        if matches!(*mem_max, Some(mb) if mb == LEGACY_DEFAULT_MEM_MAX || mb == default_mb) {
+            *mem_max = None;
+        }
     }
 }
 
@@ -127,10 +143,12 @@ impl Default for LauncherSettings {
             allow_parallel_running_clusters: true,
             launch_behaviour: LaunchBehaviour::default(),
             open_game_log_on_launch: true,
-            run_in_background: false,
+            // Mac apps stay in the Dock when their window closes
+            run_in_background: cfg!(target_os = "macos"),
             show_tray_icon: true,
             dynamic_background_enabled: true,
             start_maximized: false,
+            window_frame_fix: None,
             animations_enabled: true,
             theme: "dark".to_string(),
             accent_color: None,
@@ -151,8 +169,28 @@ impl Default for LauncherSettings {
             custom_api_endpoint: None,
             custom_meta_url_base: None,
             custom_plus_endpoint: None,
+            nightly_bundles: false,
             data_dir: None,
             previous_data_dir: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn migrated(mem_max: Option<u32>, default_mb: u32) -> Option<u32> {
+        let mut settings = LauncherSettings::default();
+        settings.global_game_settings.mem_max = mem_max;
+        settings.forget_stored_default_memory(default_mb);
+        settings.global_game_settings.mem_max
+    }
+
+    #[test]
+    fn only_a_stored_default_heap_is_cleared() {
+        assert_eq!(migrated(Some(4096), 3072), None);
+        assert_eq!(migrated(Some(3072), 3072), None);
+        assert_eq!(migrated(Some(6144), 3072), Some(6144));
     }
 }

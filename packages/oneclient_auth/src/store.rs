@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use uuid::Uuid;
 
 use oneclient_common::paths;
-use oneclient_events::EventBus;
 
 use crate::data::{AccountKind, MinecraftAccount};
 use crate::error::{AuthError, AuthResult};
@@ -27,6 +27,8 @@ struct Backing {
     /// Both unset means the default locations, resolved on first save
     file: Option<PathBuf>,
     vault: Option<Vault>,
+    /// The file as last read or written, to notice when the game changes it
+    stamp: Option<(SystemTime, u64)>,
 }
 
 impl std::fmt::Debug for Backing {
@@ -52,17 +54,8 @@ impl CredentialsStore {
     }
 
     pub async fn load_from(path: PathBuf, mut vault: Vault) -> AuthResult<Self> {
-        let mut store = if path.exists() {
-            match polyio::read_json::<Self>(&path).await {
-                Ok(store) => store,
-                Err(err) => {
-                    tracing::warn!("failed to read auth file: {err}");
-                    Self::default()
-                }
-            }
-        } else {
-            Self::default()
-        };
+        let stamp = stamp(&path);
+        let mut store = Self::read(&path).await.unwrap_or_default();
 
         let secrets = vault.load().await;
         let mut migrate = false;
@@ -78,6 +71,7 @@ impl CredentialsStore {
         store.backing = Backing {
             file: Some(path),
             vault: Some(vault),
+            stamp,
         };
 
         if migrate {
@@ -85,6 +79,64 @@ impl CredentialsStore {
             store.save().await?;
         }
         Ok(store)
+    }
+
+    async fn read(path: &Path) -> Option<Self> {
+        if !path.exists() {
+            return Some(Self::default());
+        }
+
+        // Older builds left the file readable by everyone
+        if let Err(err) = polyio::set_owner_only(path) {
+            tracing::warn!("failed to restrict the auth file to its owner: {err}");
+        }
+
+        match polyio::read_json(path).await {
+            Ok(store) => Some(store),
+            Err(err) => {
+                tracing::warn!("failed to read auth file: {err}");
+                None
+            }
+        }
+    }
+
+    /// Picks up accounts and the default the game changed in `auth.json`.
+    /// The file holds no tokens, so an account keeps the ones already known
+    /// unless the game wrote its own, which then move to the vault
+    pub async fn reload_if_changed(&mut self) {
+        let Some(path) = self.backing.file.clone() else {
+            return;
+        };
+        let disk_stamp = stamp(&path);
+        if disk_stamp.is_none() || disk_stamp == self.backing.stamp {
+            return;
+        }
+
+        tracing::debug!("auth file changed on disk, reloading");
+        self.backing.stamp = disk_stamp;
+        let Some(mut fresh) = Self::read(&path).await else {
+            return;
+        };
+
+        let mut migrate = false;
+        for account in fresh.users.values_mut() {
+            let wrote_tokens =
+                !account.access_token.is_empty() || !account.refresh_token.is_empty();
+            migrate |= wrote_tokens;
+            if !wrote_tokens && let Some(known) = self.users.get(&account.id) {
+                account.access_token = known.access_token.clone();
+                account.refresh_token = known.refresh_token.clone();
+            }
+        }
+        self.users = fresh.users;
+        self.default_user = fresh.default_user;
+
+        if migrate {
+            tracing::info!("moving account tokens the game wrote into the secret store");
+            if let Err(err) = self.save().await {
+                tracing::warn!("failed to move account tokens into the secret store: {err}");
+            }
+        }
     }
 
     /// Secrets first, then the stripped records: a crash in between leaves
@@ -130,7 +182,8 @@ impl CredentialsStore {
                 .collect(),
             default_user: &self.default_user,
         };
-        polyio::write_json_atomic(&path, &stripped).await?;
+        polyio::write_json_atomic_private(&path, &stripped).await?;
+        self.backing.stamp = stamp(&path);
         Ok(())
     }
 
@@ -152,7 +205,6 @@ impl CredentialsStore {
     pub async fn commit_account(
         &mut self,
         account: MinecraftAccount,
-        events: &EventBus,
     ) -> AuthResult<MinecraftAccount> {
         self.users.insert(account.id, account.clone());
 
@@ -162,10 +214,6 @@ impl CredentialsStore {
 
         self.save().await?;
         tracing::debug!("committed account to credentials store");
-        events
-            .notify("Account added")
-            .body(format!("Signed in as {}", account.username))
-            .send();
         Ok(account)
     }
 
@@ -317,6 +365,11 @@ pub(crate) fn is_transient_auth_error(err: &AuthError) -> bool {
     )
 }
 
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -394,5 +447,71 @@ mod tests {
 
         let stored = String::from_utf8(backend.data.lock().unwrap().clone().unwrap()).unwrap();
         assert!(!stored.contains("refresh-value"), "{stored}");
+    }
+
+    /// What a game does when it switches accounts: rewrite the file in place
+    fn rewrite_as_the_game(path: &std::path::Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let saved_at = std::fs::metadata(path).unwrap().modified().unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        edit(&mut json);
+        std::fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(saved_at)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_user_switched_by_the_game_is_picked_up() {
+        let dir = polyio::tempdir().await.unwrap();
+        let path = dir.dir_path().join("auth.json");
+        let backend = MemoryBackend::default();
+        let mut store = CredentialsStore::load_from(path.clone(), vault(dir.dir_path(), &backend))
+            .await
+            .unwrap();
+        store.users.insert(ID, account("refresh-value"));
+        store.default_user = Some(ID);
+        store.save().await.unwrap();
+
+        let mut third = account("");
+        third.id = Uuid::from_u128(9);
+        third.username = "Third".into();
+        third.access_token.clear();
+        rewrite_as_the_game(&path, |json| {
+            json["users"][third.id.to_string()] = serde_json::to_value(&third).unwrap();
+            json["default_user"] = serde_json::json!(third.id);
+        });
+        store.reload_if_changed().await;
+
+        assert_eq!(store.resolve_default_id().await.unwrap(), Some(third.id));
+        assert_eq!(store.users[&ID].refresh_token, "refresh-value");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("refresh-value"), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn tokens_a_game_writes_move_to_the_vault() {
+        let dir = polyio::tempdir().await.unwrap();
+        let path = dir.dir_path().join("auth.json");
+        let backend = MemoryBackend::default();
+        let mut store = CredentialsStore::load_from(path.clone(), vault(dir.dir_path(), &backend))
+            .await
+            .unwrap();
+        store.users.insert(ID, account("refresh-value"));
+        store.save().await.unwrap();
+
+        rewrite_as_the_game(&path, |json| {
+            json["users"][ID.to_string()]["refresh_token"] = serde_json::json!("rotated");
+        });
+        store.reload_if_changed().await;
+
+        assert_eq!(store.users[&ID].refresh_token, "rotated");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("rotated"), "{on_disk}");
+        let stored = String::from_utf8(backend.data.lock().unwrap().clone().unwrap()).unwrap();
+        assert!(stored.contains("rotated"), "{stored}");
     }
 }

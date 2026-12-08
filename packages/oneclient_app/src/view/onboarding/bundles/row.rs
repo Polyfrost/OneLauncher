@@ -8,7 +8,7 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::{ImageFallbackExt, border_all_color};
 use crate::utils::format_size;
 
-pub(super) const CARD_GRID_H: f32 = 148.;
+pub(super) const CARD_GRID_H: f32 = 164.;
 pub(super) const GRID_GAP: f32 = 10.;
 
 #[derive(PartialEq)]
@@ -68,6 +68,7 @@ impl Component for OnboardingModCard {
                             .font_size(text_size(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
                             .color(colors::fg_primary().with_a(alpha)),
                     )
@@ -80,6 +81,7 @@ impl Component for OnboardingModCard {
                                 ))
                                 .font_size(text_size(10.))
                                 .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
                                 .width(Size::fill())
                                 .color(colors::fg_secondary().with_a(alpha)),
                         )
@@ -96,6 +98,7 @@ impl Component for OnboardingModCard {
                 .text(self.description.clone())
                 .font_size(text_size(11.))
                 .max_lines(3)
+                .text_overflow(TextOverflow::Ellipsis)
                 .width(Size::fill())
                 .color(colors::fg_secondary().with_a(alpha))
                 .into_element()
@@ -120,6 +123,8 @@ impl Component for OnboardingModCard {
                     .vertical()
                     .width(Size::fill())
                     .height(Size::flex(1.0))
+                    .content(Content::Flex)
+                    .overflow(Overflow::Clip)
                     .maybe_child(description),
             )
             .child(

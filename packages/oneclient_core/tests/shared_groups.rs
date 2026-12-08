@@ -50,9 +50,15 @@ async fn each_shared_folder_holds_only_its_own_clusters_packs() {
             let source = dir.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(&source, pack(name)).unwrap();
-            PackageStore::import_local_file(&source, ContentType::ResourcePack, cluster_id, &ctx)
-                .await
-                .unwrap();
+            PackageStore::import_local_file(
+                &source,
+                None,
+                ContentType::ResourcePack,
+                cluster_id,
+                &ctx,
+            )
+            .await
+            .unwrap();
             std::fs::remove_file(&source).ok();
         }
     };
@@ -118,15 +124,36 @@ async fn each_shared_folder_holds_only_its_own_clusters_packs() {
         "picking a folder stores its name as it is on disk"
     );
 
-    materialize_content(&state.services, &alpha, &friends, false, false)
-        .await
-        .unwrap();
-    materialize_content(&state.services, &gamma, &family, false, false)
-        .await
-        .unwrap();
-    materialize_content(&state.services, &beta, &friends, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &alpha,
+        &friends,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &gamma,
+        &family,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &beta,
+        &friends,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
 
     assert!(
         friends.join("resourcepacks/friends.zip").exists(),
@@ -157,12 +184,26 @@ async fn each_shared_folder_holds_only_its_own_clusters_packs() {
     join_shared_folder(&state.services, &beta).await;
     assert_eq!(beta.game_dir().unwrap(), family);
 
-    materialize_content(&state.services, &beta, &family, false, false)
-        .await
-        .unwrap();
-    materialize_content(&state.services, &alpha, &friends, false, false)
-        .await
-        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &beta,
+        &family,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &alpha,
+        &friends,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
 
     assert!(
         friends.join("resourcepacks/friends.zip").exists(),

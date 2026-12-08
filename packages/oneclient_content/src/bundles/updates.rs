@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use oneclient_db::dao::artifact as artifact_dao;
@@ -58,6 +58,8 @@ impl Default for Prefetches {
 }
 
 pub const BUNDLE_APPLY_BUDGET: Duration = Duration::from_secs(60);
+/// Longer launch budget for an instance with no bundle files yet, so it doesn't start with an empty mods folder
+pub(crate) const FIRST_BUNDLE_INSTALL_BUDGET: Duration = Duration::from_secs(5 * 60);
 
 fn prefetch_key(file: &BundleFile) -> String {
     let sha1 = match &file.kind {
@@ -77,7 +79,11 @@ fn shared_prefetch(
     ctx: &ContentCtx,
 ) -> SharedPrefetch {
     let key = prefetch_key(file);
-    let mut running = ctx.prefetches.running.lock().unwrap();
+    let mut running = ctx
+        .prefetches
+        .running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if let Some((task, source)) = running.get(&key) {
         if let Some(child) = child {
             source.mirror_into(child.clone());
@@ -97,7 +103,11 @@ fn shared_prefetch(
         async move {
             let _permit = ctx.prefetches.permits.acquire().await;
             let fetched = prefetch_bundle_file(&file, Some(&source), &ctx).await;
-            ctx.prefetches.running.lock().unwrap().remove(&key);
+            ctx.prefetches
+                .running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
             fetched.map_err(|err| format!("{err:#}"))
         }
     });
@@ -137,7 +147,7 @@ pub(crate) async fn prefetch_until(
 
 fn cluster_lock(cluster_id: i64) -> Arc<AsyncMutex<()>> {
     let locks = CLUSTER_UPDATE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = locks.lock().unwrap();
+    let mut map = locks.lock().unwrap_or_else(PoisonError::into_inner);
     map.entry(cluster_id)
         .or_insert_with(|| Arc::new(AsyncMutex::new(())))
         .clone()
@@ -161,10 +171,7 @@ pub async fn cluster_has_bundle_content(cluster_id: i64, ctx: &ContentCtx) -> Co
         return Ok(false);
     }
 
-    if !bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
-        .await?
-        .is_empty()
-    {
+    if bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? {
         return Ok(true);
     }
 
@@ -329,6 +336,8 @@ async fn check_bundle_updates_inner(
     let external_ids = external_ids_by_sha1(&archives);
     let mut updates_available = Vec::new();
     let mut removals_available = Vec::new();
+    let suppressors =
+        overrides_outside_declined(cluster_id, &archives, overrides.to_vec(), ctx).await?;
 
     for bundle_pkg in &bundle_packages {
         let Some(pkg_id) = &bundle_pkg.package_id else {
@@ -406,7 +415,8 @@ async fn check_bundle_updates_inner(
             let user_disabled = matches!(
                 overrides_map.get(&(bundle_name.clone(), pkg_id.clone())),
                 Some(OverrideType::Disabled | OverrideType::Removed)
-            );
+            ) || find_user_suppression(&suppressors, pkg_id)
+                == Some(OverrideType::Removed);
             let still_shipped = shipped_keys_by_bundle
                 .get(bundle_name)
                 .is_some_and(|keys| keys.contains(&installed_key));
@@ -436,9 +446,9 @@ async fn check_bundle_updates_inner(
     updates_available.retain(|u| {
         let file_id = u.new_file.kind.package_id();
         !matches!(
-            overrides_map.get(&(u.bundle_name.clone(), file_id)),
+            overrides_map.get(&(u.bundle_name.clone(), file_id.clone())),
             Some(OverrideType::Removed)
-        )
+        ) && find_user_suppression(&suppressors, &file_id) != Some(OverrideType::Removed)
     });
 
     let addition_eligible_bundles = addition_eligible_bundles(
@@ -491,7 +501,8 @@ async fn check_bundle_updates_inner(
             let file_id = file.kind.package_id();
             let user_override = overrides_map
                 .get(&(archive.manifest.name.clone(), file_id.clone()))
-                .copied();
+                .copied()
+                .or_else(|| find_user_suppression(&suppressors, &file_id));
 
             let file_key = file.kind.bundle_key();
             let exact_file_installed = matches!(
@@ -500,6 +511,10 @@ async fn check_bundle_updates_inner(
                     if planned_addition_keys.contains(&external_bundle_key(&ext.sha1))
             );
             if planned_addition_keys.contains(&file_key) || exact_file_installed {
+                continue;
+            }
+
+            if find_user_suppression(overrides, &file_id) == Some(OverrideType::Removed) {
                 continue;
             }
 
@@ -708,6 +723,17 @@ pub async fn apply_bundle_updates_with(
         return Ok(result);
     }
 
+    let on_before: HashSet<String> = if has_downloads {
+        PackageStore::list_linked_artifacts(cluster_id, ctx)
+            .await?
+            .into_iter()
+            .filter(|artifact| artifact.enabled)
+            .map(|artifact| artifact.hash)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     let wants = match PackageStore::get_cluster(cluster_id, ctx).await {
         Ok(cluster) => crate::modpacks::imported_wants(&cluster).await,
         Err(_) => Vec::new(),
@@ -745,7 +771,7 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(hash) => reconcile_update(&update, &hash, &suppressing, ctx).await,
+            Ok(hash) => reconcile_update(&update, &hash, &suppressing, &on_before, ctx).await,
             Err(err) => Err(err),
         };
         match applied {
@@ -777,7 +803,7 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(hash) => reconcile_addition(&addition, &hash, &suppressing, ctx).await,
+            Ok(hash) => reconcile_addition(&addition, &hash, &suppressing, &on_before, ctx).await,
             Err(err) => Err(err),
         };
         match applied {
@@ -912,17 +938,34 @@ async fn queue_optional_offers(
     }
 }
 
+async fn settle_bundle_file(
+    cluster_id: i64,
+    hash: &str,
+    suppression: Option<OverrideType>,
+    already_on: bool,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    if already_on {
+        PackageStore::set_artifact_enabled_to(cluster_id, hash, true, ctx).await?;
+    } else {
+        set_artifact_enabled_to(cluster_id, hash, !disable_was_deliberate(suppression), ctx)
+            .await?;
+    }
+    Ok(())
+}
+
 #[tracing::instrument(level = "debug", skip_all, fields(cluster_id = update.cluster_id, bundle = %update.bundle_name, new_version = %update.new_version_id))]
 async fn reconcile_update(
     update: &BundlePackageUpdate,
     hash: &str,
     overrides: &[ClusterBundleOverrideRow],
+    on_before: &HashSet<String>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     let file_id = update.new_file.kind.package_id();
     let suppression = find_user_suppression(overrides, &file_id);
-    let enabled = !disable_was_deliberate(suppression);
-    set_artifact_enabled_to(update.cluster_id, hash, enabled, ctx).await?;
+    let already_on = on_before.contains(hash) || on_before.contains(&update.installed_hash);
+    settle_bundle_file(update.cluster_id, hash, suppression, already_on, ctx).await?;
 
     if hash != update.installed_hash {
         artifact_dao::set_seen_status(&ctx.db, update.cluster_id, hash, SeenStatus::Updated)
@@ -938,12 +981,19 @@ async fn reconcile_addition(
     addition: &BundlePackageAddition,
     hash: &str,
     overrides: &[ClusterBundleOverrideRow],
+    on_before: &HashSet<String>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     let file_id = addition.new_file.kind.package_id();
     let suppression = find_user_suppression(overrides, &file_id);
-    let enabled = !disable_was_deliberate(suppression);
-    set_artifact_enabled_to(addition.cluster_id, hash, enabled, ctx).await?;
+    settle_bundle_file(
+        addition.cluster_id,
+        hash,
+        suppression,
+        on_before.contains(hash),
+        ctx,
+    )
+    .await?;
 
     artifact_dao::set_seen_status(&ctx.db, addition.cluster_id, hash, SeenStatus::New).await?;
 
@@ -1057,13 +1107,14 @@ pub async fn get_bundles_with_update_status(
         &overrides_map,
     )
     .await?;
+    let accepted = accepted_bundles(cluster_id, ctx).await?;
     // Kept apart from `live_bundles` so awaiting a first install alone gives no opt-out ownership
     let awaiting_install = bundles_awaiting_first_install(
         &archives,
         &bundle_packages,
         &all_linked_by_hash,
         &overrides_map,
-        &accepted_bundles(cluster_id, ctx).await?,
+        &accepted,
         &live_bundles,
     );
 
@@ -1130,6 +1181,7 @@ pub async fn get_bundles_with_update_status(
 
         results.push(BundleWithUpdateStatus {
             opted_in_types,
+            taken: takes_bundle(&archive, &accepted),
             archive,
             files,
             has_updates,
@@ -1754,7 +1806,7 @@ mod tests {
             unreachable_file(),
             external_revision,
         ] {
-            let _ = shared_prefetch(&file, None, &ctx);
+            drop(shared_prefetch(&file, None, &ctx));
         }
 
         assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 7);

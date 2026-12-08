@@ -3,8 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use freya::prelude::spawn_in_window;
-use freya::query::{MutationStateData, UseMutation};
+use freya::prelude::spawn_global;
 use freya::radio::RadioStation;
 use oneclient_auth::MinecraftAccount;
 use oneclient_common::GameLoader;
@@ -302,19 +301,15 @@ async fn refresh_conversations(station: Station) -> bool {
     }
 
     let ticket = next_ticket(&CONVERSATIONS_TICKET);
-    let (first, special_target) = tokio::join!(
+    let (first, special) = tokio::join!(
         client.groups_page(None, GROUPS_PAGE),
-        client.is_special_chat_target()
+        client.special_chat()
     );
     if owner_of(station) != owner {
         return false;
     }
-    if let Ok(special_target) = special_target {
-        station
-            .clone()
-            .write_channel(AppChannel::Chat)
-            .chat
-            .special_target = special_target;
+    if let Ok(special) = special {
+        apply_special(station, special);
     }
 
     let page = match first {
@@ -935,6 +930,20 @@ async fn deliver(station: Station, group_id: i32, key: Uuid, content: String) {
                 .fail_send(group_id, key);
         }
     }
+
+    if station.peek().chat.special_group == Some(group_id)
+        && let Ok(special) = client.special_chat().await
+        && owner_of(station) == owner
+    {
+        apply_special(station, special);
+    }
+}
+
+fn apply_special(station: Station, special: oneclient_polyplus::SpecialChatStatus) {
+    let mut guard = station.clone().write_channel(AppChannel::Chat);
+    guard.chat.special_target = special.is_special_chat_target;
+    guard.chat.special_group = special.group_id;
+    guard.chat.special_cooldown = special.cooldown_until;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1272,7 +1281,7 @@ async fn enter_new_group(
     }
 }
 
-const TOAST_PREVIEW_CHARS: usize = 120;
+const TOAST_PREVIEW_CHARS: usize = 15;
 
 pub async fn notify_chat(actions: Actions, toast: ChatToast) {
     let owner = owner_of(actions.station());
@@ -1325,6 +1334,10 @@ pub async fn notify_chat(actions: Actions, toast: ChatToast) {
 }
 
 fn preview(content: &str) -> String {
+    let content = crate::chat::expand_shortcodes(content)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut chars = content.chars();
     let mut cut: String = chars.by_ref().take(TOAST_PREVIEW_CHARS).collect();
     if chars.next().is_some() {
@@ -1388,23 +1401,14 @@ impl Actions {
         self.nudge(PumpSignal::JoinInvite(invite_id));
     }
 
-    pub fn create_cluster_and_join(
-        &self,
-        mutation: UseMutation<ClusterMutation>,
-        action: ClusterAction,
-        invite_id: i32,
-    ) {
+    pub fn create_cluster_and_join(&self, action: ClusterAction, invite_id: i32) {
         let Some(claim) = claim_join(invite_id) else {
             return;
         };
         let actions = self.clone();
         let owner = owner_of(self.station());
-        spawn_in_window(async move {
-            let failed = matches!(
-                &*mutation.mutate_async(action).await.state(),
-                MutationStateData::Settled { res: Err(_), .. }
-            );
-            if !failed {
+        spawn_global(async move {
+            if ClusterMutation::run_detached(action).await.is_ok() {
                 finish_invite_join(actions, invite_id, owner, claim).await;
             }
         });
@@ -1415,7 +1419,7 @@ impl Actions {
             return;
         };
         let owner = owner_of(self.station());
-        spawn_in_window(finish_invite_join(self.clone(), invite_id, owner, claim));
+        spawn_global(finish_invite_join(self.clone(), invite_id, owner, claim));
     }
 
     pub fn clear_invite_join(&self) {
@@ -1756,7 +1760,7 @@ impl Actions {
             return;
         }
 
-        set_invite_join(station.clone(), None);
+        set_invite_join(station, None);
         self.clear_chat_notices();
 
         if owner.is_none() {
@@ -1773,6 +1777,13 @@ impl Actions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toast_previews_are_one_short_line() {
+        assert_eq!(preview("a\n\nb"), "a b");
+        assert_eq!(preview("asdasdasdasdasd"), "asdasdasdasdasd");
+        assert_eq!(preview("asdasdasdasdasda"), "asdasdasdasdasd…");
+    }
 
     #[test]
     fn an_older_reply_loses_to_a_newer_one() {

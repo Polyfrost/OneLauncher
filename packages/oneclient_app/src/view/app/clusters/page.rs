@@ -377,7 +377,7 @@ impl Component for Clusters {
                     major: line.major,
                     key: parsed.and_then(|p| p.key()),
                     loader: cluster.mc_loader,
-                    user_created: cluster.user_created,
+                    has_own_name: cluster.has_own_name(),
                     base: Sidebar {
                         picker: line_picker(line, &cluster, &clusters_for_line, selected_cluster),
                         description: cluster.description.clone(),
@@ -511,7 +511,7 @@ fn cluster_caption(cluster: &Cluster) -> String {
 }
 
 fn picker_caption(cluster: &Cluster) -> String {
-    if cluster.user_created {
+    if cluster.has_own_name() {
         format!("{} \u{b7} {}", cluster.name, cluster_caption(cluster))
     } else {
         cluster_caption(cluster)
@@ -653,6 +653,8 @@ fn layout_toggle(layout: State<ViewLayout>) -> Element {
 
 pub(crate) fn search_input(query: State<String>, width: Size) -> Element {
     TextInput::new(query)
+        .search()
+        .clearable()
         .width(width)
         .height(Size::px(34.))
         .placeholder(t("oneclient.clusters.page.search"))
@@ -675,12 +677,13 @@ fn line_picker(
         return None;
     }
 
-    let options: Vec<String> = siblings.iter().map(picker_caption).collect();
     let current = siblings
         .iter()
-        .position(|c| c.id == cluster.id)
-        .unwrap_or(0);
-    let ids: Vec<i64> = siblings.iter().map(|c| c.id).collect();
+        .find(|c| c.id == cluster.id)
+        .unwrap_or(&siblings[0]);
+    let others: Vec<&Cluster> = siblings.iter().filter(|c| c.id != current.id).collect();
+    let options: Vec<String> = others.iter().map(|c| picker_caption(c)).collect();
+    let ids: Vec<i64> = others.iter().map(|c| c.id).collect();
 
     Some(
         rect()
@@ -698,7 +701,7 @@ fn line_picker(
                     .color(colors::fg_secondary()),
             )
             .child(
-                Dropdown::new(options[current].clone(), options)
+                Dropdown::new(picker_caption(current), options)
                     .outlined()
                     .width(Size::fill())
                     .height(Size::px(40.))
@@ -777,7 +780,7 @@ struct LineSidebar {
     major: u32,
     key: Option<VersionKey>,
     loader: GameLoader,
-    user_created: bool,
+    has_own_name: bool,
     base: Sidebar,
 }
 
@@ -787,7 +790,7 @@ impl Component for LineSidebar {
 
         let mut sidebar = self.base.clone();
         if let Some(metadata) = metadata {
-            if !self.user_created {
+            if !self.has_own_name {
                 sidebar.title = metadata.name;
             }
             sidebar.description = sidebar.description.or(metadata.long_description);

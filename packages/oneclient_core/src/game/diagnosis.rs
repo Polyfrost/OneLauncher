@@ -18,13 +18,19 @@ const EXCERPT_AFTER: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrashDiagnosis {
-    CorruptArchive { file: Option<String> },
+    CorruptArchive {
+        file: Option<String>,
+    },
     OutOfMemory,
     UnsupportedJava,
-    ModLoadFailure { problems: Vec<ModProblem> },
+    ModLoadFailure {
+        problems: Vec<ModProblem>,
+    },
     ModLinkage,
     GraphicsDriver,
-    NativeCrash { frame: Option<String> },
+    NativeCrash {
+        frame: Option<String>,
+    },
     /// Minecraft's own shutdown watchdog gave up waiting for the game to close
     /// and turned a slow shutdown into a crash report
     ShutdownTimeout,
@@ -168,10 +174,8 @@ const NATIVE_CRASH_MARKERS: [&str; 5] = [
 const PROBLEMATIC_FRAME_MARKER: &str = "Problematic frame:";
 
 /// The watchdog writes both of these into the report it saves
-const SHUTDOWN_WATCHDOG_MARKERS: [&str; 2] = [
-    "ClientShutdownWatchdog",
-    "Client watchdog shutdown details",
-];
+const SHUTDOWN_WATCHDOG_MARKERS: [&str; 2] =
+    ["ClientShutdownWatchdog", "Client watchdog shutdown details"];
 
 const GRAPHICS_MARKERS: [&str; 3] = [
     "org.lwjgl.LWJGLException: Pixel format not accelerated",
@@ -240,17 +244,29 @@ pub fn native_frame(line: &str) -> Option<String> {
 }
 
 fn jar_in(line: &str) -> Option<String> {
+    if let Some(path) = line
+        .split('[')
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']').map(|(inside, _)| inside))
+        .find(|inside| inside.trim().ends_with(".jar"))
+    {
+        return file_name_of(path.trim());
+    }
+
     let token = line
         .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
         .find(|token| token.trim_end_matches(['.', ',', ':']).ends_with(".jar"))?;
 
-    let token = token.trim_end_matches(['.', ',', ':']);
+    file_name_of(token.trim_end_matches(['.', ',', ':']))
+}
 
-    let name = token
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(token)
-        .to_string();
+/// Vanilla catches a zip error on a pack, logs this line before it and skips
+/// the pack, so the game keeps running and the error is not the crash cause
+const PACK_OPEN_FAILURE: &str = "Failed to open pack ";
+const PACK_FAILURE_LOOKBACK: usize = 2;
+
+fn file_name_of(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
 
     (!name.is_empty()).then_some(name)
 }
@@ -558,7 +574,15 @@ const CRASH_REPORT_MARKERS: [&str; 2] = [
 
 const SUSPECT_MARKER: &str = "Suspected Mods:";
 const SUSPECT_NOTHING: [&str; 3] = ["unknown", "none", "n/a"];
-const SUSPECT_IGNORED: [&str; 1] = ["minecraft"];
+/// The game and its loader sit in almost every stack, and neither can be removed
+/// from the mods folder, so naming them points the player nowhere
+const SUSPECT_IGNORED: [&str; 5] = [
+    "minecraft",
+    "fabricloader",
+    "quilt_loader",
+    "forge",
+    "neoforge",
+];
 const MAX_SUSPECTS: usize = 6;
 
 #[must_use]
@@ -605,6 +629,7 @@ struct Watched {
     suspects: Vec<String>,
     problems: Vec<ModProblem>,
     diagnosis: Option<CrashDiagnosis>,
+    load_failed: bool,
     excerpt: Option<Vec<String>>,
     pending_after: usize,
     lines: VecDeque<String>,
@@ -744,18 +769,29 @@ impl Watched {
     }
 
     fn capture_diagnosis(&mut self, line: &str) {
-        if matches!(
-            self.diagnosis,
-            Some(CrashDiagnosis::ModLoadFailure { .. } | CrashDiagnosis::OutOfMemory)
-        ) {
-            return;
-        }
-
         let Some(diagnosis) = diagnose(line) else {
             return;
         };
+        if matches!(diagnosis, CrashDiagnosis::CorruptArchive { .. }) && self.after_skipped_pack() {
+            return;
+        }
+        self.load_failed |= diagnosis.is_fatal();
+
+        let damage_behind_load_failure = self.problems.is_empty()
+            && matches!(diagnosis, CrashDiagnosis::CorruptArchive { .. })
+            && matches!(self.diagnosis, Some(CrashDiagnosis::ModLoadFailure { .. }));
+
+        if !damage_behind_load_failure
+            && matches!(
+                self.diagnosis,
+                Some(CrashDiagnosis::ModLoadFailure { .. } | CrashDiagnosis::OutOfMemory)
+            )
+        {
+            return;
+        }
 
         let replaces = self.diagnosis.is_none()
+            || damage_behind_load_failure
             || diagnosis == CrashDiagnosis::OutOfMemory
             || (self.crash_report && !self.report_cause);
         if !replaces {
@@ -766,6 +802,15 @@ impl Watched {
         tracing::warn!(?diagnosis, "recognised a crash cause in the game log");
 
         self.anchor(diagnosis, line);
+    }
+
+    fn after_skipped_pack(&self) -> bool {
+        self.lines
+            .iter()
+            .rev()
+            .skip(1)
+            .take(PACK_FAILURE_LOOKBACK)
+            .any(|earlier| earlier.contains(PACK_OPEN_FAILURE))
     }
 
     fn anchor(&mut self, diagnosis: CrashDiagnosis, line: &str) {
@@ -822,6 +867,10 @@ impl CrashWatch {
 
     pub(crate) fn reported_crash(&self) -> bool {
         self.with(|watched| watched.crash_report).unwrap_or(false)
+    }
+
+    pub(crate) fn load_failed(&self) -> bool {
+        self.with(|watched| watched.load_failed).unwrap_or(false)
     }
 
     pub(crate) fn suspects(&self) -> Vec<String> {
@@ -922,6 +971,76 @@ mod tests {
                 file: Some("asm-9.7.jar".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn a_bracketed_fabric_path_with_spaces_is_named() {
+        let line = r"Caused by: java.lang.RuntimeException: Error analyzing [D:\OneClient\clusters\2sas Profile\mods\polyplus-2.5.0+1.21.11.jar]: java.util.zip.ZipException: zip END header not found";
+
+        assert_eq!(
+            diagnose(line),
+            Some(CrashDiagnosis::CorruptArchive {
+                file: Some("polyplus-2.5.0+1.21.11.jar".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_damaged_jar_outranks_fabrics_bare_mod_discovery_failure() {
+        let watch = CrashWatch::new();
+
+        for line in [
+            "[13:00:59] [main/ERROR]: Incompatible mods found!",
+            "net.fabricmc.loader.impl.FormattedException: net.fabricmc.loader.impl.discovery.ModResolutionException: Mod discovery failed!",
+            "Caused by: net.fabricmc.loader.impl.discovery.ModResolutionException: Mod discovery failed!",
+            r"Caused by: java.lang.RuntimeException: Error analyzing [D:\OneClient\clusters\2sas Profile\mods\polyplus-2.5.0+1.21.11.jar]: java.util.zip.ZipException: zip END header not found",
+            "Caused by: java.util.zip.ZipException: zip END header not found",
+        ] {
+            watch.observe(line);
+        }
+
+        assert!(watch.load_failed());
+        let diagnosis = watch.take();
+        assert_eq!(
+            diagnosis,
+            Some(CrashDiagnosis::CorruptArchive {
+                file: Some("polyplus-2.5.0+1.21.11.jar".to_string()),
+            })
+        );
+        assert_eq!(
+            diagnosis.and_then(|diagnosis| diagnosis.remedy()),
+            Some(CrashRemedy::VerifyFiles)
+        );
+    }
+
+    #[test]
+    fn a_zip_error_before_the_loader_failure_still_counts_as_a_failed_load() {
+        let watch = CrashWatch::new();
+
+        watch.observe("java.util.zip.ZipException: zip END header not found");
+        watch.observe("[13:00:59] [main/ERROR]: Incompatible mods found!");
+
+        assert!(watch.load_failed());
+        assert!(matches!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { .. })
+        ));
+    }
+
+    #[test]
+    fn a_named_mod_problem_keeps_its_place_over_a_later_zip_error() {
+        let watch = CrashWatch::new();
+
+        watch.observe("[main/ERROR]: Incompatible mods found!");
+        watch.observe(
+            " - Mod 'Poly+' (polyplus) 2.5.0 requires any version of fabric-api, which is missing!",
+        );
+        watch.observe("java.util.zip.ZipException: error in opening zip file: other.jar");
+
+        assert!(matches!(
+            watch.take(),
+            Some(CrashDiagnosis::ModLoadFailure { .. })
+        ));
     }
 
     #[test]
@@ -1078,6 +1197,7 @@ mod tests {
             "Suspected Mods: None",
             "Suspected Mods:",
             "Suspected Mods: Minecraft (minecraft)",
+            "Suspected Mods: Minecraft (minecraft), Fabric Loader (fabricloader)",
         ] {
             assert_eq!(suspected_mods(line), None, "{line}");
         }
@@ -1090,6 +1210,57 @@ mod tests {
         assert_eq!(
             suspected_mods(line),
             Some(vec!["Biomes O' Plenty (biomesoplenty)".to_string()])
+        );
+    }
+
+    #[test]
+    fn loaders_are_dropped_but_the_mods_beside_them_are_kept() {
+        for (loader, id) in [
+            ("Fabric Loader", "fabricloader"),
+            ("Quilt Loader", "quilt_loader"),
+            ("Forge", "forge"),
+            ("NeoForge", "neoforge"),
+        ] {
+            let line = format!("\tSuspected Mods: {loader} ({id}), Sodium (sodium)\r");
+
+            assert_eq!(
+                suspected_mods(&line),
+                Some(vec!["Sodium (sodium)".to_string()]),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pack_vanilla_skipped_is_not_the_crash_cause() {
+        let watch = CrashWatch::new();
+        watch.observe("[12:07:59] [Render thread/ERROR]: Couldn't load tcdcommons pack\r");
+        watch.observe(
+            "[12:07:59] [Render thread/ERROR]: Failed to open pack C:\\Users\\Some User\\AppData\\Roaming\\OneClient\\clusters\\Fabric 1.21.11\\mods\\tcdcommons-5.1.0+fabric-1.21.11.jar\r",
+        );
+        watch.observe(
+            "java.util.zip.ZipException: invalid CEN header (bad entry name or comment)\r",
+        );
+        watch.observe("\tat java.base/java.util.zip.ZipFile$Source.zerror(ZipFile.java:1781)");
+
+        assert_eq!(watch.take(), None);
+
+        watch.observe("java.lang.OutOfMemoryError: Java heap space");
+
+        assert_eq!(watch.take(), Some(CrashDiagnosis::OutOfMemory));
+    }
+
+    #[test]
+    fn a_pack_failure_far_above_the_zip_error_does_not_hide_it() {
+        let watch = CrashWatch::new();
+        watch.observe("[Render thread/ERROR]: Failed to open pack /packs/old.zip");
+        watch.observe("[Render thread/INFO]: Reloading ResourceManager");
+        watch.observe("[Render thread/INFO]: Loaded 12 packs");
+        watch.observe("java.util.zip.ZipException: zip END header not found");
+
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { file: None })
         );
     }
 

@@ -7,7 +7,6 @@ use oneclient_common::{ParsedMcVersion, VersionKey, format_mc_version, parse_mc_
 use oneclient_core::BundleArchive;
 use oneclient_core::clusters::Cluster;
 
-use oneclient_common::MEMORY_HEADROOM_GB;
 pub use oneclient_common::total_ram_mb;
 
 use crate::i18n::{format_placeholders, t, tf};
@@ -217,16 +216,15 @@ pub fn format_res((w, h): (u32, u32)) -> String {
     format!("{w}×{h}")
 }
 
-/// Prevents user from choosing his max amount of ram preset (e.g Someone has 16GB of RAM,
-/// so the max preset is 16GB - 2GB = 14GB)
 const MEMORY_PRESETS_GB: [u32; 11] = [2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
 
 pub fn memory_presets_mb() -> Vec<u32> {
     presets_for_total_gb((total_ram_mb() as f32 / 1024.).round() as u32)
 }
 
+/// Presets stop at half the machine's RAM
 fn presets_for_total_gb(total_gb: u32) -> Vec<u32> {
-    let usable_gb = total_gb.saturating_sub(MEMORY_HEADROOM_GB);
+    let usable_gb = total_gb / 2;
     if usable_gb == 0 {
         return vec![1024];
     }
@@ -258,34 +256,43 @@ pub fn format_memory_gb(mb: u32) -> String {
 /// `45` -> `45s` `540` -> `9m` `7200` -> `2h` `7384` -> `2h 3m` `180000` -> `2d 2h`
 pub fn format_duration(secs: i64) -> String {
     if secs <= 0 {
-        return "0m".to_string();
+        return format!("0{}", t("oneclient.ui.duration.minutes"));
     }
 
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3600;
     let minutes = (secs % 3600) / 60;
 
+    let sec = t("oneclient.ui.duration.seconds");
+    let min = t("oneclient.ui.duration.minutes");
+    let hr = t("oneclient.ui.duration.hours");
+    let day = t("oneclient.ui.duration.days");
+
     match (days, hours, minutes) {
-        (0, 0, 0) => format!("{secs}s"),
-        (0, 0, m) => format!("{m}m"),
-        (0, h, 0) => format!("{h}h"),
-        (0, h, m) => format!("{h}h {m}m"),
-        (d, 0, _) => format!("{d}d"),
-        (d, h, _) => format!("{d}d {h}h"),
+        (0, 0, 0) => format!("{secs}{sec}"),
+        (0, 0, m) => format!("{m}{min}"),
+        (0, h, 0) => format!("{h}{hr}"),
+        (0, h, m) => format!("{h}{hr} {m}{min}"),
+        (d, 0, _) => format!("{d}{day}"),
+        (d, h, _) => format!("{d}{day} {h}{hr}"),
     }
 }
 
 /// `3723` -> `1h 2m` `83` -> `1m 23s` `45` -> `45s`
 pub fn format_durations(secs: i64) -> String {
+    let sec = t("oneclient.ui.duration.seconds");
+    let min = t("oneclient.ui.duration.minutes");
+    let hr = t("oneclient.ui.duration.hours");
+
     if secs <= 0 {
-        return "0s".to_string();
+        return format!("0{sec}");
     }
     if secs >= 3600 {
-        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+        format!("{}{hr} {}{min}", secs / 3600, (secs % 3600) / 60)
     } else if secs >= 60 {
-        format!("{}m {}s", secs / 60, secs % 60)
+        format!("{}{min} {}{sec}", secs / 60, secs % 60)
     } else {
-        format!("{secs}s")
+        format!("{secs}{sec}")
     }
 }
 
@@ -303,6 +310,18 @@ pub fn abbreviate_number(n: u64) -> String {
 
 pub fn count_label(count: usize, one: &str, many: &str) -> String {
     format_placeholders(if count == 1 { one } else { many }, &[&count])
+}
+
+const MAX_LISTED: usize = 3;
+
+/// A short comma-separated list, with longer lists collapsed to "and N more".
+pub fn listed(names: impl Iterator<Item = String>) -> String {
+    let names: Vec<String> = names.collect();
+    let shown = names[..names.len().min(MAX_LISTED)].join(", ");
+    match names.len().saturating_sub(MAX_LISTED) {
+        0 => shown,
+        extra => tf("oneclient.actions.listed.more", &[&shown, &extra]),
+    }
 }
 
 pub fn shorten(text: &str, max_chars: usize, ellipsis: &str) -> String {
@@ -588,20 +607,18 @@ mod tests {
     }
 
     #[test]
-    fn presets_stop_two_gigabytes_short_of_the_machine() {
-        assert_eq!(
-            presets_for_total_gb(16),
-            vec![2048, 3072, 4096, 6144, 8192, 12288, 14336]
-        );
+    fn presets_stop_at_half_the_machine() {
+        assert_eq!(presets_for_total_gb(16), vec![2048, 3072, 4096, 6144, 8192]);
         assert_eq!(
             presets_for_total_gb(32),
-            vec![2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 30720]
+            vec![2048, 3072, 4096, 6144, 8192, 12288, 16384]
         );
+        assert_eq!(presets_for_total_gb(6), vec![2048, 3072]);
     }
 
     #[test]
     fn a_ceiling_landing_on_a_round_step_is_not_repeated() {
-        assert_eq!(presets_for_total_gb(8), vec![2048, 3072, 4096, 6144]);
+        assert_eq!(presets_for_total_gb(8), vec![2048, 3072, 4096]);
     }
 
     #[test]

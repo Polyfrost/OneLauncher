@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use oneclient_cluster::{Cluster, ClusterError, ClusterKind, ClusterUpdate};
 use oneclient_common::domain::ContentType;
@@ -42,7 +42,7 @@ impl ResetClaim {
     pub fn take(cluster_id: i64) -> Option<Self> {
         RESETTING
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(cluster_id)
             .then_some(Self(cluster_id))
     }
@@ -55,13 +55,19 @@ impl ResetClaim {
 
 impl Drop for ResetClaim {
     fn drop(&mut self) {
-        RESETTING.lock().unwrap().remove(&self.0);
+        RESETTING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
 #[must_use]
 pub fn is_resetting(cluster_id: i64) -> bool {
-    RESETTING.lock().unwrap().contains(&cluster_id)
+    RESETTING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&cluster_id)
 }
 
 pub async fn reset_unfinished(state: &LauncherState, cluster_id: i64) -> LauncherResult<bool> {
@@ -97,9 +103,9 @@ pub async fn reset_cluster(
         None
     };
 
-    super::modpack_import::drop_imported_modpacks(state, &cluster).await;
-
     {
+        let _mutation = oneclient_content::packages::package_mutation_guard().await;
+        super::modpack_import::drop_imported_modpacks(state, &cluster).await;
         let _mods_sync = crate::game::lock_mods_sync(cluster_id).await;
 
         flag_dao::set(
@@ -128,11 +134,17 @@ pub async fn reset_cluster(
             .create_and_assign_profile(&global, cluster_id, &cluster.folder_name)
             .await?;
 
-        let loader_version = match (&modpack, cluster.kind == ClusterKind::OneClient && !cluster.user_created) {
+        let loader_version = match (
+            &modpack,
+            cluster.kind == ClusterKind::OneClient && !cluster.user_created,
+        ) {
             (Some(manifest), _) => Some(manifest.loader_version.clone()),
             (None, true) => Some(None),
             (None, false) => None,
         };
+        if cluster.kind == ClusterKind::OneClient && !cluster.user_created {
+            flag_dao::clear(&state.services.db, cluster_id, ClusterFlag::LoaderUpdate).await?;
+        }
         if let Some(version) = loader_version {
             let update = ClusterUpdate {
                 mc_loader_version: version.map_or(Patch::Clear, Patch::Set),
@@ -215,6 +227,7 @@ async fn move_cluster_files(cluster: &Cluster, report: &mut ResetReport) -> Laun
 
     {
         let _manifest = manifest::lock().await;
+        crate::game::unlink_shared_packs(&cluster_dir).await;
         manifest::clear(&cluster_dir, manifest::MANIFEST_NAME).await;
         if manifest::mods_live_in_cluster(&cluster_dir).await {
             manifest::save(

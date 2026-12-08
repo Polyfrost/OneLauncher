@@ -28,6 +28,7 @@ mod mutations;
 mod package_updates;
 mod packages;
 mod player_profile;
+mod schematics;
 mod screenshots;
 mod settings_profiles;
 mod skin;
@@ -54,21 +55,23 @@ pub use auth::{
     use_default_account, use_finish_microsoft_login, use_refresh_account, use_refresh_all_accounts,
     use_remove_account, use_set_default_account,
 };
-pub use bisect::{BisectAction, BisectMutation, use_bisect, use_bisect_mutation};
+pub use bisect::{BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation};
 pub use bundles::{
     AvailableBundlesQuery, ClusterBundles, OnboardingBundlesQuery, available_bundles,
     bundle_overrides_map, bundles_with_status_items, imported_modpacks_list, modpack_sources_map,
     onboarding_bundles_items, use_available_bundles, use_bundle_overrides, use_bundle_updates,
     use_bundles_with_status, use_imported_modpacks, use_modpack_sources, use_onboarding_bundles,
 };
-pub(crate) use bundles::{UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key};
+pub(crate) use bundles::{
+    UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,
+};
 pub use changelog::{
     changelog_entries, changelog_error, changelog_is_loading, latest_changelog_version,
     use_changelog,
 };
 pub use cluster_content::{
     cluster_content_items, use_cluster_content, use_folder_packs, use_is_migration_source,
-    use_migratable_routes, use_mods_folder_sync, use_shadowed_mods,
+    use_migratable_routes, use_mods_folder_sync, use_packs_folder_watch, use_shadowed_mods,
 };
 pub use clusters::{
     GraphicsBackendQuery, use_cluster, use_clusters, use_graphics_backend, use_has_game_options,
@@ -91,7 +94,7 @@ pub use logs::{
     use_log_action, use_log_content, use_upload_log,
 };
 pub use migration::{MigrationQuery, has_migration_data, migration_detection, use_migration};
-pub(crate) use mutations::take_bundles;
+pub(crate) use mutations::{take_bundles, turn_on_bundles};
 pub use mutations::{
     ClusterAction, ClusterMutation, invalidate_cluster_content_queries, invalidate_cluster_queries,
     invalidate_profile_queries, use_cluster_mutation,
@@ -105,6 +108,10 @@ pub use packages::{
     use_package_versions_when, use_project_web_urls, version_list, versions_total,
 };
 pub use player_profile::use_player_profile;
+pub use schematics::{
+    ClusterSchematicsQuery, try_cluster_schematics, use_cluster_schematics,
+    use_schematic_folder_watch,
+};
 pub use screenshots::{
     ScreenshotAction, UseScreenshotAction, invalidate_screenshots_queries, try_cluster_screenshots,
     use_cluster_screenshots, use_local_image, use_screenshot_action, use_screenshot_folder_watch,

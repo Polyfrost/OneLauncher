@@ -1,4 +1,6 @@
 #![recursion_limit = "256"]
+mod common;
+
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::PackageStore;
 use oneclient_core::clusters::{
@@ -161,58 +163,6 @@ async fn a_cached_modrinth_mod_is_exported_as_a_link() {
     assert!(report.embedded.is_empty(), "{:?}", report.embedded);
 }
 
-async fn link_modrinth_cached_jar(
-    state: &std::sync::Arc<oneclient_core::LauncherState>,
-    cluster_id: i64,
-    version_id: &str,
-    on_disk: &[u8],
-    hash: &str,
-) {
-    use oneclient_common::domain::ProviderId;
-    use oneclient_content::packages::store::{cache_file_path, relative_cache_path};
-    use oneclient_db::dao::artifact as artifact_dao;
-
-    let db = &state.services.db;
-    let file_name = "not-a-real-mod+1.0.jar";
-    let cached = cache_file_path(
-        ContentType::Mod,
-        ProviderId::Modrinth,
-        "NoSuchProj",
-        version_id,
-        file_name,
-    )
-    .unwrap();
-    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
-    std::fs::write(&cached, on_disk).unwrap();
-    artifact_dao::insert_artifact(
-        db,
-        hash,
-        ContentType::Mod as i64,
-        &relative_cache_path(&cached).unwrap(),
-        file_name,
-        Some(on_disk.len() as i64),
-    )
-    .await
-    .unwrap();
-    artifact_dao::upsert_provider_release(
-        db,
-        ProviderId::Modrinth as i64,
-        "NoSuchProj",
-        version_id,
-        hash,
-        "Not A Real Mod",
-        "1.0",
-        None,
-        "[]",
-        "[]",
-    )
-    .await
-    .unwrap();
-    artifact_dao::link_cluster_artifact(db, cluster_id, hash, file_name)
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 async fn a_jar_from_the_modrinth_cache_is_linked_without_asking_modrinth() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
@@ -224,7 +174,7 @@ async fn a_jar_from_the_modrinth_cache_is_linked_without_asking_modrinth() {
     let source = state.clusters.create(&global, options).await.unwrap();
 
     let bytes = jar("cached");
-    link_modrinth_cached_jar(
+    common::link_modrinth_cached_jar(
         &state,
         source.id,
         "NoSuchVer",
@@ -254,7 +204,7 @@ async fn a_cached_jar_that_changed_on_disk_stays_out_of_the_modrinth_index() {
     let source = state.clusters.create(&global, options).await.unwrap();
 
     let claimed = polyio::sha1_bytes(&jar("original"));
-    link_modrinth_cached_jar(&state, source.id, "ChangedVer", &jar("changed"), &claimed).await;
+    common::link_modrinth_cached_jar(&state, source.id, "ChangedVer", &jar("changed"), &claimed).await;
 
     let scratch = polyio::testing::ScratchDir::new("cluster-share-changed");
     let dest = scratch.path().join("Changed.mrpack");
@@ -291,16 +241,6 @@ async fn a_cached_jar_that_changed_on_disk_stays_out_of_the_modrinth_index() {
     assert_eq!(download["sha1"], serde_json::Value::String(claimed));
 }
 
-async fn write_archive(path: &std::path::Path, entries: Vec<(String, Vec<u8>)>) {
-    let file = tokio::fs::File::create(path).await.unwrap();
-    let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
-    for (name, data) in entries {
-        let builder = async_zip::ZipEntryBuilder::new(name.into(), async_zip::Compression::Stored);
-        writer.write_entry_whole(builder, &data).await.unwrap();
-    }
-    writer.close().await.unwrap();
-}
-
 #[tokio::test]
 async fn a_crafted_share_cannot_write_outside_its_folder_or_reach_unknown_hosts() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
@@ -320,7 +260,7 @@ async fn a_crafted_share_cannot_write_outside_its_folder_or_reach_unknown_hosts(
         }],
         "dependencies": {"minecraft": "1.21.1", "fabric-loader": "0.16.5"}
     });
-    write_archive(
+    common::write_archive::<String>(
         &archive,
         vec![
             ("modrinth.index.json".into(), serde_json::to_vec(&index).unwrap()),
@@ -384,7 +324,7 @@ async fn the_enabled_build_wins_when_two_share_a_file_name() {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("same.jar");
         std::fs::write(&path, jar(tag)).unwrap();
-        let row = PackageStore::import_local_file(&path, ContentType::Mod, source.id, &ctx)
+        let row = PackageStore::import_local_file(&path, None, ContentType::Mod, source.id, &ctx)
             .await
             .unwrap();
         hashes.push(row.hash);
@@ -498,7 +438,7 @@ async fn a_shared_oneclient_instance_counts_its_bundle_mods() {
         "mc_version": group.mc_version,
         "mc_loader": loader
     });
-    write_archive(
+    common::write_archive::<String>(
         &archive,
         vec![
             (
@@ -697,7 +637,7 @@ async fn compatibility_exports_carry_the_modpacks_own_files_over() {
         "files": [],
         "dependencies": {"minecraft": "1.21.1", "fabric-loader": "0.16.5"}
     });
-    write_archive(
+    common::write_archive::<String>(
         &pack,
         vec![
             (
@@ -868,7 +808,7 @@ async fn crafted_download_names_in_a_share_are_refused() {
         "mc_loader": "Fabric",
         "downloads": downloads
     });
-    write_archive(
+    common::write_archive::<String>(
         &archive,
         vec![
             (

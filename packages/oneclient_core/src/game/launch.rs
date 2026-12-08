@@ -29,8 +29,8 @@ use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
-    self as arguments, download_minecraft, download_version_info, game_files_missing,
-    get_loader_version, resolve_minecraft_version,
+    self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
+    game_files_missing, get_loader_version, resolve_minecraft_version,
 };
 
 pub fn is_running(state: &LauncherState, cluster_id: i64) -> bool {
@@ -136,6 +136,9 @@ async fn start(
     if crate::clusters::is_resetting(cluster_id) {
         return Err(GameError::Resetting.into());
     }
+    if crate::bisect::is_switching(cluster_id) {
+        return Err(GameError::Diagnosing.into());
+    }
     match crate::clusters::reset_unfinished(state, cluster_id).await {
         Ok(true) => return Err(GameError::ResetUnfinished.into()),
         Ok(false) => {}
@@ -199,6 +202,9 @@ async fn start(
         )
         .await
     {
+        if err.is_cancelled() {
+            return Err(err);
+        }
         tracing::warn!(cluster_id, error = %err, "failed to apply bundle java override");
     }
 
@@ -306,24 +312,45 @@ async fn start(
         state.games.set_natives(cluster_id, dir);
     }
 
-    let java = if let Some(runtime) = state
+    let native_ok = crate::game::natives::native_java_ok(&version_info);
+    let required_major =
+        crate::clusters::java_override::effective_java_major(state, &cluster, &version_info).await;
+    let pinned = state
         .java
         .runtime_for_profile(profile.java_path.as_deref())
-        .await?
-    {
-        runtime
-    } else {
-        let major = version_info
-            .java_version
-            .as_ref()
-            .map(|v| v.major_version)
-            .ok_or(GameError::MissingJavaVersion)?;
+        .await?;
+    let java = match pinned {
+        Some(runtime) if !oneclient_java::wrong_arch_for_game(&runtime.os_arch, native_ok) => {
+            state
+                .java
+                .replace_below_floor(runtime, Some(&progress))
+                .await
+        }
+        pinned => {
+            let major = match &pinned {
+                Some(runtime) => {
+                    tracing::info!(
+                        cluster_id,
+                        path = %runtime.absolute_path,
+                        os_arch = %runtime.os_arch,
+                        native_ok,
+                        "pinned Java has the wrong architecture for this version"
+                    );
+                    runtime.major
+                }
+                None => required_major.ok_or(GameError::MissingJavaVersion)?,
+            };
 
-        state
-            .java
-            .prepare(major, search_for_java, false, None)
-            .await?
+            state
+                .java
+                .prepare(major, native_ok, search_for_java, false, None)
+                .await?
+        }
     };
+    let java = state
+        .java
+        .check_legacy_macos(java, required_major, native_ok, search_for_java)
+        .await?;
 
     // Stats every library and the asset tree, the same work `plan_downloads`
     // already keeps off the runtime threads. `block_in_place` because
@@ -388,6 +415,7 @@ async fn start(
 
     match crate::game::materialize_content(
         &state.services,
+        &state.bundles,
         &cluster,
         &cwd,
         mods_in_cluster,
@@ -396,7 +424,11 @@ async fn start(
     .await
     {
         Ok(()) => {}
-        Err(err @ crate::LauncherError::GameError(GameError::ModCopyFailed(_))) => {
+        Err(
+            err @ crate::LauncherError::GameError(
+                GameError::ModCopyFailed(_) | GameError::ModLinkFailed(_),
+            ),
+        ) => {
             return Err(err);
         }
         Err(err) => {
@@ -415,6 +447,10 @@ async fn start(
             version_info.libraries.iter().map(|lib| lib.name.as_str()),
         )
         .await;
+    }
+
+    if let Err(err) = copy_legacy_resources(&version_info, &cwd).await {
+        tracing::warn!(cluster_id, error = %err, "failed to copy legacy resources into the game dir");
     }
 
     let client_jar = paths::versions_dir()?
@@ -455,13 +491,43 @@ async fn start(
         assets
     };
 
-    let classpaths = arguments::classpaths(
+    oneclient_cluster::logs::censor_username(&account.username);
+
+    let mut mc_args = arguments::minecraft_arguments(
+        arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
+        version_info.minecraft_arguments.as_deref(),
+        // the game never holds the real token, only one the broker answers for
+        &protected.game_token,
+        &account.username,
+        account.id,
+        &version.id,
+        &version_info.asset_index.id,
+        &cwd,
+        &assets,
+        version.type_,
+        profile.resolution.unwrap_or_default(),
+        &java.os_arch,
+    )?;
+    arguments::append_profile_game_arguments(
+        &mut mc_args,
+        profile.force_fullscreen,
+        profile.game_args.as_deref(),
+    );
+
+    let mut classpaths = arguments::classpaths(
         &libraries,
         &version_info.libraries,
         &client_jar,
         &java.os_arch,
         updated,
     )?;
+    let main_class = arguments::legacy_main_class(
+        &version_info.main_class,
+        &version_info.assets,
+        &mc_args,
+        &mut classpaths,
+    )
+    .await?;
 
     let mut jvm_args = arguments::java_arguments(
         arg_map.get(&ArgumentType::Jvm).map(Vec::as_slice),
@@ -497,35 +563,14 @@ async fn start(
         jvm_args.push(arg);
     }
 
+    jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
+
     let crash_dir = cluster.dir()?.join("crash-reports");
     polyio::create_dir_all(&crash_dir).await.ok();
     let error_file = crash_dir.join("hs_err_pid").display().to_string();
     jvm_args.insert(
         0,
         format!("-XX:ErrorFile={}%p.log", error_file.replace('%', "%%")),
-    );
-
-    oneclient_cluster::logs::censor_username(&account.username);
-
-    let mut mc_args = arguments::minecraft_arguments(
-        arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
-        version_info.minecraft_arguments.as_deref(),
-        // the game never holds the real token, only one the broker answers for
-        &protected.game_token,
-        &account.username,
-        account.id,
-        &version.id,
-        &version_info.asset_index.id,
-        &cwd,
-        &assets,
-        version.type_,
-        profile.resolution.unwrap_or_default(),
-        &java.os_arch,
-    )?;
-    arguments::append_profile_game_arguments(
-        &mut mc_args,
-        profile.force_fullscreen,
-        profile.game_args.as_deref(),
     );
 
     drop(launch_slot);
@@ -546,9 +591,10 @@ async fn start(
         cwd = %cwd.display(),
         "spawning minecraft process"
     );
-    tracing::debug!(cluster_id, ?jvm_args, main_class = %version_info.main_class, "jvm arguments");
+    tracing::debug!(cluster_id, ?jvm_args, %main_class, "jvm arguments");
 
-    let (mut command, wrapper) = base_command(&profile, &java.absolute_path);
+    let java_exe = oneclient_java::legacy_gl_executable(Path::new(&java.absolute_path)).await;
+    let (mut command, wrapper) = base_command(&profile, &java_exe.to_string_lossy());
 
     if let Some(gpu) = profile.gpu().or(crate::game::gpu::DEFAULT) {
         crate::game::gpu::select(&mut command, &java.absolute_path, gpu).await;
@@ -557,18 +603,48 @@ async fn start(
     apply_env(&mut command, &profile);
     protected.apply_env(&mut command);
 
+    if let Some(token) = oneclient_polyplus::api::launch_token(account).await {
+        command
+            .env("POLYPLUS_TOKEN", token)
+            .env("POLYPLUS_TOKEN_PROFILE", account.id.to_string());
+    }
+
     command
         .args(jvm_args)
-        .arg(&version_info.main_class)
+        .arg(main_class)
         .args(mc_args)
         .current_dir(&cwd);
 
+    // The folder name under metadata/java names the exact build we installed
+    let java_name = paths::java_dir()
+        .ok()
+        .and_then(|dir| {
+            Path::new(&java.absolute_path)
+                .strip_prefix(dir)
+                .ok()?
+                .components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| format!("{} {}", java.vendor, java.version));
+    let loader = match loader_version_id {
+        Some(id) => format!("{} {id}", cluster.mc_loader),
+        None => cluster.mc_loader.to_string(),
+    };
     let header = format!(
-        "OneClient {} · {} · {version_name} · Java {}\n\n{}\n\n",
+        "OneClient {} ({})\nOS: {} {}\nGame Version: {}\nGame Loader: {loader}\nJava: {} ({java_name})\nPWD: {}\nCommand: {}\n\n",
         env!("CARGO_PKG_VERSION"),
-        cluster.name,
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        sysinfo::System::kernel_long_version(),
+        std::env::consts::ARCH,
+        cluster.mc_version,
         java.major,
-        command_line(command.as_std(), &version_info.main_class),
+        shell_quote(&cwd.to_string_lossy()),
+        command_line(command.as_std(), main_class),
     );
 
     let log_path = oneclient_cluster::logs::cluster_output_log(&cluster)?;
@@ -582,6 +658,9 @@ async fn start(
     // so stdout and stderr interleave instead of overwriting
     let handles = match tokio::fs::File::create(&log_path).await {
         Ok(mut out) => {
+            if let Err(err) = polyio::set_owner_only(&log_path) {
+                tracing::warn!(cluster_id, error = %err, "failed to restrict the game log permissions");
+            }
             if let Err(err) = out.write_all(header.as_bytes()).await {
                 tracing::warn!(cluster_id, error = %err, "failed to write the launch header");
             }
@@ -632,6 +711,9 @@ async fn start(
             cluster.name.clone(),
             game_dirs,
         ));
+    }
+    if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
+        tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
     }
     state.discord.set_presence(Presence::Playing {
         cluster: cluster.name.clone(),
@@ -868,10 +950,16 @@ pub(crate) async fn finalize_session(
         }
         crate::game::unlink_cluster_logs(cwd).await;
     }
+    state
+        .services
+        .events
+        .signal(oneclient_events::Signal::ClustersChanged);
 
     let name = &cluster.name;
     let reported = end.watch.as_ref().is_some_and(CrashWatch::reported_crash);
-    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported);
+    let load_failed = end.watch.as_ref().is_some_and(CrashWatch::load_failed);
+    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported)
+        || (load_failed && matches!(end.outcome, Exit::Observed { .. }));
 
     crate::bisect::record_bisect_exit(
         state,
@@ -1119,6 +1207,21 @@ fn gamemode_wrapper(profile: &GameSettingsProfile, wrapper: Option<&str>) -> Opt
     })
 }
 
+fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "APIKEY",
+        "API_KEY",
+        "CREDENTIAL",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+}
+
 fn command_line(command: &std::process::Command, main_class: &str) -> String {
     #[cfg(not(windows))]
     const CONTINUATION: &str = " \\\n  ";
@@ -1134,7 +1237,11 @@ fn command_line(command: &std::process::Command, main_class: &str) -> String {
         let (key, Some(value)) = (key.to_string_lossy(), value) else {
             continue;
         };
-        let value = shell_quote(&value.to_string_lossy());
+        let value = if is_secret_key(&key) {
+            "[censored]".to_string()
+        } else {
+            shell_quote(&value.to_string_lossy())
+        };
         #[cfg(not(windows))]
         let _ = write!(out, "{key}={value} ");
         #[cfg(windows)]
@@ -1166,7 +1273,8 @@ fn command_line(command: &std::process::Command, main_class: &str) -> String {
         out += &shell_quote(&arg);
     }
 
-    out
+    // A flag and its token are separate arguments, so only the joined line can be censored
+    oneclient_cluster::logs::censor(&out).into_owned()
 }
 
 #[cfg(not(windows))]
@@ -1414,6 +1522,20 @@ mod tests {
     fn an_unobserved_exit_counts_when_the_game_wrote_a_crash_report() {
         assert!(counts_as_crash(&Exit::Inferred, None, true));
         assert!(!counts_as_crash(&Exit::Inferred, None, false));
+    }
+
+    #[test]
+    fn the_command_line_never_holds_a_secret() {
+        let mut command = std::process::Command::new("java");
+        command
+            .env("GITHUB_TOKEN", "OPAQUE1")
+            .args(["--accessToken", "OPAQUE2", "--session=OPAQUE3"])
+            .args(["--width", "854"]);
+
+        let line = command_line(&command, "net.minecraft.client.main.Main");
+
+        assert!(!line.contains("OPAQUE"), "{line}");
+        assert!(line.contains("854"), "{line}");
     }
 }
 

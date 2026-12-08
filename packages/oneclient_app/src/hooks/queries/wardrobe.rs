@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bytes::Bytes;
 use freya::query::{
     Mutation, MutationCapability, QueriesStorage, Query, QueryCapability, UseMutation, UseQuery,
     use_mutation, use_query,
@@ -14,9 +13,11 @@ use oneclient_polyplus::api::{
     self, BodySlot, BundleInfo, CosmeticType, OutfitList, PlayerCosmetics, SkinList, SkinModel,
     StoreItem, StoreSort, Transaction,
 };
+use oneclient_polyplus::colors::{self, AURA_SLOT, Palette, SavedColors};
 use uuid::Uuid;
 
 use super::player_profile::FetchPlayerProfileQuery;
+use crate::components::CosmeticBundle;
 use crate::i18n::{t, tf};
 
 const WARDROBE_STALE: Duration = Duration::from_secs(60);
@@ -117,6 +118,14 @@ pub fn plus_message(err: PlusError) -> String {
         PlusError::Request(_) | PlusError::Reqwest(_) | PlusError::Websocket(_) => {
             t("oneclient.wardrobe.plus.unreachable").into()
         }
+        PlusError::NotConnected => t("oneclient.wardrobe.plus.not_connected").into(),
+        PlusError::Rejected { code, .. } if code == "rate_limited" => {
+            t("oneclient.wardrobe.plus.rate_limited").into()
+        }
+        PlusError::Rejected { code, .. } if code == "internal_server_error" => {
+            t("oneclient.wardrobe.plus.server_error").into()
+        }
+        PlusError::Rejected { message, .. } if !message.trim().is_empty() => message,
         other => other.to_string(),
     }
 }
@@ -358,6 +367,68 @@ impl QueryCapability for PlusCosmeticsQuery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColorsQuery;
+
+impl QueryCapability for ColorsQuery {
+    type Ok = SavedColors;
+    type Err = String;
+    type Keys = WardrobeKeys;
+
+    async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
+        colors::saved(keys.account).await.map_err(plus_message)
+    }
+}
+
+pub fn use_saved_colors(account: Uuid) -> UseQuery<ColorsQuery> {
+    wardrobe_query(account, ColorsQuery)
+}
+
+pub async fn invalidate_colors() {
+    QueriesStorage::<ColorsQuery>::invalidate_all().await;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ColorEdit {
+    Slot(String, i32),
+    /// Switches between the saved palette and the cosmetic's own colors
+    Active(bool),
+    Reset,
+}
+
+/// A cosmetic's palette after `edit`, and whether it shows. `particle` is the player's particle
+/// color when the cosmetic is the aura they wear, which the backend reads from the palette.
+fn edited_palette(
+    saved: &SavedColors,
+    cosmetic: i32,
+    slots: &[String],
+    particle: Option<Option<i32>>,
+    edit: &ColorEdit,
+) -> (Palette, bool) {
+    let mut palette = saved.palettes.get(&cosmetic).cloned().unwrap_or_default();
+    // The backend refuses slots that a newer bundle dropped
+    palette.retain(|slot, _| slot == AURA_SLOT || slots.contains(slot));
+    let mut active = true;
+    match edit {
+        ColorEdit::Slot(slot, rgb) => {
+            palette.insert(slot.clone(), rgb & 0x00ff_ffff);
+        }
+        ColorEdit::Active(shown) => active = *shown,
+        // An aura's particle color has its own reset
+        ColorEdit::Reset => palette.retain(|slot, _| slot == AURA_SLOT && !slots.contains(slot)),
+    }
+    match particle {
+        Some(Some(color)) => {
+            palette.insert(AURA_SLOT.to_string(), color & 0x00ff_ffff);
+        }
+        Some(None) => {
+            palette.remove(AURA_SLOT);
+        }
+        None => {}
+    }
+    (palette, active)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OutfitsQuery;
 
 impl QueryCapability for OutfitsQuery {
@@ -417,16 +488,28 @@ impl QueryCapability for SkinsQuery {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CosmeticBundleKeys {
-    pub url: Option<String>,
+    pub url: String,
+    pub variant: Option<String>,
+    /// Applied when drawing, so they aren't part of the download
+    pub colors: Palette,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CosmeticBundle {
-    pub geometry: Option<Bytes>,
-    pub animation: Option<Bytes>,
-    pub texture: Option<Bytes>,
-    pub sheet: Option<Bytes>,
-    pub pet: Option<Bytes>,
+impl CosmeticBundleKeys {
+    pub fn new(url: String) -> Self {
+        Self {
+            url,
+            variant: None,
+            colors: Palette::new(),
+        }
+    }
+
+    pub fn of(variant: &api::CosmeticVariant) -> Option<Self> {
+        Some(Self {
+            url: variant.url.clone()?,
+            variant: variant.variant_key.clone(),
+            colors: Palette::new(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -435,23 +518,17 @@ pub struct CosmeticBundleQuery;
 impl QueryCapability for CosmeticBundleQuery {
     type Ok = CosmeticBundle;
     type Err = String;
-    type Keys = CosmeticBundleKeys;
+    type Keys = Option<CosmeticBundleKeys>;
 
     async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
-        let Some(url) = keys.url.as_deref() else {
+        let Some(CosmeticBundleKeys { url, variant, .. }) = keys.clone() else {
             return Err("No cosmetic".into());
         };
-        let files = api::bundle_files(url).await.map_err(plus_message)?;
-        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
-        let parts = plusrenderer::bundle::parts(&names);
-        let pick = |index: Option<usize>| index.map(|index| files[index].1.clone());
-        Ok(CosmeticBundle {
-            geometry: pick(parts.geometry),
-            animation: pick(parts.animation),
-            texture: pick(parts.texture),
-            sheet: pick(parts.sheet),
-            pet: pick(names.iter().position(|name| *name == "pet.json")),
-        })
+        let files = api::bundle_files(&url).await.map_err(plus_message)?;
+        tokio::task::spawn_blocking(move || CosmeticBundle::read(files, variant.as_deref()))
+            .await
+            .map_err(|err| err.to_string())?
+            .inspect_err(|err| tracing::warn!("[wardrobe] could not read {url}: {err}"))
     }
 }
 
@@ -462,7 +539,7 @@ where
     use_query(Query::new(WardrobeKeys { account }, capability).stale_time(WARDROBE_STALE))
 }
 
-const STORE_TYPES: [CosmeticType; 11] = [
+const STORE_TYPES: [CosmeticType; 13] = [
     CosmeticType::Cape,
     CosmeticType::Backpack,
     CosmeticType::Glasses,
@@ -473,6 +550,8 @@ const STORE_TYPES: [CosmeticType; 11] = [
     CosmeticType::Boots,
     CosmeticType::Shoulder,
     CosmeticType::Pet,
+    CosmeticType::Nameplate,
+    CosmeticType::Effect,
     CosmeticType::Emote,
 ];
 const FEATURED_ROW_SIZE: u32 = 6;
@@ -485,7 +564,6 @@ pub struct StoreData {
     pub bundles: Vec<BundleInfo>,
     pub failed: bool,
     pub missing: Vec<CosmeticType>,
-    pub featured_failed: bool,
 }
 
 impl StoreData {
@@ -535,7 +613,11 @@ impl QueryCapability for StoreQuery {
         let per_type = futures_util::future::join_all(STORE_TYPES.iter().map(|kind| async move {
             (
                 *kind,
-                api::search_store(StoreSort::Popularity, Some(*kind), 100).await,
+                match api::search_store(StoreSort::Popularity, Some(*kind), 100).await {
+                    // The backend rejects types it doesn't know yet
+                    Err(PlusError::Api { status: 400, .. }) => Ok(Vec::new()),
+                    result => result,
+                },
             )
         }))
         .await;
@@ -555,7 +637,6 @@ impl QueryCapability for StoreQuery {
             .filter(|(_, result)| result.is_err())
             .map(|(kind, _)| *kind)
             .collect();
-        let featured_failed = popular.is_err() || newest.is_err() || bundles.is_err();
         Ok(StoreData {
             by_type: per_type
                 .into_iter()
@@ -575,7 +656,6 @@ impl QueryCapability for StoreQuery {
                 .collect(),
             failed,
             missing,
-            featured_failed,
         })
     }
 }
@@ -603,6 +683,31 @@ pub fn use_store() -> UseQuery<StoreQuery> {
     use_query(Query::new(StoreKeys, StoreQuery).stale_time(Duration::from_secs(5 * 60)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StoreSuggestQuery;
+
+impl QueryCapability for StoreSuggestQuery {
+    type Ok = Vec<api::StoreSuggestion>;
+    type Err = String;
+    type Keys = String;
+
+    async fn run(&self, text: &Self::Keys) -> Result<Self::Ok, Self::Err> {
+        api::suggest_store(text).await.map_err(plus_message)
+    }
+}
+
+/// Live search dropdown rows; idle while `text` is blank
+pub fn use_store_suggestions(text: &str) -> UseQuery<StoreSuggestQuery> {
+    let text = text.trim();
+    use_query(
+        Query::new(
+            (!text.is_empty()).then(|| text.to_string()),
+            StoreSuggestQuery,
+        )
+        .stale_time(Duration::from_secs(60)),
+    )
+}
+
 pub fn use_transactions(account: Uuid) -> UseQuery<TransactionsQuery> {
     wardrobe_query(account, TransactionsQuery)
 }
@@ -625,7 +730,7 @@ pub fn use_skin_library(account: Uuid) -> UseQuery<SkinsQuery> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SwatchKeys {
-    pub url: Option<String>,
+    pub bundle: Option<CosmeticBundleKeys>,
     pub cape: bool,
 }
 
@@ -638,28 +743,51 @@ impl QueryCapability for SwatchQuery {
     type Keys = SwatchKeys;
 
     async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
-        let Some(url) = keys.url.as_deref() else {
+        let Some(bundle) = keys.bundle.clone() else {
             return Err("No texture".into());
         };
-        api::swatch_art(url, keys.cape)
-            .await
-            .map_err(|err| err.to_string())
+        let cape = keys.cape;
+        if bundle.variant.is_none() {
+            return api::swatch_art(&bundle.url, cape)
+                .await
+                .map_err(|err| err.to_string());
+        }
+        // Variants share a bundle, so its texture alone can't tell them apart
+        let bundle = CosmeticBundleQuery.run(&Some(bundle)).await?;
+        tokio::task::spawn_blocking(move || {
+            let texture = bundle.swatch().ok_or("No texture")?;
+            api::build_swatch(&texture, cape).map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| err.to_string())?
     }
 }
 
-pub fn use_swatch(url: Option<String>, cape: bool) -> UseQuery<SwatchQuery> {
-    use_query(Query::new(SwatchKeys { url, cape }, SwatchQuery).stale_time(TEXTURE_STALE))
+pub fn use_swatch(bundle: Option<CosmeticBundleKeys>, cape: bool) -> UseQuery<SwatchQuery> {
+    use_query(Query::new(SwatchKeys { bundle, cape }, SwatchQuery).stale_time(TEXTURE_STALE))
 }
 
-pub fn use_cosmetic_bundle(url: Option<String>) -> UseQuery<CosmeticBundleQuery> {
-    use_query(Query::new(CosmeticBundleKeys { url }, CosmeticBundleQuery).stale_time(TEXTURE_STALE))
+pub fn use_cosmetic_bundle(keys: Option<CosmeticBundleKeys>) -> UseQuery<CosmeticBundleQuery> {
+    let keys = keys.map(|keys| CosmeticBundleKeys {
+        colors: Palette::new(),
+        ..keys
+    });
+    use_query(Query::new(keys, CosmeticBundleQuery).stale_time(TEXTURE_STALE))
 }
 
 async fn invalidate_after(action: &WardrobeAction) {
+    if matches!(
+        action,
+        WardrobeAction::CosmeticColors { .. }
+            | WardrobeAction::ParticleColor { .. }
+            | WardrobeAction::ApplyOutfit { .. }
+    ) {
+        invalidate_colors().await;
+    }
     let (look, plus, outfits, skins, transactions) = match action {
-        WardrobeAction::Equip { .. } | WardrobeAction::ParticleColor { .. } => {
-            (false, true, true, false, false)
-        }
+        WardrobeAction::Equip { .. }
+        | WardrobeAction::ParticleColor { .. }
+        | WardrobeAction::CosmeticColors { .. } => (false, true, true, false, false),
         WardrobeAction::MojangCape { .. } => (true, false, true, false, false),
         WardrobeAction::WearSkin { .. }
         | WardrobeAction::AddSkinFile { .. }
@@ -674,9 +802,9 @@ async fn invalidate_after(action: &WardrobeAction) {
         | WardrobeAction::RenameOutfit { .. }
         | WardrobeAction::FavoriteOutfit { .. }
         | WardrobeAction::DeleteOutfit { .. } => (false, false, true, true, false),
-        WardrobeAction::Checkout { .. } | WardrobeAction::BuyNow { .. } => {
-            (false, true, false, false, true)
-        }
+        WardrobeAction::Checkout { .. }
+        | WardrobeAction::BuyNow { .. }
+        | WardrobeAction::RedeemGiftCode { .. } => (false, true, false, false, true),
     };
     if look {
         QueriesStorage::<MojangLookQuery>::invalidate_all().await;
@@ -783,6 +911,7 @@ pub async fn invalidate_wardrobe_queries() {
     }
     QueriesStorage::<MojangLookQuery>::invalidate_all().await;
     QueriesStorage::<PlusCosmeticsQuery>::invalidate_all().await;
+    invalidate_colors().await;
     QueriesStorage::<OutfitsQuery>::invalidate_all().await;
     QueriesStorage::<SkinsQuery>::invalidate_all().await;
     QueriesStorage::<StoreQuery>::invalidate_all().await;
@@ -792,10 +921,10 @@ pub async fn invalidate_wardrobe_queries() {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WardrobeAction {
+    /// Slot changes sent together, so moving a cosmetic between slots is one request
     Equip {
         account: Uuid,
-        slot: BodySlot,
-        cosmetic: Option<i32>,
+        changes: Vec<(BodySlot, Option<i32>)>,
         name: String,
     },
     MojangCape {
@@ -833,6 +962,10 @@ pub enum WardrobeAction {
         account: Uuid,
         cosmetic: i32,
         name: String,
+    },
+    RedeemGiftCode {
+        account: Uuid,
+        code: String,
     },
     RenameSkin {
         account: Uuid,
@@ -887,21 +1020,24 @@ pub enum WardrobeAction {
         account: Uuid,
         color: Option<i32>,
     },
+    CosmeticColors {
+        account: Uuid,
+        /// Each cosmetic with the palette slots it lets players change
+        cosmetics: Vec<(i32, Vec<String>)>,
+        aura: bool,
+        edit: ColorEdit,
+        name: String,
+    },
 }
 
 impl WardrobeAction {
     pub fn pending(&self) -> Option<String> {
         match self {
-            Self::Equip {
-                cosmetic: Some(_),
-                name,
-                ..
-            } => Some(tf("oneclient.wardrobe.pending.equipping", &[&name])),
-            Self::Equip {
-                cosmetic: None,
-                name,
-                ..
-            } => Some(tf("oneclient.wardrobe.pending.unequipping", &[&name])),
+            Self::Equip { changes, name, .. } => Some(if equips(changes) {
+                tf("oneclient.wardrobe.pending.equipping", &[&name])
+            } else {
+                tf("oneclient.wardrobe.pending.unequipping", &[&name])
+            }),
             Self::MojangCape {
                 cape: Some(_),
                 name,
@@ -919,6 +1055,7 @@ impl WardrobeAction {
             Self::Checkout { .. } | Self::BuyNow { .. } => {
                 Some(t("oneclient.wardrobe.pending.checkout").into())
             }
+            Self::RedeemGiftCode { .. } => Some(t("oneclient.wardrobe.pending.redeeming").into()),
             Self::DeleteSkin { name, .. } | Self::DeleteOutfit { name, .. } => {
                 Some(tf("oneclient.wardrobe.pending.deleting", &[&name]))
             }
@@ -926,6 +1063,9 @@ impl WardrobeAction {
                 Some(tf("oneclient.wardrobe.pending.applying_outfit", &[&name]))
             }
             Self::CreateOutfit { .. } => Some(t("oneclient.wardrobe.pending.saving_look").into()),
+            Self::CosmeticColors { name, .. } => {
+                Some(tf("oneclient.wardrobe.pending.colors", &[&name]))
+            }
             Self::ParticleColor { .. } => {
                 Some(t("oneclient.wardrobe.pending.particle_color").into())
             }
@@ -947,6 +1087,7 @@ impl WardrobeAction {
             | Self::AddSkinUsername { account, .. }
             | Self::Checkout { account, .. }
             | Self::BuyNow { account, .. }
+            | Self::RedeemGiftCode { account, .. }
             | Self::RenameSkin { account, .. }
             | Self::FavoriteSkin { account, .. }
             | Self::SkinArms { account, .. }
@@ -956,7 +1097,8 @@ impl WardrobeAction {
             | Self::RenameOutfit { account, .. }
             | Self::FavoriteOutfit { account, .. }
             | Self::DeleteOutfit { account, .. }
-            | Self::ParticleColor { account, .. } => *account,
+            | Self::ParticleColor { account, .. }
+            | Self::CosmeticColors { account, .. } => *account,
         }
     }
 }
@@ -1123,22 +1265,21 @@ async fn save_worn_skin(
     ))
 }
 
+fn equips(changes: &[(BodySlot, Option<i32>)]) -> bool {
+    changes.iter().any(|(_, cosmetic)| cosmetic.is_some())
+}
+
 async fn run_action(account: &MinecraftAccount, action: &WardrobeAction) -> Result<String, String> {
     let state = crate::launcher::state().map_err(|err| err.to_string())?;
     let requester = &state.services.requester;
 
     match action {
-        WardrobeAction::Equip {
-            slot,
-            cosmetic,
-            name,
-            ..
-        } => {
-            let changes = HashMap::from([(*slot, *cosmetic)]);
-            api::set_equipped(account, &changes)
+        WardrobeAction::Equip { changes, name, .. } => {
+            let map: HashMap<_, _> = changes.iter().copied().collect();
+            api::set_equipped(account, &map)
                 .await
                 .map_err(plus_message)?;
-            Ok(if cosmetic.is_some() {
+            Ok(if equips(changes) {
                 tf("oneclient.wardrobe.equip.equipped", &[&name])
             } else {
                 tf("oneclient.wardrobe.equip.unequipped", &[&name])
@@ -1304,6 +1445,7 @@ async fn run_action(account: &MinecraftAccount, action: &WardrobeAction) -> Resu
         }
         WardrobeAction::ApplyOutfit { id, name, .. } => apply_outfit(account, *id, name).await,
         WardrobeAction::Checkout { products, .. } => checkout(account, products).await,
+        WardrobeAction::RedeemGiftCode { code, .. } => redeem_gift_code(account, code).await,
         WardrobeAction::BuyNow { cosmetic, name, .. } => {
             let product = api::store_product_id(*cosmetic)
                 .await
@@ -1358,6 +1500,38 @@ async fn run_action(account: &MinecraftAccount, action: &WardrobeAction) -> Resu
                 .map_err(plus_message)?;
             Ok(tf("oneclient.wardrobe.deleted", &[&name]))
         }
+        WardrobeAction::CosmeticColors {
+            cosmetics,
+            aura,
+            edit,
+            name,
+            ..
+        } => {
+            // Read again first: the game may have changed colors since the wardrobe loaded them
+            let saved = colors::saved(account.id).await.map_err(plus_message)?;
+            let player = match aura {
+                true => Some(api::fetch_player(account).await.map_err(plus_message)?),
+                false => None,
+            };
+            for (id, slots) in cosmetics {
+                // One hand of a pair may lack the slot
+                if matches!(edit, ColorEdit::Slot(slot, _) if !slots.contains(slot)) {
+                    continue;
+                }
+                let particle = player
+                    .as_ref()
+                    .filter(|player| player.equipped.get(&BodySlot::Aura) == Some(id))
+                    .map(|player| player.particle_color);
+                let (palette, active) = edited_palette(&saved, *id, slots, particle, edit);
+                colors::save(account.id, *id, &palette, active)
+                    .await
+                    .map_err(plus_message)?;
+            }
+            Ok(match edit {
+                ColorEdit::Reset => tf("oneclient.wardrobe.colors.reset", &[&name]),
+                _ => tf("oneclient.wardrobe.colors.changed", &[&name]),
+            })
+        }
         WardrobeAction::ParticleColor { color, .. } => {
             let id = api::list_outfits(account)
                 .await
@@ -1384,7 +1558,7 @@ async fn checkout(account: &MinecraftAccount, products: &[String]) -> Result<Str
     if products.is_empty() {
         return Err(t("oneclient.wardrobe.checkout.empty").into());
     }
-    let url = api::create_checkout(account, products)
+    let checkout = api::create_checkout(account, products)
         .await
         .map_err(|err| match err {
             PlusError::Api { status: 409, body } if !body.trim().is_empty() => {
@@ -1395,8 +1569,55 @@ async fn checkout(account: &MinecraftAccount, products: &[String]) -> Result<Str
             }
             other => plus_message(other),
         })?;
-    crate::platform::open_url(&url);
+    if checkout.completed {
+        return Ok(t("oneclient.wardrobe.checkout.completed").into());
+    }
+    crate::platform::open_url(&checkout.url);
     Ok(t("oneclient.wardrobe.checkout.opened").into())
+}
+
+async fn redeem_gift_code(account: &MinecraftAccount, code: &str) -> Result<String, String> {
+    match api::redeem_gift_code(account, code).await {
+        Ok(granted) => Ok(granted_message(&granted)),
+        Err(PlusError::Reqwest(err)) if err.is_decode() => {
+            tracing::warn!("[wardrobe] gift code reply didn't parse: {err}");
+            Ok(t("oneclient.wardrobe.redeem.done").into())
+        }
+        Err(PlusError::Api { status: 404, body }) if !body.trim().is_empty() => {
+            Err(t("oneclient.wardrobe.redeem.invalid").into())
+        }
+        Err(PlusError::Api { status: 404, .. }) => {
+            Err(t("oneclient.wardrobe.plus.unexpected_response").into())
+        }
+        Err(PlusError::Api { status: 409, .. }) => {
+            Err(t("oneclient.wardrobe.redeem.already").into())
+        }
+        Err(other) => Err(plus_message(other)),
+    }
+}
+
+fn granted_message(granted: &[api::Granted]) -> String {
+    let parts: Vec<String> = granted
+        .iter()
+        .filter_map(|reward| match reward {
+            api::Granted::Cosmetic {
+                cosmetic_ids,
+                emote_ids,
+            } => match cosmetic_ids.len() + emote_ids.len() {
+                0 => None,
+                1 => Some(t("oneclient.wardrobe.redeem.cosmetic").into()),
+                count => Some(tf("oneclient.wardrobe.redeem.cosmetics", &[&count])),
+            },
+            api::Granted::Coupon { code } => Some(tf("oneclient.wardrobe.redeem.coupon", &[code])),
+            api::Granted::External { name, message } => Some(format!("{name}: {message}")),
+            api::Granted::Unknown => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        t("oneclient.wardrobe.redeem.done").into()
+    } else {
+        tf("oneclient.wardrobe.redeem.done_with", &[&parts.join(" · ")])
+    }
 }
 
 async fn apply_outfit(account: &MinecraftAccount, id: i32, name: &str) -> Result<String, String> {
@@ -1481,5 +1702,72 @@ async fn apply_outfit(account: &MinecraftAccount, id: i32, name: &str) -> Result
             "oneclient.wardrobe.outfit.applied_with_problems",
             &[&problems],
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn granted_rewards_read_into_one_message() {
+        let granted: Vec<api::Granted> = serde_json::from_str(
+            r#"[
+                {"type": "cosmetic", "cosmetic_ids": [1, 2], "emote_ids": [3]},
+                {"type": "cosmetic", "cosmetic_ids": [4], "emote_ids": []},
+                {"type": "cosmetic", "cosmetic_ids": [], "emote_ids": []},
+                {"type": "coupon", "code": "SAVE10", "discount_id": 7, "expires_at": null},
+                {"type": "external", "name": "Discord role", "message": "Ask a mod", "preview_url": null},
+                {"type": "subscription", "months": 1}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(granted.last(), Some(&api::Granted::Unknown));
+        assert_eq!(
+            granted_message(&granted),
+            tf(
+                "oneclient.wardrobe.redeem.done_with",
+                &[&format!(
+                    "{} · {} · {} · Discord role: Ask a mod",
+                    tf("oneclient.wardrobe.redeem.cosmetics", &[&3]),
+                    t("oneclient.wardrobe.redeem.cosmetic"),
+                    tf("oneclient.wardrobe.redeem.coupon", &[&"SAVE10"]),
+                )]
+            )
+        );
+        assert_eq!(
+            granted_message(&[api::Granted::Unknown]),
+            t("oneclient.wardrobe.redeem.done")
+        );
+    }
+
+    #[test]
+    fn editing_colors_keeps_the_rest_of_the_palette() {
+        let palette = |slots: &[(&str, i32)]| -> Palette {
+            slots
+                .iter()
+                .map(|(id, rgb)| (id.to_string(), *rgb))
+                .collect()
+        };
+        let saved = SavedColors {
+            palettes: HashMap::from([(4, palette(&[("felt", 1), ("gone", 2), ("aura", 3)]))]),
+            active: Default::default(),
+        };
+        let slots = ["felt".to_string(), "trim".to_string()];
+        let edit = |edit, particle| edited_palette(&saved, 4, &slots, particle, &edit);
+
+        let trim = || ColorEdit::Slot("trim".into(), -1);
+        let expected = palette(&[("felt", 1), ("trim", 0xff_ffff), ("aura", 3)]);
+        assert_eq!(edit(trim(), None), (expected, true));
+        // Saving a worn aura must not change its particle color
+        assert_eq!(edit(trim(), Some(Some(-2))).0["aura"], 0xff_fffe);
+        assert!(!edit(trim(), Some(None)).0.contains_key("aura"));
+
+        assert_eq!(
+            edit(ColorEdit::Reset, None),
+            (palette(&[("aura", 3)]), true)
+        );
+        let kept = palette(&[("felt", 1), ("aura", 3)]);
+        assert_eq!(edit(ColorEdit::Active(false), None), (kept, false));
     }
 }

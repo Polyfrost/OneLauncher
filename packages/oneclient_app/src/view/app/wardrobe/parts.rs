@@ -7,9 +7,11 @@ use crate::components::{
 use freya::elements::image::{AspectRatio, ImageHandle, image};
 use freya::engine::prelude::{SkData, SkImage};
 use oneclient_polyplus::api::{BodySlot, SwatchArt};
+use oneclient_polyplus::colors::AURA_SLOT;
 
 use crate::AppAssets;
-use crate::hooks::wardrobe::{use_cosmetic_bundle, use_swatch};
+use crate::components::CosmeticBundle;
+use crate::hooks::wardrobe::{CosmeticBundleKeys, use_cosmetic_bundle, use_swatch};
 use crate::hooks::{loaded_image, settled_or_loading, use_cached_image};
 use crate::i18n::t;
 use crate::theme::{colors, rounded, rounded_px, text_size};
@@ -39,7 +41,7 @@ fn global_point(event: &Event<PressEventData>) -> Option<(f32, f32)> {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum CapeSource {
     Mojang(String),
-    Plus(String),
+    Plus(CosmeticBundleKeys),
 }
 
 #[derive(Clone, PartialEq)]
@@ -213,7 +215,7 @@ pub(super) fn price_label(
 pub(super) struct Swatch {
     pub id: i32,
     pub name: String,
-    pub texture: Option<String>,
+    pub texture: Option<CosmeticBundleKeys>,
     pub cape: bool,
     pub selected: bool,
 }
@@ -363,6 +365,8 @@ pub(super) struct WardrobeCard {
     pub selected: bool,
     pub badge: Option<Badge>,
     pub thumbnail: Element,
+    /// Animated WebP swapped in for the thumbnail while hovered
+    pub preview: Option<String>,
     pub menu: Vec<MenuAction>,
     pub rename: Option<Rename>,
     pub enabled: bool,
@@ -411,7 +415,7 @@ impl Component for WardrobeCard {
             .map(|on_pick| {
                 rect()
                     .position(Position::new_absolute().top(6.).right(6.))
-                    .layer(Layer::Relative(1))
+                    .layer(THUMB_OVERLAY)
                     .child(swatch_column(&self.swatches, on_pick))
             });
         let has_menu = !self.menu.is_empty() || self.rename.is_some();
@@ -538,6 +542,13 @@ impl Component for WardrobeCard {
                             .border(hairline(colors::component_border()))
                             .overflow(Overflow::Clip)
                             .child(self.thumbnail.clone())
+                            .maybe_child(
+                                self.preview
+                                    .clone()
+                                    .filter(|_| hover && enabled)
+                                    .map(|url| AnimatedPreview { url }),
+                            )
+                            .maybe_child(self.preview.is_some().then(animated_tag))
                             .maybe_child(swatches),
                     ),
             )
@@ -632,7 +643,7 @@ impl Component for WardrobeCard {
             .maybe_child(self.badge.as_ref().map(|badge| {
                 rect()
                     .position(Position::new_absolute().top(0.).left(0.))
-                    .layer(Layer::Relative(1))
+                    .layer(CARD_OVERLAY)
                     .width(Size::fill())
                     .horizontal()
                     .main_align(Alignment::Center)
@@ -783,6 +794,7 @@ impl Component for SectionChip {
             .child(
                 label()
                     .text(self.text)
+                    .max_lines(1)
                     .font_size(text_size(14.))
                     .font_weight(if self.selected {
                         FontWeight::MEDIUM
@@ -913,6 +925,24 @@ pub(super) fn divider(text: &str) -> Element {
         .into_element()
 }
 
+/// Quiet left-aligned label that starts the store half of a category
+pub(super) fn store_label(text: &'static str) -> Element {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .height(Size::fill())
+        .cross_align(Alignment::End)
+        .child(
+            label()
+                .text(text)
+                .max_lines(1)
+                .font_size(text_size(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .color(colors::fg_secondary()),
+        )
+        .into_element()
+}
+
 pub(super) fn notice(text: impl Into<String>) -> Element {
     rect()
         .width(Size::fill())
@@ -965,15 +995,17 @@ pub(super) struct LookThumb {
     pub uuid: String,
     pub skin: Option<(String, bool)>,
     pub cape: Option<CapeSource>,
-    pub cosmetics: Vec<(BodySlot, String)>,
+    pub cosmetics: Vec<(BodySlot, CosmeticBundleKeys)>,
     pub emote: Option<String>,
     pub particle_color: Option<i32>,
     pub yaw: f32,
     pub zoom: f32,
     pub interactive: bool,
+    /// Only the cosmetics, without the player
+    pub solo: bool,
 }
 
-const COSMETIC_SLOTS: [BodySlot; 10] = [
+const COSMETIC_SLOTS: [BodySlot; 14] = [
     BodySlot::Backpack,
     BodySlot::Glasses,
     BodySlot::Wings,
@@ -984,6 +1016,10 @@ const COSMETIC_SLOTS: [BodySlot; 10] = [
     BodySlot::Boots,
     BodySlot::Shoulder,
     BodySlot::Pet,
+    BodySlot::Tail,
+    BodySlot::Nameplate,
+    BodySlot::EffectA,
+    BodySlot::EffectB,
 ];
 
 impl Component for LookThumb {
@@ -995,20 +1031,20 @@ impl Component for LookThumb {
             Some(CapeSource::Mojang(url)) => Some(url.clone()),
             _ => None,
         };
-        let plus_url = match &self.cape {
-            Some(CapeSource::Plus(url)) => Some(url.clone()),
+        let plus_keys = match &self.cape {
+            Some(CapeSource::Plus(keys)) => Some(keys.clone()),
             _ => None,
         };
         let mojang_query = use_cached_image(mojang_url.clone(), 0);
-        let plus_query = use_cosmetic_bundle(plus_url.clone());
-        let url_for = |slot: BodySlot| {
+        let plus_query = use_cosmetic_bundle(plus_keys.clone());
+        let keys_for = |slot: BodySlot| {
             self.cosmetics
                 .iter()
                 .find(|(worn, _)| *worn == slot)
-                .map(|(_, url)| url.clone())
+                .map(|(_, keys)| keys.clone())
         };
-        let cosmetic_queries = COSMETIC_SLOTS.map(|slot| use_cosmetic_bundle(url_for(slot)));
-        let emote_query = use_cosmetic_bundle(self.emote.clone());
+        let cosmetic_queries = COSMETIC_SLOTS.map(|slot| use_cosmetic_bundle(keys_for(slot)));
+        let emote_query = use_cosmetic_bundle(self.emote.clone().map(CosmeticBundleKeys::new));
 
         let skin = self.skin.as_ref().map(|(url, slim)| {
             let bytes = loaded_image(Some(url.as_str()), &skin_query)
@@ -1016,25 +1052,34 @@ impl Component for LookThumb {
                 .unwrap_or_else(|| default_skin(*slim));
             (bytes, *slim)
         });
-        let cape = match (&mojang_url, &plus_url) {
+        let cape = match (&mojang_url, &plus_keys) {
             (Some(url), _) => {
                 loaded_image(Some(url.as_str()), &mojang_query).map(|(_, bytes)| bytes)
             }
-            (None, Some(_)) => {
-                settled_or_loading(&plus_query).and_then(|bundle| bundle.sheet.or(bundle.texture))
-            }
+            (None, Some(keys)) => settled_or_loading(&plus_query).and_then(|bundle| {
+                let colors = keys.colors.clone();
+                CosmeticBundle { colors, ..bundle }.cape()
+            }),
             (None, None) => None,
         };
         let cosmetics = COSMETIC_SLOTS
             .iter()
             .zip(&cosmetic_queries)
-            .filter(|(slot, _)| url_for(**slot).is_some())
-            .filter_map(|(slot, query)| Some((*slot, settled_or_loading(query)?)))
+            .filter_map(|(slot, query)| {
+                let mut colors = keys_for(*slot)?.colors;
+                // An aura's palette follows the particle color, even where no palette is saved
+                if *slot == BodySlot::Aura {
+                    colors.remove(AURA_SLOT);
+                    colors.extend(self.particle_color.map(|rgb| (AURA_SLOT.into(), rgb)));
+                }
+                let bundle = settled_or_loading(query)?;
+                Some((*slot, CosmeticBundle { colors, ..bundle }))
+            })
             .collect();
         let emote = self
             .emote
             .as_ref()
-            .and_then(|_| settled_or_loading(&emote_query)?.animation);
+            .and_then(|_| settled_or_loading(&emote_query));
 
         PlayerModel::new(self.uuid.clone())
             .skin(skin)
@@ -1045,9 +1090,184 @@ impl Component for LookThumb {
             .yaw(self.yaw)
             .zoom(self.zoom)
             .draggable(self.interactive)
+            .solo(self.solo)
             .focus_y(if self.zoom > 1.2 { 1.5 } else { 0. })
             .width(Size::fill())
             .height(Size::fill())
+    }
+}
+
+/// Layers add one per nesting level, so overlays need a jump bigger than the
+/// thumbnail's own depth to paint above it. Badges sit above thumbnail overlays.
+const THUMB_OVERLAY: Layer = Layer::Relative(8);
+/// Above the playing preview's image, which sits two levels inside its overlay
+const TAG_OVERLAY: Layer = Layer::Relative(12);
+const CARD_OVERLAY: Layer = Layer::Relative(16);
+
+fn animated_tag() -> Element {
+    rect()
+        .position(Position::new_absolute().top(6.).left(6.))
+        .layer(TAG_OVERLAY)
+        .padding(Gaps::new_symmetric(2., 5.))
+        .corner_radius(rounded(4.))
+        .background(colors::with_alpha(colors::page(), 200))
+        .interactive(false)
+        .child(
+            label()
+                .text(t("oneclient.wardrobe.badge.animated"))
+                .font_size(text_size(9.))
+                .font_weight(FontWeight::SEMI_BOLD)
+                .color(colors::fg_primary()),
+        )
+        .into_element()
+}
+
+/// Plays an animated WebP over the card's still cover. Frames are decoded one
+/// at a time into a single buffer, so a hovered card never holds the whole clip.
+#[derive(PartialEq)]
+struct AnimatedPreview {
+    url: String,
+}
+
+impl Component for AnimatedPreview {
+    fn render(&self) -> impl IntoElement {
+        let query = use_cached_image(Some(self.url.clone()), 0);
+        let mut source = use_state(|| None::<bytes::Bytes>);
+        let mut frame = use_state(|| None::<ImageHandle>);
+        if let Some((_, bytes)) = loaded_image(Some(&self.url), &query)
+            && source.peek().is_none()
+        {
+            source.set(Some(bytes));
+        }
+
+        use_hook(move || {
+            spawn(async move {
+                let mut player = None::<WebpPlayer>;
+                loop {
+                    if player.is_none()
+                        && let Some(bytes) = source.peek().as_ref()
+                    {
+                        player = WebpPlayer::new(bytes);
+                        // Undecodable or oversized, so the still cover stays up
+                        if player.is_none() {
+                            return;
+                        }
+                    }
+                    let delay = match player.as_mut().and_then(WebpPlayer::step) {
+                        Some((handle, delay)) => {
+                            frame.set(Some(handle));
+                            delay
+                        }
+                        None => std::time::Duration::from_millis(50),
+                    };
+                    tokio::time::sleep(delay).await;
+                }
+            });
+        });
+
+        let Some(handle) = frame.read().clone() else {
+            return rect().into_element();
+        };
+        // Inset by the thumbnail's hairline so its border stays visible on top
+        rect()
+            .position(Position::new_absolute().top(0.).left(0.))
+            .layer(THUMB_OVERLAY)
+            .width(Size::percent(100.))
+            .height(Size::percent(100.))
+            .padding(1.)
+            .interactive(false)
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .corner_radius(rounded(4.))
+                    .overflow(Overflow::Clip)
+                    .background(colors::page())
+                    .child(
+                        image(handle)
+                            .width(Size::fill())
+                            .height(Size::fill())
+                            .aspect_ratio(AspectRatio::Min)
+                            .image_cover(ImageCover::Center),
+                    ),
+            )
+            .into_element()
+    }
+}
+
+struct WebpPlayer {
+    codec: skia_safe::Codec<'static>,
+    info: skia_safe::ImageInfo,
+    pixels: Vec<u8>,
+    frames: usize,
+    next: usize,
+}
+
+impl WebpPlayer {
+    fn new(bytes: &bytes::Bytes) -> Option<Self> {
+        let mut codec = skia_safe::Codec::from_data_with_decoders(
+            skia_safe::Data::new_copy(bytes),
+            &[skia_safe::codec::webp_decoder::decoder()],
+        )?;
+        // The header's dimensions are untrusted, so hold them to the same ceiling as other decodes
+        let size = codec.dimensions();
+        let edge = oneclient_core::images::MAX_DECODE_EDGE as i32;
+        let info = skia_safe::ImageInfo::new(
+            size,
+            skia_safe::ColorType::RGBA8888,
+            skia_safe::AlphaType::Premul,
+            None,
+        );
+        if size.width <= 0
+            || size.height <= 0
+            || size.width > edge
+            || size.height > edge
+            || info.compute_min_byte_size() as u64 > oneclient_core::images::MAX_DECODE_ALLOC
+        {
+            tracing::warn!("refused to play a {}x{} animated preview", size.width, size.height);
+            return None;
+        }
+        let frames = codec.get_frame_count().max(1);
+        Some(Self {
+            pixels: vec![0; info.compute_min_byte_size()],
+            codec,
+            info,
+            frames,
+            next: 0,
+        })
+    }
+
+    fn step(&mut self) -> Option<(ImageHandle, std::time::Duration)> {
+        let index = self.next;
+        let options = skia_safe::codec::Options {
+            frame_index: index,
+            // The buffer still holds the last frame, so skia only blends this one on top
+            prior_frame: index.checked_sub(1),
+            ..Default::default()
+        };
+        let row_bytes = self.info.min_row_bytes();
+        let result = self.codec.get_pixels_with_options(
+            &self.info,
+            &mut self.pixels,
+            row_bytes,
+            Some(&options),
+        );
+        if result != skia_safe::codec::Result::Success {
+            return None;
+        }
+        let millis = self
+            .codec
+            .get_frame_info(index)
+            .map_or(50, |info| info.duration.max(20));
+        self.next = (index + 1) % self.frames;
+        let size = self.info.dimensions();
+        let handle = ImageHandle::from_rgba(
+            size.width as u32,
+            size.height as u32,
+            bytes::Bytes::copy_from_slice(&self.pixels),
+            skia_safe::AlphaType::Premul,
+        )?;
+        Some((handle, std::time::Duration::from_millis(millis as u64)))
     }
 }
 
@@ -1078,5 +1298,28 @@ impl Component for CoverThumb {
                 )
                 .into_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod webp_tests {
+    use super::WebpPlayer;
+
+    #[test]
+    fn plays_every_frame_and_loops() {
+        // 8x8, three solid frames: red, green, blue
+        let bytes = bytes::Bytes::from_static(include_bytes!("preview_fixture.webp"));
+        let mut player = WebpPlayer::new(&bytes).expect("decodes animated webp");
+        assert_eq!(player.frames, 3);
+        let mut firsts = Vec::new();
+        for _ in 0..4 {
+            let (_, delay) = player.step().expect("frame decodes");
+            assert_eq!(delay.as_millis(), 50);
+            firsts.push(player.pixels[..4].to_vec());
+        }
+        assert_eq!(firsts[0], [255, 0, 0, 255]);
+        assert_eq!(firsts[1], [0, 255, 0, 255]);
+        assert_eq!(firsts[2], [0, 0, 255, 255]);
+        assert_eq!(firsts[3], firsts[0], "loops back to the first frame");
     }
 }

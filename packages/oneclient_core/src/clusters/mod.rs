@@ -1,4 +1,5 @@
-mod java_override;
+pub(crate) mod java_override;
+mod last_account;
 mod loader_update;
 mod migrate;
 pub(crate) mod modpack;
@@ -11,9 +12,12 @@ mod share;
 mod unlink_legacy;
 
 pub use java_override::apply_bundle_java_override;
+pub use last_account::{
+    account_prompt_skipped, last_account, set_account_prompt_skipped, set_last_account,
+};
 pub use loader_update::{
     apply_loader_update, auto_update_loader, available_loader_update, loader_update_policy,
-    set_loader_update_policy,
+    set_loader_update_policy, set_loader_version,
 };
 pub use migrate::apply_remote_migrations;
 pub use modpack::{
@@ -21,20 +25,22 @@ pub use modpack::{
     create_modpack_instance, install_modpack_instance, prepare_modpack, repair_modpack_cluster,
     update_modpack_cluster,
 };
+pub(crate) use modpack_import::flag_pack_mods;
 pub use modpack_import::{
     ExistingPack, FlaggedPackMod, ImportedModpack, LoaderPlan, PreparedImport,
     has_imported_modpacks, import_modpack_into_cluster, list_imported_modpacks,
     modpack_file_sources, prepare_modpack_import, release_imported_modpacks,
     remove_imported_modpack,
 };
-pub(crate) use modpack_import::flag_pack_mods;
+pub(crate) use prepare::cluster_version_info;
 pub use prepare::{
     estimate_cluster_download, prepare_cluster, prepare_cluster_locked, required_java_major,
 };
 pub use provision::{ensure_from_bundles, ensure_from_versions};
 pub use release_migration::{
-    OfferLookup, ReleaseMigrationOffer, can_migrate_manually, copy_configs, manual_migration_offer,
-    rank_migration_sources, record_new_versions, release_migration_offer,
+    MigrationPartners, OfferLookup, ReleaseMigrationOffer, can_migrate_manually, copy_configs,
+    manual_migration_partners, rank_migration_sources, rank_migration_targets, record_new_versions,
+    release_migration_offer,
 };
 pub use reset::{ResetClaim, ResetReport, is_resetting, reset_cluster, reset_unfinished};
 pub use share::{

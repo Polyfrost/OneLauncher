@@ -120,24 +120,31 @@ async fn reachable(client: &reqwest::Client, url: &str) -> bool {
 pub async fn check_service_status(requester: &RequestClient) -> ServiceStatus {
     let client = requester.http();
 
-    if !reachable(client, CONNECTIVITY_URL).await {
-        return ServiceStatus {
-            online: false,
-            mc_auth_up: false,
-            polyfrost_up: false,
-        };
+    let (connectivity_up, mc_auth_up, polyfrost) = tokio::join!(
+        reachable(client, CONNECTIVITY_URL),
+        reachable(client, MC_AUTH_URL),
+        polyfrost_status(client),
+    );
+
+    let online = connectivity_up || mc_auth_up || polyfrost.is_some();
+
+    ServiceStatus {
+        online,
+        mc_auth_up,
+        polyfrost_up: polyfrost.unwrap_or(false),
     }
+}
 
-    let mc_auth_up = reachable(client, MC_AUTH_URL).await;
-
-    let polyfrost_up = match client
+async fn polyfrost_status(client: &reqwest::Client) -> Option<bool> {
+    let resp = client
         .get(POLYFROST_STATUS_URL)
         .timeout(PROBE_TIMEOUT)
         .send()
         .await
-    {
-        Ok(resp) => resp
-            .json::<serde_json::Value>()
+        .ok()?;
+
+    Some(
+        resp.json::<serde_json::Value>()
             .await
             .ok()
             .and_then(|json| {
@@ -148,12 +155,5 @@ pub async fn check_service_status(requester: &RequestClient) -> ServiceStatus {
                     .map(|s| s == "operational")
             })
             .unwrap_or(true),
-        Err(_) => false,
-    };
-
-    ServiceStatus {
-        online: true,
-        mc_auth_up,
-        polyfrost_up,
-    }
+    )
 }

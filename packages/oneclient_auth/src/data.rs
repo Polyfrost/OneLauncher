@@ -110,6 +110,17 @@ impl MicrosoftLoginSession {
     }
 }
 
+/// Text for the pages the loopback server shows during a Microsoft sign-in
+#[derive(Debug, Clone)]
+pub struct LoginPageCopy {
+    pub waiting_heading: String,
+    pub waiting_body: String,
+    pub success_heading: String,
+    pub success_body: String,
+    pub failed_heading: String,
+    pub failed_body: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

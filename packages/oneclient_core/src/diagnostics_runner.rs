@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use oneclient_auth::MinecraftAccount;
 use oneclient_cluster::logs::cluster_output_log;
 use oneclient_cluster::{ClusterKind, CreateClusterOptions};
-use oneclient_common::domain::{ContentType, GameLoader, GraphicsBackend, Resolution};
+use oneclient_common::domain::{ContentType, GameLoader, GraphicsBackend};
 use oneclient_common::paths;
 use oneclient_content::packages::store::artifact_absolute_path;
 use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
@@ -33,7 +33,6 @@ use crate::game::{
     launch_cluster_with_extra_args, read_graphics_backend, uses_cluster_mods_folder,
     write_graphics_backend,
 };
-use crate::migration::launchers::detect_all as detect_external_launchers;
 use crate::state::LauncherState;
 use crate::LauncherResult;
 
@@ -77,6 +76,7 @@ pub struct DetectedExternalTarget {
     pub loader: GameLoader,
     pub loader_version: Option<String>,
     pub game_dir: PathBuf,
+    pub mods_dir_override: Option<PathBuf>,
     pub java_path: Option<PathBuf>,
     pub mem_max: Option<u32>,
     pub jvm_args: Option<String>,
@@ -1084,15 +1084,14 @@ async fn execute_external_shadow_pass(
     let temp_profile_name = format!("__oneclient_diag_shadow_{shadow_id}");
 
     // Pin a dedicated temporary profile with fullscreen=true and all settings copied verbatim
-    // from the external instance (RAM, Java runtime, JVM flags, environment variables, resolution).
+    // from the external instance (RAM, Java runtime, JVM flags, environment variables).
+    // Omit explicit windowed `resolution` when `force_fullscreen` is active so `--width/--height`
+    // does not force windowed dimensions alongside `--fullscreen`.
     let mut profile_update = oneclient_cluster::ProfileUpdate {
         force_fullscreen: oneclient_common::patch::Patch::Set(true),
         mem_max: oneclient_common::patch::Patch::Set(shadow_ram_mb),
         ..Default::default()
     };
-    if let Some((width, height)) = target.resolution {
-        profile_update.resolution = oneclient_common::patch::Patch::Set(Resolution { width, height });
-    }
     let mut copied_java_desc = "OneClient managed default Java".to_string();
     if let Some(ref java_path) = target.java_path
         && let Some(resolved_exe) = register_external_java_runtime(state, java_path).await
@@ -1291,6 +1290,7 @@ async fn run_external_shadow_pass_inner(
     };
 
     let src_game_dir = target.game_dir.clone();
+    let src_mods_dir_override = target.mods_dir_override.clone();
     let dst_game_dir = shadow_game_dir.clone();
     let dst_mods_dir = shadow_mods_dir.clone();
     let compatible_spark = cluster_spark_jar
@@ -1303,6 +1303,7 @@ async fn run_external_shadow_pass_inner(
     let mount_res = spawn_blocking_cancellable(cancel_rx, move || {
         mount_external_files_into_shadow(
             &src_game_dir,
+            src_mods_dir_override.as_deref(),
             &dst_game_dir,
             &dst_mods_dir,
             compatible_spark.as_deref(),
@@ -1524,6 +1525,7 @@ async fn cleanup_shadow_cluster(
 
 fn mount_external_files_into_shadow(
     src_game_dir: &Path,
+    src_mods_override: Option<&Path>,
     dst_game_dir: &Path,
     dst_mods_dir: &Path,
     fallback_spark_jar: Option<&Path>,
@@ -1542,7 +1544,9 @@ fn mount_external_files_into_shadow(
     }
 
     let mut found_spark_jar: Option<PathBuf> = None;
-    let src_mods = src_game_dir.join("mods");
+    let src_mods = src_mods_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| src_game_dir.join("mods"));
     if src_mods.is_dir()
         && let Ok(entries) = std::fs::read_dir(&src_mods)
     {
@@ -1597,72 +1601,8 @@ async fn detect_external_targets(
     cluster_mc_version: &str,
     cluster_loader: GameLoader,
 ) -> Vec<DetectedExternalTarget> {
-    let mut targets = Vec::new();
-    let mut seen_dirs = HashSet::new();
-
-    for detection in detect_external_launchers().await {
-        let launcher_name = detection.launcher.display_name().to_string();
-        for inst in detection.instances {
-            if inst.unsupported_loader.is_some() || !seen_dirs.insert(inst.game_dir.clone()) {
-                continue;
-            }
-            let mods_dir = inst.game_dir.join("mods");
-            let mod_count = tokio::task::spawn_blocking(move || {
-                std::fs::read_dir(&mods_dir)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|e| {
-                        e.path().is_file()
-                            && e.file_name()
-                                .to_string_lossy()
-                                .to_ascii_lowercase()
-                                .ends_with(".jar")
-                    })
-                    .count()
-            })
-            .await
-            .unwrap_or(0);
-
-            targets.push(DetectedExternalTarget {
-                launcher_name: launcher_name.clone(),
-                id: inst.id,
-                name: inst.name,
-                mc_version: inst.mc_version,
-                loader: inst.loader,
-                loader_version: inst.loader_version,
-                game_dir: inst.game_dir,
-                java_path: inst.settings.java_path,
-                mem_max: inst.settings.mem_max,
-                jvm_args: inst.settings.jvm_args,
-                env: inst.settings.env,
-                resolution: inst.settings.resolution,
-                mod_count,
-            });
-        }
-    }
-
-    let cluster_major = cluster_mc_version.split('.').next().unwrap_or("");
-    targets.sort_by(|a, b| {
-        let score = |t: &DetectedExternalTarget| -> (u8, usize, String) {
-            let exact = u8::from(t.mc_version == cluster_mc_version && t.loader == cluster_loader);
-            let same_ver = u8::from(t.mc_version == cluster_mc_version);
-            let same_major = u8::from(
-                !cluster_major.is_empty() && t.mc_version.split('.').next() == Some(cluster_major),
-            );
-            let same_loader = u8::from(t.loader == cluster_loader);
-            let tier = exact * 8 + same_ver * 4 + same_major * 2 + same_loader;
-            (tier, t.mod_count, t.name.to_ascii_lowercase())
-        };
-        let sa = score(a);
-        let sb = score(b);
-        sb.0.cmp(&sa.0)
-            .then_with(|| sb.1.cmp(&sa.1))
-            .then_with(|| sa.2.cmp(&sb.2))
-    });
-
-    targets
+    crate::diagnostics_external::detect_all_external_targets(cluster_mc_version, cluster_loader)
+        .await
 }
 
 async fn find_cluster_spark_jar(
@@ -2236,8 +2176,10 @@ async fn wait_gpu_driver_cooldown(cancel_rx: &mut watch::Receiver<bool>) -> bool
     }
 }
 
-/// Patches `<game_dir>/config/cwb.json` (Cubes Without Borders) to `"fullscreenMode": "FULLSCREEN"`
-/// so mods that manage borderless/windowed fullscreen do not override `options.txt` and trap passes in 854x480.
+/// Patches `<game_dir>/config/cwb.json` (Cubes Without Borders) to `"fullscreenMode": "EXCLUSIVE"`
+/// (and `"preferredFullscreenMode": "EXCLUSIVE"` across root + OS-specific sections) so mods that
+/// manage borderless/windowed fullscreen (`dev.kirant.cwb.FullscreenMode`) do not override `options.txt`
+/// and trap passes in `854x480`.
 fn patch_cwb_fullscreen(game_dir: &Path) -> Option<Vec<u8>> {
     let cwb_path = game_dir.join("config").join("cwb.json");
     if !cwb_path.is_file() {
@@ -2247,13 +2189,27 @@ fn patch_cwb_fullscreen(game_dir: &Path) -> Option<Vec<u8>> {
     let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&original) else {
         return None;
     };
+    fn apply_cwb_exclusive(obj: &mut serde_json::Map<String, serde_json::Value>, set_mode: bool) {
+        if set_mode || obj.contains_key("fullscreenMode") {
+            obj.insert(
+                "fullscreenMode".to_string(),
+                serde_json::Value::String("EXCLUSIVE".to_string()),
+            );
+        }
+        obj.insert(
+            "preferredFullscreenMode".to_string(),
+            serde_json::Value::String("EXCLUSIVE".to_string()),
+        );
+    }
     let Some(obj) = root.as_object_mut() else {
         return None;
     };
-    obj.insert(
-        "fullscreenMode".to_string(),
-        serde_json::Value::String("FULLSCREEN".to_string()),
-    );
+    apply_cwb_exclusive(obj, true);
+    for os_key in ["windows", "linux", "macos"] {
+        if let Some(sub) = obj.get_mut(os_key).and_then(serde_json::Value::as_object_mut) {
+            apply_cwb_exclusive(sub, false);
+        }
+    }
     if let Ok(updated) = serde_json::to_vec_pretty(&root) {
         let _ = std::fs::write(&cwb_path, updated);
     }
@@ -2388,7 +2344,7 @@ fn spawn_game_window_focus_task(
     {
         win32_focus::allow_set_foreground(pid);
         tokio::spawn(async move {
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = Instant::now() + Duration::from_secs(180);
             while Instant::now() < deadline {
                 if !state.games.is_active(cluster_id) {
                     return;
@@ -2397,6 +2353,13 @@ fn spawn_game_window_focus_task(
                     .await
                     .unwrap_or(false);
                 if focused {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    if state.games.is_active(cluster_id) {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            win32_focus::focus_pid_window(pid)
+                        })
+                        .await;
+                    }
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(350)).await;
@@ -2421,6 +2384,14 @@ mod win32_focus {
     const SW_RESTORE: i32 = 9;
     const SW_SHOW: i32 = 5;
 
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn AllowSetForegroundWindow(dw_process_id: Dword) -> Bool;
@@ -2431,6 +2402,7 @@ mod win32_focus {
             l_param: Lparam,
         ) -> Bool;
         fn GetForegroundWindow() -> Hwnd;
+        fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
         fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut Dword) -> Dword;
         fn IsIconic(hwnd: Hwnd) -> Bool;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
@@ -2458,6 +2430,19 @@ mod win32_focus {
             GetWindowThreadProcessId(hwnd, &mut window_pid);
         }
         if window_pid == ctx.target_pid {
+            let mut rect = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+                let width = rect.right - rect.left;
+                let height = rect.bottom - rect.top;
+                if width < 200 || height < 200 {
+                    return 1;
+                }
+            }
             ctx.found_hwnd = hwnd;
             return 0;
         }
@@ -2649,7 +2634,7 @@ mod tests {
 
         let cwb_backup = patch_cwb_fullscreen(game_dir).expect("cwb backup");
         let patched_cwb = std::fs::read_to_string(&cwb_path).unwrap();
-        assert!(patched_cwb.contains("\"FULLSCREEN\""));
+        assert!(patched_cwb.contains("\"EXCLUSIVE\""));
         restore_cwb_config(game_dir, Some(&cwb_backup));
         assert_eq!(std::fs::read(&cwb_path).unwrap(), orig_cwb);
 

@@ -6,6 +6,7 @@ pub mod dev;
 pub mod bisect;
 pub mod changelog;
 pub mod clusters;
+mod diagnostics_external;
 pub mod diagnostics_runner;
 pub mod disable_warnings;
 mod error;
@@ -41,6 +42,7 @@ pub use clusters::{
     apply_bundle_java_override, ensure_from_bundles, ensure_from_versions,
     estimate_cluster_download, required_java_major,
 };
+pub use diagnostics_external::inspect_external_instance_folder;
 pub use diagnostics_runner::{
     DetectedExternalTarget, DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress,
     DiagnosticsRunOptions, PassExecutionState, PassProgressEntry, extract_spark_urls_from_log,

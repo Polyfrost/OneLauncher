@@ -1,6 +1,7 @@
 package oneclient.diag;
 
 import java.io.File;
+import java.io.RandomAccessFile;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
@@ -56,6 +57,9 @@ public final class BenchRuntime {
     private static Stage stage = Stage.WAITING_FOR_WORLD;
     private static long stageStartNs;
     private static boolean sparkStarted;
+    private static long sparkLogStartOffset;
+    private static long lastSparkPollNs;
+    private static long sparkUrlSeenNs = -1L;
     private static double msptSum;
     private static long msptCount;
     private static long peakHeapBytes;
@@ -223,11 +227,14 @@ public final class BenchRuntime {
                     double elapsedSecs = (now - stageStartNs) / 1_000_000_000.0;
                     writeTelemetryFile(mc, elapsedSecs);
                     if (sparkStarted) {
+                        sparkLogStartOffset = getLatestLogSize(mc);
+                        lastSparkPollNs = now;
+                        sparkUrlSeenNs = -1L;
                         tryDispatchServerCommand(mc, "spark profiler stop");
                         stage = Stage.WAITING_FOR_SPARK_UPLOAD;
                         stageStartNs = now;
                         System.out.println(
-                                "[OneClient-Diag] Capture complete; waiting 5s for Spark upload before exit...");
+                                "[OneClient-Diag] Capture complete; waiting up to 20s for Spark upload before exit...");
                     } else {
                         triggerCleanStop(mc);
                     }
@@ -235,7 +242,23 @@ public final class BenchRuntime {
                 break;
 
             case WAITING_FOR_SPARK_UPLOAD:
-                if (now - stageStartNs >= 5_000_000_000L) {
+                if (sparkUrlSeenNs > 0L) {
+                    if (now - sparkUrlSeenNs >= 500_000_000L) {
+                        tryDispatchServerCommand(mc, "spark profiler cancel");
+                        triggerCleanStop(mc);
+                    }
+                    break;
+                }
+                if (now - lastSparkPollNs >= 250_000_000L) {
+                    lastSparkPollNs = now;
+                    if (hasNewSparkUploadUrl(mc, sparkLogStartOffset)) {
+                        sparkUrlSeenNs = now;
+                        System.out.println(
+                                "[OneClient-Diag] Detected Spark upload URL; stopping after 500ms settle window...");
+                        break;
+                    }
+                }
+                if (now - stageStartNs >= 20_000_000_000L) {
                     tryDispatchServerCommand(mc, "spark profiler cancel");
                     triggerCleanStop(mc);
                 }
@@ -785,6 +808,46 @@ public final class BenchRuntime {
 
     private static String fmtOpt(Double val) {
         return val == null ? "null" : String.format(Locale.ROOT, "%.2f", val);
+    }
+
+    private static long getLatestLogSize(Minecraft mc) {
+        try {
+            File baseDir = mc.gameDirectory != null ? mc.gameDirectory : new File(".");
+            Path logPath = baseDir.toPath().resolve("logs").resolve("latest.log");
+            if (Files.isRegularFile(logPath)) {
+                return Files.size(logPath);
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
+    private static boolean hasNewSparkUploadUrl(Minecraft mc, long offset) {
+        try {
+            File baseDir = mc.gameDirectory != null ? mc.gameDirectory : new File(".");
+            Path logPath = baseDir.toPath().resolve("logs").resolve("latest.log");
+            if (!Files.isRegularFile(logPath)) {
+                return false;
+            }
+            long len = Files.size(logPath);
+            if (len <= 0L) {
+                return false;
+            }
+            long start = (offset >= 0L && offset <= len) ? offset : Math.max(0L, len - 65_536L);
+            int toRead = (int) Math.min(262_144L, len - start);
+            if (toRead <= 0) {
+                return false;
+            }
+            byte[] buf = new byte[toRead];
+            try (RandomAccessFile raf = new RandomAccessFile(logPath.toFile(), "r")) {
+                raf.seek(start);
+                raf.readFully(buf);
+            }
+            String chunk = new String(buf, StandardCharsets.UTF_8);
+            return chunk.contains("https://spark.lucko.me/");
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static String escapeJson(String s) {

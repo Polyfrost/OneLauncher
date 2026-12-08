@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use freya::prelude::*;
-use oneclient_common::domain::GraphicsBackend;
+use oneclient_common::domain::{GameLoader, GraphicsBackend};
 use oneclient_core::{
-    DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress, DiagnosticsRunOptions,
-    PassExecutionState, PassProgressEntry, preflight_cluster_diagnostics, run_cluster_diagnostics,
+    DetectedExternalTarget, DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress,
+    DiagnosticsRunOptions, PassExecutionState, PassProgressEntry, inspect_external_instance_folder,
+    preflight_cluster_diagnostics, run_cluster_diagnostics,
 };
 use oneclient_diagnostics::{
     ApiComparisonScope, BenchmarkMode, BuiltInPassId, CustomPassSpec, GraphicsApiTestToggle,
@@ -123,6 +124,8 @@ impl Component for DiagnosticsModal {
         let include_external_configs = use_state(|| false);
         let run_cross_client = use_state(|| false);
         let selected_external_idx = use_state(|| 0usize);
+        let manual_external_targets = use_state(Vec::<DetectedExternalTarget>::new);
+        let manual_browse_error = use_state(|| None::<String>);
         let mut progress = use_state(|| {
             get_active_run(cluster_id).map(|(rx, _)| rx.borrow().clone())
         });
@@ -269,23 +272,27 @@ impl Component for DiagnosticsModal {
             let selected_include_external = *include_external_configs.read();
             let selected_run_cross_client = *run_cross_client.read();
             let external_idx = *selected_external_idx.read();
+            let manual_targets_snapshot = manual_external_targets.read().clone();
             let (cluster_name, preflight_hardware, selected_external_target) = match preflight
                 .read()
                 .as_ref()
                 .and_then(|res| res.as_ref().ok())
             {
-                Some(pre) => (
-                    pre.cluster_name.clone(),
-                    Some(pre.environment_audit.hardware.clone()),
-                    if selected_run_cross_client {
-                        pre.external_targets
-                            .get(external_idx)
-                            .or_else(|| pre.external_targets.first())
-                            .cloned()
-                    } else {
-                        None
-                    },
-                ),
+                Some(pre) => {
+                    let combined = merge_external_targets(&pre.external_targets, &manual_targets_snapshot);
+                    (
+                        pre.cluster_name.clone(),
+                        Some(pre.environment_audit.hardware.clone()),
+                        if selected_run_cross_client {
+                            combined
+                                .get(external_idx)
+                                .or_else(|| combined.first())
+                                .cloned()
+                        } else {
+                            None
+                        },
+                    )
+                }
                 None => (format!("Cluster {cluster_id}"), None, None),
             };
 
@@ -427,6 +434,8 @@ impl Component for DiagnosticsModal {
                 include_external_configs,
                 run_cross_client,
                 selected_external_idx,
+                manual_external_targets,
+                manual_browse_error,
                 start_diagnostics,
                 move |_| open.set(false),
             ),
@@ -586,6 +595,19 @@ impl Component for DiagnosticsModal {
     }
 }
 
+fn merge_external_targets(
+    detected: &[DetectedExternalTarget],
+    manual: &[DetectedExternalTarget],
+) -> Vec<DetectedExternalTarget> {
+    let mut combined = detected.to_vec();
+    for item in manual {
+        if !combined.iter().any(|existing| existing.id == item.id) {
+            combined.push(item.clone());
+        }
+    }
+    combined
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_idle_view(
     preflight: Option<&Result<DiagnosticsPreflight, String>>,
@@ -596,6 +618,8 @@ fn render_idle_view(
     include_external_configs: State<bool>,
     run_cross_client: State<bool>,
     mut selected_external_idx: State<usize>,
+    mut manual_external_targets: State<Vec<DetectedExternalTarget>>,
+    mut manual_browse_error: State<Option<String>>,
     on_start: impl FnMut(Event<PressEventData>) + 'static,
     on_cancel: impl FnMut(Event<PressEventData>) + 'static,
 ) -> (Element, Element) {
@@ -610,10 +634,12 @@ fn render_idle_view(
     ];
     let selected_custom_count = custom_pass_states.iter().filter(|s| *s.read()).count();
     let is_custom_mode = *mode.read() == BenchmarkMode::Custom;
+    let manual_list_len = manual_external_targets.read().len();
     let has_cross_client_pass = *run_cross_client.read()
-        && preflight
-            .and_then(|r| r.as_ref().ok())
-            .is_some_and(|pre| !pre.external_targets.is_empty());
+        && (manual_list_len > 0
+            || preflight
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(|pre| !pre.external_targets.is_empty()));
     let custom_empty_blocked = is_custom_mode && selected_custom_count == 0 && !has_cross_client_pass;
     let body = match preflight {
         None => rect()
@@ -658,8 +684,9 @@ fn render_idle_view(
                 "Off keeps the default graphics API. On tests both OpenGL and Vulkan — enabling this adds an extra benchmark pass to the sequence."
             };
 
-            let external_labels: Vec<String> = pre
-                .external_targets
+            let manual_snap = manual_external_targets.read().clone();
+            let all_external_targets = merge_external_targets(&pre.external_targets, &manual_snap);
+            let external_labels: Vec<String> = all_external_targets
                 .iter()
                 .map(|t| t.display_label())
                 .collect();
@@ -670,6 +697,10 @@ fn render_idle_view(
                 .cloned()
                 .unwrap_or_else(|| "Select external instance".to_string());
             let show_external_picker = *run_cross_client.read();
+            let fallback_mc_ver = pre.mc_version.clone();
+            let fallback_loader: GameLoader = pre.loader;
+            let detected_count = pre.external_targets.len();
+            let browse_error = manual_browse_error.read().clone();
 
             rect()
                 .vertical()
@@ -816,32 +847,94 @@ fn render_idle_view(
                                 .color(colors::fg_secondary()),
                         )
                         .maybe_child(show_external_picker.then(|| {
-                            if external_labels.is_empty() {
-                                label()
-                                    .text("No compatible external client instances were detected on this machine.")
-                                    .font_size(text_size(11.))
-                                    .color(colors::code_warn())
-                                    .into_element()
-                            } else {
-                                rect()
-                                    .vertical()
-                                    .width(Size::fill())
-                                    .spacing(4.)
-                                    .child(
-                                        label()
-                                            .text("Target external instance (runs in a temporary shadow profile using its own Java and cleans up automatically):")
-                                            .font_size(text_size(11.))
-                                            .color(colors::fg_secondary()),
-                                    )
-                                    .child(
-                                        Dropdown::new(selected_external_label, external_labels)
-                                            .outlined()
-                                            .width(Size::fill())
-                                            .height(Size::px(30.))
-                                            .on_select(move |idx| selected_external_idx.set(idx)),
-                                    )
-                                    .into_element()
-                            }
+                            let on_browse_folder = move |_| {
+                                let mc_ver = fallback_mc_ver.clone();
+                                let loader = fallback_loader;
+                                manual_browse_error.set(None);
+                                spawn(async move {
+                                    let Some(handle) = rfd::AsyncFileDialog::new()
+                                        .set_title("Select external Minecraft instance folder")
+                                        .pick_folder()
+                                        .await
+                                    else {
+                                        return;
+                                    };
+                                    let picked = handle.path().to_path_buf();
+                                    let res = off_ui(async move {
+                                        inspect_external_instance_folder(picked, mc_ver, loader)
+                                            .await
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(target) => {
+                                            let target_id = target.id.clone();
+                                            let mut manual_list =
+                                                manual_external_targets.peek().clone();
+                                            if let Some(pos) =
+                                                manual_list.iter().position(|t| t.id == target_id)
+                                            {
+                                                manual_list[pos] = target;
+                                                selected_external_idx.set(detected_count + pos);
+                                            } else {
+                                                let pos = manual_list.len();
+                                                manual_list.push(target);
+                                                selected_external_idx.set(detected_count + pos);
+                                            }
+                                            manual_external_targets.set(manual_list);
+                                        }
+                                        Err(err_msg) => {
+                                            manual_browse_error.set(Some(err_msg));
+                                        }
+                                    }
+                                });
+                            };
+
+                            rect()
+                                .vertical()
+                                .width(Size::fill())
+                                .spacing(6.)
+                                .child(
+                                    label()
+                                        .text("Target external instance (runs in a temporary shadow profile using its own settings & cleans up automatically):")
+                                        .font_size(text_size(11.))
+                                        .color(colors::fg_secondary()),
+                                )
+                                .child(if external_labels.is_empty() {
+                                    label()
+                                        .text("No external client instances were auto-detected. Browse for an instance folder to add one manually.")
+                                        .font_size(text_size(11.))
+                                        .color(colors::code_warn())
+                                        .into_element()
+                                } else {
+                                    Dropdown::new(selected_external_label, external_labels)
+                                        .outlined()
+                                        .width(Size::fill())
+                                        .height(Size::px(30.))
+                                        .on_select(move |idx| selected_external_idx.set(idx))
+                                        .into_element()
+                                })
+                                .child(
+                                    rect()
+                                        .horizontal()
+                                        .width(Size::fill())
+                                        .cross_align(Alignment::Center)
+                                        .spacing(8.)
+                                        .child(
+                                            Button::new()
+                                                .small()
+                                                .secondary()
+                                                .on_press(on_browse_folder)
+                                                .child(Icon::new(IconType::Folder).size(13.))
+                                                .text("Browse Folder..."),
+                                        )
+                                        .maybe_child(browse_error.map(|err| {
+                                            label()
+                                                .text(err)
+                                                .font_size(text_size(11.))
+                                                .color(colors::danger())
+                                        })),
+                                )
+                                .into_element()
                         })),
                 )
                 .child(info_card(

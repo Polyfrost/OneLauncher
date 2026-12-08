@@ -1047,9 +1047,10 @@ async fn a_mod_s_sign_in_names_its_jar() {
     let sign_ins = host.sign_ins.lock().unwrap().clone();
     assert_eq!(sign_ins.len(), 1, "{sign_ins:?}");
     assert_eq!(sign_ins[0].caller, "com.example.probe.SignInProbe");
+    // the same file: Windows may hand out the temp folder by its short name
     assert_eq!(
-        std::path::Path::new(&sign_ins[0].source),
-        jar.as_path(),
+        std::fs::canonicalize(&sign_ins[0].source).unwrap(),
+        std::fs::canonicalize(&jar).unwrap(),
         "the agent named the wrong jar"
     );
     let _ = std::fs::remove_dir_all(dir);

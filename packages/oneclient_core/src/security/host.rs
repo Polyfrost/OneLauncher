@@ -778,6 +778,12 @@ fn jar_path_allowed(path: &Path, roots: &[PathBuf]) -> bool {
 /// the game runs from
 async fn jar_identity(source: &str, roots: Vec<PathBuf>) -> Option<(String, String)> {
     let path = PathBuf::from(source);
+    // the launcher's own folders, in the long form Java reports paths in;
+    // the reported path itself is never resolved, it may lead anywhere
+    let roots: Vec<PathBuf> = roots
+        .into_iter()
+        .map(|root| dunce::canonicalize(&root).unwrap_or(root))
+        .collect();
     if source.is_empty() || !jar_path_allowed(&path, &roots) {
         return None;
     }

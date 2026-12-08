@@ -110,6 +110,14 @@ jobs:
           "LLVM_HOME=$env:ProgramFiles\LLVM" >> $env:GITHUB_ENV
           "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
 
+      # The modrinth-sandbox build script compiles its Java agent with Gradle,
+      # which needs a JDK 17 that some runners do not have on their default path
+      - name: Set up JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.0.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Build release binary
         shell: bash
         run: |
@@ -143,12 +151,19 @@ jobs:
           set -euo pipefail
           out="packages/oneclient_app/icons/generated"
           mkdir -p "$out"
+          # The macOS 26 icon catalog needs an SDK that can compile for macOS 26;
+          # older SDKs flatten the catalog for their own target instead
+          sdk="$(xcrun --show-sdk-version | cut -d. -f1)"
+          target="26.0"
+          if [ "$sdk" -lt 26 ]; then
+            target="${sdk}.0"
+          fi
           xcrun actool packages/oneclient_app/icons/OneClient.icon \
             --compile "$out" \
             --app-icon OneClient \
             --output-partial-info-plist "$out/partial.plist" \
             --platform macosx \
-            --minimum-deployment-target 26.0 \
+            --minimum-deployment-target "$target" \
             --errors --warnings --notices
           rm -f "$out/OneClient.icns"
           test -f "$out/Assets.car" || { echo "::error::actool produced no Assets.car"; exit 1; }

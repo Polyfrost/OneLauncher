@@ -831,9 +831,15 @@ async fn record_manifest(
             (manifest.name, manifest.description, author, icon)
         }
         ContentType::ResourcePack => {
+            if polyio::stat(&path).await.is_err() {
+                return Ok(());
+            }
             let pack = pack_meta::read_pack_meta(&path).await;
             let icon = match &pack.icon {
-                Some(bytes) => pack_meta::store_pack_icon(bytes).await,
+                Some(bytes) => match pack_meta::store_pack_icon(bytes).await {
+                    Some(icon) => Some(icon),
+                    None => return Ok(()),
+                },
                 None => None,
             };
             (None, pack.description, String::new(), icon)

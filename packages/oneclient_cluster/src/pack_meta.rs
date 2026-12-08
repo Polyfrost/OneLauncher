@@ -21,8 +21,8 @@ pub async fn read_pack_meta(path: &Path) -> PackMeta {
 
     let (meta, icon) = if stat.is_dir() {
         (
-            polyio::read(path.join(PACK_META)).await.ok(),
-            polyio::read(path.join(PACK_ICON)).await.ok(),
+            read_capped(&path.join(PACK_META)).await,
+            read_capped(&path.join(PACK_ICON)).await,
         )
     } else {
         match polyio::read_zip_file_entries(path, |name| name == PACK_META || name == PACK_ICON)
@@ -53,6 +53,13 @@ pub async fn read_pack_meta(path: &Path) -> PackMeta {
     }
 }
 
+async fn read_capped(path: &Path) -> Option<Vec<u8>> {
+    if polyio::stat(path).await.ok()?.len() > polyio::MAX_ZIP_ENTRY_BYTES {
+        return None;
+    }
+    polyio::read(path).await.ok()
+}
+
 pub async fn store_pack_icon(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
@@ -65,7 +72,7 @@ pub async fn store_pack_icon(bytes: &[u8]) -> Option<String> {
     let target = dir.join(&name);
     if polyio::stat(&target).await.is_err() {
         polyio::create_dir_all(&dir).await.ok()?;
-        polyio::write(&target, bytes).await.ok()?;
+        polyio::write_atomic(&target, bytes).await.ok()?;
     }
 
     Some(format!("{}{name}", common_paths::LOCAL_IMAGE_SCHEME))

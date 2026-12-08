@@ -78,6 +78,26 @@ async fn local_packs_show_their_own_icon_and_a_plain_name() {
     assert_eq!(meta.name, "! ptil [5k].zip");
     assert_eq!(icon_bytes(meta.icon_url.as_deref().unwrap()), PNG);
 
+    sqlx::query("DELETE FROM package_metadata WHERE project_id = ?")
+        .bind(&row.hash)
+        .execute(&state.services.db)
+        .await
+        .unwrap();
+    let cached = paths::data_dir().unwrap().join(&row.path);
+    let moved = scratch.dir_path().join("moved.zip");
+    std::fs::rename(&cached, &moved).unwrap();
+    let missing = fetch_package_meta(&ctx, ProviderId::Local, &ids)
+        .await
+        .unwrap();
+    assert!(!missing.contains_key(&row.hash));
+    std::fs::rename(&moved, &cached).unwrap();
+    let meta = fetch_package_meta(&ctx, ProviderId::Local, &ids)
+        .await
+        .unwrap()
+        .remove(&row.hash)
+        .expect("a restored archive is described");
+    assert_eq!(icon_bytes(meta.icon_url.as_deref().unwrap()), PNG);
+
     let game_dir = cluster.game_dir().unwrap();
     let folder = game_dir.join("resourcepacks").join("§aFolder §lPack");
     std::fs::create_dir_all(&folder).unwrap();

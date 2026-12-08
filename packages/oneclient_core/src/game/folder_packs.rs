@@ -102,7 +102,7 @@ async fn scan(
         if !is_listed(&path, &name, content_type, enabled, managed).await {
             continue;
         }
-        let (description, icon) = describe(&path, content_type).await;
+        let (description, icon) = describe(&path).await;
         packs.push(FolderPack {
             name,
             enabled,
@@ -166,11 +166,7 @@ type Fingerprint = Vec<Option<(u64, SystemTime)>>;
 static DESCRIBED: LazyLock<Mutex<HashMap<PathBuf, (Fingerprint, Described)>>> =
     LazyLock::new(Default::default);
 
-async fn describe(path: &Path, content_type: ContentType) -> Described {
-    if content_type != ContentType::ResourcePack {
-        return (None, None);
-    }
-
+async fn describe(path: &Path) -> Described {
     let fingerprint = fingerprint(path).await;
     if let Some((seen, described)) = DESCRIBED.lock().unwrap().get(path)
         && *seen == fingerprint
@@ -183,11 +179,14 @@ async fn describe(path: &Path, content_type: ContentType) -> Described {
         Some(bytes) => store_pack_icon(bytes).await,
         None => None,
     };
+    let icon_failed = pack.icon.is_some() && icon.is_none();
     let described = (pack.description, icon);
-    DESCRIBED
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), (fingerprint, described.clone()));
+    if !icon_failed {
+        DESCRIBED
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), (fingerprint, described.clone()));
+    }
     described
 }
 

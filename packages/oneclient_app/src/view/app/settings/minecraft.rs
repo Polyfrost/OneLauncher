@@ -78,6 +78,15 @@ impl Component for SettingsMinecraft {
         });
         let gpus = use_state(oneclient_core::game::gpu::detect);
 
+        let sandbox = use_state({
+            let v = profile.sandbox_games();
+            move || v
+        });
+        let sandbox_paths = use_state({
+            let v = profile.sandbox_paths().join("\n");
+            move || v
+        });
+
         let mut first = use_state(|| true);
         use_side_effect(move || {
             let update = build_update(
@@ -98,7 +107,8 @@ impl Component for SettingsMinecraft {
                 return;
             }
 
-            let update = with_gpu(update, selected_gpu);
+            let update =
+                with_os_extra(update, selected_gpu, *sandbox.read(), &sandbox_paths.read());
 
             dispatch.update_global_profile(update);
         });
@@ -237,6 +247,30 @@ impl Component for SettingsMinecraft {
                 ),
             ));
 
+        let page = page
+            .child(section_header(t(
+                "oneclient.settings.minecraft.section.security",
+            )))
+            .child(settings_row(
+                IconType::Lock01,
+                t("oneclient.settings.minecraft.sandbox.title"),
+                t("oneclient.settings.minecraft.sandbox.description"),
+                resettable(toggle(sandbox), sandbox, false),
+            ))
+            .child(settings_row(
+                IconType::Folder,
+                t("oneclient.settings.minecraft.sandbox_paths.title"),
+                t("oneclient.settings.minecraft.sandbox_paths.description"),
+                resettable(
+                    TextInput::new(sandbox_paths)
+                        .placeholder("/home/me/shaderpacks")
+                        .expandable(true)
+                        .width(Size::px(220.)),
+                    sandbox_paths,
+                    String::new(),
+                ),
+            ));
+
         let page = if gpus.read().is_empty() {
             page
         } else {
@@ -255,13 +289,29 @@ impl Component for SettingsMinecraft {
     }
 }
 
-fn with_gpu(mut update: ProfileUpdate, gpu: Option<String>) -> ProfileUpdate {
+fn with_os_extra(
+    mut update: ProfileUpdate,
+    gpu: Option<String>,
+    sandbox: bool,
+    sandbox_paths: &str,
+) -> ProfileUpdate {
     let base = crate::launcher::state()
         .ok()
         .and_then(|state| state.settings.read().global_game_settings.os_extra.clone())
         .unwrap_or_default();
 
-    update.os_extra = Patch::Set(SettingsOsExtra { gpu, ..base });
+    let sandbox_paths: Vec<String> = sandbox_paths
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    update.os_extra = Patch::Set(SettingsOsExtra {
+        gpu,
+        sandbox_games: Some(sandbox),
+        sandbox_paths: (!sandbox_paths.is_empty()).then_some(sandbox_paths),
+        ..base
+    });
     update
 }
 

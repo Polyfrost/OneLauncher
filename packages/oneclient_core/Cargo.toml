@@ -22,6 +22,8 @@ polyio = {workspace = true, features = ["testing"]}
 
 [dependencies]
 # core (extra)
+anyhow.workspace = true
+modrinth-sandbox.workspace = true
 discord-rich-presence.workspace = true
 interfrost.workspace = true
 oneclient_auth.workspace = true

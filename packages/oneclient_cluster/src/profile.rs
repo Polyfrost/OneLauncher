@@ -36,6 +36,12 @@ pub struct SettingsOsExtra {
     pub enable_gamemode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<String>,
+    /// Run the game inside the sandbox. `None` follows the global profile
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_games: Option<bool>,
+    /// Extra absolute folders the sandboxed game may read and write
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_paths: Option<Vec<String>>,
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
 }
@@ -46,6 +52,8 @@ impl Default for SettingsOsExtra {
             #[cfg(target_os = "linux")]
             enable_gamemode: Some(true),
             gpu: None,
+            sandbox_games: None,
+            sandbox_paths: None,
             unknown: serde_json::Map::new(),
         }
     }
@@ -73,6 +81,20 @@ impl GameSettingsProfile {
 
     pub fn gpu(&self) -> Option<&str> {
         self.os_extra.as_ref()?.gpu.as_deref()
+    }
+
+    pub fn sandbox_games(&self) -> bool {
+        self.os_extra
+            .as_ref()
+            .and_then(|extra| extra.sandbox_games)
+            .unwrap_or(false)
+    }
+
+    pub fn sandbox_paths(&self) -> &[String] {
+        self.os_extra
+            .as_ref()
+            .and_then(|extra| extra.sandbox_paths.as_deref())
+            .unwrap_or_default()
     }
 
     pub fn is_global(&self) -> bool {
@@ -112,7 +134,18 @@ impl GameSettingsProfile {
         }
         match self.os_extra.as_mut() {
             None => self.os_extra = global.os_extra.clone(),
-            Some(own) => own.gpu = global.gpu().map(str::to_owned),
+            Some(own) => {
+                own.gpu = global.gpu().map(str::to_owned);
+                if own.sandbox_games.is_none() {
+                    own.sandbox_games = global.os_extra.as_ref().and_then(|e| e.sandbox_games);
+                }
+                if own.sandbox_paths.is_none() {
+                    own.sandbox_paths = global
+                        .os_extra
+                        .as_ref()
+                        .and_then(|e| e.sandbox_paths.clone());
+                }
+            }
         }
         if self.browser_update_mode.is_none() {
             self.browser_update_mode = global.browser_update_mode;
@@ -246,5 +279,49 @@ mod tests {
 
         profile.merge_global(&global);
         assert_eq!(profile.gpu(), Some("integrated"));
+    }
+}
+
+#[cfg(test)]
+mod sandbox_tests {
+    use super::*;
+
+    fn with_sandbox(games: Option<bool>, paths: Option<Vec<String>>) -> GameSettingsProfile {
+        let mut profile = GameSettingsProfile::default_global_profile();
+        profile.os_extra = Some(SettingsOsExtra {
+            sandbox_games: games,
+            sandbox_paths: paths,
+            ..SettingsOsExtra::default()
+        });
+        profile
+    }
+
+    #[test]
+    fn sandbox_is_off_by_default() {
+        assert!(!GameSettingsProfile::default_global_profile().sandbox_games());
+    }
+
+    #[test]
+    fn profile_follows_global_when_unset() {
+        let global = with_sandbox(Some(true), Some(vec!["/srv/shaders".into()]));
+        let mut profile = with_sandbox(None, None);
+        profile.merge_global(&global);
+        assert!(profile.sandbox_games());
+        assert_eq!(profile.sandbox_paths(), ["/srv/shaders".to_owned()]);
+    }
+
+    #[test]
+    fn profile_override_beats_global() {
+        let global = with_sandbox(Some(true), None);
+        let mut profile = with_sandbox(Some(false), None);
+        profile.merge_global(&global);
+        assert!(!profile.sandbox_games());
+    }
+
+    #[test]
+    fn old_settings_without_sandbox_keys_still_load() {
+        let extra: SettingsOsExtra = serde_json::from_str(r#"{"gpu":"x"}"#).unwrap();
+        assert_eq!(extra.sandbox_games, None);
+        assert_eq!(extra.gpu.as_deref(), Some("x"));
     }
 }

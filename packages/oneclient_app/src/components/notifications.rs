@@ -387,19 +387,33 @@ fn row_extra(
 ) -> impl IntoElement {
     if let Some((current, total)) = entry.progress.filter(|_| entry.is_loading) {
         let frac = (current as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-        let bar = progress_track(
-            frac * 100.0,
-            6.,
-            colors::brand(),
-            colors::brand().with_a(128),
-        );
+        let percent = (frac * 100.0).round() as u64;
 
         return rect()
             .vertical()
             .width(Size::fill())
             .spacing(5.)
             .margin(Gaps::new(8., 0., 0., 0.))
-            .child(bar)
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .child(rect().width(Size::flex(1.0)).child(progress_track(
+                        frac * 100.0,
+                        6.,
+                        colors::brand(),
+                        colors::component_bg(),
+                    )))
+                    .child(
+                        label()
+                            .text(format!("{percent}%"))
+                            .font_size(text_size(10.))
+                            .color(colors::fg_secondary()),
+                    ),
+            )
             .maybe_child(entry.transfer.map(transfer_footer))
             .into_element();
     }

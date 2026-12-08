@@ -456,6 +456,7 @@ fn progress_card(entry: &InboxEntry) -> Rect {
         .map(|(cur, total)| cur as f32 / total.max(1) as f32)
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
+    let percent = (frac * 100.0).round() as u64;
 
     toast_shell(entry).child(
         rect()
@@ -485,13 +486,25 @@ fn progress_card(entry: &InboxEntry) -> Rect {
                             .color(colors::fg_secondary()),
                     )
                     .child(
-                        progress_track(
-                            frac * 100.0,
-                            6.,
-                            colors::brand(),
-                            colors::brand().with_a(128),
-                        )
-                        .margin(Gaps::new(8., 0., 0., 0.)),
+                        rect()
+                            .horizontal()
+                            .width(Size::fill())
+                            .content(Content::Flex)
+                            .cross_align(Alignment::Center)
+                            .spacing(8.)
+                            .margin(Gaps::new(8., 0., 0., 0.))
+                            .child(rect().width(Size::flex(1.0)).child(progress_track(
+                                frac * 100.0,
+                                6.,
+                                colors::brand(),
+                                colors::component_bg(),
+                            )))
+                            .child(
+                                label()
+                                    .text(format!("{percent}%"))
+                                    .font_size(text_size(10.))
+                                    .color(colors::fg_secondary()),
+                            ),
                     ),
             ),
     )

@@ -123,6 +123,15 @@ impl JavaService {
         // A recorded JDK can have a working bin/java while missing the compiler,
         // jmods or headers. Verify the whole install whenever launch picks it.
         if runtime.is_jdk {
+            if !Path::new(&runtime.absolute_path).is_file() {
+                tracing::warn!(
+                    path = %runtime.absolute_path,
+                    "forgetting recorded Java runtime: the executable is gone"
+                );
+                self.store.delete_by_path(&runtime.absolute_path).await?;
+                self.events.signal(Signal::JavaChanged);
+                return Ok(None);
+            }
             return match checker::check_jdk_runtime(runtime.absolute_path.clone(), runtime.major)
                 .await
             {

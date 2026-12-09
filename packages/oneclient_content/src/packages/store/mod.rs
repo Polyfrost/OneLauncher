@@ -39,9 +39,7 @@ use oneclient_common::paths as common_paths;
 use oneclient_common::strip_formatting;
 use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
 
 pub struct PackageStore;
 
@@ -863,20 +861,11 @@ async fn record_manifest(
     Ok(())
 }
 
-static NOT_PACKS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-
 pub(crate) async fn describe_local_packs(hashes: &[String], ctx: &ContentCtx) {
     for hash in hashes {
-        if NOT_PACKS.lock().unwrap().contains(hash) {
-            continue;
-        }
         let row = match artifact_dao::get_artifact_by_hash(&ctx.db, hash).await {
             Ok(Some(row)) if row.content_type == ContentType::ResourcePack as i64 => row,
-            Ok(None) => continue,
-            Ok(Some(_)) => {
-                NOT_PACKS.lock().unwrap().insert(hash.clone());
-                continue;
-            }
+            Ok(_) => continue,
             Err(err) => {
                 tracing::debug!("could not look up artifact {hash}: {err}");
                 continue;

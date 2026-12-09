@@ -1,11 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
 
-use oneclient_common::domain::ContentType;
 use oneclient_cluster::pack_meta::{read_pack_meta, store_pack_icon};
+use oneclient_common::domain::ContentType;
 
 use crate::clusters::Cluster;
 use crate::state::LauncherServices;
@@ -14,7 +12,6 @@ pub(super) const STASH_DIR: &str = "resourcepacks-disabled";
 const SHADER_STASH_DIR: &str = "shaderpacks-disabled";
 pub(super) const STASH_DIRS: [&str; 2] = [STASH_DIR, SHADER_STASH_DIR];
 const PACK_META: &str = "pack.mcmeta";
-const PACK_ICON: &str = "pack.png";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderPack {
@@ -159,53 +156,13 @@ async fn is_folder_pack(path: &Path, content_type: ContentType) -> bool {
     }
 }
 
-type Described = (Option<String>, Option<String>);
-
-type Fingerprint = Vec<Option<(u64, SystemTime)>>;
-
-static DESCRIBED: LazyLock<Mutex<HashMap<PathBuf, (Fingerprint, Described)>>> =
-    LazyLock::new(Default::default);
-
-async fn describe(path: &Path) -> Described {
-    let fingerprint = fingerprint(path).await;
-    if let Some((seen, described)) = DESCRIBED.lock().unwrap().get(path)
-        && *seen == fingerprint
-    {
-        return described.clone();
-    }
-
+async fn describe(path: &Path) -> (Option<String>, Option<String>) {
     let pack = read_pack_meta(path).await;
     let icon = match &pack.icon {
         Some(bytes) => store_pack_icon(bytes).await,
         None => None,
     };
-    let icon_failed = pack.icon.is_some() && icon.is_none();
-    let described = (pack.description, icon);
-    if !icon_failed {
-        DESCRIBED
-            .lock()
-            .unwrap()
-            .insert(path.to_path_buf(), (fingerprint, described.clone()));
-    }
-    described
-}
-
-async fn fingerprint(path: &Path) -> Fingerprint {
-    let files = if tokio::fs::metadata(path).await.is_ok_and(|meta| meta.is_dir()) {
-        vec![path.join(PACK_META), path.join(PACK_ICON)]
-    } else {
-        vec![path.to_path_buf()]
-    };
-    let mut out = Vec::with_capacity(files.len());
-    for file in files {
-        out.push(
-            tokio::fs::metadata(&file)
-                .await
-                .ok()
-                .and_then(|meta| Some((meta.len(), meta.modified().ok()?))),
-        );
-    }
-    out
+    (pack.description, icon)
 }
 
 fn checked_name(name: &str) -> Result<&str> {

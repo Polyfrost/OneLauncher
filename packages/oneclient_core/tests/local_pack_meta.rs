@@ -1,9 +1,11 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_common::paths;
 use oneclient_content::packages::{PackageStore, ProviderId, fetch_package_meta};
-use oneclient_core::clusters::CreateClusterOptions;
+use oneclient_core::LauncherState;
+use oneclient_core::clusters::{Cluster, CreateClusterOptions};
 use oneclient_core::game::list_folder_packs;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot really pixels but bytes the icon cache must keep";
@@ -24,19 +26,24 @@ fn icon_bytes(reference: &str) -> Vec<u8> {
     std::fs::read(paths::local_image_path(reference).expect("a local: reference")).unwrap()
 }
 
-#[tokio::test]
-async fn local_packs_show_their_own_icon_and_a_plain_name() {
+async fn setup(name: &str) -> (Arc<LauncherState>, Cluster) {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
-    let ctx = state.services.content();
     let cluster = state
         .clusters
         .create(
             &global,
-            CreateClusterOptions::new("packs", "1.21.1", GameLoader::Fabric),
+            CreateClusterOptions::new(name, "1.21.1", GameLoader::Fabric),
         )
         .await
         .unwrap();
+    (state, cluster)
+}
+
+#[tokio::test]
+async fn imported_packs_show_their_own_icon_and_a_plain_name() {
+    let (state, cluster) = setup("imported packs").await;
+    let ctx = state.services.content();
 
     let scratch = polyio::tempdir().await.unwrap();
     let source = scratch.dir_path().join("! §eptil §8[§f5k§8].zip");
@@ -97,7 +104,11 @@ async fn local_packs_show_their_own_icon_and_a_plain_name() {
         .remove(&row.hash)
         .expect("a restored archive is described");
     assert_eq!(icon_bytes(meta.icon_url.as_deref().unwrap()), PNG);
+}
 
+#[tokio::test]
+async fn folder_packs_show_their_own_icon_and_follow_changes() {
+    let (state, cluster) = setup("folder packs").await;
     let game_dir = cluster.game_dir().unwrap();
     let folder = game_dir.join("resourcepacks").join("§aFolder §lPack");
     std::fs::create_dir_all(&folder).unwrap();

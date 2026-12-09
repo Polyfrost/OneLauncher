@@ -7,6 +7,7 @@ use oneclient_events::VersionRange;
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::bridge::{Bridge, Bridging, PackageKey, resolve_as};
 use crate::packages::local_manifest::read_jar_mod_id;
 use crate::packages::provider::PackageProvider;
 use crate::packages::store::{PackageStore, artifact_absolute_path};
@@ -56,9 +57,13 @@ pub async fn resolve_required(
 
     let provider = ctx.providers.get(provider_id)?;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let bridging = Bridging::of(&cluster);
+    let bridged = bridging.bridged_loader(ContentType::Mod, &root.loaders);
+    let side = bridged.and_then(Bridge::carrying);
+    let cluster = resolve_as(&cluster, bridged);
 
     // Seeded with installed projects and the root against refetches and self-referencing graphs
-    let mut seen = installed_project_ids(provider_id, cluster_id, ctx).await?;
+    let mut seen = installed_project_ids(provider_id, cluster_id, side, ctx).await?;
     seen.insert(root.project_id.clone());
 
     // Read only once something fails to resolve, it opens every jar in the cluster
@@ -81,8 +86,14 @@ pub async fn resolve_required(
         let resolved = match resolve_one(provider, &dep, &cluster, ctx).await {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
-                if !installed_under_mod_id(provider, &dep, cluster_id, &mut installed_mod_ids, ctx)
-                    .await
+                if !installed_under_mod_id(
+                    provider,
+                    &dep,
+                    (cluster_id, side),
+                    &mut installed_mod_ids,
+                    ctx,
+                )
+                .await
                 {
                     tracing::warn!(?dep, "no compatible version for dependency");
                     resolution.unresolved.push(dependency_label(&dep));
@@ -90,8 +101,14 @@ pub async fn resolve_required(
                 continue;
             }
             Err(err) => {
-                if !installed_under_mod_id(provider, &dep, cluster_id, &mut installed_mod_ids, ctx)
-                    .await
+                if !installed_under_mod_id(
+                    provider,
+                    &dep,
+                    (cluster_id, side),
+                    &mut installed_mod_ids,
+                    ctx,
+                )
+                .await
                 {
                     tracing::warn!(?dep, %err, "failed to resolve dependency");
                     resolution.unresolved.push(dependency_label(&dep));
@@ -445,6 +462,17 @@ pub async fn pick_version(
     installed: Option<&str>,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<VersionSummary>> {
+    pick_version_where(provider, project_id, cluster, installed, |_| true, ctx).await
+}
+
+pub(crate) async fn pick_version_where(
+    provider: &dyn PackageProvider,
+    project_id: &str,
+    cluster: &ClusterRow,
+    installed: Option<&str>,
+    keep: impl Fn(&VersionSummary) -> bool,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<VersionSummary>> {
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
     let loader_filter = loader.is_modded().then_some(loader);
 
@@ -475,6 +503,7 @@ pub async fn pick_version(
             .items;
     }
 
+    candidates.retain(|version| keep(version));
     Ok(choose_version(candidates, cluster, loader, installed))
 }
 
@@ -523,13 +552,16 @@ fn fits_cluster(version: &VersionSummary, cluster: &ClusterRow, loader: GameLoad
 async fn installed_project_ids(
     provider_id: ProviderId,
     cluster_id: i64,
+    side: Option<Bridge>,
     ctx: &ContentCtx,
 ) -> ContentResult<HashSet<String>> {
     Ok(PackageStore::list_linked_artifacts(cluster_id, ctx)
         .await?
-        .into_iter()
+        .iter()
         .filter(|linked| linked.provider == Some(provider_id))
-        .filter_map(|linked| linked.project_id)
+        .filter_map(PackageKey::of)
+        .filter(|key| key.bridge() == side)
+        .map(|key| key.id().to_owned())
         .collect())
 }
 
@@ -540,7 +572,7 @@ async fn installed_project_ids(
 async fn installed_under_mod_id(
     provider: &dyn PackageProvider,
     dep: &VersionDependency,
-    cluster_id: i64,
+    (cluster_id, side): (i64, Option<Bridge>),
     installed: &mut Option<HashSet<String>>,
     ctx: &ContentCtx,
 ) -> bool {
@@ -552,15 +584,20 @@ async fn installed_under_mod_id(
     };
 
     if installed.is_none() {
-        *installed = Some(installed_mod_ids(cluster_id, ctx).await);
+        *installed = Some(installed_mod_ids(cluster_id, side, ctx).await);
     }
     installed
         .as_ref()
         .is_some_and(|ids| ids.contains(&project.slug))
 }
 
-async fn installed_mod_ids(cluster_id: i64, ctx: &ContentCtx) -> HashSet<String> {
-    let Ok(linked) = PackageStore::list_linked_artifacts(cluster_id, ctx).await else {
+async fn installed_mod_ids(
+    cluster_id: i64,
+    side: Option<Bridge>,
+    ctx: &ContentCtx,
+) -> HashSet<String> {
+    let Ok((bridging, linked)) = PackageStore::list_linked_with_bridging(cluster_id, ctx).await
+    else {
         return HashSet::new();
     };
 
@@ -569,8 +606,17 @@ async fn installed_mod_ids(cluster_id: i64, ctx: &ContentCtx) -> HashSet<String>
         .iter()
         .filter(|a| a.enabled && a.content_type == ContentType::Mod)
     {
-        if let Some(id) = artifact_mod_id(&artifact.hash, ctx).await {
-            ids.insert(id);
+        let Some(jar) = artifact_path(&artifact.hash, ctx).await else {
+            continue;
+        };
+        let Some(id) = read_jar_mod_id(&jar).await else {
+            continue;
+        };
+        let bridged = artifact
+            .bridged
+            .or_else(|| bridging.bridged_loader(ContentType::Mod, &id.loaders));
+        if bridged.and_then(Bridge::carrying) == side {
+            ids.insert(id.id);
         }
     }
     ids
@@ -670,6 +716,7 @@ mod tests {
             tags: "[]".into(),
             cover_path: None,
             takes_bundles: 0,
+            bridges: 0,
         }
     }
 

@@ -4,10 +4,9 @@
 
 use std::collections::HashMap;
 
-use oneclient_common::domain::ProviderId;
-
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::bridge::PackageKey;
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -65,22 +64,19 @@ fn duplicates_to_disable(linked: &[LinkedArtifactInfo]) -> Vec<String> {
 /// Local files and a bundle's external files have no project to group on so
 /// they are left out
 /// two of those are two packages not two copies
-fn group_duplicates(linked: &[LinkedArtifactInfo]) -> Vec<((ProviderId, String), Vec<Copy>)> {
-    let mut by_project: HashMap<(ProviderId, String), Vec<Copy>> = HashMap::new();
+fn group_duplicates(linked: &[LinkedArtifactInfo]) -> Vec<(PackageKey, Vec<Copy>)> {
+    let mut by_project: HashMap<PackageKey, Vec<Copy>> = HashMap::new();
 
     for info in linked {
-        let (Some(provider), Some(project_id)) = (info.provider, info.project_id.clone()) else {
+        let Some(key) = PackageKey::of(info) else {
             continue;
         };
 
-        by_project
-            .entry((provider, project_id))
-            .or_default()
-            .push(Copy {
-                hash: info.hash.clone(),
-                enabled: info.enabled,
-                published_at: info.published_at.clone(),
-            });
+        by_project.entry(key).or_default().push(Copy {
+            hash: info.hash.clone(),
+            enabled: info.enabled,
+            published_at: info.published_at.clone(),
+        });
     }
 
     by_project.retain(|_, copies| copies.len() > 1);
@@ -99,7 +95,7 @@ fn newest<'a>(copies: impl IntoIterator<Item = &'a Copy>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oneclient_common::domain::ContentType;
+    use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
     use oneclient_db::models::SeenStatus;
 
     fn info(
@@ -123,6 +119,7 @@ mod tests {
             published_at: published_at.map(Into::into),
             added_at: None,
             seen_status: SeenStatus::Seen,
+            bridged: None,
         }
     }
 
@@ -181,7 +178,7 @@ mod tests {
         ]);
 
         assert_eq!(groups.len(), 1, "a single copy is nothing to resolve");
-        assert_eq!(groups[0].0.1, "sodium");
+        assert_eq!(groups[0].0.id(), "sodium");
         assert_eq!(groups[0].1.len(), 2);
     }
 
@@ -249,5 +246,59 @@ mod tests {
             groups.is_empty(),
             "two local files are two packages, not two copies of one"
         );
+    }
+
+    fn bridged(mut info: LinkedArtifactInfo, loader: GameLoader) -> LinkedArtifactInfo {
+        info.bridged = Some(loader);
+        info
+    }
+
+    #[test]
+    fn a_bridged_build_is_its_own_package() {
+        let disable = duplicates_to_disable(&[
+            info(Some("rl"), "rl-fabric", true, Some("2026-01-01T00:00:00Z")),
+            bridged(
+                info(
+                    Some("rl"),
+                    "rl-neoforge",
+                    true,
+                    Some("2026-06-01T00:00:00Z"),
+                ),
+                GameLoader::NeoForge,
+            ),
+        ]);
+
+        assert!(
+            disable.is_empty(),
+            "the Fabric build stays on beside the NeoForge one Kilt loads"
+        );
+    }
+
+    #[test]
+    fn two_bridged_builds_still_resolve_to_the_newest() {
+        let mut disable = duplicates_to_disable(&[
+            info(Some("rl"), "rl-fabric", true, Some("2026-01-01T00:00:00Z")),
+            bridged(
+                info(
+                    Some("rl"),
+                    "rl-neoforge",
+                    true,
+                    Some("2026-06-01T00:00:00Z"),
+                ),
+                GameLoader::NeoForge,
+            ),
+            bridged(
+                info(
+                    Some("rl"),
+                    "rl-forge-old",
+                    true,
+                    Some("2026-03-01T00:00:00Z"),
+                ),
+                GameLoader::Forge,
+            ),
+        ]);
+        disable.sort();
+
+        assert_eq!(disable, vec!["rl-forge-old".to_string()]);
     }
 }

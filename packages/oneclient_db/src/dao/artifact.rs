@@ -736,6 +736,25 @@ pub async fn list_cluster_artifacts_for_project(
     .await
 }
 
+pub async fn list_cluster_project_loaders(
+    pool: &SqlitePool,
+    cluster_id: i64,
+    provider: i64,
+    project_id: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ca.hash, pr.mc_loaders
+		FROM cluster_artifacts ca
+		JOIN provider_releases pr ON pr.hash = ca.hash
+		WHERE ca.cluster_id = ? AND pr.provider = ? AND pr.project_id = ?",
+    )
+    .bind(cluster_id)
+    .bind(provider)
+    .bind(project_id)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn is_cluster_linked(
     pool: &SqlitePool,
     cluster_id: i64,
@@ -823,9 +842,14 @@ pub async fn list_cluster_artifacts_detailed(
 			pr.display_name AS "display_name?: String",
 			pr.display_version AS "display_version?: String",
 			pr.published_at AS "published_at?: String",
-			ca.added_at AS "added_at?: String"
+			ca.added_at AS "added_at?: String",
+			CASE WHEN c.bridges != 0 THEN pr.mc_loaders END AS "mc_loaders?: String",
+			c.bridges AS "cluster_bridges!: i64",
+			c.mc_loader AS "cluster_loader!: i64",
+			c.mc_version AS "cluster_version!: String"
 		FROM cluster_artifacts ca
 		JOIN artifacts a ON a.hash = ca.hash
+		JOIN clusters c ON c.id = ca.cluster_id
 		LEFT JOIN provider_releases pr ON pr.rowid = (
 			SELECT rowid
 			FROM provider_releases
@@ -1231,5 +1255,91 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].hash, "hash_pack");
         assert_eq!(rows[0].enabled, 1);
+    }
+
+    async fn bridges(pool: &SqlitePool, cluster_id: i64) -> i64 {
+        cluster_dao::get_by_id(pool, cluster_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .bridges
+    }
+
+    #[tokio::test]
+    async fn the_cluster_bridge_follows_its_live_links() {
+        let pool = pool().await;
+        let cluster_id = seed_cluster(&pool).await;
+        for hash in ["kilt", "connector"] {
+            insert_artifact(&pool, hash, 0, &format!("{hash}.jar"), "x.jar", None)
+                .await
+                .unwrap();
+        }
+        link_cluster_artifact(&pool, cluster_id, "kilt", "kilt.jar")
+            .await
+            .unwrap();
+        assert_eq!(bridges(&pool, cluster_id).await, 0);
+
+        upsert_provider_release(
+            &pool, 0, "t87XZEqv", "v1", "kilt", "Kilt", "1", None, "[]", "[]",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bridges(&pool, cluster_id).await, 1);
+
+        set_enabled_for_hash(&pool, "kilt", 0, &[cluster_id])
+            .await
+            .unwrap();
+        assert_eq!(bridges(&pool, cluster_id).await, 1);
+
+        upsert_provider_release(
+            &pool,
+            0,
+            "u58R1TMW",
+            "v1",
+            "connector",
+            "Connector",
+            "1",
+            None,
+            "[]",
+            "[]",
+        )
+        .await
+        .unwrap();
+        link_cluster_artifact(&pool, cluster_id, "connector", "connector.jar")
+            .await
+            .unwrap();
+        assert_eq!(bridges(&pool, cluster_id).await, 3);
+
+        unlink_cluster_artifact(&pool, cluster_id, "kilt")
+            .await
+            .unwrap();
+        assert_eq!(bridges(&pool, cluster_id).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_release_moving_to_another_file_moves_the_bridge() {
+        let pool = pool().await;
+        let cluster_id = seed_cluster(&pool).await;
+        for hash in ["old", "new"] {
+            insert_artifact(&pool, hash, 0, &format!("{hash}.jar"), "x.jar", None)
+                .await
+                .unwrap();
+        }
+        link_cluster_artifact(&pool, cluster_id, "new", "new.jar")
+            .await
+            .unwrap();
+        upsert_provider_release(
+            &pool, 0, "t87XZEqv", "v1", "old", "Kilt", "1", None, "[]", "[]",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bridges(&pool, cluster_id).await, 0);
+
+        upsert_provider_release(
+            &pool, 0, "t87XZEqv", "v1", "new", "Kilt", "1", None, "[]", "[]",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bridges(&pool, cluster_id).await, 1);
     }
 }

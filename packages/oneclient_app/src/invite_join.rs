@@ -258,6 +258,7 @@ mod tests {
             published_at: None,
             added_at: None,
             seen_status: oneclient_core::SeenStatus::Seen,
+            bridged: None,
         }
     }
 

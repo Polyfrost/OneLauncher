@@ -1,6 +1,6 @@
 use freya::prelude::*;
 use freya::router::RouterContext;
-use oneclient_content::packages::{ContentType, ProviderId};
+use oneclient_content::packages::{ContentType, GameLoader, ProviderId};
 use oneclient_core::{BisectRole, SeenStatus};
 
 use crate::components::{ContextMenu, Icon, IconType, toggle_controlled};
@@ -97,6 +97,7 @@ pub struct PackageEntry {
     pub added_at: Option<String>,
     /// When the installed version was released RFC 3339
     pub published_at: Option<String>,
+    pub bridged: Option<GameLoader>,
 }
 
 pub fn folder_pack_id(name: &str, enabled: bool) -> String {

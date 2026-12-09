@@ -17,6 +17,7 @@ use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
+use crate::packages::bridge::PackageKey;
 use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
@@ -830,9 +831,11 @@ async fn supersede_outdated_user_copies(
         if tracked_projects.contains(project_id) {
             continue;
         }
-        let Some(copy) = mine.iter().find(|info| {
-            info.provider == Some(*provider) && info.project_id.as_deref() == Some(project_id)
-        }) else {
+        let shipped_package = PackageKey::native(*provider, project_id.clone());
+        let Some(copy) = mine
+            .iter()
+            .find(|info| PackageKey::of(info).as_ref() == Some(&shipped_package))
+        else {
             continue;
         };
         if copy.version_id.as_deref() == Some(version_id.as_str()) {
@@ -1243,7 +1246,7 @@ async fn link_file(
 }
 
 pub(crate) struct PresentContent {
-    projects: std::collections::HashSet<String>,
+    packages: std::collections::HashSet<PackageKey>,
     hashes: std::collections::HashSet<String>,
     tracked_ids: std::collections::HashSet<String>,
 }
@@ -1256,10 +1259,10 @@ impl PresentContent {
             tracked.iter().map(|row| row.hash.as_str()).collect();
 
         Ok(Self {
-            projects: linked
+            packages: linked
                 .iter()
                 .filter(|info| info.enabled || tracked_hashes.contains(info.hash.as_str()))
-                .filter_map(|info| info.project_id.clone())
+                .filter_map(PackageKey::of)
                 .collect(),
             tracked_ids: tracked
                 .iter()
@@ -1275,7 +1278,13 @@ impl PresentContent {
 
     pub(crate) fn contains(&self, file: &BundleFile) -> bool {
         match &file.kind {
-            BundleFileKind::Managed { project_id, .. } => self.projects.contains(project_id),
+            BundleFileKind::Managed {
+                provider,
+                project_id,
+                ..
+            } => self
+                .packages
+                .contains(&PackageKey::native(*provider, project_id.clone())),
             BundleFileKind::External { file: ext, id, .. } => {
                 self.hashes.contains(&ext.sha1)
                     || id.as_ref().is_some_and(|id| self.tracked_ids.contains(id))

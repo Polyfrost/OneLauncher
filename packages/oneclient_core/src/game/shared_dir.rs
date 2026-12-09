@@ -17,6 +17,7 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_content::bundles::{BundlesManager, hidden_bundle_hashes};
 use oneclient_content::packages::PackageStore;
+use oneclient_content::packages::bridge::{Bridging, PackageKey};
 use oneclient_content::packages::fabric_version;
 use oneclient_content::packages::local_manifest::JarModId;
 use oneclient_content::packages::store::manifest::{
@@ -1908,15 +1909,13 @@ async fn desired_linked(
     wanted: &[ContentType],
     parked_in: Option<&Path>,
 ) -> LauncherResult<Vec<Desired>> {
-    let (linked, disabled): (Vec<_>, Vec<_>) =
-        PackageStore::list_linked_artifacts(cluster.id, &services.content())
-            .await?
-            .into_iter()
-            .partition(|link| link.enabled);
-    let live_projects: HashSet<String> = linked
+    let (bridging, all) =
+        PackageStore::list_linked_with_bridging(cluster.id, &services.content()).await?;
+    let (linked, disabled): (Vec<_>, Vec<_>) = all.into_iter().partition(|link| link.enabled);
+    let live_projects: HashSet<PackageKey> = linked
         .iter()
         .filter(|link| link.content_type == ContentType::Mod)
-        .filter_map(|link| link.project_id.clone())
+        .filter_map(PackageKey::of)
         .collect();
     let mut desired = Vec::with_capacity(linked.len());
 
@@ -1956,11 +1955,18 @@ async fn desired_linked(
         });
     }
 
-    let mut desired = skip_shadowed_bundle_mods(services, cluster, desired).await;
+    let mut desired = skip_shadowed_bundle_mods(services, cluster, desired, &bridging).await;
     if let Some(mods_dir) = parked_in
         && wanted.contains(&ContentType::Mod)
     {
-        let parked = parked_mods(services, mods_dir, disabled, live_projects, &desired).await?;
+        let parked = parked_mods(
+            services,
+            (mods_dir, &bridging),
+            disabled,
+            live_projects,
+            &desired,
+        )
+        .await?;
         desired.extend(parked);
     }
     Ok(desired)
@@ -1968,31 +1974,28 @@ async fn desired_linked(
 
 async fn parked_mods(
     services: &LauncherServices,
-    mods_dir: &Path,
+    (mods_dir, bridging): (&Path, &Bridging),
     disabled: Vec<oneclient_content::packages::LinkedArtifactInfo>,
-    mut projects: HashSet<String>,
+    mut projects: HashSet<PackageKey>,
     live: &[Desired],
 ) -> LauncherResult<Vec<Desired>> {
     let live = live
         .iter()
         .filter(|item| item.content_type == ContentType::Mod);
     let mut names: HashSet<String> = live.clone().map(|item| item.file_name.clone()).collect();
-    let mut ids: HashSet<String> =
+    let mut ids: HashSet<PackageKey> =
         futures_util::future::join_all(live.map(|item| cached_mod_id(&item.hash, &item.src)))
             .await
             .into_iter()
             .flatten()
-            .map(|id| id.id)
+            .map(|id| mod_package(&id, None, bridging))
             .collect();
     let mut parked = Vec::new();
 
     for link in disabled {
         if link.content_type != ContentType::Mod
             || names.contains(&link.cluster_file_name)
-            || link
-                .project_id
-                .as_ref()
-                .is_some_and(|project| projects.contains(project))
+            || PackageKey::of(&link).is_some_and(|project| projects.contains(&project))
         {
             continue;
         }
@@ -2009,13 +2012,15 @@ async fn parked_mods(
         {
             continue;
         }
-        let id = cached_mod_id(&link.hash, &src).await.map(|id| id.id);
+        let id = cached_mod_id(&link.hash, &src)
+            .await
+            .map(|id| mod_package(&id, link.bridged, bridging));
         if id.as_ref().is_some_and(|id| ids.contains(id)) {
             continue;
         }
 
         names.insert(link.cluster_file_name.clone());
-        projects.extend(link.project_id);
+        projects.extend(PackageKey::of(&link));
         ids.extend(id);
         parked.push(Desired {
             content_type: ContentType::Mod,
@@ -2026,6 +2031,13 @@ async fn parked_mods(
     }
 
     Ok(parked)
+}
+
+fn mod_package(id: &JarModId, bridged: Option<GameLoader>, bridging: &Bridging) -> PackageKey {
+    PackageKey::of_mod(
+        &id.id,
+        bridged.or_else(|| bridging.bridged_loader(ContentType::Mod, &id.loaders)),
+    )
 }
 
 async fn still_parked(path: &Path, hash: &str) -> bool {
@@ -2057,6 +2069,7 @@ async fn skip_shadowed_bundle_mods(
     services: &LauncherServices,
     cluster: &Cluster,
     mut desired: Vec<Desired>,
+    bridging: &Bridging,
 ) -> Vec<Desired> {
     let mods: Vec<(String, PathBuf)> = desired
         .iter()
@@ -2068,6 +2081,7 @@ async fn skip_shadowed_bundle_mods(
         cluster.id,
         matches!(cluster.mc_loader, GameLoader::Fabric | GameLoader::Ornithe),
         &mods,
+        bridging,
     )
     .await
     .shadowed;
@@ -2188,7 +2202,8 @@ pub(crate) async fn jar_bundled_mod_ids(services: &LauncherServices, hash: &str)
 
 pub async fn shadowed_bundle_mods(state: &LauncherState, cluster_id: i64) -> DuplicateMods {
     let services = &state.services;
-    let Ok(linked) = PackageStore::list_linked_artifacts(cluster_id, &services.content()).await
+    let Ok((bridging, linked)) =
+        PackageStore::list_linked_with_bridging(cluster_id, &services.content()).await
     else {
         return DuplicateMods::default();
     };
@@ -2213,7 +2228,7 @@ pub async fn shadowed_bundle_mods(state: &LauncherState, cluster_id: i64) -> Dup
         .and_then(|row| GameLoader::from_repr(row.mc_loader as u8))
         .is_some_and(|loader| matches!(loader, GameLoader::Fabric | GameLoader::Ornithe));
 
-    shadowed_bundle_hashes(services, cluster_id, loader_picks_newer, &mods).await
+    shadowed_bundle_hashes(services, cluster_id, loader_picks_newer, &mods, &bridging).await
 }
 
 async fn shadowed_bundle_hashes(
@@ -2221,6 +2236,7 @@ async fn shadowed_bundle_hashes(
     cluster_id: i64,
     loader_picks_newer: bool,
     mods: &[(String, PathBuf)],
+    bridging: &Bridging,
 ) -> DuplicateMods {
     let bundled: HashSet<String> = match bundle_dao::list_bundle_tracked(&services.db, cluster_id)
         .await
@@ -2241,10 +2257,14 @@ async fn shadowed_bundle_hashes(
             .iter()
             .filter(|(hash, _)| bundled.contains(hash) == bundle_pass);
         copies.extend(
-            futures_util::future::join_all(pass.map(async |(hash, jar)| ModCopy {
-                hash: hash.clone(),
-                bundled: bundle_pass,
-                mod_id: cached_mod_id(hash, jar).await,
+            futures_util::future::join_all(pass.map(async |(hash, jar)| {
+                let mod_id = cached_mod_id(hash, jar).await;
+                ModCopy {
+                    hash: hash.clone(),
+                    bundled: bundle_pass,
+                    package: mod_id.as_ref().map(|id| mod_package(id, None, bridging)),
+                    mod_id,
+                }
             }))
             .await,
         );
@@ -2286,6 +2306,7 @@ struct ModCopy {
     hash: String,
     bundled: bool,
     mod_id: Option<JarModId>,
+    package: Option<PackageKey>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2300,12 +2321,12 @@ fn shadowed_bundle_copies(mods: &[ModCopy], loader_picks_newer: bool) -> Duplica
     let mut duplicates = DuplicateMods::default();
 
     for copy in mods.iter().filter(|copy| copy.bundled) {
-        let Some(bundle) = &copy.mod_id else {
+        let (Some(bundle), Some(package)) = (&copy.mod_id, &copy.package) else {
             continue;
         };
         let users: Vec<(&str, &JarModId)> = mods
             .iter()
-            .filter(|copy| !copy.bundled)
+            .filter(|copy| !copy.bundled && copy.package.as_ref() == Some(package))
             .filter_map(|copy| Some((copy.hash.as_str(), copy.mod_id.as_ref()?)))
             .filter(|(_, user)| user.id == bundle.id)
             .collect();
@@ -3928,6 +3949,7 @@ mod tests {
             published_at: None,
             added_at: None,
             seen_status: oneclient_db::models::SeenStatus::Seen,
+            bridged: None,
         }
     }
 
@@ -4564,7 +4586,9 @@ mod tests {
             mod_id: Some(JarModId {
                 id: id.into(),
                 version: version.map(Into::into),
+                loaders: Vec::new(),
             }),
+            package: Some(PackageKey::of_mod(id, None)),
         };
         let copy = |hash: &str, bundled: bool, mod_id: Option<&str>| match mod_id {
             Some(id) => versioned(hash, bundled, id, None),
@@ -4572,6 +4596,7 @@ mod tests {
                 hash: hash.into(),
                 bundled,
                 mod_id: None,
+                package: None,
             },
         };
 

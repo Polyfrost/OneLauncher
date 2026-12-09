@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n\t\tINSERT INTO clusters (\n\t\t\tname, folder_name, mc_version, mc_loader, mc_loader_version,\n\t\t\tsetting_profile_name, stage, created_at,\n\t\t\tkind, user_created, description, tags, cover_path\n\t\t)\n\t\tVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n\t\tRETURNING\n\t\t\tid, name, folder_name, setting_profile_name, mc_version, mc_loader,\n\t\t\tstage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,\n\t\t\tkind, user_created, description, tags, cover_path, takes_bundles\n\t\t",
+  "query": "\n\t\tUPDATE clusters\n\t\tSET name = ?,\n\t\t    setting_profile_name = ?,\n\t\t    mc_loader_version = ?,\n\t\t    linked_modpack_hash = ?,\n\t\t    description = ?,\n\t\t    tags = ?,\n\t\t    cover_path = ?\n\t\tWHERE id = ?\n\t\tRETURNING\n\t\t\tid, name, folder_name, setting_profile_name, mc_version, mc_loader,\n\t\t\tstage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,\n\t\t\tkind, user_created, description, tags, cover_path, takes_bundles, bridges\n\t\t",
   "describe": {
     "columns": [
       {
@@ -200,10 +200,21 @@
             "name": "takes_bundles"
           }
         }
+      },
+      {
+        "name": "bridges",
+        "ordinal": 18,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "bridges"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 13
+      "Right": 8
     },
     "nullable": [
       false,
@@ -223,8 +234,9 @@
       true,
       false,
       true,
+      false,
       false
     ]
   },
-  "hash": "663b6f590d4016ddda83182daf5765a9a6ea34f40a0b2de92cb96a22cca66286"
+  "hash": "f2104fa064899eb6ebe91a9aa54d42ef36aa02a4c8cb5b2bfdaa4da4c131f8b6"
 }

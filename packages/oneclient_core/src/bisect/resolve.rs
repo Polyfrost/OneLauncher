@@ -735,6 +735,7 @@ mod tests {
             conflicts: Ranges::new(),
             nested: Vec::new(),
             loose_id: false,
+            loaders: Vec::new(),
         };
         for (dep, range) in depends {
             meta.depends

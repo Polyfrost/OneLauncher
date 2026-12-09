@@ -5,3 +5,5 @@ pub const UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYy
 pub const UPDATER_ENDPOINT: &str =
     "https://github.com/Polyfrost/OneLauncher/releases/latest/download/latest.json";
 pub const RELEASES_URL: &str = "https://github.com/Polyfrost/OneLauncher/releases/latest";
+
+pub const NIGHTLY_BUILD: bool = option_env!("ONECLIENT_NIGHTLY").is_some();

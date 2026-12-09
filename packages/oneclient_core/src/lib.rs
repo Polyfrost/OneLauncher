@@ -59,7 +59,7 @@ pub use migration::launchers::{
 };
 pub use migration::{
     ImportTarget, MigrationDetection, MigrationSource, SourceInstance, detect as detect_migration,
-    import_game_dir as import_migration_game_dir,
+    import_game_dir as import_migration_game_dir, vanilla::pack_files as vanilla_pack_files,
 };
 pub use oneclient_cluster::logs::{
     LogFileInfo, LogKind, LogLevel, LogLine, LogTrim, LogsError, MclogsUploadResponse, ReadOptions,

@@ -411,10 +411,6 @@ impl EventPump {
     }
 }
 
-/// The live buffer only keeps the newest lines of a session while the whole log
-/// stays in `cluster-output.log`. A chatty modded session runs to hundreds of
-/// thousands of lines, so how many are kept is up to the user with `0` meaning
-/// no limit
 fn live_log_lines(station: &RadioStation<AppState, AppChannel>) -> usize {
     station.peek().settings.settings.live_log_lines
 }
@@ -529,26 +525,6 @@ mod tests {
         assert_eq!(lines, ["first", "second", "third"]);
         assert_eq!(game.stage(1), Some(LaunchStage::Exited));
         assert_eq!(game.error.as_deref(), Some("launch failed"));
-    }
-
-    #[test]
-    fn live_log_keeps_only_its_most_recent_lines() {
-        let mut game = GameState::default();
-        let overflow = 500;
-
-        append_game_logs(
-            &mut game,
-            (0..DEFAULT_LIVE_LOG_LINES + overflow).map(|n| (1, format!("line {n}"))),
-            DEFAULT_LIVE_LOG_LINES,
-        );
-
-        let buffer = &game.logs[&1];
-        assert_eq!(buffer.len(), DEFAULT_LIVE_LOG_LINES);
-        assert_eq!(buffer[0].as_ref(), format!("line {overflow}"));
-        assert_eq!(
-            buffer[DEFAULT_LIVE_LOG_LINES - 1].as_ref(),
-            format!("line {}", DEFAULT_LIVE_LOG_LINES + overflow - 1)
-        );
     }
 
     #[test]

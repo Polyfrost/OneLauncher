@@ -130,12 +130,16 @@ impl LiveLogFilter {
             return (lines.clone(), None);
         }
 
-        // A live log only appends. A new session replaces the buffer with fresh lines.
-        let replaced = self.last_line.as_ref().is_some_and(|last| {
-            !lines
-                .get(self.processed - 1)
-                .is_some_and(|line| Arc::ptr_eq(line, last))
+        // A live log only appends and trims its front. A new session replaces the buffer.
+        let seen = self.last_line.as_ref().map(|last| {
+            lines[..self.processed.min(lines.len())]
+                .iter()
+                .rposition(|line| Arc::ptr_eq(line, last))
         });
+        let replaced = matches!(seen, Some(None));
+        if let Some(Some(last)) = seen {
+            self.drop_front(self.processed - 1 - last);
+        }
         if replaced || search != self.search || level != self.level {
             *self = Self::new();
             self.search = search.to_owned();
@@ -163,6 +167,20 @@ impl LiveLogFilter {
         self.processed = lines.len();
         self.last_line = lines.last().cloned();
         (self.visible.clone(), Some(self.numbers.clone()))
+    }
+
+    fn drop_front(&mut self, trimmed: usize) {
+        if trimmed == 0 {
+            return;
+        }
+        let gone = self.numbers.partition_point(|&number| number <= trimmed);
+        Arc::make_mut(&mut self.visible).drain(..gone);
+        let numbers = Arc::make_mut(&mut self.numbers);
+        numbers.drain(..gone);
+        for number in numbers {
+            *number -= trimmed;
+        }
+        self.processed -= trimmed;
     }
 }
 
@@ -205,6 +223,26 @@ mod tests {
             &next,
             &filter.update(&next, "", LevelFilter::All).0
         ));
+    }
+
+    #[test]
+    fn a_trimmed_front_keeps_results_without_a_rebuild() {
+        let mut filter = LiveLogFilter::new();
+        let mut lines: Arc<Vec<Arc<str>>> = Arc::new(
+            ["[WARN] needle 1", "[INFO] a", "[WARN] needle 3"]
+                .map(Arc::from)
+                .to_vec(),
+        );
+        filter.update(&lines, "needle", LevelFilter::All);
+
+        let buffer = Arc::make_mut(&mut lines);
+        buffer.push(Arc::from("[WARN] needle 4"));
+        buffer.drain(..2);
+        let (visible, numbers) = filter.update(&lines, "needle", LevelFilter::All);
+
+        assert_eq!(&*visible[0], "[WARN] needle 3");
+        assert_eq!(&*visible[1], "[WARN] needle 4");
+        assert_eq!(*numbers.unwrap(), vec![1, 2]);
     }
 }
 

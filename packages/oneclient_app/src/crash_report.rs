@@ -1,31 +1,28 @@
 use std::fmt::Write as _;
 use std::panic::PanicHookInfo;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 pub const REPORT_FILE: &str = "OneClient-crash.txt";
 
-static STAGE: Mutex<&'static str> = Mutex::new("starting up");
+static DONE: AtomicBool = AtomicBool::new(false);
+static CURRENT: AtomicPtr<Prepared> = AtomicPtr::new(null_mut());
 
-pub fn stage(stage: &'static str) {
-    if let Ok(mut current) = STAGE.lock() {
-        *current = stage;
-    }
-}
-
-fn current_stage() -> &'static str {
-    STAGE.try_lock().map_or("unknown", |stage| *stage)
-}
-
-#[must_use]
-pub fn report_path() -> PathBuf {
-    std::env::temp_dir().join(REPORT_FILE)
+struct Prepared {
+    stage: &'static str,
+    path: PathBuf,
+    header: String,
 }
 
 pub fn install() {
+    stage("starting up");
+
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        report(&panic_summary(info), true);
+        if let Some(prepared) = current() {
+            report(prepared, info);
+        }
         previous(info);
     }));
 
@@ -33,8 +30,30 @@ pub fn install() {
     native::install();
 }
 
-pub fn record(error: &str) {
-    report(error, false);
+pub fn stage(stage: &'static str) {
+    let header = format!(
+        "{}\n{} {}\nstage: {stage}\n",
+        oneclient_common::constants::LAUNCHER_LABEL,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+    let prepared = Box::new(Prepared {
+        stage,
+        path: std::env::temp_dir().join(REPORT_FILE),
+        header,
+    });
+    CURRENT.store(Box::into_raw(prepared), Ordering::Release);
+}
+
+pub fn done() {
+    DONE.store(true, Ordering::Release);
+}
+
+fn current() -> Option<&'static Prepared> {
+    if DONE.load(Ordering::Acquire) {
+        return None;
+    }
+    unsafe { CURRENT.load(Ordering::Acquire).as_ref() }
 }
 
 fn panic_summary(info: &PanicHookInfo<'_>) -> String {
@@ -54,35 +73,27 @@ fn panic_summary(info: &PanicHookInfo<'_>) -> String {
     )
 }
 
-fn report(summary: &str, fatal: bool) {
-    let stage = current_stage();
-    let path = report_path();
-
-    let mut text = String::new();
-    let _ = writeln!(text, "{}", oneclient_common::constants::LAUNCHER_LABEL);
-    let _ = writeln!(
-        text,
-        "{} {} at {}",
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        chrono::Local::now().to_rfc3339()
+fn report(prepared: &Prepared, info: &PanicHookInfo<'_>) {
+    let summary = panic_summary(info);
+    let text = format!(
+        "{}{summary}\n\n{}\n",
+        prepared.header,
+        std::backtrace::Backtrace::force_capture()
     );
-    let _ = writeln!(text, "stage: {stage}");
-    let _ = writeln!(text, "{summary}");
-    if fatal {
-        let _ = writeln!(text, "\n{}", std::backtrace::Backtrace::force_capture());
-    }
 
-    let saved = std::fs::write(&path, &text).is_ok();
+    let saved = std::fs::write(&prepared.path, &text).is_ok();
     eprintln!("{text}");
 
-    if fatal && cfg!(not(debug_assertions)) {
-        let mut message = format!("OneClient crashed while {stage}.\n\n{summary}\n\n");
+    if cfg!(not(debug_assertions)) {
+        let mut message = format!(
+            "OneClient crashed while {}.\n\n{summary}\n\n",
+            prepared.stage
+        );
         if saved {
             let _ = write!(
                 message,
                 "Details were saved to:\n{}\n\nPlease send that file to Polyfrost support.",
-                path.display()
+                prepared.path.display()
             );
         } else {
             message.push_str("Please send a screenshot of this message to Polyfrost support.");
@@ -116,6 +127,8 @@ fn show_error(_message: &str) {}
 #[cfg(windows)]
 mod native {
     use std::ffi::c_int;
+    use std::fs::File;
+    use std::io::Write;
 
     const SIGABRT: c_int = 22;
 
@@ -127,6 +140,13 @@ mod native {
         fn _set_invalid_parameter_handler(
             handler: InvalidParameterHandler,
         ) -> Option<InvalidParameterHandler>;
+        fn _invoke_watson(
+            expression: *const u16,
+            function: *const u16,
+            file: *const u16,
+            line: u32,
+            reserved: usize,
+        ) -> !;
     }
 
     pub(super) fn install() {
@@ -136,8 +156,18 @@ mod native {
         }
     }
 
+    fn write(cause: &str) {
+        let Some(prepared) = super::current() else {
+            return;
+        };
+        if let Ok(mut file) = File::create(&prepared.path) {
+            let _ = file.write_all(prepared.header.as_bytes());
+            let _ = file.write_all(cause.as_bytes());
+        }
+    }
+
     extern "C" fn on_abort(_sig: c_int) {
-        super::report("a native component called abort()", true);
+        write("a native component called abort()\n");
     }
 
     extern "C" fn on_invalid_parameter(
@@ -145,28 +175,9 @@ mod native {
         function: *const u16,
         file: *const u16,
         line: u32,
-        _reserved: usize,
+        reserved: usize,
     ) {
-        let detail = [expression, function, file]
-            .map(|ptr| unsafe { wide(ptr) })
-            .join(" ");
-        let summary = if detail.trim().is_empty() {
-            "the C runtime rejected an invalid parameter".to_string()
-        } else {
-            format!("the C runtime rejected an invalid parameter: {detail} line {line}")
-        };
-        super::report(&summary, true);
-        std::process::abort();
-    }
-
-    unsafe fn wide(ptr: *const u16) -> String {
-        if ptr.is_null() {
-            return String::new();
-        }
-        let mut len = 0;
-        while unsafe { *ptr.add(len) } != 0 {
-            len += 1;
-        }
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+        write("the C runtime rejected an invalid parameter\n");
+        unsafe { _invoke_watson(expression, function, file, line, reserved) }
     }
 }

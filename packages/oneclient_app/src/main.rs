@@ -42,7 +42,6 @@ impl App for OneClientApp {
         let boot_share = self.boot_share.take();
 
         use_hook(|| {
-            crash_report::stage("running");
             platform::register_main_window(Platform::window_id());
             #[cfg(target_os = "macos")]
             platform::macos::handle_dock_reopen();
@@ -192,7 +191,7 @@ fn main() {
     builder.thread_stack_size(3 * 1024 * 1024);
 
     crash_report::stage("starting the async runtime");
-    let rt = builder.build().expect("failed to start the async runtime");
+    let rt = builder.build().unwrap();
     let _tokio_guard = rt.enter();
 
     crash_report::stage("finding the data folder");
@@ -235,14 +234,12 @@ fn main() {
     }
 
     crash_report::stage("opening the log file");
-    let logger = if settings.log_debug {
+    if settings.log_debug {
         oneclient_core::logger::init_debug()
     } else {
         oneclient_core::logger::init()
-    };
-    if let Err(err) = logger {
-        crash_report::record(&format!("could not open a log file: {err}"));
     }
+    .expect("Failed to initialize logger");
 
     match adopted {
         Ok(Some(from)) => {
@@ -275,8 +272,7 @@ fn main() {
 
     crash_report::stage("starting crash reporting");
     let _sentry_guard = oneclient_core::reporting::init(settings.crash_reporting);
-
-    crash_report::stage("preparing the window");
+    crash_report::done();
 
     #[cfg(target_os = "macos")]
     oneclient_app::platform::macos::loop_memory_collector();
@@ -336,7 +332,6 @@ fn main() {
         launch_config = launch_config.with_font(font, bytes);
     }
 
-    crash_report::stage("opening the window");
     launch(launch_config);
 }
 

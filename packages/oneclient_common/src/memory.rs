@@ -25,7 +25,8 @@ pub fn default_mem_max() -> u32 {
 #[must_use]
 pub fn default_mem_max_for_total(total_mb: u32) -> u32 {
     match total_mb {
-        0..SIX_GB_MB => 1536,
+        0 => 2048,
+        1..SIX_GB_MB => 1536,
         SIX_GB_MB..EIGHT_GB_MB => 2048,
         EIGHT_GB_MB..TWELVE_GB_MB => 3072,
         _ => 4096,
@@ -55,6 +56,6 @@ mod tests {
 
     #[test]
     fn a_machine_that_reports_nothing_still_gets_a_heap() {
-        assert_eq!(default_mem_max_for_total(0), 1536);
+        assert_eq!(default_mem_max_for_total(0), 2048);
     }
 }

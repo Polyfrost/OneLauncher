@@ -6,7 +6,7 @@ use oneclient_core::settings::ViewLayout;
 
 use crate::components::{
     Button, ContextMenu, Icon, IconType, LocalImage, OverlayPopup, ScreenshotViewer, ScrollArea,
-    screenshot_context_menu,
+    copy_screenshot, screenshot_context_menu,
 };
 use crate::hooks::{
     ScreenshotAction, Selection, query_is_loading, try_cluster_screenshots,
@@ -450,7 +450,6 @@ fn res_badge(res: Option<(u32, u32)>) -> Option<Element> {
 const CHIP_H: f32 = 26.;
 
 /// The preview's actions in its bottom-left corner, across from the resolution badge.
-/// Always mounted and only faded in so the tile's hover never flickers as they appear.
 fn action_chips(visible: bool, chips: Vec<Element>) -> Element {
     rect()
         .position(Position::new_absolute().bottom(7.).left(7.))
@@ -591,16 +590,7 @@ impl Component for ScreenshotTile {
                                 IconType::Copy01,
                                 t("oneclient.common.copy"),
                                 copy_hover,
-                                move || {
-                                    crate::platform::copy_image_to_clipboard(copy_path.clone());
-                                    dispatch
-                                        .notify(t("oneclient.components.button.copied"))
-                                        .body(t("oneclient.components.screenshot_viewer.copied"))
-                                        .info()
-                                        .icon(IconType::ClipboardCheck)
-                                        .toast_only()
-                                        .send();
-                                },
+                                move || copy_screenshot(&dispatch, copy_path.clone()),
                             ),
                             action_chip(
                                 IconType::Folder,

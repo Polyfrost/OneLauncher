@@ -207,21 +207,21 @@ lto = false
 strip = false
 
 [patch.crates-io]
-freya = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-android = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-animation = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-borderless-plugin = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-clipboard = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-components = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-core = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-edit = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-engine = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-markdown = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-metrics-plugin = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-query = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-radio = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-router = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-router-macro = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-sdk = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-testing = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
-freya-winit = { git = "https://github.com/Polyfrost/freya", branch = "support/gl-text-fallback" }
+freya = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-android = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-animation = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-borderless-plugin = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-clipboard = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-components = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-core = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-edit = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-engine = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-markdown = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-metrics-plugin = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-query = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-radio = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-router = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-router-macro = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-sdk = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-testing = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }
+freya-winit = { git = "https://github.com/Polyfrost/freya", rev = "e296bdb33bec5c2fd2bbd66eef899ef9ff2fa458" }

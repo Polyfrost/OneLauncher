@@ -34,6 +34,7 @@ use oneclient_cluster::{
     Cluster, ClusterStage, GameSettingsProfile, PackageUpdateMode, ProfileUpdate,
 };
 use oneclient_common::domain::{ContentType, GraphicsBackend, ProviderId};
+use oneclient_content::ContentError;
 use oneclient_content::packages::{LiveSync, LocalImportReport};
 use oneclient_core::BUNDLE_APPLY_BUDGET;
 use oneclient_core::relocate::RelocationPlan;
@@ -48,8 +49,9 @@ use crate::hooks::{GraphicsBackendQuery, PackageUpdatesQuery};
 use crate::i18n::{t, tf};
 use crate::launcher::off_ui;
 use crate::notifications::{
-    BundleChoices, ClusterUpdateSummary, NotificationAction, NotificationSpec, OptionalModRef,
-    OptionalModsGroup, OptionalModsOutcome, PackageUpdateGroup, PendingPrompt,
+    BundleChoices, ClusterUpdateSummary, NotificationAction, NotificationActionKind,
+    NotificationSpec, OptionalModRef, OptionalModsGroup, OptionalModsOutcome, PackageUpdateGroup,
+    PendingPrompt,
 };
 use crate::state::{
     AppChannel, AppState, AsyncStatus, FlaggedInstallPrompt, IncompatibleInstallPrompt, MissingModInstall,
@@ -1856,7 +1858,16 @@ impl Actions {
                 level: Level::Error,
                 icon: None,
                 progress: None,
-                actions: Vec::new(),
+                actions: err
+                    .downcast_ref::<ContentError>()
+                    .and_then(ContentError::blocked_file)
+                    .and_then(|file| file.page_url.clone())
+                    .map(|url| NotificationAction {
+                        label: t("oneclient.components.blocked_downloads.open_page").to_string(),
+                        kind: NotificationActionKind::OpenUrl(url),
+                    })
+                    .into_iter()
+                    .collect(),
                 toast_only: false,
             },
         };

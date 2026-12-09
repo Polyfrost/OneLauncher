@@ -1,14 +1,18 @@
 use thiserror::Error;
 
 use super::types::PackageBody;
+use crate::modpacks::BlockedFile;
 use oneclient_common::domain::ProviderId;
 
 #[derive(Debug, Error)]
 pub enum PackageError {
     #[error("no primary download file on version")]
     NoPrimaryFile,
-    #[error("{0} can't be downloaded from inside the launcher because its author turned off third-party downloads. Download it from its CurseForge page instead")]
-    DownloadBlocked(String),
+    #[error(
+        "The author of {} turned off downloads from launchers. Download it from its CurseForge page instead",
+        .0.file_name
+    )]
+    DownloadBlocked(Box<BlockedFile>),
     #[error("package is not a modpack")]
     NotModpack,
     #[error("unsupported modpack format")]

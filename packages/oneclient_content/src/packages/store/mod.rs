@@ -34,6 +34,7 @@ use super::types::{
 use super::{local_manifest, metadata_cache};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use crate::modpacks::download_page;
 use oneclient_common::paths as common_paths;
 use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
@@ -102,6 +103,14 @@ impl PackageStore {
             ctx,
         )
         .await
+        .map_err(|err| match err {
+            ContentError::Package(PackageError::DownloadBlocked(mut file)) => {
+                file.project_name.clone_from(&project.name);
+                file.page_url = download_page(project, &version.version_id);
+                PackageError::DownloadBlocked(file).into()
+            }
+            err => err,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

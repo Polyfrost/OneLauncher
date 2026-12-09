@@ -1408,6 +1408,7 @@
   "oneclient.components.blocked_downloads.added": "Added",
   "oneclient.components.blocked_downloads.blocked.one": "CurseForge does not let launchers download %s file that %s needs. %s",
   "oneclient.components.blocked_downloads.blocked.other": "CurseForge does not let launchers download %s files that %s needs. %s",
+  "oneclient.components.blocked_downloads.blocked.pack": "CurseForge does not let launchers download %s. %s",
   "oneclient.components.blocked_downloads.browse": "Browse",
   "oneclient.components.blocked_downloads.change_folder": "Change folder",
   "oneclient.components.blocked_downloads.files_picker_title": "Pick the downloaded files",

@@ -1,4 +1,5 @@
 use crate::bundles::BundleError;
+use crate::modpacks::BlockedFile;
 use crate::packages::PackageError;
 
 pub type ContentResult<T> = Result<T, ContentError>;
@@ -43,6 +44,14 @@ pub enum ContentError {
 }
 
 impl ContentError {
+    #[must_use]
+    pub fn blocked_file(&self) -> Option<&BlockedFile> {
+        match self {
+            Self::Package(PackageError::DownloadBlocked(file)) => Some(file),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {

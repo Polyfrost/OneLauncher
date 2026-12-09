@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use oneclient_cluster::GameSettingsProfile;
 
+pub const INSTANCE_CONTENT_VIEW_KEY: &str = "cluster.content";
+
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewLayout {
@@ -120,7 +122,46 @@ impl LauncherSettings {
         if self.settings_version < 3 {
             self.forget_stored_default_memory(oneclient_common::default_mem_max());
         }
+        self.migrate_instance_content_views();
         self.settings_version = CURRENT_SETTINGS_VERSION;
+    }
+
+    fn migrate_instance_content_views(&mut self) {
+        // Prefer the old package view when settings for different pages disagree.
+        let old_keys = [
+            "cluster.packages",
+            "cluster.worlds",
+            "cluster.datapacks",
+            "cluster.screenshots",
+        ];
+        if !self.view_states.contains_key(INSTANCE_CONTENT_VIEW_KEY)
+            && let Some(layout) = old_keys
+                .into_iter()
+                .find_map(|key| self.view_states.get(key).map(|view| view.layout))
+        {
+            self.set_view_state(
+                INSTANCE_CONTENT_VIEW_KEY,
+                ViewState {
+                    layout,
+                    ..ViewState::default()
+                },
+            );
+        }
+
+        if let Some(sort) = self
+            .view_states
+            .get("cluster.packages")
+            .and_then(|view| view.sort.clone())
+        {
+            for key in ["cluster.shaders", "cluster.textures"] {
+                self.view_states
+                    .entry(key.to_string())
+                    .or_insert_with(|| ViewState {
+                        sort: Some(sort.clone()),
+                        ..ViewState::default()
+                    });
+            }
+        }
     }
 
     fn forget_stored_default_memory(&mut self, default_mb: u32) {

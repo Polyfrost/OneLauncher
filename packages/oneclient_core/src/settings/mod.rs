@@ -2,7 +2,9 @@ mod launcher;
 
 pub mod data_dir;
 
-pub use launcher::{LaunchBehaviour, LauncherSettings, ViewLayout, ViewState};
+pub use launcher::{
+    INSTANCE_CONTENT_VIEW_KEY, LaunchBehaviour, LauncherSettings, ViewLayout, ViewState,
+};
 pub use oneclient_cluster::{
     GameSettingsProfile, PackageUpdateMode, ProfileUpdate, SettingsOsExtra,
 };

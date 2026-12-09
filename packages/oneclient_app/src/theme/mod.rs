@@ -146,12 +146,30 @@ fn derived_source(id: &str) -> Option<&str> {
     Some(source)
 }
 
+fn legacy_variant_base(theme: &Theme) -> String {
+    let stem = ["-dark", "-light"]
+        .iter()
+        .find_map(|suffix| theme.id.strip_suffix(suffix))
+        .unwrap_or(&theme.id);
+    let other = if theme.colors.light { "dark" } else { "light" };
+    format!("{stem}-{other}")
+}
+
+fn variant_number(id: &str, base: &str) -> Option<u32> {
+    id.strip_prefix(base)?
+        .strip_prefix('-')?
+        .parse()
+        .ok()
+        .filter(|number| *number >= 2)
+}
+
 /// Reserve generated and filename pairs before matching the remaining variants by name.
 /// Assign pairs once for the whole family so every lookup is reciprocal.
 fn counterpart_in<'a>(themes: impl Iterator<Item = &'a Theme> + Clone, id: &str) -> Option<String> {
     let theme = themes.clone().find(|theme| theme.id == id)?;
     let family_label = family_name(&theme.name);
     let mut family: Vec<_> = themes
+        .clone()
         .filter(|other| {
             other.is_builtin() == theme.is_builtin() && family_name(&other.name) == family_label
         })
@@ -187,6 +205,33 @@ fn counterpart_in<'a>(themes: impl Iterator<Item = &'a Theme> + Clone, id: &str)
                 })
             });
         if let Some(j) = other {
+            pairs[i] = Some(j);
+            pairs[j] = Some(i);
+        }
+    }
+
+    // Legacy loading visited custom themes in name order and used numbered filenames
+    // when an unrelated file already occupied the expected name.
+    let mut legacy_order: Vec<_> = (0..family.len()).collect();
+    legacy_order.sort_by_key(|&index| (&family[index].name, &family[index].id));
+    for i in legacy_order {
+        let original = family[i];
+        if pairs[i].is_some() || original.is_builtin() {
+            continue;
+        }
+        let base = legacy_variant_base(original);
+        if !themes.clone().any(|theme| theme.id == base) {
+            continue;
+        }
+        let partner = family
+            .iter()
+            .enumerate()
+            .filter(|(j, variant)| {
+                pairs[*j].is_none() && original.colors.light != variant.colors.light
+            })
+            .filter_map(|(j, variant)| variant_number(&variant.id, &base).map(|number| (number, j)))
+            .min();
+        if let Some((_, j)) = partner {
             pairs[i] = Some(j);
             pairs[j] = Some(i);
         }
@@ -516,37 +561,30 @@ fn fill_missing_variants(themes: &mut Vec<Theme>) {
             let base = builtin_colors(themes.iter(), !theme.colors.light);
             let mut derived = derived_variant(theme, base, |id| themes.iter().any(|t| t.id == id));
             let original_id = theme.id.clone();
-            let stem = ["-dark", "-light"]
+            let legacy_id = unique(&legacy_variant_base(theme), '-', |id| {
+                themes.iter().any(|theme| theme.id == id)
+            });
+            let family = family_name(&theme.name);
+            let existing: Vec<_> = themes
                 .iter()
-                .find_map(|suffix| original_id.strip_suffix(suffix))
-                .unwrap_or(&original_id);
-            let side = if derived.colors.light { "light" } else { "dark" };
-            let legacy_id = format!("{stem}-{side}");
-            if !themes.iter().any(|theme| theme.id == legacy_id) {
-                let family = family_name(&theme.name);
-                let existing: Vec<_> = themes
-                    .iter()
-                    .filter(|other| {
-                        other.is_builtin() == theme.is_builtin()
-                            && family_name(&other.name) == family
-                    })
-                    .filter_map(|theme| {
-                        counterpart_in(themes.iter(), &theme.id)
-                            .map(|other| (theme.id.clone(), other))
-                    })
-                    .collect();
-                let mut candidate = derived.clone();
-                candidate.id = legacy_id.clone();
-                themes.push(candidate);
-                let safe = counterpart_in(themes.iter(), &original_id).as_deref()
-                    == Some(legacy_id.as_str())
-                    && existing.iter().all(|(id, other)| {
-                        counterpart_in(themes.iter(), id).as_deref() == Some(other.as_str())
-                    });
-                themes.pop();
-                if safe {
-                    derived.id = legacy_id;
-                }
+                .filter(|other| {
+                    other.is_builtin() == theme.is_builtin() && family_name(&other.name) == family
+                })
+                .filter_map(|theme| {
+                    counterpart_in(themes.iter(), &theme.id).map(|other| (theme.id.clone(), other))
+                })
+                .collect();
+            let mut candidate = derived.clone();
+            candidate.id = legacy_id.clone();
+            themes.push(candidate);
+            let safe = counterpart_in(themes.iter(), &original_id).as_deref()
+                == Some(legacy_id.as_str())
+                && existing.iter().all(|(id, other)| {
+                    counterpart_in(themes.iter(), id).as_deref() == Some(other.as_str())
+                });
+            themes.pop();
+            if safe {
+                derived.id = legacy_id;
             }
             themes.push(derived);
         }
@@ -780,6 +818,26 @@ mod tests {
                 Some(original.id.as_str())
             );
         }
+    }
+
+    #[test]
+    fn a_legacy_numbered_variant_keeps_its_saved_id() {
+        let mut themes = vec![
+            builtin("dark"),
+            builtin("light"),
+            custom("ocean-light", "Amber Light", "light"),
+            custom("ocean", "Ocean", "dark"),
+            custom("ocean-dark", "Ocean Dark", "dark"),
+        ];
+        fill_missing_variants(&mut themes);
+        assert_eq!(
+            counterpart_in(themes.iter(), "ocean").as_deref(),
+            Some("ocean-light-2")
+        );
+        assert_eq!(
+            counterpart_in(themes.iter(), "ocean-light-2").as_deref(),
+            Some("ocean")
+        );
     }
 
     #[test]

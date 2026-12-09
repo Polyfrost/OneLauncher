@@ -337,6 +337,49 @@ mod tests {
     }
 
     #[test]
+    fn existing_instance_layout_seeds_the_shared_setting_once() {
+        use crate::settings::{INSTANCE_CONTENT_VIEW_KEY, ViewLayout};
+
+        let mut settings = salvage(r#"{"view_states":{"cluster.worlds":{"layout":"grid"}}}"#);
+        settings.migrate();
+        assert_eq!(
+            settings.view_state(INSTANCE_CONTENT_VIEW_KEY).layout,
+            ViewLayout::Grid
+        );
+
+        let mut settings = salvage(
+            r#"{"view_states":{"cluster.packages":{"layout":"grid"},"cluster.content":{"layout":"list"}}}"#,
+        );
+        settings.migrate();
+        assert_eq!(
+            settings.view_state(INSTANCE_CONTENT_VIEW_KEY).layout,
+            ViewLayout::List
+        );
+
+        let mut fresh = LauncherSettings::default();
+        fresh.migrate();
+        assert!(!fresh.view_states.contains_key(INSTANCE_CONTENT_VIEW_KEY));
+    }
+
+    #[test]
+    fn old_package_sort_seeds_only_tabs_without_a_saved_preference() {
+        let mut settings = salvage(
+            r#"{"view_states":{
+                "cluster.packages":{"sort":"added","filters":{"enabled":"disabled"}},
+                "cluster.shaders":{"sort":"name"}
+            }}"#,
+        );
+        settings.migrate();
+        assert_eq!(
+            settings.view_state("cluster.shaders").sort.as_deref(),
+            Some("name")
+        );
+        let textures = settings.view_state("cluster.textures");
+        assert_eq!(textures.sort.as_deref(), Some("added"));
+        assert!(textures.filters.is_empty());
+    }
+
+    #[test]
     fn env_overrides_are_never_saved() {
         let key = || "max_concurrent_requests".to_owned();
         for (saved, env, effective) in [(25, "7", 7), (41, "typo", 41)] {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use freya::prelude::*;
 use oneclient_common::parse_mc_version;
 use oneclient_core::clusters::Cluster;
-use oneclient_core::settings::ViewLayout;
+use oneclient_core::settings::{INSTANCE_CONTENT_VIEW_KEY, ViewLayout};
 
 use crate::components::{
     Button, CARD_H, CONTENT_GRID_MIN_W, CardLayout, CardTone, GRID_GAP, Icon, IconType,
@@ -40,9 +40,6 @@ const STACKED_TOOLBAR_H: f32 = CONTROL_H * 2. + CONTROL_GAP;
 const SCOPE_CHIP_H: f32 = 28.;
 const IMAGE_EDGE: u32 = 128;
 const FIRST_DATAPACK_MAJOR: u32 = 13;
-/// One list or grid choice for every instance content page, so changing page never changes view
-pub(super) const CONTENT_VIEW_KEY: &str = "cluster.content";
-
 pub(crate) fn supports_datapacks(mc_version: &str) -> bool {
     parse_mc_version(mc_version).is_none_or(|p| p.major >= FIRST_DATAPACK_MAJOR)
 }
@@ -73,7 +70,7 @@ pub(super) fn matches_search(needle: &str, fields: &[&str]) -> bool {
 
 /// The list or grid choice every instance content page shares, defaulting to List
 pub(super) fn use_content_view() -> PersistedView {
-    use_view_state_with_default(CONTENT_VIEW_KEY, ViewLayout::List)
+    use_view_state_with_default(INSTANCE_CONTENT_VIEW_KEY, ViewLayout::List)
 }
 
 /// Search and its filters wrap together with the action group based on their actual widths.

@@ -37,7 +37,7 @@ pub fn launch_button_state(
     };
     // Block launching while the startup bundle download is still running
     if syncing && state.1 {
-        return (state.0, false);
+        return (t("oneclient.app.launch.syncing"), false);
     }
     state
 }

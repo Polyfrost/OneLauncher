@@ -3,13 +3,15 @@ use freya::router::*;
 
 use crate::components::{
     AccountSwitcher, BlockedDownloadsPopup, BundleChoicesPopup, ClusterUpdatePopup, ControlCenter,
-    FlaggedInstallPopup, GenericPromptOverlay, InviteJoinPopup, JavaPromptOverlay,
+    FlaggedInstallPopup, GenericPromptOverlay, IncompatibleInstallPopup, InviteJoinPopup, JavaPromptOverlay,
     MicrosoftJavaPromptOverlay,
     ModpackConfirmPopup, NotificationCenter, OptionalModsPopup, PackageUpdatePopup,
     ReleaseMigrationPopup, SplashCurtain, StatusBar, Toasts, TooltipHost, UnpublishedImportPopup,
     UpdatePromptOverlay, use_provide_tooltips,
 };
-use crate::hooks::{SplashState, use_provide_overlay_claims, use_provide_splash};
+use crate::hooks::{
+    SplashState, use_provide_overlay_claims, use_provide_search_targets, use_provide_splash,
+};
 use crate::layout::{HomeArtPrefetch, PendingLaunchDriver, use_ipc_commands};
 use crate::motion::AnimationClockDriver;
 use crate::routes::Route;
@@ -24,6 +26,7 @@ impl Component for RootLayout {
         let home_ready = use_state(|| false);
         use_provide_splash(SplashState { active, home_ready });
         use_provide_overlay_claims();
+        use_provide_search_targets();
         use_provide_tooltips();
         use_ipc_commands();
 
@@ -57,6 +60,7 @@ impl Component for RootLayout {
             .child(UnpublishedImportPopup)
             .child(PackageUpdatePopup)
             .child(FlaggedInstallPopup)
+            .child(IncompatibleInstallPopup)
             .child(ReleaseMigrationPopup)
             .child(InviteJoinPopup)
             .child(StatusBar)

@@ -1,12 +1,31 @@
 use std::path::PathBuf;
 
+use interfrost::api::minecraft::VersionInfo;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
+use oneclient_java::HostTarget;
 use oneclient_mc::MetadataStore;
 
 use crate::clusters::Cluster;
 use crate::game::NativesMode;
 use crate::state::LauncherState;
+
+pub(crate) fn native_java_ok(version_info: &VersionInfo) -> bool {
+    oneclient_mc::natives_cover(
+        &version_info.libraries,
+        HostTarget::native().arch.os_arch(),
+        HostTarget::fallback_arch().os_arch(),
+    )
+}
+
+pub(crate) fn default_java_arch(version_info: &VersionInfo, major: Option<u32>) -> &'static str {
+    let native_java_exists = !cfg!(windows) || major.is_none_or(|major| major >= 11);
+    if native_java_exists && native_java_ok(version_info) {
+        HostTarget::native().arch.os_arch()
+    } else {
+        HostTarget::fallback_arch().os_arch()
+    }
+}
 
 pub(crate) fn natives_dir(version_name: &str) -> Option<PathBuf> {
     paths::natives_dir().ok().map(|dir| dir.join(version_name))

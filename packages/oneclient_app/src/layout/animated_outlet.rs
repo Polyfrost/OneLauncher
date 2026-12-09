@@ -4,7 +4,8 @@ use freya::router::*;
 
 use super::app_shell::{appshell_overlay, back_button, hides_overlay, navigate_back};
 use crate::Route;
-use crate::hooks::use_overlay_claims;
+use crate::hooks::{use_overlay_claims, use_search_targets};
+use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
 use crate::theme;
 use crate::ui::entrance_motion_layer;
 
@@ -21,7 +22,7 @@ fn is_sidebar_route(route: &Route) -> bool {
     matches!(
         route,
         Route::SettingsAppearance {}
-            | Route::SettingsThemeEditor {}
+            | Route::SettingsThemeEditor { .. }
             | Route::SettingsMinecraft {}
             | Route::SettingsAccounts {}
             | Route::SettingsLauncher {}
@@ -46,6 +47,7 @@ fn is_cluster_route(route: &Route) -> bool {
             | Route::ClusterTextures { .. }
             | Route::ClusterWorlds { .. }
             | Route::ClusterDataPacks { .. }
+            | Route::ClusterLitematica { .. }
             | Route::ClusterSettings { .. }
     )
 }
@@ -85,6 +87,11 @@ fn is_text_entry(role: AccessibilityRole) -> bool {
     )
 }
 
+/// Where Ctrl/Cmd+, goes: nowhere while a popup is open or Settings is already showing.
+fn settings_shortcut(route: &Route, overlay_open: bool) -> Option<Route> {
+    (!overlay_open && !is_sidebar_route(route)).then_some(Route::SettingsLauncher {})
+}
+
 fn enter_kind(from: &Route, to: &Route) -> Enter {
     if (is_sidebar_route(from) && is_sidebar_route(to))
         || (is_cluster_route(from) && is_cluster_route(to))
@@ -104,10 +111,12 @@ pub struct AnimatedAppOutlet;
 impl Component for AnimatedAppOutlet {
     fn render(&self) -> impl IntoElement {
         let mut router = use_animated_router::<Route>();
+        let home_stack = crate::components::use_home_stack();
 
         let route = use_route::<Route>();
         let at_home = matches!(&route, Route::Home {});
         let escape = escape_action(&route);
+        let search_targets = use_search_targets();
 
         let mut origin_route = use_state(|| route.clone());
         let mut last_route = use_state(|| route.clone());
@@ -137,6 +146,22 @@ impl Component for AnimatedAppOutlet {
                     crate::platform::open_path(&dir.to_string_lossy());
                 }
                 return;
+            }
+
+            match app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta()) {
+                Some(AppShortcut::OpenSettings) => {
+                    if let Some(settings) = settings_shortcut(&route, key_claims.any()) {
+                        let _ = RouterContext::get().push(settings);
+                    }
+                    return;
+                }
+                Some(AppShortcut::FocusSearch) => {
+                    if search_targets.focus(&key_claims) {
+                        e.prevent_default();
+                    }
+                    return;
+                }
+                None => {}
             }
 
             if e.key != Key::Named(NamedKey::Escape) || key_claims.any() {
@@ -231,7 +256,13 @@ impl Component for AnimatedAppOutlet {
             }
         };
 
-        let overlay = show_overlay.then(|| appshell_overlay(chrome_opacity));
+        // Home's scroll stack fades the regular page backdrop in as the versions page rises
+        let overlay = if is_home {
+            let stacked = home_stack.map_or(0., |stack| *stack.progress.read());
+            (stacked > 0.001).then(|| appshell_overlay(stacked))
+        } else {
+            show_overlay.then(|| appshell_overlay(chrome_opacity))
+        };
 
         let back = (!is_home).then(|| {
             rect()
@@ -266,7 +297,9 @@ impl Component for AnimatedAppOutlet {
             .overflow(Overflow::Clip)
             .on_global_key_down(on_global_key)
             .on_global_pointer_up(on_global_pointer)
-            .maybe_child(overlay)
+            // Always occupy the slot: inserting the overlay ahead of `column` shifts its
+            // index and remounts the page, which resets Home's scroll stack mid-scroll
+            .child(overlay.map_or_else(|| rect().into_element(), IntoElement::into_element))
             .child(column)
     }
 }

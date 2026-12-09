@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use freya::prelude::*;
@@ -12,7 +14,7 @@ use crate::hooks::{
 use crate::i18n::t;
 use crate::layout::cluster_content;
 use crate::theme::{colors, text_size};
-use crate::view::app::cluster::logs::{Confirm, LevelFilter, confirm_overlay, viewer_header};
+use crate::view::app::cluster::logs::{Confirm, LevelFilter, confirm_overlay, viewer_controls};
 
 use super::cluster_not_found;
 
@@ -27,11 +29,11 @@ impl Component for ProcessLogs {
         let upload = use_upload_log();
         let action = use_log_action();
 
-        let search = use_state(String::new);
-        let level = use_state(|| LevelFilter::All);
+        let mut search = use_state(String::new);
+        let mut level = use_state(|| LevelFilter::All);
         let confirm = use_state(|| None::<Confirm>);
         let search_id = use_a11y();
-
+        let filter = use_hook(|| Rc::new(RefCell::new(LiveLogFilter::new())));
 
         let game = use_game_snapshot();
         let Some(_cluster) = use_cluster(self.cluster_id) else {
@@ -49,11 +51,21 @@ impl Component for ProcessLogs {
         let body = if active {
             let lines = game.logs_for(self.cluster_id);
             let has_log = !lines.is_empty();
-            let visible = filter_lines(&lines, &search.read(), *level.read());
+            let (visible, numbers) = filter
+                .borrow_mut()
+                .update(&lines, &search.read(), *level.read());
+            let on_jump = numbers.is_some().then(|| {
+                EventHandler::from(move |()| {
+                    search.set(String::new());
+                    level.set(LevelFilter::All);
+                })
+            });
 
             LogViewer::new(t("oneclient.cluster.process_logs.title"), visible)
+                .numbers(numbers)
+                .on_jump(on_jump)
                 .streaming(true)
-                .header(viewer_header(
+                .actions(viewer_controls(
                     search,
                     level,
                     confirm,
@@ -63,6 +75,7 @@ impl Component for ProcessLogs {
                 ))
                 .into_element()
         } else {
+            *filter.borrow_mut() = LiveLogFilter::new();
             not_running()
         };
 
@@ -77,38 +90,160 @@ impl Component for ProcessLogs {
     }
 }
 
-fn filter_lines(
-    lines: &Arc<Vec<Arc<str>>>,
-    search: &str,
+/// Original line numbers of the visible lines, `None` when unfiltered
+type Numbers = Option<Arc<Vec<usize>>>;
+
+struct LiveLogFilter {
+    search: String,
     level: LevelFilter,
-) -> Arc<Vec<Arc<str>>> {
-    let needle = (!search.trim().is_empty()).then(|| search.to_lowercase());
-    let wanted = level.to_level();
+    processed: usize,
+    last_line: Option<Arc<str>>,
+    carried: LogLevel,
+    visible: Arc<Vec<Arc<str>>>,
+    numbers: Arc<Vec<usize>>,
+}
 
-    if needle.is_none() && wanted.is_none() {
-        return lines.clone();
+impl LiveLogFilter {
+    fn new() -> Self {
+        Self {
+            search: String::new(),
+            level: LevelFilter::All,
+            processed: 0,
+            last_line: None,
+            carried: LogLevel::Unknown,
+            visible: Arc::default(),
+            numbers: Arc::default(),
+        }
     }
 
-    let mut carried = LogLevel::Unknown;
-    let mut out = Vec::new();
-
-    for line in lines.iter() {
-        carried = parse_level(line).unwrap_or(carried);
-
-        if wanted.is_some_and(|wanted| wanted != carried) {
-            continue;
-        }
-        if needle
-            .as_ref()
-            .is_some_and(|needle| !line.to_lowercase().contains(needle))
-        {
-            continue;
+    fn update(
+        &mut self,
+        lines: &Arc<Vec<Arc<str>>>,
+        search: &str,
+        level: LevelFilter,
+    ) -> (Arc<Vec<Arc<str>>>, Numbers) {
+        let wanted = level.to_level();
+        if search.trim().is_empty() && wanted.is_none() {
+            if self.processed != 0 {
+                *self = Self::new();
+            }
+            return (lines.clone(), None);
         }
 
-        out.push(line.clone());
+        // A live log only appends and trims its front. A new session replaces the buffer.
+        let seen = self.last_line.as_ref().map(|last| {
+            lines[..self.processed.min(lines.len())]
+                .iter()
+                .rposition(|line| Arc::ptr_eq(line, last))
+        });
+        let replaced = matches!(seen, Some(None));
+        if let Some(Some(last)) = seen {
+            self.drop_front(self.processed - 1 - last);
+        }
+        if replaced || search != self.search || level != self.level {
+            *self = Self::new();
+            self.search = search.to_owned();
+            self.level = level;
+        }
+
+        let needle = (!search.trim().is_empty()).then(|| search.to_lowercase());
+        for (index, line) in lines.iter().enumerate().skip(self.processed) {
+            if let Some(wanted) = wanted {
+                self.carried = parse_level(line).unwrap_or(self.carried);
+                if wanted != self.carried {
+                    continue;
+                }
+            }
+            if needle
+                .as_ref()
+                .is_some_and(|needle| !line.to_lowercase().contains(needle))
+            {
+                continue;
+            }
+            Arc::make_mut(&mut self.visible).push(line.clone());
+            Arc::make_mut(&mut self.numbers).push(index + 1);
+        }
+
+        self.processed = lines.len();
+        self.last_line = lines.last().cloned();
+        (self.visible.clone(), Some(self.numbers.clone()))
     }
 
-    Arc::new(out)
+    fn drop_front(&mut self, trimmed: usize) {
+        if trimmed == 0 {
+            return;
+        }
+        let gone = self.numbers.partition_point(|&number| number <= trimmed);
+        Arc::make_mut(&mut self.visible).drain(..gone);
+        let numbers = Arc::make_mut(&mut self.numbers);
+        numbers.drain(..gone);
+        for number in numbers {
+            *number -= trimmed;
+        }
+        self.processed -= trimmed;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appended_lines_inherit_the_previous_log_level() {
+        let mut filter = LiveLogFilter::new();
+        let mut lines = Arc::new(vec![Arc::from("[Render thread/WARN] warning")]);
+        let (first, _) = filter.update(&lines, "", LevelFilter::Warn);
+        Arc::make_mut(&mut lines).extend([Arc::from("continuation"), Arc::from("[INFO] ready")]);
+
+        let (visible, numbers) = filter.update(&lines, "", LevelFilter::Warn);
+        assert_eq!(first.len(), 1);
+        assert_eq!(visible.len(), 2);
+        assert_eq!(&*visible[1], "continuation");
+        assert_eq!(*numbers.unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn filtered_lines_keep_their_original_numbers() {
+        let mut filter = LiveLogFilter::new();
+        let lines = Arc::new(vec![Arc::from("[INFO] a"), Arc::from("[WARN] needle")]);
+        let (_, numbers) = filter.update(&lines, "needle", LevelFilter::All);
+        assert_eq!(*numbers.unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn a_new_log_or_filter_rebuilds_results() {
+        let mut filter = LiveLogFilter::new();
+        let first = Arc::new(vec![Arc::from("[WARN] First needle")]);
+        assert_eq!(filter.update(&first, "NEEDLE", LevelFilter::All).0.len(), 1);
+
+        let next = Arc::new(vec![Arc::from("[INFO] Next session")]);
+        assert!(filter.update(&next, "NEEDLE", LevelFilter::All).0.is_empty());
+        assert_eq!(filter.update(&next, "NEXT", LevelFilter::Info).0.len(), 1);
+        assert!(Arc::ptr_eq(
+            &next,
+            &filter.update(&next, "", LevelFilter::All).0
+        ));
+    }
+
+    #[test]
+    fn a_trimmed_front_keeps_results_without_a_rebuild() {
+        let mut filter = LiveLogFilter::new();
+        let mut lines: Arc<Vec<Arc<str>>> = Arc::new(
+            ["[WARN] needle 1", "[INFO] a", "[WARN] needle 3"]
+                .map(Arc::from)
+                .to_vec(),
+        );
+        filter.update(&lines, "needle", LevelFilter::All);
+
+        let buffer = Arc::make_mut(&mut lines);
+        buffer.push(Arc::from("[WARN] needle 4"));
+        buffer.drain(..2);
+        let (visible, numbers) = filter.update(&lines, "needle", LevelFilter::All);
+
+        assert_eq!(&*visible[0], "[WARN] needle 3");
+        assert_eq!(&*visible[1], "[WARN] needle 4");
+        assert_eq!(*numbers.unwrap(), vec![1, 2]);
+    }
 }
 
 fn not_running() -> Element {

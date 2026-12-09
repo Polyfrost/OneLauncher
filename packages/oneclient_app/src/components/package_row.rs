@@ -1,6 +1,6 @@
 use freya::prelude::*;
 use freya::router::RouterContext;
-use oneclient_content::packages::ProviderId;
+use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::{BisectRole, SeenStatus};
 
 use crate::components::{ContextMenu, Icon, IconType, toggle_controlled};
@@ -26,6 +26,14 @@ pub(crate) const GRID_MIN_W: f32 = 290.;
 const GRID_CARD_PADDING: f32 = 14.;
 const BADGE_STRIP_H: f32 = 20.;
 const BADGE_STRIP_LIFT: f32 = 2.;
+/// Tint and outline of a selected card
+const SELECTION_LAYER: i16 = 16;
+/// The grid card's floating badges straddle its bottom edge, so they paint over
+/// the selection outline and cover it the way they cover the card's own border
+const BADGE_STRIP_LAYER: i16 = SELECTION_LAYER + 1;
+/// Catches clicks while selecting, above the badges and everything nested in them,
+/// so clicking a badge still selects the card instead of toggling it
+const SELECTION_INPUT_LAYER: i16 = BADGE_STRIP_LAYER + 16;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum CardLayout {
@@ -57,6 +65,7 @@ pub struct PackageEntry {
     pub github_url: Option<String>,
     pub name: String,
     pub file_name: String,
+    pub cluster_file_name: String,
     pub author: String,
     pub version: Option<String>,
     pub description: String,
@@ -123,6 +132,10 @@ impl PackageEntry {
         self.update_available && self.is_remote() && !self.in_bundle()
     }
 
+    pub fn update_checkable(&self) -> bool {
+        self.installed && self.hash.is_some() && self.is_remote() && !self.in_bundle()
+    }
+
     pub fn recency_badge(&self) -> Option<Element> {
         match self.seen_status {
             SeenStatus::New => Some(new_badge()),
@@ -157,10 +170,12 @@ impl PackageEntry {
     pub fn bisect_badge(&self) -> Option<Element> {
         let role = self.bisect_role?;
         let accent = match role {
-            BisectRole::Testing | BisectRole::Helper => colors::brand(),
-            BisectRole::Waiting => colors::fg_secondary(),
+            BisectRole::Testing | BisectRole::Helper | BisectRole::Required => colors::brand(),
+            BisectRole::Waiting | BisectRole::KeptOff | BisectRole::Omitted => {
+                colors::fg_secondary()
+            }
             BisectRole::Cleared => colors::success(),
-            BisectRole::Found => colors::danger(),
+            BisectRole::Found | BisectRole::Problem | BisectRole::Unresolvable => colors::danger(),
         };
         Some(status_tag(role.label(), accent))
     }
@@ -171,6 +186,7 @@ pub struct PackageRow {
     item: PackageEntry,
     cluster_id: i64,
     package_type: &'static str,
+    content_type: ContentType,
     layout: CardLayout,
     on_context: EventHandler<(f32, f32)>,
     selected: bool,
@@ -181,11 +197,17 @@ pub struct PackageRow {
 }
 
 impl PackageRow {
-    pub fn new(item: PackageEntry, cluster_id: i64, package_type: &'static str) -> Self {
+    pub fn new(
+        item: PackageEntry,
+        cluster_id: i64,
+        package_type: &'static str,
+        content_type: ContentType,
+    ) -> Self {
         Self {
             item,
             cluster_id,
             package_type,
+            content_type,
             layout: CardLayout::List,
             on_context: (|_| {}).into(),
             selected: false,
@@ -249,7 +271,8 @@ impl Component for PackageRow {
         let icon = package_icon(&item, &icon_query, icon_size);
 
         let on_toggle: EventHandler<()> = {
-            let action = toggle_action(&item, cluster_id, !item.enabled).filter(|_| !item.locked);
+            let action = toggle_action(&item, cluster_id, self.content_type, !item.enabled)
+                .filter(|_| !item.locked);
             let item = item.clone();
             let warnings = disable_warnings(&warnings_query);
             let pending_disable = use_disable_confirm();
@@ -310,18 +333,24 @@ impl Component for PackageRow {
         };
 
         let on_select = self.on_select.clone();
+        let highlight = (self.selecting && self.selected).then(|| {
+            rect()
+                .position(Position::new_absolute().top(0.).left(0.))
+                .width(Size::percent(100.))
+                .height(Size::percent(100.))
+                .layer(Layer::Relative(SELECTION_LAYER))
+                .corner_radius(rounded(radius))
+                .background(colors::brand().with_a(28))
+                .border(border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner))
+                .into_element()
+        });
         let overlay = self.selecting.then(|| {
             rect()
                 .position(Position::new_absolute().top(0.).left(0.))
                 .width(Size::percent(100.))
                 .height(Size::percent(100.))
-                .layer(Layer::Relative(16))
+                .layer(Layer::Relative(SELECTION_INPUT_LAYER))
                 .corner_radius(rounded(radius))
-                .maybe(self.selected, |el| {
-                    el.background(colors::brand().with_a(28)).border(
-                        border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner),
-                    )
-                })
                 .cursor(CursorIcon::Pointer)
                 .on_press(move |_| on_select.call(()))
                 .on_secondary_down(on_secondary(on_context))
@@ -332,6 +361,7 @@ impl Component for PackageRow {
             .width(Size::fill())
             .height(Size::fill())
             .child(card)
+            .maybe_child(highlight)
             .maybe_child(overlay)
     }
 }
@@ -339,11 +369,13 @@ impl Component for PackageRow {
 pub(crate) fn toggle_action(
     item: &PackageEntry,
     cluster_id: i64,
+    content_type: ContentType,
     enabled: bool,
 ) -> Option<ClusterAction> {
     if let Some((name, _)) = item.folder_pack() {
         return Some(ClusterAction::SetFolderPackEnabled {
             cluster_id,
+            content_type,
             name: name.to_string(),
             enabled,
         });
@@ -416,6 +448,15 @@ pub(crate) fn set_enabled_action(
 }
 
 pub(crate) fn bundled_delete_action(item: &PackageEntry, cluster_id: i64) -> Option<ClusterAction> {
+    if let Some(bundle_name) = item.bundle_name.clone() {
+        return Some(ClusterAction::SetBundlePackageRemoved {
+            cluster_id,
+            bundle_name,
+            package_id: item.package_id.clone(),
+            hash: item.hash.clone(),
+            removed: !item.deleted,
+        });
+    }
     let hash = item.hash.clone()?;
     Some(if item.deleted {
         ClusterAction::SetArtifactEnabled {
@@ -521,9 +562,11 @@ pub fn package_context_menu(
     item: &PackageEntry,
     cluster_id: i64,
     package_type: &'static str,
+    content_type: ContentType,
     on_delete: EventHandler<(String, String)>,
     on_bundled: Option<EventHandler<()>>,
     on_select: EventHandler<()>,
+    on_check_update: Option<EventHandler<()>>,
 ) -> ContextMenu {
     let mut menu = ContextMenu::new(x, y).title(item.name.clone()).action(
         IconType::Check,
@@ -559,15 +602,28 @@ pub fn package_context_menu(
         );
     }
 
-    if let Some(hash) = item.hash.clone() {
+    if item.hash.is_some() {
+        let file_name = item.cluster_file_name.clone();
         menu = menu.action(
             IconType::Folder,
             t("oneclient.components.package_row.view_in_folder"),
-            EventHandler::new_current(move |()| reveal_in_store(hash.clone())),
+            EventHandler::new_current(move |()| {
+                reveal_in_cluster(cluster_id, content_type, file_name.clone())
+            }),
         );
     }
 
-    if let Some(on_bundled) = on_bundled.filter(|_| item.in_bundle() && item.installed) {
+    if let Some(on_check_update) = on_check_update {
+        menu = menu.action(
+            IconType::RefreshCw01,
+            t("oneclient.components.package_row.check_update"),
+            on_check_update,
+        );
+    }
+
+    if let Some(on_bundled) =
+        on_bundled.filter(|_| item.in_bundle() && item.opted_in && !item.locked)
+    {
         menu = if item.deleted {
             menu.separator().action(
                 IconType::RefreshCcw02,
@@ -661,22 +717,22 @@ pub(crate) fn grid_card(
     let title = item.name.clone();
     let hovering = *hovered.read();
 
-    let bg = match (enabled, hovering) {
-        (_, true) => colors::component_bg_hover(),
-        (true, false) => colors::component_bg(),
-        (false, false) => colors::component_bg_disabled(),
-    };
-
     let alpha = if enabled && item.copy_status != Some(CopyStatus::Skipped) {
         255u8
     } else {
         115u8
     };
 
-    let border = if !hovering {
-        colors::component_border()
-    } else {
-        colors::component_border_hover()
+    let bg = match (enabled, hovering) {
+        (_, true) => colors::component_bg_hover().with_a(alpha),
+        (true, false) => colors::brand().with_a(scale_a(alpha, 38. / 255.)),
+        (false, false) => colors::component_bg_disabled().with_a(alpha),
+    };
+
+    let border = match (enabled, hovering) {
+        (_, true) => colors::component_border_hover(),
+        (true, false) => colors::brand(),
+        (false, false) => colors::component_border(),
     };
 
     let header = rect()
@@ -738,6 +794,7 @@ pub(crate) fn grid_card(
                 Position::new_absolute()
                     .bottom(-(GRID_CARD_PADDING + BADGE_STRIP_H / 2.) + BADGE_STRIP_LIFT),
             )
+            .layer(Layer::Relative(BADGE_STRIP_LAYER))
             .main_align(Alignment::End)
             .cross_align(Alignment::Center)
             .spacing(4.)
@@ -757,7 +814,7 @@ pub(crate) fn grid_card(
         .spacing(9.)
         .padding(Gaps::new_all(GRID_CARD_PADDING))
         .corner_radius(rounded(6.))
-        .background(bg.with_a(alpha))
+        .background(bg)
         .border(border_all_color(1., border))
         .content(Content::Flex)
         .cursor(CursorIcon::Pointer)
@@ -954,26 +1011,31 @@ impl Component for KebabButton {
     }
 }
 
-fn reveal_in_store(hash: String) {
+fn reveal_in_cluster(cluster_id: i64, content_type: ContentType, file_name: String) {
     spawn(async move {
         let Ok(state) = crate::launcher::state() else {
             return;
         };
-        let row = match oneclient_db::dao::artifact::get_artifact_by_hash(&state.services.db, &hash)
-            .await
+        use oneclient_content::packages::{PackageStore, store::materialized_root};
+        let cluster = match PackageStore::get_cluster(cluster_id, &state.services.content()).await
         {
-            Ok(Some(row)) => row,
-            Ok(None) => return,
+            Ok(cluster) => cluster,
             Err(err) => {
-                tracing::warn!(%err, "failed to look up artifact for reveal");
+                tracing::warn!(%err, "failed to look up cluster for reveal");
                 return;
             }
         };
-        let Ok(path) = oneclient_content::packages::store::artifact_absolute_path(&row.path) else {
+        let Some((root, _)) = materialized_root(&cluster, content_type).await else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            crate::platform::open_path(&dir.to_string_lossy());
+        let dir = root.join(content_type.folder_name());
+        let file = [file_name.clone(), format!("{file_name}.disabled")]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.exists());
+        match file {
+            Some(file) => crate::platform::reveal_file(file),
+            None => crate::platform::open_path(&dir.to_string_lossy()),
         }
     });
 }
@@ -995,9 +1057,12 @@ fn package_info(
             &[&item.author],
         )
     });
+    // Copies of one mod often differ only by version, which is why one got skipped
+    let version = item.copy_status.as_ref().and_then(|_| item.version.clone());
     let byline = author
         .into_iter()
         .chain(item.added_label())
+        .chain(version)
         .collect::<Vec<_>>()
         .join(" \u{b7} ");
 

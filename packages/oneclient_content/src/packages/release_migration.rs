@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::StreamExt;
 use tokio::sync::OnceCell;
@@ -150,6 +150,70 @@ pub async fn has_migratable_packages(cluster_id: i64, ctx: &ContentCtx) -> Conte
     Ok(!migratable_candidates(cluster_id, ctx).await?.is_empty())
 }
 
+#[tracing::instrument(level = "debug", skip(ctx))]
+pub async fn migration_check(
+    source_cluster_id: i64,
+    mc_version: &str,
+    loader: GameLoader,
+    ctx: &ContentCtx,
+) -> ContentResult<(usize, usize)> {
+    let candidates = migratable_candidates(source_cluster_id, ctx).await?;
+    let total = candidates.len();
+
+    let mut found = 0;
+    for (provider_id, candidates) in by_provider(candidates) {
+        let latest = match latest_builds(provider_id, &candidates, mc_version, loader, ctx).await {
+            Ok(latest) => latest,
+            Err(err) if err.is_transient() => return Err(err),
+            Err(err) => {
+                tracing::warn!(provider = ?provider_id, error = %err, "migration check failed for the provider");
+                continue;
+            }
+        };
+        found += candidates
+            .iter()
+            .filter(|candidate| {
+                latest.get(&candidate.hash).is_some_and(|version| {
+                    fits_target(version, candidate.content_type, mc_version, loader)
+                })
+            })
+            .count();
+    }
+    Ok((found, total))
+}
+
+fn by_provider(candidates: Vec<Candidate>) -> HashMap<ProviderId, Vec<Candidate>> {
+    let mut grouped: HashMap<ProviderId, Vec<Candidate>> = HashMap::new();
+    for candidate in candidates {
+        grouped
+            .entry(candidate.provider)
+            .or_default()
+            .push(candidate);
+    }
+    grouped
+}
+
+async fn latest_builds(
+    provider_id: ProviderId,
+    candidates: &[Candidate],
+    mc_version: &str,
+    loader: GameLoader,
+    ctx: &ContentCtx,
+) -> ContentResult<HashMap<String, VersionDetail>> {
+    let installed: Vec<InstalledPackage> = candidates
+        .iter()
+        .map(|candidate| InstalledPackage {
+            hash: candidate.hash.clone(),
+            project_id: candidate.project_id.clone(),
+            content_type: candidate.content_type,
+        })
+        .collect();
+    ctx.providers
+        .get(provider_id)?
+        .latest_for_game_version(&installed, mc_version, loader, ctx)
+        .await
+}
+
 #[tracing::instrument(level = "debug", skip(bundles, ctx))]
 pub async fn has_packages_to_migrate(
     source_cluster_id: i64,
@@ -245,7 +309,7 @@ impl DependencyCache {
         Arc::clone(
             self.entries
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .entry((provider_id, key))
                 .or_default(),
         )
@@ -418,36 +482,12 @@ async fn evaluate_candidates(
     let loader = GameLoader::from_repr(target.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
     let mut evaluation = Evaluation::default();
 
-    let mut by_provider: HashMap<ProviderId, Vec<Candidate>> = HashMap::new();
-    for candidate in candidates {
-        by_provider
-            .entry(candidate.provider)
-            .or_default()
-            .push(candidate);
-    }
-
     let mut offered: Vec<ReleaseMigrationPackage> = Vec::new();
 
-    for (provider_id, candidates) in by_provider {
-        let installed: Vec<InstalledPackage> = candidates
-            .iter()
-            .map(|candidate| InstalledPackage {
-                hash: candidate.hash.clone(),
-                project_id: candidate.project_id.clone(),
-                content_type: candidate.content_type,
-            })
-            .collect();
-
-        let found = match ctx.providers.get(provider_id) {
-            Ok(provider) => {
-                provider
-                    .latest_for_game_version(&installed, &target.mc_version, loader, ctx)
-                    .await
-            }
-            Err(err) => Err(err),
-        };
-
-        let found = match found {
+    for (provider_id, candidates) in by_provider(candidates) {
+        let found = match latest_builds(provider_id, &candidates, &target.mc_version, loader, ctx)
+            .await
+        {
             Ok(found) => found,
             Err(err) if err.is_transient() => {
                 tracing::warn!(provider = ?provider_id, error = %err, "release migration check could not reach the provider");
@@ -509,6 +549,40 @@ async fn evaluate_candidates(
         return evaluation;
     }
 
+    resolve_migration_packages(offered, target, present, cache, ctx, evaluation).await
+}
+
+/// Re-resolves the selected packages against current links. The caller holds
+/// the package mutation guard from this check through application of the plan.
+pub async fn revalidate_release_migration(
+    cluster_id: i64,
+    packages: Vec<ReleaseMigrationPackage>,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<(Vec<ReleaseMigrationPackage>, Vec<ReleaseMigrationDependency>)> {
+    let target = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let present = target_projects(cluster_id, bundles, ctx).await?;
+    let evaluation = resolve_migration_packages(
+        packages, &target, &present, &DependencyCache::new(), ctx, Evaluation::default(),
+    ).await;
+
+    if evaluation.unreachable || !evaluation.unavailable.is_empty() {
+        return Err(crate::error::ContentError::InvalidData {
+            reason: "Could not verify all selected packages' current dependencies".into(),
+        });
+    }
+
+    Ok((evaluation.packages, evaluation.dependencies))
+}
+
+async fn resolve_migration_packages(
+    offered: Vec<ReleaseMigrationPackage>,
+    target: &ClusterRow,
+    present: &HashSet<String>,
+    cache: &DependencyCache,
+    ctx: &ContentCtx,
+    mut evaluation: Evaluation,
+) -> Evaluation {
     let resolved_packages =
         futures_util::stream::iter(offered.into_iter().map(|package| async move {
             let resolved = if resolves_dependencies(package.content_type) {
@@ -671,6 +745,7 @@ pub async fn process_waitlist(
             );
             continue;
         }
+        let _mutation = crate::packages::package_mutation_guard().await;
         let target = match PackageStore::get_cluster(cluster_id, ctx).await {
             Ok(target) => target,
             Err(err) => {

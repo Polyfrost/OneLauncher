@@ -3,8 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use freya::prelude::spawn_in_window;
-use freya::query::{MutationStateData, UseMutation};
+use freya::prelude::spawn_global;
 use freya::radio::RadioStation;
 use oneclient_auth::MinecraftAccount;
 use oneclient_common::GameLoader;
@@ -40,6 +39,10 @@ static STATUS_UNSAVED: AtomicUsize = AtomicUsize::new(0);
 static ROSTER_TICKET: AtomicU64 = AtomicU64::new(0);
 static ROSTER_APPLIED: AtomicU64 = AtomicU64::new(0);
 static CONVERSATIONS_TICKET: AtomicU64 = AtomicU64::new(0);
+/// A screen or two of chats; the next page is fetched once the list is
+/// scrolled to its end
+const GROUPS_PAGE: u64 = 30;
+static MORE_CONVERSATIONS: AtomicBool = AtomicBool::new(false);
 static CONVERSATIONS_APPLIED: AtomicU64 = AtomicU64::new(0);
 static DRAFTS: LazyLock<Mutex<HashMap<(Uuid, i32), String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -251,23 +254,38 @@ fn roster_is_fresh() -> bool {
 }
 
 pub async fn load_conversations(station: Station) {
-    if !refresh_conversations(station).await {
+    refresh_conversations(station).await;
+}
+
+/// Appends the page after the last loaded conversation, if there is one.
+pub async fn load_more_conversations(station: Station) {
+    let Some(client) = client() else { return };
+    let Some(cursor) = station.peek().chat.groups_cursor.clone() else {
+        return;
+    };
+    if MORE_CONVERSATIONS.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _guard = MoreGuard;
+
+    let owner = owner_of(station);
+    let ticket = CONVERSATIONS_TICKET.load(Ordering::Acquire);
+    let page = client.groups_page(Some(&cursor), GROUPS_PAGE).await;
+    // A refresh that started meanwhile owns the list now
+    if owner_of(station) != owner || CONVERSATIONS_TICKET.load(Ordering::Acquire) != ticket {
         return;
     }
 
-    let unread: Vec<i32> = {
-        let state = station.peek();
-        state
-            .chat
-            .conversations()
-            .iter()
-            .filter(|conversation| conversation.unread && !state.chat.has_messages(conversation.id))
-            .map(|conversation| conversation.id)
-            .collect()
-    };
-
-    for group_id in unread {
-        load_messages(station, group_id).await;
+    match page {
+        Ok(page) => {
+            station
+                .clone()
+                .write_channel(AppChannel::Chat)
+                .chat
+                .append_page(page.items, page.cursor);
+            watch_members(station);
+        }
+        Err(err) => tracing::warn!("could not load more conversations: {err:#}"),
     }
 }
 
@@ -283,29 +301,33 @@ async fn refresh_conversations(station: Station) -> bool {
     }
 
     let ticket = next_ticket(&CONVERSATIONS_TICKET);
-    let groups = client.groups().await;
+    let (first, special) = tokio::join!(
+        client.groups_page(None, GROUPS_PAGE),
+        client.special_chat()
+    );
     if owner_of(station) != owner {
         return false;
     }
+    if let Ok(special) = special {
+        apply_special(station, special);
+    }
 
-    match groups {
-        Ok(groups) => {
-            if !is_newest(&CONVERSATIONS_APPLIED, ticket) {
-                return false;
-            }
-
-            station
-                .clone()
-                .write_channel(AppChannel::Chat)
-                .chat
-                .set_conversations(groups);
-            watch_members(station);
-        }
+    let page = match first {
+        Ok(page) => page,
         Err(err) => {
             report(station, &err);
             return false;
         }
+    };
+    if !is_newest(&CONVERSATIONS_APPLIED, ticket) {
+        return false;
     }
+    station
+        .clone()
+        .write_channel(AppChannel::Chat)
+        .chat
+        .refresh_first_page(page.items, page.cursor);
+    watch_members(station);
 
     true
 }
@@ -482,6 +504,7 @@ async fn add_polyplus(actions: &Actions, invite_id: i32) -> bool {
                 state.bundles.as_ref(),
                 Some(&session),
                 &content,
+                None,
             )
             .await
             {
@@ -514,9 +537,17 @@ async fn add_polyplus(actions: &Actions, invite_id: i32) -> bool {
             newest.id,
             None,
             false,
+            crate::install::IncompatibleMode::Refuse,
         )
         .await
-        .map_err(|flagged| anyhow::anyhow!("{} is flagged", flagged.name))?;
+        .map_err(|blocked| match blocked {
+            crate::install::InstallBlocked::Flagged(flagged) => {
+                anyhow::anyhow!("{} is flagged", flagged.name)
+            }
+            crate::install::InstallBlocked::Incompatible { name } => {
+                anyhow::anyhow!("{name} doesn't fit this cluster")
+            }
+        })?;
 
         anyhow::Ok(Some((newest.id, install)))
     })
@@ -775,6 +806,14 @@ pub async fn mark_read(station: Station, group_id: i32) {
         .mark_read(group_id);
 }
 
+struct MoreGuard;
+
+impl Drop for MoreGuard {
+    fn drop(&mut self) {
+        MORE_CONVERSATIONS.store(false, Ordering::Release);
+    }
+}
+
 struct ResyncGuard;
 
 impl Drop for ResyncGuard {
@@ -801,19 +840,9 @@ async fn resync_once(station: Station) {
     refresh_conversations(station).await;
     load_invite_games(station).await;
 
+    // Other conversations load their messages when opened. Read `active`
+    // first so the peek guard is dropped before load_messages writes.
     let active = station.peek().chat.active;
-    let unread: Vec<i32> = station
-        .peek()
-        .chat
-        .conversations()
-        .iter()
-        .filter(|conversation| conversation.unread && Some(conversation.id) != active)
-        .map(|conversation| conversation.id)
-        .collect();
-    for group_id in unread {
-        load_messages(station, group_id).await;
-    }
-
     if let Some(group_id) = active {
         load_messages(station, group_id).await;
         if unread_in_view(station, group_id) {
@@ -901,6 +930,20 @@ async fn deliver(station: Station, group_id: i32, key: Uuid, content: String) {
                 .fail_send(group_id, key);
         }
     }
+
+    if station.peek().chat.special_group == Some(group_id)
+        && let Ok(special) = client.special_chat().await
+        && owner_of(station) == owner
+    {
+        apply_special(station, special);
+    }
+}
+
+fn apply_special(station: Station, special: oneclient_polyplus::SpecialChatStatus) {
+    let mut guard = station.clone().write_channel(AppChannel::Chat);
+    guard.chat.special_target = special.is_special_chat_target;
+    guard.chat.special_group = special.group_id;
+    guard.chat.special_cooldown = special.cooldown_until;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -913,6 +956,7 @@ pub enum ChatJob {
     },
     OpenGroup(i32),
     OlderMessages(i32),
+    MoreConversations,
     Deliver {
         group_id: i32,
         key: Uuid,
@@ -949,6 +993,10 @@ pub enum ChatJob {
         members: Vec<Uuid>,
     },
     LeaveGroup(i32),
+    RenameGroup {
+        group_id: i32,
+        name: String,
+    },
     ResolveNames,
     SwitchOwner {
         signed_in: bool,
@@ -969,6 +1017,7 @@ impl ChatJob {
             }
             Self::OpenGroup(group_id) => load_group(station, group_id).await,
             Self::OlderMessages(group_id) => load_older_messages(station, group_id).await,
+            Self::MoreConversations => load_more_conversations(station).await,
             Self::Deliver {
                 group_id,
                 key,
@@ -1151,6 +1200,24 @@ impl ChatJob {
                 }
             }
             Self::ResolveNames => load_names(station).await,
+            Self::RenameGroup { group_id, name } => {
+                let Some(client) = client() else { return };
+                let owner = owner_of(station);
+
+                let renamed = client.rename_group(group_id, &name).await;
+                if owner_of(station) != owner {
+                    return;
+                }
+
+                match renamed {
+                    Ok(()) => station
+                        .clone()
+                        .write_channel(AppChannel::Chat)
+                        .chat
+                        .rename(group_id, name),
+                    Err(err) => report(station, &err),
+                }
+            }
             Self::LeaveGroup(group_id) => {
                 let Some(client) = client() else { return };
                 let Some(owner) = owner_of(station) else {
@@ -1214,7 +1281,7 @@ async fn enter_new_group(
     }
 }
 
-const TOAST_PREVIEW_CHARS: usize = 120;
+const TOAST_PREVIEW_CHARS: usize = 15;
 
 pub async fn notify_chat(actions: Actions, toast: ChatToast) {
     let owner = owner_of(actions.station());
@@ -1267,6 +1334,10 @@ pub async fn notify_chat(actions: Actions, toast: ChatToast) {
 }
 
 fn preview(content: &str) -> String {
+    let content = crate::chat::expand_shortcodes(content)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut chars = content.chars();
     let mut cut: String = chars.by_ref().take(TOAST_PREVIEW_CHARS).collect();
     if chars.next().is_some() {
@@ -1330,23 +1401,14 @@ impl Actions {
         self.nudge(PumpSignal::JoinInvite(invite_id));
     }
 
-    pub fn create_cluster_and_join(
-        &self,
-        mutation: UseMutation<ClusterMutation>,
-        action: ClusterAction,
-        invite_id: i32,
-    ) {
+    pub fn create_cluster_and_join(&self, action: ClusterAction, invite_id: i32) {
         let Some(claim) = claim_join(invite_id) else {
             return;
         };
         let actions = self.clone();
         let owner = owner_of(self.station());
-        spawn_in_window(async move {
-            let failed = matches!(
-                &*mutation.mutate_async(action).await.state(),
-                MutationStateData::Settled { res: Err(_), .. }
-            );
-            if !failed {
+        spawn_global(async move {
+            if ClusterMutation::run_detached(action).await.is_ok() {
                 finish_invite_join(actions, invite_id, owner, claim).await;
             }
         });
@@ -1357,7 +1419,7 @@ impl Actions {
             return;
         };
         let owner = owner_of(self.station());
-        spawn_in_window(finish_invite_join(self.clone(), invite_id, owner, claim));
+        spawn_global(finish_invite_join(self.clone(), invite_id, owner, claim));
     }
 
     pub fn clear_invite_join(&self) {
@@ -1373,6 +1435,10 @@ impl Actions {
                 loader,
             }),
         );
+    }
+
+    pub fn load_more_chats(&self) {
+        self.chat_job(ChatJob::MoreConversations);
     }
 
     pub fn resolve_chat_names(&self) {
@@ -1572,6 +1638,16 @@ impl Actions {
         self.chat_job(ChatJob::AddMembers { group_id, members });
     }
 
+    pub fn rename_group(&self, group_id: i32, name: String) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+
+        clear_error(self.station());
+        self.chat_job(ChatJob::RenameGroup { group_id, name });
+    }
+
     pub fn leave_group(&self, group_id: i32) {
         clear_error(self.station());
         self.chat_job(ChatJob::LeaveGroup(group_id));
@@ -1684,7 +1760,7 @@ impl Actions {
             return;
         }
 
-        set_invite_join(station.clone(), None);
+        set_invite_join(station, None);
         self.clear_chat_notices();
 
         if owner.is_none() {
@@ -1701,6 +1777,13 @@ impl Actions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toast_previews_are_one_short_line() {
+        assert_eq!(preview("a\n\nb"), "a b");
+        assert_eq!(preview("asdasdasdasdasd"), "asdasdasdasdasd");
+        assert_eq!(preview("asdasdasdasdasda"), "asdasdasdasdasd…");
+    }
 
     #[test]
     fn an_older_reply_loses_to_a_newer_one() {

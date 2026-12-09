@@ -123,7 +123,7 @@ pub(super) async fn run(
         }
         BisectCommand::Restart { cluster } => {
             let (cluster, _) = running(state, &cluster).await?;
-            let status = oneclient_core::restart_bisect(state, cluster.id).await?;
+            let status = oneclient_core::reset_bisect(state, cluster.id).await?;
             print(state, &cluster, &status, out);
             Ok(())
         }
@@ -133,7 +133,7 @@ pub(super) async fn run(
         } => {
             let (cluster, status) = running(state, &cluster).await?;
             let disable: Vec<String> = if disable_found {
-                if !status.confirmed {
+                if !found(&status) {
                     bail!("nothing has been confirmed as the problem yet");
                 }
                 status.culprits().iter().map(|m| m.hash.clone()).collect()
@@ -180,18 +180,18 @@ async fn answer(
     if status.suggestion.is_some() {
         oneclient_core::decline_bisect_suggestion(state, cluster.id).await?;
     }
-    let status = if status.awaiting_confirmation() {
-        oneclient_core::confirm_bisect(state, cluster.id, broken).await?
+    let answer = if broken {
+        BisectAnswer::Broken
     } else {
-        let answer = if broken {
-            BisectAnswer::Broken
-        } else {
-            BisectAnswer::Works
-        };
-        oneclient_core::answer_bisect(state, cluster.id, answer).await?
+        BisectAnswer::Works
     };
+    let status = oneclient_core::answer_bisect(state, cluster.id, answer).await?;
     print(state, &cluster, &status, out);
     Ok(())
+}
+
+fn found(status: &BisectStatus) -> bool {
+    status.finished() && !status.culprits().is_empty()
 }
 
 fn off_mod(status: &BisectStatus, query: &str) -> anyhow::Result<String> {
@@ -272,7 +272,7 @@ fn print(state: &LauncherState, cluster: &Cluster, status: &BisectStatus, out: &
             cli("keep-on --cleared"),
             cli("skip")
         )
-    } else if status.confirmed {
+    } else if found(status) {
         format!(
             "Run {} to turn the found mods off and the rest back on",
             cli("stop --disable-found")

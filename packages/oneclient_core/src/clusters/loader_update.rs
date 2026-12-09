@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use oneclient_cluster::ClusterKind;
 use oneclient_common::domain::{GameLoader, PackageUpdateMode};
 use oneclient_content::modpacks::is_newer_version;
 use oneclient_db::dao::cluster_flag::{self as flag_dao, ClusterFlag};
@@ -14,15 +15,16 @@ pub async fn loader_update_policy(
     state: &Arc<LauncherState>,
     cluster: &Cluster,
 ) -> LauncherResult<PackageUpdateMode> {
-    if cluster.uses_bundles() {
-        return Ok(PackageUpdateMode::Automatic);
-    }
-
     let mode = flag_dao::get(&state.services.db, cluster.id, ClusterFlag::LoaderUpdate).await?;
+    let fallback = if cluster.kind == ClusterKind::OneClient {
+        PackageUpdateMode::Automatic
+    } else {
+        PackageUpdateMode::default()
+    };
     Ok(mode
         .as_deref()
         .and_then(PackageUpdateMode::parse)
-        .unwrap_or_default())
+        .unwrap_or(fallback))
 }
 
 pub async fn set_loader_update_policy(
@@ -64,8 +66,40 @@ pub async fn available_loader_update(
 
     Ok(newest.filter(|newest| match &cluster.mc_loader_version {
         Some(pinned) => is_newer_version(newest, pinned),
-        None => cluster.uses_bundles(),
+        None => cluster.kind == ClusterKind::OneClient,
     }))
+}
+
+pub async fn set_loader_version(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    version: String,
+) -> LauncherResult<Cluster> {
+    let cluster = state.clusters.get(cluster_id).await?;
+    let skipped = loader_update_policy(state, &cluster).await? == PackageUpdateMode::Automatic;
+    if skipped {
+        set_loader_update_policy(state, cluster_id, PackageUpdateMode::Skip).await?;
+    }
+    let cluster = match state
+        .clusters
+        .update(cluster_id, ClusterUpdate::default().loader_version(version))
+        .await
+    {
+        Ok(cluster) => cluster,
+        Err(err) => {
+            if skipped {
+                set_loader_update_policy(state, cluster_id, PackageUpdateMode::Automatic).await?;
+            }
+            return Err(err.into());
+        }
+    };
+    if skipped
+        && matches!(available_loader_update(state, &cluster).await, Ok(None))
+        && state.clusters.get(cluster_id).await?.mc_loader_version == cluster.mc_loader_version
+    {
+        set_loader_update_policy(state, cluster_id, PackageUpdateMode::Automatic).await?;
+    }
+    Ok(cluster)
 }
 
 pub async fn apply_loader_update(
@@ -92,6 +126,9 @@ pub async fn auto_update_loader(
     let Some(version) = available_loader_update(state, cluster).await? else {
         return Ok(None);
     };
+    if loader_update_policy(state, cluster).await? != PackageUpdateMode::Automatic {
+        return Ok(None);
+    }
     apply_loader_update(state, cluster.id, version)
         .await
         .map(Some)

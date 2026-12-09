@@ -19,7 +19,7 @@ use crate::ui::{ImageFallbackExt, border_all_color};
 
 use super::package_manager::{CARD_SPACING, GRID_MAX_COLS, notice_bar};
 
-const CONTROL_H: f32 = 34.;
+pub(super) const CONTROL_H: f32 = 34.;
 const SEARCH_W: f32 = 180.;
 const IMAGE_EDGE: u32 = 128;
 const FIRST_DATAPACK_MAJOR: u32 = 13;
@@ -96,6 +96,8 @@ pub(super) fn toolbar_panel(leading: Option<Element>, controls: Vec<Element>) ->
 
 pub(super) fn search_input(search: State<String>) -> Element {
     TextInput::new(search)
+        .search()
+        .clearable()
         .placeholder(t("oneclient.cluster.package_manager.search"))
         .width(Size::px(SEARCH_W))
         .leading(

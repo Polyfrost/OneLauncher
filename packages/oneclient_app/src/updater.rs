@@ -151,7 +151,14 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
         let total = downloaded.get().max(1);
         events.progress(progress_id, &label, total, total);
 
-        update.install(bytes)?;
+        if let Err(err) = install(&update, bytes) {
+            events.fail_progress(
+                progress_id,
+                t("oneclient.updater.failed.title"),
+                tf("oneclient.updater.manual.body", &[&version, &RELEASES_URL]),
+            );
+            return Err(err);
+        }
 
         // Converts the same download card into its finished state rather than adding a second
         events.finish_progress(
@@ -165,4 +172,145 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
 
     tracing::info!("update installed; restart to apply");
     Ok(())
+}
+
+#[cfg(windows)]
+fn install(update: &Update, bytes: Vec<u8>) -> anyhow::Result<()> {
+    use cargo_packager_updater::UpdateFormat;
+
+    if !matches!(update.format, UpdateFormat::Nsis) {
+        return Ok(update.install(bytes)?);
+    }
+
+    let temp = std::env::temp_dir();
+    remove_leftover_installers(&temp);
+
+    let installer = temp.join(format!("{INSTALLER_PREFIX}{}.exe", Uuid::new_v4()));
+    let started = std::fs::write(&installer, &bytes)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| shell_execute(&installer, &command_line(&installer_args(update))));
+    if let Err(err) = started {
+        let _ = std::fs::remove_file(&installer);
+        return Err(err.context("installer failed to start"));
+    }
+
+    oneclient_cli::ipc::send(oneclient_cli::ipc::IpcCommand::Quit);
+    Ok(())
+}
+
+#[cfg(windows)]
+const INSTALLER_PREFIX: &str = "oneclient-update-";
+
+#[cfg(windows)]
+fn remove_leftover_installers(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(INSTALLER_PREFIX) && name.ends_with(".exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn installer_args(update: &Update) -> Vec<String> {
+    let win_config = update.config.windows.clone().unwrap_or_default();
+    win_config
+        .install_mode
+        .unwrap_or_default()
+        .nsis_args()
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .chain(win_config.installer_args.unwrap_or_default())
+        .collect()
+}
+
+#[cfg(windows)]
+fn command_line(args: &[String]) -> String {
+    let quote = |arg: &String| {
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            return arg.clone();
+        }
+        let mut quoted = String::from('"');
+        let mut slashes = 0;
+        for c in arg.chars() {
+            if c == '\\' {
+                slashes += 1;
+                continue;
+            }
+            let escapes = if c == '"' { slashes * 2 + 1 } else { slashes };
+            quoted.extend(std::iter::repeat_n('\\', escapes));
+            quoted.push(c);
+            slashes = 0;
+        }
+        quoted.extend(std::iter::repeat_n('\\', slashes * 2));
+        quoted.push('"');
+        quoted
+    };
+    args.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(windows)]
+fn shell_execute(file: &std::path::Path, parameters: &str) -> anyhow::Result<()> {
+    use windows::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    let file = HSTRING::from(file);
+    let parameters = HSTRING::from(parameters);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn install(update: &Update, bytes: Vec<u8>) -> anyhow::Result<()> {
+    Ok(update.install(bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_arguments_survive_windows_command_line_parsing() {
+        let args: Vec<String> = ["/P", "", "a b", r#"say "hi""#, r"C:\my dir\", r#"x\"y"#]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            command_line(&args),
+            r#"/P "" "a b" "say \"hi\"" "C:\my dir\\" "x\\\"y""#
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn leftover_installers_are_removed_and_other_files_kept() {
+        let dir = std::env::temp_dir().join(format!("oneclient-updater-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let leftover = dir.join(format!("{INSTALLER_PREFIX}old.exe"));
+        let unrelated = dir.join("other.exe");
+        std::fs::write(&leftover, b"").unwrap();
+        std::fs::write(&unrelated, b"").unwrap();
+
+        remove_leftover_installers(&dir);
+
+        assert!(!leftover.exists());
+        assert!(unrelated.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

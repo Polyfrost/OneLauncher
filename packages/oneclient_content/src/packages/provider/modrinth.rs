@@ -101,7 +101,7 @@ impl PackageProvider for ModrinthProvider {
                 }
             }
             if let Some(side) = filters.side {
-                groups.push(side.modrinth_facets());
+                groups.extend(side.modrinth_facets());
             }
             if !groups.is_empty() {
                 params.append_pair(
@@ -863,6 +863,7 @@ impl From<ModrinthVersion> for VersionSummary {
             downloads: v.downloads,
             file_size,
             dependencies: v.dependencies.into_iter().map(Into::into).collect(),
+            blocked: false,
         }
     }
 }

@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -131,7 +131,7 @@ static INBOX: Mutex<Option<UnboundedReceiver<Incoming>>> = Mutex::new(None);
 fn queue() -> &'static UnboundedSender<Incoming> {
     QUEUE.get_or_init(|| {
         let (commands, incoming) = unbounded_channel();
-        *INBOX.lock().unwrap() = Some(incoming);
+        *INBOX.lock().unwrap_or_else(PoisonError::into_inner) = Some(incoming);
         commands
     })
 }
@@ -153,7 +153,7 @@ pub fn listen(listener: Listener, windowed: bool) {
 #[must_use]
 pub fn take_inbox() -> Option<UnboundedReceiver<Incoming>> {
     queue();
-    INBOX.lock().unwrap().take()
+    INBOX.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 enum BindError {

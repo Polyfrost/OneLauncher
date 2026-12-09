@@ -9,10 +9,9 @@ use oneclient_app::state::{AppState, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,
     EssentialConfirmOverlay, EssentialGuardState, EventPump, LinkConfirmState, StartMaximizedState,
-    constants, events, microsoft_java, platform, router, theme, translations,
-    use_provide_actions, use_provide_disable_confirm, use_provide_essential_guard,
-    use_provide_link_confirm, use_provide_start_maximized, use_provide_station,
-    use_settings_snapshot,
+    constants, events, microsoft_java, platform, router, theme, translations, use_provide_actions,
+    use_provide_disable_confirm, use_provide_essential_guard, use_provide_link_confirm,
+    use_provide_start_maximized, use_provide_station, use_settings_snapshot,
 };
 use oneclient_cli::Reply;
 use oneclient_cli::ipc::{self, Claim, Request};
@@ -42,12 +41,24 @@ impl App for OneClientApp {
         let boot_launch = self.boot_launch.take();
         let boot_share = self.boot_share.take();
 
+        use_hook(|| {
+            platform::register_main_window(Platform::window_id());
+            #[cfg(target_os = "macos")]
+            platform::macos::handle_dock_reopen();
+        });
+
         let actions = use_hook(move || {
+            // Reopening after a close to the background, everything below is already running
+            if let Some(actions) = GlobalContexts::get().try_get_context::<Actions>() {
+                return actions;
+            }
+
             let (signals_tx, signals_rx) = tokio::sync::mpsc::unbounded_channel();
             let (events_bus, events_rx) = oneclient_events::EventBus::channel();
             let actions = Actions::new(station, signals_tx, events_bus.clone());
 
-            spawn_in_window(
+            // Global so game tracking and the tray outlive the window when it closes to the background
+            spawn_global(
                 EventPump {
                     events: events_rx,
                     signals: signals_rx,
@@ -60,7 +71,7 @@ impl App for OneClientApp {
             if !needs_location {
                 let startup = actions.clone();
                 let rescue_bus = events_bus.clone();
-                spawn_in_window(async move {
+                spawn_global(async move {
                     match events::start_launcher(station, events_bus).await {
                         // Must follow startup `sync_bundles` needs the launcher handle and firing
                         // it early leaves `syncing_bundles` stuck disabling every launch button
@@ -105,6 +116,32 @@ impl App for OneClientApp {
         theme::colors::bind_revision(palette_revision);
         let appearance = use_settings_snapshot().settings;
         let platform = Platform::get().current_window();
+        #[cfg(target_os = "linux")]
+        use_hook(move || {
+            let mut preferred = platform.preferred_theme;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            // a plain thread so it never holds up runtime shutdown while waiting for signals
+            std::thread::spawn(move || {
+                let result = oneclient_app::platform::watch_portal_color_scheme(|dark| {
+                    let _ = tx.send(dark);
+                });
+                if let Err(err) = result {
+                    tracing::debug!(%err, "settings portal unavailable, not following the desktop color scheme");
+                }
+            });
+            spawn(async move {
+                while let Some(dark) = rx.recv().await {
+                    let want = if dark {
+                        PreferredTheme::Dark
+                    } else {
+                        PreferredTheme::Light
+                    };
+                    if *preferred.peek() != want {
+                        preferred.set(want);
+                    }
+                }
+            });
+        });
         let system_dark = *platform.preferred_theme.read() == PreferredTheme::Dark;
         let scale_factor = *platform.scale_factor.read() as f32;
         let theme_id = theme::system_aware(&appearance.theme, system_dark);
@@ -252,13 +289,62 @@ fn main() {
     let start_maximized = settings.start_maximized;
     let show_tray_icon = settings.show_tray_icon;
 
-    let window_config = WindowConfig::new_app(OneClientApp {
-        needs_location,
+    platform::set_main_window_config(move || {
+        main_window_config(
+            OneClientApp {
+                needs_location: false,
+                start_maximized,
+                boot_launch: Cell::new(None),
+                boot_share: Cell::new(None),
+            },
+            start_maximized,
+        )
+    });
+
+    let window_config = main_window_config(
+        OneClientApp {
+            needs_location,
+            start_maximized,
+            boot_launch: Cell::new(cli.launch_folder()),
+            boot_share: Cell::new(cli.share_code()),
+        },
         start_maximized,
-        boot_launch: Cell::new(cli.launch_folder()),
-        boot_share: Cell::new(cli.share_code()),
-    })
+    );
+
+    let mut launch_config = LaunchConfig::new()
+        .with_window(window_config)
+        // Closing to the background leaves no windows, every real exit goes through `platform::quit`
+        .with_exit_on_close(false)
+        .with_gpu_resource_cache_limit(
+            std::env::var("ONECLIENT_GPU_CACHE_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(128 * 1024 * 1024),
+        )
+        .with_plugin(freya::borderless::BorderlessPlugin::new())
+        .with_plugin(freya::metrics::MetricsPlugin::default())
+        .with_default_font(theme::DEFAULT_FONT);
+
+    #[cfg(target_os = "windows")]
+    {
+        launch_config = launch_config.with_plugin(platform::frame::FramePlugin(settings.window_frame_fix));
+    }
+
+    if show_tray_icon {
+        launch_config = launch_config.with_tray(platform::tray::build, platform::tray::handle);
+    }
+
+    for (font, bytes) in theme::load_fonts() {
+        launch_config = launch_config.with_font(font, bytes);
+    }
+
+    launch(launch_config);
+}
+
+fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig {
+    let window_config = WindowConfig::new_app(app)
     .with_title(constants::WINDOW_TITLE)
+    .with_renderer(platform::renderer())
     .with_app_id(constants::WINDOW_APP_ID)
     .with_icon(LaunchConfig::window_icon(include_bytes!(
         "../icons/128x128.png"
@@ -299,30 +385,5 @@ fn main() {
         .with_decorations(false)
         .with_window_attributes(move |attrs, _| attrs.with_maximized(start_maximized));
 
-    let mut launch_config = LaunchConfig::new()
-        .with_window(window_config)
-        .with_gpu_resource_cache_limit(
-            std::env::var("ONECLIENT_GPU_CACHE_BYTES")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(128 * 1024 * 1024),
-        )
-        .with_plugin(freya::borderless::BorderlessPlugin::new())
-        .with_plugin(freya::metrics::MetricsPlugin::default())
-        .with_default_font(theme::DEFAULT_FONT);
-
-    #[cfg(target_os = "windows")]
-    {
-        launch_config = launch_config.with_plugin(platform::frame::FramePlugin);
-    }
-
-    if show_tray_icon {
-        launch_config = launch_config.with_tray(platform::tray::build, platform::tray::handle);
-    }
-
-    for (font, bytes) in theme::load_fonts() {
-        launch_config = launch_config.with_font(font, bytes);
-    }
-
-    launch(launch_config);
+    window_config
 }

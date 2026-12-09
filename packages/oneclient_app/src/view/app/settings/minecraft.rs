@@ -5,11 +5,13 @@ use oneclient_core::settings::{
 };
 
 use super::settings_page;
+use crate::Route;
 use crate::components::{
     Dropdown, Icon, IconType, TextInput, memory_field, toggle, validate_number,
 };
 use crate::hooks::{use_dispatch, use_settings_snapshot};
 use crate::i18n::t;
+use crate::layout::SearchItem;
 use crate::theme::colors;
 use crate::view::app::settings::{resettable, resettable_all, section_header, settings_row};
 
@@ -53,6 +55,10 @@ impl Component for SettingsMinecraft {
             let v = profile.game_args.clone().unwrap_or_default();
             move || v
         });
+        let launch_env = use_state({
+            let v = profile.launch_env.clone().unwrap_or_default();
+            move || v
+        });
         let pre_launch_command = use_state({
             let v = profile.hook_pre.clone().unwrap_or_default();
             move || v
@@ -75,6 +81,22 @@ impl Component for SettingsMinecraft {
             move || v
         });
         let gpus = use_state(oneclient_core::game::gpu::detect);
+        #[cfg(target_os = "linux")]
+        let gamemode = use_state({
+            let v = profile
+                .os_extra
+                .as_ref()
+                .is_none_or(|extra| extra.enable_gamemode != Some(false));
+            move || v
+        });
+        #[cfg(target_os = "linux")]
+        let mangohud = use_state({
+            let v = profile
+                .os_extra
+                .as_ref()
+                .is_some_and(|extra| extra.enable_mangohud == Some(true));
+            move || v
+        });
 
         let mut first = use_state(|| true);
         use_side_effect(move || {
@@ -85,18 +107,28 @@ impl Component for SettingsMinecraft {
                 &memory.read(),
                 &jvm_args.read(),
                 &game_args.read(),
+                &launch_env.read(),
                 &pre_launch_command.read(),
                 &wrapper_command.read(),
                 &post_exit_command.read(),
                 *update_mode.read(),
             );
             let selected_gpu = gpu.read().clone();
+            #[cfg(target_os = "linux")]
+            let (use_gamemode, use_mangohud) = (*gamemode.read(), *mangohud.read());
             if *first.peek() {
                 first.set(false);
                 return;
             }
 
-            let update = with_gpu(update, selected_gpu);
+            let update = with_os_extra(update, |extra| {
+                extra.gpu = selected_gpu;
+                #[cfg(target_os = "linux")]
+                {
+                    extra.enable_gamemode = Some(use_gamemode);
+                    extra.enable_mangohud = Some(use_mangohud);
+                }
+            });
 
             dispatch.update_global_profile(update);
         });
@@ -179,6 +211,19 @@ impl Component for SettingsMinecraft {
                     defaults.game_args.clone().unwrap_or_default(),
                 ),
             ))
+            .child(settings_row(
+                IconType::CodeSnippet02,
+                t("oneclient.settings.minecraft.launch_env.title"),
+                t("oneclient.settings.minecraft.launch_env.description"),
+                resettable(
+                    TextInput::new(launch_env)
+                        .placeholder("MESA_GL_VERSION_OVERRIDE=4.6")
+                        .expandable(true)
+                        .width(Size::px(220.)),
+                    launch_env,
+                    defaults.launch_env.clone().unwrap_or_default(),
+                ),
+            ))
             .child(section_header(t(
                 "oneclient.settings.minecraft.section.content",
             )))
@@ -235,6 +280,21 @@ impl Component for SettingsMinecraft {
                 ),
             ));
 
+        #[cfg(target_os = "linux")]
+        let page = page
+            .child(settings_row(
+                IconType::LineChartUp01,
+                t("oneclient.settings.minecraft.gamemode.title"),
+                t("oneclient.settings.minecraft.gamemode.description"),
+                resettable(toggle(gamemode), gamemode, true),
+            ))
+            .child(settings_row(
+                IconType::BarChartSquare02,
+                t("oneclient.settings.minecraft.mangohud.title"),
+                t("oneclient.settings.minecraft.mangohud.description"),
+                resettable(toggle(mangohud), mangohud, false),
+            ));
+
         let page = if gpus.read().is_empty() {
             page
         } else {
@@ -253,13 +313,17 @@ impl Component for SettingsMinecraft {
     }
 }
 
-fn with_gpu(mut update: ProfileUpdate, gpu: Option<String>) -> ProfileUpdate {
-    let base = crate::launcher::state()
+fn with_os_extra(
+    mut update: ProfileUpdate,
+    edit: impl FnOnce(&mut SettingsOsExtra),
+) -> ProfileUpdate {
+    let mut extra = crate::launcher::state()
         .ok()
         .and_then(|state| state.settings.read().global_game_settings.os_extra.clone())
         .unwrap_or_default();
 
-    update.os_extra = Patch::Set(SettingsOsExtra { gpu, ..base });
+    edit(&mut extra);
+    update.os_extra = Patch::Set(extra);
     update
 }
 
@@ -300,6 +364,7 @@ fn build_update(
     memory: &str,
     jvm_args: &str,
     game_args: &str,
+    launch_env: &str,
     pre: &str,
     wrapper: &str,
     post: &str,
@@ -324,6 +389,7 @@ fn build_update(
         mem_max,
         launch_args: command_patch(jvm_args),
         game_args: command_patch(game_args),
+        launch_env: command_patch(launch_env),
         hook_pre: command_patch(pre),
         hook_wrapper: command_patch(wrapper),
         hook_post: command_patch(post),
@@ -382,4 +448,138 @@ fn resolution_field(width: State<String>, height: State<String>) -> impl IntoEle
                 .text_align(TextAlign::Center),
         )
         .into_element()
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.force_fullscreen",
+        icon: IconType::Maximize01,
+        title: "oneclient.settings.minecraft.force_fullscreen.title",
+        description: "oneclient.settings.minecraft.force_fullscreen.description",
+        keywords: &["fullscreen", "window"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.resolution",
+        icon: IconType::LayoutTop,
+        title: "oneclient.settings.minecraft.resolution.title",
+        description: "oneclient.settings.minecraft.resolution.description",
+        keywords: &["width", "height", "window size", "resolution"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.memory",
+        icon: IconType::Database01,
+        title: "oneclient.settings.minecraft.memory.title",
+        description: "oneclient.layout.search.minecraft.memory.description",
+        keywords: &["ram", "memory", "heap", "xmx"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.pre_launch",
+        icon: IconType::FilePlus02,
+        title: "oneclient.settings.minecraft.pre_launch.title",
+        description: "oneclient.settings.minecraft.pre_launch.description",
+        keywords: &["hook", "command", "pre launch", "prelaunch"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.wrapper",
+        icon: IconType::ParagraphWrap,
+        title: "oneclient.settings.minecraft.wrapper.title",
+        description: "oneclient.settings.minecraft.wrapper.description",
+        keywords: &["hook", "command", "wrapper", "gamescope"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.post_exit",
+        icon: IconType::FileX02,
+        title: "oneclient.settings.minecraft.post_exit.title",
+        description: "oneclient.settings.minecraft.post_exit.description",
+        keywords: &["hook", "command", "post exit", "postexit"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.jvm_args",
+        icon: IconType::Terminal,
+        title: "oneclient.settings.minecraft.jvm_args.title",
+        description: "oneclient.settings.minecraft.jvm_args.description",
+        keywords: &["jvm", "java", "arguments", "args", "flags", "gc"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.game_args",
+        icon: IconType::Play,
+        title: "oneclient.settings.minecraft.game_args.title",
+        description: "oneclient.settings.minecraft.game_args.description",
+        keywords: &["game", "arguments", "args", "launch options"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+#[cfg(target_os = "linux")]
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.gamemode",
+        icon: IconType::LineChartUp01,
+        title: "oneclient.settings.minecraft.gamemode.title",
+        description: "oneclient.settings.minecraft.gamemode.description",
+        keywords: &["gamemode", "feral", "performance", "linux"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+#[cfg(target_os = "linux")]
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.mangohud",
+        icon: IconType::BarChartSquare02,
+        title: "oneclient.settings.minecraft.mangohud.title",
+        description: "oneclient.settings.minecraft.mangohud.description",
+        keywords: &["mangohud", "fps", "overlay", "hud", "linux"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.launch_env",
+        icon: IconType::CodeSnippet02,
+        title: "oneclient.settings.minecraft.launch_env.title",
+        description: "oneclient.settings.minecraft.launch_env.description",
+        keywords: &["environment", "env", "variables", "env vars"],
+        route: Route::SettingsMinecraft {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "minecraft.browser_updates",
+        icon: IconType::RefreshCw01,
+        title: "oneclient.settings.minecraft.browser_updates.title",
+        description: "oneclient.settings.minecraft.browser_updates.description",
+        keywords: &["update", "mods", "auto update", "content"],
+        route: Route::SettingsMinecraft {},
+    }
 }

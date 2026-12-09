@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, FixedOffset, Utc};
+use regex::{Captures, Regex};
 use uuid::Uuid;
 
 use oneclient_common::GameLoader;
@@ -20,6 +21,17 @@ pub fn thread_in_view(visible: bool, tab: SocialTab, active: Option<i32>, group_
 #[must_use]
 pub fn chat_visible(chat_window_focused: bool, social_open: bool, main_focused: bool) -> bool {
     chat_window_focused || (social_open && main_focused)
+}
+
+#[must_use]
+pub fn expand_shortcodes(text: &str) -> String {
+    static SHORTCODE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r":([a-z0-9_+-]+):").expect("valid shortcode regex"));
+    SHORTCODE
+        .replace_all(text, |c: &Captures| {
+            emojis::get_by_shortcode(&c[1]).map_or_else(|| c[0].to_string(), |e| e.to_string())
+        })
+        .into_owned()
 }
 
 #[must_use]
@@ -78,6 +90,7 @@ pub struct ChatConversation {
     pub preview_sender: Option<Uuid>,
     pub last_activity: Option<DateTime<FixedOffset>>,
     pub special: bool,
+    pub awaiting_reply: bool,
 }
 
 impl From<GroupSummary> for ChatConversation {
@@ -97,6 +110,7 @@ impl From<GroupSummary> for ChatConversation {
             preview_sender,
             last_activity,
             special: value.special,
+            awaiting_reply: value.awaiting_reply,
         }
     }
 }
@@ -264,6 +278,8 @@ pub struct ChatInbox {
     pub connected: bool,
     pub error: Option<String>,
     pub names: Arc<HashMap<Uuid, String>>,
+    pub special_target: bool,
+    pub more: bool,
 }
 
 impl ChatInbox {
@@ -301,6 +317,11 @@ pub struct ChatState {
     pub owner: Option<Uuid>,
     pub self_status: PlayerStatus,
     pub friend_request: FriendRequestStatus,
+    pub special_target: bool,
+    pub special_group: Option<i32>,
+    pub special_cooldown: Option<DateTime<FixedOffset>>,
+    /// Where the next page of conversations starts; `None` once all are loaded
+    pub groups_cursor: Option<String>,
     conversations: Vec<ChatConversation>,
     messages: HashMap<i32, Arc<Vec<ChatMessage>>>,
     pending: HashMap<i32, Vec<PendingMessage>>,
@@ -368,6 +389,8 @@ impl ChatState {
             connected: self.connected,
             error: self.error.clone(),
             names: Arc::clone(&self.names),
+            special_target: self.special_target,
+            more: self.groups_cursor.is_some(),
         }
     }
 
@@ -503,6 +526,40 @@ impl ChatState {
             .get(&group_id)
             .and_then(|messages| messages.last())
             .map(|message| message.id)
+    }
+
+    /// Applies a fresh first page. When nothing past it was loaded the page is
+    /// the whole known list, so anything missing from it is gone; otherwise
+    /// it is merged so the pages scrolled into stay put.
+    pub fn refresh_first_page(&mut self, summaries: Vec<GroupSummary>, cursor: Option<String>) {
+        if cursor.is_none() || self.conversations.len() <= summaries.len() {
+            self.groups_cursor = cursor;
+            self.set_conversations(summaries);
+        } else {
+            self.merge_conversations(summaries);
+        }
+    }
+
+    pub fn append_page(&mut self, summaries: Vec<GroupSummary>, cursor: Option<String>) {
+        self.groups_cursor = cursor;
+        self.merge_conversations(summaries);
+    }
+
+    fn merge_conversations(&mut self, summaries: Vec<GroupSummary>) {
+        for summary in summaries {
+            let conversation = ChatConversation::from(summary);
+            match self
+                .conversations
+                .iter_mut()
+                .find(|existing| existing.id == conversation.id)
+            {
+                Some(existing) => *existing = conversation,
+                None => self.conversations.push(conversation),
+            }
+        }
+        self.sort();
+        self.status = AsyncStatus::Ready;
+        self.error = None;
     }
 
     pub fn set_conversations(&mut self, summaries: Vec<GroupSummary>) {
@@ -747,6 +804,16 @@ impl ChatState {
         self.presence.insert(player, online);
     }
 
+    pub fn rename(&mut self, group_id: i32, name: String) {
+        if let Some(conversation) = self
+            .conversations
+            .iter_mut()
+            .find(|conversation| conversation.id == group_id)
+        {
+            conversation.name = Some(name);
+        }
+    }
+
     pub fn forget_conversation(&mut self, group_id: i32) {
         self.conversations
             .retain(|conversation| conversation.id != group_id);
@@ -851,6 +918,11 @@ impl ChatState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcodes_become_emoji_and_unknown_ones_stay() {
+        assert_eq!(expand_shortcodes("hi :fire: 12:30:45 :nope:"), "hi 🔥 12:30:45 :nope:");
+    }
 
     #[test]
     fn the_panel_only_counts_as_visible_while_the_launcher_has_focus() {
@@ -984,6 +1056,7 @@ mod tests {
             last_message: None,
             unread,
             special: false,
+            awaiting_reply: false,
         }
     }
 
@@ -1007,6 +1080,30 @@ mod tests {
             edited: false,
             invite: None,
         }
+    }
+
+    #[test]
+    fn conversations_page_in_and_a_refresh_keeps_scrolled_pages() {
+        let more = || Some("next".to_string());
+        let mut chat = ChatState::default();
+
+        chat.refresh_first_page(vec![summary(1, false), summary(2, false)], more());
+        assert!(!chat.inbox().loading);
+        assert!(chat.inbox().more);
+
+        chat.append_page(vec![summary(3, false)], None);
+        assert_eq!(chat.conversations().len(), 3);
+        assert!(!chat.inbox().more);
+
+        // A refresh past the first page merges rather than dropping page two
+        chat.refresh_first_page(vec![summary(1, true), summary(2, false)], more());
+        assert_eq!(chat.conversations().len(), 3);
+        assert!(chat.conversation(1).is_some_and(|c| c.unread));
+        assert!(!chat.inbox().more);
+
+        // A list that fits one page is authoritative, so a left chat is gone
+        chat.refresh_first_page(vec![summary(1, true)], None);
+        assert!(chat.conversation(3).is_none());
     }
 
     #[test]

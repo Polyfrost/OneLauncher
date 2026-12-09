@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::PoisonError;
 
 use super::*;
 
@@ -13,8 +14,9 @@ use crate::components::{
     Segment, SegmentedControl, TextInput, bundled_delete_action, package_context_menu,
     parse_folder_pack_id, run_guarded, use_shared_delete,
 };
-use crate::hooks::{ClusterAction, Selection, use_cluster_mutation, use_dispatch};
+use crate::hooks::{ClusterAction, PackageCheck, Selection, use_cluster_mutation, use_dispatch};
 use crate::i18n::{t, tf};
+use crate::launcher::off_ui;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, rounded_px, text_size};
 use crate::ui::border_all_color;
@@ -174,8 +176,10 @@ pub(super) struct Bulk {
     pub(super) order: Vec<String>,
     pub(super) count: usize,
     pub(super) deletable: usize,
+    pub(super) checkable: usize,
     pub(super) set_enabled: EventHandler<bool>,
     pub(super) delete: EventHandler<()>,
+    pub(super) check_updates: EventHandler<()>,
 }
 
 impl Bulk {
@@ -272,6 +276,7 @@ impl Bulk {
         let enable = self.set_enabled.clone();
         let disable = self.set_enabled.clone();
         let delete = self.delete.clone();
+        let check_updates = self.check_updates.clone();
         let (toggle_icon, toggle_label) = self.toggle_all_label();
 
         let (icon, text) = if selection.is_selected(&key) {
@@ -304,8 +309,18 @@ impl Bulk {
                     IconType::Minus,
                     t("oneclient.cluster.package_manager.select.disable_selected"),
                     move |()| disable.call(false),
-                )
-                .separator();
+                );
+            if self.checkable > 0 {
+                menu = menu.action(
+                    IconType::RefreshCw01,
+                    tf(
+                        "oneclient.cluster.package_manager.select.check_updates_selected",
+                        &[&self.checkable],
+                    ),
+                    move |()| check_updates.call(()),
+                );
+            }
+            menu = menu.separator();
         }
         menu = menu.action(toggle_icon, toggle_label, move |()| {
             selection.toggle_all(&order)
@@ -420,6 +435,8 @@ pub(super) fn toolbar_bar(
 
     let mut controls: Vec<Element> = vec![
         TextInput::new(search)
+            .search()
+            .clearable()
             .placeholder(t("oneclient.cluster.package_manager.search"))
             .width(Size::px(180.))
             .leading(
@@ -449,6 +466,14 @@ pub(super) fn toolbar_bar(
             noun_plural,
             move || package_list_text(&export, content_type, header.as_deref()),
         ));
+    }
+    if local_tab && imports_from_minecraft(content_type) {
+        controls.push(
+            minecraft_import_button(cluster_id, content_type, noun_plural, dispatch.clone())
+                .height(Size::px(34.))
+                .font_size(text_size(12.))
+                .into_element(),
+        );
     }
     controls.push(
         Button::new()
@@ -791,6 +816,72 @@ fn add_from_file_button(
         .text(t("oneclient.cluster.package_manager.add_from_file"))
 }
 
+fn imports_from_minecraft(content_type: ContentType) -> bool {
+    matches!(
+        content_type,
+        ContentType::ResourcePack | ContentType::Shader
+    )
+}
+
+fn import_from_minecraft(
+    cluster_id: i64,
+    content_type: ContentType,
+    noun_plural: &'static str,
+    dispatch: Actions,
+) {
+    spawn(async move {
+        let listed = off_ui(oneclient_core::vanilla_pack_files(content_type)).await;
+        match listed {
+            Ok(Some((_, files))) if !files.is_empty() => dispatch.import_local_files(
+                cluster_id,
+                files.into_iter().map(|path| (path, content_type)).collect(),
+            ),
+            Ok(Some((folder, _))) => {
+                let folder = folder.display().to_string();
+                dispatch
+                    .notify(t(
+                        "oneclient.cluster.package_manager.import_minecraft.empty.title",
+                    ))
+                    .body(tf(
+                        "oneclient.cluster.package_manager.import_minecraft.empty.body",
+                        &[&noun_plural, &folder],
+                    ))
+                    .send();
+            }
+            Ok(None) => dispatch
+                .notify(t(
+                    "oneclient.cluster.package_manager.import_minecraft.empty.title",
+                ))
+                .body(t(
+                    "oneclient.cluster.package_manager.import_minecraft.missing.body",
+                ))
+                .send(),
+            Err(err) => dispatch
+                .notify(t(
+                    "oneclient.cluster.package_manager.import_minecraft.failed.title",
+                ))
+                .body(err.to_string())
+                .error()
+                .send(),
+        }
+    });
+}
+
+fn minecraft_import_button(
+    cluster_id: i64,
+    content_type: ContentType,
+    noun_plural: &'static str,
+    dispatch: Actions,
+) -> Button {
+    Button::new()
+        .secondary()
+        .on_press(move |_| {
+            import_from_minecraft(cluster_id, content_type, noun_plural, dispatch.clone());
+        })
+        .child(Icon::new(IconType::FolderDownload).size(14.))
+        .text(t("oneclient.cluster.package_manager.import_minecraft"))
+}
+
 fn open_browser(cluster_id: i64, package_type: &'static str) {
     let _ = RouterContext::get().push(Route::Browser {
         cluster_id,
@@ -956,11 +1047,58 @@ impl Component for ContentBox {
         let warnings_query = use_disable_warnings();
         let mut menu = use_state(|| None::<(f32, f32, PackageEntry)>);
         let mut copies_of = use_state(|| None::<String>);
+        // Copy groups an import asked to show, waiting for the open one to close
+        let mut queued_copies = use_state(Vec::<String>::new);
+        // Every group, hidden Advanced ones included, so only the import decides what opens
+        let copy_groups: Vec<(String, Vec<String>)> = self
+            .items
+            .iter()
+            .chain(self.advanced.iter())
+            .filter(|item| !item.copies.is_empty())
+            .map(|item| {
+                let hashes = item
+                    .hash
+                    .iter()
+                    .chain(item.copies.iter().filter_map(|copy| copy.hash.as_ref()))
+                    .cloned()
+                    .collect();
+                (item.package_id.clone(), hashes)
+            })
+            .collect();
+        use_side_effect_with_deps(&copy_groups, move |groups| {
+            let mut request = crate::hooks::COPIES_REQUEST
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some((_, wanted)) = request.as_ref().filter(|(cluster, _)| *cluster == cluster_id)
+            else {
+                return;
+            };
+            let mut found: Vec<String> = groups
+                .iter()
+                .filter(|(_, hashes)| hashes.iter().any(|hash| wanted.contains(hash)))
+                .map(|(package_id, _)| package_id.clone())
+                .collect();
+            if found.is_empty() {
+                return;
+            }
+            *request = None;
+            if copies_of.peek().is_none() {
+                copies_of.set(Some(found.remove(0)));
+            }
+            queued_copies.write().extend(found);
+        });
+        use_side_effect(move || {
+            if copies_of.read().is_none() && !queued_copies.peek().is_empty() {
+                let next = queued_copies.write().remove(0);
+                copies_of.set(Some(next));
+            }
+        });
         let (on_delete, delete_dialog) =
             use_shared_delete(cluster_id, move |(_, hash): (String, String)| {
                 cluster.mutate(match parse_folder_pack_id(&hash) {
                     Some((name, enabled)) => ClusterAction::RemoveFolderPack {
                         cluster_id,
+                        content_type,
                         name: name.to_string(),
                         enabled,
                     },
@@ -988,7 +1126,7 @@ impl Component for ContentBox {
                 let order = order.clone();
                 let click_key = key.clone();
                 let copies_key = key.clone();
-                PackageRow::new(item, cluster_id, package_type)
+                PackageRow::new(item, cluster_id, package_type, content_type)
                     .layout(layout)
                     .selection(is_selected, selecting, move |()| {
                         selection.click(click_key.clone(), &order)
@@ -1043,7 +1181,12 @@ impl Component for ContentBox {
         let copies_target = copies_of
             .read()
             .as_ref()
-            .and_then(|key| items.iter().find(|item| &item.package_id == key))
+            .and_then(|key| {
+                items
+                    .iter()
+                    .chain(self.advanced.iter())
+                    .find(|item| &item.package_id == key)
+            })
             .filter(|item| !item.copies.is_empty())
             .cloned();
         let copies_open = copies_target.is_some();
@@ -1061,7 +1204,7 @@ impl Component for ContentBox {
                         .width(Size::fill())
                         .height(Size::px(CARD_H))
                         .child(
-                            PackageRow::new(entry, cluster_id, package_type)
+                            PackageRow::new(entry, cluster_id, package_type, content_type)
                                 .on_context(move |(x, y)| menu.set(Some((x, y, for_menu.clone()))))
                                 .key(key),
                         )
@@ -1073,6 +1216,8 @@ impl Component for ContentBox {
                     rect()
                         .width(Size::window_percent(100.))
                         .height(Size::window_percent(100.))
+                        .on_global_file_hover(move |_| copies_of.set(None))
+                        .on_pointer_press(move |_| copies_of.set(None))
                         .center()
                         .child(
                             rect()
@@ -1084,15 +1229,33 @@ impl Component for ContentBox {
                                 .corner_radius(rounded(14.))
                                 .background(colors::page_elevated())
                                 .border(border_all_color(1., colors::component_border()))
+                                .on_pointer_press(|e: Event<PointerEventData>| e.stop_propagation())
                                 .child(
-                                    label()
-                                        .text(tf(
-                                            "oneclient.cluster.package_manager.copies.title",
-                                            &[&(item.copies.len() + 1), &item.name],
-                                        ))
-                                        .font_size(text_size(16.))
-                                        .font_weight(FontWeight::SEMI_BOLD)
-                                        .color(colors::fg_strong()),
+                                    rect()
+                                        .horizontal()
+                                        .width(Size::fill())
+                                        .content(Content::Flex)
+                                        .cross_align(Alignment::Center)
+                                        .spacing(10.)
+                                        .child(
+                                            label()
+                                                .text(tf(
+                                                    "oneclient.cluster.package_manager.copies.title",
+                                                    &[&(item.copies.len() + 1), &item.name],
+                                                ))
+                                                .width(Size::flex(1.0))
+                                                .font_size(text_size(16.))
+                                                .font_weight(FontWeight::SEMI_BOLD)
+                                                .color(colors::fg_strong()),
+                                        )
+                                        .child(
+                                            Button::new()
+                                                .ghost()
+                                                .icon()
+                                                .tooltip(t("oneclient.common.close"))
+                                                .on_press(move |_| copies_of.set(None))
+                                                .child(Icon::new(IconType::X).size(18.)),
+                                        ),
                                 )
                                 .child(
                                     label()
@@ -1138,9 +1301,25 @@ impl Component for ContentBox {
                     &item,
                     cluster_id,
                     package_type,
+                    content_type,
                     on_delete,
                     on_bundled,
                     (move |()| selection.toggle(key.clone())).into(),
+                    item.hash
+                        .clone()
+                        .filter(|_| item.update_checkable())
+                        .map(|hash| {
+                            let dispatch = dispatch.clone();
+                            let package = PackageCheck {
+                                hash,
+                                name: item.name.clone(),
+                                modpack: item.modpack.clone(),
+                            };
+                            (move |()| {
+                                dispatch.check_package_updates(cluster_id, vec![package.clone()])
+                            })
+                            .into()
+                        }),
                 )
             };
             menu_for
@@ -1281,6 +1460,19 @@ fn local_empty(
             )))
         })
         .child(rect().height(Size::px(6.)))
-        .child(add_from_file_button(cluster_id, content_type, dispatch))
+        .child(
+            rect()
+                .horizontal()
+                .spacing(8.)
+                .maybe(imports_from_minecraft(content_type), |row| {
+                    row.child(minecraft_import_button(
+                        cluster_id,
+                        content_type,
+                        noun_plural,
+                        dispatch.clone(),
+                    ))
+                })
+                .child(add_from_file_button(cluster_id, content_type, dispatch)),
+        )
         .into_element()
 }

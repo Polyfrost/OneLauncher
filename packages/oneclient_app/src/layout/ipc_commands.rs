@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use freya::prelude::*;
 use freya::router::*;
 
@@ -6,16 +8,35 @@ use crate::platform;
 use crate::routes::Route;
 use oneclient_cli::ipc::{self, Incoming, IpcCommand};
 
+thread_local! {
+    /// The open main window's router, `None` while it's closed to the background
+    static ROUTER: Cell<Option<RouterContext>> = const { Cell::new(None) };
+    /// Logs asked for while the window was closed, opened once it's back
+    static PENDING_LOGS: Cell<Option<i64>> = const { Cell::new(None) };
+}
+
+/// The open window's router, `None` while the launcher is closed to the background
+pub fn window_router() -> Option<RouterContext> {
+    ROUTER.get()
+}
+
 pub fn use_ipc_commands() {
     let dispatch = use_dispatch();
 
     use_hook(move || {
+        let router = RouterContext::get();
+        ROUTER.set(Some(router));
+        if let Some(cluster_id) = PENDING_LOGS.take() {
+            let _ = router.push(Route::ProcessLogs { cluster_id });
+        }
+
+        // The inbox is taken once, the loop is global so the tray and second launches
+        // still reach a launcher whose window was closed to the background
         let Some(mut inbox) = ipc::take_inbox() else {
             return;
         };
-        let router = RouterContext::get();
 
-        spawn_in_window(async move {
+        spawn_global(async move {
             while let Some(incoming) = inbox.recv().await {
                 let command = match incoming {
                     Incoming::Window(command) => command,
@@ -43,7 +64,9 @@ pub fn use_ipc_commands() {
                     IpcCommand::Focus => platform::focus_window(),
                     IpcCommand::Launch(folder) => {
                         platform::focus_window();
-                        dispatch.request_launch_by_folder(folder);
+                        if let Some(folder) = oneclient_protocol::launch_folder(&folder) {
+                            dispatch.request_launch_by_folder(folder);
+                        }
                     }
                     IpcCommand::ImportShare(code) => {
                         platform::focus_window();
@@ -53,7 +76,13 @@ pub fn use_ipc_commands() {
                         platform::focus_window();
                         let running = dispatch.station().peek().game.running_clusters().min();
                         if let Some(cluster_id) = running {
-                            let _ = router.push(Route::ProcessLogs { cluster_id });
+                            match ROUTER.get() {
+                                Some(router) => crate::routes::push_from_global_task(
+                                    &router,
+                                    &Route::ProcessLogs { cluster_id },
+                                ),
+                                None => PENDING_LOGS.set(Some(cluster_id)),
+                            }
                         }
                     }
                     IpcCommand::Stop => {
@@ -65,9 +94,9 @@ pub fn use_ipc_commands() {
                     }
                     IpcCommand::Refresh => {
                         dispatch.reload_settings();
-                        spawn_in_window(crate::hooks::invalidate_after_cli());
+                        spawn_global(crate::hooks::invalidate_after_cli());
                         let cloud = dispatch.clone();
-                        spawn_in_window(async move { cloud.refresh_cloud_sync().await });
+                        spawn_global(async move { cloud.refresh_cloud_sync().await });
                     }
                     IpcCommand::CheckUpdate => {
                         if let Ok(state) = crate::launcher::state() {
@@ -83,4 +112,6 @@ pub fn use_ipc_commands() {
             }
         });
     });
+
+    use_drop(|| ROUTER.set(None));
 }

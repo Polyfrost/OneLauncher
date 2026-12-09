@@ -96,6 +96,8 @@ pub struct Cluster {
     pub cover_path: Option<String>,
     #[serde(default)]
     pub dir_target: DirTarget,
+    #[serde(default)]
+    pub takes_bundles: bool,
 }
 
 impl PartialEq for Cluster {
@@ -118,6 +120,14 @@ mod serde_duration_secs {
 }
 
 impl Cluster {
+    pub fn default_name(&self) -> String {
+        format!("{} {}", self.mc_version, self.mc_loader)
+    }
+
+    pub fn has_own_name(&self) -> bool {
+        self.user_created || self.name != self.default_name()
+    }
+
     pub fn try_from_row(row: ClusterRow) -> Result<Self, ClusterError> {
         let mc_loader = GameLoader::from_repr(row.mc_loader as u8)
             .ok_or(ClusterError::InvalidLoader(row.mc_loader))?;
@@ -150,6 +160,7 @@ impl Cluster {
             tags: serde_json::from_str(&row.tags).unwrap_or_default(),
             cover_path: row.cover_path,
             dir_target,
+            takes_bundles: row.takes_bundles != 0,
         })
     }
 
@@ -186,7 +197,7 @@ impl Cluster {
     }
 
     pub fn uses_bundles(&self) -> bool {
-        self.kind.uses_bundles()
+        self.kind.uses_bundles() || self.takes_bundles
     }
 
     pub fn lacks_mod_loader(&self) -> bool {
@@ -195,6 +206,10 @@ impl Cluster {
 
     pub fn shares_content(&self, content_type: oneclient_common::domain::ContentType) -> bool {
         content_type.is_global() && !self.uses_dedicated_dir()
+    }
+
+    pub fn uses_shared_packs(&self) -> bool {
+        self.is_isolated() && paths::cluster_uses_shared_packs(&self.folder_name)
     }
 
     pub fn modpack_icon_file(&self) -> Option<PathBuf> {

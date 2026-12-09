@@ -5,6 +5,7 @@ const ALLOWED_URL_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
 /// Blocks until the opener has been handed the url, so a short lived process
 /// can call it right before exiting
 pub fn url(url: &str) -> Result<()> {
+    let url = url.trim();
     if !has_allowed_scheme(url) {
         bail!("refused to open url with a disallowed scheme: {url}");
     }
@@ -17,14 +18,17 @@ pub fn path(path: impl AsRef<std::path::Path>) -> Result<()> {
     target(&path.as_ref().to_string_lossy())
 }
 
+/// Some url handlers split arguments on control characters, so those are refused
 fn has_allowed_scheme(url: &str) -> bool {
-    let Some((scheme, _)) = url.split_once(':') else {
+    if url != url.trim() || url.chars().any(char::is_control) {
+        return false;
+    }
+
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
 
-    ALLOWED_URL_SCHEMES
-        .iter()
-        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    ALLOWED_URL_SCHEMES.contains(&parsed.scheme())
 }
 
 #[cfg(target_os = "linux")]
@@ -109,4 +113,31 @@ fn target(target: &str) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn target(target: &str) -> Result<()> {
     open::that_detached(target).map_err(|err| anyhow::anyhow!("failed to open {target}: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_allowed_scheme;
+
+    #[test]
+    fn only_well_formed_links_with_an_allowed_scheme_open() {
+        for url in [
+            "https://polyfrost.org",
+            "HTTP://localhost:8000/icon.png",
+            "mailto:someone@example.com",
+        ] {
+            assert!(has_allowed_scheme(url), "{url}");
+        }
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            r"C:\Windows\System32",
+            "https:",
+            " https://polyfrost.org",
+            "https://polyfrost.org\n--flag",
+            "http://example.com\u{0}",
+        ] {
+            assert!(!has_allowed_scheme(url), "{url:?}");
+        }
+    }
 }

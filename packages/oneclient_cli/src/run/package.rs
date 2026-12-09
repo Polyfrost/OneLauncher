@@ -308,7 +308,12 @@ pub(super) async fn run(
             let mut packages = installed(state, &cluster).await?;
             packages.retain(|(_, p)| kind.is_none_or(|kind| p.content_type == kind));
             let folders = if kind.is_none_or(|kind| kind == ContentType::ResourcePack) {
-                oneclient_core::game::list_folder_packs(&cluster.game_dir()?).await
+                oneclient_core::game::list_folder_packs(
+                    &state.services,
+                    &cluster,
+                    ContentType::ResourcePack,
+                )
+                .await
             } else {
                 Vec::new()
             };
@@ -541,9 +546,11 @@ pub(super) async fn run(
             let ctx = state.services.content();
             let bundled = Bundled::load(state, &cluster).await;
             for query in packages {
-                if let Some(pack) = folder_pack(&cluster, &query).await? {
+                if let Some(pack) = folder_pack(state, &cluster, &query).await {
                     oneclient_core::game::remove_folder_pack(
-                        &cluster.game_dir()?,
+                        &state.services,
+                        &cluster,
+                        ContentType::ResourcePack,
                         &pack.name,
                         pack.enabled,
                     )
@@ -970,14 +977,18 @@ fn list_header(cluster: &Cluster) -> String {
     )
 }
 
-async fn folder_pack(cluster: &Cluster, query: &str) -> anyhow::Result<Option<FolderPack>> {
-    let mut packs: Vec<FolderPack> = oneclient_core::game::list_folder_packs(&cluster.game_dir()?)
-        .await
-        .into_iter()
-        .filter(|pack| pack.name == query)
-        .collect();
+async fn folder_pack(state: &LauncherState, cluster: &Cluster, query: &str) -> Option<FolderPack> {
+    let mut packs: Vec<FolderPack> = oneclient_core::game::list_folder_packs(
+        &state.services,
+        cluster,
+        ContentType::ResourcePack,
+    )
+    .await
+    .into_iter()
+    .filter(|pack| pack.name == query)
+    .collect();
     packs.sort_by_key(|pack| !pack.enabled);
-    Ok(packs.into_iter().next())
+    packs.into_iter().next()
 }
 
 async fn toggle_folder_pack(
@@ -988,12 +999,18 @@ async fn toggle_folder_pack(
     out: &Output,
 ) -> anyhow::Result<bool> {
     let cluster = find_cluster(state, query_cluster).await?;
-    let Some(pack) = folder_pack(&cluster, query).await? else {
+    let Some(pack) = folder_pack(state, &cluster, query).await else {
         return Ok(false);
     };
     if pack.enabled != enabled {
-        oneclient_core::game::set_folder_pack_enabled(&cluster.game_dir()?, &pack.name, enabled)
-            .await?;
+        oneclient_core::game::set_folder_pack_enabled(
+            &state.services,
+            &cluster,
+            ContentType::ResourcePack,
+            &pack.name,
+            enabled,
+        )
+        .await?;
         clusters_changed(state);
     }
     out.line(format!(

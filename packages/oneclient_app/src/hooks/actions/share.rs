@@ -3,13 +3,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use freya::prelude::spawn_in_window;
+use freya::prelude::spawn_global;
 use oneclient_cluster::ClusterManager;
-use oneclient_content::modpacks::{SHARE_EXTENSION, ShareExportReport};
-use oneclient_core::busy::{Busy, ExportSlot};
+use oneclient_content::modpacks::{SHARE_EXTENSION, SettingFile, ShareExportReport};
 use oneclient_core::LauncherState;
+use oneclient_core::busy::{Busy, ExportSlot};
 use oneclient_core::clusters::{
-    ExportOptions, ModpackSource, SettingsChoice, export_cluster_with, list_setting_files,
+    ExportMode, ExportOptions, ModpackSource, SettingsChoice, export_cluster_with,
+    list_embedded_files, list_setting_files,
 };
 use oneclient_core::sharing::{
     self, Collaborator, LinkedPush, PublishedShare, RemoteShare, ShareCode, ShareRole, ShareUpdate,
@@ -24,7 +25,7 @@ use crate::i18n::{t, tf};
 use crate::launcher::{self, off_ui};
 use crate::notifications::{SharedPreview, SharedPreviewFile};
 use crate::state::{AppChannel, OwnerCheck, OwnerShare, ShareProgress, ShareReady};
-use crate::utils::count_label;
+use crate::utils::{count_label, listed};
 
 const UPDATE_CHECK_LIMIT: Duration = Duration::from_secs(6);
 const MAX_PREVIEW_FILES: usize = 200;
@@ -44,8 +45,6 @@ enum UpdateAnswer {
     Skip,
     Unlink,
 }
-
-const MAX_LISTED: usize = 3;
 
 impl Actions {
     fn claim_export(&self, cluster_id: ClusterId) -> Option<ExportSlot> {
@@ -86,7 +85,7 @@ impl Actions {
             return;
         };
         let actions = self.clone();
-        spawn_in_window(async move {
+        spawn_global(async move {
             let _slot = slot;
             let Ok(state) = launcher::state() else { return };
 
@@ -150,7 +149,7 @@ impl Actions {
             return;
         };
         let actions = self.clone();
-        spawn_in_window(async move {
+        spawn_global(async move {
             let _slot = slot;
             let Ok(state) = launcher::state() else { return };
 
@@ -234,7 +233,7 @@ impl Actions {
         }
         self.set_share(cluster_id, ShareProgress::Stopping(ready.clone()));
         let actions = self.clone();
-        spawn_in_window(async move {
+        spawn_global(async move {
             let stopped = off_ui(async move {
                 let state = launcher::state()?;
                 let store = sharing::default_store(state.auth.clone());
@@ -292,7 +291,7 @@ impl Actions {
             return;
         }
         let actions = self.clone();
-        spawn_in_window(async move {
+        spawn_global(async move {
             let fetched = off_ui(async move {
                 let state = launcher::state()?;
                 let store = sharing::default_store(state.auth.clone());
@@ -726,17 +725,41 @@ pub async fn remove_collaborator(code: String, uuid: uuid::Uuid) -> Result<(), S
     .map_err(|err| err.to_string())
 }
 
-pub async fn load_setting_files(cluster_id: ClusterId) -> Vec<String> {
+pub async fn measure_share(cluster_id: ClusterId, options: ExportOptions) -> Option<u64> {
+    let state = launcher::state().ok()?;
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(async move { sharing::measure_share(&state, cluster_id, options).await });
+    task.join_next()
+        .await?
+        .ok()?
+        .inspect_err(|err| tracing::warn!(cluster_id, error = %err, "could not measure the share"))
+        .ok()
+}
+
+pub async fn load_setting_files(cluster_id: ClusterId) -> Vec<SettingFile> {
     let Ok(state) = launcher::state() else {
         return Vec::new();
     };
     match off_ui(async move { list_setting_files(&state, cluster_id).await }).await {
-        Ok(files) => files.into_iter().map(|file| file.path).collect(),
+        Ok(files) => files,
         Err(err) => {
             tracing::warn!(cluster_id, error = %err, "could not list the instance's settings files");
             Vec::new()
         }
     }
+}
+
+pub async fn load_embedded_files(
+    cluster_id: ClusterId,
+    mode: ExportMode,
+) -> Option<Vec<SettingFile>> {
+    let state = launcher::state().ok()?;
+    off_ui(async move { list_embedded_files(&state, cluster_id, mode).await })
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(cluster_id, error = %err, "could not list the files the share would carry");
+        })
+        .ok()
 }
 
 pub(super) fn share_preview(source: &ModpackSource) -> Option<SharedPreview> {
@@ -853,7 +876,7 @@ fn export_details(report: &ShareExportReport) -> String {
                     t("oneclient.actions.share.settings_file.one"),
                     t("oneclient.actions.share.settings_file.other"),
                 ),
-                &listed(&report.skipped_settings),
+                &listed(report.skipped_settings.iter().cloned()),
             ],
         ));
     }
@@ -867,24 +890,11 @@ fn export_details(report: &ShareExportReport) -> String {
                     t("oneclient.actions.share.file.one"),
                     t("oneclient.actions.share.file.other"),
                 ),
-                &listed(&report.missing),
+                &listed(report.missing.iter().cloned()),
             ],
         ));
     }
     body
-}
-
-fn listed(names: &[String]) -> String {
-    let shown = names
-        .iter()
-        .take(MAX_LISTED)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    match names.len().saturating_sub(MAX_LISTED) {
-        0 => shown,
-        extra => tf("oneclient.actions.listed.more", &[&shown, &extra]),
-    }
 }
 
 #[cfg(test)]
@@ -895,12 +905,5 @@ mod tests {
     fn counts_read_naturally() {
         assert_eq!(count_label(1, "%s file", "%s files"), "1 file");
         assert_eq!(count_label(4, "%s file", "%s files"), "4 files");
-    }
-
-    #[test]
-    fn long_lists_are_cut_short() {
-        let names: Vec<String> = (1..=5).map(|i| format!("m{i}")).collect();
-        assert_eq!(listed(&names[..2]), "m1, m2");
-        assert_eq!(listed(&names), "m1, m2, m3 and 2 more");
     }
 }

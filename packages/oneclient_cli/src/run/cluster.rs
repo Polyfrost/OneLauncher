@@ -9,8 +9,7 @@ use oneclient_content::modpacks::ShareExportReport;
 use oneclient_content::packages::PackageStore;
 use oneclient_core::busy::{self, Busy};
 use oneclient_core::clusters::{
-    ClusterKind, ClusterStage, CreateClusterOptions, ExportMode, ExportOptions, OfferLookup,
-    SettingsChoice,
+    ClusterKind, ClusterStage, CreateClusterOptions, ExportMode, ExportOptions, SettingsChoice,
 };
 use oneclient_core::{Cluster, ClusterUpdate, LauncherState};
 use oneclient_protocol::shortcut::{self, ShortcutRequest};
@@ -1171,21 +1170,18 @@ async fn migrate(
     let target = idle_cluster(state, target).await?;
     let source = find_cluster(state, source).await?;
 
-    let offer = match oneclient_core::clusters::manual_migration_offer(state, target.id, source.id)
+    let movable = oneclient_core::clusters::manual_migration_partners(state, target.id)
         .await?
-    {
-        OfferLookup::Offer(offer) => offer,
-        OfferLookup::NoSources | OfferLookup::MissingCluster => {
-            out.line(format!(
-                "{} has nothing that can move to {}",
-                source.name, target.name
-            ));
-            return Ok(());
-        }
-    };
-    let ids: Vec<i64> = offer.sources.iter().map(|c| c.id).collect();
+        .is_some_and(|partners| partners.inbound.iter().any(|c| c.id == source.id));
+    if !movable {
+        out.line(format!(
+            "{} has nothing that can move to {}",
+            source.name, target.name
+        ));
+        return Ok(());
+    }
     let plan = oneclient_content::packages::release_migration::plan_release_migrations(
-        &ids,
+        &[source.id],
         target.id,
         state.bundles.as_ref(),
         &state.services.content(),

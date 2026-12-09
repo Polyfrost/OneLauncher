@@ -55,6 +55,11 @@ jobs:
             os_key: windows
             arch: x86_64
             formats: nsis
+          - platform: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            os_key: windows
+            arch: aarch64
+            formats: nsis
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -93,9 +98,25 @@ jobs:
           tool: cargo-packager
           version: 0.11.8
 
+      - name: (Windows ARM) Set up Skia build environment
+        if: matrix.platform == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          if (-not $vs) { Write-Error 'no Visual Studio installation found'; exit 1 }
+          if (-not (Test-Path "$env:ProgramFiles\LLVM\bin\clang-cl.exe")) { Write-Error 'LLVM is not installed'; exit 1 }
+          New-Item -ItemType Junction -Force -Path "$env:ProgramFiles\Microsoft Visual Studio\2022\BuildTools" -Target $vs -ErrorAction Stop
+          "LLVM_HOME=$env:ProgramFiles\LLVM" >> $env:GITHUB_ENV
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+
       - name: Build release binary
         shell: bash
         run: |
+          if [ "${{ matrix.platform }}" = windows-11-arm ]; then
+            subst T: "$(cygpath -w "$GITHUB_WORKSPACE")"
+            export CARGO_TARGET_DIR=T:/target
+          fi
           if [ -n "${{ matrix.target }}" ]; then
             cargo build --release --bin oneclient_app --target ${{ matrix.target }}
           else
@@ -133,12 +154,12 @@ jobs:
           test -f "$out/Assets.car" || { echo "::error::actool produced no Assets.car"; exit 1; }
 
       - name: (Windows) Stage app-local VC++ runtime
-        if: matrix.platform == 'windows-latest'
+        if: matrix.os_key == 'windows'
         shell: bash
-        run: python3 distribution/windows/bundle-crt.py
+        run: python distribution/windows/bundle-crt.py --arch ${{ matrix.arch == 'aarch64' && 'arm64' || 'x64' }}
 
       - name: (Windows) Verify staged runtime is Microsoft-signed
-        if: matrix.platform == 'windows-latest'
+        if: matrix.os_key == 'windows'
         shell: pwsh
         run: |
           $dlls = @(Get-ChildItem 'target/crt/*.dll')
@@ -155,6 +176,19 @@ jobs:
               exit 1
             }
           }
+
+      # cargo-packager writes AppRun as 0764 and copies it into the AppDir; appimagetool
+      # now rejects AppRun that is not 0755. cargo-packager skips files already present,
+      # so pre-seed it with the right mode.
+      - name: (Linux) Pre-seed AppRun with executable mode
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$dir/AppRun-x86_64"
 
       - name: Package (unsigned)
         shell: bash
@@ -195,7 +229,7 @@ jobs:
           cp target/generate-rpm/*.rpm "${{ steps.outdir.outputs.dir }}/"
 
       - name: (Windows) Smoke-test installer layout
-        if: matrix.platform == 'windows-latest'
+        if: matrix.os_key == 'windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -240,8 +274,8 @@ jobs:
             echo "Sentry credentials not configured (need SENTRY_AUTH_TOKEN secret + SENTRY_ORG/SENTRY_PROJECT vars); skipping debug-symbol upload."
             exit 0
           fi
-          curl -sL https://sentry.io/get-cli/ | bash
-          export PATH="/usr/local/bin:$PATH"
+          tool_dir="$(bash .github/scripts/install-sentry-cli.sh)"
+          export PATH="$tool_dir:$PATH"
           SYMS="$(mktemp -d)"
           shopt -s nullglob
           for f in "$OUT_DIR"/oneclient_app "$OUT_DIR"/oneclient_app.exe \
@@ -321,3 +355,21 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+  prune-caches:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete superseded Rust caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh cache list --key v1-rust- --ref refs/heads/main --limit 500 \
+            --sort created_at --order desc --json id,key \
+            --jq '.[] | "\(.id) \(.key | sub("(-[0-9a-f]{8}){2}$"; ""))"' |
+            awk 'seen[$2]++ { print $1 }' |
+            xargs -r -n1 gh cache delete

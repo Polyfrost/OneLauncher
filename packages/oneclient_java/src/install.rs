@@ -15,6 +15,9 @@ pub async fn install_package(
     events: &EventBus,
     progress: Option<&GroupedProgressSession>,
 ) -> JavaResult<PathBuf> {
+    static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _installing = INSTALLS.lock().await;
+
     let java_dir = paths::java_dir()?;
     polyio::create_dir_all(&java_dir).await?;
 
@@ -66,22 +69,56 @@ pub async fn install_package(
     }
     //events.notify("Extracting package...").body(format!("{} {}", package.vendor, major)).send();
 
-    match package.archive {
-        PackageArchive::Zip => polyio::extract_zip(&archive_path, &extract_root).await?,
-        PackageArchive::TarGz => polyio::extract_tar_gz(&archive_path, &extract_root).await?,
-    }
+    let staging = java_dir.join(format!(
+        "{}.extracting",
+        stem_without_archive(&package.name)
+    ));
+    let _ = polyio::remove_dir_all(&staging).await;
 
-    // Walks the extract root and stats candidates, so it stays off the caller's
-    // executor for the same reason the extraction above does
-    let executable = {
-        let extract_root = extract_root.clone();
-        let package = package.clone();
-        tokio::task::spawn_blocking(move || resolve_installed_executable(&extract_root, &package))
+    let mut renamed = false;
+    let installed = async {
+        match package.archive {
+            PackageArchive::Zip => polyio::extract_zip(&archive_path, &staging).await?,
+            PackageArchive::TarGz => polyio::extract_tar_gz(&archive_path, &staging).await?,
+        }
+
+        {
+            let staging = staging.clone();
+            tokio::task::spawn_blocking(move || sync_tree(&staging))
+                .await
+                .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?;
+        }
+
+        if polyio::try_exists(&extract_root).await.unwrap_or(false) {
+            polyio::remove_dir_all(&extract_root).await?;
+        }
+        polyio::rename(&staging, &extract_root).await?;
+        renamed = true;
+
+        // Walks the extract root and stats candidates, so it stays off the caller's
+        // executor for the same reason the extraction above does
+        let executable = {
+            let extract_root = extract_root.clone();
+            let package = package.clone();
+            tokio::task::spawn_blocking(move || {
+                resolve_installed_executable(&extract_root, &package)
+            })
             .await
             .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?
-    };
+        };
 
+        Ok::<_, crate::error::JavaError>(executable)
+    }
+    .await;
+
+    if installed.is_err() {
+        let _ = polyio::remove_dir_all(&staging).await;
+        if renamed {
+            let _ = polyio::remove_dir_all(&extract_root).await;
+        }
+    }
     let _ = polyio::remove_file(&archive_path).await;
+    let executable = installed?;
 
     tracing::info!(vendor = %package.vendor, major, "installed Java runtime");
 
@@ -130,10 +167,14 @@ pub fn is_launcher_managed(executable: &Path) -> bool {
 #[must_use]
 pub(crate) fn installed_vendor(executable: &Path) -> Option<crate::vendors::JavaVendor> {
     let root = managed_install_root(executable).ok()??;
-    root.file_name()?
-        .to_str()?
-        .starts_with(crate::vendors::MOJANG_INSTALL_PREFIX)
-        .then_some(crate::vendors::JavaVendor::Mojang)
+    let name = root.file_name()?.to_str()?;
+    if name.starts_with(crate::vendors::MOJANG_INSTALL_PREFIX) {
+        Some(crate::vendors::JavaVendor::Mojang)
+    } else if name.starts_with(crate::vendors::GRAALVM_INSTALL_PREFIX) {
+        Some(crate::vendors::JavaVendor::GraalVm)
+    } else {
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -253,6 +294,24 @@ pub(crate) fn resolve_installed_executable(extract_root: &Path, package: &JavaPa
     }
 }
 
+fn sync_tree(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => sync_tree(&path),
+            Ok(kind) if kind.is_file() => {
+                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = file.sync_all();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn stem_without_archive(name: &str) -> String {
     let path = std::path::Path::new(name);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
@@ -297,6 +356,57 @@ mod tests {
         let executable = bin.join("java");
         std::fs::write(&executable, b"").unwrap();
         (install, executable)
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_download_keeps_the_existing_install() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let java_dir = java_dir();
+        let existing = java_dir.join("zulu21-corrupt");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("marker"), b"").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let body = b"not a zip";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let mut socket = reader.into_inner();
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            }
+        });
+
+        let package = JavaPackage {
+            download_url: format!("http://{addr}/zulu21-corrupt.zip"),
+            name: "zulu21-corrupt.zip".to_string(),
+            java_version: vec![21],
+            vendor: crate::vendors::JavaVendor::Zulu,
+            archive: PackageArchive::Zip,
+            checksum: None,
+            size: None,
+        };
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+
+        let result = install_package(&package, &net, &events, None).await;
+
+        assert!(result.is_err());
+        assert!(existing.join("marker").exists());
+        assert!(!java_dir.join("zulu21-corrupt.extracting").exists());
+        assert!(!java_dir.join("zulu21-corrupt.zip").exists());
+        std::fs::remove_dir_all(&existing).unwrap();
     }
 
     #[test]
@@ -381,6 +491,18 @@ mod tests {
             Some(crate::vendors::JavaVendor::Mojang)
         );
         assert_eq!(installed_vendor(&zulu), None);
+
+        let bin = java_dir
+            .join("graalvm-jdk-21_linux-x64_bin")
+            .join("graalvm-jdk-21.0.12+8.1")
+            .join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let graalvm = bin.join("java");
+        std::fs::write(&graalvm, b"").unwrap();
+        assert_eq!(
+            installed_vendor(&graalvm),
+            Some(crate::vendors::JavaVendor::GraalVm)
+        );
     }
 
     #[test]

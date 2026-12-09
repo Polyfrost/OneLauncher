@@ -10,13 +10,14 @@ mod data;
 mod details;
 mod edit;
 mod import;
-mod import_review;
 mod model;
 mod rail;
 mod shell;
 mod steps;
 
+pub(crate) use cards::{BUNDLE_CARD_H, BUNDLE_COLUMNS, CellCard, cell_card};
 pub(super) use cards::{WideCard, wide_card};
+pub(crate) use steps::{bundle_blurb, file_keys};
 pub use create::CreateInstanceModal;
 pub use edit::{EditInstanceModal, InstanceFacts};
 

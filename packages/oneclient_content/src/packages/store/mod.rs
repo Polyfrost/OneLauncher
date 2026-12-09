@@ -2,6 +2,7 @@ mod download;
 mod gc;
 mod link;
 pub mod manifest;
+pub mod undo;
 mod paths;
 
 pub(crate) use download::store_release_dependencies;
@@ -11,8 +12,9 @@ pub use gc::{
     remove_unreferenced_files,
 };
 pub use link::{
-    LiveSync, drop_unmanaged_mod, link_or_copy, remove_entry, sharing_cluster_ids, sharing_with,
-    sweep_staging_files, try_link_materialized, try_unlink_materialized,
+    LiveSync, drop_unmanaged_mod, link_or_copy, materialize_file, materialized_root, remove_entry,
+    sharing_cluster_ids, sharing_with, sweep_staging_files, try_link_materialized,
+    try_unlink_materialized,
 };
 pub use paths::{artifact_absolute_path, cache_file_path, relative_cache_path};
 
@@ -32,7 +34,9 @@ use super::types::{
 use super::{local_manifest, metadata_cache};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use oneclient_cluster::pack_meta;
 use oneclient_common::paths as common_paths;
+use oneclient_common::strip_formatting;
 use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
 use std::path::{Path, PathBuf};
@@ -48,6 +52,17 @@ pub struct LocalImportReport {
 }
 
 impl PackageStore {
+    pub async fn check_compatible(
+        project: &ProjectDetail,
+        version: &VersionDetail,
+        cluster_id: i64,
+        ctx: &ContentCtx,
+    ) -> ContentResult<bool> {
+        let cluster = Self::get_cluster(cluster_id, ctx).await?;
+        ensure_takes_mods(project.content_type, &cluster)?;
+        Ok(ensure_compatible(project, version, &cluster).is_ok())
+    }
+
     #[tracing::instrument(level = "debug", skip(ctx))]
     pub async fn get_cluster(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<ClusterRow> {
         cluster_dao::get_by_id(&ctx.db, cluster_id)
@@ -103,6 +118,27 @@ impl PackageStore {
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync)> {
+        Self::install_to_cluster_recording_link(
+            provider_id, project, version, cluster_id, skip_compatibility, force_download, child, ctx,
+        )
+        .await
+        .map(|(artifact, live, _)| (artifact, live))
+    }
+
+    /// Returns the new link's timestamp when this install created it. Upserts of
+    /// existing links return no timestamp, so an Undo cannot claim them.
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip(project, version, child, ctx), fields(project_id = %project.id, version_id = %version.version_id))]
+    pub async fn install_to_cluster_recording_link(
+        provider_id: ProviderId,
+        project: &ProjectDetail,
+        version: &VersionDetail,
+        cluster_id: i64,
+        skip_compatibility: bool,
+        force_download: bool,
+        child: Option<&GroupedProgressChild>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<(ArtifactRow, LiveSync, Option<String>)> {
         tracing::info!("installing package to cluster");
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
@@ -114,7 +150,7 @@ impl PackageStore {
             Self::download_and_cache(provider_id, project, version, force_download, child, ctx)
                 .await?;
 
-        let enabled = Self::link_artifact(&artifact, &cluster, None, ctx).await?;
+        let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
         Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
             .await?;
@@ -125,7 +161,7 @@ impl PackageStore {
             LiveSync::Skipped
         };
 
-        Ok((artifact, live))
+        Ok((artifact, live, added_at))
     }
 
     /// Bundle-owned copies are stepped over
@@ -216,15 +252,26 @@ impl PackageStore {
         cluster_file_name: Option<&str>,
         ctx: &ContentCtx,
     ) -> ContentResult<bool> {
+        Self::link_artifact_recording_addition(artifact, cluster, cluster_file_name, ctx)
+            .await
+            .map(|(enabled, _)| enabled)
+    }
+
+    async fn link_artifact_recording_addition(
+        artifact: &ArtifactRow,
+        cluster: &ClusterRow,
+        cluster_file_name: Option<&str>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<(bool, Option<String>)> {
         let content_type = ContentType::from_repr(artifact.content_type as u8);
         ensure_mods_unlocked(cluster.id, content_type, ctx).await?;
 
         let name = cluster_file_name.unwrap_or(&artifact.file_name);
 
-        let link =
-            artifact_dao::link_cluster_artifact(&ctx.db, cluster.id, &artifact.hash, name).await?;
+        let (link, added_at) =
+            artifact_dao::link_cluster_artifact_recording_addition(&ctx.db, cluster.id, &artifact.hash, name).await?;
 
-        Ok(link.enabled != 0)
+        Ok((link.enabled != 0, added_at))
     }
 
     #[tracing::instrument(level = "debug", skip(artifact, ctx), fields(hash = %artifact.hash))]
@@ -484,12 +531,13 @@ impl PackageStore {
     #[tracing::instrument(level = "debug", skip(ctx))]
     pub async fn import_local_file(
         path: &Path,
+        hash: Option<&str>,
         content_type: ContentType,
         cluster_id: i64,
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
-        let row = store_local_file(path, content_type, &cluster, ctx).await?;
+        let row = store_local_file(path, hash, content_type, &cluster, ctx).await?;
 
         describe_imports(&[(row.clone(), content_type)], ctx).await;
         Ok(row)
@@ -512,7 +560,7 @@ impl PackageStore {
         let mut stored = Vec::with_capacity(files.len());
 
         for (path, content_type) in files {
-            match store_local_file(path, *content_type, &cluster, ctx).await {
+            match store_local_file(path, None, *content_type, &cluster, ctx).await {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));
                     report.imported.push(row);
@@ -594,13 +642,17 @@ pub(crate) async fn ensure_mods_unlocked(
 /// links it to the cluster working out what it is comes after
 async fn store_local_file(
     path: &Path,
+    hash: Option<&str>,
     content_type: ContentType,
     cluster: &ClusterRow,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
     ensure_takes_mods(content_type, cluster)?;
 
-    let row = cache_local_file(path, content_type, ctx).await?;
+    let row = match hash {
+        Some(hash) => cache_hashed_file(path, hash, content_type, ctx).await?,
+        None => cache_local_file(path, content_type, ctx).await?,
+    };
     PackageStore::link_artifact(&row, cluster, None, ctx).await?;
     Ok(row)
 }
@@ -610,15 +662,23 @@ pub async fn cache_local_file(
     content_type: ContentType,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
+    let hash = normalize_hash(&sha1_file(path).await?);
+    cache_hashed_file(path, &hash, content_type, ctx).await
+}
+
+async fn cache_hashed_file(
+    path: &Path,
+    hash: &str,
+    content_type: ContentType,
+    ctx: &ContentCtx,
+) -> ContentResult<ArtifactRow> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| PackageError::InvalidLocalFile(path.display().to_string()))?
         .to_string();
 
-    let hash = normalize_hash(&sha1_file(path).await?);
-
-    if let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, &hash).await?
+    if let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await?
         && artifact_absolute_path(&row.path)?.exists()
     {
         return Ok(row);
@@ -641,7 +701,7 @@ pub async fn cache_local_file(
 
     artifact_dao::insert_artifact(
         &ctx.db,
-        &hash,
+        hash,
         content_type as i64,
         &stored_path,
         &file_name,
@@ -757,18 +817,32 @@ async fn record_manifest(
     content_type: ContentType,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
-    // Only mods carry a loader manifest resource packs and shaders describe
-    // themselves too but in formats that name neither an author nor a mod
-    if content_type != ContentType::Mod {
-        return Ok(());
-    }
-
-    let jar = artifact_absolute_path(&row.path)?;
-    let manifest = local_manifest::read_jar_manifest(&jar).await;
-
-    let icon = match &manifest.icon_entry {
-        Some(entry) => store_local_icon(&row.hash, &jar, entry).await,
-        None => None,
+    let path = artifact_absolute_path(&row.path)?;
+    let (name, description, author, icon) = match content_type {
+        ContentType::Mod => {
+            let manifest = local_manifest::read_jar_manifest(&path).await;
+            let icon = match &manifest.icon_entry {
+                Some(entry) => store_local_icon(&row.hash, &path, entry).await,
+                None => None,
+            };
+            let author = manifest.author_line();
+            (manifest.name, manifest.description, author, icon)
+        }
+        ContentType::ResourcePack => {
+            if polyio::stat(&path).await.is_err() {
+                return Ok(());
+            }
+            let pack = pack_meta::read_pack_meta(&path).await;
+            let icon = match &pack.icon {
+                Some(bytes) => match pack_meta::store_pack_icon(bytes).await {
+                    Some(icon) => Some(icon),
+                    None => return Ok(()),
+                },
+                None => None,
+            };
+            (None, pack.description, String::new(), icon)
+        }
+        _ => return Ok(()),
     };
 
     // A jar that parsed to nothing still gets a row so `already_described` stops
@@ -777,14 +851,30 @@ async fn record_manifest(
         &ctx.db,
         ProviderId::Local as i64,
         &row.hash,
-        manifest.name.as_deref().unwrap_or(&row.file_name),
-        manifest.description.as_deref().unwrap_or_default(),
-        &manifest.author_line(),
+        &name.unwrap_or_else(|| strip_formatting(&row.file_name)),
+        description.as_deref().unwrap_or_default(),
+        &author,
         icon.as_deref(),
     )
     .await?;
 
     Ok(())
+}
+
+pub(crate) async fn describe_local_packs(hashes: &[String], ctx: &ContentCtx) {
+    for hash in hashes {
+        let row = match artifact_dao::get_artifact_by_hash(&ctx.db, hash).await {
+            Ok(Some(row)) if row.content_type == ContentType::ResourcePack as i64 => row,
+            Ok(_) => continue,
+            Err(err) => {
+                tracing::debug!("could not look up artifact {hash}: {err}");
+                continue;
+            }
+        };
+        if let Err(err) = record_manifest(&row, ContentType::ResourcePack, ctx).await {
+            tracing::debug!("could not read {} for metadata: {err}", row.file_name);
+        }
+    }
 }
 
 /// Kept out of the package cache which the collector sweeps by artifact path
@@ -946,6 +1036,7 @@ mod tests {
             description: None,
             tags: "[]".into(),
             cover_path: None,
+            takes_bundles: 0,
         }
     }
 

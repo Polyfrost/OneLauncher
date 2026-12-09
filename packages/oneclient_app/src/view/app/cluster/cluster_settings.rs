@@ -1,39 +1,46 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use freya::prelude::*;
 use freya::query::MutationStateData;
+use freya::router::RouterContext;
 use oneclient_common::Patch;
 use oneclient_common::domain::{GameLoader, GraphicsBackend};
 use oneclient_core::settings::{GameSettingsProfile, PackageUpdateMode, ProfileUpdate, Resolution};
 use oneclient_core::sync::SyncStatus;
 use oneclient_java::JavaRuntime;
 
+use crate::account_prompt::{load_account_prompt_skipped, save_account_prompt_skipped};
 use crate::components::{
-    Button, Dropdown, FileChoice, Icon, IconType, OverlayPopup, ScrollArea, TextInput,
-    memory_field, settings_file_picker, toggle, toggle_controlled, validate_number,
+    Button, ContextMenu, Dropdown, FileChoice, Icon, IconType, OverlayPopup, ScrollArea,
+    SwitchSide, TextInput, kebab_button, memory_field, pill_switch, settings_file_picker, toggle,
+    toggle_controlled, validate_number,
 };
 use crate::hooks::{
-    ClusterAction, java_runtimes, load_is_shared, load_setting_files, load_sync_left_out,
-    loader_versions, mutation_is_running, query_error, settled_or_loading, try_game_profile,
-    use_cloud_sync, use_cluster_mutation, use_clusters, use_dispatch, use_game_profile,
-    use_game_snapshot, use_graphics_backend, use_java_runtimes, use_launcher, use_loader_versions,
-    use_migratable_routes, use_release_migration_checking, use_settings_snapshot,
-    use_shared_groups,
+    ClusterAction, available_bundles, java_runtimes, load_is_shared, load_setting_files,
+    load_sync_left_out, loader_versions, mutation_is_running, query_error, settled_or_loading,
+    try_game_profile, use_available_bundles, use_cloud_sync, use_cluster_mutation, use_clusters,
+    use_dispatch, use_game_profile, use_game_snapshot, use_graphics_backend, use_has_game_options,
+    use_installs_snapshot, use_is_migration_source, use_java_runtimes, use_launcher,
+    use_loader_versions, use_migratable_routes, use_release_migration_checking,
+    use_settings_snapshot, use_shared_groups,
 };
 use crate::i18n::{t, tf};
 use crate::layout::cluster_content;
-use crate::theme::{colors, rounded, text_size};
+use crate::routes::Route;
+use crate::theme::{self, colors, rounded, text_size};
 use crate::ui::{border_all_color, centered_note};
 use crate::view::app::clusters::{
-    ClusterPickerButton, DeleteInstanceModal, EditInstanceModal, ExportInstanceModal,
+    CreateInstanceModal, DeleteInstanceModal, EditInstanceModal, ExportInstanceModal,
     InstanceFacts, ResetInstanceModal,
 };
 use crate::view::app::launch_syncing;
 use crate::view::app::settings::{
     section_header, settings_row, settings_row_danger, settings_row_disabled,
 };
-use oneclient_core::clusters::{Cluster, DirTarget, rank_migration_sources};
+use crate::state::MigrationDirection;
+use oneclient_core::clusters::{DirTarget, rank_migration_sources, rank_migration_targets};
 
 use super::cluster_not_found;
 use super::imported_modpacks::ImportedModpacksSection;
@@ -41,6 +48,10 @@ use super::modpack_settings::{ModpackRepairRow, ModpackUpdateRow};
 use crate::hooks::use_cluster;
 
 const SYNC_FILES_WIDTH: f32 = 560.;
+const GAME_OPTIONS_WIDTH: f32 = 640.;
+const GAME_OPTIONS_LIST_HEIGHT: f32 = 420.;
+const GAME_OPTIONS_ROW_HEIGHT: f32 = 30.;
+const GAME_OPTIONS_INPUT_HEIGHT: f32 = 28.;
 
 #[derive(PartialEq)]
 pub struct ClusterSettings {
@@ -89,7 +100,6 @@ impl Component for ClusterSettings {
 
         let instance_row = {
             InstanceRow {
-                editable: cluster.user_created,
                 facts: InstanceFacts {
                     cluster_id,
                     name: cluster.name.clone(),
@@ -132,14 +142,64 @@ impl Component for ClusterSettings {
             }
             _ => Vec::new(),
         };
+        let game_options_row: Vec<Element> = match cluster.game_dir() {
+            Ok(game_dir) => vec![
+                GameOptionsRow {
+                    cluster_id,
+                    game_dir,
+                }
+                .into_element(),
+            ],
+            Err(_) => Vec::new(),
+        };
 
         let migrate_row: Vec<Element> = if mod_loader {
             vec![MigrateFromRow { cluster_id }.into_element()]
         } else {
             Vec::new()
         };
+        let copy_mod_files_row: Vec<Element> = if mod_loader {
+            vec![profile_row(
+                generation,
+                "CopyModFilesRow",
+                ToggleRow {
+                    field: ToggleField::CopyModFiles,
+                    cluster_id,
+                    value: profile.copy_mod_files,
+                    global: global.copy_mod_files.unwrap_or(false),
+                }
+                .into_element(),
+            )]
+        } else {
+            Vec::new()
+        };
+        let take_bundles_row: Vec<Element> = if mod_loader && !cluster.uses_bundles() {
+            vec![
+                TakeBundlesRow {
+                    cluster_id,
+                    name: cluster.name.clone(),
+                    mc_version: cluster.mc_version.clone(),
+                    loader: cluster.mc_loader,
+                }
+                .into_element(),
+            ]
+        } else {
+            Vec::new()
+        };
         let problem_mod_row: Vec<Element> = if mod_loader {
             vec![super::FindProblemModRow { cluster_id }.into_element()]
+        } else {
+            Vec::new()
+        };
+
+        let shared_packs_row: Vec<Element> = if cluster.is_isolated() {
+            vec![
+                SharedPacksRow {
+                    cluster_id,
+                    enabled: cluster.uses_shared_packs(),
+                }
+                .into_element(),
+            ]
         } else {
             Vec::new()
         };
@@ -193,6 +253,7 @@ impl Component for ClusterSettings {
                         }
                         .into_element(),
                     )
+                    .child(AccountPromptRow { cluster_id }.into_element())
                     .append_children(sync_row)
                     .child(section_header(t(
                         "oneclient.cluster.settings.section.sharing",
@@ -224,6 +285,9 @@ impl Component for ClusterSettings {
                         }
                         .into_element(),
                     ))
+                    .append_children(shared_packs_row)
+                    .append_children(take_bundles_row)
+                    .append_children(copy_mod_files_row)
                     .append_children(migrate_row)
                     .child(section_header(t(
                         "oneclient.cluster.settings.section.shortcut",
@@ -234,6 +298,7 @@ impl Component for ClusterSettings {
                         generation,
                         "ToggleRow",
                         ToggleRow {
+                            field: ToggleField::Fullscreen,
                             cluster_id,
                             value: profile.force_fullscreen,
                             global: global.force_fullscreen.unwrap_or(false),
@@ -263,6 +328,7 @@ impl Component for ClusterSettings {
                         .into_element(),
                     ))
                     .append_children(graphics_backend_row)
+                    .append_children(game_options_row)
                     .append_children(loader_section)
                     .child(section_header(t("oneclient.cluster.settings.section.java")))
                     .child(profile_row(
@@ -285,6 +351,11 @@ impl Component for ClusterSettings {
                         generation,
                         "GameArgs",
                         text_row(cluster_id, TextField::GameArgs, &profile, &global),
+                    ))
+                    .child(profile_row(
+                        generation,
+                        "LaunchEnv",
+                        text_row(cluster_id, TextField::LaunchEnv, &profile, &global),
                     ))
                     .child(section_header(t(
                         "oneclient.cluster.settings.section.process",
@@ -331,6 +402,7 @@ enum Field {
     MemMax,
     JavaPath,
     BrowserUpdateMode,
+    CopyModFiles,
 }
 
 fn profile_row(generation: u32, slot: &'static str, row: impl IntoElement) -> Element {
@@ -349,6 +421,7 @@ fn clear_update(field: Field) -> ProfileUpdate {
         Field::MemMax => u.mem_max = Patch::Clear,
         Field::JavaPath => u.java_path = Patch::Clear,
         Field::BrowserUpdateMode => u.browser_update_mode = Patch::Clear,
+        Field::CopyModFiles => u.copy_mod_files = Patch::Clear,
     }
     u
 }
@@ -394,8 +467,15 @@ fn override_cell(
         .into_element()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ToggleField {
+    Fullscreen,
+    CopyModFiles,
+}
+
 #[derive(PartialEq)]
 struct ToggleRow {
+    field: ToggleField,
     cluster_id: i64,
     value: Option<bool>,
     global: bool,
@@ -403,6 +483,7 @@ struct ToggleRow {
 
 impl Component for ToggleRow {
     fn render(&self) -> impl IntoElement {
+        let field = self.field;
         let cluster_id = self.cluster_id;
         let overridden = self.value.is_some();
         let global = self.global;
@@ -419,27 +500,44 @@ impl Component for ToggleRow {
                     return;
                 }
                 last.set(v);
-                dispatch.update_cluster_profile(
-                    cluster_id,
-                    ProfileUpdate {
-                        force_fullscreen: Patch::Set(v),
-                        ..Default::default()
-                    },
-                );
+                let mut update = ProfileUpdate::default();
+                match field {
+                    ToggleField::Fullscreen => update.force_fullscreen = Patch::Set(v),
+                    ToggleField::CopyModFiles => update.copy_mod_files = Patch::Set(v),
+                }
+                dispatch.update_cluster_profile(cluster_id, update);
             });
         }
 
         let on_reset: EventHandler<()> = (move |()| {
             last.set(global);
             state.set(global);
-            dispatch.update_cluster_profile(cluster_id, clear_update(Field::ForceFullscreen));
+            dispatch.update_cluster_profile(
+                cluster_id,
+                clear_update(match field {
+                    ToggleField::Fullscreen => Field::ForceFullscreen,
+                    ToggleField::CopyModFiles => Field::CopyModFiles,
+                }),
+            );
         })
         .into();
 
+        let (icon, title, description) = match field {
+            ToggleField::Fullscreen => (
+                IconType::Maximize01,
+                "oneclient.cluster.settings.force_fullscreen.title",
+                "oneclient.cluster.settings.force_fullscreen.description",
+            ),
+            ToggleField::CopyModFiles => (
+                IconType::Copy01,
+                "oneclient.cluster.settings.copy_mod_files.title",
+                "oneclient.cluster.settings.copy_mod_files.description",
+            ),
+        };
         settings_row(
-            IconType::Maximize01,
-            t("oneclient.cluster.settings.force_fullscreen.title"),
-            t("oneclient.cluster.settings.force_fullscreen.description"),
+            icon,
+            t(title),
+            t(description),
             override_cell(toggle(state), overridden, on_reset),
         )
     }
@@ -447,7 +545,6 @@ impl Component for ToggleRow {
 
 #[derive(PartialEq)]
 struct InstanceRow {
-    editable: bool,
     facts: InstanceFacts,
 }
 
@@ -459,24 +556,16 @@ impl Component for InstanceRow {
         let name = self.facts.name.clone();
         let facts = self.facts.clone();
 
-        let editable = self.editable;
-        let description = if editable {
-            t("oneclient.cluster.settings.instance.description.editable")
-        } else {
-            t("oneclient.cluster.settings.instance.description")
-        };
-
         let buttons = rect()
             .horizontal()
             .spacing(8.)
-            .maybe_child(editable.then(|| {
+            .child(
                 Button::new()
                     .small()
                     .secondary()
                     .on_press(move |_| editing.set(true))
-                    .text(t("oneclient.common.edit"))
-                    .into_element()
-            }))
+                    .text(t("oneclient.common.edit")),
+            )
             .child(
                 Button::new()
                     .small()
@@ -491,7 +580,7 @@ impl Component for InstanceRow {
             .child(settings_row(
                 IconType::Pencil01,
                 t("oneclient.cluster.settings.instance.title"),
-                description,
+                t("oneclient.cluster.settings.instance.description"),
                 buttons,
             ))
             .maybe_child(editing.read().then(|| {
@@ -664,6 +753,45 @@ impl Component for VerifyFilesRow {
 }
 
 #[derive(PartialEq)]
+struct TakeBundlesRow {
+    cluster_id: i64,
+    name: String,
+    mc_version: String,
+    loader: GameLoader,
+}
+
+impl Component for TakeBundlesRow {
+    fn render(&self) -> impl IntoElement {
+        let (cluster_id, name) = (self.cluster_id, self.name.clone());
+        let dispatch = use_dispatch();
+        let active = use_game_snapshot().is_active(cluster_id);
+        let busy = use_installs_snapshot().modpack_busy;
+        let enabled = !active && !busy;
+        let bundles = use_available_bundles(self.mc_version.clone(), self.loader);
+        if available_bundles(&bundles).is_none_or(|bundles| bundles.is_empty()) {
+            return rect().into_element();
+        }
+
+        let button = Button::new()
+            .small()
+            .secondary()
+            .enabled(enabled)
+            .maybe(enabled, |el| {
+                el.on_press(move |_| dispatch.take_offered_bundles(cluster_id, name.clone()))
+            })
+            .text(t("oneclient.cluster.settings.take_bundles.button"));
+
+        settings_row(
+            IconType::LayersThree01,
+            t("oneclient.cluster.settings.take_bundles.title"),
+            t("oneclient.cluster.settings.take_bundles.description"),
+            button,
+        )
+        .into_element()
+    }
+}
+
+#[derive(PartialEq)]
 struct ResetInstanceRow {
     cluster_id: i64,
     name: String,
@@ -726,6 +854,76 @@ impl Component for ResetInstanceRow {
                 )
                 .into_element()
             }))
+    }
+}
+
+#[derive(PartialEq)]
+struct SharedPacksRow {
+    cluster_id: i64,
+    enabled: bool,
+}
+
+impl Component for SharedPacksRow {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let enabled = self.enabled;
+        let mutation = use_cluster_mutation();
+
+        let on_toggle: EventHandler<()> = (move |()| {
+            mutation.mutate(ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled: !enabled,
+            });
+        })
+        .into();
+
+        settings_row(
+            IconType::PaintPour,
+            t("oneclient.cluster.settings.shared_packs.title"),
+            t("oneclient.cluster.settings.shared_packs.description"),
+            toggle_controlled(enabled, on_toggle),
+        )
+    }
+}
+
+#[derive(PartialEq)]
+struct AccountPromptRow {
+    cluster_id: i64,
+}
+
+impl Component for AccountPromptRow {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let game = use_game_snapshot();
+        let launching = game.is_launch_pending(cluster_id) || game.is_active(cluster_id);
+        let mut asking = use_state(|| true);
+        let mut saving = use_state(|| false);
+        use_side_effect_with_deps(&launching, move |_| {
+            spawn(async move {
+                asking.set(!load_account_prompt_skipped(cluster_id).await);
+            });
+        });
+
+        let enabled = *asking.read();
+        let on_toggle: EventHandler<()> = (move |()| {
+            if *saving.peek() {
+                return;
+            }
+            saving.set(true);
+            asking.set(!enabled);
+            spawn(async move {
+                save_account_prompt_skipped(cluster_id, enabled).await;
+                saving.set(false);
+            });
+        })
+        .into();
+
+        settings_row(
+            IconType::Users01,
+            t("oneclient.cluster.settings.account_prompt.title"),
+            t("oneclient.cluster.settings.account_prompt.description"),
+            toggle_controlled(enabled, on_toggle),
+        )
     }
 }
 
@@ -1098,6 +1296,7 @@ impl Component for ResolutionRow {
 enum TextField {
     JvmArgs,
     GameArgs,
+    LaunchEnv,
     Pre,
     Wrapper,
     Post,
@@ -1117,6 +1316,12 @@ impl TextField {
                 t("oneclient.cluster.settings.game_args.title"),
                 t("oneclient.cluster.settings.game_args.description"),
                 "--tracy --tracyNoImages",
+            ),
+            Self::LaunchEnv => (
+                IconType::CodeSnippet02,
+                t("oneclient.cluster.settings.launch_env.title"),
+                t("oneclient.cluster.settings.launch_env.description"),
+                "MESA_GL_VERSION_OVERRIDE=4.6",
             ),
             Self::Pre => (
                 IconType::FilePlus02,
@@ -1143,6 +1348,7 @@ impl TextField {
         match self {
             Self::JvmArgs => profile.launch_args.clone(),
             Self::GameArgs => profile.game_args.clone(),
+            Self::LaunchEnv => profile.launch_env.clone(),
             Self::Pre => profile.hook_pre.clone(),
             Self::Wrapper => profile.hook_wrapper.clone(),
             Self::Post => profile.hook_post.clone(),
@@ -1154,6 +1360,7 @@ impl TextField {
         match self {
             Self::JvmArgs => u.launch_args = value,
             Self::GameArgs => u.game_args = value,
+            Self::LaunchEnv => u.launch_env = value,
             Self::Pre => u.hook_pre = value,
             Self::Wrapper => u.hook_wrapper = value,
             Self::Post => u.hook_post = value,
@@ -1208,10 +1415,7 @@ impl Component for TextRow {
                     return;
                 }
                 last.set(raw.clone());
-                let patch = match raw.trim() {
-                    "" => Patch::Clear,
-                    v => Patch::Set(v.to_string()),
-                };
+                let patch = Patch::Set(raw.trim().to_string());
                 dispatch.update_cluster_profile(cluster_id, field.patch(patch));
             });
         }
@@ -1298,11 +1502,35 @@ impl Component for JavaRow {
         })
         .into();
 
+        let manage = Button::new()
+            .small()
+            .ghost()
+            .icon()
+            .tooltip(t("oneclient.cluster.settings.java.manage"))
+            .corner_radius(rounded(7.))
+            .on_press(|_| {
+                let _ = RouterContext::get().push(Route::SettingsJava {});
+            })
+            .child(
+                Icon::new(IconType::Download01)
+                    .size(15.)
+                    .color(colors::fg_secondary()),
+            );
+
         settings_row(
             IconType::CodeSnippet02,
             t("oneclient.cluster.settings.java.title"),
             t("oneclient.cluster.settings.java.description"),
-            override_cell(control, overridden, on_reset),
+            override_cell(
+                rect()
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .spacing(10.)
+                    .child(control)
+                    .child(manage),
+                overridden,
+                on_reset,
+            ),
         )
     }
 }
@@ -1430,39 +1658,36 @@ impl Component for MigrateFromRow {
         let checking = use_release_migration_checking(cluster_id);
         let game = use_game_snapshot();
         let clusters = settled_or_loading(&use_clusters()).unwrap_or_default();
-        let mut picked = use_state(|| None::<i64>);
+        let mut menu_at = use_state(|| None::<(f32, f32)>);
+        let mut creating = use_state(|| false);
+        let is_source = use_is_migration_source(cluster_id);
+        let this = clusters.iter().find(|cluster| cluster.id == cluster_id);
+        let source_loader = this.map(|cluster| cluster.mc_loader);
 
-        let mut sources: Vec<Cluster> = clusters
-            .iter()
-            .find(|cluster| cluster.id == cluster_id)
-            .map(|this| rank_migration_sources(this, &clusters))
+        let routes: Vec<(i64, i64)> = this
+            .map(|this| {
+                rank_migration_sources(this, &clusters)
+                    .iter()
+                    .map(|source| (cluster_id, source.id))
+                    .chain(
+                        rank_migration_targets(this, &clusters)
+                            .iter()
+                            .map(|target| (target.id, cluster_id)),
+                    )
+                    .collect()
+            })
             .unwrap_or_default();
-        let has_partners = !sources.is_empty();
-        let migratable = use_migratable_routes(
-            sources
-                .iter()
-                .map(|source| (cluster_id, source.id))
-                .collect(),
-        );
-        sources.retain(|source| migratable.contains(&(cluster_id, source.id)));
-
-        let selected = picked
-            .read()
-            .and_then(|id| sources.iter().find(|source| source.id == id))
-            .or_else(|| sources.first())
-            .cloned();
-        let selected_pair = selected.as_ref().map(|source| (cluster_id, source.id));
-        let running = selected_pair
-            .is_some_and(|(target, source)| game.is_running(target) || game.is_running(source));
-        let updating = selected_pair.is_some_and(|(target, _)| game.is_checking_updates(target));
+        let has_partners = !routes.is_empty();
+        let migratable = use_migratable_routes(routes.clone());
+        let can_migrate = routes.iter().any(|route| migratable.contains(route));
+        let running = game.is_running(cluster_id);
+        let updating = game.is_checking_updates(cluster_id);
 
         let mut button = Button::new()
             .secondary()
-            .enabled(selected_pair.is_some() && !checking && !running && !updating)
+            .enabled(can_migrate && !checking && !running && !updating)
             .on_press(move |_| {
-                if let Some((target, source)) = selected_pair {
-                    dispatch.open_manual_migration(target, source);
-                }
+                dispatch.open_manual_migration(cluster_id, MigrationDirection::Into, None);
             });
         button = if checking {
             button
@@ -1479,44 +1704,48 @@ impl Component for MigrateFromRow {
         if updating {
             button = button.tooltip(t("oneclient.cluster.settings.migrate.update_check_running"));
         }
+        if !can_migrate {
+            button = button.tooltip(if has_partners {
+                t("oneclient.cluster.settings.migrate.nothing")
+            } else {
+                t("oneclient.cluster.settings.migrate.no_partners")
+            });
+        }
 
-        let picker: Element = if sources.is_empty() {
-            label()
-                .text(if has_partners {
-                    t("oneclient.cluster.settings.migrate.nothing")
-                } else {
-                    t("oneclient.cluster.settings.migrate.no_partners")
-                })
-                .font_size(text_size(12.))
-                .color(colors::fg_secondary())
+        let menu = (*menu_at.read()).map(|(x, y)| {
+            ContextMenu::new(x, y)
+                .action(
+                    IconType::Plus,
+                    t("oneclient.cluster.settings.migrate.new_instance"),
+                    move |()| creating.set(true),
+                )
+                .on_close(move |()| menu_at.set(None))
                 .into_element()
-        } else {
-            ClusterPickerButton {
-                label: selected
-                    .as_ref()
-                    .map(|source| tf("oneclient.cluster.settings.migrate.from", &[&source.name]))
-                    .unwrap_or_default(),
-                selected: selected.as_ref().map(|source| source.id),
-                only: Some(sources.iter().map(|source| source.id).collect()),
-                width: Size::px(220.),
-                height: 34.,
-                disabled: false,
-                on_pick: (move |cluster: Cluster| picked.set(Some(cluster.id))).into(),
-            }
-            .into_element()
-        };
+        });
 
-        settings_row(
-            IconType::Copy01,
-            t("oneclient.cluster.settings.migrate.title"),
-            t("oneclient.cluster.settings.migrate.description"),
-            rect()
-                .horizontal()
-                .cross_align(Alignment::Center)
-                .spacing(8.)
-                .child(picker)
-                .child(button),
-        )
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .child(settings_row(
+                IconType::Copy01,
+                t("oneclient.cluster.settings.migrate.title"),
+                t("oneclient.cluster.settings.migrate.description"),
+                rect()
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .child(button)
+                    .maybe_child(
+                        (is_source && source_loader.is_some() && !checking)
+                            .then(|| kebab_button((move |point| menu_at.set(Some(point))).into())),
+                    ),
+            ))
+            .maybe_child(menu)
+            .maybe_child(source_loader.filter(|_| *creating.read()).map(|loader| {
+                CreateInstanceModal::new(move |()| creating.set(false))
+                    .migrate_from(cluster_id, loader)
+                    .into_element()
+            }))
     }
 }
 
@@ -1596,8 +1825,10 @@ impl Component for CloudSyncRow {
         }
 
         let on = status.is_some();
+        let service_off = cloud.service_off;
         let busy = matches!(status, Some(SyncStatus::Syncing));
         let description = match &status {
+            _ if service_off => t("oneclient.cluster.settings.cloud_sync.unavailable").to_string(),
             None => t("oneclient.cluster.settings.cloud_sync.off").to_string(),
             Some(SyncStatus::Synced) => {
                 t("oneclient.cluster.settings.cloud_sync.synced").to_string()
@@ -1627,9 +1858,11 @@ impl Component for CloudSyncRow {
                 })
                 .into(),
             )
+            .disabled(service_off)
         };
 
         let action = match &status {
+            _ if service_off => None,
             Some(SyncStatus::Conflict { .. }) => {
                 let dispatch = dispatch.clone();
                 Some(
@@ -1674,14 +1907,27 @@ impl Component for CloudSyncRow {
             .maybe_child(action)
             .child(toggle);
 
-        rect()
-            .width(Size::fill())
-            .child(settings_row(
+        let row = if service_off {
+            settings_row_disabled(
                 IconType::DownloadCloud02,
                 t("oneclient.cluster.settings.cloud_sync.title"),
                 description,
                 trailing,
-            ))
+            )
+            .into_element()
+        } else {
+            settings_row(
+                IconType::DownloadCloud02,
+                t("oneclient.cluster.settings.cloud_sync.title"),
+                description,
+                trailing,
+            )
+            .into_element()
+        };
+
+        rect()
+            .width(Size::fill())
+            .child(row)
             .maybe_child(choosing.read().then(|| {
                 SyncFilesModal {
                     cluster_id,
@@ -1689,6 +1935,298 @@ impl Component for CloudSyncRow {
                 }
                 .into_element()
             }))
+            .into_element()
+    }
+}
+
+#[derive(PartialEq)]
+struct GameOptionsRow {
+    cluster_id: i64,
+    game_dir: PathBuf,
+}
+
+impl Component for GameOptionsRow {
+    fn render(&self) -> impl IntoElement {
+        let game = use_game_snapshot();
+        let clusters = settled_or_loading(&use_clusters()).unwrap_or_default();
+        let running = game.is_running(self.cluster_id)
+            || game.running_clusters().any(|id| {
+                clusters
+                    .iter()
+                    .any(|c| c.id == id && c.game_dir().is_ok_and(|dir| dir == self.game_dir))
+            });
+        let mut editing = use_state(|| false);
+
+        let dispatch = use_dispatch();
+        let game_dir = self.game_dir.clone();
+        let has_options = use_has_game_options(game_dir.clone());
+        let button = rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(8.)
+            .child(
+                Button::new()
+                    .small()
+                    .ghost()
+                    .enabled(has_options)
+                    .on_press(move |_| {
+                        dispatch.export_game_options(game_dir.clone(), HashMap::new())
+                    })
+                    .text(t("oneclient.clusters.export.save_file_ellipsis")),
+            )
+            .child(
+                Button::new()
+                    .small()
+                    .secondary()
+                    .enabled(!running)
+                    .maybe(!running, |el| el.on_press(move |_| editing.set(true)))
+                    .text(t("oneclient.cluster.settings.game_options.button")),
+            );
+
+        let row = if running {
+            settings_row_disabled(
+                IconType::Sliders04,
+                t("oneclient.cluster.settings.game_options.title"),
+                t("oneclient.cluster.settings.game_options.locked_running"),
+                button,
+            )
+            .into_element()
+        } else {
+            settings_row(
+                IconType::Sliders04,
+                t("oneclient.cluster.settings.game_options.title"),
+                t("oneclient.cluster.settings.game_options.description"),
+                button,
+            )
+            .into_element()
+        };
+
+        rect()
+            .width(Size::fill())
+            .child(row)
+            .maybe_child((*editing.read()).then(|| {
+                GameOptionsModal {
+                    game_dir: self.game_dir.clone(),
+                    running,
+                    on_close: (move |()| editing.set(false)).into(),
+                }
+                .into_element()
+            }))
+            .into_element()
+    }
+}
+
+#[derive(PartialEq)]
+struct GameOptionsModal {
+    game_dir: PathBuf,
+    running: bool,
+    on_close: EventHandler<()>,
+}
+
+impl Component for GameOptionsModal {
+    fn render(&self) -> impl IntoElement {
+        let dispatch = use_dispatch();
+        let mut options = use_state(|| None::<Option<Vec<(String, String)>>>);
+        let edits = use_state(HashMap::<String, String>::new);
+        let search = use_state(String::new);
+        {
+            let game_dir = self.game_dir.clone();
+            use_hook(move || {
+                spawn(async move {
+                    options.set(Some(oneclient_core::game::read_options(&game_dir).await));
+                });
+            });
+        }
+
+        let close = self.on_close.clone();
+        let cancel = self.on_close.clone();
+        let save = self.on_close.clone();
+        let game_dir = self.game_dir.clone();
+        let loaded = matches!(&*options.read(), Some(Some(_)));
+        let changes = move || match &*options.peek() {
+            Some(Some(entries)) => oneclient_core::game::changed_options(entries, &edits.peek()),
+            _ => HashMap::new(),
+        };
+
+        let query = search.read().to_lowercase();
+        let body = match &*options.read() {
+            None => centered_note(t("oneclient.cluster.settings.loading")).into_element(),
+            Some(None) => {
+                centered_note(t("oneclient.cluster.settings.game_options.missing")).into_element()
+            }
+            Some(Some(entries)) => {
+                let current = edits.peek();
+                let rows: Vec<(String, String)> = entries
+                    .iter()
+                    .filter(|(name, value)| {
+                        let value = current.get(name).unwrap_or(value);
+                        name.to_lowercase().contains(&query)
+                            || value.to_lowercase().contains(&query)
+                    })
+                    .cloned()
+                    .collect();
+                ScrollArea::new()
+                    .width(Size::fill())
+                    .height(Size::px(GAME_OPTIONS_LIST_HEIGHT))
+                    .max_height(Size::window_percent(60.))
+                    .scrollbar_gutter(true)
+                    .lazy(rows.len(), GAME_OPTIONS_ROW_HEIGHT, 4., move |index| {
+                        let (name, value) = &rows[index];
+                        let initial = edits.peek().get(name).unwrap_or(value).clone();
+                        rect()
+                            .key(name.clone())
+                            .width(Size::fill())
+                            .height(Size::fill())
+                            .child(GameOptionField {
+                                name: name.clone(),
+                                boolean: oneclient_core::game::is_boolean_option(name, value),
+                                initial,
+                                edits,
+                            })
+                            .into_element()
+                    })
+                    .into_element()
+            }
+        };
+
+        let content = vec![
+            label()
+                .text(t("oneclient.cluster.settings.game_options.title"))
+                .font_size(text_size(18.))
+                .font_weight(FontWeight::SEMI_BOLD)
+                .color(colors::fg_primary())
+                .into_element(),
+            label()
+                .text(t(
+                    "oneclient.cluster.settings.game_options.modal_description",
+                ))
+                .font_size(text_size(13.))
+                .color(colors::fg_secondary())
+                .into_element(),
+            TextInput::new(search)
+                .search()
+                .clearable()
+                .placeholder(t("oneclient.cluster.settings.game_options.search"))
+                .width(Size::fill())
+                .into_element(),
+            body,
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .content(Content::Flex)
+                .spacing(8.)
+                .child(
+                    Button::new()
+                        .secondary()
+                        .enabled(loaded)
+                        .on_press({
+                            let dispatch = dispatch.clone();
+                            let game_dir = game_dir.clone();
+                            move |_| dispatch.export_game_options(game_dir.clone(), changes())
+                        })
+                        .text(t("oneclient.clusters.export.save_file_ellipsis")),
+                )
+                .child(rect().width(Size::flex(1.)))
+                .child(
+                    Button::new()
+                        .ghost()
+                        .on_press(move |_| cancel.call(()))
+                        .text(t("oneclient.common.cancel")),
+                )
+                .child(
+                    Button::new()
+                        .enabled(loaded && !self.running)
+                        .on_press(move |_| {
+                            dispatch.save_game_options(game_dir.clone(), changes());
+                            save.call(());
+                        })
+                        .text(t("oneclient.common.save")),
+                )
+                .into_element(),
+        ];
+
+        OverlayPopup::new()
+            .on_close(move |()| close.call(()))
+            .child(
+                rect()
+                    .width(Size::window_percent(100.))
+                    .height(Size::window_percent(100.))
+                    .center()
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::px(GAME_OPTIONS_WIDTH))
+                            .max_width(Size::window_percent(92.))
+                            .spacing(16.)
+                            .padding(Gaps::new_all(20.))
+                            .corner_radius(rounded(16.))
+                            .background(colors::page_elevated())
+                            .border(border_all_color(1., colors::component_border()))
+                            .children(content),
+                    ),
+            )
+            .into_element()
+    }
+}
+
+#[derive(PartialEq)]
+struct GameOptionField {
+    name: String,
+    boolean: bool,
+    initial: String,
+    edits: State<HashMap<String, String>>,
+}
+
+impl Component for GameOptionField {
+    fn render(&self) -> impl IntoElement {
+        let mut value = use_state({
+            let initial = self.initial.clone();
+            move || initial
+        });
+        {
+            let name = self.name.clone();
+            let mut edits = self.edits;
+            use_side_effect(move || {
+                let next = value.read().clone();
+                edits.write().insert(name.clone(), next);
+            });
+        }
+
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .cross_align(Alignment::Center)
+            .spacing(12.)
+            .child(
+                label()
+                    .text(self.name.clone())
+                    .width(Size::percent(45.))
+                    .font_size(text_size(13.))
+                    .font_family(theme::mono_font())
+                    .color(colors::fg_primary())
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis),
+            )
+            .child(if self.boolean {
+                let current = value.read().clone();
+                let side = |label: &'static str| SwitchSide {
+                    label,
+                    active: current == label,
+                    accent: true,
+                    on_press: EventHandler::new(move |()| value.set(label.to_string())),
+                };
+                pill_switch([side("false"), side("true")])
+                    .height(Size::px(GAME_OPTIONS_INPUT_HEIGHT))
+                    .into_element()
+            } else {
+                TextInput::new(value)
+                    .compact()
+                    .font_family(theme::mono_font())
+                    .width(Size::fill())
+                    .height(Size::px(GAME_OPTIONS_INPUT_HEIGHT))
+                    .into_element()
+            })
             .into_element()
     }
 }
@@ -1732,7 +2270,7 @@ impl Component for SyncFilesModal {
                 .color(colors::fg_secondary())
                 .into_element(),
         ];
-        content.extend(settings_file_picker(choice));
+        content.extend(settings_file_picker(choice, false));
         content.push(
             rect()
                 .horizontal()

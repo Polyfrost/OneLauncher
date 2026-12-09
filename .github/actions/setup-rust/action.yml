@@ -33,11 +33,13 @@ runs:
 
     - name: Cache Rust
       if: ${{ inputs.restore-cache == 'true' }}
-      uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        key: ${{ inputs.target }}
         save-if: ${{ inputs.save-cache }}
-        shared-key: ${{ inputs.cache-namespace }}
-        # Release builds are long and can fail late (signing, notarization,
-        # upload). Without this the whole compile is thrown away on those runs.
-        cache-on-failure: true
+        shared-key: ${{ inputs.cache-namespace }}${{ inputs.target && format('-{0}', inputs.target) || '' }}
+        # Bump to abandon existing caches: an exact key hit is never re-saved, so a
+        # bad cache sticks. Keep in sync with prune-caches in oneclient_nightly.yml.
+        prefix-key: v1-rust
+        # Must stay false: it also saves on *cancelled* runs, which pins a partial
+        # cache under the exact key.
+        cache-on-failure: false

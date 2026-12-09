@@ -21,6 +21,22 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 
 pub struct CurseForgeProvider;
 
+#[derive(Deserialize)]
+struct CfCategory {
+    id: u32,
+    name: String,
+}
+
+async fn fetch_categories(class_id: u32, ctx: &ContentCtx) -> ContentResult<Vec<CfCategory>> {
+    let mut url = Url::parse(&api_url("/categories"))?;
+    url.query_pairs_mut()
+        .append_pair("gameId", &CURSEFORGE_GAME_ID.to_string())
+        .append_pair("classId", &class_id.to_string());
+    let response: CfData<Vec<CfCategory>> =
+        fetch_json(&ctx.net, Method::GET, url.as_str(), None).await?;
+    Ok(response.data)
+}
+
 #[inline(always)]
 fn api_url(path: &str) -> String {
     format!("{CURSEFORGE_API_URL}{path}")
@@ -40,14 +56,26 @@ impl PackageProvider for CurseForgeProvider {
     ) -> ContentResult<Page<ProjectSummary>> {
         tracing::debug!(query = ?filters.query, "searching curseforge");
         let mut url = Url::parse(&api_url("/mods/search"))?;
+        let class_id = filters
+            .content_type
+            .map(cf_class_id)
+            .unwrap_or(CfClass::Mod as u32);
+
+        let category_ids: Vec<u32> = match filters.categories.as_deref() {
+            Some(names) if !names.is_empty() && names.len() <= 10 => {
+                fetch_categories(class_id, ctx)
+                    .await?
+                    .into_iter()
+                    .filter(|c| names.contains(&c.name))
+                    .map(|c| c.id)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
 
         {
             let mut params = url.query_pairs_mut();
             params.append_pair("gameId", &CURSEFORGE_GAME_ID.to_string());
-            let class_id = filters
-                .content_type
-                .map(cf_class_id)
-                .unwrap_or(CfClass::Mod as u32);
             params.append_pair("classId", &class_id.to_string());
             params.append_pair(
                 "pageSize",
@@ -80,6 +108,12 @@ impl PackageProvider for CurseForgeProvider {
                 .and_then(|l| cf_loader_type(*l))
             {
                 params.append_pair("modLoaderType", &loader.to_string());
+            }
+            if !category_ids.is_empty() {
+                params.append_pair(
+                    "categoryIds",
+                    &serde_json::to_string(&category_ids).unwrap_or_default(),
+                );
             }
         }
 
@@ -151,6 +185,7 @@ impl PackageProvider for CurseForgeProvider {
         let mut url = Url::parse(&api_url(&format!("/mods/{project_id}/files")))?;
         {
             let mut params = url.query_pairs_mut();
+            params.append_pair("pageSize", &limit.min(MAX_PAGE_SIZE).to_string());
             if let Some(v) = game_version {
                 params.append_pair("gameVersion", v);
             }
@@ -158,17 +193,15 @@ impl PackageProvider for CurseForgeProvider {
                 params.append_pair("modLoaderType", &t.to_string());
             }
         }
-        let response: CfPaged<Vec<CfFile>> =
-            fetch_json(&ctx.net, Method::GET, url.as_str(), None).await?;
-
-        let total = response.data.len();
-        let items = response
-            .data
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(VersionSummary::from)
-            .collect();
+        let (files, total) = read_files(offset, limit, |index| {
+            let mut page_url = url.clone();
+            page_url
+                .query_pairs_mut()
+                .append_pair("index", &index.to_string());
+            fetch_json::<CfPaged<Vec<CfFile>>>(&ctx.net, Method::GET, page_url, None)
+        })
+        .await?;
+        let items = files.into_iter().map(VersionSummary::from).collect();
 
         Ok(Page {
             offset,
@@ -184,18 +217,11 @@ impl PackageProvider for CurseForgeProvider {
         content_type: ContentType,
         ctx: &ContentCtx,
     ) -> ContentResult<Vec<String>> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct CfCategory {
-            name: String,
-        }
-        let mut url = Url::parse(&api_url("/categories"))?;
-        url.query_pairs_mut()
-            .append_pair("gameId", &CURSEFORGE_GAME_ID.to_string())
-            .append_pair("classId", &cf_class_id(content_type).to_string());
-        let response: CfData<Vec<CfCategory>> =
-            fetch_json(&ctx.net, Method::GET, url.as_str(), None).await?;
-        Ok(response.data.into_iter().map(|c| c.name).collect())
+        Ok(fetch_categories(cf_class_id(content_type), ctx)
+            .await?
+            .into_iter()
+            .map(|c| c.name)
+            .collect())
     }
 
     #[tracing::instrument(level = "debug", skip(self, ctx))]
@@ -754,6 +780,7 @@ impl From<CfFile> for VersionSummary {
             downloads: f.download_count,
             file_size: f.file_length,
             dependencies: f.dependencies.into_iter().map(Into::into).collect(),
+            blocked: f.download_url.is_none(),
         }
     }
 }
@@ -871,9 +898,99 @@ fn cf_loader_type(loader: GameLoader) -> Option<u8> {
     }
 }
 
+const MAX_PAGE_SIZE: usize = 50;
+const MAX_RESULT_WINDOW: usize = 10_000;
+
+async fn read_files<T, E, F>(
+    offset: usize,
+    limit: usize,
+    mut fetch: impl FnMut(usize) -> F,
+) -> Result<(Vec<T>, usize), E>
+where
+    F: Future<Output = Result<CfPaged<Vec<T>>, E>>,
+{
+    let page_size = limit.min(MAX_PAGE_SIZE);
+    let mut files: Vec<T> = Vec::new();
+    let mut index = offset;
+    let total = loop {
+        let page = fetch(index).await?;
+        let total = page.pagination.total_count.min(MAX_RESULT_WINDOW);
+        let received = page.data.len();
+        index += received;
+        files.extend(page.data);
+        if received == 0
+            || index >= total
+            || files.len() >= limit
+            || index + page_size > MAX_RESULT_WINDOW
+        {
+            break total;
+        }
+    };
+    files.truncate(limit);
+    Ok((files, total))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn read(
+        offset: usize,
+        limit: usize,
+        total_count: usize,
+        fails_at: Option<usize>,
+    ) -> (Result<(Vec<usize>, usize), String>, Vec<usize>) {
+        let page_size = limit.min(MAX_PAGE_SIZE);
+        let mut requested = Vec::new();
+        let result = read_files(offset, limit, |index| {
+            requested.push(index);
+            std::future::ready(if fails_at == Some(index) {
+                Err("timed out".to_string())
+            } else {
+                Ok(CfPaged {
+                    data: (index..total_count.min(index + page_size)).collect(),
+                    pagination: CfPagination {
+                        index,
+                        page_size,
+                        total_count,
+                    },
+                })
+            })
+        })
+        .await;
+        (result, requested)
+    }
+
+    #[tokio::test]
+    async fn file_lists_read_the_pages_the_caller_asked_for() {
+        let (all, requested) = read(0, usize::MAX, 120, None).await;
+        assert_eq!(all, Ok(((0..120).collect(), 120)));
+        assert_eq!(requested, [0, 50, 100]);
+
+        let (page, requested) = read(60, 20, 120, None).await;
+        assert_eq!(page, Ok(((60..80).collect(), 120)));
+        assert_eq!(requested, [60]);
+
+        let (window, requested) = read(0, 75, 120, None).await;
+        assert_eq!(window, Ok(((0..75).collect(), 120)));
+        assert_eq!(requested, [0, 50]);
+
+        let (empty, _) = read(0, 20, 0, None).await;
+        assert_eq!(empty, Ok((Vec::new(), 0)));
+
+        let (capped, requested) = read(0, usize::MAX, 20_000, None).await;
+        assert_eq!(capped, Ok(((0..10_000).collect(), 10_000)));
+        assert_eq!(requested.last(), Some(&9_950));
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_fails_the_whole_list() {
+        let (later, _) = read(0, usize::MAX, 120, Some(100)).await;
+        assert!(later.is_err());
+
+        let (failed, _) = read(0, usize::MAX, 120, Some(0)).await;
+        assert!(failed.is_err());
+    }
 
     #[test]
     fn a_fingerprint_match_needs_the_sha1_to_agree() {
@@ -980,10 +1097,10 @@ mod tests {
             "fileLength": 100
         });
 
-        let version: VersionDetail = serde_json::from_value::<CfFile>(raw)
-            .expect("curseforge file")
-            .into();
+        let file = serde_json::from_value::<CfFile>(raw).expect("curseforge file");
+        assert!(VersionSummary::from(file.clone()).blocked);
 
+        let version: VersionDetail = file.into();
         assert_eq!(version.files[0].url, "");
     }
 }

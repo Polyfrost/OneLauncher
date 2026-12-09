@@ -81,7 +81,18 @@ pub(super) async fn run(
             Ok(())
         }
         AccountCommand::Login { offline: None } => {
-            let session = state.auth.begin_microsoft_login().await?;
+            let session = state
+                .auth
+                .begin_microsoft_login(oneclient_auth::LoginPageCopy {
+                    waiting_heading: "Signing you in".into(),
+                    waiting_body: "Finish signing in with Microsoft in this window.".into(),
+                    success_heading: "You're signed in!".into(),
+                    success_body: "You can close this tab and return to OneClient.".into(),
+                    failed_heading: "Sign-in failed".into(),
+                    failed_body:
+                        "Something went wrong. Close this tab and try again from OneClient.".into(),
+                })
+                .await?;
             out.line(format!(
                 "To sign in, open {} and enter the code {}",
                 accent(&session.device.verification_uri),

@@ -44,11 +44,13 @@ uuid.workspace = true
 bytes.workspace = true
 sys-locale.workspace = true
 sysinfo.workspace = true
+inventory.workspace = true
 
 notify.workspace = true
 
 anyhow.workspace = true
 regex.workspace = true
+emojis.workspace = true
 directories.workspace = true
 
 cargo-packager-updater = "=0.2.3"
@@ -56,6 +58,7 @@ cargo-packager-updater = "=0.2.3"
 # rfd = "=0.17.2"
 # open = "=5.4.0"
 rfd.workspace = true
+url.workspace = true
 
 # clipboard image copy + decode for it
 arboard.workspace = true
@@ -65,6 +68,7 @@ freya-skia-safe.workspace = true
 plusrenderer.workspace = true
 freya.workspace = true
 freya-core.workspace = true
+freya-winit.workspace = true
 pulldown-cmark.workspace = true
 # inlines svg logos embedded in markdown badges as data urls
 base64.workspace = true
@@ -75,8 +79,10 @@ freya-testing.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 mimalloc = "=0.1.52"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+
 [target.'cfg(windows)'.dependencies]
-freya-winit.workspace = true
 windows = { version = "=0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
@@ -131,6 +137,26 @@ timestamp-url = "https://timestamp.digicert.com"
 
 [package.metadata.packager.nsis]
 preinstall-section = """
+Section "-OneClientWaitForExit"
+  ; The updater starts this installer unattended and then quits. The packager's own
+  ; running-app check kills and sleeps a fixed 500 ms without confirming the exit, so
+  ; give the launcher up to 10 s to close by itself first. Interactive installs skip
+  ; this and go straight to the packager's prompt.
+  ${If} $PassiveMode = 1
+  ${OrIf} ${Silent}
+    StrCpy $R1 0
+    oneclient_wait:
+      nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
+      Pop $R0
+      ${If} $R0 = 0
+      ${AndIf} $R1 < 40
+        IntOp $R1 $R1 + 1
+        Sleep 250
+        Goto oneclient_wait
+      ${EndIf}
+  ${EndIf}
+SectionEnd
+
 Section "-OneClientTauriMigration"
   ; Stale Tauri root start-menu shortcut (this build only writes the sub-folder one).
   Delete "$SMPROGRAMS\\${PRODUCTNAME}.lnk"
@@ -161,6 +187,7 @@ SectionEnd
 """
 
 [package.metadata.packager.deb]
+depends = ["libdecor-0-plugin-1-cairo"]
 desktop-template = "distribution/linux/org.polyfrost.oneclient.template"
 
 [package.metadata.packager.appimage]

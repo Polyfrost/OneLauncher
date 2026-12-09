@@ -9,7 +9,8 @@ use oneclient_polyplus::{BlockedPlayer, Friend, FriendRequest, PlayerStatus};
 
 use crate::chat::{ChatConversation, ChatInvite, ChatRoster, FriendRequestStatus};
 use crate::components::{
-    Avatar, ContextMenu, Icon, IconType, LazySection, ScrollArea, TextInput, window_controls_with,
+    Avatar, ContextMenu, Icon, IconType, LazySection, OVERLAY_MAX_LEVEL, ScrollArea, Segment,
+    SegmentedControl, TextInput, window_controls_with,
 };
 use crate::hooks::{
     Actions, use_chat_friend_request, use_chat_invites, use_chat_self_status, use_dispatch,
@@ -41,7 +42,9 @@ pub(super) struct ListPane {
     pub own_id: Uuid,
     pub conversations: Vec<ChatConversation>,
     pub names: Arc<HashMap<Uuid, String>>,
+    pub special_target: bool,
     pub loading: bool,
+    pub more: bool,
     pub error: Option<String>,
     pub active: Option<i32>,
     pub roster: ChatRoster,
@@ -53,16 +56,26 @@ impl Component for ListPane {
     fn render(&self) -> impl IntoElement {
         let query = use_state(String::new);
         let mut group_open = use_state(|| false);
+        let special_filter = use_state(|| SpecialFilter::All);
 
         let tab = self.tab;
-        let active_tab = *tab.read();
+        let active_tab = match *tab.read() {
+            PanelTab::Special if !self.special_target => PanelTab::Chats,
+            tab => tab,
+        };
         let q = query.read().trim().to_lowercase();
 
         let unread = self
             .conversations
             .iter()
-            .filter(|conversation| conversation.unread)
+            .filter(|conversation| conversation.unread && !self.is_special(conversation))
             .count();
+        let special_unread = self.special_target.then(|| {
+            self.conversations
+                .iter()
+                .filter(|conversation| conversation.unread && conversation.special)
+                .count()
+        });
         let incoming = self.roster.requests.incoming.len();
 
         let searching = !q.is_empty();
@@ -85,6 +98,7 @@ impl Component for ListPane {
             PanelTab::Groups => {
                 groups_tab(self, &q, EventHandler::new(move |_| group_open.set(true)))
             }
+            PanelTab::Special => special_tab(self, &q, special_filter),
         };
 
         let group_friends = self.roster.friends.clone();
@@ -107,6 +121,8 @@ impl Component for ListPane {
                     .padding(Gaps::new(0., 16., 12., 16.))
                     .child(
                         TextInput::new(query)
+                            .search()
+                            .clearable()
                             .width(Size::fill())
                             .height(Size::px(32.))
                             .font_size(text_size(12.))
@@ -120,7 +136,7 @@ impl Component for ListPane {
                     ),
             )
             .child(InvitesCard { view: self.view })
-            .child(tab_strip(active_tab, unread, incoming, move |next| {
+            .child(tab_strip(active_tab, unread, incoming, special_unread, move |next| {
                 let mut tab = tab;
                 tab.set(next);
             }))
@@ -641,6 +657,7 @@ fn tab_strip(
     active: PanelTab,
     unread: usize,
     incoming: usize,
+    special: Option<usize>,
     on_pick: impl Fn(PanelTab) + Clone + 'static,
 ) -> impl IntoElement {
     let tab = |kind: PanelTab, text: &'static str, count: usize| {
@@ -704,7 +721,10 @@ fn tab_strip(
                     t("oneclient.chat.tabs.friends"),
                     incoming,
                 ))
-                .child(tab(PanelTab::Groups, t("oneclient.chat.tabs.groups"), 0)),
+                .child(tab(PanelTab::Groups, t("oneclient.chat.tabs.groups"), 0))
+                .maybe_child(special.map(|unread| {
+                    tab(PanelTab::Special, t("oneclient.chat.tabs.special"), unread)
+                })),
         )
 }
 
@@ -745,6 +765,39 @@ fn keyed_row(key: impl Hash, row: impl IntoElement) -> Element {
         .into_element()
 }
 
+/// Requests the next page of conversations each time it renders with a new
+/// count: it sits at the end of a list, so it only renders once that end
+/// scrolls into view (or the filtered list is empty)
+#[derive(PartialEq)]
+struct MoreChats {
+    loaded: usize,
+}
+
+impl Component for MoreChats {
+    fn render(&self) -> impl IntoElement {
+        use_dispatch().load_more_chats();
+        rect()
+    }
+}
+
+impl ListPane {
+    /// The page trigger for the row at `index` of `count`, only on the last
+    fn more_at(&self) -> impl Fn(usize, usize) -> Option<MoreChats> + 'static {
+        let (more, loaded) = (self.more, self.conversations.len());
+        move |index, count| (more && index + 1 >= count).then_some(MoreChats { loaded })
+    }
+}
+
+fn paged_row(key: impl Hash, row: impl IntoElement, more: Option<MoreChats>) -> Element {
+    rect()
+        .key(key)
+        .width(Size::fill())
+        .height(Size::fill())
+        .child(row)
+        .maybe_child(more)
+        .into_element()
+}
+
 fn list_hint(text: impl Into<String>) -> Element {
     rect()
         .width(Size::fill())
@@ -766,17 +819,23 @@ fn chats_tab(pane: &ListPane, query: &str) -> Element {
     let conversations: Vec<ChatConversation> = pane
         .conversations
         .iter()
+        .filter(|conversation| !pane.is_special(conversation))
         .filter(|conversation| chat_matches(conversation, own_id, &pane.names, query))
         .cloned()
         .collect();
     let count = conversations.len();
     if count == 0 {
-        return list_hint(t("oneclient.chat.list.no_results"));
+        return rect()
+            .width(Size::fill())
+            .child(list_hint(t("oneclient.chat.list.no_results")))
+            .maybe_child(pane.more_at()(0, 0))
+            .into_element();
     }
 
     let expanded = pane.expanded;
     let active = pane.active;
     let view = pane.view;
+    let more_at = pane.more_at();
 
     ScrollArea::new()
         .width(Size::fill())
@@ -784,7 +843,7 @@ fn chats_tab(pane: &ListPane, query: &str) -> Element {
         .padding(LIST_PADDING)
         .lazy(count, CHAT_ROW_HEIGHT_PX, LIST_ROW_GAP_PX, move |index| {
             let conversation = conversations[index].clone();
-            keyed_row(
+            paged_row(
                 conversation.id,
                 ChatRow {
                     selected: expanded
@@ -794,6 +853,7 @@ fn chats_tab(pane: &ListPane, query: &str) -> Element {
                     own_id,
                     view,
                 },
+                more_at(index, count),
             )
         })
         .into_element()
@@ -821,7 +881,8 @@ impl Component for ChatRow {
         let title = conversation_title(&self.conversation, counterpart.map(|_| name));
 
         let is_group = self.conversation.kind.is_shared();
-        let preview = self.conversation.preview.clone().map(|text| {
+        let preview = self.conversation.preview.as_deref().map(|text| {
+            let text = crate::chat::expand_shortcodes(text);
             if self.conversation.preview_sender == Some(self.own_id) {
                 tf("oneclient.chat.list.preview_you", &[&text])
             } else if is_group && self.conversation.preview_sender.is_some() {
@@ -1350,6 +1411,7 @@ impl Component for FriendRow {
             let remove = dispatch.clone();
             let block = dispatch.clone();
             ContextMenu::new(x, y)
+                .overlay_level(OVERLAY_MAX_LEVEL)
                 .title(name.clone())
                 .on_close(move |_| menu.set(None))
                 .action(
@@ -1472,7 +1534,7 @@ fn groups_tab(pane: &ListPane, query: &str, on_create: EventHandler<()>) -> Elem
     let groups: Vec<ChatConversation> = pane
         .conversations
         .iter()
-        .filter(|conversation| conversation.kind.is_shared())
+        .filter(|conversation| conversation.kind.is_shared() && !pane.is_special(conversation))
         .filter(|conversation| {
             query.is_empty()
                 || conversation_title(conversation, None)
@@ -1483,6 +1545,9 @@ fn groups_tab(pane: &ListPane, query: &str, on_create: EventHandler<()>) -> Elem
         .collect();
     let count = groups.len();
     let view = pane.view;
+    let more_at = pane.more_at();
+    // An empty filtered view may just not have reached its matches yet
+    let more_if_empty = more_at(0, 0).filter(|_| count == 0);
 
     let list = if groups.is_empty() {
         hint(t("oneclient.chat.groups.empty")).into_element()
@@ -1493,7 +1558,11 @@ fn groups_tab(pane: &ListPane, query: &str, on_create: EventHandler<()>) -> Elem
             .padding(BELOW_PINNED_PADDING)
             .lazy(count, CHAT_ROW_HEIGHT_PX, LIST_ROW_GAP_PX, move |index| {
                 let conversation = groups[index].clone();
-                keyed_row(conversation.id, GroupRow { conversation, view })
+                paged_row(
+                    conversation.id,
+                    GroupRow { conversation, view },
+                    more_at(index, count),
+                )
             })
             .into_element()
     };
@@ -1514,6 +1583,96 @@ fn groups_tab(pane: &ListPane, query: &str, on_create: EventHandler<()>) -> Elem
                 )),
         )
         .child(list)
+        .maybe_child(more_if_empty)
+        .into_element()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecialFilter {
+    All,
+    Awaiting,
+    Responded,
+}
+
+impl ListPane {
+    fn is_special(&self, conversation: &ChatConversation) -> bool {
+        self.special_target && conversation.special
+    }
+}
+
+fn special_tab(pane: &ListPane, query: &str, filter: State<SpecialFilter>) -> Element {
+    let own_id = pane.own_id;
+    let shown = *filter.read();
+    let chats: Vec<ChatConversation> = pane
+        .conversations
+        .iter()
+        .filter(|conversation| conversation.special)
+        .filter(|conversation| match shown {
+            SpecialFilter::All => true,
+            SpecialFilter::Awaiting => conversation.awaiting_reply,
+            SpecialFilter::Responded => !conversation.awaiting_reply,
+        })
+        .filter(|conversation| chat_matches(conversation, own_id, &pane.names, query))
+        .cloned()
+        .collect();
+    let count = chats.len();
+    let expanded = pane.expanded;
+    let active = pane.active;
+    let view = pane.view;
+    let more_at = pane.more_at();
+    // An empty filtered view may just not have reached its matches yet
+    let more_if_empty = more_at(0, 0).filter(|_| count == 0);
+
+    let list = if chats.is_empty() {
+        hint(t("oneclient.chat.special.empty")).into_element()
+    } else {
+        ScrollArea::new()
+            .width(Size::fill())
+            .height(Size::flex(1.0))
+            .padding(BELOW_PINNED_PADDING)
+            .lazy(count, CHAT_ROW_HEIGHT_PX, LIST_ROW_GAP_PX, move |index| {
+                let conversation = chats[index].clone();
+                paged_row(
+                    conversation.id,
+                    ChatRow {
+                        selected: expanded
+                            && *view.read() == PanelView::Chat
+                            && active == Some(conversation.id),
+                        conversation,
+                        own_id,
+                        view,
+                    },
+                    more_at(index, count),
+                )
+            })
+            .into_element()
+    };
+
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .height(Size::fill())
+        .content(Content::Flex)
+        .child(
+            rect()
+                .width(Size::fill())
+                .padding(PINNED_PADDING)
+                .main_align(Alignment::Center)
+                .child(
+                    SegmentedControl::new(filter)
+                        .height(32.)
+                        .equal_width(88.)
+                        .segments([
+                            Segment::new(SpecialFilter::All).label(t("oneclient.chat.special.all")),
+                            Segment::new(SpecialFilter::Awaiting)
+                                .label(t("oneclient.chat.special.awaiting")),
+                            Segment::new(SpecialFilter::Responded)
+                                .label(t("oneclient.chat.special.responded")),
+                        ]),
+                ),
+        )
+        .child(list)
+        .maybe_child(more_if_empty)
         .into_element()
 }
 
@@ -1718,6 +1877,7 @@ mod tests {
             preview_sender: None,
             last_activity: None,
             special: false,
+            awaiting_reply: false,
         }
     }
 
@@ -1748,7 +1908,9 @@ mod tests {
                 own_id: Uuid::nil(),
                 conversations: (0..200).map(group).collect(),
                 names: Arc::default(),
+                special_target: false,
                 loading: false,
+                more: false,
                 error: None,
                 active: None,
                 roster: ChatRoster {

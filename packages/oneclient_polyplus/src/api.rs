@@ -11,17 +11,20 @@ use uuid::Uuid;
 
 use oneclient_auth::MinecraftAccount;
 
-use crate::session::{build_socket_client, login};
+use crate::session::{build_socket_client, login, refresh};
 use crate::{PlusError, REQUEST_TIMEOUT, base_url, plus_blocked};
 
 pub(crate) const TOKEN_LIFETIME: Duration = Duration::from_secs(100 * 60);
+const TOKEN_EXPIRY: Duration = Duration::from_secs(115 * 60);
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 static CLIENT: LazyLock<Result<reqwest::Client, String>> =
     LazyLock::new(|| build_socket_client().map_err(|err| err.to_string()));
 
-static TOKENS: LazyLock<Mutex<HashMap<(String, Uuid), (String, Instant)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type CachedTokens = HashMap<(String, Uuid), (String, Instant)>;
+
+static TOKENS: LazyLock<Mutex<CachedTokens>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +40,10 @@ pub enum BodySlot {
     Boots,
     Shoulder,
     Pet,
+    Tail,
+    Nameplate,
+    EffectA,
+    EffectB,
     #[serde(other)]
     Unknown,
 }
@@ -55,6 +62,8 @@ pub enum CosmeticType {
     Boots,
     Shoulder,
     Pet,
+    Nameplate,
+    Effect,
     #[serde(other)]
     Unknown,
 }
@@ -72,6 +81,9 @@ impl CosmeticType {
             Self::Boots => Some(BodySlot::Boots),
             Self::Shoulder => Some(BodySlot::Shoulder),
             Self::Pet => Some(BodySlot::Pet),
+            Self::Nameplate => Some(BodySlot::Nameplate),
+            // Moments only allow `effect_b`, which their `allowed_slots` say
+            Self::Effect => Some(BodySlot::EffectA),
             Self::Emote | Self::Unknown => None,
         }
     }
@@ -89,13 +101,21 @@ pub struct CosmeticVariant {
     pub url: Option<String>,
     #[serde(default)]
     pub cover_url: Option<String>,
+    /// The colorway or nameplate variant this picks from a shared bundle
+    #[serde(default)]
+    pub variant_key: Option<String>,
     #[serde(default)]
     pub hash: String,
 }
 
+/// Group ids and ungrouped cosmetic ids overlap, so an id alone is ambiguous
+pub type GroupKey = (i32, bool);
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CosmeticGroup {
     pub id: i32,
+    #[serde(default)]
+    pub grouped: bool,
     #[serde(rename = "type")]
     pub kind: CosmeticType,
     pub name: String,
@@ -106,6 +126,10 @@ pub struct CosmeticGroup {
 }
 
 impl CosmeticGroup {
+    pub fn key(&self) -> GroupKey {
+        (self.id, self.grouped)
+    }
+
     pub fn ui_variants(&self) -> Vec<&CosmeticVariant> {
         let mut seen: Vec<&str> = Vec::new();
         let mut out = Vec::new();
@@ -240,23 +264,59 @@ pub(crate) fn client() -> Result<&'static reqwest::Client, PlusError> {
         .map_err(|err| PlusError::Client(err.clone()))
 }
 
-pub(crate) async fn token_for(account: &MinecraftAccount, stale: Option<&str>) -> Result<String, PlusError> {
+pub(crate) async fn token_for(
+    account: &MinecraftAccount,
+    stale: Option<&str>,
+) -> Result<String, PlusError> {
     let key = (base_url(), account.id);
     let mut tokens = TOKENS.lock().await;
-    if let Some((token, issued)) = tokens.get(&key)
+    let cached = tokens
+        .get(&key)
+        .filter(|(token, _)| stale != Some(token.as_str()))
+        .cloned();
+    if let Some((token, issued)) = &cached
         && issued.elapsed() < TOKEN_LIFETIME
-        && stale != Some(token.as_str())
     {
         return Ok(token.clone());
     }
 
-    let token = login(client()?, account).await?;
+    let renewable = cached
+        .filter(|(_, issued)| issued.elapsed() < TOKEN_EXPIRY)
+        .map(|(token, _)| token);
+    let token = match renewable {
+        Some(token) => match refresh(client()?, &token).await {
+            Ok(token) => token,
+            Err(err) if err.status().is_some_and(|status| (400..500).contains(&status)) => {
+                login(client()?, account).await?
+            }
+            Err(err) => return Err(err),
+        },
+        None => login(client()?, account).await?,
+    };
     tokens.insert(key, (token.clone(), Instant::now()));
     Ok(token)
 }
 
+pub async fn launch_token(account: &MinecraftAccount) -> Option<String> {
+    if plus_blocked() || !account.is_microsoft() {
+        return None;
+    }
+
+    match tokio::time::timeout(HANDOFF_TIMEOUT, token_for(account, None)).await {
+        Ok(Ok(token)) => Some(token),
+        Ok(Err(err)) => {
+            tracing::debug!("[plus] no token to hand to the game: {err}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 pub(crate) async fn forget_token(account: Uuid) {
-    TOKENS.lock().await.retain(|(_, owner), _| *owner != account);
+    TOKENS
+        .lock()
+        .await
+        .retain(|(_, owner), _| *owner != account);
 }
 
 pub(crate) async fn send_authorized(
@@ -423,26 +483,119 @@ pub async fn download(url: &str) -> Result<Bytes, PlusError> {
     Ok(response.bytes().await?)
 }
 
-pub async fn cape_texture(url: &str) -> Result<Bytes, PlusError> {
+pub async fn cape_texture(url: &str, cape: bool) -> Result<(Bytes, Option<Bytes>), PlusError> {
     let bytes = download(url).await?;
     if !bytes.starts_with(b"PK") {
-        return Ok(bytes);
+        return Ok((bytes, None));
     }
 
-    let entry = polyio::read_zip_bytes_entry(bytes.to_vec(), |name| {
-        let file = name.rsplit('/').next().unwrap_or(name);
-        let texture = !name.contains("__MACOSX")
-            && !file.starts_with("._")
-            && file.to_ascii_lowercase().ends_with(".png");
-        let preferred = name.starts_with("textures/") || name.contains("/textures/");
-        texture.then_some(u8::from(!preferred))
+    let entries = polyio::read_zip_bytes_entries(bytes.to_vec(), |name| {
+        let file = file_name(name).to_ascii_lowercase();
+        !is_resource_fork(name) && file.ends_with(".png") && !file.ends_with(".idx.png")
     })
     .await
     .map_err(|err| PlusError::Asset(err.to_string()))?;
+    let mut names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    let preferred = |name: &&str| !(name.starts_with("textures/") || name.contains("/textures/"));
+    let texture = cape
+        .then(|| cape_base(&names))
+        .flatten()
+        .or_else(|| {
+            names
+                .iter()
+                .copied()
+                .filter(|name| !cape || cape_glow_stem(name).is_none())
+                .min_by_key(preferred)
+        })
+        .or_else(|| names.iter().copied().min_by_key(preferred))
+        .ok_or_else(|| PlusError::Asset("the cape has no texture".into()))?;
+    let data = |wanted: &str| {
+        entries
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, data)| Bytes::copy_from_slice(data))
+    };
+    let base = data(texture).unwrap_or_default();
+    let glow = cape
+        .then(|| cape_glow(&names, texture))
+        .flatten()
+        .and_then(data);
+    Ok((base, glow))
+}
 
-    entry
-        .map(|(_, data)| Bytes::from(data))
-        .ok_or_else(|| PlusError::Asset("the cape has no texture".into()))
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+pub fn is_resource_fork(path: &str) -> bool {
+    path.contains("__MACOSX") || file_name(path).starts_with("._")
+}
+
+pub fn cape_base<'a>(names: &[&'a str]) -> Option<&'a str> {
+    names
+        .iter()
+        .copied()
+        .filter(|name| file_name(name).eq_ignore_ascii_case("cape.png"))
+        .min()
+}
+
+const CAPE_GLOW_SUFFIXES: [&str; 4] = ["_glow.png", ".glow.png", "_emissive.png", ".emissive.png"];
+
+pub fn cape_glow_stem(path: &str) -> Option<String> {
+    let file = file_name(path).to_ascii_lowercase();
+    CAPE_GLOW_SUFFIXES
+        .iter()
+        .find_map(|suffix| file.strip_suffix(suffix).map(str::to_string))
+}
+
+pub fn cape_glow<'a>(names: &[&'a str], texture: &str) -> Option<&'a str> {
+    let stem = |path: &str| {
+        let file = file_name(path).to_ascii_lowercase();
+        match file.rsplit_once('.') {
+            Some((stem, _)) => stem.to_string(),
+            None => file,
+        }
+    };
+    let mut sorted = names.to_vec();
+    sorted.sort_unstable();
+    let glows: Vec<(&str, String)> = sorted
+        .iter()
+        .filter(|name| **name != texture)
+        .filter_map(|name| Some((*name, cape_glow_stem(name)?)))
+        .collect();
+    let stems: Vec<String> = sorted.iter().map(|name| stem(name)).collect();
+    let texture = stem(texture);
+    glows
+        .iter()
+        .find(|(_, glow)| *glow == texture)
+        .or_else(|| glows.iter().find(|(_, glow)| !stems.contains(glow)))
+        .map(|(name, _)| *name)
+}
+
+fn add_glow(base: &mut image::RgbaImage, glow: &[u8]) -> bool {
+    let Ok(glow) = image::load_from_memory(glow) else {
+        return false;
+    };
+    let glow = glow.to_rgba8();
+    if base.dimensions() != glow.dimensions() {
+        return false;
+    }
+    for (pixel, add) in base.pixels_mut().zip(glow.pixels()) {
+        let [r, g, b, a] = pixel.0.map(f32::from);
+        let [gr, gg, gb, ga] = add.0.map(f32::from);
+        let alpha = (a + ga).min(255.);
+        if alpha == 0. {
+            continue;
+        }
+        let channel = |base: f32, glow: f32| {
+            ((base * a + glow * ga).min(255. * 255.) / alpha)
+                .round()
+                .min(255.) as u8
+        };
+        pixel.0 = [channel(r, gr), channel(g, gg), channel(b, gb), alpha as u8];
+    }
+    true
 }
 
 pub async fn bundle_files(url: &str) -> Result<Vec<(String, Bytes)>, PlusError> {
@@ -456,7 +609,7 @@ pub async fn bundle_files(url: &str) -> Result<Vec<(String, Bytes)>, PlusError> 
         return Ok(vec![(name.to_string(), bytes)]);
     }
 
-    let entries = polyio::read_zip_bytes_entries(bytes.to_vec())
+    let entries = polyio::read_zip_bytes_entries(bytes.to_vec(), |_| true)
         .await
         .map_err(|err| PlusError::Asset(err.to_string()))?;
     Ok(entries
@@ -488,6 +641,9 @@ pub struct StoreVariant {
     pub asset_id: Option<i32>,
     #[serde(default)]
     pub cover_asset_id: Option<i32>,
+    /// Looping animated WebP for cosmetics that move
+    #[serde(default)]
+    pub preview_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -533,6 +689,8 @@ pub struct StoreItem {
     #[serde(default)]
     pub cover_asset_id: Option<i32>,
     #[serde(default)]
+    pub preview_url: Option<String>,
+    #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub tags: StoreTags,
@@ -551,6 +709,7 @@ impl StoreItem {
                 variant_order: 0,
                 asset_id: self.asset_id,
                 cover_asset_id: self.cover_asset_id,
+                preview_url: self.preview_url.clone(),
             }],
         }
     }
@@ -593,6 +752,24 @@ impl StoreItem {
 struct StoreSearch {
     #[serde(default)]
     results: Vec<StoreItem>,
+}
+
+/// One row of the search bar's live dropdown
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct StoreSuggestion {
+    /// The representative variant, the same id `/cosmetics/search` returns
+    pub id: i32,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: CosmeticType,
+    #[serde(default)]
+    pub cover_asset_id: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct SuggestResponse {
+    #[serde(default)]
+    cosmetics: Vec<StoreSuggestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -641,8 +818,11 @@ struct StoreView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct CheckoutResponse {
-    url: String,
+pub struct Checkout {
+    pub url: String,
+    /// The basket was free and already granted, so there is nothing to open
+    #[serde(default)]
+    pub completed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -729,6 +909,15 @@ pub async fn search_store(
         .results)
 }
 
+/// Best store matches for `text` while typing, up to 5
+pub async fn suggest_store(text: &str) -> Result<Vec<StoreSuggestion>, PlusError> {
+    Ok(
+        get_public::<SuggestResponse>("/cosmetics/suggest", &[("text", text.to_string())])
+            .await?
+            .cosmetics,
+    )
+}
+
 pub async fn search_bundles(per_page: u32) -> Result<Vec<BundleInfo>, PlusError> {
     let query = [("nb", per_page.clamp(1, 100).to_string())];
     Ok(get_public::<BundleSearch>("/bundles/search", &query)
@@ -748,19 +937,40 @@ pub async fn store_product_id(id: i32) -> Result<Option<String>, PlusError> {
 pub async fn create_checkout(
     account: &MinecraftAccount,
     products: &[String],
-) -> Result<String, PlusError> {
+) -> Result<Checkout, PlusError> {
     let body = serde_json::json!({
         "player": account.id.hyphenated().to_string(),
         "products": products,
     });
-    Ok(json_authorized::<CheckoutResponse>(
-        account,
-        Method::POST,
-        "/v1/checkout/create",
-        Some(&body),
-    )
-    .await?
-    .url)
+    json_authorized(account, Method::POST, "/v1/checkout/create", Some(&body)).await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Granted {
+    Cosmetic {
+        #[serde(default)]
+        cosmetic_ids: Vec<i32>,
+        #[serde(default)]
+        emote_ids: Vec<i32>,
+    },
+    Coupon {
+        code: String,
+    },
+    External {
+        name: String,
+        message: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+pub async fn redeem_gift_code(
+    account: &MinecraftAccount,
+    code: &str,
+) -> Result<Vec<Granted>, PlusError> {
+    let body = serde_json::json!({ "code": code });
+    json_authorized(account, Method::POST, "/v1/gift-codes/redeem", Some(&body)).await
 }
 
 pub async fn transactions(account: &MinecraftAccount) -> Result<Vec<Transaction>, PlusError> {
@@ -784,16 +994,19 @@ const MAX_STRIPES: usize = 3;
 const MIN_STRIPE_SHARE: f32 = 0.08;
 
 pub async fn swatch_art(url: &str, cape: bool) -> Result<SwatchArt, PlusError> {
-    let bytes = cape_texture(url).await?;
-    tokio::task::spawn_blocking(move || build_swatch(&bytes, cape))
+    let (bytes, glow) = cape_texture(url, cape).await?;
+    tokio::task::spawn_blocking(move || build_swatch(&bytes, glow.as_deref(), cape))
         .await
         .map_err(|err| PlusError::Asset(err.to_string()))?
 }
 
-fn build_swatch(bytes: &[u8], cape: bool) -> Result<SwatchArt, PlusError> {
-    let image = image::load_from_memory(bytes)
+pub fn build_swatch(bytes: &[u8], glow: Option<&[u8]>, cape: bool) -> Result<SwatchArt, PlusError> {
+    let mut image = image::load_from_memory(bytes)
         .map_err(|err| PlusError::Asset(err.to_string()))?
         .to_rgba8();
+    if let Some(glow) = glow {
+        add_glow(&mut image, glow);
+    }
     if cape {
         let unit = if image.width() as f32 >= CAPE_TEXTURE_WIDTH {
             image.width() as f32 / CAPE_TEXTURE_WIDTH
@@ -871,7 +1084,7 @@ mod tests {
                 "variants": [{"id": 9, "name": "Blue", "allowed_slots": ["cape"], "hash": "x",
                     "cover_url": "https://example.com/c.png"}]
             }, {
-                "id": 5, "type": "future_thing", "name": "New", "allowed_slots": ["tail"], "variants": []
+                "id": 5, "type": "future_thing", "name": "New", "allowed_slots": ["future_slot"], "variants": []
             }],
             "emotes": [{"id": 30, "name": "Wave", "hash": "y"}],
             "equipped": {"cape": 9},
@@ -887,6 +1100,27 @@ mod tests {
             player.cosmetics[0].variants[0].cover_url.as_deref(),
             Some("https://example.com/c.png")
         );
+    }
+
+    #[test]
+    fn parses_nameplates_and_effects() {
+        let json = r#"{"cosmetics": [
+            {"id": 4, "grouped": true, "type": "nameplate", "name": "Plate", "allowed_slots": ["nameplate"],
+             "variants": [{"id": 9, "name": "Gold", "allowed_slots": ["nameplate"], "variant_key": "gold"}]},
+            {"id": 4, "grouped": false, "type": "effect", "name": "Moment", "allowed_slots": ["effect_b"],
+             "variants": [{"id": 4, "name": "Moment", "allowed_slots": ["effect_b"]}]}
+        ], "equipped": {"nameplate": 9, "effect_a": 1, "effect_b": 4, "tail": 2}}"#;
+        let player: PlayerCosmetics = serde_json::from_str(json).unwrap();
+        let [plate, moment] = &player.cosmetics[..] else {
+            panic!("expected two groups");
+        };
+        assert_ne!(plate.key(), moment.key());
+        assert_eq!(plate.kind, CosmeticType::Nameplate);
+        assert_eq!(plate.variants[0].variant_key.as_deref(), Some("gold"));
+        assert_eq!(moment.kind, CosmeticType::Effect);
+        assert_eq!(player.equipped.len(), 4);
+        assert_eq!(player.equipped.get(&BodySlot::EffectB), Some(&4));
+        assert_eq!(player.equipped.get(&BodySlot::Tail), Some(&2));
     }
 
     #[test]
@@ -956,14 +1190,14 @@ mod tests {
         cape.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let bytes = png.into_inner();
 
-        match build_swatch(&bytes, true).unwrap() {
+        match build_swatch(&bytes, None, true).unwrap() {
             SwatchArt::Picture(front) => {
                 let decoded = image::load_from_memory(&front).unwrap();
                 assert_eq!((decoded.width(), decoded.height()), (10, 16));
             }
             other => panic!("expected a picture, got {other:?}"),
         }
-        match build_swatch(&bytes, false).unwrap() {
+        match build_swatch(&bytes, None, false).unwrap() {
             SwatchArt::Stripes(colors) => assert_eq!(colors, vec![[0xC8, 0x18, 0x18]]),
             other => panic!("expected stripes, got {other:?}"),
         }
@@ -1072,5 +1306,47 @@ mod tests {
             Some(hash)
         );
         assert_eq!(texture_hash("https://example.com/not-a-hash"), None);
+    }
+
+    #[test]
+    fn picks_the_glow_named_after_the_cape() {
+        let names = ["cape.png", "cape_glow.png", "zzz_glow.png"];
+        assert_eq!(cape_glow(&names, "cape.png"), Some("cape_glow.png"));
+        let named = [
+            "cape_red.png",
+            "cape_red_glow.png",
+            "cape_blue.png",
+            "cape_blue.emissive.png",
+        ];
+        assert_eq!(
+            cape_glow(&named, "cape_blue.png"),
+            Some("cape_blue.emissive.png")
+        );
+        assert_eq!(
+            cape_glow(&["art.png", "art_glow.png", "cape.png"], "cape.png"),
+            None
+        );
+        assert_eq!(cape_glow(&["cape.png"], "cape.png"), None);
+        assert_eq!(cape_glow(&["halo_glow.png"], "halo_glow.png"), None);
+    }
+
+    #[test]
+    fn swatches_add_the_glow() {
+        let image = |pixel: [u8; 4]| image::RgbaImage::from_pixel(2, 1, image::Rgba(pixel));
+        let mut glow = std::io::Cursor::new(Vec::new());
+        image([200, 100, 50, 255])
+            .write_to(&mut glow, image::ImageFormat::Png)
+            .unwrap();
+        let glow = glow.into_inner();
+        let added = |pixel: [u8; 4]| {
+            let mut base = image(pixel);
+            assert!(add_glow(&mut base, &glow));
+            base.get_pixel(0, 0).0
+        };
+        assert_eq!(added([0, 0, 0, 0]), [200, 100, 50, 255]);
+        assert_eq!(added([100, 200, 0, 255]), [255, 255, 50, 255]);
+
+        assert!(!add_glow(&mut image::RgbaImage::new(4, 4), &glow));
+        assert!(!add_glow(&mut image([0; 4]), b"not a png"));
     }
 }

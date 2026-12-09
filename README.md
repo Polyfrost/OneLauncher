@@ -14,26 +14,41 @@ OneClient is a Minecraft client featuring fully 100% open-source components, off
 You can install the latest release of OneClient from our website: [https://polyfrost.org/projects/oneclient](https://polyfrost.org/projects/oneclient)
 as well as our [GitHub releases](https://github.com/Polyfrost/OneLauncher/releases/latest).
 
-| Windows (x86_64) | macOS (Intel & Apple Silicon) | Linux (x86_64)                                          |
-|------------------|-------------------------------|---------------------------------------------------------|
+| Windows (x86_64 & ARM64) | macOS (Intel & Apple Silicon) | Linux (x86_64)                                          |
+|--------------------------|-------------------------------|---------------------------------------------------------|
 | Installer 🔄      | DMG 🔄                        | AppImage 🔄                                             |
 |                  | App Bundle 🔄                 | DEB                                                     |
 |                  |                               | RPM                                                     |
 |                  |                               | *[RPM (COPR)](https://copr.fedorainfracloud.org/coprs/polyfrost/OneClient/) 🔄 |
-|                  |                               | [AUR](https://aur.archlinux.org/packages/oneclient-bin) |
+|                  |                               | [AUR](https://aur.archlinux.org/packages/oneclient-bin)|
+|                  |                               | Flatpak|
 
 > 🔄 = Has support for autoupdating built-in
 
 <details>
 
+<summary><h3>Flatpak Installation</h3></summary>
+
+On most big distros, you can just double-click the .flatpak file to install it. You can also:
+1. First, navigate to the folder the .flatpak was downloaded in: (e.g. Downloads)
+```
+cd Downloads
+```
+2. You can then install the package: (change filename with the one you downloaded)
+```
+flatpak install ./OneClient_2.11.0_linux_x86_64.flatpak 
+```
+</details>
+<details>
+
 <summary><h3>COPR Installation</h3></summary>
 
 On supported distributions (RHEL, Fedora, etc.), you can make use of the Fedora COPR instead of using the AppImage or manually installing the RPM file.
-1. First you have to enable the repository:
+1. First, you have to enable the repository:
 ```
 sudo dnf copr enable polyfrost/OneClient
 ```
-2. Then you can install the package:
+2. You can then install the package:
 ```
 sudo dnf install oneclient-bin
 ```

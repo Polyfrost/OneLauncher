@@ -75,7 +75,7 @@ impl Cli {
 
     #[must_use]
     pub fn launch_folder(&self) -> Option<String> {
-        self.launch.as_deref().and_then(non_empty).or_else(|| {
+        self.launch.as_deref().and_then(oneclient_protocol::launch_folder).or_else(|| {
             self.url
                 .as_deref()
                 .and_then(oneclient_protocol::parse_launch_url)
@@ -107,11 +107,6 @@ fn parse_share_url(raw: &str) -> Option<String> {
         return None;
     }
     oneclient_core::sharing::ShareCode::parse(raw).map(|code| code.as_str().to_string())
-}
-
-fn non_empty(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[must_use]
@@ -423,6 +418,7 @@ mod tests {
         assert_eq!(parse(&["--launch", "   "]).launch_folder(), None);
         assert_eq!(parse(&["--launch="]).launch_folder(), None);
         assert_eq!(parse(&["--launch"]).launch_folder(), None);
+        assert_eq!(parse(&["--launch", "../pack"]).launch_folder(), None);
     }
 
     #[test]

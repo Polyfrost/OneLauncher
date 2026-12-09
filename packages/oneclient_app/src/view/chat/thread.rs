@@ -4,10 +4,13 @@ use uuid::Uuid;
 use oneclient_polyplus::{GroupKind, MAX_MESSAGE_LENGTH};
 
 use crate::chat::{ChatConversation, ChatMessage, MessageInvite, PendingMessage, ThreadStatus};
-use crate::components::{Avatar, Button, ContextMenu, Icon, IconType, ScrollArea, TextInput};
+use crate::components::{
+    Avatar, Button, ContextMenu, Icon, IconType, OVERLAY_MAX_LEVEL, ScrollArea, TextInput,
+    submit_on_enter,
+};
 use crate::hooks::{
     Actions, chat_draft, save_chat_draft, use_chat_invite_game, use_chat_online_count,
-    use_chat_roster, use_chat_thread, use_dispatch, use_player_online,
+    use_chat_roster, use_chat_thread, use_dispatch, use_player_online, use_special_cooldown,
 };
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
@@ -18,7 +21,7 @@ use super::common::{
     presence_color, use_player_name,
 };
 use super::list::{accent_button, conversation_title};
-use super::people::AddMembersDialog;
+use super::people::{AddMembersDialog, RenameGroupDialog};
 
 const PAGE_TRIGGER_PX: f32 = 240.;
 
@@ -28,12 +31,32 @@ const ROW_WINDOW_STEP: usize = 100;
 const EMOJI_CELL_PX: f32 = 34.;
 const EMOJI_GAP_PX: f32 = 2.;
 const EMOJI_SIDE_PX: f32 = 14.;
+const EMOJI_COLS: usize = 8;
+const EMOJI_GRID_WIDTH_PX: f32 =
+    EMOJI_COLS as f32 * (EMOJI_CELL_PX + EMOJI_GAP_PX) - EMOJI_GAP_PX;
+const EMOJI_GRID_MAX_HEIGHT_PX: f32 = 280.;
 
 const EMOJI: [&str; 40] = [
     "😀", "😂", "🥲", "😍", "😎", "🤔", "😭", "😤", "👍", "👎", "👏", "🙏", "🔥", "✨", "💀", "🎉",
     "❤️", "💙", "⭐", "👀", "💯", "✅", "❌", "🎮", "⚔️", "🛡️", "⛏️", "🏹", "💎", "🧱", "🪵", "🌲",
     "🍞", "🍎", "🐷", "🐑", "🐔", "🏠", "🌋", "🚀",
 ];
+
+fn search_emojis(query: &str, show_all: bool) -> Vec<&'static str> {
+    let needle = query.trim().trim_matches(':').to_lowercase();
+    if needle.is_empty() && !show_all {
+        return EMOJI.to_vec();
+    }
+
+    emojis::iter()
+        .filter(|emoji| {
+            emoji.as_str() == needle
+                || emoji.name().to_lowercase().contains(&needle)
+                || emoji.shortcodes().any(|code| code.contains(&needle))
+        })
+        .map(|emoji| emoji.as_str())
+        .collect()
+}
 
 const EDIT_PAD_X_PX: f32 = 6.;
 const EDIT_PAD_Y_PX: f32 = 2.;
@@ -70,6 +93,7 @@ impl Component for ThreadView {
         let mut shown = use_state(|| group_id);
         let mut editing = use_state(|| None::<(i64, String)>);
         let mut adding = use_state(|| false);
+        let mut renaming = use_state(|| false);
         let mut first_shown = use_state(|| None::<i64>);
 
         if *shown.peek() != group_id {
@@ -79,6 +103,7 @@ impl Component for ThreadView {
             may_page.set(false);
             editing.set(None);
             adding.set(false);
+            renaming.set(false);
         }
 
         let edit_gone = editing.peek().as_ref().is_some_and(|(id, _)| {
@@ -154,6 +179,7 @@ impl Component for ThreadView {
 
         let title_hint = self.conversation.clone();
         let members = self.conversation.members.clone();
+        let group_name = self.conversation.name.clone();
         let leave = dispatch.clone();
         let back = self.on_back.clone();
 
@@ -168,6 +194,7 @@ impl Component for ThreadView {
                 show_back: !self.expanded,
                 on_back: self.on_back.clone(),
                 on_add_members: EventHandler::new(move |_| adding.set(true)),
+                on_rename: EventHandler::new(move |_| renaming.set(true)),
                 on_leave: EventHandler::new(move |_| {
                     leave.leave_group(group_id);
                     back.call(());
@@ -255,6 +282,14 @@ impl Component for ThreadView {
                 }
                 .into_element()
             }))
+            .maybe_child(renaming().then(|| {
+                RenameGroupDialog {
+                    group_id,
+                    name: group_name,
+                    on_close: EventHandler::new(move |_| renaming.set(false)),
+                }
+                .into_element()
+            }))
     }
 }
 
@@ -335,6 +370,7 @@ struct ThreadHeader {
     show_back: bool,
     on_back: EventHandler<()>,
     on_add_members: EventHandler<()>,
+    on_rename: EventHandler<()>,
     on_leave: EventHandler<()>,
 }
 
@@ -342,12 +378,14 @@ impl Component for ThreadHeader {
     fn render(&self) -> impl IntoElement {
         let mut menu = use_state(|| None::<(f32, f32)>);
         let is_group = self.conversation.kind == GroupKind::Group;
-        let can_leave = !self.conversation.special;
+        let special = self.conversation.special;
 
         let context = (*menu.read()).map(|(x, y)| {
             let add = self.on_add_members.clone();
+            let rename = self.on_rename.clone();
             let leave = self.on_leave.clone();
             let options = ContextMenu::new(x, y)
+                .overlay_level(OVERLAY_MAX_LEVEL)
                 .on_close(move |_| menu.set(None))
                 .action(
                     IconType::Plus,
@@ -355,8 +393,15 @@ impl Component for ThreadHeader {
                     move |()| add.call(()),
                 );
 
-            if can_leave {
+            if special {
+                options.into_element()
+            } else {
                 options
+                    .action(
+                        IconType::Pencil01,
+                        t("oneclient.chat.groups.rename"),
+                        move |()| rename.call(()),
+                    )
                     .separator()
                     .danger_action(
                         IconType::LogOut01,
@@ -364,8 +409,6 @@ impl Component for ThreadHeader {
                         move |()| leave.call(()),
                     )
                     .into_element()
-            } else {
-                options.into_element()
             }
         });
         let counterpart = self.conversation.counterpart(self.own_id);
@@ -526,6 +569,7 @@ impl Component for MessageRow {
             let message_id = self.message.id;
             let content = self.message.content.clone();
             ContextMenu::new(x, y)
+                .overlay_level(OVERLAY_MAX_LEVEL)
                 .on_close(move |_| menu.set(None))
                 .action(
                     IconType::Pencil01,
@@ -607,7 +651,7 @@ impl Component for MessageRow {
 
 fn message_text(content: &str) -> Label {
     label()
-        .text(content.to_string())
+        .text(crate::chat::expand_shortcodes(content))
         .font_size(text_size(14.))
         .line_height(1.4)
         .color(colors::fg_primary())
@@ -890,6 +934,7 @@ fn submit_draft(
     mut draft: State<String>,
     mut editing: State<Option<(i64, String)>>,
     group_id: i32,
+    cooling: bool,
     on_sent: &EventHandler<()>,
 ) {
     let content = draft.read().clone();
@@ -898,6 +943,9 @@ fn submit_draft(
     }
 
     let edit = editing.read().clone();
+    if cooling && edit.is_none() {
+        return;
+    }
     match edit {
         Some((message_id, original)) => {
             if content.trim() != original.trim() {
@@ -911,6 +959,27 @@ fn submit_draft(
         }
     }
     draft.set(String::new());
+}
+
+fn millis_until(until: Option<chrono::DateTime<chrono::FixedOffset>>) -> i64 {
+    until.map_or(0, |until| (until.to_utc() - chrono::Utc::now()).num_milliseconds().max(0))
+}
+
+/// Rounded up, so it only reaches 0 once the cooldown has actually ended
+fn seconds_until(until: Option<chrono::DateTime<chrono::FixedOffset>>) -> i64 {
+    (millis_until(until) + 999) / 1000
+}
+
+fn format_cooldown(seconds: i64) -> String {
+    let (hours, minutes) = (seconds / 3600, seconds % 3600 / 60);
+    let min = t("oneclient.ui.duration.minutes");
+    if hours > 0 {
+        format!("{hours}{} {minutes}{min}", t("oneclient.ui.duration.hours"))
+    } else if minutes > 0 {
+        format!("{minutes}{min}")
+    } else {
+        format!("{seconds}{}", t("oneclient.ui.duration.seconds"))
+    }
 }
 
 #[derive(PartialEq)]
@@ -936,8 +1005,11 @@ impl Component for Composer {
         let group_id = self.group_id;
         let mut draft = use_state(|| chat_draft(own_id, group_id));
         let mut emoji_open = use_state(|| false);
+        let mut emoji_search = use_state(String::new);
+        let mut emoji_show_all = use_state(|| false);
         let mut picker_area = use_state(Area::default);
         let mut toggle_area = use_state(Area::default);
+        let mut input_height = use_state(|| 38f32);
         let mut loaded_edit = use_state(|| None::<i64>);
         let mut stashed = use_state(String::new);
         let mut edit_ended = use_state(|| false);
@@ -972,6 +1044,28 @@ impl Component for Composer {
         let name = use_player_name(counterpart.unwrap_or(self.own_id));
         let title = conversation_title(&self.placeholder, counterpart.map(|_| name));
 
+        let cooldown = use_special_cooldown(group_id);
+        let mut armed = use_state(|| None);
+        let mut left = use_state(|| 0);
+        use_side_effect_with_deps(&cooldown, move |&until| {
+            armed.set(until);
+            left.set(seconds_until(until));
+            spawn(async move {
+                while *left.peek() > 0 && *armed.peek() == until {
+                    // Wake on the next whole second left so the count and Send flip right on time
+                    let tick = match millis_until(until) % 1000 {
+                        0 => 1000,
+                        rest => rest,
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(tick as u64)).await;
+                    if *armed.peek() == until {
+                        left.set(seconds_until(until));
+                    }
+                }
+            });
+        });
+        let cooling = left() > 0;
+
         let text = draft.read().clone();
         let too_long = text.len() > MAX_MESSAGE_LENGTH;
 
@@ -980,8 +1074,16 @@ impl Component for Composer {
         let sent_by_press = self.on_sent.clone();
 
         let picker = emoji_open().then(|| {
+            let query = emoji_search.read().clone();
+            let show_all = *emoji_show_all.read();
+            let results = search_emojis(&query, show_all);
+
             rect()
-                .position(Position::new_absolute().left(12.).bottom(56.))
+                .position(
+                    Position::new_absolute()
+                        .left(12.)
+                        .bottom(*input_height.read() + 18.),
+                )
                 .layer(Layer::Overlay)
                 .on_sized(move |e: Event<SizedEventData>| picker_area.set_if_modified(e.area))
                 .on_global_pointer_down(move |e: Event<PointerEventData>| {
@@ -994,6 +1096,7 @@ impl Component for Composer {
                     }
                 })
                 .vertical()
+                .width(Size::px(EMOJI_GRID_WIDTH_PX + 2. * EMOJI_SIDE_PX))
                 .padding(Gaps::new_symmetric(10., EMOJI_SIDE_PX))
                 .spacing(8.)
                 .corner_radius(rounded(CARD_RADIUS_PX))
@@ -1001,39 +1104,79 @@ impl Component for Composer {
                 .border(inset_border(colors::component_border()))
                 .shadow(popup_shadow())
                 .child(
-                    rect().padding(Gaps::new(2., 0., 0., 0.)).child(
-                        label()
-                            .text(t("oneclient.chat.thread.emoji_heading"))
-                            .font_size(text_size(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .letter_spacing(0.44)
-                            .color(colors::fg_secondary()),
-                    ),
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .height(Size::px(28.))
+                        .padding(Gaps::new(2., 0., 0., 0.))
+                        .spacing(8.)
+                        .content(Content::Flex)
+                        .cross_align(Alignment::Center)
+                        .child(
+                            label()
+                                .text(t("oneclient.chat.thread.emoji_heading"))
+                                .font_size(text_size(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .letter_spacing(0.44)
+                                .color(colors::fg_secondary()),
+                        )
+                        .child(rect().width(Size::flex(1.)).height(Size::fill()))
+                        .maybe_child(query.trim().is_empty().then(|| {
+                            Button::new()
+                                .ghost()
+                                .small()
+                                .text(t(if show_all {
+                                    "oneclient.chat.thread.emoji_show_less"
+                                } else {
+                                    "oneclient.chat.thread.emoji_show_all"
+                                }))
+                                .on_press(move |_| emoji_show_all.set(!show_all))
+                        })),
                 )
-                .children(
-                    EMOJI
-                        .chunks(8)
-                        .map(|row| {
-                            rect()
-                                .horizontal()
-                                .spacing(EMOJI_GAP_PX)
-                                .children(
-                                    row.iter()
-                                        .map(|emoji| {
-                                            EmojiCell {
-                                                emoji,
-                                                on_pick: EventHandler::new(move |_| {
-                                                    draft.write().push_str(emoji);
-                                                }),
-                                            }
-                                            .into_element()
-                                        })
-                                        .collect::<Vec<_>>(),
-                                )
+                .child(
+                    TextInput::new(emoji_search)
+                        .clearable()
+                        .width(Size::fill())
+                        .height(Size::px(32.))
+                        .font_size(text_size(12.))
+                        .placeholder(t("oneclient.chat.thread.emoji_search_placeholder"))
+                        .leading(
+                            Icon::new(IconType::SearchMd)
+                                .size(14.)
+                                .color(colors::fg_secondary())
+                                .into_element(),
+                        ),
+                )
+                .maybe_child(results.is_empty().then(|| {
+                    label()
+                        .text(t("oneclient.chat.thread.emoji_no_results"))
+                        .font_size(text_size(12.))
+                        .color(colors::fg_secondary())
+                }))
+                .child({
+                    let mut pick_draft = draft;
+                    ScrollArea::new()
+                        .width(Size::fill())
+                        .height(Size::auto())
+                        .max_height(Size::px(EMOJI_GRID_MAX_HEIGHT_PX))
+                        .lazy_grid(
+                            results.len(),
+                            EMOJI_CELL_PX,
+                            EMOJI_GAP_PX,
+                            EMOJI_CELL_PX,
+                            EMOJI_COLS,
+                            move |index| {
+                                let emoji = results[index];
+                                EmojiCell {
+                                    emoji,
+                                    on_pick: EventHandler::new(move |_| {
+                                        pick_draft.write().push_str(emoji);
+                                    }),
+                                }
                                 .into_element()
-                        })
-                        .collect::<Vec<_>>(),
-                )
+                            },
+                        )
+                })
         });
 
         rect()
@@ -1072,9 +1215,11 @@ impl Component for Composer {
             .child(
                 rect()
                     .key("input")
+                    .on_sized(move |e: Event<SizedEventData>| {
+                        input_height.set_if_modified(e.area.height());
+                    })
                     .horizontal()
                     .width(Size::fill())
-                    .height(Size::px(38.))
                     .padding(Gaps::new_all(4.))
                     .spacing(4.)
                     .content(Content::Flex)
@@ -1093,7 +1238,10 @@ impl Component for Composer {
                             .on_sized(move |e: Event<SizedEventData>| {
                                 toggle_area.set_if_modified(e.area)
                             })
-                            .on_press(move |_| emoji_open.toggle())
+                            .on_press(move |_| {
+                                emoji_search.set(String::new());
+                                emoji_open.toggle();
+                            })
                             .child(Icon::new(IconType::FaceSmile).size(18.).color(
                                 colors::fg_primary().with_a(if emoji_open() { 255 } else { 178 }),
                             )),
@@ -1103,12 +1251,17 @@ impl Component for Composer {
                             .bare()
                             .width(Size::flex(1.0))
                             .font_size(text_size(14.))
+                            .auto_grow(6. * text_size(19.))
                             .auto_focus(*edit_ended.peek())
                             .placeholder(tf("oneclient.chat.thread.message_placeholder", &[&title]))
-                            .on_submit(move |_| {
-                                emoji_open.set(false);
-                                submit_draft(&on_key, draft, editing, group_id, &sent_by_key);
-                            })
+                            .on_pre_key_down(submit_on_enter(
+                                draft.into(),
+                                EventHandler::new(move |_| {
+                                    emoji_open.set(false);
+                                    submit_draft(&on_key, draft, editing, group_id, cooling, &sent_by_key);
+                                }),
+                                false,
+                            ))
                             .key(edit_id),
                     )
                     .child(
@@ -1122,7 +1275,7 @@ impl Component for Composer {
                             .a11y_alt(t("oneclient.chat.common.send"))
                             .on_press(move |_| {
                                 emoji_open.set(false);
-                                submit_draft(&dispatch, draft, editing, group_id, &sent_by_press);
+                                submit_draft(&dispatch, draft, editing, group_id, cooling, &sent_by_press);
                             })
                             .child(
                                 Icon::new(IconType::Send01)
@@ -1136,6 +1289,15 @@ impl Component for Composer {
                     .text(t("oneclient.chat.thread.too_long"))
                     .font_size(text_size(11.))
                     .color(colors::danger())
+            }))
+            .maybe_child(cooling.then(|| {
+                label()
+                    .text(tf(
+                        "oneclient.chat.thread.special_cooldown",
+                        &[&format_cooldown(left())],
+                    ))
+                    .font_size(text_size(11.))
+                    .color(colors::fg_secondary())
             }))
             .maybe_child((emoji_open() || current_edit.is_some()).then(|| {
                 EscapeGuard {
@@ -1189,5 +1351,30 @@ impl Component for EmojiCell {
                     .text_align(TextAlign::Center)
                     .width(Size::fill()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooldowns_read_like_the_in_game_chat() {
+        assert_eq!(format_cooldown(3 * 3600 + 25 * 60 + 9), "3h 25m");
+        assert_eq!(format_cooldown(4 * 60 + 59), "4m");
+        assert_eq!(format_cooldown(42), "42s");
+        assert_eq!(seconds_until(None), 0);
+        assert_eq!(seconds_until(Some(chrono::Utc::now().fixed_offset() - chrono::Duration::hours(1))), 0);
+        assert_eq!(seconds_until(Some(chrono::Utc::now().fixed_offset() + chrono::Duration::milliseconds(300))), 1);
+    }
+
+    #[test]
+    fn emoji_search_matches_names_shortcodes_and_characters() {
+        for (query, emoji) in [("FIRE", "🔥"), (":fire:", "🔥"), ("🔥", "🔥"), (":thumbsup:", "👍")] {
+            assert!(search_emojis(query, false).contains(&emoji), "{query}");
+        }
+        assert!(search_emojis("not-an-emoji", true).is_empty());
+        assert_eq!(search_emojis(":", false), EMOJI.to_vec());
+        assert!(search_emojis("", true).len() > EMOJI.len());
     }
 }

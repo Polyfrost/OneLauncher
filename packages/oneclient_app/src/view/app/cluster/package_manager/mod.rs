@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use freya::prelude::*;
 use oneclient_common::search::{MatchScore, SearchQuery};
+use oneclient_common::strip_formatting;
 use oneclient_content::packages::{CachedPackageMeta, ContentType, ProviderId};
 use oneclient_core::clusters::Cluster;
 use oneclient_core::{
@@ -14,9 +15,9 @@ use crate::components::{
     disable_request, guard_disable, run_guarded, toggle_action,
 };
 use crate::hooks::{
-    ClusterAction, EssentialGuardKind, disable_warnings, package_meta_batch, use_cluster_mutation,
-    use_disable_confirm, use_disable_warnings, use_dispatch, use_essential_guard,
-    use_game_snapshot, use_package_meta_batch, use_selection, use_view_state,
+    ClusterAction, EssentialGuardKind, PackageCheck, disable_warnings, package_meta_batch,
+    use_cluster_mutation, use_disable_confirm, use_disable_warnings, use_dispatch,
+    use_essential_guard, use_game_snapshot, use_package_meta_batch, use_selection, use_view_state,
 };
 use crate::i18n::{t, tf};
 
@@ -146,9 +147,15 @@ pub fn bundle_packages(
         }
     }
 
+    let declined: HashSet<&str> = bundles
+        .iter()
+        .filter(|b| !b.taken)
+        .map(|b| b.archive.manifest.name.as_str())
+        .collect();
     let pids_with = |wanted: OverrideType| -> HashSet<&str> {
         overrides
             .iter()
+            .filter(|((bundle, _), _)| !declined.contains(bundle.as_str()))
             .filter(|(_, ty)| OverrideType::parse(ty) == Some(wanted))
             .map(|((_, pid), _)| pid.as_str())
             .collect()
@@ -160,7 +167,7 @@ pub fn bundle_packages(
         .collect();
 
     let mut ordered: Vec<&BundleWithUpdateStatus> = bundles.iter().collect();
-    ordered.sort_by_key(|b| !b.opted_in_types.contains(&content_type));
+    ordered.sort_by_key(|b| (!b.opted_in_types.contains(&content_type), !b.taken));
 
     let mut rows = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -201,11 +208,19 @@ pub fn bundle_packages(
             .copied();
             let ov = overrides
                 .get(&(bundle_name.clone(), pid.clone()))
-                .map(String::as_str);
+                .and_then(|ty| OverrideType::parse(ty))
+                .or_else(|| {
+                    if removed.contains(pid.as_str()) {
+                        Some(OverrideType::Removed)
+                    } else if disabled.contains(pid.as_str()) {
+                        Some(OverrideType::Disabled)
+                    } else {
+                        None
+                    }
+                });
             let enabled = match installed_info {
                 Some(info) => info.enabled,
                 None => {
-                    let ov = ov.and_then(OverrideType::parse);
                     ov == Some(OverrideType::Enabled)
                         || (bundle.opted_in_types.contains(&content_type)
                             && oneclient_core::effective_enabled(file, ov))
@@ -222,8 +237,9 @@ pub fn bundle_packages(
                 vec![category.clone()]
             };
 
-            let opted_in =
-                installed_info.is_some() || bundle.opted_in_types.contains(&content_type);
+            let opted_in = installed_info.is_some()
+                || bundle.opted_in_types.contains(&content_type)
+                || (bundle.taken && ov == Some(OverrideType::Removed));
             let mut row = make_row(
                 pid,
                 Some(bundle_name.clone()),
@@ -242,8 +258,10 @@ pub fn bundle_packages(
                 opted_in,
             );
             row.advanced = advanced;
-            row.deleted = installed_info.is_some_and(|info| !info.enabled)
-                && removed.contains(row.package_id.as_str());
+            row.deleted = opted_in
+                && !enabled
+                && (ov == Some(OverrideType::Removed) || removed.contains(row.package_id.as_str()))
+                && !disabled.contains(row.package_id.as_str());
             row.github_url = file.github_repo_url();
             rows.push(row);
         }
@@ -315,12 +333,13 @@ pub fn folder_pack_rows(
         row.installed = true;
         row.version = Some(t("oneclient.cluster.package_manager.folder_pack").to_string());
         row.description = pack.description.unwrap_or_default();
+        row.icon_url = pack.icon;
         row
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_row(
+pub(crate) fn make_row(
     package_id: String,
     bundle_name: Option<String>,
     provider: ProviderId,
@@ -337,8 +356,11 @@ fn make_row(
     opted_in: bool,
 ) -> PackageEntry {
     let name = m
-        .map(|p| p.name.clone())
+        .map(|p| p.name.as_str())
         .filter(|s| !s.is_empty())
+        .map_or_else(|| strip_formatting(&fallback_name), strip_formatting);
+    let cluster_file_name = installed_info
+        .map(|i| i.cluster_file_name.clone())
         .unwrap_or_else(|| fallback_name.clone());
     let file_name = installed_info
         .map(|i| i.file_name.clone())
@@ -362,6 +384,7 @@ fn make_row(
         github_url: None,
         name,
         file_name,
+        cluster_file_name,
         author,
         version,
         description,
@@ -468,7 +491,10 @@ fn list_header(cluster: &Cluster) -> String {
         .mc_loader_version
         .as_deref()
         .map_or_else(String::new, |version| format!(" {version}"));
-    format!("Minecraft {} · {loader}{loader_version}", cluster.mc_version)
+    format!(
+        "Minecraft {} · {loader}{loader_version}",
+        cluster.mc_version
+    )
 }
 
 fn package_list_text(
@@ -525,6 +551,14 @@ impl Tab {
 
 fn query_score(p: &PackageEntry, query: &SearchQuery) -> Option<MatchScore> {
     query.best_score([p.name.as_str(), p.file_name.as_str()])
+}
+
+fn search_hidden_filter(saved: HiddenFilter, query: &SearchQuery) -> HiddenFilter {
+    if query.is_empty() {
+        saved
+    } else {
+        HiddenFilter::Show
+    }
 }
 
 /// Search is scoped to the active tab a package must match the tab *and* the query
@@ -705,25 +739,7 @@ impl Component for PackageManager {
         let layout = view.layout;
         let query = SearchQuery::new(&search.read());
 
-        let searching = !query.is_empty();
         let filters = view.filters;
-        use_side_effect_with_deps(&searching, move |&searching| {
-            let mut filters = filters;
-            let next = if searching {
-                HiddenFilter::Show
-            } else {
-                HiddenFilter::Hide
-            };
-            let current = filters
-                .peek()
-                .get(HiddenFilter::STORAGE_KEY)
-                .and_then(|key| HiddenFilter::from_key(key));
-            if current != Some(next) {
-                filters
-                    .write()
-                    .insert(HiddenFilter::STORAGE_KEY.into(), next.key().into());
-            }
-        });
         let sort_mode = sort
             .read()
             .as_deref()
@@ -735,11 +751,12 @@ impl Component for PackageManager {
             .get(EnabledFilter::STORAGE_KEY)
             .and_then(|key| EnabledFilter::from_key(key))
             .unwrap_or(EnabledFilter::All);
-        let hidden = filters
+        let saved_hidden = filters
             .read()
             .get(HiddenFilter::STORAGE_KEY)
             .and_then(|key| HiddenFilter::from_key(key))
             .unwrap_or(HiddenFilter::Hide);
+        let hidden = search_hidden_filter(saved_hidden, &query);
         let card_layout = CardLayout::from(*layout.read());
 
         let bisecting = self.bisecting;
@@ -826,7 +843,7 @@ impl Component for PackageManager {
         let bundled_deletable: Vec<PackageEntry> = chosen
             .iter()
             .filter(|_| content_type == ContentType::Mod)
-            .filter(|p| p.installed && p.in_bundle() && !p.deleted)
+            .filter(|p| p.in_bundle() && p.opted_in && !p.deleted && !p.locked)
             .cloned()
             .collect();
 
@@ -842,7 +859,7 @@ impl Component for PackageManager {
                     chosen.iter().filter(|p| p.enabled != enabled).collect();
                 let actions: Vec<ClusterAction> = targets
                     .iter()
-                    .filter_map(|p| toggle_action(p, cluster_id, enabled))
+                    .filter_map(|p| toggle_action(p, cluster_id, content_type, enabled))
                     .collect();
                 if actions.is_empty() {
                     return;
@@ -853,13 +870,13 @@ impl Component for PackageManager {
                 }
                 let (folders, targets): (Vec<&PackageEntry>, Vec<&PackageEntry>) = targets
                     .into_iter()
-                    .filter(|p| toggle_action(p, cluster_id, false).is_some())
+                    .filter(|p| toggle_action(p, cluster_id, content_type, false).is_some())
                     .partition(|p| p.folder_pack().is_some());
                 if !folders.is_empty() {
                     mutation.mutate(ClusterAction::Batch(
                         folders
                             .iter()
-                            .filter_map(|p| toggle_action(p, cluster_id, false))
+                            .filter_map(|p| toggle_action(p, cluster_id, content_type, false))
                             .collect(),
                     ));
                 }
@@ -883,13 +900,30 @@ impl Component for PackageManager {
             .into()
         };
 
+        let checkable: Vec<PackageCheck> = chosen
+            .iter()
+            .filter(|p| p.update_checkable())
+            .filter_map(|p| {
+                Some(PackageCheck {
+                    hash: p.hash.clone()?,
+                    name: p.name.clone(),
+                    modpack: p.modpack.clone(),
+                })
+            })
+            .collect();
+
         let bulk = Bulk {
             selection,
             order,
             count: chosen.len(),
             deletable: deletable.len() + folder_deletable.len() + bundled_deletable.len(),
+            checkable: checkable.len(),
             set_enabled,
             delete: (move |()| confirm_delete.set(true)).into(),
+            check_updates: {
+                let dispatch = dispatch.clone();
+                (move |()| dispatch.check_package_updates(cluster_id, checkable.clone())).into()
+            },
         };
 
         let delete_dialog = confirm_delete.read().then(|| {
@@ -938,6 +972,7 @@ impl Component for PackageManager {
                             .chain(folder_deletable.iter().map(|(name, enabled)| {
                                 ClusterAction::RemoveFolderPack {
                                     cluster_id,
+                                    content_type,
                                     name: name.clone(),
                                     enabled: *enabled,
                                 }
@@ -982,7 +1017,7 @@ impl Component for PackageManager {
                 sort_mode,
                 filters,
                 show,
-                hidden,
+                saved_hidden,
                 layout,
                 cluster_id,
                 package_type,
@@ -1033,6 +1068,7 @@ mod tests {
             } else {
                 HashSet::new()
             },
+            taken: true,
         }
     }
 
@@ -1113,12 +1149,47 @@ mod tests {
             vec![
                 file("deleted", true, false),
                 file("turned-off", false, false),
+                file("never-installed", false, false),
+                file("moved", true, false),
+                file("masked", true, false),
             ],
         );
-        let declined = bundle("Declined", false, vec![file("turned-off", true, false)]);
+        let declined = BundleWithUpdateStatus {
+            taken: false,
+            ..bundle(
+                "Declined",
+                false,
+                vec![
+                    file("turned-off", true, false),
+                    file("never-picked", true, false),
+                    file("only-mod", true, false),
+                    file("held", true, false),
+                ],
+            )
+        };
+        let emptied = bundle(
+            "Emptied",
+            false,
+            vec![
+                file("only-mod", true, false),
+                file("moved-again", true, false),
+            ],
+        );
         let name = |b: &BundleWithUpdateStatus| b.archive.manifest.name.clone();
         let overrides = HashMap::from([
             ((name(&taken), "deleted".to_string()), "removed".to_string()),
+            (
+                (name(&emptied), "only-mod".to_string()),
+                "removed".to_string(),
+            ),
+            (
+                (name(&taken), "never-installed".to_string()),
+                "removed".to_string(),
+            ),
+            (
+                ("Old".to_string(), "moved".to_string()),
+                "removed".to_string(),
+            ),
             (
                 (name(&taken), "turned-off".to_string()),
                 "disabled".to_string(),
@@ -1127,10 +1198,26 @@ mod tests {
                 (name(&declined), "turned-off".to_string()),
                 "removed".to_string(),
             ),
+            (
+                (name(&declined), "never-picked".to_string()),
+                "removed".to_string(),
+            ),
+            (
+                ("Old".to_string(), "moved-again".to_string()),
+                "removed".to_string(),
+            ),
+            ((name(&declined), "held".to_string()), "removed".to_string()),
+            ((name(&taken), "masked".to_string()), "enabled".to_string()),
+            (("Old".to_string(), "masked".to_string()), "removed".to_string()),
         ]);
         let rows = bundle_packages(
-            vec![installed_off("deleted"), installed_off("turned-off")],
-            &[taken, declined],
+            vec![
+                installed_off("deleted"),
+                installed_off("turned-off"),
+                installed_off("held"),
+                installed_off("masked"),
+            ],
+            &[taken, declined, emptied],
             &overrides,
             &PackageMetaMap::new(),
             &HashSet::new(),
@@ -1141,11 +1228,43 @@ mod tests {
             .filter(|p| Tab::Deleted.matches(p))
             .map(|p| p.package_id.as_str())
             .collect();
-        assert_eq!(deleted, ["deleted"]);
+        assert_eq!(
+            deleted,
+            [
+                "deleted",
+                "never-installed",
+                "moved",
+                "masked",
+                "only-mod",
+                "moved-again",
+                "held"
+            ]
+        );
         assert!(
             rows.iter()
                 .any(|p| p.package_id == "turned-off" && Tab::All.matches(p))
         );
+        let never = rows
+            .iter()
+            .find(|p| p.package_id == "never-installed")
+            .unwrap();
+        assert!(matches!(
+            bundled_delete_action(never, 1),
+            Some(ClusterAction::SetBundlePackageRemoved { removed: false, .. })
+        ));
+        let installed = rows.iter().find(|p| p.package_id == "turned-off").unwrap();
+        assert!(matches!(
+            bundled_delete_action(installed, 1),
+            Some(ClusterAction::SetBundlePackageRemoved { removed: true, .. })
+        ));
+    }
+
+    #[test]
+    fn search_shows_hidden_packages_without_changing_the_choice() {
+        for saved in [HiddenFilter::Hide, HiddenFilter::Show] {
+            assert!(search_hidden_filter(saved, &SearchQuery::new("")) == saved);
+            assert!(search_hidden_filter(saved, &SearchQuery::new("a")) == HiddenFilter::Show);
+        }
     }
 
     #[test]

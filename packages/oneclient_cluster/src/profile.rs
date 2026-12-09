@@ -20,6 +20,8 @@ pub struct GameSettingsProfile {
     pub os_extra: Option<SettingsOsExtra>,
     /// Never applies to bundle content
     pub browser_update_mode: Option<PackageUpdateMode>,
+    /// Copy mods into the instance instead of linking them from the cache
+    pub copy_mod_files: Option<bool>,
 }
 
 // `Resolution` lives in oneclient_common the launch-argument builder needs it
@@ -32,6 +34,9 @@ pub use oneclient_common::domain::PackageUpdateMode;
 pub struct SettingsOsExtra {
     #[cfg(target_os = "linux")]
     pub enable_gamemode: Option<bool>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_mangohud: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<String>,
     #[serde(flatten)]
@@ -43,6 +48,8 @@ impl Default for SettingsOsExtra {
         Self {
             #[cfg(target_os = "linux")]
             enable_gamemode: Some(true),
+            #[cfg(target_os = "linux")]
+            enable_mangohud: None,
             gpu: None,
             unknown: serde_json::Map::new(),
         }
@@ -56,7 +63,7 @@ impl GameSettingsProfile {
             java_path: None,
             resolution: None,
             force_fullscreen: Some(false),
-            mem_max: Some(oneclient_common::default_mem_max()),
+            mem_max: None,
             launch_args: None,
             game_args: None,
             launch_env: None,
@@ -65,6 +72,7 @@ impl GameSettingsProfile {
             hook_post: None,
             os_extra: Some(SettingsOsExtra::default()),
             browser_update_mode: Some(PackageUpdateMode::default()),
+            copy_mod_files: Some(false),
         }
     }
 
@@ -107,11 +115,15 @@ impl GameSettingsProfile {
         if self.hook_post.is_none() {
             self.hook_post = global.hook_post.clone();
         }
-        if self.os_extra.is_none() {
-            self.os_extra = global.os_extra.clone();
+        match self.os_extra.as_mut() {
+            None => self.os_extra = global.os_extra.clone(),
+            Some(own) => own.gpu = global.gpu().map(str::to_owned),
         }
         if self.browser_update_mode.is_none() {
             self.browser_update_mode = global.browser_update_mode;
+        }
+        if self.copy_mod_files.is_none() {
+            self.copy_mod_files = global.copy_mod_files;
         }
     }
 
@@ -141,6 +153,7 @@ impl GameSettingsProfile {
                 .browser_update_mode
                 .as_deref()
                 .and_then(PackageUpdateMode::parse),
+            copy_mod_files: row.copy_mod_files.map(|v| v != 0),
         })
     }
 
@@ -168,6 +181,7 @@ impl GameSettingsProfile {
             browser_update_mode: self
                 .browser_update_mode
                 .map(|mode| mode.as_str().to_string()),
+            copy_mod_files: self.copy_mod_files.map(i64::from),
         })
     }
 }
@@ -175,6 +189,47 @@ impl GameSettingsProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_mod_files_survives_storage_and_inherits() {
+        let mut global = GameSettingsProfile::default_global_profile();
+        global.copy_mod_files = Some(true);
+        let mut profile = GameSettingsProfile::default_global_profile();
+
+        for value in [None, Some(false), Some(true)] {
+            profile.copy_mod_files = value;
+            let restored = GameSettingsProfile::from_row(profile.into_row().unwrap()).unwrap();
+            assert_eq!(restored.copy_mod_files, value);
+        }
+
+        profile.copy_mod_files = None;
+        profile.merge_global(&global);
+        assert_eq!(profile.copy_mod_files, Some(true));
+    }
+
+    #[test]
+    fn empty_command_override_is_not_refilled_from_global() {
+        let mut global = GameSettingsProfile::default_global_profile();
+        global.launch_args = Some("-Xss4M".into());
+        let mut profile = GameSettingsProfile::default_global_profile();
+
+        crate::profiles::ProfileUpdate {
+            launch_args: oneclient_common::Patch::Set(String::new()),
+            ..Default::default()
+        }
+        .apply(&mut profile);
+        let mut restored = GameSettingsProfile::from_row(profile.into_row().unwrap()).unwrap();
+        restored.merge_global(&global);
+        assert_eq!(restored.launch_args.as_deref(), Some(""));
+
+        crate::profiles::ProfileUpdate {
+            launch_args: oneclient_common::Patch::Clear,
+            ..Default::default()
+        }
+        .apply(&mut restored);
+        restored.merge_global(&global);
+        assert_eq!(restored.launch_args.as_deref(), Some("-Xss4M"));
+    }
 
     #[test]
     fn os_extra_keeps_the_keys_this_build_has_no_field_for() {
@@ -185,5 +240,16 @@ mod tests {
         let original: serde_json::Value = serde_json::from_str(stored).unwrap();
 
         assert_eq!(written, original);
+    }
+
+    #[test]
+    fn gpu_always_follows_global() {
+        let mut global = GameSettingsProfile::default_global_profile();
+        global.os_extra.as_mut().unwrap().gpu = Some("integrated".into());
+        let mut profile = GameSettingsProfile::default_global_profile();
+        profile.os_extra.as_mut().unwrap().gpu = Some("dedicated".into());
+
+        profile.merge_global(&global);
+        assert_eq!(profile.gpu(), Some("integrated"));
     }
 }

@@ -1,7 +1,10 @@
 use freya::prelude::*;
 
 use crate::components::{Button, Icon, IconType, OverlayPopup};
+use crate::hooks::use_search_target;
 use crate::i18n::t;
+use crate::keyboard_shortcuts::app_shortcut;
+use crate::platform::type_line_break;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::clamp_to_window;
 
@@ -50,6 +53,14 @@ pub struct TextInput {
     on_submit: Option<EventHandler<String>>,
     multiline: bool,
     expandable: bool,
+    enabled: bool,
+    search: bool,
+    pre_key_down: Option<Callback<Event<KeyboardEventData>, bool>>,
+    clearable: bool,
+    a11y_id: Option<AccessibilityId>,
+    max_grow: Option<f32>,
+    placeholder: String,
+    padding: Gaps,
     layout: LayoutData,
     style: StyleState,
     text_style: TextStyleData,
@@ -67,6 +78,14 @@ impl TextInput {
             on_submit: None,
             multiline: false,
             expandable: false,
+            enabled: true,
+            search: false,
+            pre_key_down: None,
+            clearable: false,
+            a11y_id: None,
+            max_grow: None,
+            placeholder: String::new(),
+            padding: Gaps::new_symmetric(GAP_VERT, GAP_HORI),
             layout: LayoutData::default(),
             style: StyleState::default(),
             text_style: TextStyleData::default(),
@@ -77,11 +96,20 @@ impl TextInput {
     }
 
     pub fn enabled(mut self, enabled: impl Into<bool>) -> Self {
-        self.input = self.input.enabled(enabled);
+        self.enabled = enabled.into();
+        self.input = self.input.enabled(self.enabled);
+        self
+    }
+
+    /// Lets Ctrl/Cmd+F and Ctrl/Cmd+L focus this field while it is on screen.
+    pub fn search(mut self) -> Self {
+        self.search = true;
         self
     }
 
     pub fn placeholder(mut self, placeholder: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        let placeholder = placeholder.into();
+        self.placeholder = placeholder.to_string();
         self.input = self.input.placeholder(placeholder);
         self
     }
@@ -99,16 +127,16 @@ impl TextInput {
     }
 
     pub fn compact(mut self) -> Self {
-        self.input = self
-            .input
-            .padding(Gaps::new_symmetric(GAP_VERT / 2., GAP_HORI / 1.5));
+        self.padding = Gaps::new_symmetric(GAP_VERT / 2., GAP_HORI / 1.5);
+        self.input = self.input.padding(self.padding);
         self.font_size(text_size(12.))
     }
 
     pub fn bare(mut self) -> Self {
+        self.padding = Gaps::new_symmetric(0., 4.);
         self.input = self
             .input
-            .padding(Gaps::new_symmetric(0., 4.))
+            .padding(self.padding)
             .background(Color::TRANSPARENT)
             .focus_background(Color::TRANSPARENT)
             .border_fill(Color::TRANSPARENT)
@@ -122,8 +150,18 @@ impl TextInput {
         self
     }
 
+    pub fn auto_grow(mut self, max_height: f32) -> Self {
+        self.max_grow = Some(max_height);
+        self.multiline(true)
+    }
+
     pub fn expandable(mut self, expandable: bool) -> Self {
         self.expandable = expandable;
+        self
+    }
+
+    pub fn clearable(mut self) -> Self {
+        self.clearable = true;
         self
     }
 
@@ -138,6 +176,8 @@ impl TextInput {
     }
 
     pub fn a11y_id(mut self, a11y_id: impl Into<AccessibilityId>) -> Self {
+        let a11y_id = a11y_id.into();
+        self.a11y_id = Some(a11y_id);
         self.input = self.input.a11y_id(a11y_id);
         self
     }
@@ -156,7 +196,7 @@ impl TextInput {
         mut self,
         on_pre_key_down: impl Into<Callback<Event<KeyboardEventData>, bool>>,
     ) -> Self {
-        self.input = self.input.on_pre_key_down(on_pre_key_down);
+        self.pre_key_down = Some(on_pre_key_down.into());
         self
     }
 }
@@ -194,31 +234,82 @@ impl StyleExt for TextInput {
     }
 }
 
-fn submit_on_modifier_enter(
+pub fn submit_on_enter(
     value: Writable<String>,
     on_submit: EventHandler<String>,
+    needs_modifier: bool,
 ) -> Callback<Event<KeyboardEventData>, bool> {
     Callback::new(move |e: Event<KeyboardEventData>| match &e.key {
-        Key::Named(NamedKey::Enter) if e.modifiers.contains(Modifiers::ctrl_or_meta()) => {
+        Key::Named(NamedKey::Enter)
+            if e.modifiers.contains(if needs_modifier {
+                Modifiers::ctrl_or_meta()
+            } else {
+                Modifiers::SHIFT
+            }) == needs_modifier =>
+        {
             e.stop_propagation();
             e.prevent_default();
-            on_submit.call(value.read().clone());
+            let text = value.read().clone();
+            on_submit.call(text);
             false
         }
+        _ => handle_multiline_key(&e),
+    })
+}
+
+fn line_break_on_enter() -> Callback<Event<KeyboardEventData>, bool> {
+    Callback::new(|e: Event<KeyboardEventData>| handle_multiline_key(&e))
+}
+
+fn handle_multiline_key(e: &Event<KeyboardEventData>) -> bool {
+    match &e.key {
         Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Shift) => true,
         Key::Named(NamedKey::Tab) => false,
-        _ => {
+        key => {
             e.stop_propagation();
             e.prevent_default();
-            true
+            *key != Key::Named(NamedKey::Enter) || !type_line_break()
         }
-    })
+    }
+}
+
+fn trailing_button(
+    icon: IconType,
+    tooltip: &'static str,
+    mut on_press: impl FnMut(Event<PressEventData>) + 'static,
+) -> Rect {
+    rect()
+        .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
+        .child(
+            Button::new()
+                .ghost()
+                .icon()
+                .width(Size::px(22.))
+                .height(Size::px(22.))
+                .padding(3.)
+                .tooltip(tooltip)
+                .on_press(move |e: Event<PressEventData>| {
+                    e.stop_propagation();
+                    // The global pointer up would unfocus the input
+                    e.prevent_default();
+                    on_press(e);
+                })
+                .child(Icon::new(icon).size(14.).color(colors::fg_secondary())),
+        )
+}
+
+/// What Freya's `Input` does with a key when no pre-handler is set.
+fn default_pre_key_down(e: &Event<KeyboardEventData>) -> bool {
+    e.key == Key::Named(NamedKey::Enter) || handle_multiline_key(e)
 }
 
 impl Component for TextInput {
     fn render(&self) -> impl IntoElement {
         let mut expanded = use_state(|| false);
         let mut area = use_state(Area::default);
+        let field_id = use_hook(|| self.a11y_id.unwrap_or_else(AccessibilityId::new_unique));
+        use_search_target(field_id, self.search && self.enabled);
+        let mut text_height = use_state(|| 0f32);
 
         let mut card = rect()
             .layout(self.layout.clone())
@@ -230,13 +321,54 @@ impl Component for TextInput {
 
         card.style_mut().clone_from(&self.style);
 
+        let sizer = self.max_grow.map(|max| {
+            card = card
+                .clone()
+                .height(Size::px(text_height().ceil().min(max)));
+
+            let text = self.value.read().clone();
+            rect()
+                .position(Position::new_absolute().top(0.).left(0.))
+                .width(Size::fill())
+                .padding(self.padding)
+                .opacity(0.)
+                .interactive(false)
+                .on_sized(move |e: Event<SizedEventData>| {
+                    text_height.set_if_modified(e.area.height());
+                })
+                .child(
+                    paragraph()
+                        .width(Size::fill())
+                        .a11y_builder(|node| node.set_hidden())
+                        .span(if text.is_empty() {
+                            self.placeholder.clone()
+                        } else {
+                            text
+                        }),
+                )
+        });
+
         let mut input = self.input.clone();
-        if self.multiline
-            && let Some(on_submit) = self.on_submit.clone()
-        {
-            input = input.on_pre_key_down(submit_on_modifier_enter(self.value.clone(), on_submit));
+        if self.search || self.clearable {
+            input = input.a11y_id(field_id);
         }
-        if !matches!(self.layout.height, Size::Inner) {
+        let pre_key_down = self.pre_key_down.clone().or_else(|| {
+            self.multiline.then(|| match self.on_submit.clone() {
+                Some(on_submit) => submit_on_enter(self.value.clone(), on_submit, true),
+                None => line_break_on_enter(),
+            })
+        });
+        input = input.on_pre_key_down(move |e: Event<KeyboardEventData>| {
+            // A focused input swallows every key
+            if app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta()).is_some() {
+                return false;
+            }
+            match &pre_key_down {
+                Some(pre_key_down) => pre_key_down.call(e),
+                None => default_pre_key_down(&e),
+            }
+        });
+        if self.max_grow.is_some() || !matches!(self.layout.height, Size::Inner) {
             input = input.height(Size::fill());
         }
 
@@ -267,6 +399,7 @@ impl Component for TextInput {
                             self.input
                                 .clone()
                                 .multiline(true)
+                                .on_pre_key_down(line_break_on_enter())
                                 .auto_focus(true)
                                 .width(Size::px(EXPANDED_WIDTH))
                                 .height(Size::px(EXPANDED_HEIGHT)),
@@ -275,31 +408,26 @@ impl Component for TextInput {
         });
 
         if self.expandable {
-            input = input.trailing(
-                rect()
-                    .on_pointer_down(|e: Event<PointerEventData>| e.stop_propagation())
-                    .child(
-                        Button::new()
-                            .ghost()
-                            .icon()
-                            .width(Size::px(22.))
-                            .height(Size::px(22.))
-                            .padding(3.)
-                            .tooltip(t("oneclient.components.text_input.expand"))
-                            .on_press(move |e: Event<PressEventData>| {
-                                e.stop_propagation();
-                                expanded.set(true);
-                            })
-                            .child(
-                                Icon::new(IconType::Maximize01)
-                                    .size(14.)
-                                    .color(colors::fg_secondary()),
-                            ),
-                    ),
-            );
+            input = input.trailing(trailing_button(
+                IconType::Maximize01,
+                t("oneclient.components.text_input.expand"),
+                move |_| expanded.set(true),
+            ));
         }
 
-        card.maybe_child(expanded_input).child(
+        if self.clearable && !self.value.read().is_empty() {
+            let mut value = self.value.clone();
+            input = input.trailing(trailing_button(
+                IconType::XClose,
+                t("oneclient.common.clear"),
+                move |_| {
+                    value.write().clear();
+                    field_id.request_focus();
+                },
+            ));
+        }
+
+        card.maybe_child(sizer).maybe_child(expanded_input).child(
             input
                 .map(self.text_style.text_align, |mut el, text_align| {
                     el = el.text_align(text_align);
@@ -316,5 +444,203 @@ impl Component for TextInput {
 
     fn render_key(&self) -> DiffKey {
         self.key.clone().or(self.default_key())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use freya_testing::prelude::*;
+
+    use super::*;
+
+    fn input(needs_modifier: bool) -> impl IntoElement {
+        let mut draft = use_consume::<State<String>>();
+        let mut sent = use_consume::<State<Vec<String>>>();
+        let field = TextInput::new(draft)
+            .bare()
+            .width(Size::flex(1.0))
+            .auto_grow(114.)
+            .auto_focus(true)
+            .on_pre_key_down(submit_on_enter(
+                draft.into(),
+                EventHandler::new(move |text| {
+                    sent.write().push(text);
+                    draft.set(String::new());
+                }),
+                needs_modifier,
+            ));
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .content(Content::Flex)
+            .child(rect().width(Size::px(30.)).height(Size::px(30.)))
+            .child(field)
+    }
+
+    fn composer() -> Element {
+        input(false).into_element()
+    }
+
+    fn console() -> Element {
+        input(true).into_element()
+    }
+
+    fn launch(
+        app: fn() -> Element,
+        text: &'static str,
+    ) -> (TestingRunner, State<String>, State<Vec<String>>) {
+        let (mut test, (draft, sent)) = TestingRunner::new(
+            app,
+            (300., 300.).into(),
+            move |runner| {
+                (
+                    runner.provide_root_context(|| State::create(text.to_string())),
+                    runner.provide_root_context(|| State::create(Vec::<String>::new())),
+                )
+            },
+            1.,
+        );
+        settle(&mut test);
+        (test, draft, sent)
+    }
+
+    fn settle(test: &mut TestingRunner) {
+        for _ in 0..4 {
+            test.sync_and_update();
+        }
+    }
+
+    fn press(test: &mut TestingRunner, key: Key, modifiers: Modifiers) {
+        test.send_event(PlatformEvent::Keyboard {
+            name: KeyboardEventName::KeyDown,
+            key,
+            code: Code::Unidentified,
+            modifiers,
+        });
+        settle(test);
+    }
+
+    fn enter(test: &mut TestingRunner, modifiers: Modifiers) {
+        press(test, Key::Named(NamedKey::Enter), modifiers);
+    }
+
+    fn paragraphs(test: &TestingRunner) -> Vec<Area> {
+        test.find_many(|node, element| {
+            Paragraph::try_downcast(element).map(|_| node.layout().area)
+        })
+    }
+
+    fn input_height(test: &TestingRunner) -> f32 {
+        test.find(|node, element| {
+            (element.accessibility().builder.role() == AccessibilityRole::MultilineTextInput)
+                .then(|| node.layout().area.height())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn shift_enter_breaks_the_line_and_enter_submits() {
+        let (mut test, _, sent) = launch(composer, "");
+        test.write_text("a");
+        enter(&mut test, Modifiers::SHIFT);
+        test.write_text("b");
+        assert!(sent.peek().is_empty());
+
+        enter(&mut test, Modifiers::default());
+        assert_eq!(*sent.peek(), vec!["a\nb".to_string()]);
+    }
+
+    #[test]
+    fn enter_breaks_the_line_and_ctrl_enter_submits_when_a_modifier_is_needed() {
+        let (mut test, _, sent) = launch(console, "");
+        test.write_text("a");
+        enter(&mut test, Modifiers::default());
+        test.write_text("b");
+        assert!(sent.peek().is_empty());
+
+        enter(&mut test, Modifiers::ctrl_or_meta());
+        assert_eq!(*sent.peek(), vec!["a\nb".to_string()]);
+    }
+
+    #[test]
+    fn a_typed_line_break_replaces_the_selection() {
+        let (mut test, draft, _) = launch(composer, "abc");
+        press(
+            &mut test,
+            Key::Character("a".into()),
+            Modifiers::ctrl_or_meta(),
+        );
+        press(&mut test, Key::Character("\n".into()), Modifiers::empty());
+        assert_eq!(*draft.peek(), "\n");
+    }
+
+    #[test]
+    fn auto_grow_measures_wrapped_lines_like_the_input() {
+        let (test, ..) = launch(
+            composer,
+            "a long line that wraps in the narrow field more than once, so it needs the space",
+        );
+        let areas = paragraphs(&test);
+        assert_eq!(areas.len(), 2);
+        assert!((areas[0].height() - areas[1].height()).abs() <= 1.);
+        assert!((input_height(&test) - areas[1].height()).abs() <= 1.);
+        assert!(areas[1].height() > 30.);
+    }
+
+    #[test]
+    fn auto_grow_stops_at_the_cap_and_follows_the_cursor() {
+        let (mut test, draft, _) = launch(composer, "");
+        test.write_text("a");
+        settle(&mut test);
+        let one_line = input_height(&test);
+        assert!(one_line > 5.);
+        enter(&mut test, Modifiers::SHIFT);
+        assert!((input_height(&test) - 2. * one_line).abs() <= 2.);
+        assert_eq!(paragraphs(&test)[1].min_y(), 0.);
+
+        for _ in 0..20 {
+            enter(&mut test, Modifiers::SHIFT);
+        }
+        assert_eq!(input_height(&test), 114.);
+        assert!((paragraphs(&test)[1].max_y() - 114.).abs() <= 1.);
+
+        for _ in 0..25 {
+            press(
+                &mut test,
+                Key::Named(NamedKey::ArrowUp),
+                Modifiers::empty(),
+            );
+        }
+        assert_eq!(paragraphs(&test)[1].min_y(), 0.);
+        enter(&mut test, Modifiers::SHIFT);
+        test.write_text("x");
+        settle(&mut test);
+        assert!(draft.peek().lines().take(2).any(|line| line.contains('x')));
+        assert_eq!(paragraphs(&test)[1].min_y(), 0.);
+
+        enter(&mut test, Modifiers::empty());
+        assert!(draft.peek().is_empty());
+        assert!(input_height(&test) <= one_line);
+    }
+    #[test]
+    fn clearing_empties_the_field_and_keeps_the_focus() {
+        fn field() -> Element {
+            TextInput::new(use_consume::<State<String>>())
+                .width(Size::fill())
+                .clearable()
+                .into_element()
+        }
+        let (mut test, draft, _) = launch(field, "abc");
+        let x = test
+            .find(|node, element| {
+                (element.accessibility().builder.role() == AccessibilityRole::Button)
+                    .then(|| node.layout().area.center())
+            })
+            .unwrap();
+        test.click_cursor((x.x as f64, x.y as f64));
+        settle(&mut test);
+        assert!(draft.peek().is_empty());
+        test.write_text("z");
+        assert_eq!(*draft.peek(), "z");
     }
 }

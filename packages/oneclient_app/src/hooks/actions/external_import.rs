@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use freya::prelude::spawn_in_window;
+use freya::prelude::spawn_global;
 use oneclient_common::domain::ProviderId;
 use oneclient_content::ContentError;
 use oneclient_content::modpacks::{SHARE_EXTENSION, detect_format};
@@ -11,6 +11,7 @@ use oneclient_core::busy::{import_running, modpack_job_idle, set_import_running}
 use oneclient_core::clusters::ModpackSource;
 use oneclient_core::{
     ExternalImportReport, ExternalInstance, ImportChoices, InstanceArchive, UnpublishedCheck,
+    UnpublishedFile,
     alternative_version_id, discard_instance_archive, find_unpublished_mods,
     import_external_instance, instance_mods_stamp, is_instance_archive, open_instance_archive,
 };
@@ -22,6 +23,8 @@ use crate::launcher::{self, off_ui};
 use crate::notifications::{BlockedDownloads, UnpublishedInstance};
 
 const MAX_LISTED: usize = 3;
+
+type ReviewedInstance = (ExternalInstance, Option<(u64, Vec<UnpublishedFile>)>);
 
 static QUEUE: Mutex<Option<Vec<ExternalImportJob>>> = Mutex::new(None);
 
@@ -60,9 +63,11 @@ fn next_batch() -> Option<Vec<ExternalImportJob>> {
     Some(std::mem::take(pending))
 }
 
-static CONFIRMING: Mutex<Vec<(ExternalImportJob, bool)>> = Mutex::new(Vec::new());
+type HeldImport = (ExternalImportJob, Option<Vec<String>>);
 
-fn confirming() -> MutexGuard<'static, Vec<(ExternalImportJob, bool)>> {
+static CONFIRMING: Mutex<Vec<HeldImport>> = Mutex::new(Vec::new());
+
+fn confirming() -> MutexGuard<'static, Vec<HeldImport>> {
     CONFIRMING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -117,7 +122,8 @@ pub struct ExternalImportJob {
     pub choices: ImportChoices,
     pub alternatives: Vec<AlternativePick>,
     pub workdir: Option<PathBuf>,
-    pub reviewed: Option<u64>,
+    pub bundles: Option<Vec<String>>,
+    pub reviewed: Option<(u64, Vec<UnpublishedFile>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +140,7 @@ impl ExternalImportJob {
             choices: ImportChoices::default(),
             alternatives: Vec::new(),
             workdir: None,
+            bundles: None,
             reviewed: None,
         }
     }
@@ -156,7 +163,7 @@ fn discard_workdir_set(workdirs: HashSet<PathBuf>) {
     if workdirs.is_empty() {
         return;
     }
-    spawn_in_window(async move {
+    spawn_global(async move {
         off_ui(async move {
             for workdir in workdirs {
                 discard_instance_archive(&workdir).await;
@@ -173,7 +180,7 @@ impl Actions {
         }
 
         let actions = self.clone();
-        spawn_in_window(async move {
+        spawn_global(async move {
             let mut held = HeldForCheck {
                 actions: actions.clone(),
                 jobs: Some(jobs),
@@ -182,28 +189,33 @@ impl Actions {
                 actions.start_external_imports(held.jobs.take().unwrap_or_default());
                 return;
             };
-            let to_check: Vec<(ExternalInstance, Option<u64>)> = held
+            let to_check: Vec<ReviewedInstance> = held
                 .jobs
                 .iter()
                 .flatten()
-                .map(|job| (job.instance.clone(), job.reviewed))
+                .map(|job| (job.instance.clone(), job.reviewed.clone()))
                 .collect();
             let found = off_ui(async move {
                 let mut session = None;
                 let mut found = Vec::new();
                 for (instance, reviewed) in to_check {
-                    if let Some(stamp) = reviewed
-                        && instance_mods_stamp(&instance).await == stamp
-                    {
-                        continue;
-                    }
-                    session.get_or_insert_with(|| {
-                        GroupedProgressSession::start(
-                            &state.services.events,
-                            t("oneclient.actions.external_import.checking"),
-                        )
-                    });
-                    let check = find_unpublished_mods(&state, &instance).await;
+                    let check = match reviewed {
+                        Some((stamp, mods)) if instance_mods_stamp(&instance).await == stamp => {
+                            UnpublishedCheck {
+                                mods,
+                                unconfirmed: 0,
+                            }
+                        }
+                        _ => {
+                            session.get_or_insert_with(|| {
+                                GroupedProgressSession::start(
+                                    &state.services.events,
+                                    t("oneclient.actions.external_import.checking"),
+                                )
+                            });
+                            find_unpublished_mods(&state, &instance).await
+                        }
+                    };
                     if !check.mods.is_empty() || check.unconfirmed > 0 {
                         found.push(unpublished_view(&instance, check));
                     }
@@ -220,16 +232,21 @@ impl Actions {
                 actions.start_external_imports(jobs);
                 return;
             }
-            let warned: HashSet<PathBuf> =
-                found.iter().map(|(game_dir, _)| game_dir.clone()).collect();
-            let held: Vec<(ExternalImportJob, bool)> = jobs
-                .into_iter()
-                .map(|job| {
-                    let flagged = warned.contains(&job.instance.game_dir);
-                    (job, flagged)
+            let warned: HashMap<PathBuf, Vec<String>> = found
+                .iter()
+                .map(|(game_dir, view)| {
+                    let hashes = view.mods.iter().map(|file| file.hash.clone()).collect();
+                    (game_dir.clone(), hashes)
                 })
                 .collect();
-            let others = held.iter().filter(|(_, flagged)| !flagged).count();
+            let held: Vec<HeldImport> = jobs
+                .into_iter()
+                .map(|job| {
+                    let unpublished = warned.get(&job.instance.game_dir).cloned();
+                    (job, unpublished)
+                })
+                .collect();
+            let others = held.iter().filter(|(_, unpublished)| unpublished.is_none()).count();
             confirming().extend(held);
             let views = found.into_iter().map(|(_, view)| view).collect();
             actions
@@ -241,7 +258,7 @@ impl Actions {
         self.with_engine(|app| app.notifications.close_unpublished_import());
         let held = std::mem::take(&mut *confirming());
         let (start, skipped): (Vec<_>, Vec<_>) =
-            held.into_iter().partition(|(_, flagged)| all || !flagged);
+            held.into_iter().partition(|(_, unpublished)| all || unpublished.is_none());
         let start: Vec<ExternalImportJob> = start.into_iter().map(|(job, _)| job).collect();
         let kept: HashSet<&PathBuf> = start
             .iter()
@@ -254,6 +271,13 @@ impl Actions {
             .collect();
         discard_workdir_set(unused);
         self.start_external_imports(start);
+    }
+
+    pub fn confirm_unpublished_import_without(&self) {
+        for (job, unpublished) in confirming().iter_mut() {
+            job.choices.skip.extend(unpublished.take().unwrap_or_default());
+        }
+        self.confirm_unpublished_import(true);
     }
 
     pub fn cancel_unpublished_import(&self) {
@@ -300,7 +324,7 @@ impl Actions {
         };
 
         let actions = self.clone();
-        spawn_in_window(async move {
+        spawn_global(async move {
             let mut running = RunningImport {
                 actions: actions.clone(),
                 workdirs: HashSet::new(),
@@ -324,6 +348,7 @@ impl Actions {
                         choices,
                         alternatives,
                         workdir: _,
+                        bundles,
                         reviewed: _,
                     } = job;
                     let name = instance.name.clone();
@@ -379,6 +404,17 @@ impl Actions {
                                     open_when_done: false,
                                 });
                             }
+                            if let Some(bundles) = bundles {
+                                crate::hooks::take_bundles(
+                                    &actions,
+                                    &state,
+                                    report.cluster_id,
+                                    &report.cluster_name,
+                                    &bundles,
+                                )
+                                .await;
+                                crate::hooks::invalidate_cluster_queries().await;
+                            }
                             unavailable.extend(
                                 actions
                                     .install_alternatives(report.cluster_id, alternatives)
@@ -432,7 +468,7 @@ impl Actions {
         }
 
         let actions = self.clone();
-        spawn_in_window(async move {
+        spawn_global(async move {
             let probe = path.clone();
             let verdict = off_ui(async move {
                 if is_instance_archive(&probe).await {
@@ -475,7 +511,7 @@ impl Actions {
 
     pub fn import_instance_archive(&self, path: PathBuf) {
         let actions = self.clone();
-        spawn_in_window(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else {
                 return;
             };
@@ -556,7 +592,15 @@ impl Actions {
                 .await;
             match picked {
                 Ok(Some(version_id)) => {
-                    self.start_install(cluster_id, provider, project_id, version_id, None, true);
+                    self.start_install(
+                        cluster_id,
+                        provider,
+                        project_id,
+                        version_id,
+                        None,
+                        true,
+                        crate::install::IncompatibleMode::Refuse,
+                    );
                 }
                 Ok(None) => unavailable.push(name),
                 Err(err) => {

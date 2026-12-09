@@ -1,4 +1,6 @@
 #![recursion_limit = "256"]
+mod common;
+
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::PackageStore;
 use oneclient_core::clusters::{
@@ -161,58 +163,6 @@ async fn a_cached_modrinth_mod_is_exported_as_a_link() {
     assert!(report.embedded.is_empty(), "{:?}", report.embedded);
 }
 
-async fn link_modrinth_cached_jar(
-    state: &std::sync::Arc<oneclient_core::LauncherState>,
-    cluster_id: i64,
-    version_id: &str,
-    on_disk: &[u8],
-    hash: &str,
-) {
-    use oneclient_common::domain::ProviderId;
-    use oneclient_content::packages::store::{cache_file_path, relative_cache_path};
-    use oneclient_db::dao::artifact as artifact_dao;
-
-    let db = &state.services.db;
-    let file_name = "not-a-real-mod+1.0.jar";
-    let cached = cache_file_path(
-        ContentType::Mod,
-        ProviderId::Modrinth,
-        "NoSuchProj",
-        version_id,
-        file_name,
-    )
-    .unwrap();
-    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
-    std::fs::write(&cached, on_disk).unwrap();
-    artifact_dao::insert_artifact(
-        db,
-        hash,
-        ContentType::Mod as i64,
-        &relative_cache_path(&cached).unwrap(),
-        file_name,
-        Some(on_disk.len() as i64),
-    )
-    .await
-    .unwrap();
-    artifact_dao::upsert_provider_release(
-        db,
-        ProviderId::Modrinth as i64,
-        "NoSuchProj",
-        version_id,
-        hash,
-        "Not A Real Mod",
-        "1.0",
-        None,
-        "[]",
-        "[]",
-    )
-    .await
-    .unwrap();
-    artifact_dao::link_cluster_artifact(db, cluster_id, hash, file_name)
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 async fn a_jar_from_the_modrinth_cache_is_linked_without_asking_modrinth() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
@@ -224,7 +174,7 @@ async fn a_jar_from_the_modrinth_cache_is_linked_without_asking_modrinth() {
     let source = state.clusters.create(&global, options).await.unwrap();
 
     let bytes = jar("cached");
-    link_modrinth_cached_jar(
+    common::link_modrinth_cached_jar(
         &state,
         source.id,
         "NoSuchVer",
@@ -254,7 +204,7 @@ async fn a_cached_jar_that_changed_on_disk_stays_out_of_the_modrinth_index() {
     let source = state.clusters.create(&global, options).await.unwrap();
 
     let claimed = polyio::sha1_bytes(&jar("original"));
-    link_modrinth_cached_jar(&state, source.id, "ChangedVer", &jar("changed"), &claimed).await;
+    common::link_modrinth_cached_jar(&state, source.id, "ChangedVer", &jar("changed"), &claimed).await;
 
     let scratch = polyio::testing::ScratchDir::new("cluster-share-changed");
     let dest = scratch.path().join("Changed.mrpack");
@@ -291,16 +241,6 @@ async fn a_cached_jar_that_changed_on_disk_stays_out_of_the_modrinth_index() {
     assert_eq!(download["sha1"], serde_json::Value::String(claimed));
 }
 
-async fn write_archive(path: &std::path::Path, entries: Vec<(String, Vec<u8>)>) {
-    let file = tokio::fs::File::create(path).await.unwrap();
-    let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
-    for (name, data) in entries {
-        let builder = async_zip::ZipEntryBuilder::new(name.into(), async_zip::Compression::Stored);
-        writer.write_entry_whole(builder, &data).await.unwrap();
-    }
-    writer.close().await.unwrap();
-}
-
 #[tokio::test]
 async fn a_crafted_share_cannot_write_outside_its_folder_or_reach_unknown_hosts() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
@@ -320,7 +260,7 @@ async fn a_crafted_share_cannot_write_outside_its_folder_or_reach_unknown_hosts(
         }],
         "dependencies": {"minecraft": "1.21.1", "fabric-loader": "0.16.5"}
     });
-    write_archive(
+    common::write_archive::<String>(
         &archive,
         vec![
             ("modrinth.index.json".into(), serde_json::to_vec(&index).unwrap()),
@@ -384,7 +324,7 @@ async fn the_enabled_build_wins_when_two_share_a_file_name() {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("same.jar");
         std::fs::write(&path, jar(tag)).unwrap();
-        let row = PackageStore::import_local_file(&path, ContentType::Mod, source.id, &ctx)
+        let row = PackageStore::import_local_file(&path, None, ContentType::Mod, source.id, &ctx)
             .await
             .unwrap();
         hashes.push(row.hash);
@@ -498,7 +438,7 @@ async fn a_shared_oneclient_instance_counts_its_bundle_mods() {
         "mc_version": group.mc_version,
         "mc_loader": loader
     });
-    write_archive(
+    common::write_archive::<String>(
         &archive,
         vec![
             (
@@ -697,7 +637,7 @@ async fn compatibility_exports_carry_the_modpacks_own_files_over() {
         "files": [],
         "dependencies": {"minecraft": "1.21.1", "fabric-loader": "0.16.5"}
     });
-    write_archive(
+    common::write_archive::<String>(
         &pack,
         vec![
             (
@@ -868,7 +808,7 @@ async fn crafted_download_names_in_a_share_are_refused() {
         "mc_loader": "Fabric",
         "downloads": downloads
     });
-    write_archive(
+    common::write_archive::<String>(
         &archive,
         vec![
             (
@@ -949,4 +889,199 @@ async fn ornithe_exports_name_fabric_for_other_launchers() {
         .unwrap();
     let cluster = create_modpack_instance(&state, &prepared).await.unwrap();
     assert_eq!(cluster.mc_loader, GameLoader::Ornithe);
+}
+
+#[tokio::test]
+async fn playtime_travels_only_when_asked() {
+    use oneclient_core::clusters::{ExportOptions, export_cluster_with};
+    use oneclient_db::dao::game_session as session_dao;
+    use oneclient_db::models::NewGameSession;
+
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let db = &state.services.db;
+    let source = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Played", "1.21.1", GameLoader::Vanilla)
+                .kind(ClusterKind::Modded),
+        )
+        .await
+        .unwrap();
+    let started = "2026-11-01T10:00:00+00:00";
+    session_dao::insert_session(
+        db,
+        &NewGameSession {
+            cluster_id: source.id,
+            started_at: started,
+            ram_allocated_mb: 4096,
+            mods_enabled: 3,
+            java_vendor: Some("Azul"),
+            java_version: Some("21"),
+        },
+    )
+    .await
+    .unwrap();
+    session_dao::finish_session_at(db, started, "2026-11-01T11:00:00+00:00", Some(0))
+        .await
+        .unwrap();
+    session_dao::insert_server_join_at(
+        db,
+        started,
+        "play.example.net",
+        None,
+        "2026-11-01T10:05:00+00:00",
+    )
+    .await
+    .unwrap();
+    session_dao::finish_server_at(db, "2026-11-01T10:05:00+00:00", "2026-11-01T10:50:00+00:00")
+        .await
+        .unwrap();
+    let played = state
+        .clusters
+        .add_playtime(source.id, std::time::Duration::from_secs(3600))
+        .await
+        .unwrap()
+        .last_played;
+    assert!(played.is_some());
+
+    let scratch = polyio::testing::ScratchDir::new("cluster-share-playtime");
+    let without = scratch.path().join("without.mrpack");
+    let with = scratch.path().join("with.mrpack");
+    let compat = scratch.path().join("compat.mrpack");
+    export_cluster(&state, source.id, &without, ExportMode::OneClient, None)
+        .await
+        .unwrap();
+    export_cluster_with(
+        &state,
+        source.id,
+        &with,
+        ExportOptions::new(ExportMode::OneClient).with_playtime(true),
+        None,
+    )
+    .await
+    .unwrap();
+    export_cluster_with(
+        &state,
+        source.id,
+        &compat,
+        ExportOptions::new(ExportMode::Compatibility).with_playtime(true),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut imported = Vec::new();
+    for file in [&without, &with] {
+        let prepared = prepare_modpack(&state, &ModpackSource::File(file.clone()), None)
+            .await
+            .unwrap();
+        let cluster = create_modpack_instance(&state, &prepared).await.unwrap();
+        let installed = install_modpack_instance(&state, cluster.id, &prepared, None)
+            .await
+            .unwrap();
+        imported.push(installed.cluster);
+    }
+    assert!(
+        oneclient_content::modpacks::read_cluster_share(&compat)
+            .await
+            .unwrap()
+            .is_none_or(|share| share.playtime.is_none())
+    );
+
+    assert_eq!(imported[0].overall_played.as_secs(), 0);
+    let none = oneclient_core::game::cluster_analytics(db, imported[0].id)
+        .await
+        .unwrap();
+    assert_eq!(none.playtime.session_count, 0);
+
+    assert_eq!(imported[1].overall_played.as_secs(), 3600);
+    assert_eq!(imported[1].last_played, played);
+    let carried = oneclient_core::game::cluster_analytics(db, imported[1].id)
+        .await
+        .unwrap();
+    assert_eq!(carried.playtime.session_count, 1);
+    assert_eq!(carried.playtime.total_secs, 3600);
+    assert!(carried.servers.is_empty());
+
+    let original = oneclient_core::game::cluster_analytics(db, source.id)
+        .await
+        .unwrap();
+    assert_eq!(original.playtime.session_count, 1);
+    assert_eq!(original.servers[0].total_secs, 45 * 60);
+}
+
+#[tokio::test]
+async fn imported_playtime_drops_impossible_sessions() {
+    use oneclient_core::clusters::{ExportOptions, export_cluster_with};
+    use oneclient_db::dao::game_session as session_dao;
+    use oneclient_db::models::NewGameSession;
+
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let db = &state.services.db;
+    let source = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Odd", "1.21.1", GameLoader::Vanilla)
+                .kind(ClusterKind::Modded),
+        )
+        .await
+        .unwrap();
+    for (started, ended) in [
+        ("2026-08-01T00:00:00+00:00", "2026-09-30T00:00:00+00:00"),
+        ("2026-11-02T10:00:00+00:00", "2026-11-02T09:00:00+00:00"),
+        ("2026-11-03T10:00:00+00:00", "2026-11-03T10:30:00+00:00"),
+    ] {
+        session_dao::insert_session(
+            db,
+            &NewGameSession {
+                cluster_id: source.id,
+                started_at: started,
+                ram_allocated_mb: 2048,
+                mods_enabled: 0,
+                java_vendor: None,
+                java_version: None,
+            },
+        )
+        .await
+        .unwrap();
+        session_dao::finish_session_at(db, started, ended, Some(0))
+            .await
+            .unwrap();
+    }
+    state
+        .clusters
+        .add_playtime(source.id, std::time::Duration::from_secs(i64::MAX as u64))
+        .await
+        .unwrap();
+
+    let scratch = polyio::testing::ScratchDir::new("cluster-share-odd-playtime");
+    let file = scratch.path().join("odd.mrpack");
+    export_cluster_with(
+        &state,
+        source.id,
+        &file,
+        ExportOptions::new(ExportMode::OneClient).with_playtime(true),
+        None,
+    )
+    .await
+    .unwrap();
+    let prepared = prepare_modpack(&state, &ModpackSource::File(file.clone()), None)
+        .await
+        .unwrap();
+    let cluster = create_modpack_instance(&state, &prepared).await.unwrap();
+    let installed = install_modpack_instance(&state, cluster.id, &prepared, None)
+        .await
+        .unwrap()
+        .cluster;
+
+    assert!(installed.overall_played.as_secs() <= 100 * 365 * 24 * 60 * 60);
+    let carried = oneclient_core::game::cluster_analytics(db, installed.id)
+        .await
+        .unwrap();
+    assert_eq!(carried.playtime.session_count, 1);
+    assert_eq!(carried.playtime.total_secs, 30 * 60);
 }

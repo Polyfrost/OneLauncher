@@ -155,7 +155,7 @@ pub(crate) async fn resolve_one(
             let Some(project_id) = dep.project_id.as_deref() else {
                 return Ok(None);
             };
-            let Some(pick) = pick_version(provider, project_id, cluster, ctx).await? else {
+            let Some(pick) = pick_version(provider, project_id, cluster, None, ctx).await? else {
                 return Ok(None);
             };
             provider
@@ -187,24 +187,17 @@ pub async fn find_mod_for_cluster(
 ) -> ContentResult<Option<ModInstallTarget>> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
 
-    let project = match provider.get_project(mod_id, ctx).await {
-        Ok(project) if project.content_type == ContentType::Mod => Some((project.id, project.name)),
-        Ok(project) => {
-            tracing::debug!(
-                mod_id,
-                content_type = ?project.content_type,
-                "the mod id names a project that is not a mod, searching instead"
-            );
-            search_mod(provider, mod_id, name, &cluster, ctx).await?
-        }
-        Err(err) => {
-            tracing::debug!(
-                mod_id,
-                "no project under the mod id, searching instead: {err}"
-            );
-            search_mod(provider, mod_id, name, &cluster, ctx).await?
-        }
-    };
+    let mut project = lookup_mod(provider, mod_id, name, &cluster, ctx).await?;
+    if project.is_none()
+        && let Some(alias) = published_alias(mod_id)
+    {
+        tracing::debug!(
+            mod_id,
+            alias,
+            "nothing under the manifest id, retrying under the published id"
+        );
+        project = lookup_mod(provider, alias, name, &cluster, ctx).await?;
+    }
 
     let Some((project_id, name)) = project else {
         return Ok(None);
@@ -251,7 +244,7 @@ async fn pick_mod_version(
                 .is_none_or(|range| satisfies(range, &version.version_number, &cluster.mc_version))
     });
 
-    Ok(choose_version(candidates, cluster, loader))
+    Ok(choose_version(candidates, cluster, loader, None))
 }
 
 fn numeric_parts(text: &str) -> Option<Vec<u64>> {
@@ -398,6 +391,45 @@ async fn search_mod(
         .map(|hit| (hit.id, hit.name)))
 }
 
+/// The id a library is published under, when a manifest's container id for it
+/// differs. OneConfig ships as the container `oneconfigv1` (what fabric.mod.json
+/// and Forge metadata ask for) but lives on Modrinth as `oneconfig`.
+fn published_alias(mod_id: &str) -> Option<&str> {
+    match mod_id {
+        "oneconfigv1" => Some("oneconfig"),
+        _ => None,
+    }
+}
+
+async fn lookup_mod(
+    provider: &dyn PackageProvider,
+    mod_id: &str,
+    name: Option<&str>,
+    cluster: &ClusterRow,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<(String, String)>> {
+    match provider.get_project(mod_id, ctx).await {
+        Ok(project) if project.content_type == ContentType::Mod => {
+            Ok(Some((project.id, project.name)))
+        }
+        Ok(project) => {
+            tracing::debug!(
+                mod_id,
+                content_type = ?project.content_type,
+                "the mod id names a project that is not a mod, searching instead"
+            );
+            search_mod(provider, mod_id, name, cluster, ctx).await
+        }
+        Err(err) => {
+            tracing::debug!(
+                mod_id,
+                "no project under the mod id, searching instead: {err}"
+            );
+            search_mod(provider, mod_id, name, cluster, ctx).await
+        }
+    }
+}
+
 fn squash(text: &str) -> String {
     text.chars()
         .filter(char::is_ascii_alphanumeric)
@@ -410,6 +442,7 @@ pub async fn pick_version(
     provider: &dyn PackageProvider,
     project_id: &str,
     cluster: &ClusterRow,
+    installed: Option<&str>,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<VersionSummary>> {
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
@@ -442,15 +475,19 @@ pub async fn pick_version(
             .items;
     }
 
-    Ok(choose_version(candidates, cluster, loader))
+    Ok(choose_version(candidates, cluster, loader, installed))
 }
 
 fn choose_version(
     mut candidates: Vec<VersionSummary>,
     cluster: &ClusterRow,
     loader: GameLoader,
+    installed: Option<&str>,
 ) -> Option<VersionSummary> {
-    candidates.retain(|version| fits_cluster(version, cluster, loader));
+    candidates.retain(|version| {
+        (!version.blocked || installed == Some(version.version_id.as_str()))
+            && fits_cluster(version, cluster, loader)
+    });
     // Neither provider promises an order so sort rather than trust the page
     candidates.sort_by_key(|version| std::cmp::Reverse(version.published));
 
@@ -540,11 +577,15 @@ async fn installed_mod_ids(cluster_id: i64, ctx: &ContentCtx) -> HashSet<String>
 }
 
 pub async fn artifact_mod_id(hash: &str, ctx: &ContentCtx) -> Option<String> {
+    let jar = artifact_path(hash, ctx).await?;
+    read_jar_mod_id(&jar).await.map(|id| id.id)
+}
+
+pub(crate) async fn artifact_path(hash: &str, ctx: &ContentCtx) -> Option<std::path::PathBuf> {
     let row = artifact_dao::get_artifact_by_hash(&ctx.db, hash)
         .await
         .ok()??;
-    let jar = artifact_absolute_path(&row.path).ok()?;
-    read_jar_mod_id(&jar).await.map(|id| id.id)
+    artifact_absolute_path(&row.path).ok()
 }
 
 /// False for modpacks they bring their own file list
@@ -605,6 +646,7 @@ mod tests {
             downloads: 0,
             file_size: 0,
             dependencies: Vec::new(),
+            blocked: false,
         }
     }
 
@@ -627,6 +669,7 @@ mod tests {
             description: None,
             tags: "[]".into(),
             cover_path: None,
+            takes_bundles: 0,
         }
     }
 
@@ -657,8 +700,44 @@ mod tests {
             ),
         ];
 
-        let pick = choose_version(candidates, &cluster, GameLoader::Fabric);
+        let pick = choose_version(candidates, &cluster, GameLoader::Fabric, None);
         assert_eq!(pick.unwrap().version_id, "new");
+    }
+
+    #[test]
+    fn skips_a_version_that_cannot_be_downloaded() {
+        let cluster = cluster(GameLoader::Fabric, "1.21.4");
+        let fabric = |id, day| {
+            summary(
+                id,
+                ReleaseType::Release,
+                day,
+                vec![GameLoader::Fabric],
+                vec!["1.21.4"],
+            )
+        };
+        let old_kept = || fabric("old", 1);
+        let old = old_kept();
+        let blocked = VersionSummary {
+            blocked: true,
+            ..fabric("blocked", 2)
+        };
+
+        let pick = choose_version(
+            vec![old, blocked.clone()],
+            &cluster,
+            GameLoader::Fabric,
+            None,
+        );
+        assert_eq!(pick.unwrap().version_id, "old");
+        let pick = choose_version(
+            vec![old_kept(), blocked.clone()],
+            &cluster,
+            GameLoader::Fabric,
+            Some("blocked"),
+        );
+        assert_eq!(pick.unwrap().version_id, "blocked");
+        assert!(choose_version(vec![blocked], &cluster, GameLoader::Fabric, None).is_none());
     }
 
     #[test]
@@ -681,7 +760,7 @@ mod tests {
             ),
         ];
 
-        let pick = choose_version(candidates, &cluster, GameLoader::Fabric);
+        let pick = choose_version(candidates, &cluster, GameLoader::Fabric, None);
         assert_eq!(pick.unwrap().version_id, "beta");
     }
 
@@ -712,7 +791,7 @@ mod tests {
             ),
         ];
 
-        let pick = choose_version(candidates, &cluster, GameLoader::Fabric);
+        let pick = choose_version(candidates, &cluster, GameLoader::Fabric, None);
         assert_eq!(pick.unwrap().version_id, "fits");
     }
 
@@ -727,7 +806,7 @@ mod tests {
             vec!["1.21.4"],
         )];
 
-        let pick = choose_version(candidates, &cluster, GameLoader::Fabric);
+        let pick = choose_version(candidates, &cluster, GameLoader::Fabric, None);
         assert_eq!(pick.unwrap().version_id, "pack");
     }
 
@@ -742,7 +821,7 @@ mod tests {
             vec!["1.21.4"],
         )];
 
-        assert!(choose_version(candidates, &cluster, GameLoader::Fabric).is_none());
+        assert!(choose_version(candidates, &cluster, GameLoader::Fabric, None).is_none());
     }
 
     #[test]

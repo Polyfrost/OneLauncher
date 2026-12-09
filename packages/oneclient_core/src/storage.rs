@@ -12,9 +12,9 @@ use oneclient_common::paths;
 use oneclient_content::packages::store::manifest;
 use oneclient_content::packages::store::{find_unreferenced_files, remove_unreferenced_files};
 use oneclient_events::EventBus;
+use oneclient_mc::{NATIVES_RECEIPTS, is_native_file};
 
 const LEGACY_TYPES: [ContentType; 2] = [ContentType::Mod, ContentType::DataPack];
-const NATIVES_RECEIPTS: &str = ".extracted";
 
 // stable id for the storage scan's progress
 pub const STORAGE_SCAN_PROGRESS: Uuid = Uuid::from_u128(0x5354_4F52_4147_4500_0000_0000_0000_0001);
@@ -194,7 +194,7 @@ async fn natives_in_use(state: &LauncherState) -> Option<NativesInUse> {
                 tracing::info!(
                     cluster = %cluster.name,
                     loader = %cluster.mc_loader,
-                    "cannot resolve a loader version from the cached manifest; \
+                    "cannot resolve a loader version from the cached manifest, \
                      keeping every natives folder of its Minecraft version"
                 );
                 in_use.unresolved_versions.insert(
@@ -256,14 +256,12 @@ async fn natives_leftovers(state: &LauncherState) -> Vec<NativesLeftover> {
 fn is_natives_runtime_file(name: &str) -> bool {
     let lower = name.to_lowercase();
     let lower = lower.trim_end_matches(".x");
-    if lower.starts_with('.') {
-        return true;
-    }
-
-    [".dll", ".so", ".dylib", ".jnilib", ".sha1", ".git"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
+    lower.starts_with('.')
+        || is_native_file(lower)
         || lower.contains(".so.")
+        || [".sha1", ".git"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
 }
 
 async fn foreign_files(dir: &Path) -> Vec<(PathBuf, u64)> {
@@ -477,7 +475,7 @@ pub async fn clean_unused_natives(state: &LauncherState) -> LauncherResult<usize
     }
 
     let Some(_launch_slot) = state.games.try_launch_slot() else {
-        tracing::info!("a game is launching; skipping natives cleanup");
+        tracing::info!("a game is launching, skipping natives cleanup");
         return Ok(0);
     };
 
@@ -709,16 +707,19 @@ mod tests {
 
     #[test]
     fn native_libraries_and_their_sidecars_are_not_foreign() {
+        let native = if cfg!(windows) {
+            "LWJGL.DLL"
+        } else if cfg!(target_os = "macos") {
+            "liblwjgl.jnilib"
+        } else {
+            "libglfw.so"
+        };
         for name in [
-            "lwjgl.dll",
-            "LWJGL.DLL",
-            "libglfw.so",
+            native,
+            &format!("{native}.x"),
             "libopenal.so.1",
-            "liblwjgl.dylib",
-            "liblwjgl.jnilib",
             "lwjgl.dll.sha1",
             "lwjgl.dll.git",
-            "jna123.dll.x",
             ".DS_Store",
         ] {
             assert!(is_natives_runtime_file(name), "{name}");

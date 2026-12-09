@@ -2,6 +2,14 @@ use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_core::clusters::CreateClusterOptions;
 
+const NATIVE: &str = if cfg!(windows) {
+    "lwjgl.dll"
+} else if cfg!(target_os = "macos") {
+    "liblwjgl.dylib"
+} else {
+    "liblwjgl.so"
+};
+
 fn write(path: &std::path::Path, bytes: usize) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, vec![0u8; bytes]).unwrap();
@@ -31,16 +39,16 @@ async fn leftovers_take_unused_natives_dirs_and_foreign_files() {
     let unresolved_foreign = natives.join("1.20.1-0.15.0");
     let unused = natives.join("1.19.2");
 
-    write(&clean.join("lwjgl.dll"), 100);
+    write(&clean.join(NATIVE), 100);
     write(&clean.join(".extracted").join("org.lwjgl_lwjgl"), 40);
-    write(&foreign.join("lwjgl.dll"), 100);
+    write(&foreign.join(NATIVE), 100);
     write(&foreign.join(".extracted").join("org.lwjgl_lwjgl"), 40);
     write(&foreign.join("FeatherWebHelper.exe"), 1000);
     write(&foreign.join("locales").join("en-US.pak"), 1000);
-    write(&unresolved.join("lwjgl.dll"), 100);
-    write(&unresolved_foreign.join("lwjgl.dll"), 100);
+    write(&unresolved.join(NATIVE), 100);
+    write(&unresolved_foreign.join(NATIVE), 100);
     write(&unresolved_foreign.join("notes.txt"), 100);
-    write(&unused.join("lwjgl.dll"), 100);
+    write(&unused.join(NATIVE), 100);
 
     let report = oneclient_core::storage::storage_report(&state)
         .await
@@ -56,12 +64,12 @@ async fn leftovers_take_unused_natives_dirs_and_foreign_files() {
         .unwrap();
 
     assert!(
-        clean.join("lwjgl.dll").exists(),
+        clean.join(NATIVE).exists(),
         "a dir holding only natives is kept"
     );
     assert!(clean.join(".extracted").exists(), "its receipts are kept");
     assert!(
-        foreign.join("lwjgl.dll").exists(),
+        foreign.join(NATIVE).exists(),
         "natives a cluster uses survive next to foreign files"
     );
     assert!(foreign.join(".extracted").join("org.lwjgl_lwjgl").exists());
@@ -75,6 +83,6 @@ async fn leftovers_take_unused_natives_dirs_and_foreign_files() {
         unresolved.exists(),
         "a cluster whose loader isn't resolved keeps its version's natives"
     );
-    assert!(unresolved_foreign.join("lwjgl.dll").exists());
+    assert!(unresolved_foreign.join(NATIVE).exists());
     assert!(!unresolved_foreign.join("notes.txt").exists());
 }

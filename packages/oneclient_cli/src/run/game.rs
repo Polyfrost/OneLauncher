@@ -1,9 +1,8 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Args;
-use oneclient_cluster::PackageUpdateMode;
 use oneclient_core::busy::{self, LaunchClaim};
 use oneclient_core::{Cluster, LauncherState};
 use oneclient_events::{Choice, Prompt};
@@ -71,6 +70,12 @@ pub(super) async fn launch(
                 "--account is ignored while OneClient is open, it plays as the default account",
             );
         }
+        if args.logs {
+            out.error("--logs is ignored while OneClient is open, see `oneclient_cli logs follow`");
+        }
+        if !args.detach {
+            out.error("OneClient launches the game, this command does not wait for it to close");
+        }
         ipc::send(IpcCommand::Launch(cluster.folder_name.clone()));
         out.line(format!("Launching {} in OneClient", bold(&cluster.name)));
         return Ok(());
@@ -81,6 +86,14 @@ pub(super) async fn launch(
     if state.games.is_active(cluster.id) {
         bail!("{} is already running", cluster.name);
     }
+    if !state.settings.read().allow_parallel_running_clusters
+        && !state.games.active_ids().is_empty()
+    {
+        bail!(
+            "another cluster is running, close it first or turn on allow_parallel_running_clusters"
+        );
+    }
+    super::refuse_during_update_check(&cluster)?;
     if let Some(busy) = busy::launch_block(state, cluster.id).await {
         bail!("{}: {busy}", cluster.name);
     }
@@ -96,6 +109,12 @@ pub(super) async fn launch(
             .await?
             .context("add a Minecraft account first with `oneclient_cli account login`")?,
     };
+    if account.needs_sign_in() {
+        out.error(format!(
+            "{} is signed out and plays offline, sign in again with `oneclient_cli account refresh {}` or `oneclient_cli account login`",
+            account.username, account.username
+        ));
+    }
 
     super::share::before_launch(state, &cluster, out).await;
     prepare(state, &cluster, out).await?;
@@ -105,8 +124,18 @@ pub(super) async fn launch(
         bold(&cluster.name),
         bold(&account.username)
     ));
-    let game = oneclient_core::launch_cluster_or_repair(state, cluster.id, &account, true).await?;
+    let game = oneclient_core::launch_cluster_or_repair(
+        state,
+        cluster.id,
+        &account,
+        true,
+        None,
+        None,
+        &oneclient_core::RepairText::ENGLISH,
+    )
+    .await?;
     drop(claim);
+    ipc::allow_handover();
     out.line(format!(
         "{} {} is running{}",
         good("✓"),
@@ -157,13 +186,17 @@ pub(super) async fn stop(
         out.line("No games are running");
     }
 
+    let mut failed = Vec::new();
     for id in ids {
         let name = state.clusters.get(id).await.map(|c| c.name)?;
         if state.games.kill(id) {
             out.line(format!("Stopped {}", bold(name)));
         } else {
-            out.error(format!("{name} is not running"));
+            failed.push(name);
         }
+    }
+    if !failed.is_empty() {
+        bail!("{} not running", failed.join(", "));
     }
     Ok(())
 }
@@ -197,43 +230,24 @@ pub(super) async fn ps(state: &Arc<LauncherState>, out: &Output) -> anyhow::Resu
     Ok(())
 }
 
-const BUNDLE_SYNC_BUDGET: Duration = Duration::from_secs(10);
-const BUNDLE_APPLY_BUDGET: Duration = Duration::from_secs(60);
-const UPDATE_CHECK_BUDGET: Duration = Duration::from_secs(10);
-
 async fn prepare(
     state: &Arc<LauncherState>,
     cluster: &Cluster,
     out: &Output,
 ) -> anyhow::Result<()> {
-    let content = state.services.content();
-    tokio::spawn({
-        let content = content.clone();
-        async move {
-            if let Err(err) = oneclient_content::packages::refresh_bad_mods(&content).await {
-                tracing::warn!(%err, "bad mods list refresh failed, keeping the last one");
-            }
-            if let Err(err) = oneclient_content::packages::refresh_bad_modpacks(&content).await {
-                tracing::warn!(%err, "bad modpacks list refresh failed, keeping the last one");
-            }
-        }
-    });
+    tokio::spawn(oneclient_core::game::refresh_bad_lists(
+        state.services.content(),
+    ));
 
-    loader_update(state, cluster).await;
+    loader_update(state, cluster, false, out).await;
 
     if cluster.uses_bundles() {
         choose_bundles(state, cluster).await;
-        match tokio::time::timeout(BUNDLE_SYNC_BUDGET, state.bundles.sync(&content)).await {
-            Ok(Err(err)) => {
-                tracing::warn!("bundle catalog sync failed, using the cached one: {err:#}")
-            }
-            Err(_) => tracing::debug!("bundle catalog sync exceeded its launch budget"),
-            Ok(Ok(_)) => {}
-        }
-        bundle_updates(state, cluster).await?;
+        oneclient_core::game::sync_bundle_catalog_for_launch(state, cluster.id, false).await;
+        bundle_updates(state, cluster, false).await?;
     }
 
-    package_updates(state, cluster, UPDATE_CHECK_BUDGET, out).await;
+    package_updates(state, cluster, false, out).await;
 
     if cluster.uses_bundles() {
         optional_mods(state, cluster).await;
@@ -241,65 +255,55 @@ async fn prepare(
     Ok(())
 }
 
-async fn loader_update(state: &Arc<LauncherState>, cluster: &Cluster) -> bool {
-    let Some((current, latest)) =
-        oneclient_core::clusters::loader_update_offer(state, cluster.id).await
-    else {
-        return false;
-    };
-    let prompt = oneclient_core::clusters::loader_update_prompt(&current, &latest);
+async fn loader_update(
+    state: &Arc<LauncherState>,
+    cluster: &Cluster,
+    manual: bool,
+    out: &Output,
+) -> bool {
+    use oneclient_core::clusters::LoaderCheck;
+    let (current, latest) =
+        match oneclient_core::clusters::loader_update_check(state, cluster.id, manual).await {
+            Some(LoaderCheck::Offer(current, latest)) => (current, latest),
+            Some(LoaderCheck::Updated(loader)) => {
+                out.line(format!("{} {} now uses {loader}", good("✓"), cluster.name));
+                return true;
+            }
+            Some(LoaderCheck::Nothing) | None => return false,
+        };
+    let prompt = oneclient_core::clusters::loader_update_prompt(
+        &current,
+        &latest,
+        &oneclient_core::clusters::LoaderUpdateText::ENGLISH,
+    );
     let Ok(Some(chosen)) = state.services.events.ask(prompt).await else {
         return true;
     };
-    if let Err(err) =
-        oneclient_core::clusters::answer_loader_update(state, cluster.id, latest, chosen.value)
-            .await
+    if let Err(err) = oneclient_core::clusters::answer_loader_update(
+        state,
+        cluster.id,
+        latest,
+        chosen.value,
+        manual,
+    )
+    .await
     {
         tracing::warn!(cluster_id = cluster.id, error = %err, "could not apply the loader update choice");
     }
     true
 }
 
-/// A failed update leaves the cluster half updated, e.g. a mod that needs a
-/// newer library next to the old library, so one retry then refuse to launch
-/// rather than hand the loader a set that cannot load
-async fn bundle_updates(state: &Arc<LauncherState>, cluster: &Cluster) -> anyhow::Result<()> {
-    let content = state.services.content();
-    let mut failures = Vec::new();
-    for attempt in 1..=2 {
-        failures = match oneclient_core::apply_bundle_updates(
-            cluster.id,
-            state.bundles.as_ref(),
-            &content,
-            Some(Instant::now() + BUNDLE_APPLY_BUDGET),
-        )
+async fn bundle_updates(
+    state: &Arc<LauncherState>,
+    cluster: &Cluster,
+    manual: bool,
+) -> anyhow::Result<()> {
+    let failures = oneclient_core::game::apply_bundle_updates_for_launch(state, cluster.id, manual)
         .await
-        {
-            Ok(result) if !result.stopped_early => result.failures().cloned().collect(),
-            Ok(result) if attempt == 1 => {
-                tracing::warn!(
-                    failed = result.downloads_failed.len(),
-                    "bundle updates could not be downloaded in full; launching on the current content"
-                );
-                Vec::new()
-            }
-            Ok(result) => result.downloads_failed,
-            Err(err) if attempt == 1 => {
-                tracing::warn!("bundle update failed, launching anyway: {err:#}");
-                return Ok(());
-            }
-            Err(err) => vec![format!("{err:#}")],
-        };
-        if failures.is_empty() {
-            return Ok(());
-        }
-        tracing::warn!(
-            attempt,
-            failed = failures.len(),
-            "bundle updates failed before launch"
-        );
+        .failures;
+    if failures.is_empty() {
+        return Ok(());
     }
-
     bail!(
         "could not update {} of {}'s mods, so the game was not started. Try launching again.\n{}",
         failures.len(),
@@ -348,40 +352,18 @@ pub(super) async fn choose_bundles(state: &Arc<LauncherState>, cluster: &Cluster
 async fn package_updates(
     state: &Arc<LauncherState>,
     cluster: &Cluster,
-    budget: Duration,
+    manual: bool,
     out: &Output,
 ) -> bool {
-    let content = state.services.content();
-    let check = match tokio::time::timeout(
-        budget,
-        oneclient_core::refresh_browser_package_updates(cluster.id, &content),
+    use oneclient_core::game::LaunchUpdatePlan;
+    let pending = match oneclient_core::game::plan_package_updates_for_launch(
+        state, cluster.id, manual,
     )
     .await
     {
-        Ok(Ok(check)) => check,
-        Ok(Err(err)) => {
-            tracing::warn!("package update check failed, launching anyway: {err:#}");
-            return false;
-        }
-        Err(_) => return false,
-    };
-    let pending = check.pending();
-    if pending.is_empty() {
-        return false;
-    }
-
-    let global = state.settings.read().global_game_settings.clone();
-    let mode = state
-        .clusters
-        .resolve_settings(&global, cluster)
-        .await
-        .ok()
-        .and_then(|profile| profile.browser_update_mode)
-        .unwrap_or_default();
-    let apply = match mode {
-        PackageUpdateMode::Skip => false,
-        PackageUpdateMode::Automatic => true,
-        PackageUpdateMode::Prompt => {
+        None | Some(LaunchUpdatePlan::Nothing) => return false,
+        Some(LaunchUpdatePlan::Apply(pending)) => pending,
+        Some(LaunchUpdatePlan::Prompt(pending)) => {
             let listed = pending
                 .iter()
                 .map(|u| {
@@ -395,12 +377,12 @@ async fn package_updates(
             let prompt = Prompt::new(format!("{} package updates", pending.len()), listed)
                 .option(Choice::primary("updates.apply", "Update them"), ())
                 .dismiss("Not now");
-            matches!(state.services.events.ask(prompt).await, Ok(Some(_)))
+            if !matches!(state.services.events.ask(prompt).await, Ok(Some(_))) {
+                return true;
+            }
+            pending
         }
     };
-    if !apply {
-        return true;
-    }
 
     let (applied, session_id) =
         oneclient_core::install::apply_package_updates(state, &pending, "Updating packages").await;
@@ -422,20 +404,24 @@ pub(super) async fn check_updates(
     if let Some(busy) = busy::launch_block(state, cluster.id).await {
         bail!("{}: {busy}", cluster.name);
     }
-    if busy::exporting(cluster.id) {
-        bail!("{}: {}", cluster.name, busy::Busy::Exporting);
+    if let Some(busy) = busy::modpack_change_block(state, cluster.id) {
+        bail!("{}: {busy}", cluster.name);
+    }
+    if busy::cluster_writing(cluster.id) {
+        bail!("{}: {}", cluster.name, busy::Busy::Writing);
     }
     let _claim = busy::UpdateCheckClaim::take(cluster.id)
         .with_context(|| format!("{} is already being checked for updates", cluster.name))?;
+    let _write = busy::ClusterWrite::take(cluster.id);
 
     out.line(format!("Checking {} for updates", bold(&cluster.name)));
-    let loader = loader_update(state, cluster).await;
+    let loader = loader_update(state, cluster, true, out).await;
     if cluster.uses_bundles() {
         choose_bundles(state, cluster).await;
         state.bundles.sync(&state.services.content()).await?;
-        bundle_updates(state, cluster).await?;
+        bundle_updates(state, cluster, true).await?;
     }
-    let packages = package_updates(state, cluster, Duration::MAX, out).await;
+    let packages = package_updates(state, cluster, true, out).await;
     clusters_changed(state);
     if !loader && !packages {
         out.line("No loader or package updates found");

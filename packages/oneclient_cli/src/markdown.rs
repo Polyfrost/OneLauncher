@@ -11,6 +11,11 @@ pub(crate) fn render(markdown: &str) -> String {
     let mut code = false;
     let mut image: Option<String> = None;
 
+    let markdown: String = markdown
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+
     let newline = |out: &mut String, quote: usize| {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
@@ -18,7 +23,7 @@ pub(crate) fn render(markdown: &str) -> String {
         out.push_str(&"│ ".repeat(quote));
     };
 
-    for event in Parser::new_ext(markdown, Options::all()) {
+    for event in Parser::new_ext(&markdown, Options::all()) {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
                 out.push('\n');
@@ -124,4 +129,18 @@ pub(crate) fn render(markdown: &str) -> String {
         }
     }
     collapsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_escapes_in_remote_text_are_dropped() {
+        let rendered = render("hi \u{1b}]52;c;cGF5bG9hZA==\u{7} `\u{1b}[2J` [x](http://a\u{1b}b)");
+        assert!(!rendered.contains("\u{1b}]52"));
+        assert!(!rendered.contains("\u{1b}[2J"));
+        assert!(!rendered.contains("a\u{1b}b"));
+        assert!(!rendered.contains('\u{7}'));
+    }
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use clap::{Subcommand, ValueEnum};
-use oneclient_cluster::{GameSettingsProfile, PackageUpdateMode, ProfileUpdate, SettingsOsExtra};
+use oneclient_cluster::{GameSettingsProfile, ProfileUpdate, SettingsOsExtra};
 use oneclient_common::Patch;
 use oneclient_common::Resolution;
 use oneclient_core::settings::LauncherSettings;
@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use crate::Output;
 use crate::output::{accent, bold, dim, table};
+
+const SECRETS: &[&str] = &["modrinth_api_key", "curseforge_api_key"];
 
 const HIDDEN: &[&str] = &[
     "settings_version",
@@ -206,6 +208,15 @@ impl GameKey {
             Self::Java => {
                 update.java_path = match value {
                     Some(value) if value.eq_ignore_ascii_case("auto") => Patch::Clear,
+                    Some(value) if !value.trim().is_empty() => {
+                        let path = std::path::Path::new(value.trim());
+                        if !path.is_absolute() || !path.is_file() {
+                            bail!(
+                                "\"{value}\" is not a Java executable, pass the path to one or \"auto\""
+                            );
+                        }
+                        text(Some(value))
+                    }
                     value => text(value),
                 }
             }
@@ -257,7 +268,11 @@ impl GameKey {
             Self::Gamemode => bail!("GameMode is only available on Linux"),
             #[cfg(not(target_os = "linux"))]
             Self::Mangohud => bail!("MangoHud is only available on Linux"),
-            Self::UpdateMode => update.browser_update_mode = parse(value, parse_update_mode)?,
+            Self::UpdateMode => {
+                update.browser_update_mode = parse(value, |value| {
+                    parse_lowercase(value, "automatic, skip or prompt")
+                })?;
+            }
         }
         Ok(update)
     }
@@ -284,17 +299,24 @@ fn parse_memory(value: &str) -> anyhow::Result<u32> {
         .trim()
         .parse()
         .with_context(|| format!("\"{value}\" is not an amount of memory, try 4096 or 4G"))?;
-    Ok(amount * scale)
+    amount
+        .checked_mul(scale)
+        .filter(|megabytes| *megabytes > 0)
+        .with_context(|| format!("\"{value}\" is not an amount of memory, try 4096 or 4G"))
 }
 
 fn parse_resolution(value: &str) -> anyhow::Result<Resolution> {
     let (width, height) = value
         .split_once(['x', 'X', '*'])
         .with_context(|| format!("\"{value}\" is not a resolution, try 1920x1080"))?;
-    Ok(Resolution {
+    let resolution = Resolution {
         width: width.trim().parse()?,
         height: height.trim().parse()?,
-    })
+    };
+    if resolution.width == 0 || resolution.height == 0 {
+        bail!("\"{value}\" is not a resolution, width and height must be above 0");
+    }
+    Ok(resolution)
 }
 
 pub(crate) fn parse_bool(value: &str) -> anyhow::Result<bool> {
@@ -305,21 +327,36 @@ pub(crate) fn parse_bool(value: &str) -> anyhow::Result<bool> {
     }
 }
 
-fn parse_update_mode(value: &str) -> anyhow::Result<PackageUpdateMode> {
+fn parse_lowercase<T: serde::de::DeserializeOwned>(
+    value: &str,
+    choices: &str,
+) -> anyhow::Result<T> {
     serde_json::from_value(Value::String(value.to_lowercase()))
-        .with_context(|| format!("\"{value}\" is not automatic, skip or prompt"))
+        .with_context(|| format!("\"{value}\" is not {choices}"))
 }
 
 pub(super) fn parse_graphics_backend(
     value: &str,
 ) -> anyhow::Result<oneclient_common::domain::GraphicsBackend> {
-    serde_json::from_value(serde_json::Value::String(value.to_lowercase()))
-        .ok()
-        .with_context(|| format!("\"{value}\" is not default, opengl or vulkan"))
+    parse_lowercase(value, "default, opengl or vulkan")
 }
 
 fn normalize(key: &str) -> String {
     key.trim().replace('-', "_")
+}
+
+fn masked(key: &str, value: &Value) -> Value {
+    match value {
+        Value::String(_) if SECRETS.contains(&key) => Value::String("hidden".into()),
+        other => other.clone(),
+    }
+}
+
+async fn resync_bundles(state: &Arc<LauncherState>, key: &str, out: &Output) -> anyhow::Result<()> {
+    if key == "nightly_bundles" {
+        super::bundle::run(state, super::bundle::BundleCommand::Sync, out).await?;
+    }
+    Ok(())
 }
 
 fn render(value: &Value) -> String {
@@ -344,15 +381,16 @@ pub(super) async fn run(
         SettingsCommand::List { json } => {
             let visible = fields
                 .iter()
-                .filter(|(key, _)| !HIDDEN.contains(&key.as_str()));
+                .filter(|(key, _)| !HIDDEN.contains(&key.as_str()))
+                .map(|(key, value)| (key, masked(key, value)));
             if json {
                 let map: serde_json::Map<String, Value> =
-                    visible.map(|(k, v)| (k.clone(), v.clone())).collect();
+                    visible.map(|(k, v)| (k.clone(), v)).collect();
                 out.line(serde_json::to_string_pretty(&map)?);
                 return Ok(());
             }
             let rows: Vec<Vec<String>> = visible
-                .map(|(key, value)| vec![bold(key), render(value)])
+                .map(|(key, value)| vec![bold(key), render(&value)])
                 .collect();
             out.line(table(&["KEY", "VALUE"], &rows));
             Ok(())
@@ -362,63 +400,92 @@ pub(super) async fn run(
             let value = fields.get(&key).with_context(|| {
                 format!("no setting \"{key}\", see `oneclient_cli settings list`")
             })?;
-            out.line(render(value));
+            out.line(render(&masked(&key, value)));
             Ok(())
         }
         SettingsCommand::Set { key, value } => {
             let key = normalize(&key);
             let parsed = match fields.get(&key) {
                 Some(Value::String(_)) => Value::String(value.clone()),
-                _ => serde_json::from_str(&value).unwrap_or_else(|_| Value::String(value.clone())),
+                Some(Value::Bool(_)) => Value::Bool(parse_bool(&value)?),
+                _ => match serde_json::from_str::<Value>(&value) {
+                    Ok(json)
+                        if with_setting(&state.settings.read(), &key, json.clone()).is_ok() =>
+                    {
+                        json
+                    }
+                    _ => Value::String(value.clone()),
+                },
             };
-            change(state, fields, &key, parsed, &value).await?;
-            out.line(format!("Set {} to {}", bold(&key), accent(&value)));
-            Ok(())
+            let shown = render(&masked(&key, &Value::String(value.clone())));
+            change(state, &fields, &key, parsed, &shown).await?;
+            out.line(format!("Set {} to {}", bold(&key), accent(&shown)));
+            resync_bundles(state, &key, out).await
         }
         SettingsCommand::Reset { key } => {
             let key = normalize(&key);
             let defaults = serde_json::to_value(LauncherSettings::default())?;
             let default = defaults.get(&key).cloned().unwrap_or(Value::Null);
             let shown = render(&default);
-            change(state, fields, &key, default, &shown).await?;
+            change(state, &fields, &key, default, &shown).await?;
             out.line(format!("Reset {} to {shown}", bold(&key)));
-            Ok(())
+            resync_bundles(state, &key, out).await
         }
     }
 }
 
 async fn change(
     state: &Arc<LauncherState>,
-    fields: serde_json::Map<String, Value>,
+    fields: &serde_json::Map<String, Value>,
     key: &str,
     value: Value,
     shown: &str,
 ) -> anyhow::Result<()> {
+    ensure_changeable(fields, key)?;
+
+    let snapshot = state.settings.read().clone();
+    with_setting(&snapshot, key, value.clone())
+        .with_context(|| format!("\"{shown}\" is not a valid value for {key}"))?;
+    let updated = super::about::save_settings(state, |settings| {
+        if let Ok(updated) = with_setting(settings, key, value) {
+            *settings = updated;
+        }
+    })
+    .await?;
+    state.discord.set_enabled(updated.discord_enabled);
+    Ok(())
+}
+
+fn ensure_changeable(fields: &serde_json::Map<String, Value>, key: &str) -> anyhow::Result<()> {
     if let Some((_, command)) = OWNED.iter().find(|(owned, _)| *owned == key) {
         bail!("{key} is changed with `oneclient_cli {command}`");
     }
     if !fields.contains_key(key) || HIDDEN.contains(&key) {
         bail!("no setting \"{key}\", see `oneclient_cli settings list`");
     }
+    Ok(())
+}
 
+fn with_setting(
+    settings: &LauncherSettings,
+    key: &str,
+    value: Value,
+) -> anyhow::Result<LauncherSettings> {
+    let Value::Object(fields) = serde_json::to_value(settings)? else {
+        bail!("the settings file is not an object");
+    };
     let attempt = |value: Value| {
         let mut fields = fields.clone();
         fields.insert(key.to_string(), value);
         serde_json::from_value::<LauncherSettings>(Value::Object(fields))
     };
-    let updated = match (attempt(value.clone()), value) {
+    Ok(match (attempt(value.clone()), value) {
         (Ok(updated), _) => Ok(updated),
         (Err(_), Value::String(text)) if text.contains('-') => {
             attempt(Value::String(text.replace('-', "_")))
         }
         (Err(err), _) => Err(err),
-    }
-    .with_context(|| format!("\"{shown}\" is not a valid value for {key}"))?;
-
-    *state.settings.write() = updated.clone();
-    oneclient_core::settings::store::save_settings_and_apply(&state.services, &updated).await?;
-    state.discord.set_enabled(updated.discord_enabled);
-    Ok(())
+    }?)
 }
 
 pub(super) async fn global(
@@ -588,5 +655,77 @@ fn show(profile: &GameSettingsProfile, own: Option<Option<&GameSettingsProfile>>
                 .collect::<Vec<_>>()
                 .join(", ")
         )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oneclient_core::settings::{LaunchBehaviour, LauncherSettings};
+    use serde_json::Value;
+
+    use super::{ensure_changeable, parse_bool, parse_memory, parse_resolution, with_setting};
+
+    #[test]
+    fn owned_and_hidden_settings_are_refused() {
+        let Value::Object(fields) = serde_json::to_value(LauncherSettings::default()).unwrap()
+        else {
+            panic!("settings are not an object");
+        };
+        let owned = ensure_changeable(&fields, "data_dir")
+            .unwrap_err()
+            .to_string();
+        assert!(owned.contains("storage move"));
+        assert!(ensure_changeable(&fields, "view_states").is_err());
+        assert!(ensure_changeable(&fields, "not_a_setting").is_err());
+        assert!(ensure_changeable(&fields, "discord_enabled").is_ok());
+    }
+
+    #[test]
+    fn memory_that_overflows_or_is_zero_is_refused() {
+        assert_eq!(parse_memory("4G").unwrap(), 4096);
+        assert!(parse_memory("4194304G").is_err());
+        assert!(parse_memory("0").is_err());
+    }
+
+    #[test]
+    fn resolution_takes_x_or_star_and_refuses_junk() {
+        let r = parse_resolution("1920x1080").unwrap();
+        assert_eq!((r.width, r.height), (1920, 1080));
+        let r = parse_resolution(" 800 * 600 ").unwrap();
+        assert_eq!((r.width, r.height), (800, 600));
+        assert!(parse_resolution("1920").is_err());
+        assert!(parse_resolution("axb").is_err());
+        assert!(parse_resolution("0x0").is_err());
+        assert!(parse_resolution("1920x0").is_err());
+    }
+
+    #[test]
+    fn bool_takes_common_words_in_any_case() {
+        for yes in ["true", "ON", "Yes", "1"] {
+            assert!(parse_bool(yes).unwrap());
+        }
+        for no in ["false", "OFF", "No", "0"] {
+            assert!(!parse_bool(no).unwrap());
+        }
+        assert!(parse_bool("maybe").is_err());
+    }
+
+    #[test]
+    fn setting_value_with_dashes_retries_with_underscores() {
+        let updated = with_setting(
+            &LauncherSettings::default(),
+            "launch_behaviour",
+            Value::String("hide-while-playing".into()),
+        )
+        .unwrap();
+        assert_eq!(updated.launch_behaviour, LaunchBehaviour::HideWhilePlaying);
+        assert!(
+            with_setting(
+                &LauncherSettings::default(),
+                "launch_behaviour",
+                Value::String("not-a-mode".into()),
+            )
+            .is_err()
+        );
     }
 }

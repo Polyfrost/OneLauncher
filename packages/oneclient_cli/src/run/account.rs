@@ -64,6 +64,8 @@ pub(super) async fn run(
                         dim(account.id),
                         if account.is_offline() {
                             String::new()
+                        } else if account.needs_sign_in() {
+                            "signed out".to_string()
                         } else {
                             when(account.expires)
                         },
@@ -144,6 +146,7 @@ pub(super) async fn run(
         }
         AccountCommand::Remove { account } => {
             let account = find_account(state, &account).await?;
+            oneclient_core::accounts::leave_party_before_sign_out(&state.auth, account.id).await;
             state.auth.remove_account(account.id).await?;
             out.line(format!("Removed {}", bold(&account.username)));
             Ok(())

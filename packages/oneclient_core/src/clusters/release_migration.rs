@@ -524,7 +524,9 @@ pub async fn migrate_release_packages(
     plan: Option<&ReleaseMigrationPlan>,
     packages: Vec<ReleaseMigrationPackage>,
     copy_configs_too: bool,
+    title: String,
 ) -> Option<MigrationOutcome> {
+    let _write = crate::busy::ClusterWrite::take(target.id);
     let content = state.services.content();
 
     if let Some(source) = source
@@ -560,10 +562,7 @@ pub async fn migrate_release_packages(
     let waitlisted = !source.is_some_and(|source| source.mc_loader != target.mc_loader);
     let total = packages.len() + dependencies.len();
 
-    let session = oneclient_events::GroupedProgressSession::start(
-        &state.services.events,
-        format!("Migrating to {}", target.name),
-    );
+    let session = oneclient_events::GroupedProgressSession::start(&state.services.events, title);
     session.expect(
         oneclient_events::TaskCategory::Packages,
         total as u64,

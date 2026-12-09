@@ -134,20 +134,45 @@ pub async fn auto_update_loader(
         .map(Some)
 }
 
-/// The current and newest loader version, when the cluster asks before a
-/// loader update and one is out
-pub async fn loader_update_offer(
+pub enum LoaderCheck {
+    Nothing,
+    Updated(String),
+    Offer(String, String),
+}
+
+pub async fn loader_update_check(
     state: &Arc<LauncherState>,
     cluster_id: i64,
-) -> Option<(String, String)> {
+    manual: bool,
+) -> Option<LoaderCheck> {
     let cluster = state.clusters.get(cluster_id).await.ok()?;
     match loader_update_policy(state, &cluster).await.ok()? {
         PackageUpdateMode::Prompt => {}
-        PackageUpdateMode::Automatic | PackageUpdateMode::Skip => return None,
+        PackageUpdateMode::Skip if manual => {}
+        PackageUpdateMode::Automatic if manual => {
+            return match auto_update_loader(state, &cluster).await {
+                Ok(Some(updated)) => Some(LoaderCheck::Updated(format!(
+                    "{} Loader {}",
+                    updated.mc_loader,
+                    updated.mc_loader_version.unwrap_or_default()
+                ))),
+                Ok(None) => Some(LoaderCheck::Nothing),
+                Err(err) => {
+                    tracing::warn!(cluster_id, error = %err, "could not update the loader");
+                    None
+                }
+            };
+        }
+        PackageUpdateMode::Automatic | PackageUpdateMode::Skip => {
+            return Some(LoaderCheck::Nothing);
+        }
     }
-    let current = cluster.mc_loader_version.clone()?;
+    let Some(current) = cluster.mc_loader_version.clone() else {
+        return Some(LoaderCheck::Nothing);
+    };
     match available_loader_update(state, &cluster).await {
-        Ok(latest) => latest.map(|latest| (current, latest)),
+        Ok(Some(latest)) => Some(LoaderCheck::Offer(current, latest)),
+        Ok(None) => Some(LoaderCheck::Nothing),
         Err(err) => {
             tracing::warn!(cluster_id, error = %err, "could not check for a loader update");
             None
@@ -155,39 +180,69 @@ pub async fn loader_update_offer(
     }
 }
 
+pub struct LoaderUpdateText {
+    pub title: fn() -> String,
+    pub body: fn(&str, &str) -> String,
+    pub always: fn() -> String,
+    pub once: fn() -> String,
+    pub never: fn() -> String,
+    pub not_now: fn() -> String,
+}
+
+impl LoaderUpdateText {
+    pub const ENGLISH: Self = Self {
+        title: || "Fabric Loader update".to_string(),
+        body: |latest, current| {
+            format!(
+                "Fabric Loader {latest} is available for this instance, which is on {current}. \
+                 Would you like to update it?"
+            )
+        },
+        always: || "Always update".to_string(),
+        once: || "Update".to_string(),
+        never: || "Never ask again".to_string(),
+        not_now: || "Not now".to_string(),
+    };
+}
+
 /// `None` updates once, a mode is remembered for every later launch
-pub fn loader_update_prompt(current: &str, latest: &str) -> Prompt<Option<PackageUpdateMode>> {
-    Prompt::new(
-        "Fabric Loader update",
-        format!(
-            "Fabric Loader {latest} is available for this instance, which is on {current}. \
-             Would you like to update it?"
-        ),
-    )
-    .option(
-        Choice::new("loader.update.always", "Always update"),
-        Some(PackageUpdateMode::Automatic),
-    )
-    .option(Choice::primary("loader.update.once", "Update"), None)
-    .option(
-        Choice::new("loader.update.never", "Never ask again"),
-        Some(PackageUpdateMode::Skip),
-    )
-    .dismiss("Not now")
+pub fn loader_update_prompt(
+    current: &str,
+    latest: &str,
+    text: &LoaderUpdateText,
+) -> Prompt<Option<PackageUpdateMode>> {
+    Prompt::new((text.title)(), (text.body)(latest, current))
+        .option(
+            Choice::new("loader.update.always", (text.always)()),
+            Some(PackageUpdateMode::Automatic),
+        )
+        .option(Choice::primary("loader.update.once", (text.once)()), None)
+        .option(
+            Choice::new("loader.update.never", (text.never)()),
+            Some(PackageUpdateMode::Skip),
+        )
+        .dismiss((text.not_now)())
 }
 
 /// Applies an answer to [`loader_update_prompt`]. Remembering always update
-/// leaves the update itself to the launch
+/// leaves the update itself to the launch, unless the check is manual
 pub async fn answer_loader_update(
     state: &Arc<LauncherState>,
     cluster_id: i64,
     latest: String,
     answer: Option<PackageUpdateMode>,
+    manual: bool,
 ) -> LauncherResult<()> {
     match answer {
         None => apply_loader_update(state, cluster_id, latest)
             .await
             .map(drop),
+        Some(PackageUpdateMode::Automatic) if manual => {
+            set_loader_update_policy(state, cluster_id, PackageUpdateMode::Automatic).await?;
+            apply_loader_update(state, cluster_id, latest)
+                .await
+                .map(drop)
+        }
         Some(mode) => set_loader_update_policy(state, cluster_id, mode).await,
     }
 }

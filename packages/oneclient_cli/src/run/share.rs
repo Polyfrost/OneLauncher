@@ -46,7 +46,7 @@ pub enum ShareCommand {
         /// Folders to look in for files CurseForge makes you download by hand
         #[arg(long)]
         scan: Vec<PathBuf>,
-        /// Install even when the modpack is known to cause problems
+        /// Install even when the modpack is known to cause problems or has unchecked mods
         #[arg(long)]
         force: bool,
     },
@@ -173,20 +173,29 @@ pub(super) async fn run(
                 out,
             )
             .await?;
-            let links = sharing::default_linked_ledger()?;
-            sharing::link_import(
-                state,
-                &links,
-                cluster_id,
-                &fetched.code,
-                &fetched.remote,
-                &fetched.path,
-            )
-            .await?;
-            out.line(dim(format!(
-                "It follows {}, bring in its updates with `oneclient_cli share pull {cluster_id}`",
-                fetched.code.pretty()
-            )));
+            let linked = async {
+                let links = sharing::default_linked_ledger()?;
+                sharing::link_import(
+                    state,
+                    &links,
+                    cluster_id,
+                    &fetched.code,
+                    &fetched.remote,
+                    &fetched.path,
+                )
+                .await
+            }
+            .await;
+            match linked {
+                Ok(_) => out.line(dim(format!(
+                    "It follows {}, bring in its updates with `oneclient_cli share pull {cluster_id}`",
+                    fetched.code.pretty()
+                ))),
+                Err(err) => out.error(warn(format!(
+                    "Imported, but it will not follow {} for updates: {err:#}",
+                    fetched.code.pretty()
+                ))),
+            }
             Ok(())
         }
         ShareCommand::Pull { cluster } => pull(state, store.as_ref(), &cluster, out).await,
@@ -265,10 +274,7 @@ async fn publish(
     let links = sharing::default_linked_ledger()?;
     let owned = ledger.find(cluster.id, store.name()).await?;
     let collaborating = match (&owned, links.find(cluster.id).await?) {
-        (None, Some(link)) => store
-            .describe(&link.code)
-            .await
-            .is_ok_and(|remote| remote.role == ShareRole::Collaborator),
+        (None, Some(link)) => store.describe(&link.code).await?.role == ShareRole::Collaborator,
         _ => false,
     };
     let previous = owned
@@ -480,7 +486,7 @@ async fn pull(
             for line in changes.describe() {
                 out.line(dim(line));
             }
-            let _job = Job::claim(state, Some(&cluster))?;
+            let _job = Job::claim(state, Some(&cluster)).await?;
             let session = GroupedProgressSession::start(
                 &state.services.events,
                 format!("Updating {}", cluster.name),
@@ -647,6 +653,9 @@ async fn cloud_command(
             }
             if !any {
                 out.line("Everything is in sync");
+            }
+            if !report.failed.is_empty() {
+                bail!("{} clusters could not be synced", report.failed.len());
             }
             Ok(())
         }

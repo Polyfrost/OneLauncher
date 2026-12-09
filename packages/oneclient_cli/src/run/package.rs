@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
+use oneclient_content::bundles::{BundleFile, FileUpdateStatus};
 use oneclient_content::packages::types::{PackageBody, ProjectDetail};
 use oneclient_content::packages::{
     CachedPackageMeta, LinkedArtifactInfo, LiveSync, PackageStore, SearchFilters,
@@ -13,7 +14,7 @@ use oneclient_core::game::FolderPack;
 use oneclient_core::{BrowserPackageUpdate, Cluster, LauncherState};
 use serde::{Deserialize, Serialize};
 
-use super::{clusters_changed, find_cluster};
+use super::{clusters_changed, find_cluster, writable_cluster};
 use crate::output::{accent, bold, bytes, count, dim, good, heading, table, warn, when};
 use crate::{Kind, Loader, Output, Provider, Side, Sort};
 
@@ -106,6 +107,12 @@ pub enum PackageCommand {
         /// Package names, file names or project ids
         #[arg(required = true)]
         packages: Vec<String>,
+        #[arg(
+            short,
+            long,
+            help = "Remove even when other clusters share the game folder"
+        )]
+        yes: bool,
     },
     /// Bring back bundled packages that were removed
     Restore {
@@ -300,23 +307,9 @@ pub(super) async fn run(
         } => {
             let cluster = find_cluster(state, &cluster).await?;
             let kind = kind.map(ContentType::from);
-            if json {
-                let mut packages =
-                    PackageStore::list_linked_artifacts(cluster.id, &state.services.content())
-                        .await?;
-                packages.retain(|p| kind.is_none_or(|kind| p.content_type == kind));
-                out.line(serde_json::to_string_pretty(&packages)?);
-                return Ok(());
-            }
             let mut packages = installed(state, &cluster).await?;
             packages.retain(|(_, p)| kind.is_none_or(|kind| p.content_type == kind));
             let folders = folder_packs(state, &cluster, kind).await;
-            if packages.is_empty() && folders.is_empty() {
-                out.line(format!("{} has no packages", cluster.name));
-                return Ok(());
-            }
-            let bundled = Bundled::load(state, &cluster).await;
-
             packages.sort_by(|(a_name, a), (b_name, b)| {
                 (a.content_type as u8)
                     .cmp(&(b.content_type as u8))
@@ -328,6 +321,31 @@ pub(super) async fn run(
                     })
                     .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
             });
+            if json {
+                let packages: Vec<_> = packages.iter().map(|(_, p)| p).collect();
+                let folder_packs: Vec<_> = folders
+                    .iter()
+                    .map(|(content_type, pack)| {
+                        serde_json::json!({
+                            "name": pack.name,
+                            "content_type": content_type,
+                            "enabled": pack.enabled,
+                            "description": pack.description,
+                        })
+                    })
+                    .collect();
+                out.line(serde_json::to_string_pretty(&serde_json::json!({
+                    "packages": packages,
+                    "folder_packs": folder_packs,
+                }))?);
+                return Ok(());
+            }
+            if packages.is_empty() && folders.is_empty() {
+                out.line(format!("{} has no packages", cluster.name));
+                return Ok(());
+            }
+            let bundled = Bundled::load(state, &cluster).await;
+
             if export {
                 let ctx = state.services.content();
                 let packages: Vec<_> = packages
@@ -500,7 +518,7 @@ pub(super) async fn run(
             kind,
             from_minecraft,
         } => {
-            let cluster = find_cluster(state, &cluster).await?;
+            let (cluster, _write) = writable_cluster(state, &cluster).await?;
             let ctx = state.services.content();
             let kind = ContentType::from(kind);
             let files = if from_minecraft {
@@ -555,70 +573,103 @@ pub(super) async fn run(
             }
             Ok(())
         }
-        PackageCommand::Remove { cluster, packages } => {
-            let cluster = find_cluster(state, &cluster).await?;
+        PackageCommand::Remove {
+            cluster,
+            packages,
+            yes,
+        } => {
+            let (cluster, _write) = writable_cluster(state, &cluster).await?;
             let ctx = state.services.content();
             let bundled = Bundled::load(state, &cluster).await;
+            let mut list = None;
+            let mut targets = Vec::new();
             for query in packages {
                 if let Some((content_type, pack)) = folder_pack(state, &cluster, &query).await {
-                    oneclient_core::game::remove_folder_pack(
-                        &state.services,
-                        &cluster,
-                        content_type,
-                        &pack.name,
-                        pack.enabled,
-                    )
-                    .await?;
-                    out.line(format!(
-                        "Moved the {} folder to the trash",
-                        bold(&pack.name)
-                    ));
+                    let sharing = oneclient_core::clusters_sharing_global_folders(cluster.id, &ctx)
+                        .await?
+                        .unwrap_or(0);
+                    targets.push((Removal::Folder(content_type, pack), sharing));
                     continue;
                 }
-                let (name, package) = find_package(state, &cluster, &query).await?;
+                if list.is_none() {
+                    list = Some(installed(state, &cluster).await?);
+                }
+                let (name, package) =
+                    find_package(list.as_deref().unwrap_or_default(), &cluster, &query)?;
                 if bundled.contains(&package) {
-                    let live = oneclient_core::set_artifact_enabled_to(
-                        cluster.id,
-                        &package.hash,
-                        false,
-                        &ctx,
-                    )
-                    .await?;
-                    oneclient_core::on_user_remove_artifact(cluster.id, &package.hash, &ctx)
-                        .await?;
-                    out.line(format!(
-                        "Removed {}, it came with the cluster so `package restore` brings it back",
-                        bold(&name)
-                    ));
-                    if live == LiveSync::Deferred && state.games.is_active(cluster.id) {
-                        out.line(dim(
-                            "Minecraft is running, so this applies at the next launch",
-                        ));
-                    }
+                    targets.push((Removal::Bundled(name, package), 0));
                     continue;
                 }
                 let sharing =
                     oneclient_core::clusters_sharing_artifact(cluster.id, &package.hash, &ctx)
-                        .await
-                        .ok()
-                        .flatten()
+                        .await?
                         .unwrap_or(0);
-                oneclient_core::delete_artifact(cluster.id, &package.hash, &ctx).await?;
-                out.line(format!("Removed {} from {}", bold(&name), cluster.name));
-                if sharing > 1 {
-                    out.line(dim(format!(
-                        "  {sharing} clusters share this game folder, so it is gone from all of them"
-                    )));
-                }
+                targets.push((Removal::Package(name, package), sharing));
             }
+            if !yes && let Some((target, sharing)) = targets.iter().find(|(_, n)| *n > 1) {
+                bail!(
+                    "{} is in a game folder shared by {sharing} clusters, so removing it removes it from all of them. Run again with --yes to go ahead",
+                    target.name()
+                );
+            }
+
+            let removed = async {
+                for (target, sharing) in targets {
+                    match target {
+                        Removal::Folder(content_type, pack) => {
+                            oneclient_core::game::remove_folder_pack(
+                                &state.services,
+                                &cluster,
+                                content_type,
+                                &pack.name,
+                                pack.enabled,
+                            )
+                            .await?;
+                            out.line(format!(
+                                "Moved the {} folder to the trash",
+                                bold(&pack.name)
+                            ));
+                        }
+                        Removal::Bundled(name, package) => {
+                            let live = oneclient_core::set_artifact_enabled_to(
+                                cluster.id,
+                                &package.hash,
+                                false,
+                                &ctx,
+                            )
+                            .await?;
+                            oneclient_core::on_user_remove_artifact(cluster.id, &package.hash, &ctx)
+                                .await?;
+                            out.line(format!(
+                                "Removed {}, it came with the cluster so `package restore` brings it back",
+                                bold(&name)
+                            ));
+                            if live == LiveSync::Deferred && state.games.is_active(cluster.id) {
+                                out.line(dim(
+                                    "Minecraft is running, so this applies at the next launch",
+                                ));
+                            }
+                        }
+                        Removal::Package(name, package) => {
+                            oneclient_core::delete_artifact(cluster.id, &package.hash, &ctx)
+                                .await?;
+                            out.line(format!("Removed {} from {}", bold(&name), cluster.name));
+                            if sharing > 1 {
+                                out.line(dim(format!(
+                                    "  {sharing} clusters share this game folder, so it is gone from all of them"
+                                )));
+                            }
+                        }
+                    }
+                }
+                anyhow::Ok(())
+            }
+            .await;
             clusters_changed(state);
-            Ok(())
+            removed
         }
         PackageCommand::Restore { cluster, packages } => {
-            for package in packages {
-                enable(state, &cluster, &package, out).await?;
-            }
-            Ok(())
+            restore(state, &cluster, &packages, out).await
         }
         PackageCommand::Changelog {
             id,
@@ -673,9 +724,16 @@ pub(super) async fn run(
             Ok(())
         }
         PackageCommand::Enable { cluster, packages } => {
+            let (cluster, _write) = writable_cluster(state, &cluster).await?;
+            let packs = folder_packs(state, &cluster, None).await;
+            let mut list = None;
             for package in packages {
-                if !toggle_folder_pack(state, &cluster, &package, true, out).await? {
-                    enable(state, &cluster, &package, out).await?;
+                if !toggle_folder_pack(state, &cluster, &packs, &package, true, out).await? {
+                    if list.is_none() {
+                        list = Some(installed(state, &cluster).await?);
+                    }
+                    let list = list.as_deref().unwrap_or_default();
+                    enable(state, &cluster, list, &package, out).await?;
                 }
             }
             Ok(())
@@ -686,9 +744,11 @@ pub(super) async fn run(
             with_dependents,
             force,
         } => {
+            let (cluster, _write) = writable_cluster(state, &cluster).await?;
+            let packs = folder_packs(state, &cluster, None).await;
             let mut toggled = Vec::new();
             for package in &packages {
-                if toggle_folder_pack(state, &cluster, package, false, out).await? {
+                if toggle_folder_pack(state, &cluster, &packs, package, false, out).await? {
                     toggled.push(package.clone());
                 }
             }
@@ -702,6 +762,13 @@ pub(super) async fn run(
             let cluster = find_cluster(state, &cluster).await?;
             let ctx = state.services.content();
             let updates = if check {
+                if oneclient_core::busy::cluster_writing(cluster.id) {
+                    bail!("{}: {}", cluster.name, oneclient_core::busy::Busy::Writing);
+                }
+                let _claim = oneclient_core::busy::UpdateCheckClaim::take(cluster.id)
+                    .with_context(|| {
+                        format!("{} is already being checked for updates", cluster.name)
+                    })?;
                 out.line(format!("Checking {} for updates", cluster.name));
                 let found =
                     oneclient_core::refresh_browser_package_updates(cluster.id, &ctx).await?;
@@ -741,7 +808,7 @@ pub(super) async fn run(
             packages,
             all,
         } => {
-            let cluster = find_cluster(state, &cluster).await?;
+            let (cluster, _write) = writable_cluster(state, &cluster).await?;
             let ctx = state.services.content();
             let mut updates =
                 oneclient_core::cached_browser_package_updates(cluster.id, &ctx).await?;
@@ -753,9 +820,10 @@ pub(super) async fn run(
             let chosen: Vec<BrowserPackageUpdate> = if packages.is_empty() {
                 updates.into_iter().filter(|u| all || !u.skipped).collect()
             } else {
+                let list = installed(state, &cluster).await?;
                 let mut chosen = Vec::new();
                 for query in &packages {
-                    let (name, package) = find_package(state, &cluster, query).await?;
+                    let (name, package) = find_package(&list, &cluster, query)?;
                     let update = updates
                         .iter()
                         .find(|u| u.hash == package.hash)
@@ -775,16 +843,19 @@ pub(super) async fn run(
                     .await;
             super::end_progress(state, session_id);
             clusters_changed(state);
-            out.line(format!(
-                "{} Updated {applied} of {} packages",
-                good("✓"),
-                chosen.len()
-            ));
+            if applied < chosen.len() {
+                bail!(
+                    "updated {applied} of {} packages, see the log for what failed",
+                    chosen.len()
+                );
+            }
+            out.line(format!("{} Updated {applied} packages", good("✓")));
             Ok(())
         }
         PackageCommand::SkipUpdate { cluster, package } => {
             let cluster = find_cluster(state, &cluster).await?;
-            let (name, package) = find_package(state, &cluster, &package).await?;
+            let (name, package) =
+                find_package(&installed(state, &cluster).await?, &cluster, &package)?;
             oneclient_core::skip_browser_package_update(
                 cluster.id,
                 &package.hash,
@@ -797,7 +868,8 @@ pub(super) async fn run(
         }
         PackageCommand::Path { cluster, package } => {
             let cluster = find_cluster(state, &cluster).await?;
-            let (name, package) = find_package(state, &cluster, &package).await?;
+            let (name, package) =
+                find_package(&installed(state, &cluster).await?, &cluster, &package)?;
             let artifact = oneclient_db::dao::artifact::get_artifact_by_hash(
                 &state.services.db,
                 &package.hash,
@@ -807,6 +879,21 @@ pub(super) async fn run(
             let path = oneclient_content::packages::store::artifact_absolute_path(&artifact.path)?;
             out.line(path.display().to_string());
             Ok(())
+        }
+    }
+}
+
+enum Removal {
+    Folder(ContentType, FolderPack),
+    Bundled(String, LinkedArtifactInfo),
+    Package(String, LinkedArtifactInfo),
+}
+
+impl Removal {
+    fn name(&self) -> &str {
+        match self {
+            Self::Folder(_, pack) => &pack.name,
+            Self::Bundled(name, _) | Self::Package(name, _) => name,
         }
     }
 }
@@ -905,26 +992,30 @@ async fn package_meta(
     ctx: &oneclient_content::ContentCtx,
     packages: &[LinkedArtifactInfo],
 ) -> HashMap<String, CachedPackageMeta> {
+    let mut by_provider: HashMap<ProviderId, Vec<String>> = HashMap::new();
+    for package in packages {
+        let (provider, id) = match (package.provider, &package.project_id) {
+            (Some(provider), Some(id)) if ProviderId::REMOTE_PROVIDERS.contains(&provider) => {
+                (provider, id.clone())
+            }
+            (Some(_), _) => continue,
+            (None, _) => (ProviderId::Local, package.hash.clone()),
+        };
+        by_provider.entry(provider).or_default().push(id);
+    }
+    fetch_meta(ctx, by_provider).await
+}
+
+pub(super) async fn fetch_meta(
+    ctx: &oneclient_content::ContentCtx,
+    by_provider: HashMap<ProviderId, Vec<String>>,
+) -> HashMap<String, CachedPackageMeta> {
     let mut meta = HashMap::new();
-    for provider in ProviderId::REMOTE_PROVIDERS {
-        let ids: Vec<String> = packages
-            .iter()
-            .filter(|p| p.provider == Some(*provider))
-            .filter_map(|p| p.project_id.clone())
-            .collect();
-        match oneclient_content::packages::fetch_package_meta(ctx, *provider, &ids).await {
+    for (provider, ids) in by_provider {
+        match oneclient_content::packages::fetch_package_meta(ctx, provider, &ids).await {
             Ok(metas) => meta.extend(metas),
             Err(err) => tracing::warn!("could not load {provider} package names: {err:#}"),
         }
-    }
-    let local: Vec<String> = packages
-        .iter()
-        .filter(|p| p.provider.is_none())
-        .map(|p| p.hash.clone())
-        .collect();
-    match oneclient_content::packages::fetch_package_meta(ctx, ProviderId::Local, &local).await {
-        Ok(metas) => meta.extend(metas),
-        Err(err) => tracing::warn!("could not load local package names: {err:#}"),
     }
     meta
 }
@@ -1029,31 +1120,35 @@ async fn folder_pack(
     cluster: &Cluster,
     query: &str,
 ) -> Option<(ContentType, FolderPack)> {
-    let mut packs: Vec<_> = folder_packs(state, cluster, None)
-        .await
-        .into_iter()
+    pick_folder_pack(&folder_packs(state, cluster, None).await, query).cloned()
+}
+
+fn pick_folder_pack<'a>(
+    packs: &'a [(ContentType, FolderPack)],
+    query: &str,
+) -> Option<&'a (ContentType, FolderPack)> {
+    packs
+        .iter()
         .filter(|(_, pack)| pack.name == query)
-        .collect();
-    packs.sort_by_key(|(_, pack)| !pack.enabled);
-    packs.into_iter().next()
+        .min_by_key(|(_, pack)| !pack.enabled)
 }
 
 async fn toggle_folder_pack(
     state: &LauncherState,
-    query_cluster: &str,
+    cluster: &Cluster,
+    packs: &[(ContentType, FolderPack)],
     query: &str,
     enabled: bool,
     out: &Output,
 ) -> anyhow::Result<bool> {
-    let cluster = find_cluster(state, query_cluster).await?;
-    let Some((content_type, pack)) = folder_pack(state, &cluster, query).await else {
+    let Some((content_type, pack)) = pick_folder_pack(packs, query) else {
         return Ok(false);
     };
     if pack.enabled != enabled {
         oneclient_core::game::set_folder_pack_enabled(
             &state.services,
-            &cluster,
-            content_type,
+            cluster,
+            *content_type,
             &pack.name,
             enabled,
         )
@@ -1254,7 +1349,7 @@ async fn install(
     force: bool,
     out: &Output,
 ) -> anyhow::Result<()> {
-    let cluster = find_cluster(state, cluster).await?;
+    let (cluster, _write) = writable_cluster(state, cluster).await?;
     let ctx = state.services.content();
     let provider = state.services.packages.get(provider_id)?;
     let project = provider.get_project(id, &ctx).await?;
@@ -1358,6 +1453,7 @@ async fn install(
         "{} {}",
         good("✓"),
         oneclient_core::install::install_body(
+            &oneclient_core::install::InstallText::ENGLISH,
             &name,
             &install.dependencies,
             &install.missing_dependencies,
@@ -1367,15 +1463,14 @@ async fn install(
     Ok(())
 }
 
-async fn find_package(
-    state: &LauncherState,
+fn find_package(
+    installed: &[(String, LinkedArtifactInfo)],
     cluster: &Cluster,
     query: &str,
 ) -> anyhow::Result<(String, LinkedArtifactInfo)> {
     let lower = query.to_lowercase();
-    let matches: Vec<(String, LinkedArtifactInfo)> = installed(state, cluster)
-        .await?
-        .into_iter()
+    let matches: Vec<(String, LinkedArtifactInfo)> = installed
+        .iter()
         .filter(|(name, p)| {
             name.to_lowercase() == lower
                 || p.file_name == query
@@ -1383,6 +1478,7 @@ async fn find_package(
                 || p.project_id.as_deref() == Some(query)
                 || (query.len() >= 6 && p.hash.starts_with(query))
         })
+        .cloned()
         .collect();
 
     match <[(String, LinkedArtifactInfo); 1]>::try_from(matches) {
@@ -1403,14 +1499,106 @@ async fn find_package(
     }
 }
 
-async fn enable(
+async fn restore(
     state: &Arc<LauncherState>,
     cluster: &str,
+    queries: &[String],
+    out: &Output,
+) -> anyhow::Result<()> {
+    let (found, _write) = writable_cluster(state, cluster).await?;
+    let ctx = state.services.content();
+    let bundles =
+        oneclient_core::get_bundles_with_update_status(found.id, state.bundles.as_ref(), &ctx)
+            .await?;
+    let removed: Vec<(&str, &BundleFile)> = bundles
+        .iter()
+        .flat_map(|bundle| {
+            bundle
+                .files
+                .iter()
+                .filter(|(_, status)| matches!(status, FileUpdateStatus::RemovedByUser))
+                .map(|(file, _)| (bundle.archive.manifest.name.as_str(), file))
+        })
+        .collect();
+    let names = super::bundle::package_names(
+        state,
+        super::bundle::managed_ids(removed.iter().map(|(_, file)| *file)),
+    )
+    .await;
+    let mut picks = Vec::new();
+    let mut list = None;
+    for query in queries {
+        let lower = query.to_lowercase();
+        let pick = removed.iter().find(|(_, file)| {
+            let package_id = file.kind.package_id();
+            package_id == *query
+                || names
+                    .get(&package_id)
+                    .is_some_and(|name| name.to_lowercase() == lower)
+                || file.display_name().to_lowercase() == lower
+        });
+        match pick {
+            Some(pick) => picks.push(*pick),
+            None => {
+                if list.is_none() {
+                    list = Some(installed(state, &found).await?);
+                }
+                enable(
+                    state,
+                    &found,
+                    list.as_deref().unwrap_or_default(),
+                    query,
+                    out,
+                )
+                .await?;
+            }
+        }
+    }
+    if picks.is_empty() {
+        return Ok(());
+    }
+    for (bundle_name, file) in &picks {
+        oneclient_core::set_bundle_package_removed(
+            found.id,
+            bundle_name,
+            &file.kind.package_id(),
+            None,
+            false,
+            &ctx,
+        )
+        .await?;
+    }
+    oneclient_content::bundles::install_cluster_bundles(
+        found.id,
+        state.bundles.as_ref(),
+        None,
+        &ctx,
+        None,
+    )
+    .await?;
+    clusters_changed(state);
+    for (_, file) in picks {
+        out.line(format!(
+            "Restored {}",
+            bold(
+                names
+                    .get(&file.kind.package_id())
+                    .cloned()
+                    .unwrap_or_else(|| file.display_name())
+            )
+        ));
+    }
+    Ok(())
+}
+
+async fn enable(
+    state: &Arc<LauncherState>,
+    cluster: &Cluster,
+    installed: &[(String, LinkedArtifactInfo)],
     package: &str,
     out: &Output,
 ) -> anyhow::Result<()> {
-    let cluster = find_cluster(state, cluster).await?;
-    let (name, package) = find_package(state, &cluster, package).await?;
+    let (name, package) = find_package(installed, cluster, package)?;
     let live = oneclient_core::set_artifact_enabled_to(
         cluster.id,
         &package.hash,
@@ -1431,16 +1619,16 @@ async fn enable(
 
 async fn disable(
     state: &Arc<LauncherState>,
-    cluster: &str,
+    cluster: &Cluster,
     packages: &[String],
     with_dependents: bool,
     force: bool,
     out: &Output,
 ) -> anyhow::Result<()> {
-    let cluster = find_cluster(state, cluster).await?;
+    let list = installed(state, cluster).await?;
     let mut found = Vec::new();
     for package in packages {
-        found.push(find_package(state, &cluster, package).await?);
+        found.push(find_package(&list, cluster, package)?);
     }
     let names: Vec<String> = found.iter().map(|(name, _)| name.clone()).collect();
     let roots: Vec<_> = found
@@ -1448,7 +1636,7 @@ async fn disable(
         .map(|(_, package)| oneclient_core::DisableRoot::Artifact(package.hash.clone()))
         .collect();
 
-    let warned = disable_warnings(state, &cluster, &found).await;
+    let warned = disable_warnings(state, cluster, &found).await;
     if !warned.is_empty() && !force {
         for (_, name, body) in &warned {
             out.line(format!("{}\n{body}", bold(name)));
@@ -1532,11 +1720,12 @@ async fn disable_warnings(
     candidates
         .into_iter()
         .filter_map(|(name, id)| {
-            let body = match &warnings {
-                Some(warnings) if bundled.ids.contains(id) => warnings.body_for(id)?.to_string(),
-                _ if id == POLYPLUS => POLYPLUS_DISABLE_BODY.to_string(),
-                _ => return None,
-            };
+            let body = warnings
+                .as_ref()
+                .filter(|_| bundled.ids.contains(id))
+                .and_then(|warnings| warnings.body_for(id))
+                .or((id == POLYPLUS).then_some(POLYPLUS_DISABLE_BODY))?
+                .to_string();
             Some((id.to_string(), name.clone(), body))
         })
         .collect()
@@ -1549,18 +1738,86 @@ async fn acknowledge_disable_warnings(
     if warned.is_empty() {
         return;
     }
-    let updated = {
-        let mut settings = state.settings.write();
+    let saved = super::about::save_settings(state, |settings| {
         for (id, _, _) in warned {
             if !settings.acknowledged_disable_warnings.contains(id) {
                 settings.acknowledged_disable_warnings.push(id.clone());
             }
         }
-        settings.clone()
-    };
-    if let Err(err) =
-        oneclient_core::settings::store::save_settings_and_apply(&state.services, &updated).await
-    {
+    })
+    .await;
+    if let Err(err) = saved {
         tracing::warn!(%err, "could not remember the acknowledged disable warnings");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linked(file_name: &str, project_id: Option<&str>, hash: &str) -> LinkedArtifactInfo {
+        LinkedArtifactInfo {
+            hash: hash.into(),
+            cluster_file_name: file_name.into(),
+            enabled: true,
+            content_type: ContentType::Mod,
+            file_name: file_name.into(),
+            size_bytes: None,
+            project_id: project_id.map(Into::into),
+            version_id: None,
+            display_name: None,
+            display_version: None,
+            provider: None,
+            published_at: None,
+            added_at: None,
+            seen_status: Default::default(),
+        }
+    }
+
+    #[test]
+    fn find_package_matches_name_file_project_or_hash() {
+        let cluster = super::super::test_cluster(1, "Pack", "pack");
+        let installed = vec![
+            (
+                "Sodium".to_string(),
+                linked("sodium.jar", Some("AANobbMI"), "abcdef123"),
+            ),
+            (
+                "Lithium".to_string(),
+                linked("lithium.jar", Some("gvQqBUqZ"), "abcdef456"),
+            ),
+        ];
+        let name = |query| find_package(&installed, &cluster, query).map(|(name, _)| name);
+        assert_eq!(name("sodium").unwrap(), "Sodium");
+        assert_eq!(name("lithium.jar").unwrap(), "Lithium");
+        assert_eq!(name("gvQqBUqZ").unwrap(), "Lithium");
+        assert_eq!(name("abcdef1").unwrap(), "Sodium");
+        assert!(name("abc").is_err());
+        assert!(
+            name("abcdef")
+                .unwrap_err()
+                .to_string()
+                .contains("matches 2")
+        );
+        assert!(name("iris").is_err());
+    }
+
+    #[test]
+    fn pick_folder_pack_prefers_the_enabled_copy() {
+        let pack = |enabled| FolderPack {
+            name: "Faithful".into(),
+            enabled,
+            description: None,
+            icon: None,
+        };
+        let packs = vec![
+            (ContentType::ResourcePack, pack(false)),
+            (ContentType::Shader, pack(true)),
+        ];
+        assert_eq!(
+            pick_folder_pack(&packs, "Faithful").unwrap().0,
+            ContentType::Shader
+        );
+        assert!(pick_folder_pack(&packs, "faithful").is_none());
     }
 }

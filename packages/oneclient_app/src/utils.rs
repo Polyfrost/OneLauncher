@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use chrono::{Datelike, NaiveDate};
 use oneclient_common::domain::GameLoader;
 use oneclient_common::{ParsedMcVersion, VersionKey, format_mc_version, parse_mc_version};
-use oneclient_core::BundleArchive;
 use oneclient_core::clusters::Cluster;
 
 pub use oneclient_common::total_ram_mb;
@@ -369,15 +368,6 @@ pub fn format_day(date: NaiveDate) -> String {
         _ => t("oneclient.utils.month.dec"),
     };
     tf("oneclient.utils.format_day", &[&month, &date.day()])
-}
-
-pub fn bundle_display_name(archive: &BundleArchive) -> String {
-    let category = archive.manifest.category.trim();
-    if category.is_empty() {
-        archive.manifest.name.clone()
-    } else {
-        category.to_string()
-    }
 }
 
 pub fn default_cluster(clusters: Vec<Cluster>, active: Option<i64>) -> Option<Cluster> {

@@ -41,9 +41,23 @@ pub fn use_ipc_commands() {
                 let command = match incoming {
                     Incoming::Window(command) => command,
                     Incoming::Run(command, out) => {
+                        if oneclient_core::relocate::in_progress() {
+                            out.fail(
+                                "OneClient is moving its data folder, try again once it finishes",
+                            );
+                            continue;
+                        }
                         tokio::spawn(async move {
                             match crate::launcher::state() {
                                 Ok(state) => {
+                                    let pending =
+                                        oneclient_common::paths::data_dir().ok().and_then(|dir| {
+                                            oneclient_core::relocate::restart_pending(&state, dir)
+                                        });
+                                    if let Some(reason) = pending {
+                                        out.fail(reason);
+                                        return;
+                                    }
                                     oneclient_cli::run(
                                         oneclient_cli::Host::Gui,
                                         state,
@@ -94,6 +108,7 @@ pub fn use_ipc_commands() {
                     }
                     IpcCommand::Refresh => {
                         dispatch.reload_settings();
+                        dispatch.resume_imports();
                         spawn_global(crate::hooks::invalidate_after_cli());
                         let cloud = dispatch.clone();
                         spawn_global(async move { cloud.refresh_cloud_sync().await });
@@ -106,6 +121,7 @@ pub fn use_ipc_commands() {
                             );
                         }
                     }
+                    IpcCommand::DeclineTerms => dispatch.decline_tos(),
                     IpcCommand::Close => platform::close(),
                     IpcCommand::Quit => platform::quit(),
                 }

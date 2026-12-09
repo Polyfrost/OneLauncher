@@ -5,6 +5,7 @@ use anyhow::{Context, bail};
 use clap::Subcommand;
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_content::bundles::{BundleArchive, BundleFile, BundleFileKind, FileUpdateStatus};
+use oneclient_core::busy::ClusterWrite;
 use oneclient_core::{Cluster, LauncherState};
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +104,7 @@ pub(super) async fn run(
                 .map(|archive| {
                     vec![
                         bold(&archive.manifest.name),
-                        display_name(archive),
+                        archive.display_name(),
                         if archive.manifest.enabled {
                             dim("always")
                         } else {
@@ -140,7 +141,7 @@ pub(super) async fn run(
             for bundle in &bundles {
                 lines.push(format!(
                     "{} {}{}",
-                    heading(display_name(&bundle.archive)),
+                    heading(bundle.archive.display_name()),
                     dim(&bundle.archive.manifest.name),
                     if bundle.has_updates {
                         format!(" {}", warn("updates waiting"))
@@ -191,7 +192,7 @@ pub(super) async fn run(
             bundle,
             take,
         } => {
-            let cluster = bundle_cluster(state, &cluster).await?;
+            let (cluster, _write) = writable_bundle_cluster(state, &cluster).await?;
             let archive = find_bundle(state, &cluster, &bundle).await?;
             oneclient_content::bundles::set_bundle_choices(
                 cluster.id,
@@ -199,23 +200,15 @@ pub(super) async fn run(
                 &ctx,
             )
             .await?;
-            for file in archive.manifest.files.iter().filter(|file| file.enabled) {
-                oneclient_core::set_bundle_package_enabled(
-                    cluster.id,
-                    &archive.manifest.name,
-                    &file.kind.package_id(),
-                    take,
-                    true,
-                    &ctx,
-                )
-                .await?;
-            }
-            apply(state, &cluster, out).await?;
+            clusters_changed(state);
             out.line(format!(
                 "{} {} for {}",
                 if take { "Took" } else { "Dropped" },
-                bold(display_name(&archive)),
+                bold(archive.display_name()),
                 cluster.name
+            ));
+            out.line(dim(
+                "This applies at the next launch, or now with `oneclient_cli bundle update`",
             ));
             Ok(())
         }
@@ -225,7 +218,7 @@ pub(super) async fn run(
             package,
             enabled,
         } => {
-            let cluster = bundle_cluster(state, &cluster).await?;
+            let (cluster, _write) = writable_bundle_cluster(state, &cluster).await?;
             let archive = find_bundle(state, &cluster, &bundle).await?;
             let names = package_names(state, managed_ids(archive.manifest.files.iter())).await;
             let file = archive
@@ -243,20 +236,34 @@ pub(super) async fn run(
                 .with_context(|| {
                     format!(
                         "{} has no package \"{package}\", see `bundle list`",
-                        display_name(&archive)
+                        archive.display_name()
                     )
                 })?;
-            oneclient_core::set_bundle_package_enabled(
-                cluster.id,
-                &archive.manifest.name,
-                &file.kind.package_id(),
-                enabled,
-                file.enabled,
-                &ctx,
-            )
-            .await?;
-            apply(state, &cluster, out).await?;
             let id = file.kind.package_id();
+            let installed =
+                oneclient_db::dao::cluster_bundle::list_bundle_tracked(&ctx.db, cluster.id)
+                    .await?
+                    .into_iter()
+                    .find(|row| {
+                        row.bundle_name.as_deref() == Some(archive.manifest.name.as_str())
+                            && row.package_id.as_deref() == Some(id.as_str())
+                    });
+            let waits = installed.is_none();
+            if let Some(row) = installed {
+                oneclient_core::set_artifact_enabled_to(cluster.id, &row.hash, enabled, &ctx)
+                    .await?;
+            } else {
+                oneclient_core::set_bundle_package_enabled(
+                    cluster.id,
+                    &archive.manifest.name,
+                    &id,
+                    enabled,
+                    file.enabled,
+                    &ctx,
+                )
+                .await?;
+            }
+            clusters_changed(state);
             out.line(format!(
                 "{} {}",
                 if enabled { "Enabled" } else { "Disabled" },
@@ -267,10 +274,15 @@ pub(super) async fn run(
                         .unwrap_or_else(|| file.display_name())
                 )
             ));
+            if waits {
+                out.line(dim(
+                    "This applies at the next launch, or now with `oneclient_cli bundle update`",
+                ));
+            }
             Ok(())
         }
         BundleCommand::Install { cluster, bundle } => {
-            let cluster = bundle_cluster(state, &cluster).await?;
+            let (cluster, _write) = writable_bundle_cluster(state, &cluster).await?;
             let archive = find_bundle(state, &cluster, &bundle).await?;
             let installed = oneclient_core::install_bundle(
                 cluster.id,
@@ -285,7 +297,7 @@ pub(super) async fn run(
                 "{} Installed {} files from {}",
                 good("✓"),
                 installed.len(),
-                display_name(&archive)
+                archive.display_name()
             ));
             Ok(())
         }
@@ -335,7 +347,7 @@ pub(super) async fn run(
             Ok(())
         }
         BundleCommand::Update { cluster } => {
-            let cluster = bundle_cluster(state, &cluster).await?;
+            let (cluster, _write) = writable_bundle_cluster(state, &cluster).await?;
             apply(state, &cluster, out).await
         }
         BundleCommand::Optional {
@@ -348,21 +360,19 @@ pub(super) async fn run(
     }
 }
 
-fn display_name(archive: &BundleArchive) -> String {
-    let category = archive.manifest.category.trim();
-    if category.is_empty() {
-        archive.manifest.name.clone()
-    } else {
-        category.to_string()
-    }
-}
-
 async fn bundle_cluster(state: &LauncherState, query: &str) -> anyhow::Result<Cluster> {
     let cluster = find_cluster(state, query).await?;
     if !cluster.uses_bundles() {
         bail!("{} does not use bundles", cluster.name);
     }
     Ok(cluster)
+}
+
+async fn writable_bundle_cluster(
+    state: &LauncherState,
+    query: &str,
+) -> anyhow::Result<(Cluster, ClusterWrite)> {
+    super::take_cluster_write(state, bundle_cluster(state, query).await?)
 }
 
 async fn find_bundle(
@@ -381,7 +391,7 @@ async fn find_bundle(
         .into_iter()
         .find(|archive| {
             archive.manifest.name.eq_ignore_ascii_case(query)
-                || display_name(archive).eq_ignore_ascii_case(query)
+                || archive.display_name().eq_ignore_ascii_case(query)
         })
         .with_context(|| {
             format!(
@@ -391,7 +401,7 @@ async fn find_bundle(
         })
 }
 
-fn managed_ids<'a>(
+pub(super) fn managed_ids<'a>(
     files: impl Iterator<Item = &'a BundleFile>,
 ) -> HashMap<ProviderId, Vec<String>> {
     let mut by_provider: HashMap<ProviderId, Vec<String>> = HashMap::new();
@@ -411,20 +421,15 @@ fn managed_ids<'a>(
     by_provider
 }
 
-async fn package_names(
+pub(super) async fn package_names(
     state: &LauncherState,
     by_provider: HashMap<ProviderId, Vec<String>>,
 ) -> HashMap<String, String> {
-    let ctx = state.services.content();
-    let mut names = HashMap::new();
-    for (provider, ids) in by_provider {
-        if let Ok(metas) =
-            oneclient_content::packages::fetch_package_meta(&ctx, provider, &ids).await
-        {
-            names.extend(metas.into_iter().map(|(id, meta)| (id, meta.name)));
-        }
-    }
-    names
+    super::package::fetch_meta(&state.services.content(), by_provider)
+        .await
+        .into_iter()
+        .map(|(id, meta)| (id, meta.name))
+        .collect()
 }
 
 async fn apply(state: &Arc<LauncherState>, cluster: &Cluster, out: &Output) -> anyhow::Result<()> {
@@ -440,8 +445,8 @@ async fn apply(state: &Arc<LauncherState>, cluster: &Cluster, out: &Output) -> a
     let changed = result.updates_applied.len()
         + result.additions_applied.len()
         + result.removals_applied.len();
-    let failed =
-        result.updates_failed.len() + result.additions_failed.len() + result.removals_failed.len();
+    let failures: Vec<&String> = result.failures().chain(&result.downloads_failed).collect();
+    let failed = failures.len();
     if changed > 0 {
         out.line(format!(
             "{} Applied {changed} bundle change{} to {}",
@@ -451,11 +456,12 @@ async fn apply(state: &Arc<LauncherState>, cluster: &Cluster, out: &Output) -> a
         ));
     }
     if failed > 0 {
-        out.error(warn(format!(
-            "{failed} bundle changes could not be applied"
-        )));
+        for failure in &failures {
+            out.error(warn(failure.as_str()));
+        }
+        bail!("{failed} bundle changes could not be applied");
     }
-    if changed == 0 && failed == 0 {
+    if changed == 0 {
         out.line(format!("{}'s bundles are up to date", cluster.name));
     }
     Ok(())
@@ -470,7 +476,7 @@ async fn optional(
     skip_all: bool,
     out: &Output,
 ) -> anyhow::Result<()> {
-    let cluster = bundle_cluster(state, cluster).await?;
+    let (cluster, _write) = writable_bundle_cluster(state, cluster).await?;
     let pending = oneclient_core::pending_optional_mods(
         cluster.id,
         state.bundles.as_ref(),
@@ -539,6 +545,7 @@ async fn optional(
         oneclient_core::install::skip_optional_mods(state, &to_skip).await;
         out.line(format!("Stopped offering {} mods", to_skip.len()));
     }
+    let mut failed = 0;
     if !to_enable.is_empty() {
         let outcome = oneclient_core::install::enable_optional_mods(
             state,
@@ -548,10 +555,11 @@ async fn optional(
         )
         .await;
         out.line(format!("{} Added {} mods", good("✓"), outcome.installed));
-        if outcome.failed > 0 {
-            out.error(warn(format!("{} could not be installed", outcome.failed)));
-        }
+        failed = outcome.failed;
     }
     clusters_changed(state);
+    if failed > 0 {
+        bail!("{failed} optional mods could not be installed");
+    }
     Ok(())
 }

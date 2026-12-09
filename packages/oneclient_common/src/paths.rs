@@ -116,6 +116,12 @@ pub fn ipc_socket() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("ipc.sock"))
 }
 
+pub const IPC_LOCK: &str = "ipc.lock";
+
+pub fn ipc_lock() -> PathsResult<PathBuf> {
+    Ok(config_dir()?.join(IPC_LOCK))
+}
+
 pub fn logs_dir() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("logs"))
 }

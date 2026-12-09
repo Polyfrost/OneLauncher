@@ -41,11 +41,11 @@ pub use run::{Host, run};
 )]
 pub struct Cli {
     /// Launch a cluster by its folder name
-    #[arg(long, value_name = "FOLDER")]
+    #[arg(long, value_name = "FOLDER", allow_hyphen_values = true)]
     pub launch: Option<String>,
 
     /// Import a shared cluster by its share code
-    #[arg(long, value_name = "CODE")]
+    #[arg(long, value_name = "CODE", allow_hyphen_values = true)]
     pub share: Option<String>,
 
     /// A oneclient://launch/<folder> or oneclient://share/<code> link
@@ -62,8 +62,13 @@ pub struct Cli {
 
 impl Cli {
     pub fn parse_lenient(args: impl IntoIterator<Item = String>) -> Self {
+        let mut after_flag = false;
         let args = std::iter::once("oneclient".to_string()).chain(args.into_iter().filter(|arg| {
-            !arg.starts_with('-') || matches!(arg.split('=').next(), Some("--launch" | "--share"))
+            let keep = after_flag
+                || !arg.starts_with('-')
+                || matches!(arg.split('=').next(), Some("--launch" | "--share"));
+            after_flag = !after_flag && matches!(arg.as_str(), "--launch" | "--share");
+            keep
         }));
         Self::command()
             .ignore_errors(true)
@@ -263,8 +268,94 @@ impl Command {
             Self::Storage(StorageCommand::Move { dir, .. }) => {
                 dir.iter_mut().for_each(|p| absolute(cwd, p));
             }
+            Self::GameSettings(GameSettingsCommand::Set {
+                key: GameKey::Java,
+                value,
+            })
+            | Self::Cluster(ClusterCommand::Settings {
+                action:
+                    Some(GameSettingsCommand::Set {
+                        key: GameKey::Java,
+                        value,
+                    }),
+                ..
+            }) => absolute_source(cwd, value),
             _ => {}
         }
+    }
+
+    #[must_use]
+    pub fn mutates(&self) -> bool {
+        !matches!(
+            self,
+            Self::Ps
+                | Self::Stats { .. }
+                | Self::Versions(_)
+                | Self::Recovery(_)
+                | Self::Info
+                | Self::Update
+                | Self::Focus
+                | Self::Quit
+                | Self::Terms {
+                    action: None | Some(TermsCommand::Show)
+                }
+                | Self::Import(ImportCommand::Detect { .. })
+                | Self::Cluster(
+                    ClusterCommand::List { .. }
+                        | ClusterCommand::Info { .. }
+                        | ClusterCommand::Open { .. }
+                        | ClusterCommand::Path { .. }
+                        | ClusterCommand::Groups
+                        | ClusterCommand::SettingFiles { .. }
+                        | ClusterCommand::Export { .. }
+                        | ClusterCommand::Shortcut { .. }
+                        | ClusterCommand::Settings {
+                            action: None | Some(GameSettingsCommand::Show),
+                            ..
+                        }
+                        | ClusterCommand::Graphics { backend: None, .. }
+                        | ClusterCommand::Migrate { dry_run: true, .. }
+                )
+                | Self::Modpack(ModpackCommand::Added { .. } | ModpackCommand::Check { .. })
+                | Self::Share(
+                    ShareCommand::Status { .. }
+                        | ShareCommand::Collaborators { .. }
+                        | ShareCommand::Cloud(CloudCommand::List)
+                )
+                | Self::Bundle(
+                    BundleCommand::Available { .. }
+                        | BundleCommand::List { .. }
+                        | BundleCommand::Updates { .. }
+                )
+                | Self::World(
+                    WorldCommand::List { .. }
+                        | WorldCommand::Open { .. }
+                        | WorldCommand::Datapacks { .. }
+                )
+                | Self::Screenshot(ScreenshotCommand::List { .. } | ScreenshotCommand::Open { .. })
+                | Self::Logs(
+                    LogsCommand::List { .. }
+                        | LogsCommand::Show(_)
+                        | LogsCommand::Follow { .. }
+                        | LogsCommand::Upload { .. }
+                )
+                | Self::Package(
+                    PackageCommand::Search(_)
+                        | PackageCommand::Categories { .. }
+                        | PackageCommand::Info { .. }
+                        | PackageCommand::Versions { .. }
+                        | PackageCommand::List { .. }
+                        | PackageCommand::Changelog { .. }
+                        | PackageCommand::Updates { check: false, .. }
+                        | PackageCommand::Path { .. }
+                )
+                | Self::Bisect(BisectCommand::Status { .. })
+                | Self::Account(AccountCommand::List)
+                | Self::Java(JavaCommand::List | JavaCommand::Available { .. })
+                | Self::Settings(SettingsCommand::List { .. } | SettingsCommand::Get { .. })
+                | Self::GameSettings(GameSettingsCommand::Show)
+                | Self::Storage(StorageCommand::Report { .. } | StorageCommand::Open)
+        )
     }
 
     #[must_use]
@@ -398,6 +489,20 @@ mod tests {
     }
 
     #[test]
+    fn launch_folder_may_start_with_a_dash() {
+        assert_eq!(
+            parse(&["--launch", "-Hypixel"]).launch_folder().as_deref(),
+            Some("-Hypixel")
+        );
+        assert_eq!(
+            parse(&["-v", "--launch", "-pack"])
+                .launch_folder()
+                .as_deref(),
+            Some("-pack")
+        );
+    }
+
+    #[test]
     fn no_arguments_is_an_ordinary_start() {
         assert_eq!(parse(&[]).launch_folder(), None);
     }
@@ -485,6 +590,24 @@ mod tests {
             parse(&["--launch", "pack"]).window_request(),
             ipc::IpcCommand::Launch("pack".into()),
         );
+    }
+
+    #[test]
+    fn only_changes_ask_the_app_to_refresh() {
+        let command = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("oneclient_cli").chain(args.iter().copied()))
+                .unwrap()
+                .command
+                .unwrap()
+        };
+        assert!(!command(&["ps"]).mutates());
+        assert!(!command(&["cluster", "list"]).mutates());
+        assert!(!command(&["cluster", "settings", "a"]).mutates());
+        assert!(!command(&["package", "updates", "a"]).mutates());
+        assert!(command(&["package", "updates", "a", "--check"]).mutates());
+        assert!(command(&["cluster", "delete", "a"]).mutates());
+        assert!(command(&["cluster", "graphics", "a", "vulkan"]).mutates());
+        assert!(command(&["terms", "accept"]).mutates());
     }
 
     #[test]

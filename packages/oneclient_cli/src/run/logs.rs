@@ -144,10 +144,8 @@ fn kind_label(log: &LogFileInfo) -> String {
 fn pick(cluster: &Cluster, name: Option<&str>) -> anyhow::Result<PathBuf> {
     let logs = oneclient_core::list_cluster_logs(cluster)?;
     match name {
-        Some(name) => logs
-            .into_iter()
-            .find(|log| log.name == name || log.path.ends_with(name))
-            .map(|log| log.path)
+        Some(name) => find_log(&logs, name)
+            .map(|log| log.path.clone())
             .with_context(|| format!("{} has no log named {name}", cluster.name)),
         None => {
             let output = cluster_output_log(cluster)?;
@@ -162,17 +160,29 @@ fn pick(cluster: &Cluster, name: Option<&str>) -> anyhow::Result<PathBuf> {
     }
 }
 
+fn find_log<'a>(logs: &'a [LogFileInfo], name: &str) -> Option<&'a LogFileInfo> {
+    logs.iter()
+        .find(|log| log.name == name || log.path.ends_with(name))
+}
+
 async fn show(state: &Arc<LauncherState>, args: ShowLogArgs, out: &Output) -> anyhow::Result<()> {
     let cluster = find_cluster(state, &args.cluster).await?;
     let path = pick(&cluster, args.file.as_deref())?;
     let options = ReadOptions {
-        level_filter: args.level.map(Into::into),
+        level_filter: None,
         search: args.grep,
-        max_lines: args.tail,
+        max_lines: args.tail.filter(|_| args.level.is_none()),
     };
 
-    let text = oneclient_core::read_log_at(&path, &options)
-        .await?
+    let minimum = args.level.map(|level| severity(level.into()));
+    let mut lines = oneclient_core::read_log_at(&path, &options).await?;
+    if let Some(minimum) = minimum {
+        lines.retain(|line| severity(line.level) >= minimum);
+    }
+    if let Some(tail) = args.tail {
+        lines.drain(..lines.len().saturating_sub(tail));
+    }
+    let text = lines
         .into_iter()
         .map(|line| match line.level {
             LogLevel::Error | LogLevel::Fatal => bad(&line.text),
@@ -191,6 +201,30 @@ async fn show(state: &Arc<LauncherState>, args: ShowLogArgs, out: &Output) -> an
     Ok(())
 }
 
+fn severity(level: LogLevel) -> u8 {
+    match level {
+        LogLevel::Unknown => 0,
+        LogLevel::Trace => 1,
+        LogLevel::Debug => 2,
+        LogLevel::Info => 3,
+        LogLevel::Warn => 4,
+        LogLevel::Error => 5,
+        LogLevel::Fatal => 6,
+    }
+}
+
+const BACKLOG_BYTES: u64 = 64 * 1024;
+
+fn tail_lines(chunk: &[u8], cut: bool, lines: usize) -> Vec<String> {
+    let text = String::from_utf8_lossy(chunk);
+    let mut all: Vec<&str> = text.lines().collect();
+    if cut && !all.is_empty() {
+        all.remove(0);
+    }
+    let skip = all.len().saturating_sub(lines);
+    all[skip..].iter().map(|line| (*line).to_string()).collect()
+}
+
 pub(super) async fn follow(cluster: Cluster, out: Output) -> anyhow::Result<()> {
     follow_from(cluster, out, None).await
 }
@@ -200,16 +234,24 @@ async fn follow_from(cluster: Cluster, out: Output, backlog: Option<usize>) -> a
     let mut position = 0u64;
 
     if let Some(lines) = backlog
-        && let Ok(content) = tokio::fs::read_to_string(&path).await
+        && let Ok(mut file) = tokio::fs::File::open(&path).await
+        && let Ok(meta) = file.metadata().await
     {
-        let tail: Vec<&str> = content.lines().rev().take(lines).collect();
-        for line in tail.into_iter().rev() {
-            out.line(censor(line));
+        let start = meta.len().saturating_sub(BACKLOG_BYTES);
+        file.seek(SeekFrom::Start(start)).await?;
+        let mut chunk = Vec::new();
+        (&mut file)
+            .take(meta.len() - start)
+            .read_to_end(&mut chunk)
+            .await?;
+        position = start + chunk.len() as u64;
+        for line in tail_lines(&chunk, start > 0, lines) {
+            out.line(censor(&line));
         }
-        position = content.len() as u64;
     }
 
-    let mut partial = String::new();
+    crate::ipc::allow_handover();
+    let mut partial = Vec::new();
     while !out.is_closed() && !crate::ipc::winding_down() {
         if let Ok(mut file) = tokio::fs::File::open(&path).await {
             let len = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
@@ -219,18 +261,63 @@ async fn follow_from(cluster: Cluster, out: Output, backlog: Option<usize>) -> a
             }
             if len > position {
                 file.seek(SeekFrom::Start(position)).await?;
-                let mut chunk = Vec::new();
-                file.read_to_end(&mut chunk).await?;
-                position += chunk.len() as u64;
-                partial.push_str(&String::from_utf8_lossy(&chunk));
+                let before = partial.len();
+                file.read_to_end(&mut partial).await?;
+                position += (partial.len() - before) as u64;
 
-                while let Some(end) = partial.find('\n') {
-                    let line: String = partial.drain(..=end).collect();
-                    out.line(censor(line.trim_end_matches(['\r', '\n'])));
+                while let Some(end) = partial.iter().position(|&byte| byte == b'\n') {
+                    let line: Vec<u8> = partial.drain(..=end).collect();
+                    out.line(censor(
+                        String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']),
+                    ));
                 }
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log(name: &str, path: &str) -> LogFileInfo {
+        LogFileInfo {
+            name: name.into(),
+            kind: LogKind::Minecraft,
+            size_bytes: 0,
+            modified: chrono::DateTime::UNIX_EPOCH,
+            path: PathBuf::from(path),
+        }
+    }
+
+    #[test]
+    fn find_log_matches_name_or_path_suffix() {
+        let logs = vec![
+            log("latest.log", "c/logs/latest.log"),
+            log("crash-1.txt", "c/crash-reports/crash-1.txt"),
+        ];
+        assert_eq!(
+            find_log(&logs, "crash-1.txt").unwrap().path,
+            PathBuf::from("c/crash-reports/crash-1.txt")
+        );
+        assert_eq!(
+            find_log(&logs, "logs/latest.log").unwrap().name,
+            "latest.log"
+        );
+        assert!(find_log(&logs, "test.log").is_none());
+        assert!(find_log(&logs, "atest.log").is_none());
+    }
+
+    #[test]
+    fn tail_lines_skips_cut_line_and_survives_bad_bytes() {
+        let chunk = b"half line\nfirst\nsecond caf\xe9\nthird\n";
+        assert_eq!(
+            tail_lines(chunk, true, 2),
+            vec!["second caf\u{FFFD}".to_string(), "third".to_string()]
+        );
+        assert_eq!(tail_lines(chunk, false, 10).len(), 4);
+        assert_eq!(tail_lines(chunk, true, 10)[0], "first");
+    }
 }

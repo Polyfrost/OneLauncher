@@ -112,7 +112,11 @@ pub(super) async fn java(
                 Some(vendor) => state.java.install_runtime_from(&vendor.into(), major).await,
                 None => state.java.install_runtime(major, Some(&progress)).await,
             };
-            progress.finish();
+            if installed.is_ok() {
+                progress.finish();
+            } else {
+                progress.abort();
+            }
             let runtime = installed?;
             java_changed(state);
             out.line(format!(
@@ -179,19 +183,17 @@ pub(super) async fn java(
                     .with_context(|| format!("no Java runtime at {runtime}, see `java list`"))?,
             };
 
-            let profiles =
-                oneclient_cluster::profiles::list_named_profiles(&state.services.db).await?;
-            let clusters = state.clusters.list().await?;
-            let pinned = oneclient_cluster::profiles::clusters_pinned_to_java(
-                &profiles,
-                &clusters,
-                &target.absolute_path,
-            );
-            if !pinned.is_empty() {
-                bail!(
+            match oneclient_core::clusters::java_runtime_in_use(state, &target.absolute_path)
+                .await?
+            {
+                Some(oneclient_core::clusters::JavaInUse::Global) => bail!(
+                    "the global game settings use this runtime, change it with `oneclient_cli game-settings set java auto` first"
+                ),
+                Some(oneclient_core::clusters::JavaInUse::Clusters(pinned)) => bail!(
                     "{} uses this runtime, change its java setting first",
                     pinned.join(", ")
-                );
+                ),
+                None => {}
             }
 
             state.java.remove_runtime(&target.absolute_path).await?;

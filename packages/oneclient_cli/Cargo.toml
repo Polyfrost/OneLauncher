@@ -24,6 +24,7 @@ oneclient_db.workspace = true
 oneclient_events.workspace = true
 oneclient_java.workspace = true
 oneclient_protocol.workspace = true
+polyio.workspace = true
 
 anyhow.workspace = true
 cargo-packager-updater = "=0.2.3"
@@ -32,7 +33,6 @@ clap.workspace = true
 console.workspace = true
 directories.workspace = true
 dunce.workspace = true
-htmd.workspace = true
 indicatif.workspace = true
 pulldown-cmark.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -43,3 +43,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

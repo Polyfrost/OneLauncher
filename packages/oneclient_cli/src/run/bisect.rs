@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use clap::Subcommand;
-use oneclient_core::{BisectAnswer, BisectRole, BisectStage, BisectStatus, Cluster, LauncherState};
+use oneclient_core::{
+    BisectAnswer, BisectMod, BisectRole, BisectStage, BisectStatus, Cluster, LauncherState,
+};
 use serde::{Deserialize, Serialize};
 
 use super::find_cluster;
@@ -74,7 +76,14 @@ pub(super) async fn run(
                 events.progress(progress_id, label, done, total)
             })
             .await;
-            events.progress(progress_id, "Starting mod diagnostics", 1, 1);
+            match &status {
+                Ok(_) => events.progress(progress_id, "Starting mod diagnostics", 1, 1),
+                Err(err) => events.fail_progress(
+                    progress_id,
+                    "Could not start mod diagnostics",
+                    err.to_string(),
+                ),
+            }
             print(state, &cluster, &status?, out);
             Ok(())
         }
@@ -208,20 +217,8 @@ fn found(status: &BisectStatus) -> bool {
 }
 
 fn off_mod(status: &BisectStatus, query: &str) -> anyhow::Result<String> {
-    let lower = query.to_lowercase();
     let off: Vec<_> = status.off_this_round().collect();
-    off.iter()
-        .find(|m| m.name.to_lowercase() == lower || m.hash.starts_with(query))
-        .or_else(|| {
-            match off
-                .iter()
-                .filter(|m| m.name.to_lowercase().contains(&lower))
-                .collect::<Vec<_>>()[..]
-            {
-                [only] => Some(only),
-                _ => None,
-            }
-        })
+    match_mod(&off, query)
         .map(|m| m.hash.clone())
         .with_context(|| {
             format!(
@@ -232,6 +229,27 @@ fn off_mod(status: &BisectStatus, query: &str) -> anyhow::Result<String> {
                     .join(", ")
             )
         })
+}
+
+fn match_mod<'a>(off: &[&'a BisectMod], query: &str) -> Option<&'a BisectMod> {
+    let lower = query.to_lowercase();
+    off.iter()
+        .find(|m| m.name.to_lowercase() == lower)
+        .or_else(|| {
+            off.iter()
+                .find(|m| query.len() >= 8 && m.hash.starts_with(query))
+        })
+        .or_else(|| {
+            match off
+                .iter()
+                .filter(|m| m.name.to_lowercase().contains(&lower))
+                .collect::<Vec<_>>()[..]
+            {
+                [only] => Some(only),
+                _ => None,
+            }
+        })
+        .copied()
 }
 
 fn print(state: &LauncherState, cluster: &Cluster, status: &BisectStatus, out: &Output) {
@@ -310,4 +328,36 @@ fn print(state: &LauncherState, cluster: &Cluster, status: &BisectStatus, out: &
         )
     };
     out.line(dim(next));
+}
+
+#[cfg(test)]
+mod tests {
+    use oneclient_core::{BisectChoice, BisectMod, BisectRole};
+
+    use super::match_mod;
+
+    fn bisect_mod(name: &str, hash: &str) -> BisectMod {
+        BisectMod {
+            hash: hash.to_string(),
+            name: name.to_string(),
+            role: BisectRole::Waiting,
+            choice: BisectChoice::Search,
+            on: false,
+        }
+    }
+
+    #[test]
+    fn mod_matcher_needs_eight_hash_characters_and_prefers_names() {
+        let sodium = bisect_mod("Sodium", "abcdef0123456789");
+        let ab = bisect_mod("ab", "ffff000011112222");
+        let iris = bisect_mod("Iris Shaders", "1234567890abcdef");
+        let off = [&sodium, &ab, &iris];
+        let hash_of = |query: &str| match_mod(&off, query).map(|m| m.hash.as_str());
+
+        assert_eq!(hash_of("ab"), Some("ffff000011112222"));
+        assert_eq!(hash_of("abcdef01"), Some("abcdef0123456789"));
+        assert_eq!(hash_of("abcdef0"), None);
+        assert_eq!(hash_of("iris"), Some("1234567890abcdef"));
+        assert_eq!(hash_of("s"), None);
+    }
 }

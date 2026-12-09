@@ -11,10 +11,10 @@ use oneclient_core::busy;
 use oneclient_core::clusters::{
     ExistingPack, LoaderPlan, ModpackCluster, ModpackSource, PreparedModpack,
 };
-use oneclient_events::GroupedProgressSession;
+use oneclient_events::{Choice, GroupedProgressSession, Prompt};
 use serde::{Deserialize, Serialize};
 
-use super::{clusters_changed, find_cluster};
+use super::{clusters_changed, find_cluster, find_cluster_exact};
 use crate::output::{accent, bold, bytes, dim, good, heading, table, warn};
 use crate::{Output, Provider};
 
@@ -35,7 +35,7 @@ pub enum ModpackCommand {
         /// Folders to look in for files CurseForge makes you download by hand
         #[arg(long)]
         scan: Vec<PathBuf>,
-        /// Install even when the modpack is known to cause problems
+        /// Install even when the modpack is known to cause problems or has unchecked mods
         #[arg(long)]
         force: bool,
     },
@@ -60,7 +60,7 @@ pub enum ModpackCommand {
         replace_flagged: bool,
         #[arg(long)]
         scan: Vec<PathBuf>,
-        /// Add even when the modpack is known to cause problems
+        /// Add even when the modpack is known to cause problems or has unchecked mods
         #[arg(long)]
         force: bool,
     },
@@ -68,7 +68,12 @@ pub enum ModpackCommand {
     Added { cluster: String },
     /// Take an added modpack and its files back out of a cluster
     #[command(visible_alias = "rm")]
-    Remove { cluster: String, pack: String },
+    Remove {
+        cluster: String,
+        pack: String,
+        #[arg(short, long, help = "Do not ask for confirmation")]
+        yes: bool,
+    },
     /// Show which modpack a cluster comes from and whether an update is out
     Check { cluster: String },
     /// Update a modpack cluster, to the newest version when none is given
@@ -155,19 +160,34 @@ pub(super) async fn run(
             out.line(table(&["MODPACK", "VERSION", "SOURCE", "ID"], &rows));
             Ok(())
         }
-        ModpackCommand::Remove { cluster, pack } => {
-            let cluster = find_cluster(state, &cluster).await?;
-            let _job = Job::claim(state, Some(&cluster))?;
+        ModpackCommand::Remove { cluster, pack, .. } => {
+            let cluster = find_cluster_exact(state, &cluster).await?;
+            let _job = Job::claim(state, Some(&cluster)).await?;
             let packs = oneclient_core::clusters::list_imported_modpacks(state, cluster.id).await?;
-            let found = packs
-                .iter()
-                .find(|p| p.bundle_name == pack || p.name.eq_ignore_ascii_case(&pack))
-                .with_context(|| {
-                    format!(
-                        "{} has no added modpack \"{pack}\", see `modpack added`",
-                        cluster.name
-                    )
-                })?;
+            let found = match packs.iter().find(|p| p.bundle_name == pack) {
+                Some(found) => found,
+                None => {
+                    let named: Vec<_> = packs
+                        .iter()
+                        .filter(|p| p.name.eq_ignore_ascii_case(&pack))
+                        .collect();
+                    match named.as_slice() {
+                        [only] => *only,
+                        [] => bail!(
+                            "{} has no added modpack \"{pack}\", see `modpack added`",
+                            cluster.name
+                        ),
+                        many => bail!(
+                            "\"{pack}\" matches {} modpacks, use its id: {}",
+                            many.len(),
+                            many.iter()
+                                .map(|p| p.bundle_name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    }
+                }
+            };
             let left = oneclient_core::clusters::remove_imported_modpack(
                 state,
                 cluster.id,
@@ -182,6 +202,7 @@ pub(super) async fn run(
             ));
             if !left.is_empty() {
                 out.error(warn(format!("Could not remove: {}", left.join(", "))));
+                bail!("{} files could not be removed", left.len());
             }
             Ok(())
         }
@@ -315,21 +336,25 @@ async fn idle(
     if cluster.linked_modpack_hash.is_none() {
         bail!("{} is not a modpack", cluster.name);
     }
-    let job = Job::claim(state, Some(&cluster))?;
+    let job = Job::claim(state, Some(&cluster)).await?;
     Ok((cluster, job))
 }
 
 pub(super) struct Job;
 
 impl Job {
-    pub(super) fn claim(
+    pub(super) async fn claim(
         state: &LauncherState,
         cluster: Option<&oneclient_core::Cluster>,
     ) -> anyhow::Result<Self> {
-        if let Some(cluster) = cluster
-            && let Some(busy) = busy::modpack_change_block(state, cluster.id)
-        {
-            bail!("{}: {busy}", cluster.name);
+        if let Some(cluster) = cluster {
+            let busy = match busy::cluster_change_block(&state.games, cluster.id, false) {
+                Some(busy) => Some(busy),
+                None => busy::sync_launch_block(state, cluster.id).await,
+            };
+            if let Some(busy) = busy {
+                bail!("{}: {busy}", cluster.name);
+            }
         }
         busy::claim_modpack_job(cluster.map(|cluster| cluster.id))?;
         Ok(Self)
@@ -496,6 +521,32 @@ fn refuse_flagged(prepared: &PreparedModpack, force: bool, out: &Output) -> anyh
     Ok(())
 }
 
+async fn confirm_unlisted(
+    state: &LauncherState,
+    prepared: &PreparedModpack,
+    force: bool,
+) -> anyhow::Result<()> {
+    if prepared.unlisted.is_empty() || force {
+        return Ok(());
+    }
+    let prompt = Prompt::new(
+        format!("Install {} with unchecked mods?", prepared.manifest.name),
+        "Nobody has checked these mods, only install it if you trust who gave it to you.",
+    )
+    .option(
+        Choice::danger("modpack.unlisted.install", "Install anyway"),
+        (),
+    )
+    .dismiss("Cancel");
+    match state.services.events.ask(prompt).await {
+        Ok(Some(_)) => Ok(()),
+        _ => bail!(
+            "left {} alone, add --force to install it with unchecked mods",
+            prepared.manifest.name
+        ),
+    }
+}
+
 pub(super) async fn install(
     state: &Arc<LauncherState>,
     source: ModpackSource,
@@ -504,7 +555,7 @@ pub(super) async fn install(
     force: bool,
     out: &Output,
 ) -> anyhow::Result<i64> {
-    let _job = Job::claim(state, None)?;
+    let _job = Job::claim(state, None).await?;
     let session = GroupedProgressSession::start(&state.services.events, "Reading modpack");
     let prepared = oneclient_core::clusters::prepare_modpack(state, &source, Some(&session)).await;
     session.finish();
@@ -515,6 +566,7 @@ pub(super) async fn install(
 
     describe(&prepared, out);
     refuse_flagged(&prepared, force, out)?;
+    confirm_unlisted(state, &prepared, force).await?;
 
     let cluster = oneclient_core::clusters::create_modpack_instance(state, &prepared).await?;
     busy::lock_modpack_job(cluster.id);
@@ -579,7 +631,7 @@ async fn add(
     scan: Vec<PathBuf>,
     out: &Output,
 ) -> anyhow::Result<()> {
-    let _job = Job::claim(state, Some(cluster))?;
+    let _job = Job::claim(state, Some(cluster)).await?;
 
     let session = GroupedProgressSession::start(&state.services.events, "Reading modpack");
     let import = oneclient_core::clusters::prepare_modpack_import(
@@ -594,6 +646,7 @@ async fn add(
 
     describe(&import.prepared, out);
     refuse_flagged(&import.prepared, choices.force, out)?;
+    confirm_unlisted(state, &import.prepared, choices.force).await?;
     match &import.loader {
         LoaderPlan::Keep => {}
         LoaderPlan::Raise { from, to } => out.line(format!(
@@ -678,7 +731,7 @@ async fn add(
     let outcome = outcome?;
 
     let retry = "the same `oneclient_cli modpack add` command again";
-    report(
+    let reported = report(
         state,
         outcome,
         &bundle_name,
@@ -687,7 +740,7 @@ async fn add(
         "Added the pack to",
         out,
     )
-    .await?;
+    .await;
 
     for alternative in replacements {
         let Some(version_id) = &alternative.version_id else {
@@ -724,7 +777,7 @@ async fn add(
         }
     }
     clusters_changed(state);
-    Ok(())
+    reported
 }
 
 async fn report(
@@ -770,7 +823,11 @@ async fn report(
         scan,
         out,
     )
-    .await
+    .await?;
+    if !report.failed.is_empty() {
+        bail!("{} files could not be added", report.failed.len());
+    }
+    Ok(())
 }
 
 pub(super) async fn blocked(

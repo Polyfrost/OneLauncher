@@ -48,12 +48,6 @@ enum UpdateAnswer {
 
 impl Actions {
     fn claim_export(&self, cluster_id: ClusterId) -> Option<ExportSlot> {
-        if !oneclient_core::busy::modpack_job_running(cluster_id)
-            && !oneclient_core::clusters::is_resetting(cluster_id)
-            && self.refuse_during_update_check(cluster_id)
-        {
-            return None;
-        }
         let busy = match oneclient_core::busy::claim_export(cluster_id) {
             Ok(slot) => return Some(slot),
             Err(busy) => busy,
@@ -70,6 +64,10 @@ impl Actions {
             Busy::Importing => (
                 t("oneclient.actions.share.blocked.importing.title"),
                 t("oneclient.actions.share.blocked.importing.body"),
+            ),
+            Busy::CheckingUpdates => (
+                t("oneclient.actions.update_check.busy.title"),
+                t("oneclient.actions.update_check.busy.body"),
             ),
             _ => (
                 t("oneclient.actions.share.blocked.exporting.title"),

@@ -81,6 +81,16 @@ pub enum DisableRoot {
 	Package(ProviderId, String),
 }
 
+pub fn artifact_hashes(roots: &[DisableRoot]) -> Vec<String> {
+	roots
+		.iter()
+		.filter_map(|root| match root {
+			DisableRoot::Artifact(hash) => Some(hash.clone()),
+			DisableRoot::Package(..) => None,
+		})
+		.collect()
+}
+
 /// Everything the cluster has that would have to go down with `roots`.
 ///
 /// Reads only what is stored. Call [`ensure_cluster_dependencies`] first if the
@@ -304,13 +314,7 @@ pub async fn plan_disable(
 
 	// A `Package` root has nothing installed, so there is no flag to write —
 	// only the bundle override the caller carries.
-	let mut hashes: Vec<String> = roots
-		.iter()
-		.filter_map(|root| match root {
-			DisableRoot::Artifact(hash) => Some(hash.clone()),
-			DisableRoot::Package(..) => None,
-		})
-		.collect();
+	let mut hashes = artifact_hashes(roots);
 	hashes.extend(impact.required_hashes());
 
 	Ok(DisablePlan { impact, hashes })

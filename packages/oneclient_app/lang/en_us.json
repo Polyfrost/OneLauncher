@@ -75,6 +75,7 @@
   "oneclient.actions.java.added.title": "Java added",
   "oneclient.actions.java.install_failed": "Java install failed",
   "oneclient.actions.java.remove_blocked.body": "It is used by cluster: %s",
+  "oneclient.actions.java.remove_blocked.global": "It is used by the global game settings",
   "oneclient.actions.java.remove_blocked.title": "Cannot remove this JDK",
   "oneclient.actions.launch.checking_updates.body": "Wait for the update check to finish, then press Play again.",
   "oneclient.actions.launch.checking_updates.title": "Checking for updates",

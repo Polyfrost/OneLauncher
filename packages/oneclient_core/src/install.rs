@@ -11,6 +11,10 @@ pub struct InstallText {
     pub datapack_target: fn(&str, &str) -> String,
     pub datapack_no_file: fn() -> String,
     pub datapack_not_zip: fn() -> String,
+    pub added: fn(&str) -> String,
+    pub added_with_dependencies: fn(&str, usize) -> String,
+    pub could_not_add: fn(&str) -> String,
+    pub live_deferred: fn() -> String,
 }
 
 impl InstallText {
@@ -21,6 +25,17 @@ impl InstallText {
         datapack_no_file: || "This version has no file to download".to_string(),
         datapack_not_zip: || {
             "This version is a mod, not a data pack. Pick a .zip version instead".to_string()
+        },
+        added: |name| format!("Added {name}."),
+        added_with_dependencies: |name, count| {
+            format!(
+                "Added {name} with {count} dependenc{}.",
+                if count == 1 { "y" } else { "ies" }
+            )
+        },
+        could_not_add: |missing| format!("Could not add: {missing}."),
+        live_deferred: || {
+            "Minecraft is running, so it will be there at the next launch.".to_string()
         },
     };
 }
@@ -43,28 +58,25 @@ pub struct FlaggedInstall {
 }
 
 pub fn install_body(
+    text: &InstallText,
     name: &str,
     dependencies: &[String],
     missing: &[String],
     live_deferred: bool,
 ) -> String {
-    let mut body = format!("Added {name}");
-
-    if !dependencies.is_empty() {
-        body.push_str(&format!(
-            " with {} dependenc{}",
-            dependencies.len(),
-            if dependencies.len() == 1 { "y" } else { "ies" }
-        ));
-    }
-    body.push('.');
+    let mut body = match dependencies.len() {
+        0 => (text.added)(name),
+        count => (text.added_with_dependencies)(name, count),
+    };
 
     if !missing.is_empty() {
-        body.push_str(&format!(" Could not add: {}.", missing.join(", ")));
+        body.push(' ');
+        body.push_str(&(text.could_not_add)(&missing.join(", ")));
     }
 
     if live_deferred {
-        body.push_str(" Minecraft is running, so it will be there at the next launch.");
+        body.push(' ');
+        body.push_str(&(text.live_deferred)());
     }
 
     body
@@ -138,6 +150,7 @@ pub async fn install_package(
     incompatible: IncompatibleMode,
     text: &InstallText,
 ) -> Result<PackageInstall, InstallBlocked> {
+    let _write = crate::busy::ClusterWrite::take(cluster_id);
     let lookup = async {
         let provider_impl = state.services.packages.get(provider)?;
         let project = provider_impl
@@ -532,6 +545,7 @@ pub async fn apply_package_updates(
 
     let mut applied = 0usize;
     for update in updates {
+        let _write = crate::busy::ClusterWrite::take(update.cluster_id);
         let child = session.child(
             update.display_name.clone(),
             1,
@@ -551,4 +565,30 @@ pub async fn apply_package_updates(
     }
 
     (applied, session.detach())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn optional(cluster_id: i64, package_id: &str) -> OptionalMod {
+        (cluster_id, ("bundle".into(), package_id.into()))
+    }
+
+    #[test]
+    fn optional_mods_are_grouped_per_cluster_in_order() {
+        let mods = [
+            optional(2, "sodium"),
+            optional(1, "iris"),
+            optional(2, "lithium"),
+        ];
+
+        assert_eq!(
+            group_by_cluster(&mods),
+            vec![
+                (2, vec!["sodium".to_string(), "lithium".to_string()]),
+                (1, vec!["iris".to_string()]),
+            ],
+        );
+    }
 }

@@ -12,15 +12,18 @@ mod reset;
 mod share;
 mod unlink_legacy;
 
-pub use bundle_setup::set_up_bundles;
-pub use java_override::apply_bundle_java_override;
+pub use bundle_setup::{
+    UNCREATED_CLUSTER, bundle_plan, bundle_taken, is_default_bundle, is_default_file, pkg_key,
+    set_archive_selected, set_up_bundles,
+};
+pub use java_override::{JavaInUse, apply_bundle_java_override, java_runtime_in_use};
 pub use last_account::{
     account_prompt_skipped, last_account, set_account_prompt_skipped, set_last_account,
 };
 pub use loader_update::{
-    answer_loader_update, apply_loader_update, auto_update_loader, available_loader_update,
-    loader_update_offer, loader_update_policy, loader_update_prompt, set_loader_update_policy,
-    set_loader_version,
+    LoaderCheck, LoaderUpdateText, answer_loader_update, apply_loader_update, auto_update_loader,
+    available_loader_update, loader_update_check, loader_update_policy, loader_update_prompt,
+    set_loader_update_policy, set_loader_version,
 };
 pub use migrate::apply_remote_migrations;
 pub use modpack::{

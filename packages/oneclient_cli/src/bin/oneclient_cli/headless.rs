@@ -103,6 +103,21 @@ fn serve(state: Arc<LauncherState>) {
     tokio::spawn(async move {
         while let Some(incoming) = inbox.recv().await {
             if let Incoming::Run(command, out) = incoming {
+                if !matches!(
+                    command,
+                    Command::Ps
+                        | Command::Stop(_)
+                        | Command::Logs(_)
+                        | Command::Stats { .. }
+                        | Command::Info
+                        | Command::Versions(_)
+                        | Command::Changelog { .. }
+                ) {
+                    out.fail(
+                        "another terminal is running a OneClient command, try again once it finishes or open OneClient",
+                    );
+                    continue;
+                }
                 tokio::spawn(oneclient_cli::run(
                     Host::Headless,
                     Arc::clone(&state),

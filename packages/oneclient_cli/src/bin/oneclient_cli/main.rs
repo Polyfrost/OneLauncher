@@ -9,8 +9,8 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser};
 use oneclient_cli::ipc::{self, Claim, Request};
 use oneclient_cli::{
-    Cli, ClusterCommand, Command, LaunchArgs, LogsCommand, RecoveryCommand, ShareCommand,
-    StorageCommand, WorldCommand,
+    Cli, ClusterCommand, Command, LaunchArgs, LogsCommand, ModpackCommand, RecoveryCommand,
+    ShareCommand, StorageCommand, WorldCommand,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -33,6 +33,25 @@ fn main() -> ExitCode {
             detach: false,
             logs: false,
         }),
+        (None, None)
+            if cli.launch.is_none()
+                && cli.share.is_none()
+                && let Some(word) = cli.url.as_deref().filter(|url| !url.contains("://")) =>
+        {
+            Cli::command()
+                .error(
+                    clap::error::ErrorKind::InvalidSubcommand,
+                    format!("unrecognized subcommand '{word}'"),
+                )
+                .exit()
+        }
+        (None, None) if cli.launch.is_some() || cli.share.is_some() || cli.url.is_some() => {
+            eprintln!(
+                "{} not a valid cluster folder, share code or OneClient link",
+                console::style("error:").red()
+            );
+            return ExitCode::FAILURE;
+        }
         (None, None) => {
             let _ = Cli::command().print_help();
             return ExitCode::SUCCESS;
@@ -84,6 +103,11 @@ fn confirmation(command: &Command) -> Option<String> {
         Command::Cluster(ClusterCommand::DeleteGroup { group, yes: false }) => Some(format!(
             "Delete the {group} shared folder with its worlds and settings? This cannot be undone."
         )),
+        Command::Modpack(ModpackCommand::Remove {
+            cluster,
+            pack,
+            yes: false,
+        }) => Some(format!("Take {pack} and its files out of {cluster}?")),
         Command::World(WorldCommand::Delete {
             cluster,
             world,
@@ -126,8 +150,18 @@ async fn dispatch(command: Command) -> i32 {
     match ipc::claim(&Request::Run(command.clone()), term::print_reply).await {
         Claim::Forwarded(code) => code,
         Claim::Primary(listener) => headless::run(Some(listener), command).await,
+        Claim::Busy => {
+            eprintln!(
+                "{} OneClient is busy answering another command, try again",
+                console::style("error:").red()
+            );
+            1
+        }
         Claim::Solo(reason) => {
-            tracing::warn!("running without the single-instance endpoint: {reason}");
+            eprintln!(
+                "{} could not check for a running OneClient ({reason}), running on its own. Close OneClient first if it is open",
+                console::style("warning:").yellow()
+            );
             headless::run(None, command).await
         }
     }

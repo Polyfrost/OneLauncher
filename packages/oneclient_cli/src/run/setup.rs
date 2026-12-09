@@ -64,7 +64,7 @@ pub enum ImportCommand {
         improve: bool,
         #[arg(long)]
         scan: Vec<PathBuf>,
-        /// Install even when the modpack is known to cause problems
+        /// Install even when the modpack is known to cause problems or has unchecked mods
         #[arg(long)]
         force: bool,
     },
@@ -191,7 +191,7 @@ pub(super) async fn run(
 
 async fn terms(state: &LauncherState, accept: bool, out: &Output) -> anyhow::Result<()> {
     let document = oneclient_core::fetch_terms(&state.services.requester).await?;
-    if state.settings.read().accepted_tos_version >= document.version {
+    if super::about::has_accepted(&state.settings.read(), &document) {
         return Ok(());
     }
 
@@ -214,24 +214,10 @@ async fn terms(state: &LauncherState, accept: bool, out: &Output) -> anyhow::Res
         };
 
     if accepted {
-        save_settings(state, |settings| {
-            settings.accepted_tos_version = document.version;
-            settings.accepted_privacy_version = document.privacy_version.unwrap_or(0);
-            settings.declined_tos = false;
-        })
-        .await?;
-        out.line(format!("{} Accepted the terms", good("✓")));
+        super::about::accept_terms(state, &document, out).await
     } else {
-        oneclient_common::consent::decline();
-        save_settings(state, |settings| {
-            settings.declined_tos = true;
-            settings.accepted_tos_version = 0;
-            settings.accepted_privacy_version = 0;
-        })
-        .await?;
-        out.line("Declined the terms, Polyfrost's online services are off");
+        super::about::decline_terms(state, out).await
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -294,13 +280,13 @@ async fn import(
         let cluster = clusters
             .iter()
             .find(|c| {
-                c.mc_version == instance.import_version() && c.mc_loader == instance.mc_loader
+                c.mc_version == instance.import_version() && c.mc_loader == instance.import_loader()
             })
             .with_context(|| {
                 format!(
                     "no cluster for Minecraft {} with {} to import into",
                     instance.import_version(),
-                    instance.mc_loader
+                    instance.import_loader()
                 )
             })?;
         ImportTarget::Dedicated {
@@ -502,6 +488,7 @@ async fn import_external(
         Vec::new()
     };
 
+    let mut failed = 0;
     for instance in instances {
         if let Some(loader) = &instance.unsupported_loader {
             out.error(warn(format!(
@@ -512,6 +499,7 @@ async fn import_external(
         }
 
         let check = oneclient_core::find_unpublished_mods(state, &instance).await;
+        let mut unpublished = Vec::new();
         if !check.mods.is_empty() {
             out.error(warn(format!(
                 "{}: {} mod{} not on Modrinth or CurseForge, nobody has checked them and they could contain malware. Only import instances from people you trust: {}",
@@ -525,6 +513,26 @@ async fn import_external(
                     .collect::<Vec<_>>()
                     .join(", ")
             )));
+            let prompt = Prompt::new(
+                format!("Import {} with unpublished mods?", instance.name),
+                "Nobody has checked these mods, only keep them if you trust where the instance came from.",
+            )
+            .option(Choice::danger("import.unpublished.all", "Import everything"), true)
+            .option(
+                Choice::primary("import.unpublished.without", "Import without them"),
+                false,
+            )
+            .dismiss("Skip");
+            match state.services.events.ask(prompt).await {
+                Ok(Some(chosen)) if chosen.value => {}
+                Ok(Some(_)) => {
+                    unpublished = check.mods.iter().map(|file| file.hash.clone()).collect();
+                }
+                _ => {
+                    out.line(format!("Skipped {}", instance.name));
+                    continue;
+                }
+            }
         } else if check.unconfirmed > 0 {
             out.error(warn(format!(
                 "{}: could not reach Modrinth or CurseForge to confirm {} mod{} are published there",
@@ -538,6 +546,7 @@ async fn import_external(
             move_files,
             ..ImportChoices::default()
         };
+        choices.skip.extend(unpublished);
         let mut replacements: Vec<(ProviderId, String, String)> = Vec::new();
         let flagged = screened
             .iter()
@@ -593,6 +602,7 @@ async fn import_external(
             Ok(report) => report,
             Err(err) => {
                 out.error(format!("Could not import {}: {err:#}", instance.name));
+                failed += 1;
                 continue;
             }
         };
@@ -691,5 +701,11 @@ async fn import_external(
         .await?;
     }
     clusters_changed(state);
+    if failed > 0 {
+        bail!(
+            "{failed} instance{} could not be imported",
+            if failed == 1 { "" } else { "s" }
+        );
+    }
     Ok(())
 }

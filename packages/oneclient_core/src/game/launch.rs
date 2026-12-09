@@ -95,6 +95,24 @@ pub async fn launch_cluster_with(
     result
 }
 
+pub struct RepairText {
+    pub started_title: fn() -> String,
+    pub started_body: fn() -> String,
+    pub complete_title: fn() -> String,
+    pub failed: fn(&str, &str) -> String,
+}
+
+impl RepairText {
+    pub const ENGLISH: Self = Self {
+        started_title: || "Repairing installation".to_string(),
+        started_body: || {
+            "Some game files are missing. Checking and re-downloading them.".to_string()
+        },
+        complete_title: || "Repair complete".to_string(),
+        failed: |original, repair| format!("{original} (repair also failed: {repair})"),
+    };
+}
+
 /// Only ever one retry if the game still will not start after a full rehash and
 /// repair the problem is not missing files
 pub async fn launch_cluster_or_repair(
@@ -102,8 +120,20 @@ pub async fn launch_cluster_or_repair(
     cluster_id: i64,
     account: &MinecraftAccount,
     search_for_java: bool,
+    extra_jvm_arg: Option<&str>,
+    bundle_budget: Option<Duration>,
+    text: &RepairText,
 ) -> anyhow::Result<LaunchedGame> {
-    let original = match launch_cluster(state, cluster_id, account, search_for_java).await {
+    let original = match launch_cluster_with(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        extra_jvm_arg,
+        bundle_budget,
+    )
+    .await
+    {
         // A missing file is the one failure the launcher can fix itself and a
         // path inside our metadata folder gives the user nothing to act on
         Err(err) if err.indicates_missing_files() => err,
@@ -116,8 +146,8 @@ pub async fn launch_cluster_or_repair(
         "launch failed on a missing file; repairing: {original:#}"
     );
     events
-        .notify("Repairing installation")
-        .body("Some game files are missing. Checking and re-downloading them.")
+        .notify((text.started_title)())
+        .body((text.started_body)())
         .send();
 
     let report = match crate::verify_cluster_files(state, cluster_id).await {
@@ -126,21 +156,31 @@ pub async fn launch_cluster_or_repair(
             tracing::error!(cluster_id, "repair failed: {repair_err:#}");
             // Lead with the original failure the repair failure explains why
             // it was not fixed
-            anyhow::bail!("{original:#} (repair also failed: {repair_err:#})");
+            anyhow::bail!((text.failed)(
+                &format!("{original:#}"),
+                &format!("{repair_err:#}")
+            ));
         }
     };
 
     events
-        .notify("Repair complete")
+        .notify((text.complete_title)())
         .body(report.summary())
         .send();
 
-    launch_cluster(state, cluster_id, account, search_for_java)
-        .await
-        .inspect_err(|err| {
-            tracing::error!(cluster_id, "launch failed again after repair: {err:#}");
-        })
-        .map_err(Into::into)
+    launch_cluster_with(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        extra_jvm_arg,
+        None,
+    )
+    .await
+    .inspect_err(|err| {
+        tracing::error!(cluster_id, "launch failed again after repair: {err:#}");
+    })
+    .map_err(Into::into)
 }
 
 fn jvm_args_with(profile_args: Option<&str>, extra: Option<&str>) -> String {

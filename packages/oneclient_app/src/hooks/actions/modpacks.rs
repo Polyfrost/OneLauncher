@@ -328,7 +328,7 @@ impl Actions {
         self.resume_imports();
     }
 
-    pub(super) fn resume_imports(&self) {
+    pub(crate) fn resume_imports(&self) {
         if oneclient_core::busy::import_running() || !modpack_job_idle() {
             return;
         }

@@ -7,12 +7,11 @@ use oneclient_common::domain::ProviderId;
 use oneclient_content::ContentError;
 use oneclient_content::modpacks::{SHARE_EXTENSION, detect_format};
 use oneclient_content::packages::PackageError;
-use oneclient_core::busy::{import_running, modpack_job_idle, set_import_running};
+use oneclient_core::busy::{claim_import, import_running, modpack_job_idle, set_import_running};
 use oneclient_core::clusters::ModpackSource;
 use oneclient_core::{
     ExternalImportReport, ExternalInstance, ImportChoices, InstanceArchive, UnpublishedCheck,
-    UnpublishedFile,
-    alternative_version_id, discard_instance_archive, find_unpublished_mods,
+    UnpublishedFile, alternative_version_id, discard_instance_archive, find_unpublished_mods,
     import_external_instance, instance_mods_stamp, is_instance_archive, open_instance_archive,
 };
 use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
@@ -35,6 +34,7 @@ fn queue() -> MutexGuard<'static, Option<Vec<ExternalImportJob>>> {
 enum Admission {
     Start(Vec<ExternalImportJob>),
     Queued,
+    Busy(Vec<ExternalImportJob>),
 }
 
 fn admit(jobs: Vec<ExternalImportJob>) -> Admission {
@@ -45,8 +45,10 @@ fn admit(jobs: Vec<ExternalImportJob>) -> Admission {
             Admission::Queued
         }
         None => {
+            if claim_import().is_err() {
+                return Admission::Busy(jobs);
+            }
             *queue = Some(Vec::new());
-            set_import_running(true);
             Admission::Start(jobs)
         }
     }
@@ -103,8 +105,14 @@ impl Drop for RunningImport {
         if self.finished {
             return;
         }
-        let dropped = queue().take().unwrap_or_default();
-        set_import_running(false);
+        let dropped = {
+            let mut queue = queue();
+            let dropped = queue.take();
+            if dropped.is_some() {
+                set_import_running(false);
+            }
+            dropped.unwrap_or_default()
+        };
         self.hold(&dropped);
         discard_workdir_set(std::mem::take(&mut self.workdirs));
         self.actions
@@ -246,7 +254,10 @@ impl Actions {
                     (job, unpublished)
                 })
                 .collect();
-            let others = held.iter().filter(|(_, unpublished)| unpublished.is_none()).count();
+            let others = held
+                .iter()
+                .filter(|(_, unpublished)| unpublished.is_none())
+                .count();
             confirming().extend(held);
             let views = found.into_iter().map(|(_, view)| view).collect();
             actions
@@ -257,8 +268,9 @@ impl Actions {
     pub fn confirm_unpublished_import(&self, all: bool) {
         self.with_engine(|app| app.notifications.close_unpublished_import());
         let held = std::mem::take(&mut *confirming());
-        let (start, skipped): (Vec<_>, Vec<_>) =
-            held.into_iter().partition(|(_, unpublished)| all || unpublished.is_none());
+        let (start, skipped): (Vec<_>, Vec<_>) = held
+            .into_iter()
+            .partition(|(_, unpublished)| all || unpublished.is_none());
         let start: Vec<ExternalImportJob> = start.into_iter().map(|(job, _)| job).collect();
         let kept: HashSet<&PathBuf> = start
             .iter()
@@ -275,7 +287,9 @@ impl Actions {
 
     pub fn confirm_unpublished_import_without(&self) {
         for (job, unpublished) in confirming().iter_mut() {
-            job.choices.skip.extend(unpublished.take().unwrap_or_default());
+            job.choices
+                .skip
+                .extend(unpublished.take().unwrap_or_default());
         }
         self.confirm_unpublished_import(true);
     }
@@ -290,6 +304,13 @@ impl Actions {
         );
     }
 
+    fn notify_import_busy(&self) {
+        self.notify(t("oneclient.actions.modpacks.busy.import"))
+            .body(t("oneclient.actions.modpacks.busy.body"))
+            .error()
+            .send();
+    }
+
     /// Instances go one at a time: each can pull a whole modpack and hash
     /// hundreds of files, and running them side by side only fights over disk
     pub(super) fn start_external_imports(&self, jobs: Vec<ExternalImportJob>) {
@@ -297,10 +318,8 @@ impl Actions {
             return;
         }
         if queue().is_none() && import_running() {
-            self.notify("An import is already running")
-                .body("Wait for it to finish, then try again.")
-                .error()
-                .send();
+            discard_workdir_set(jobs.into_iter().filter_map(|job| job.workdir).collect());
+            self.notify_import_busy();
             return;
         }
         if !modpack_job_idle() {
@@ -319,6 +338,11 @@ impl Actions {
                 self.notify(t("oneclient.actions.external_import.queued.title"))
                     .body(t("oneclient.actions.external_import.queued.after_import"))
                     .send();
+                return;
+            }
+            Admission::Busy(jobs) => {
+                discard_workdir_set(jobs.into_iter().filter_map(|job| job.workdir).collect());
+                self.notify_import_busy();
                 return;
             }
         };

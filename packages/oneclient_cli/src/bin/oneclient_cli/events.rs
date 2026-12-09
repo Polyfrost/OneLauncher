@@ -41,7 +41,7 @@ pub fn spawn(mut events: EventReceiver) {
 
         let mut flats: HashMap<Uuid, ProgressBar> = HashMap::new();
         let mut groups: HashMap<Uuid, Group> = HashMap::new();
-        let say = |text: String| bars.suspend(|| eprintln!("{text}"));
+        let say = |text: String| bars.suspend(|| eprintln!("{}", crate::term::sanitize(&text)));
 
         while let Some(event) = events.recv().await {
             match event {

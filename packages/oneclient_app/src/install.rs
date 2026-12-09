@@ -216,38 +216,20 @@ pub const TEXT: InstallText = InstallText {
     datapack_target: |name, world| tf("oneclient.install.datapack.target", &[&name, &world]),
     datapack_no_file: || t("oneclient.install.datapack.no_file").to_string(),
     datapack_not_zip: || t("oneclient.install.datapack.not_zip").to_string(),
+    added: |name| tf("oneclient.install.added", &[&name]),
+    added_with_dependencies: |name, count| {
+        if count == 1 {
+            tf(
+                "oneclient.install.added_with_dependencies.one",
+                &[&name, &count],
+            )
+        } else {
+            tf(
+                "oneclient.install.added_with_dependencies.other",
+                &[&name, &count],
+            )
+        }
+    },
+    could_not_add: |missing| tf("oneclient.install.could_not_add", &[&missing]),
+    live_deferred: || t("oneclient.install.live_deferred").to_string(),
 };
-
-pub fn install_body(
-    name: &str,
-    dependencies: &[String],
-    missing: &[String],
-    live_deferred: bool,
-) -> String {
-    let mut body = match dependencies.len() {
-        0 => tf("oneclient.install.added", &[&name]),
-        1 => tf(
-            "oneclient.install.added_with_dependencies.one",
-            &[&name, &1],
-        ),
-        count => tf(
-            "oneclient.install.added_with_dependencies.other",
-            &[&name, &count],
-        ),
-    };
-
-    if !missing.is_empty() {
-        body.push(' ');
-        body.push_str(&tf(
-            "oneclient.install.could_not_add",
-            &[&missing.join(", ")],
-        ));
-    }
-
-    if live_deferred {
-        body.push(' ');
-        body.push_str(t("oneclient.install.live_deferred"));
-    }
-
-    body
-}

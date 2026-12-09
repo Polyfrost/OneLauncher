@@ -8,6 +8,7 @@ mod heal;
 mod launch;
 mod log_replay;
 pub(crate) mod natives;
+mod preflight;
 mod process;
 mod reattach;
 mod session;
@@ -41,8 +42,8 @@ pub use game_options::{
 };
 pub use heal::clear_zeroed_files;
 pub use launch::{
-    LaunchedGame, crash_mod_issues, is_running, launch_cluster, launch_cluster_or_repair,
-    launch_cluster_with, repair_cluster,
+    LaunchedGame, RepairText, crash_mod_issues, is_running, launch_cluster,
+    launch_cluster_or_repair, launch_cluster_with, repair_cluster,
 };
 pub use mod_problems::{ModProblem, ModProblemKind, ModRef};
 pub use oneclient_mc::{
@@ -53,6 +54,10 @@ pub use oneclient_mc::{
     libraries_missing, natives_missing, plan_downloads, resolve_minecraft_version, validate_rules,
     verify_game_files,
 };
+pub use preflight::{
+    BundleLaunchApply, LaunchUpdatePlan, apply_bundle_updates_for_launch,
+    plan_package_updates_for_launch, refresh_bad_lists, sync_bundle_catalog_for_launch,
+};
 pub use process::{
     DirBusy, GameProcess, GameProcessManager, SyncBlock, SyncGuard, is_process_alive, kill_process,
     process_start_time,
@@ -60,8 +65,9 @@ pub use process::{
 pub use reattach::recover_sessions;
 pub use shared_dir::{
     DuplicateMods, dematerialize_content, import_manual_content, join_shared_folder,
-    leave_shared_folder, link_cluster_logs, switch_game_folder, materialize_content, shadowed_bundle_mods,
-    split_dedicated_packs, sync_cluster_mods, unlink_cluster_logs, write_allowed_symlinks,
+    leave_shared_folder, link_cluster_logs, materialize_content, shadowed_bundle_mods,
+    split_dedicated_packs, switch_game_folder, sync_cluster_mods, unlink_cluster_logs,
+    write_allowed_symlinks,
 };
 pub(crate) use shared_dir::{lock_mods_sync, unlink_shared_packs};
 pub use thread_dump::thread_dump;

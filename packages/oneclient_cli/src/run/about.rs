@@ -31,7 +31,11 @@ pub(crate) async fn save_settings(
         change(&mut settings);
         settings.clone()
     };
-    oneclient_core::settings::store::save_settings_and_apply(&state.services, &updated).await?;
+    oneclient_core::settings::store::save_current_settings_and_apply(
+        &state.services,
+        &state.settings,
+    )
+    .await?;
     Ok(updated)
 }
 
@@ -57,33 +61,53 @@ pub(super) async fn terms(
         }
         TermsCommand::Accept => {
             let document = oneclient_core::fetch_terms(&state.services.requester).await?;
-            let was_declined = state.settings.read().declined_tos;
-            save_settings(state, |settings| {
-                settings.accepted_tos_version = document.version;
-                settings.accepted_privacy_version = document.privacy_version.unwrap_or(0);
-                settings.declined_tos = false;
-            })
-            .await?;
-            out.line(format!("{} Accepted the terms", good("✓")));
-            if was_declined {
-                out.line(dim(
-                    "OneClient reconnects to Polyfrost services the next time it starts",
-                ));
-            }
-            Ok(())
+            accept_terms(state, &document, out).await
         }
-        TermsCommand::Decline => {
-            oneclient_common::consent::decline();
-            save_settings(state, |settings| {
-                settings.declined_tos = true;
-                settings.accepted_tos_version = 0;
-                settings.accepted_privacy_version = 0;
-            })
-            .await?;
-            out.line("Declined the terms, Polyfrost's online services are off");
-            Ok(())
-        }
+        TermsCommand::Decline => decline_terms(state, out).await,
     }
+}
+
+pub(super) async fn accept_terms(
+    state: &LauncherState,
+    document: &oneclient_core::TermsDocument,
+    out: &Output,
+) -> anyhow::Result<()> {
+    let was_declined = state.settings.read().declined_tos;
+    save_settings(state, |settings| record_acceptance(settings, document)).await?;
+    out.line(format!("{} Accepted the terms", good("✓")));
+    if was_declined {
+        out.line(dim(
+            "OneClient reconnects to Polyfrost services the next time it starts",
+        ));
+    }
+    Ok(())
+}
+
+fn record_acceptance(settings: &mut LauncherSettings, document: &oneclient_core::TermsDocument) {
+    settings.accepted_tos_version = document.version;
+    settings.accepted_privacy_version = document.privacy_version();
+    settings.declined_tos = false;
+}
+
+pub(super) fn has_accepted(
+    settings: &LauncherSettings,
+    document: &oneclient_core::TermsDocument,
+) -> bool {
+    settings.accepted_tos_version >= document.version
+        && settings.accepted_privacy_version >= document.privacy_version()
+}
+
+pub(super) async fn decline_terms(state: &LauncherState, out: &Output) -> anyhow::Result<()> {
+    oneclient_common::consent::decline();
+    save_settings(state, |settings| {
+        settings.declined_tos = true;
+        settings.accepted_tos_version = 0;
+        settings.accepted_privacy_version = 0;
+    })
+    .await?;
+    ipc::send(IpcCommand::DeclineTerms);
+    out.line("Declined the terms, Polyfrost's online services are off");
+    Ok(())
 }
 
 pub(super) async fn changelog(
@@ -178,4 +202,25 @@ pub(super) async fn update(host: Host, out: &Output) -> anyhow::Result<()> {
         )),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acceptance_records_privacy_version_fallback() {
+        let document: oneclient_core::TermsDocument =
+            serde_json::from_str(r#"{"version":3,"terms":"x"}"#).unwrap();
+        let mut settings = LauncherSettings::default();
+        assert!(!has_accepted(&settings, &document));
+
+        record_acceptance(&mut settings, &document);
+        assert_eq!(settings.accepted_privacy_version, 3);
+        assert!(has_accepted(&settings, &document));
+
+        let newer_privacy: oneclient_core::TermsDocument =
+            serde_json::from_str(r#"{"version":3,"privacy_version":4,"terms":"x"}"#).unwrap();
+        assert!(!has_accepted(&settings, &newer_privacy));
+    }
 }

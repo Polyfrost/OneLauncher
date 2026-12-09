@@ -69,6 +69,15 @@ pub enum ScreenshotCommand {
 
 fn world(cluster: &Cluster, name: &str) -> anyhow::Result<oneclient_core::WorldInfo> {
     let worlds = oneclient_core::list_cluster_worlds(cluster)?;
+    pick_world(&worlds, name)
+        .cloned()
+        .with_context(|| format!("{} has no world \"{name}\", see `world list`", cluster.name))
+}
+
+fn pick_world<'a>(
+    worlds: &'a [oneclient_core::WorldInfo],
+    name: &str,
+) -> Option<&'a oneclient_core::WorldInfo> {
     let lower = name.to_lowercase();
     worlds
         .iter()
@@ -78,8 +87,21 @@ fn world(cluster: &Cluster, name: &str) -> anyhow::Result<oneclient_core::WorldI
                 .iter()
                 .find(|world| world.folder_name.to_lowercase() == lower)
         })
-        .cloned()
-        .with_context(|| format!("{} has no world \"{name}\", see `world list`", cluster.name))
+}
+
+fn refuse_while_running(state: &LauncherState, cluster: &Cluster) -> anyhow::Result<()> {
+    if state.games.is_active(cluster.id)
+        || state
+            .games
+            .dir_in_use_by(&cluster.game_dir()?, None)
+            .is_some()
+    {
+        bail!(
+            "close {} first, its worlds cannot change while the game runs",
+            cluster.name
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn run(
@@ -124,12 +146,7 @@ pub(super) async fn run(
             ..
         } => {
             let cluster = find_cluster(state, &cluster).await?;
-            if state.games.is_active(cluster.id) {
-                bail!(
-                    "close {} first, its worlds cannot change while it runs",
-                    cluster.name
-                );
-            }
+            refuse_while_running(state, &cluster)?;
             let world = world(&cluster, &name)?;
             let folder = world.folder_name.clone();
             let target = cluster.clone();
@@ -179,6 +196,7 @@ pub(super) async fn run(
             files,
         } => {
             let cluster = find_cluster(state, &cluster).await?;
+            refuse_while_running(state, &cluster)?;
             let world = world(&cluster, &name)?;
             oneclient_core::add_world_datapacks(&cluster, &world.folder_name, &files).await?;
             clusters_changed(state);
@@ -196,6 +214,7 @@ pub(super) async fn run(
             name: pack,
         } => {
             let cluster = find_cluster(state, &cluster).await?;
+            refuse_while_running(state, &cluster)?;
             let world = world(&cluster, &name)?;
             oneclient_core::delete_world_datapack(&cluster, &world.folder_name, &pack)?;
             clusters_changed(state);
@@ -262,5 +281,37 @@ pub(super) async fn screenshots(
             clusters_changed(state);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(folder_name: &str) -> oneclient_core::WorldInfo {
+        oneclient_core::WorldInfo {
+            folder_name: folder_name.into(),
+            path: PathBuf::from(folder_name),
+            icon: None,
+            last_played: chrono::DateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn pick_world_prefers_exact_case() {
+        let worlds = vec![info("New World"), info("new world")];
+        assert_eq!(
+            pick_world(&worlds, "new world").unwrap().folder_name,
+            "new world"
+        );
+        assert_eq!(
+            pick_world(&worlds, "New World").unwrap().folder_name,
+            "New World"
+        );
+        assert_eq!(
+            pick_world(&worlds, "NEW WORLD").unwrap().folder_name,
+            "New World"
+        );
+        assert!(pick_world(&worlds, "New").is_none());
     }
 }

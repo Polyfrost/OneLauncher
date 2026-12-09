@@ -63,28 +63,36 @@ pub fn default_dir() -> Option<PathBuf> {
 }
 
 pub fn launcher_exe() -> Result<PathBuf> {
+    if let Some(path) = packaged_launcher_exe() {
+        return Ok(path);
+    }
+    let exe = std::env::current_exe().context("couldn't locate the OneClient executable")?;
+    Ok(dunce::canonicalize(&exe).unwrap_or(exe))
+}
+
+#[must_use]
+pub fn packaged_launcher_exe() -> Option<PathBuf> {
     if let Some(exe) = std::env::var_os("ONECLIENT_LAUNCHER_EXE") {
         let path = PathBuf::from(exe);
         if path.is_absolute() {
-            return Ok(path);
+            return Some(path);
         }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(wrapper) = flatpak_wrapper() {
-        return Ok(wrapper);
+        return Some(wrapper);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(appimage) = std::env::var_os("APPIMAGE") {
         let path = PathBuf::from(appimage);
         if path.is_file() {
-            return Ok(path);
+            return Some(path);
         }
     }
 
-    let exe = std::env::current_exe().context("couldn't locate the OneClient executable")?;
-    Ok(dunce::canonicalize(&exe).unwrap_or(exe))
+    None
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

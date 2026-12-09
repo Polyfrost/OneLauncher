@@ -1,0 +1,268 @@
+use std::time::{Duration, Instant};
+
+use oneclient_common::domain::PackageUpdateMode;
+use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
+use oneclient_content::packages::updates::{BrowserPackageUpdate, refresh_browser_package_updates};
+
+use crate::state::LauncherState;
+
+/// Mirrors `oneclient_net`'s reachability probe not reqwest's per-request
+/// timeouts which are minutes long This sits between Play and the game
+pub const UPDATE_CHECK_BUDGET: Duration = Duration::from_secs(8);
+pub const BUNDLE_SYNC_BUDGET: Duration = Duration::from_secs(30);
+
+#[must_use]
+pub fn update_budget(manual: bool, launch_budget: Duration) -> Duration {
+    if manual { Duration::MAX } else { launch_budget }
+}
+
+pub async fn refresh_bad_lists(content: oneclient_content::ContentCtx) {
+    if let Err(err) = oneclient_content::packages::refresh_bad_mods(&content).await {
+        tracing::warn!(%err, "bad mods list refresh failed, keeping the last one");
+    }
+    if let Err(err) = oneclient_content::packages::refresh_bad_modpacks(&content).await {
+        tracing::warn!(%err, "bad modpacks list refresh failed, keeping the last one");
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LaunchUpdatePlan {
+    Nothing,
+    Apply(Vec<BrowserPackageUpdate>),
+    Prompt(Vec<BrowserPackageUpdate>),
+}
+
+/// Kept pure and separate from the work it describes so the three-way mode is
+/// testable without a launcher database or provider
+///
+/// `pending` has already had declined versions filtered out by
+/// `BrowserUpdateCheck::pending`
+#[must_use]
+pub fn plan_launch_updates(
+    mode: PackageUpdateMode,
+    pending: Vec<BrowserPackageUpdate>,
+) -> LaunchUpdatePlan {
+    if pending.is_empty() {
+        return LaunchUpdatePlan::Nothing;
+    }
+
+    match mode {
+        // The cache was already written skipping only affects what is shown
+        PackageUpdateMode::Skip => LaunchUpdatePlan::Nothing,
+        PackageUpdateMode::Automatic => LaunchUpdatePlan::Apply(pending),
+        PackageUpdateMode::Prompt => LaunchUpdatePlan::Prompt(pending),
+    }
+}
+
+/// Anything unreadable falls back to the default rather than blocking the
+/// launch on a settings lookup
+pub async fn launch_update_mode(
+    state: &LauncherState,
+    cluster_id: i64,
+    manual: bool,
+) -> PackageUpdateMode {
+    let global = state.settings.read().global_game_settings.clone();
+    let mode = match state.clusters.get(cluster_id).await {
+        Ok(cluster) => state
+            .clusters
+            .resolve_settings(&global, &cluster)
+            .await
+            .ok()
+            .and_then(|profile| profile.browser_update_mode)
+            .unwrap_or_default(),
+        Err(_) => PackageUpdateMode::default(),
+    };
+    match mode {
+        PackageUpdateMode::Skip if manual => PackageUpdateMode::Prompt,
+        mode => mode,
+    }
+}
+
+/// The check runs and the cache is written whatever the mode says keeping
+/// the package manager's "Update available" markers honest
+pub async fn plan_package_updates_for_launch(
+    state: &LauncherState,
+    cluster_id: i64,
+    manual: bool,
+) -> Option<LaunchUpdatePlan> {
+    let content = state.services.content();
+
+    // Bounded a hanging network would otherwise hold the launch for
+    // reqwest's much longer timeouts
+    let budget = update_budget(manual, UPDATE_CHECK_BUDGET);
+    let check = match tokio::time::timeout(
+        budget,
+        refresh_browser_package_updates(cluster_id, &content),
+    )
+    .await
+    {
+        Ok(Ok(check)) => check,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                cluster_id,
+                error = %err,
+                "browser package update check failed, launching anyway"
+            );
+            return None;
+        }
+        Err(_elapsed) => {
+            tracing::debug!(
+                cluster_id,
+                "browser package update check exceeded its launch budget"
+            );
+            return None;
+        }
+    };
+
+    let mode = launch_update_mode(state, cluster_id, manual).await;
+    Some(plan_launch_updates(mode, check.pending()))
+}
+
+pub async fn sync_bundle_catalog_for_launch(
+    state: &LauncherState,
+    cluster_id: i64,
+    manual: bool,
+) -> bool {
+    let budget = update_budget(manual, BUNDLE_SYNC_BUDGET);
+    match tokio::time::timeout(budget, state.bundles.sync(&state.services.content())).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                cluster_id,
+                error = %err,
+                "bundle catalog sync failed, launching against the cached catalog"
+            );
+            false
+        }
+        Err(_elapsed) => {
+            tracing::debug!(cluster_id, "bundle catalog sync exceeded its launch budget");
+            false
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct BundleLaunchApply {
+    pub changed: bool,
+    pub settled: bool,
+    pub incomplete: bool,
+    pub gave_up: bool,
+    pub failures: Vec<String>,
+}
+
+pub async fn apply_bundle_updates_for_launch(
+    state: &LauncherState,
+    cluster_id: i64,
+    manual: bool,
+) -> BundleLaunchApply {
+    let mut outcome = BundleLaunchApply::default();
+    for attempt in 1..=2 {
+        let deadline = (!manual).then(|| Instant::now() + BUNDLE_APPLY_BUDGET);
+        outcome.failures = match crate::apply_bundle_updates(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content(),
+            deadline,
+        )
+        .await
+        {
+            Ok(result) => {
+                outcome.settled |= result.settled();
+                outcome.changed |= !result.updates_applied.is_empty()
+                    || !result.additions_applied.is_empty()
+                    || !result.removals_applied.is_empty();
+
+                if !result.stopped_early {
+                    result.failures().cloned().collect()
+                } else if attempt == 1 {
+                    outcome.incomplete = true;
+                    tracing::warn!(
+                        cluster_id,
+                        failed = result.downloads_failed.len(),
+                        "bundle updates could not be downloaded in full; launching on the current content, they go at the next launch"
+                    );
+                    Vec::new()
+                } else {
+                    result.downloads_failed
+                }
+            }
+            Err(err) if attempt == 1 => {
+                tracing::warn!(
+                    cluster_id,
+                    error = %err,
+                    "bundle update failed, launching anyway"
+                );
+                outcome.gave_up = true;
+                return outcome;
+            }
+            Err(err) => vec![format!("{err:#}")],
+        };
+
+        if outcome.failures.is_empty() {
+            break;
+        }
+        tracing::warn!(
+            cluster_id,
+            attempt,
+            failed = outcome.failures.len(),
+            "bundle updates failed before launch"
+        );
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oneclient_common::domain::ProviderId;
+
+    fn update(hash: &str) -> BrowserPackageUpdate {
+        BrowserPackageUpdate {
+            cluster_id: 1,
+            hash: hash.into(),
+            provider: ProviderId::Modrinth,
+            project_id: "sodium".into(),
+            installed_version_id: "v1".into(),
+            installed_version_name: "1.0".into(),
+            latest_version_id: "v2".into(),
+            latest_version_name: "2.0".into(),
+            display_name: "Sodium".into(),
+            skipped: false,
+        }
+    }
+
+    #[test]
+    fn skip_mode_launches_without_asking_or_installing() {
+        assert_eq!(
+            plan_launch_updates(PackageUpdateMode::Skip, vec![update("a")]),
+            LaunchUpdatePlan::Nothing,
+        );
+    }
+
+    #[test]
+    fn automatic_mode_installs_without_asking() {
+        assert_eq!(
+            plan_launch_updates(PackageUpdateMode::Automatic, vec![update("a")]),
+            LaunchUpdatePlan::Apply(vec![update("a")]),
+        );
+    }
+
+    #[test]
+    fn prompt_mode_is_the_default_and_asks() {
+        assert_eq!(
+            plan_launch_updates(PackageUpdateMode::default(), vec![update("a")]),
+            LaunchUpdatePlan::Prompt(vec![update("a")]),
+        );
+    }
+
+    #[test]
+    fn nothing_pending_never_opens_a_modal() {
+        for mode in PackageUpdateMode::ALL.iter().copied() {
+            assert_eq!(
+                plan_launch_updates(mode, Vec::new()),
+                LaunchUpdatePlan::Nothing,
+                "{mode:?} must not hold a launch up over an empty list",
+            );
+        }
+    }
+}

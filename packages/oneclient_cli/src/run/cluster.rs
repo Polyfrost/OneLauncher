@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use oneclient_protocol::shortcut::{self, ShortcutRequest};
 use serde::{Deserialize, Serialize};
 
 use super::settings::GameSettingsCommand;
-use super::{Host, clusters_changed, find_cluster};
+use super::{Host, clusters_changed, find_cluster, find_cluster_exact};
 use crate::output::{accent, bold, bytes, dim, duration, good, heading, table, warn, when};
 use crate::{Loader, Output};
 
@@ -343,7 +344,7 @@ pub(super) async fn run(
             keep_files,
             ..
         } => {
-            let cluster = idle_cluster(state, &cluster).await?;
+            let cluster = ensure_idle(state, find_cluster_exact(state, &cluster).await?)?;
             oneclient_core::clusters::release_imported_modpacks(state, cluster.id).await;
             state.clusters.delete(cluster.id, !keep_files).await?;
             oneclient_core::sync::forget_deleted_cluster(state, cluster.id).await;
@@ -360,21 +361,10 @@ pub(super) async fn run(
             Ok(())
         }
         ClusterCommand::Reset { cluster, .. } => {
-            let cluster = find_cluster(state, &cluster).await?;
+            let cluster = find_cluster_exact(state, &cluster).await?;
             let claim = oneclient_core::clusters::ResetClaim::take(cluster.id)
                 .with_context(|| format!("{} is already being reset", cluster.name))?;
-            let busy = if busy::modpack_job_running(cluster.id) {
-                Some(Busy::ModpackJob)
-            } else if busy::exporting(cluster.id) {
-                Some(Busy::Exporting)
-            } else if busy::is_launching(cluster.id) || state.games.is_active(cluster.id) {
-                Some(Busy::Running)
-            } else if state.games.is_syncing(cluster.id) {
-                Some(Busy::Syncing)
-            } else {
-                None
-            };
-            if let Some(busy) = busy {
+            if let Some(busy) = busy::cluster_change_block(&state.games, cluster.id, true) {
                 bail!("{}: {busy}", cluster.name);
             }
             let session = oneclient_events::GroupedProgressSession::start(
@@ -548,7 +538,7 @@ pub(super) async fn run(
                     },
                 ),
                 Some(backend) => {
-                    oneclient_core::game::write_graphics_backend(&game_dir, backend).await?;
+                    oneclient_core::game::write_graphics_backend(state, &game_dir, backend).await?;
                     out.line(format!(
                         "{} now renders with {}",
                         bold(&cluster.name),
@@ -581,12 +571,7 @@ pub(super) async fn run(
                     cluster.mc_version
                 );
             }
-            state
-                .clusters
-                .update(
-                    cluster.id,
-                    ClusterUpdate::default().loader_version(&version),
-                )
+            oneclient_core::clusters::set_loader_version(state, cluster.id, version.clone())
                 .await?;
             state
                 .clusters
@@ -630,10 +615,22 @@ pub(super) async fn run(
             let options = options.options(state, &cluster).await?;
             let _slot = claim_export(&cluster)?;
             let dest = match output {
-                Some(path) if path.is_dir() => path.join(export_name(&cluster)),
-                Some(path) => path.with_extension(oneclient_content::modpacks::SHARE_EXTENSION),
+                Some(path)
+                    if path.is_dir()
+                        || path.as_os_str().to_string_lossy().ends_with(['/', '\\']) =>
+                {
+                    std::fs::create_dir_all(&path)?;
+                    path.join(export_name(&cluster))
+                }
+                Some(path) => with_share_extension(path),
                 None => std::env::current_dir()?.join(export_name(&cluster)),
             };
+            if dest.exists() {
+                bail!(
+                    "{} already exists, pick another name with -o",
+                    dest.display()
+                );
+            }
             let session = oneclient_events::GroupedProgressSession::start(
                 &state.services.events,
                 format!("Exporting {}", cluster.name),
@@ -717,17 +714,27 @@ pub(super) async fn run(
                 .map_err(|block| anyhow::anyhow!("{block}"))?;
             let events = state.services.events.clone();
             let progress = uuid::Uuid::new_v4();
-            let report = state
+            let result = state
                 .clusters
                 .sync_from_shared(
                     cluster.id,
                     from.as_deref(),
                     worlds,
-                    move |label, current, total| {
+                    |label, current, total| {
                         events.progress(progress, label, current, total);
                     },
                 )
-                .await?;
+                .await;
+            let report = match result {
+                Ok(report) => {
+                    events.finish_progress(progress, "Synced", cluster.name.clone());
+                    report
+                }
+                Err(err) => {
+                    events.fail_progress(progress, "Sync failed", err.to_string());
+                    return Err(err.into());
+                }
+            };
             if report.total == 0 {
                 out.line("Nothing to sync in the shared folder");
                 return Ok(());
@@ -791,24 +798,35 @@ pub(super) fn claim_export(cluster: &Cluster) -> anyhow::Result<busy::ExportSlot
     busy::claim_export(cluster.id).map_err(|busy| anyhow::anyhow!("{}: {busy}", cluster.name))
 }
 
+fn with_share_extension(path: PathBuf) -> PathBuf {
+    let extension = oneclient_content::modpacks::SHARE_EXTENSION;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+    {
+        return path;
+    }
+    let mut name = path.into_os_string();
+    name.push(".");
+    name.push(extension);
+    PathBuf::from(name)
+}
+
 pub(super) async fn idle_cluster(state: &LauncherState, query: &str) -> anyhow::Result<Cluster> {
-    let cluster = find_cluster(state, query).await?;
-    let busy = if busy::modpack_job_running(cluster.id) {
-        Some(Busy::ModpackJob)
-    } else if state.games.is_syncing(cluster.id) {
-        Some(Busy::Syncing)
-    } else if busy::update_check_running(cluster.id) {
-        Some(Busy::CheckingUpdates)
-    } else {
-        busy::modpack_change_block(state, cluster.id)
-    };
-    if let Some(busy) = busy {
+    ensure_idle(state, find_cluster(state, query).await?)
+}
+
+fn ensure_idle(state: &LauncherState, cluster: Cluster) -> anyhow::Result<Cluster> {
+    if let Some(busy) = busy::cluster_change_block(&state.games, cluster.id, false) {
         bail!("{}: {busy}", cluster.name);
     }
     Ok(cluster)
 }
 
 fn app_exe() -> anyhow::Result<PathBuf> {
+    if let Some(exe) = shortcut::packaged_launcher_exe() {
+        return Ok(exe);
+    }
     let name = if cfg!(windows) {
         "oneclient_app.exe"
     } else {
@@ -842,8 +860,8 @@ fn folder_path(cluster: &Cluster, folder: Folder) -> anyhow::Result<PathBuf> {
         Folder::Shaderpacks => game.join("shaderpacks"),
         Folder::Saves => game.join("saves"),
         Folder::Screenshots => game.join("screenshots"),
-        Folder::Logs => game.join("logs"),
-        Folder::CrashReports => game.join("crash-reports"),
+        Folder::Logs => cluster.dir()?.join("logs"),
+        Folder::CrashReports => cluster.dir()?.join("crash-reports"),
         Folder::Config => game.join("config"),
     })
 }
@@ -1024,7 +1042,7 @@ async fn create(state: &Arc<LauncherState>, args: CreateArgs, out: &Output) -> a
     if !args.bundles.is_empty() && kind != ClusterKind::OneClient {
         bail!("bundles only apply to OneClient clusters, add --kind oneclient");
     }
-    let mut selected = args.bundles.clone();
+    let mut selected = HashSet::new();
     if kind == ClusterKind::OneClient {
         let content = state.services.content();
         if let Err(err) = state.bundles.sync(&content).await {
@@ -1034,28 +1052,31 @@ async fn create(state: &Arc<LauncherState>, args: CreateArgs, out: &Output) -> a
             .bundles
             .archives_for(&content, &args.mc_version, loader)
             .await?;
-        if let Some(unknown) = args.bundles.iter().find(|name| {
-            !archives.iter().any(|archive| {
-                archive.manifest.name.eq_ignore_ascii_case(name)
-                    || archive.manifest.category.eq_ignore_ascii_case(name)
-            })
-        }) {
+        let named = |archive: &oneclient_core::BundleArchive, name: &String| {
+            archive.manifest.name.eq_ignore_ascii_case(name)
+                || archive.manifest.category.eq_ignore_ascii_case(name)
+        };
+        if let Some(unknown) = args
+            .bundles
+            .iter()
+            .find(|name| !archives.iter().any(|archive| named(archive, name)))
+        {
             bail!(
                 "no bundle named \"{unknown}\" for {loader} {}, see `oneclient_cli bundle available`",
                 args.mc_version
             );
         }
-        selected = archives
-            .iter()
-            .filter(|archive| {
-                archive.manifest.enabled
-                    || args.bundles.iter().any(|name| {
-                        archive.manifest.name.eq_ignore_ascii_case(name)
-                            || archive.manifest.category.eq_ignore_ascii_case(name)
-                    })
-            })
-            .map(|archive| archive.manifest.name.clone())
-            .collect();
+        for archive in archives.iter().filter(|archive| {
+            oneclient_core::clusters::is_default_bundle(archive)
+                || args.bundles.iter().any(|name| named(archive, name))
+        }) {
+            oneclient_core::clusters::set_archive_selected(
+                oneclient_core::clusters::UNCREATED_CLUSTER,
+                archive,
+                true,
+                &mut selected,
+            );
+        }
     }
 
     let global = state.settings.read().global_game_settings.clone();
@@ -1079,11 +1100,10 @@ async fn create(state: &Arc<LauncherState>, args: CreateArgs, out: &Output) -> a
         )));
     }
     clusters_changed(state);
-    if let Some(cover) = &args.cover {
-        state
-            .clusters
-            .set_cover_from_file(cluster.id, cover)
-            .await?;
+    if let Some(cover) = &args.cover
+        && let Err(err) = state.clusters.set_cover_from_file(cluster.id, cover).await
+    {
+        out.error(warn(format!("Could not set the cover image: {err:#}")));
     }
     out.line(format!(
         "Created {} {}",
@@ -1096,8 +1116,17 @@ async fn create(state: &Arc<LauncherState>, args: CreateArgs, out: &Output) -> a
             &state.services.events,
             format!("Setting up {}", cluster.name),
         );
-        oneclient_core::clusters::set_up_bundles(state, &cluster, Some(&selected), &session).await;
+        let failure =
+            oneclient_core::clusters::set_up_bundles(state, &cluster, Some(&selected), &session)
+                .await;
         session.finish();
+        if let Some(failure) = failure {
+            clusters_changed(state);
+            bail!(
+                "{} was created but its bundles did not install: {failure}",
+                cluster.name
+            );
+        }
     }
 
     if args.install {
@@ -1229,6 +1258,7 @@ async fn migrate(
         Some(&plan),
         packages,
         configs,
+        format!("Migrating to {}", target.name),
     )
     .await;
     clusters_changed(state);
@@ -1243,8 +1273,33 @@ async fn migrate(
                 outcome.total,
                 target.name
             ));
+            if outcome.migrated < outcome.total {
+                bail!(
+                    "{} packages could not be copied, see the log for what failed",
+                    outcome.total - outcome.migrated
+                );
+            }
         }
         None => out.line("Nothing was copied"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::with_share_extension;
+
+    #[test]
+    fn an_export_name_keeps_every_part_the_user_typed() {
+        assert_eq!(
+            with_share_extension(PathBuf::from("pack.v1.2")),
+            PathBuf::from("pack.v1.2.mrpack")
+        );
+        assert_eq!(
+            with_share_extension(PathBuf::from("pack.MRPACK")),
+            PathBuf::from("pack.MRPACK")
+        );
+    }
 }

@@ -4847,7 +4847,6 @@ dependencies = [
  "console",
  "directories",
  "dunce",
- "htmd",
  "indicatif",
  "oneclient_auth",
  "oneclient_cluster",
@@ -4858,6 +4857,7 @@ dependencies = [
  "oneclient_events",
  "oneclient_java",
  "oneclient_protocol",
+ "polyio",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -4867,6 +4867,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid 1.26.1",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

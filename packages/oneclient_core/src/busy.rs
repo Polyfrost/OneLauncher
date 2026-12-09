@@ -1,9 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::LauncherState;
 use crate::clusters::{PreparedImport, PreparedModpack, is_resetting};
+use crate::game::GameProcessManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Busy {
@@ -33,6 +34,8 @@ pub enum Busy {
     Running,
     #[error("its updates are being checked, wait for the check to finish")]
     CheckingUpdates,
+    #[error("its content is being changed, wait for it to finish")]
+    Writing,
 }
 
 pub enum JobSlot {
@@ -70,10 +73,8 @@ pub fn modpack_job_running(cluster_id: i64) -> bool {
 }
 
 pub fn claim_modpack_job(target: Option<i64>) -> Result<(), Busy> {
-    if import_running() {
-        return Err(Busy::Importing);
-    }
     with_modpack_job(|slot| match slot {
+        _ if import_running() => Err(Busy::Importing),
         JobSlot::Idle => {
             *slot = JobSlot::Preparing(target);
             Ok(())
@@ -105,15 +106,50 @@ pub async fn modpack_job_in_shared_dir(state: &LauncherState, cluster_id: i64) -
 
 #[must_use]
 pub fn modpack_change_block(state: &LauncherState, cluster_id: i64) -> Option<Busy> {
+    running_block(&state.games, cluster_id, false)
+}
+
+fn running_block(games: &GameProcessManager, cluster_id: i64, ignore_reset: bool) -> Option<Busy> {
     if exporting(cluster_id) {
         Some(Busy::Exporting)
-    } else if is_resetting(cluster_id) {
+    } else if !ignore_reset && is_resetting(cluster_id) {
         Some(Busy::Resetting)
-    } else if is_launching(cluster_id) || state.games.is_active(cluster_id) {
+    } else if is_launching(cluster_id) || games.is_active(cluster_id) {
         Some(Busy::Running)
     } else {
         None
     }
+}
+
+fn pending_block(games: &GameProcessManager, cluster_id: i64) -> Option<Busy> {
+    if modpack_job_running(cluster_id) {
+        Some(Busy::ModpackJob)
+    } else if games.is_syncing(cluster_id) {
+        Some(Busy::Syncing)
+    } else if update_check_running(cluster_id) {
+        Some(Busy::CheckingUpdates)
+    } else if crate::verify::is_verifying(cluster_id) {
+        Some(Busy::Verifying)
+    } else {
+        None
+    }
+}
+
+#[must_use]
+pub fn cluster_change_block(
+    games: &GameProcessManager,
+    cluster_id: i64,
+    ignore_reset: bool,
+) -> Option<Busy> {
+    pending_block(games, cluster_id)
+        .or_else(|| cluster_writing(cluster_id).then_some(Busy::Writing))
+        .or_else(|| running_block(games, cluster_id, ignore_reset))
+}
+
+#[must_use]
+pub fn cluster_write_block(games: &GameProcessManager, cluster_id: i64) -> Option<Busy> {
+    pending_block(games, cluster_id)
+        .or_else(|| running_block(games, cluster_id, false).filter(|busy| *busy != Busy::Running))
 }
 
 const NOT_EXPORTING: i64 = -1;
@@ -173,17 +209,23 @@ pub fn set_import_running(running: bool) {
     IMPORTING.store(running, Ordering::Release);
 }
 
-pub struct ImportSlot;
-
-impl ImportSlot {
-    pub fn claim() -> Result<Self, Busy> {
-        if !modpack_job_idle() {
+pub fn claim_import() -> Result<(), Busy> {
+    with_modpack_job(|slot| {
+        if !matches!(slot, JobSlot::Idle) {
             return Err(Busy::ModpackJob);
         }
         IMPORTING
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
+            .map(|_| ())
             .map_err(|_| Busy::Importing)
+    })
+}
+
+pub struct ImportSlot;
+
+impl ImportSlot {
+    pub fn claim() -> Result<Self, Busy> {
+        claim_import().map(|()| Self)
     }
 }
 
@@ -259,6 +301,46 @@ pub fn update_check_running(cluster_id: i64) -> bool {
         .is_some_and(|set| set.contains(&cluster_id))
 }
 
+static CLUSTER_WRITES: Mutex<BTreeMap<i64, usize>> = Mutex::new(BTreeMap::new());
+
+fn cluster_writes() -> MutexGuard<'static, BTreeMap<i64, usize>> {
+    CLUSTER_WRITES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+pub struct ClusterWrite(i64);
+
+impl ClusterWrite {
+    #[must_use]
+    pub fn take(cluster_id: i64) -> Self {
+        *cluster_writes().entry(cluster_id).or_default() += 1;
+        Self(cluster_id)
+    }
+}
+
+impl Drop for ClusterWrite {
+    fn drop(&mut self) {
+        let mut writes = cluster_writes();
+        if let Some(count) = writes.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                writes.remove(&self.0);
+            }
+        }
+    }
+}
+
+#[must_use]
+pub fn cluster_writing(cluster_id: i64) -> bool {
+    cluster_writes().contains_key(&cluster_id)
+}
+
+#[must_use]
+pub fn any_cluster_writing() -> bool {
+    !cluster_writes().is_empty()
+}
+
 pub async fn sync_launch_block(state: &LauncherState, cluster_id: i64) -> Option<Busy> {
     if state.games.is_syncing(cluster_id) {
         return Some(Busy::Syncing);
@@ -304,5 +386,70 @@ mod tests {
         drop(first);
         assert!(!exporting(7));
         assert!(ExportSlot::claim(8).is_some());
+    }
+
+    #[test]
+    fn a_modpack_job_and_an_import_refuse_each_other() {
+        claim_modpack_job(Some(3)).expect("no job runs yet");
+        assert!(matches!(claim_import(), Err(Busy::ModpackJob)));
+        assert!(!import_running());
+        release_modpack_job();
+
+        let import = ImportSlot::claim().expect("the job slot is idle again");
+        assert!(matches!(claim_modpack_job(None), Err(Busy::Importing)));
+        assert!(modpack_job_idle());
+        drop(import);
+        assert!(!import_running());
+        claim_modpack_job(None).expect("the import finished");
+        release_modpack_job();
+    }
+
+    #[test]
+    fn nested_cluster_writes_count_until_the_last_one_ends() {
+        let outer = ClusterWrite::take(41);
+        let inner = ClusterWrite::take(41);
+        drop(inner);
+        assert!(cluster_writing(41));
+        drop(outer);
+        assert!(!cluster_writing(41));
+    }
+
+    #[test]
+    fn cluster_change_block_sees_every_claim_and_reset_can_ignore_itself() {
+        let games = GameProcessManager::new();
+        assert_eq!(cluster_change_block(&games, 52, false), None);
+
+        let write = ClusterWrite::take(52);
+        assert_eq!(cluster_change_block(&games, 52, true), Some(Busy::Writing));
+        drop(write);
+
+        let check = UpdateCheckClaim::take(52).expect("no check runs yet");
+        assert_eq!(
+            cluster_change_block(&games, 52, false),
+            Some(Busy::CheckingUpdates)
+        );
+        drop(check);
+
+        let reset = crate::clusters::ResetClaim::take(52).expect("no reset runs yet");
+        assert_eq!(
+            cluster_change_block(&games, 52, false),
+            Some(Busy::Resetting)
+        );
+        assert_eq!(cluster_change_block(&games, 52, true), None);
+        drop(reset);
+        assert_eq!(cluster_change_block(&games, 52, false), None);
+    }
+
+    #[test]
+    fn cluster_write_block_allows_other_writes_but_not_a_reset() {
+        let games = GameProcessManager::new();
+        let write = ClusterWrite::take(53);
+        assert_eq!(cluster_write_block(&games, 53), None);
+        drop(write);
+
+        let reset = crate::clusters::ResetClaim::take(53).expect("no reset runs yet");
+        assert_eq!(cluster_write_block(&games, 53), Some(Busy::Resetting));
+        drop(reset);
+        assert_eq!(cluster_write_block(&games, 53), None);
     }
 }

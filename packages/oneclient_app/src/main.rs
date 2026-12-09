@@ -10,7 +10,7 @@ use oneclient_app::state::{AppState, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,
     EssentialConfirmOverlay, EssentialGuardState, EventPump, LinkConfirmState, StartMaximizedState,
-    cli, constants, events, microsoft_java, platform, router, theme, translations,
+    cli, constants, crash_report, events, microsoft_java, platform, router, theme, translations,
     use_provide_actions, use_provide_disable_confirm, use_provide_essential_guard,
     use_provide_link_confirm, use_provide_start_maximized, use_provide_station,
     use_settings_snapshot,
@@ -179,6 +179,8 @@ impl App for OneClientApp {
 }
 
 fn main() {
+    crash_report::install();
+
     let cli = cli::parse();
 
     let mut builder = Builder::new_multi_thread();
@@ -188,9 +190,11 @@ fn main() {
     #[cfg(debug_assertions)]
     builder.thread_stack_size(3 * 1024 * 1024);
 
+    crash_report::stage("starting the async runtime");
     let rt = builder.build().unwrap();
     let _tokio_guard = rt.enter();
 
+    crash_report::stage("finding the data folder");
     let adopted = rt.block_on(oneclient_core::relocate::adopt_legacy_dir());
 
     // no settings file is the sign of a fresh install, but not proof of one
@@ -205,6 +209,7 @@ fn main() {
         .unwrap_or(false);
     let needs_location = never_set_up && !has_database && !was_damaged;
 
+    crash_report::stage("checking for another running launcher");
     let mut unprotected = None;
     match rt.block_on(ipc::claim(&cli)) {
         Claim::Forwarded => return,
@@ -212,6 +217,7 @@ fn main() {
         Claim::Solo(reason) => unprotected = Some(reason),
     }
 
+    crash_report::stage("loading settings");
     let settings = rt.block_on(oneclient_core::settings::store::load_settings(None));
 
     oneclient_common::consent::init(settings.declined_tos);
@@ -227,6 +233,7 @@ fn main() {
         oneclient_common::paths::set_data_dir(dir);
     }
 
+    crash_report::stage("opening the log file");
     if settings.log_debug {
         oneclient_core::logger::init_debug()
     } else {
@@ -263,7 +270,9 @@ fn main() {
         );
     }
 
+    crash_report::stage("starting crash reporting");
     let _sentry_guard = oneclient_core::reporting::init(settings.crash_reporting);
+    crash_report::done();
 
     #[cfg(target_os = "macos")]
     oneclient_app::platform::macos::loop_memory_collector();

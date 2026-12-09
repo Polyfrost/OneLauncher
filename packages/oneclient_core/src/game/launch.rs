@@ -896,11 +896,9 @@ pub(crate) async fn finalize_session(
         // The folder stays materialized so it remains a real Minecraft directory
         // for external tools adopting drop-ins now keeps the UI right on close
         crate::game::import_manual_content(&state.services, cluster, cwd).await;
-    } else {
-        if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await {
-            tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
-        }
-        crate::game::unlink_cluster_logs(cwd).await;
+    } else if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await
+    {
+        tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
     }
     state
         .services

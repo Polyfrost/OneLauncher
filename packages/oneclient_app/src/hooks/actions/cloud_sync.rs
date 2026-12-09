@@ -86,8 +86,14 @@ fn engine_or_err() -> LauncherResult<Arc<CloudSync>> {
 fn quiet(err: &LauncherError) -> bool {
     matches!(
         err,
-        LauncherError::SyncError(SyncError::NotSignedIn | SyncError::NotSynced)
+        LauncherError::SyncError(
+            SyncError::NotSignedIn | SyncError::NotSynced | SyncError::ServiceOff
+        )
     )
+}
+
+fn service_off(err: &LauncherError) -> bool {
+    matches!(err, LauncherError::SyncError(SyncError::ServiceOff))
 }
 
 impl Actions {
@@ -191,20 +197,35 @@ impl Actions {
         }
     }
 
+    fn set_service_off(&self, off: bool) {
+        let mut guard = self.station.clone().write_channel(AppChannel::CloudSync);
+        if guard.cloud_sync.service_off != off {
+            guard.cloud_sync.service_off = off;
+        }
+    }
+
+    fn note_service_off<T>(&self, outcome: &LauncherResult<T>) {
+        if outcome.as_ref().is_err_and(service_off) {
+            self.set_service_off(true);
+        }
+    }
+
     pub async fn refresh_cloud_sync(&self) {
         let Some(engine) = cloud_engine() else { return };
         let Ok(state) = launcher::state() else { return };
-        let fresh = off_ui(async move {
+        let mut fresh = off_ui(async move {
             match sync::current_account(&state).await {
                 Ok(account) => match engine.statuses(&account).await {
                     Ok(statuses) => CloudSyncState {
                         signed_in: true,
+                        service_off: false,
                         statuses,
                     },
                     Err(err) => {
                         tracing::warn!(error = %err, "could not read the cloud sync state");
                         CloudSyncState {
                             signed_in: true,
+                            service_off: false,
                             statuses: HashMap::new(),
                         }
                     }
@@ -213,6 +234,7 @@ impl Actions {
             }
         })
         .await;
+        fresh.service_off = fresh.signed_in && self.station.peek().cloud_sync.service_off;
         let mut guard = self.station.clone().write_channel(AppChannel::CloudSync);
         if guard.cloud_sync != fresh {
             guard.cloud_sync = fresh;
@@ -228,6 +250,10 @@ impl Actions {
             engine.sync_all(&state, &account).await
         })
         .await;
+        match &report {
+            Ok(_) => self.set_service_off(false),
+            Err(_) => self.note_service_off(&report),
+        }
         self.refresh_cloud_sync().await;
         match report {
             Ok(report) => self.report_full_sync(report).await,
@@ -377,6 +403,7 @@ impl Actions {
         cluster_id: ClusterId,
         outcome: LauncherResult<SyncOutcome>,
     ) {
+        self.note_service_off(&outcome);
         self.refresh_cloud_sync().await;
         let name = state
             .clusters
@@ -455,6 +482,7 @@ impl Actions {
                 }
             })
             .await;
+            actions.note_service_off(&done);
             actions.refresh_cloud_sync().await;
             match done {
                 Ok(Some(outcome)) => {
@@ -463,6 +491,7 @@ impl Actions {
                         .await
                 }
                 Ok(None) => {}
+                Err(err) if service_off(&err) => {}
                 Err(err) => actions.report_cloud_failure(&err.to_string()),
             }
         });

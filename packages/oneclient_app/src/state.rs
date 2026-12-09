@@ -138,6 +138,7 @@ pub enum OwnerCheck {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CloudSyncState {
     pub signed_in: bool,
+    pub service_off: bool,
     pub statuses: HashMap<i64, oneclient_core::sync::SyncStatus>,
 }
 

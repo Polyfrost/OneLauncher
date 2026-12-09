@@ -474,6 +474,15 @@ pub(super) async fn cluster(
     out: &Output,
 ) -> anyhow::Result<()> {
     let global = state.settings.read().global_game_settings.clone();
+    if let GameSettingsCommand::Set { key, .. }
+    | GameSettingsCommand::Reset { key }
+    | GameSettingsCommand::Unset { key } = &command
+        && *key == GameKey::Gpu
+    {
+        bail!(
+            "the GPU is the same for every cluster, change it with `oneclient_cli game-settings set gpu`"
+        );
+    }
     match command {
         GameSettingsCommand::Show => {
             let effective = state.clusters.resolve_settings(&global, cluster).await?;
@@ -501,7 +510,7 @@ pub(super) async fn cluster(
             let own = own_profile(state, cluster).await?;
             ensure_profile(state, cluster, &global).await?;
             let update = match key {
-                GameKey::Gpu | GameKey::Gamemode | GameKey::Mangohud => {
+                GameKey::Gamemode | GameKey::Mangohud => {
                     let mut own = own.unwrap_or_else(|| global.clone());
                     if own.os_extra.is_none() {
                         own.os_extra.clone_from(&global.os_extra);
@@ -552,7 +561,8 @@ fn show(profile: &GameSettingsProfile, own: Option<Option<&GameSettingsProfile>>
             let value = key.read(profile).unwrap_or_else(|| dim("unset"));
             let mut row = vec![bold(key.name()), value];
             if let Some(own) = own {
-                row.push(if own.and_then(|own| key.read(own)).is_some() {
+                let set_here = *key != GameKey::Gpu && own.and_then(|own| key.read(own)).is_some();
+                row.push(if set_here {
                     accent("cluster")
                 } else {
                     dim("global")

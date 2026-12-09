@@ -2925,6 +2925,144 @@ async fn launch_install_stops_waiting_at_the_deadline() {
     assert!(linked(&state, fresh, &sha1).await);
 }
 
+const LIB_ID: &str = "lib-mod";
+const LIB_OLD_HASH: &str = "3333333333333333333333333333333333333333";
+
+fn lib_served(url: &str, sha1: &str, size: u64) -> BundleFile {
+    let mut file = github_mod_served(url, sha1, size);
+    file.path = "mods/lib-mod.jar".to_string();
+    if let BundleFileKind::External { file: ext, id, .. } = &mut file.kind {
+        ext.name = "lib-mod.jar".to_string();
+        *id = Some(LIB_ID.to_string());
+    }
+    file
+}
+
+async fn track_old_lib(state: &LauncherState, cluster_id: i64) {
+    let db = &state.services.db;
+    artifact_dao::insert_artifact(
+        db,
+        LIB_OLD_HASH,
+        ContentType::Mod as i64,
+        "artifacts/lib-mod-old.jar",
+        "lib-mod.jar",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(db, cluster_id, LIB_OLD_HASH, "lib-mod.jar")
+        .await
+        .unwrap();
+    bundle_dao::track_bundle_artifact(db, cluster_id, LIB_OLD_HASH, BUNDLE, LIB_OLD_HASH, LIB_ID)
+        .await
+        .unwrap();
+}
+
+fn served_body(modulus: usize) -> (Vec<u8>, String, u64) {
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % modulus) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    (body, sha1, size)
+}
+
+#[tokio::test]
+async fn launch_links_a_new_mod_only_together_with_its_bundle_updates() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (mod_body, mod_sha1, mod_size) = served_body(229);
+    let (lib_body, lib_sha1, lib_size) = served_body(227);
+    let (mod_url, _) = serve_jar(mod_body, None).await;
+    let (lib_url, _) = serve_jar(lib_body, Some(std::time::Duration::from_millis(1500))).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![
+            github_mod_served(&mod_url, &mod_sha1, mod_size),
+            lib_served(&lib_url, &lib_sha1, lib_size),
+        ]),
+    )
+    .await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    track_old_lib(&state, cluster_id).await;
+    let ctx = state.services.content();
+
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+    assert!(!linked(&state, cluster_id, &mod_sha1).await);
+    assert!(!linked(&state, cluster_id, &lib_sha1).await);
+    assert!(linked(&state, cluster_id, LIB_OLD_HASH).await);
+
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+    assert!(linked(&state, cluster_id, &mod_sha1).await);
+    assert!(linked(&state, cluster_id, &lib_sha1).await);
+    assert!(!linked(&state, cluster_id, LIB_OLD_HASH).await);
+}
+
+#[tokio::test]
+async fn an_update_that_always_fails_does_not_hold_back_new_mods() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (mod_body, mod_sha1, mod_size) = served_body(223);
+    let (lib_body, _, lib_size) = served_body(199);
+    let (mod_url, _) = serve_jar(mod_body, None).await;
+    let (lib_url, _) = serve_jar(lib_body, None).await;
+    let wrong_sha1 = "4444444444444444444444444444444444444444";
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![
+            github_mod_served(&mod_url, &mod_sha1, mod_size),
+            lib_served(&lib_url, wrong_sha1, lib_size),
+        ]),
+    )
+    .await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    track_old_lib(&state, cluster_id).await;
+    let ctx = state.services.content();
+
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+    assert!(linked(&state, cluster_id, &mod_sha1).await);
+    assert!(linked(&state, cluster_id, LIB_OLD_HASH).await);
+}
+
+#[tokio::test]
+async fn adding_a_bundle_updates_its_installed_files_with_the_new_ones() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (mod_body, mod_sha1, mod_size) = served_body(197);
+    let (lib_body, lib_sha1, lib_size) = served_body(191);
+    let (mod_url, _) = serve_jar(mod_body, None).await;
+    let (lib_url, _) = serve_jar(lib_body, None).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![
+            github_mod_served(&mod_url, &mod_sha1, mod_size),
+            lib_served(&lib_url, &lib_sha1, lib_size),
+        ]),
+    )
+    .await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    track_old_lib(&state, cluster_id).await;
+    let ctx = state.services.content();
+
+    oneclient_core::install_bundle(cluster_id, BUNDLE, true, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+    assert!(linked(&state, cluster_id, &mod_sha1).await);
+    assert!(linked(&state, cluster_id, &lib_sha1).await);
+    assert!(!linked(&state, cluster_id, LIB_OLD_HASH).await);
+    let tracked = bundle_dao::get_bundle_tracked(&state.services.db, cluster_id, &lib_sha1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tracked.bundle_version_id.as_deref(),
+        Some(lib_sha1.as_str())
+    );
+}
+
 #[tokio::test]
 async fn first_launch_install_waits_past_the_deadline() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();

@@ -5,7 +5,7 @@ use oneclient_content::modpacks::{BlockedFile, ModpackSummary, UnlistedMod};
 use oneclient_content::packages::ProviderId;
 use oneclient_core::BrowserPackageUpdate;
 use oneclient_core::UnpublishedFile;
-use oneclient_core::clusters::{FlaggedModpack, FlaggedPackMod, ModpackSource};
+use oneclient_core::clusters::{FlaggedModpack, FlaggedPackMod, ModpackSource, PackChoices};
 use oneclient_db::models::{ClusterId, OptionalModStatus};
 use oneclient_events::{
     Answer, Choice, Event, GroupedProgressEvent, Level, Notification, ProgressEvent, PromptRequest,
@@ -158,7 +158,7 @@ pub enum BlockedTarget {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PackRetry {
-    Install(ModpackSource),
+    Install(ModpackSource, PackChoices),
     Import {
         cluster_id: ClusterId,
         source: ModpackSource,

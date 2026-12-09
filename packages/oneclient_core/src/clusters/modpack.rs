@@ -59,7 +59,7 @@ pub struct PreparedModpack {
     pub choices: PackChoices,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackChoices {
     pub skipped: HashSet<String>,
     pub alternatives: Vec<ResolvedAlternative>,

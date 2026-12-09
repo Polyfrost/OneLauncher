@@ -440,7 +440,7 @@ impl Actions {
         };
 
         let reviewed = take_reviewed_pack(&source);
-        let retry = PackRetry::Install(source.clone());
+        let retry = PackRetry::Install(source.clone(), choices.clone());
         let actions = self.clone();
         spawn_global(async move {
             let Ok(state) = launcher::state() else {
@@ -1043,7 +1043,10 @@ impl Actions {
 
     fn retry_pack(&self, retry: PackRetry) {
         match retry {
-            PackRetry::Install(source) => self.install_modpack(source),
+            PackRetry::Install(source, choices) => {
+                REVIEWED.lock().unwrap_or_else(PoisonError::into_inner).take();
+                self.install_modpack_with(source, choices);
+            }
             PackRetry::Import { cluster_id, source } => self.import_modpack(cluster_id, source),
             PackRetry::Update {
                 cluster_id,
@@ -1225,7 +1228,16 @@ fn scans() -> MutexGuard<'static, ScanQueue> {
 impl ScanQueue {
     fn start(&mut self, target: &BlockedTarget, request: ScanRequest) -> bool {
         if let Some((_, pending)) = self.0.iter_mut().find(|(running, _)| running == target) {
-            *pending = Some(request);
+            let (mut locations, files) = request;
+            if let Some((earlier, _)) = pending.take() {
+                let new = std::mem::replace(&mut locations, earlier);
+                for location in new {
+                    if !locations.contains(&location) {
+                        locations.push(location);
+                    }
+                }
+            }
+            *pending = Some((locations, files));
             return false;
         }
         self.0.push((target.clone(), None));
@@ -1395,7 +1407,10 @@ mod tests {
 
     #[test]
     fn a_blocked_pack_install_opens_the_manual_download_popup() {
-        assert_opens_popup_for(PackRetry::Install(provider_source()));
+        assert_opens_popup_for(PackRetry::Install(
+            provider_source(),
+            PackChoices::default(),
+        ));
     }
 
     #[test]
@@ -1417,7 +1432,10 @@ mod tests {
     #[test]
     fn scans_for_one_popup_run_one_at_a_time() {
         let mut queue = ScanQueue::default();
-        let pack = BlockedTarget::Pack(PackRetry::Install(provider_source()));
+        let pack = BlockedTarget::Pack(PackRetry::Install(
+            provider_source(),
+            PackChoices::default(),
+        ));
         let cluster = BlockedTarget::Cluster {
             cluster_id: 4,
             bundle_name: MODPACK_BUNDLE_NAME.into(),
@@ -1429,7 +1447,14 @@ mod tests {
         assert!(!queue.start(&pack, request("b")));
         assert!(!queue.start(&pack, request("c")));
 
-        assert_eq!(queue.next(&pack), Some(request("c")));
+        assert!(!queue.start(&pack, request("c")));
+        assert_eq!(
+            queue.next(&pack),
+            Some((
+                vec![PathBuf::from("b"), PathBuf::from("c")],
+                vec![pack_file()]
+            ))
+        );
         assert_eq!(queue.next(&pack), None);
         assert!(queue.start(&pack, request("d")));
         assert_eq!(queue.next(&cluster), None);

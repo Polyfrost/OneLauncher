@@ -661,6 +661,8 @@ async fn import_external(
                 report.cluster_id,
                 None,
                 true,
+                oneclient_core::install::IncompatibleMode::Refuse,
+                &oneclient_core::install::InstallText::ENGLISH,
             )
             .await
             {

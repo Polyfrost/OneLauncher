@@ -1266,11 +1266,16 @@ async fn install(
         cluster.id,
         world,
         force,
+        oneclient_core::install::IncompatibleMode::Refuse,
+        &oneclient_core::install::InstallText::ENGLISH,
     )
     .await
     {
         Ok(install) => install,
-        Err(flagged) => bail!(
+        Err(oneclient_core::install::InstallBlocked::Incompatible { name }) => {
+            bail!("{name} does not fit {}", cluster.name)
+        }
+        Err(oneclient_core::install::InstallBlocked::Flagged(flagged)) => bail!(
             "{} is known to cause problems on {}{}, add --force to install it anyway",
             flagged.name,
             flagged.mc_version,

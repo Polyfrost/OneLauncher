@@ -540,7 +540,13 @@ async fn optional(
         out.line(format!("Stopped offering {} mods", to_skip.len()));
     }
     if !to_enable.is_empty() {
-        let outcome = oneclient_core::install::enable_optional_mods(state, &to_enable).await;
+        let outcome = oneclient_core::install::enable_optional_mods(
+            state,
+            &to_enable,
+            "Adding optional mods",
+            "Enabling mods",
+        )
+        .await;
         out.line(format!("{} Added {} mods", good("✓"), outcome.installed));
         if outcome.failed > 0 {
             out.error(warn(format!("{} could not be installed", outcome.failed)));

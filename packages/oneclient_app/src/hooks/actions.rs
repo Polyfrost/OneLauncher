@@ -952,19 +952,7 @@ impl Actions {
 
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
-            let content = state.services.content();
-
-            for (cluster_id, package_ids) in group_by_cluster(&mods) {
-                if let Err(err) =
-                    oneclient_core::skip_optional_mods(cluster_id, &package_ids, &content).await
-                {
-                    tracing::warn!(
-                        cluster_id,
-                        error = %err,
-                        "failed to record skipped optional mods, they will come back as new"
-                    );
-                }
-            }
+            oneclient_core::install::skip_optional_mods(&state, &mods).await;
         });
     }
 
@@ -989,91 +977,14 @@ impl Actions {
             };
             let events = state.services.events.clone();
             let (installed, failed) = off_ui(async move {
-                let content = state.services.content();
-                let session = oneclient_events::GroupedProgressSession::start(
-                    &state.services.events,
+                let outcome = oneclient_core::install::enable_optional_mods(
+                    &state,
+                    &mods,
                     t("oneclient.actions.optional_mods.adding"),
-                );
-                let opt_in = session.child(
                     t("oneclient.actions.optional_mods.enabling"),
-                    mods.len() as u64,
-                    oneclient_events::TaskCategory::Packages,
-                );
-                opt_in.set_phase(oneclient_events::TaskPhase::Installing);
-
-                let mut clusters: Vec<ClusterId> = Vec::new();
-                let mut enabled: Vec<(ClusterId, OptionalModRef)> = Vec::new();
-                let mut failed = 0usize;
-                for (cluster_id, (bundle_name, package_id)) in &mods {
-                    match oneclient_core::set_bundle_package_enabled(
-                        *cluster_id,
-                        bundle_name,
-                        package_id,
-                        true,
-                        false,
-                        &content,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            if !clusters.contains(cluster_id) {
-                                clusters.push(*cluster_id);
-                            }
-                            enabled.push((*cluster_id, (bundle_name.clone(), package_id.clone())));
-                        }
-                        Err(err) => {
-                            failed += 1;
-                            tracing::warn!(
-                                cluster_id,
-                                %bundle_name,
-                                %package_id,
-                                error = %err,
-                                "failed to opt in to an optional mod"
-                            );
-                        }
-                    }
-                }
-
-                opt_in.finish();
-
-                let mut installed = 0usize;
-                let mut applied: Vec<ClusterId> = Vec::new();
-                for cluster_id in &clusters {
-                    match oneclient_core::apply_bundle_updates_with(
-                        *cluster_id,
-                        state.bundles.as_ref(),
-                        &content,
-                        Some(&session),
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(result) => {
-                            installed += result.additions_applied.len();
-                            failed +=
-                                result.additions_failed.len() + result.downloads_failed.len();
-                            applied.push(*cluster_id);
-                        }
-                        Err(err) => {
-                            tracing::warn!(cluster_id, error = %err, "failed to install optional mods");
-                        }
-                    }
-                }
-
-                // An offer only counts as answered once its mod really was enabled
-                // and installed otherwise the click is lost and never comes back
-                enabled.retain(|(cluster_id, _)| applied.contains(cluster_id));
-                for (cluster_id, package_ids) in group_by_cluster(&enabled) {
-                    if let Err(err) =
-                        oneclient_core::resolve_optional_mods(cluster_id, &package_ids, &content)
-                            .await
-                    {
-                        tracing::warn!(cluster_id, error = %err, "failed to clear answered offers");
-                    }
-                }
-
-                session.finish();
-                (installed, failed)
+                )
+                .await;
+                (outcome.installed, outcome.failed)
             })
             .await;
 
@@ -1773,7 +1684,7 @@ impl Actions {
                 let version_id = version_id.clone();
                 let world = world.clone();
                 async move {
-                    crate::install::install_package(
+                    oneclient_core::install::install_package(
                         &state,
                         provider,
                         &project_id,
@@ -1782,6 +1693,7 @@ impl Actions {
                         world,
                         allow_flagged,
                         incompatible,
+                        &crate::install::TEXT,
                     )
                     .await
                 }
@@ -2502,40 +2414,12 @@ impl Actions {
         let updates = updates.to_vec();
         let total = updates.len();
         let (applied, session_id) = off_ui(async move {
-            let content = state.services.content();
-            let session = oneclient_events::GroupedProgressSession::start(
-                &state.services.events,
+            oneclient_core::install::apply_package_updates(
+                &state,
+                &updates,
                 t("oneclient.actions.package_updates.updating"),
-            );
-            session.expect(
-                oneclient_events::TaskCategory::Packages,
-                updates.len() as u64,
-                updates.len() as u64,
-            );
-
-            let mut applied = 0usize;
-            for update in &updates {
-                let child = session.child(
-                    update.display_name.clone(),
-                    1,
-                    oneclient_events::TaskCategory::Packages,
-                );
-                match oneclient_core::apply_browser_package_update(update, Some(&child), &content)
-                    .await
-                {
-                    Ok(_) => applied += 1,
-                    // Not a reason to hold the game back the cache row survives
-                    // so the next launch offers it again
-                    Err(err) => tracing::warn!(
-                        package = %update.display_name,
-                        error = %err,
-                        "automatic package update failed"
-                    ),
-                }
-                child.finish();
-            }
-
-            (applied, session.detach())
+            )
+            .await
         })
         .await;
         let spec = (applied > 0).then(|| NotificationSpec {
@@ -2821,19 +2705,6 @@ impl Actions {
             super::invalidate_cluster_queries().await;
         });
     }
-}
-
-fn group_by_cluster(mods: &[(ClusterId, OptionalModRef)]) -> Vec<(ClusterId, Vec<String>)> {
-    let mut grouped: Vec<(ClusterId, Vec<String>)> = Vec::new();
-
-    for (cluster_id, (_bundle_name, package_id)) in mods {
-        match grouped.iter_mut().find(|(id, _)| id == cluster_id) {
-            Some((_, package_ids)) => package_ids.push(package_id.clone()),
-            None => grouped.push((*cluster_id, vec![package_id.clone()])),
-        }
-    }
-
-    grouped
 }
 
 fn update_budget(manual: bool, launch_budget: Duration) -> Duration {

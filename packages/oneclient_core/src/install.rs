@@ -4,6 +4,27 @@ use oneclient_content::packages::PackageStore;
 
 use crate::LauncherState;
 
+/// What an install says to the user, so each frontend can word it in its own language
+pub struct InstallText {
+    pub installing: fn(&str) -> String,
+    pub required_by: fn(&str, &str) -> String,
+    pub datapack_target: fn(&str, &str) -> String,
+    pub datapack_no_file: fn() -> String,
+    pub datapack_not_zip: fn() -> String,
+}
+
+impl InstallText {
+    pub const ENGLISH: Self = Self {
+        installing: |name| format!("Installing {name}"),
+        required_by: |dependency, project| format!("{dependency} (required by {project})"),
+        datapack_target: |name, world| format!("{name} to {world}"),
+        datapack_no_file: || "This version has no file to download".to_string(),
+        datapack_not_zip: || {
+            "This version is a mod, not a data pack. Pick a .zip version instead".to_string()
+        },
+    };
+}
+
 pub struct PackageInstall {
     pub session_id: Option<uuid::Uuid>,
     pub result: anyhow::Result<String>,
@@ -93,6 +114,19 @@ async fn flagged_install(
     }
 }
 
+pub enum InstallBlocked {
+    Flagged(FlaggedInstall),
+    Incompatible { name: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IncompatibleMode {
+    Refuse,
+    Ask,
+    Allow,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn install_package(
     state: &Arc<LauncherState>,
     provider: oneclient_content::packages::ProviderId,
@@ -101,7 +135,9 @@ pub async fn install_package(
     cluster_id: i64,
     world: Option<String>,
     allow_flagged: bool,
-) -> Result<PackageInstall, FlaggedInstall> {
+    incompatible: IncompatibleMode,
+    text: &InstallText,
+) -> Result<PackageInstall, InstallBlocked> {
     let lookup = async {
         let provider_impl = state.services.packages.get(provider)?;
         let project = provider_impl
@@ -124,7 +160,9 @@ pub async fn install_package(
             content_type: oneclient_content::packages::ContentType::DataPack,
             ..project
         };
-        return Ok(install_datapack(state, provider, &project, &version, cluster_id, world).await);
+        return Ok(
+            install_datapack(state, provider, &project, &version, cluster_id, world, text).await,
+        );
     }
 
     let content = state.services.content();
@@ -138,7 +176,17 @@ pub async fn install_package(
 
     if screened && let Some(entry) = bad_mods.check(&project, &version) {
         tracing::warn!(project = %project.name, version = %version.version_number, "refusing to install flagged mod");
-        return Err(flagged_install(project.name, entry, cluster_id, &content).await);
+        return Err(InstallBlocked::Flagged(
+            flagged_install(project.name, entry, cluster_id, &content).await,
+        ));
+    }
+
+    if incompatible == IncompatibleMode::Ask {
+        match PackageStore::check_compatible(&project, &version, cluster_id, &content).await {
+            Ok(true) => {}
+            Ok(false) => return Err(InstallBlocked::Incompatible { name: project.name }),
+            Err(err) => return Ok(PackageInstall::failed(err.into())),
+        }
     }
 
     // Resolved before the session starts so its children can be announced up front
@@ -167,13 +215,15 @@ pub async fn install_package(
         })
     {
         tracing::warn!(dependency = %dependency.project.name, project = %project.name, "refusing to install flagged dependency");
-        let name = format!("{} (required by {})", dependency.project.name, project.name);
-        return Err(flagged_install(name, entry, cluster_id, &content).await);
+        let name = (text.required_by)(&dependency.project.name, &project.name);
+        return Err(InstallBlocked::Flagged(
+            flagged_install(name, entry, cluster_id, &content).await,
+        ));
     }
 
     let session = oneclient_events::GroupedProgressSession::start(
         &state.services.events,
-        format!("Installing {}", project.name),
+        (text.installing)(&project.name),
     );
 
     let size = version.primary_file().map(|f| f.size).unwrap_or(0);
@@ -239,16 +289,28 @@ pub async fn install_package(
         oneclient_events::TaskCategory::Packages,
     );
 
-    let result = PackageStore::install_to_cluster(
-        provider,
-        &project,
-        &version,
-        cluster_id,
-        false,
-        false,
-        Some(&child),
-        &state.services.content(),
-    )
+    // An explicit install switches a link the user had turned off back on
+    let result = async {
+        let (artifact, _) = PackageStore::install_to_cluster(
+            provider,
+            &project,
+            &version,
+            cluster_id,
+            incompatible == IncompatibleMode::Allow,
+            false,
+            Some(&child),
+            &content,
+        )
+        .await?;
+        let live = oneclient_content::bundles::set_artifact_enabled_to(
+            cluster_id,
+            &artifact.hash,
+            true,
+            &content,
+        )
+        .await?;
+        Ok::<_, oneclient_content::ContentError>((artifact, live))
+    }
     .await;
 
     child.finish();
@@ -278,19 +340,18 @@ async fn install_datapack(
     version: &oneclient_content::packages::types::VersionDetail,
     cluster_id: i64,
     world: String,
+    text: &InstallText,
 ) -> PackageInstall {
     let Some(file) = version.primary_file() else {
-        return PackageInstall::failed(anyhow::anyhow!("This version has no file to download"));
+        return PackageInstall::failed(anyhow::anyhow!((text.datapack_no_file)()));
     };
     if !file.file_name.to_lowercase().ends_with(".zip") {
-        return PackageInstall::failed(anyhow::anyhow!(
-            "This version is a mod, not a data pack. Pick a .zip version instead"
-        ));
+        return PackageInstall::failed(anyhow::anyhow!((text.datapack_not_zip)()));
     }
 
     let session = oneclient_events::GroupedProgressSession::start(
         &state.services.events,
-        format!("Installing {}", project.name),
+        (text.installing)(&project.name),
     );
     session.expect(oneclient_events::TaskCategory::Packages, 1, file.size);
     let child = session.child(
@@ -320,7 +381,7 @@ async fn install_datapack(
 
     PackageInstall {
         session_id: Some(session.detach()),
-        result: result.map(|()| format!("{} to {world}", project.name)),
+        result: result.map(|()| (text.datapack_target)(&project.name, &world)),
         dependencies: Vec::new(),
         missing_dependencies: Vec::new(),
         live_deferred: false,
@@ -373,14 +434,13 @@ pub struct OptionalModsOutcome {
 pub async fn enable_optional_mods(
     state: &Arc<LauncherState>,
     mods: &[OptionalMod],
+    title: &str,
+    step: &str,
 ) -> OptionalModsOutcome {
     let content = state.services.content();
-    let session = oneclient_events::GroupedProgressSession::start(
-        &state.services.events,
-        "Adding optional mods",
-    );
+    let session = oneclient_events::GroupedProgressSession::start(&state.services.events, title);
     let opt_in = session.child(
-        "Enabling mods",
+        step,
         mods.len() as u64,
         oneclient_events::TaskCategory::Packages,
     );

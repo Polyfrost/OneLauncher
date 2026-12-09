@@ -701,6 +701,8 @@ async fn add(
             cluster.id,
             None,
             false,
+            oneclient_core::install::IncompatibleMode::Refuse,
+            &oneclient_core::install::InstallText::ENGLISH,
         )
         .await
         {
@@ -713,7 +715,12 @@ async fn add(
                     Err(err) => out.error(format!("Could not add {}: {err:#}", alternative.name)),
                 }
             }
-            Err(flagged) => out.error(format!("{} is flagged too, left out", flagged.name)),
+            Err(oneclient_core::install::InstallBlocked::Flagged(flagged)) => {
+                out.error(format!("{} is flagged too, left out", flagged.name));
+            }
+            Err(oneclient_core::install::InstallBlocked::Incompatible { name }) => {
+                out.error(format!("{name} does not fit this cluster, left out"));
+            }
         }
     }
     clusters_changed(state);

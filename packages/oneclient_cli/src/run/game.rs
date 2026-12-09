@@ -486,7 +486,13 @@ async fn optional_mods(state: &Arc<LauncherState>, cluster: &Cluster) {
     if let Ok(Some(chosen)) = state.services.events.ask(prompt).await {
         match chosen.value {
             OptionalAnswer::Enable => {
-                oneclient_core::install::enable_optional_mods(state, &mods).await;
+                oneclient_core::install::enable_optional_mods(
+                    state,
+                    &mods,
+                    "Adding optional mods",
+                    "Enabling mods",
+                )
+                .await;
             }
             OptionalAnswer::Skip => oneclient_core::install::skip_optional_mods(state, &mods).await,
         }

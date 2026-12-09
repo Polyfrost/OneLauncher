@@ -27,7 +27,7 @@ pub(super) struct InstallRequest {
     pub version: Option<(String, String)>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct BrowseInstallPicker {
     pub provider: ProviderId,
     pub content_type: ContentType,

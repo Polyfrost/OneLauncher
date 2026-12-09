@@ -686,7 +686,7 @@ impl Component for InstallButton {
         let mut world_prompt = use_state(|| None::<(String, crate::install::IncompatibleMode)>);
         let mut modpack_prompt = use_state(|| false);
         let mut choices = use_state(Vec::new);
-        let mut target_prompt = use_state(|| false);
+        let mut install_target = use_consume::<State<Option<BrowseInstallPicker>>>();
 
         // Nothing to start twice while an install is running or before versions arrive
         let (installing, waiting) =
@@ -746,9 +746,20 @@ impl Component for InstallButton {
                     )
                     .on_press({
                         let project_id = project_id.clone();
+                        let picker = BrowseInstallPicker {
+                            provider,
+                            content_type: self.content_type,
+                            package_type: self.package_type.clone(),
+                            install: InstallRequest {
+                                project_id: project_id.clone(),
+                                project_name: self.project_name.clone(),
+                                version: None,
+                            },
+                            on_close: (move |()| install_target.set(None)).into(),
+                        };
                         move |_| {
                             if choose_target {
-                                target_prompt.set(true);
+                                install_target.set(Some(picker.clone()));
                                 return;
                             }
                             let Some(version_id) = latest.clone() else {
@@ -820,17 +831,6 @@ impl Component for InstallButton {
                             .color(colors::fg_primary()),
                     ),
             )
-            .maybe_child(target_prompt.read().then(|| BrowseInstallPicker {
-                provider,
-                content_type: self.content_type,
-                package_type: self.package_type.clone(),
-                install: InstallRequest {
-                    project_id: project_id.clone(),
-                    project_name: self.project_name.clone(),
-                    version: None,
-                },
-                on_close: (move |()| target_prompt.set(false)).into(),
-            }))
             .maybe_child(world_prompt.read().is_some().then_some(WorldInstallPrompt {
                 cluster_id,
                 provider,

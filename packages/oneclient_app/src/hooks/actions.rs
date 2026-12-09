@@ -54,7 +54,7 @@ use crate::notifications::{
 };
 use crate::state::{
     AppChannel, AppState, AsyncStatus, FlaggedInstallPrompt, IncompatibleInstallPrompt,
-    MissingModInstall, RelocationState,
+    MissingModInstall, PackageInstallKey, RelocationState,
 };
 use crate::{invalidate_java_queries, launcher};
 
@@ -1772,14 +1772,24 @@ impl Actions {
         if self.refuse_during_update_check(cluster_id) {
             return;
         }
-        let actions = self.clone();
-
-        self.station
+        let request = PackageInstallKey {
+            cluster_id,
+            provider,
+            project_id: project_id.clone(),
+            version_id: version_id.clone(),
+            world: world.clone(),
+        };
+        if !self
+            .station
             .clone()
             .write_channel(AppChannel::Installs)
             .installs
-            .begin(cluster_id, provider, project_id.clone());
+            .begin_package_request(&request)
+        {
+            return;
+        }
 
+        let actions = self.clone();
         spawn_global(async move {
             let finish = |actions: &Actions| {
                 actions
@@ -1787,7 +1797,7 @@ impl Actions {
                     .clone()
                     .write_channel(AppChannel::Installs)
                     .installs
-                    .finish(cluster_id, provider, &project_id);
+                    .finish_package_request(&request);
             };
 
             let Ok(state) = launcher::state() else {
@@ -1830,7 +1840,7 @@ impl Actions {
                         allow_flagged,
                         world: world.clone(),
                     });
-                    app.installs.finish(cluster_id, provider, &project_id);
+                    app.installs.finish_package_request(&request);
                     return;
                 }
                 Err(crate::install::InstallBlocked::Flagged(flagged)) => {
@@ -1847,7 +1857,7 @@ impl Actions {
                         alternatives: flagged.alternatives,
                         incompatible,
                     });
-                    app.installs.finish(cluster_id, provider, &project_id);
+                    app.installs.finish_package_request(&request);
                     return;
                 }
             };

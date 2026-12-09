@@ -34,6 +34,7 @@ use crate::ui::{Edge, edge_line, grid_columns_for_width};
 use crate::view::app::cluster::supports_datapacks;
 use crate::view::app::clusters::ClusterPickerButton;
 
+use super::install_target::BrowseInstallPicker;
 use super::{
     EnableButton, EnableVariant, InstallSource, Installed, ListStatus, ModpackVersionPrompt,
     Thumbnail, WorldInstallPrompt, control_radius, install_pick, installed_map, load_failed,
@@ -314,6 +315,8 @@ impl KeyExt for BrowserBody {
 
 impl Component for BrowserBody {
     fn render(&self) -> impl IntoElement {
+        let install_target = use_state(|| None::<BrowseInstallPicker>);
+        use_provide_context(|| install_target);
         let cluster_id = self.cluster_id;
         let package_type = self.package_type.clone();
         let content_type = content_type_for_slug(&package_type);
@@ -747,6 +750,7 @@ impl Component for BrowserBody {
                             })),
                     ),
             )
+            .maybe_child(install_target.read().clone())
             .into_element()
     }
 

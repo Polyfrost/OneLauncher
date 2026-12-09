@@ -52,7 +52,6 @@ pub fn stage(stage: &'static str) {
     CURRENT.store(Box::into_raw(prepared), Ordering::Release);
 }
 
-// /tmp is shared between users on Linux; Windows and macOS temp dirs are per-user.
 fn report_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
     if let Some(dirs) = BaseDirs::new() {

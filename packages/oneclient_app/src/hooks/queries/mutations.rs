@@ -342,6 +342,9 @@ pub enum ClusterAction {
     DeleteInstance {
         cluster_id: ClusterId,
     },
+    DuplicateInstance {
+        cluster_id: ClusterId,
+    },
     ResetInstance {
         cluster_id: ClusterId,
     },
@@ -399,6 +402,7 @@ impl MutationCapability for ClusterMutation {
             | ClusterAction::SetDirTarget { cluster_id, .. }
             | ClusterAction::VerifyFiles { cluster_id }
             | ClusterAction::DeleteInstance { cluster_id }
+            | ClusterAction::DuplicateInstance { cluster_id }
             | ClusterAction::ResetInstance { cluster_id }
                 if crate::hooks::update_check_running(*cluster_id) =>
             {
@@ -818,7 +822,11 @@ impl MutationCapability for ClusterMutation {
                     })
             }
             ClusterAction::DeleteInstance { cluster_id } => {
-                if crate::hooks::modpack_job_running(*cluster_id) {
+                if oneclient_core::clusters::is_resetting(*cluster_id) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.reset_before_delete").to_string(),
+                    })
+                } else if crate::hooks::modpack_job_running(*cluster_id) {
                     Err(oneclient_content::ContentError::InvalidData {
                         reason: t("oneclient.mutations.blocked.modpack_before_delete").to_string(),
                     })
@@ -850,6 +858,96 @@ impl MutationCapability for ClusterMutation {
                             .signal(oneclient_events::Signal::ClustersChanged);
                     }
                     outcome
+                }
+            }
+            ClusterAction::DuplicateInstance { cluster_id } => {
+                let claim = oneclient_core::clusters::ResetClaim::take(*cluster_id);
+                if claim.is_none() {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.reset_before_duplicate").to_string(),
+                    })
+                } else if crate::hooks::modpack_job_running(*cluster_id) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.modpack_before_duplicate")
+                            .to_string(),
+                    })
+                } else if state.games.is_active(*cluster_id) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.game_before_duplicate").to_string(),
+                    })
+                } else if oneclient_core::clusters::reset_unfinished(&state, *cluster_id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.reset_unfinished_before_duplicate")
+                            .to_string(),
+                    })
+                } else if state.games.is_syncing(*cluster_id) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.sync_before_duplicate").to_string(),
+                    })
+                } else if !matches!(
+                    oneclient_db::dao::cluster_bisect::is_active(&state.services.db, *cluster_id)
+                        .await,
+                    Ok(false)
+                ) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.bisect_before_duplicate")
+                            .to_string(),
+                    })
+                } else {
+                    let progress_id = uuid::Uuid::new_v4();
+                    let progress = services.events.clone();
+                    let (copier, id) = (state.clone(), *cluster_id);
+                    let outcome = crate::launcher::off_ui(async move {
+                        let _claim = claim;
+                        let clusters = copier.clusters.list().await?;
+                        let source = clusters
+                            .iter()
+                            .find(|c| c.id == id)
+                            .ok_or(oneclient_core::clusters::ClusterError::NotFound(id))?;
+                        let taken: Vec<&str> = clusters.iter().map(|c| c.name.as_str()).collect();
+                        let limit = source
+                            .linked_modpack_hash
+                            .is_none()
+                            .then_some(oneclient_cluster::naming::MAX_NAME_CHARS);
+                        let name = unique_copy_name(&source.name, &taken, limit);
+                        let label = tf("oneclient.mutations.duplicating", &[&source.name]);
+                        let cluster = copier
+                            .clusters
+                            .duplicate(id, &name, |done, total| {
+                                progress.progress(progress_id, label.clone(), done, total)
+                            })
+                            .await?;
+                        if let Ok(dir) = cluster.dir() {
+                            oneclient_content::packages::store::manifest::reassign(
+                                &dir, cluster.id,
+                            )
+                            .await;
+                        }
+                        Ok::<_, oneclient_core::clusters::ClusterError>(cluster)
+                    })
+                    .await;
+                    match outcome {
+                        Ok(cluster) => {
+                            created = Some(cluster.id);
+                            services.events.finish_progress(
+                                progress_id,
+                                t("oneclient.mutations.duplicated.title"),
+                                tf("oneclient.mutations.duplicated.body", &[&cluster.name]),
+                            );
+                            services
+                                .events
+                                .signal(oneclient_events::Signal::ClustersChanged);
+                        }
+                        Err(err) => services.events.fail_progress(
+                            progress_id,
+                            t("oneclient.mutations.action_failed"),
+                            err.to_string(),
+                        ),
+                    }
+                    Ok(())
                 }
             }
             ClusterAction::ResetInstance { cluster_id } => {
@@ -967,6 +1065,60 @@ where
         .await
         .map_err(|e| invalid(&e))?;
     op(cluster).await.map_err(|e| invalid(&e))
+}
+
+fn unique_copy_name(base: &str, taken: &[&str], limit: Option<usize>) -> String {
+    let named = |n: usize, base: &str| {
+        if n == 1 {
+            tf("oneclient.cluster.settings.instance.copy_name", &[&base])
+        } else {
+            tf(
+                "oneclient.cluster.settings.instance.copy_name_numbered",
+                &[&base, &n],
+            )
+        }
+    };
+    (1..)
+        .map(|n| {
+            let over = limit.map_or(0, |max| named(n, base).chars().count().saturating_sub(max));
+            let kept: String = base
+                .chars()
+                .take(base.chars().count().saturating_sub(over))
+                .collect();
+            named(n, kept.trim_end())
+        })
+        .find(|name| !taken.iter().any(|t| t.eq_ignore_ascii_case(name)))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_copy_name;
+
+    #[test]
+    fn each_copy_of_an_instance_gets_its_own_name() {
+        assert_eq!(unique_copy_name("Foo", &["Foo"], Some(20)), "Foo (Copy)");
+        assert_eq!(
+            unique_copy_name("Foo", &["Foo", "Foo (Copy)"], Some(20)),
+            "Foo (Copy 2)"
+        );
+        assert_eq!(
+            unique_copy_name("Foo", &["Foo", "foo (copy)", "Foo (Copy 2)"], Some(20)),
+            "Foo (Copy 3)"
+        );
+        assert_eq!(
+            unique_copy_name("Hypixel Skyblock 1.8", &[], Some(20)),
+            "Hypixel Skybl (Copy)"
+        );
+        assert_eq!(
+            unique_copy_name("Hypixel Skyblock 1.8", &["Hypixel Skybl (Copy)"], Some(20)),
+            "Hypixel Sky (Copy 2)"
+        );
+        assert_eq!(
+            unique_copy_name("Hypixel Skyblock 1.8", &[], None),
+            "Hypixel Skyblock 1.8 (Copy)"
+        );
+    }
 }
 
 fn notify_reset(

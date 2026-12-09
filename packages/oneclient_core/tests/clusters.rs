@@ -93,6 +93,109 @@ async fn cluster_lifecycle_with_settings_profile() {
 }
 
 #[tokio::test]
+async fn deleting_a_cluster_drops_its_own_profile_unless_another_cluster_uses_it() {
+    use oneclient_db::dao::setting_profile as profile_dao;
+
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let create = |name: &'static str| {
+        let (state, global) = (state.clone(), global.clone());
+        async move {
+            state
+                .clusters
+                .create(
+                    &global,
+                    CreateClusterOptions::new(name, "1.21.1", GameLoader::Fabric),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let gone = create("Gone").await;
+    state.clusters.delete(gone.id, true).await.unwrap();
+    assert!(
+        profile_dao::get_by_name(&state.services.db, &gone.folder_name)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(create("Gone").await.folder_name, gone.folder_name);
+
+    let kept = create("Kept").await;
+    let other = create("Other").await;
+    state
+        .clusters
+        .update(
+            other.id,
+            oneclient_core::ClusterUpdate::default().setting_profile(kept.folder_name.clone()),
+        )
+        .await
+        .unwrap();
+    state.clusters.delete(kept.id, true).await.unwrap();
+    assert!(
+        profile_dao::get_by_name(&state.services.db, &kept.folder_name)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn duplicating_a_cluster_gives_the_copy_its_own_folder_and_profile() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let source = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Foo", "1.21.1", GameLoader::Fabric).mem_max(5120),
+        )
+        .await
+        .unwrap();
+    let source_dir = source.dir().unwrap();
+    for (rel, body) in [("options.txt", "opts"), ("saves/W/level.dat", "world")] {
+        let path = source_dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    let copy = state
+        .clusters
+        .duplicate(source.id, "Foo (Copy)", |_, _| {})
+        .await
+        .unwrap();
+
+    assert_ne!(copy.id, source.id);
+    assert_eq!(copy.name, "Foo (Copy)");
+    assert_ne!(copy.folder_name, source.folder_name);
+    assert_eq!(
+        copy.setting_profile_name.as_deref(),
+        Some(copy.folder_name.as_str())
+    );
+    let resolved = state
+        .clusters
+        .resolve_settings(&global, &copy)
+        .await
+        .unwrap();
+    assert_eq!(resolved.mem_max, Some(5120));
+    let copy_dir = copy.dir().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(copy_dir.join("options.txt")).unwrap(),
+        "opts"
+    );
+    assert!(!copy_dir.join("saves").exists());
+
+    let after = state.clusters.get(source.id).await.unwrap();
+    assert_eq!(after.folder_name, source.folder_name);
+    assert_eq!(after.setting_profile_name, source.setting_profile_name);
+    assert_eq!(
+        std::fs::read_to_string(source_dir.join("saves/W/level.dat")).unwrap(),
+        "world"
+    );
+}
+
+#[tokio::test]
 async fn cleared_profile_fields_inherit_from_global() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
 

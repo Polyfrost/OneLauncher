@@ -376,6 +376,33 @@ pub async fn reset_content_state(
     tx.commit().await
 }
 
+pub async fn copy_content_state(pool: &SqlitePool, from: i64, to: i64) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for statement in [
+        r#"INSERT INTO cluster_artifacts (cluster_id, hash, cluster_file_name, enabled, bundle_name, bundle_version_id, package_id, installed_at, seen_status, added_at)
+        SELECT ?, hash, cluster_file_name, enabled, bundle_name, bundle_version_id, package_id, installed_at, seen_status, added_at FROM cluster_artifacts WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_bundle_overrides (cluster_id, bundle_name, package_id, override_type)
+        SELECT ?, bundle_name, package_id, override_type FROM cluster_bundle_overrides WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_optional_mods (cluster_id, bundle_name, package_id, bundle_version_id, seen_status, queued_at)
+        SELECT ?, bundle_name, package_id, bundle_version_id, seen_status, queued_at FROM cluster_optional_mods WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_bundle_type_opt_outs (cluster_id, bundle_name, content_type)
+        SELECT ?, bundle_name, content_type FROM cluster_bundle_type_opt_outs WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_bundle_choices (cluster_id, bundle_name, accepted)
+        SELECT ?, bundle_name, accepted FROM cluster_bundle_choices WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_flags (cluster_id, key, value)
+        SELECT ?, key, value FROM cluster_flags WHERE cluster_id = ?"#,
+        r#"INSERT INTO browser_package_updates (cluster_id, hash, provider, project_id, installed_version_id, installed_version_name, latest_version_id, latest_version_name, display_name, checked_at, skipped)
+        SELECT ?, hash, provider, project_id, installed_version_id, installed_version_name, latest_version_id, latest_version_name, display_name, checked_at, skipped FROM browser_package_updates WHERE cluster_id = ?"#,
+    ] {
+        sqlx::query(statement)
+            .bind(to)
+            .bind(from)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +436,49 @@ mod tests {
         )
         .await
         .expect("insert cluster")
+    }
+
+    #[tokio::test]
+    async fn copying_content_state_leaves_the_source_untouched() {
+        let pool = pool().await;
+        let source = seed(&pool, "1.21.1", "Source").await;
+        let copy = seed(&pool, "1.21.1", "Copy").await;
+        for statement in [
+            "INSERT INTO artifacts (hash, content_type, path, file_name) VALUES ('h', 1, 'p', 'f.jar')",
+            "INSERT INTO cluster_artifacts (cluster_id, hash, cluster_file_name, enabled) VALUES (?, 'h', 'f.jar', 0)",
+            "INSERT INTO cluster_bundle_choices (cluster_id, bundle_name, accepted) VALUES (?, 'b', 1)",
+            "INSERT INTO cluster_flags (cluster_id, key, value) VALUES (?, 'k', 'v')",
+        ] {
+            sqlx::query(statement)
+                .bind(source.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        copy_content_state(&pool, source.id, copy.id).await.unwrap();
+
+        for query in [
+            "SELECT COUNT(*) FROM cluster_artifacts WHERE cluster_id = ?",
+            "SELECT COUNT(*) FROM cluster_bundle_choices WHERE cluster_id = ?",
+            "SELECT COUNT(*) FROM cluster_flags WHERE cluster_id = ?",
+        ] {
+            for id in [source.id, copy.id] {
+                let count: i64 = sqlx::query_scalar(query)
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(count, 1, "{query} for {id}");
+            }
+        }
+        let enabled: i64 =
+            sqlx::query_scalar("SELECT enabled FROM cluster_artifacts WHERE cluster_id = ?")
+                .bind(copy.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(enabled, 0);
     }
 
     #[tokio::test]

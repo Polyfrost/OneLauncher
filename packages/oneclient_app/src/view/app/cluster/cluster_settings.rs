@@ -29,6 +29,7 @@ use crate::hooks::{
 use crate::i18n::{t, tf};
 use crate::layout::cluster_content;
 use crate::routes::Route;
+use crate::state::MigrationDirection;
 use crate::theme::{self, colors, rounded, text_size};
 use crate::ui::{border_all_color, centered_note};
 use crate::view::app::clusters::{
@@ -39,7 +40,6 @@ use crate::view::app::launch_syncing;
 use crate::view::app::settings::{
     section_header, settings_row, settings_row_danger, settings_row_disabled,
 };
-use crate::state::MigrationDirection;
 use oneclient_core::clusters::{DirTarget, rank_migration_sources, rank_migration_targets};
 
 use super::cluster_not_found;
@@ -555,6 +555,8 @@ impl Component for InstanceRow {
         let cluster_id = self.facts.cluster_id;
         let name = self.facts.name.clone();
         let facts = self.facts.clone();
+        let mutation = use_cluster_mutation();
+        let duplicating = mutation_is_running(&mutation);
 
         let buttons = rect()
             .horizontal()
@@ -565,6 +567,18 @@ impl Component for InstanceRow {
                     .secondary()
                     .on_press(move |_| editing.set(true))
                     .text(t("oneclient.common.edit")),
+            )
+            .child(
+                Button::new()
+                    .small()
+                    .secondary()
+                    .enabled(!duplicating)
+                    .maybe(!duplicating, |el| {
+                        el.on_press(move |_| {
+                            mutation.mutate(ClusterAction::DuplicateInstance { cluster_id })
+                        })
+                    })
+                    .text(t("oneclient.common.duplicate")),
             )
             .child(
                 Button::new()

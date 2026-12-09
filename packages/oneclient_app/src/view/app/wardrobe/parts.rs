@@ -1032,7 +1032,10 @@ impl Component for LookThumb {
             _ => None,
         };
         let plus_keys = match &self.cape {
-            Some(CapeSource::Plus(keys)) => Some(keys.clone()),
+            Some(CapeSource::Plus(keys)) => Some(CosmeticBundleKeys {
+                cape: true,
+                ..keys.clone()
+            }),
             _ => None,
         };
         let mojang_query = use_cached_image(mojang_url.clone(), 0);

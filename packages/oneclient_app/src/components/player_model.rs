@@ -1094,6 +1094,7 @@ mod tests {
                 file("animations/wave.animation.json", clip),
             ],
             None,
+            false,
         )
         .unwrap();
         assert!(emote.engine.is_some());
@@ -1128,6 +1129,7 @@ mod tests {
                 file("textures/particle/spark.png", png.into_inner()),
             ],
             None,
+            false,
         )
         .unwrap();
 
@@ -1161,7 +1163,7 @@ mod tests {
                 file("ufo.geo.json", geometry),
                 file("pet.json", r#"{"archetype":"flying"}"#),
             ];
-            CosmeticBundle::read(files, None).unwrap()
+            CosmeticBundle::read(files, None, false).unwrap()
         };
         let load = |solo| {
             let mut player = Player::default();

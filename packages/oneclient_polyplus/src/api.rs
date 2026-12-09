@@ -490,11 +490,8 @@ pub async fn cape_texture(url: &str, cape: bool) -> Result<(Bytes, Option<Bytes>
     }
 
     let entries = polyio::read_zip_bytes_entries(bytes.to_vec(), |name| {
-        let file = name.rsplit('/').next().unwrap_or(name);
-        !name.contains("__MACOSX")
-            && !file.starts_with("._")
-            && file.to_ascii_lowercase().ends_with(".png")
-            && !file.to_ascii_lowercase().ends_with(".idx.png")
+        let file = file_name(name).to_ascii_lowercase();
+        !is_resource_fork(name) && file.ends_with(".png") && !file.ends_with(".idx.png")
     })
     .await
     .map_err(|err| PlusError::Asset(err.to_string()))?;
@@ -527,21 +524,26 @@ pub async fn cape_texture(url: &str, cape: bool) -> Result<(Bytes, Option<Bytes>
     Ok((base, glow))
 }
 
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+pub fn is_resource_fork(path: &str) -> bool {
+    path.contains("__MACOSX") || file_name(path).starts_with("._")
+}
+
 pub fn cape_base<'a>(names: &[&'a str]) -> Option<&'a str> {
     names
         .iter()
         .copied()
-        .filter(|name| {
-            let file = name.rsplit('/').next().unwrap_or(name);
-            file.eq_ignore_ascii_case("cape.png")
-        })
+        .filter(|name| file_name(name).eq_ignore_ascii_case("cape.png"))
         .min()
 }
 
 const CAPE_GLOW_SUFFIXES: [&str; 4] = ["_glow.png", ".glow.png", "_emissive.png", ".emissive.png"];
 
 pub fn cape_glow_stem(path: &str) -> Option<String> {
-    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let file = file_name(path).to_ascii_lowercase();
     CAPE_GLOW_SUFFIXES
         .iter()
         .find_map(|suffix| file.strip_suffix(suffix).map(str::to_string))
@@ -549,7 +551,7 @@ pub fn cape_glow_stem(path: &str) -> Option<String> {
 
 pub fn cape_glow<'a>(names: &[&'a str], texture: &str) -> Option<&'a str> {
     let stem = |path: &str| {
-        let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+        let file = file_name(path).to_ascii_lowercase();
         match file.rsplit_once('.') {
             Some((stem, _)) => stem.to_string(),
             None => file,
@@ -571,7 +573,7 @@ pub fn cape_glow<'a>(names: &[&'a str], texture: &str) -> Option<&'a str> {
         .map(|(name, _)| *name)
 }
 
-pub fn add_glow(base: &mut image::RgbaImage, glow: &[u8]) -> bool {
+fn add_glow(base: &mut image::RgbaImage, glow: &[u8]) -> bool {
     let Ok(glow) = image::load_from_memory(glow) else {
         return false;
     };

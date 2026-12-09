@@ -490,6 +490,7 @@ impl QueryCapability for SkinsQuery {
 pub struct CosmeticBundleKeys {
     pub url: String,
     pub variant: Option<String>,
+    pub cape: bool,
     /// Applied when drawing, so they aren't part of the download
     pub colors: Palette,
 }
@@ -499,6 +500,7 @@ impl CosmeticBundleKeys {
         Self {
             url,
             variant: None,
+            cape: false,
             colors: Palette::new(),
         }
     }
@@ -507,6 +509,7 @@ impl CosmeticBundleKeys {
         Some(Self {
             url: variant.url.clone()?,
             variant: variant.variant_key.clone(),
+            cape: false,
             colors: Palette::new(),
         })
     }
@@ -521,11 +524,14 @@ impl QueryCapability for CosmeticBundleQuery {
     type Keys = Option<CosmeticBundleKeys>;
 
     async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
-        let Some(CosmeticBundleKeys { url, variant, .. }) = keys.clone() else {
+        let Some(CosmeticBundleKeys {
+            url, variant, cape, ..
+        }) = keys.clone()
+        else {
             return Err("No cosmetic".into());
         };
         let files = api::bundle_files(&url).await.map_err(plus_message)?;
-        tokio::task::spawn_blocking(move || CosmeticBundle::read(files, variant.as_deref()))
+        tokio::task::spawn_blocking(move || CosmeticBundle::read(files, variant.as_deref(), cape))
             .await
             .map_err(|err| err.to_string())?
             .inspect_err(|err| tracing::warn!("[wardrobe] could not read {url}: {err}"))
@@ -753,11 +759,12 @@ impl QueryCapability for SwatchQuery {
                 .map_err(|err| err.to_string());
         }
         // Variants share a bundle, so its texture alone can't tell them apart
-        let bundle = CosmeticBundleQuery.run(&Some(bundle)).await?;
+        let bundle = CosmeticBundleQuery
+            .run(&Some(CosmeticBundleKeys { cape, ..bundle }))
+            .await?;
         tokio::task::spawn_blocking(move || {
             let texture = bundle.swatch().ok_or("No texture")?;
-            let glow = bundle.glow.as_deref().filter(|_| cape);
-            api::build_swatch(&texture, glow, cape).map_err(|err| err.to_string())
+            api::build_swatch(&texture, bundle.glow.as_deref(), cape).map_err(|err| err.to_string())
         })
         .await
         .map_err(|err| err.to_string())?

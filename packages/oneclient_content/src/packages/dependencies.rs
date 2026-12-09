@@ -577,11 +577,15 @@ async fn installed_mod_ids(cluster_id: i64, ctx: &ContentCtx) -> HashSet<String>
 }
 
 pub async fn artifact_mod_id(hash: &str, ctx: &ContentCtx) -> Option<String> {
+    let jar = artifact_path(hash, ctx).await?;
+    read_jar_mod_id(&jar).await.map(|id| id.id)
+}
+
+pub(crate) async fn artifact_path(hash: &str, ctx: &ContentCtx) -> Option<std::path::PathBuf> {
     let row = artifact_dao::get_artifact_by_hash(&ctx.db, hash)
         .await
         .ok()??;
-    let jar = artifact_absolute_path(&row.path).ok()?;
-    read_jar_mod_id(&jar).await.map(|id| id.id)
+    artifact_absolute_path(&row.path).ok()
 }
 
 /// False for modpacks they bring their own file list

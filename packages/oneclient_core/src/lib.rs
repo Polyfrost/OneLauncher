@@ -59,11 +59,14 @@ pub use migration::launchers::{
 };
 pub use migration::{
     ImportTarget, MigrationDetection, MigrationSource, SourceInstance, detect as detect_migration,
-    import_game_dir as import_migration_game_dir,
+    import_game_dir as import_migration_game_dir, vanilla::pack_files as vanilla_pack_files,
 };
 pub use oneclient_cluster::logs::{
     LogFileInfo, LogKind, LogLevel, LogLine, LogTrim, LogsError, MclogsUploadResponse, ReadOptions,
     delete_log_at, list_cluster_logs, log_exceeds_upload_limit, read_log_at, upload_log_at,
+};
+pub use oneclient_cluster::schematics::{
+    SchematicInfo, add_schematics, delete_schematic, list_cluster_schematics, schematics_dir,
 };
 pub use oneclient_cluster::screenshots::{
     ScreenshotInfo, ScreenshotsError, delete_screenshot, list_cluster_screenshots,

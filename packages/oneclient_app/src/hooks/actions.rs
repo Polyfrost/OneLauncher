@@ -31,7 +31,7 @@ use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
 use oneclient_cluster::profiles::list_named_profiles;
 use oneclient_cluster::{
-    Cluster, ClusterStage, ClusterUpdate, GameSettingsProfile, PackageUpdateMode, ProfileUpdate,
+    Cluster, ClusterStage, GameSettingsProfile, PackageUpdateMode, ProfileUpdate,
 };
 use oneclient_common::domain::{ContentType, GraphicsBackend, ProviderId};
 use oneclient_content::packages::{LiveSync, LocalImportReport};
@@ -120,17 +120,16 @@ fn clusters_pinned_to_java(
     clusters: &[Cluster],
     absolute_path: &str,
 ) -> Vec<String> {
-    profiles
+    clusters
         .iter()
-        .filter(|profile| profile.java_path.as_deref() == Some(absolute_path))
-        .map(|profile| {
-            clusters
-                .iter()
-                .find(|cluster| {
-                    cluster.setting_profile_name.as_deref() == Some(profile.name.as_str())
+        .filter(|cluster| {
+            cluster.setting_profile_name.as_deref().is_some_and(|name| {
+                profiles.iter().any(|profile| {
+                    profile.name == name && profile.java_path.as_deref() == Some(absolute_path)
                 })
-                .map_or_else(|| profile.name.clone(), |cluster| cluster.name.clone())
+            })
         })
+        .map(|cluster| cluster.name.clone())
         .collect()
 }
 
@@ -656,10 +655,8 @@ impl Actions {
         let version = version.into();
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
-            if let Err(err) = state
-                .clusters
-                .update(cluster_id, ClusterUpdate::default().loader_version(version))
-                .await
+            if let Err(err) =
+                oneclient_core::clusters::set_loader_version(&state, cluster_id, version).await
             {
                 tracing::error!("failed to set loader version: {err:#}");
                 return;
@@ -2953,28 +2950,46 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
 
     events.game_stage(cluster_id, oneclient_events::LaunchStage::Checking);
 
-    let was_signed_out = state
-        .auth
-        .default_account()
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|a| a.needs_sign_in());
-
-    let account = match state.auth.default_account_for_launch().await {
-        Ok(account) => account,
+    let current = match state.auth.default_account().await {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            events.game_failed(
+                cluster_id,
+                t("oneclient.actions.launch.no_account").to_string(),
+            );
+            return;
+        }
         Err(err) => {
             events.game_failed(cluster_id, format!("{err:#}"));
             return;
         }
     };
 
-    let Some(account) = account else {
-        events.game_failed(
-            cluster_id,
-            t("oneclient.actions.launch.no_account").to_string(),
-        );
-        return;
+    let chosen = if extra_jvm_arg.is_some() {
+        Ok(Some(current))
+    } else {
+        crate::account_prompt::choose_before_launch(actions, &state, cluster_id, current).await
+    };
+    let chosen = match chosen {
+        Ok(Some(chosen)) => chosen,
+        Ok(None) => {
+            events.game_stage(cluster_id, oneclient_events::LaunchStage::Exited);
+            return;
+        }
+        Err(err) => {
+            events.game_failed(cluster_id, format!("{err:#}"));
+            return;
+        }
+    };
+
+    let was_signed_out = chosen.needs_sign_in();
+
+    let account = match state.auth.account_for_launch(chosen.id).await {
+        Ok(account) => account,
+        Err(err) => {
+            events.game_failed(cluster_id, format!("{err:#}"));
+            return;
+        }
     };
 
     // The renewal may have just signed the account out or back in the accounts
@@ -3376,12 +3391,28 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_no_cluster_claims_falls_back_to_its_own_name() {
-        let profiles = vec![profile("orphaned", Some(JDK_25))];
+    fn the_profile_of_a_deleted_cluster_does_not_hold_the_runtime() {
+        let profiles = vec![
+            profile("1.8.9 Forge", Some(JDK_25)),
+            profile("26.2 Fabric", None),
+        ];
+        let clusters = vec![cluster(1, "26.2 Fabric", Some("26.2 Fabric"))];
+
+        assert!(clusters_pinned_to_java(&profiles, &clusters, JDK_25).is_empty());
+        assert!(clusters_pinned_to_java(&profiles, &[], JDK_25).is_empty());
+    }
+
+    #[test]
+    fn every_cluster_sharing_a_pinned_profile_is_named() {
+        let profiles = vec![profile("shared", Some(JDK_25))];
+        let clusters = vec![
+            cluster(1, "Alpha", Some("shared")),
+            cluster(2, "Beta", Some("shared")),
+        ];
 
         assert_eq!(
-            clusters_pinned_to_java(&profiles, &[], JDK_25),
-            vec!["orphaned".to_string()],
+            clusters_pinned_to_java(&profiles, &clusters, JDK_25),
+            vec!["Alpha".to_string(), "Beta".to_string()],
         );
     }
 }

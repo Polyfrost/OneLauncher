@@ -29,8 +29,8 @@ use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
-    self as arguments, download_minecraft, download_version_info, game_files_missing,
-    get_loader_version, resolve_minecraft_version,
+    self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
+    game_files_missing, get_loader_version, resolve_minecraft_version,
 };
 
 pub fn is_running(state: &LauncherState, cluster_id: i64) -> bool {
@@ -323,7 +323,7 @@ async fn start(
         Some(runtime) if !oneclient_java::wrong_arch_for_game(&runtime.os_arch, native_ok) => {
             state
                 .java
-                .replace_below_floor(runtime, native_ok, search_for_java, Some(&progress))
+                .replace_below_floor(runtime, Some(&progress))
                 .await
         }
         pinned => {
@@ -415,6 +415,7 @@ async fn start(
 
     match crate::game::materialize_content(
         &state.services,
+        &state.bundles,
         &cluster,
         &cwd,
         mods_in_cluster,
@@ -423,7 +424,11 @@ async fn start(
     .await
     {
         Ok(()) => {}
-        Err(err @ crate::LauncherError::GameError(GameError::ModCopyFailed(_))) => {
+        Err(
+            err @ crate::LauncherError::GameError(
+                GameError::ModCopyFailed(_) | GameError::ModLinkFailed(_),
+            ),
+        ) => {
             return Err(err);
         }
         Err(err) => {
@@ -444,6 +449,10 @@ async fn start(
         .await;
     }
 
+    if let Err(err) = copy_legacy_resources(&version_info, &cwd).await {
+        tracing::warn!(cluster_id, error = %err, "failed to copy legacy resources into the game dir");
+    }
+
     let client_jar = paths::versions_dir()?
         .join(&version_name)
         .join(format!("{version_name}.jar"));
@@ -454,13 +463,42 @@ async fn start(
 
     let arg_map = version_info.arguments.clone().unwrap_or_default();
 
-    let classpaths = arguments::classpaths(
+    oneclient_cluster::logs::censor_username(&account.username);
+
+    let mut mc_args = arguments::minecraft_arguments(
+        arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
+        version_info.minecraft_arguments.as_deref(),
+        &account.access_token,
+        &account.username,
+        account.id,
+        &version.id,
+        &version_info.asset_index.id,
+        &cwd,
+        &assets,
+        version.type_,
+        profile.resolution.unwrap_or_default(),
+        &java.os_arch,
+    )?;
+    arguments::append_profile_game_arguments(
+        &mut mc_args,
+        profile.force_fullscreen,
+        profile.game_args.as_deref(),
+    );
+
+    let mut classpaths = arguments::classpaths(
         &libraries,
         &version_info.libraries,
         &client_jar,
         &java.os_arch,
         updated,
     )?;
+    let main_class = arguments::legacy_main_class(
+        &version_info.main_class,
+        &version_info.assets,
+        &mc_args,
+        &mut classpaths,
+    )
+    .await?;
 
     let mut jvm_args = arguments::java_arguments(
         arg_map.get(&ArgumentType::Jvm).map(Vec::as_slice),
@@ -487,34 +525,19 @@ async fn start(
         jvm_args.push(arg);
     }
 
+    jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
+    #[cfg(target_os = "linux")]
+    jvm_args.extend(wayland_only_jvm_args(
+        std::env::var_os("DISPLAY"),
+        std::env::var_os("WAYLAND_DISPLAY"),
+    ));
+
     let crash_dir = cluster.dir()?.join("crash-reports");
     polyio::create_dir_all(&crash_dir).await.ok();
     let error_file = crash_dir.join("hs_err_pid").display().to_string();
     jvm_args.insert(
         0,
         format!("-XX:ErrorFile={}%p.log", error_file.replace('%', "%%")),
-    );
-
-    oneclient_cluster::logs::censor_username(&account.username);
-
-    let mut mc_args = arguments::minecraft_arguments(
-        arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
-        version_info.minecraft_arguments.as_deref(),
-        &account.access_token,
-        &account.username,
-        account.id,
-        &version.id,
-        &version_info.asset_index.id,
-        &cwd,
-        &assets,
-        version.type_,
-        profile.resolution.unwrap_or_default(),
-        &java.os_arch,
-    )?;
-    arguments::append_profile_game_arguments(
-        &mut mc_args,
-        profile.force_fullscreen,
-        profile.game_args.as_deref(),
     );
 
     drop(launch_slot);
@@ -535,7 +558,7 @@ async fn start(
         cwd = %cwd.display(),
         "spawning minecraft process"
     );
-    tracing::debug!(cluster_id, ?jvm_args, main_class = %version_info.main_class, "jvm arguments");
+    tracing::debug!(cluster_id, ?jvm_args, %main_class, "jvm arguments");
 
     let java_exe = oneclient_java::legacy_gl_executable(Path::new(&java.absolute_path)).await;
     let (mut command, wrapper) = base_command(&profile, &java_exe.to_string_lossy());
@@ -546,9 +569,15 @@ async fn start(
 
     apply_env(&mut command, &profile);
 
+    if let Some(token) = oneclient_polyplus::api::launch_token(account).await {
+        command
+            .env("POLYPLUS_TOKEN", token)
+            .env("POLYPLUS_TOKEN_PROFILE", account.id.to_string());
+    }
+
     command
         .args(jvm_args)
-        .arg(&version_info.main_class)
+        .arg(main_class)
         .args(mc_args)
         .current_dir(&cwd);
 
@@ -571,7 +600,11 @@ async fn start(
     let header = format!(
         "OneClient {} ({})\nOS: {} {}\nGame Version: {}\nGame Loader: {loader}\nJava: {} ({java_name})\nPWD: {}\nCommand: {}\n\n",
         env!("CARGO_PKG_VERSION"),
-        if cfg!(debug_assertions) { "debug" } else { "release" },
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
         sysinfo::System::kernel_long_version(),
         std::env::consts::ARCH,
         cluster.mc_version,
@@ -625,6 +658,9 @@ async fn start(
 
     stage(LaunchStage::Running);
     state.games.set_pid(cluster_id, pid);
+    if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
+        tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
+    }
     state.discord.set_presence(Presence::Playing {
         cluster: cluster.name.clone(),
         mc_version: cluster.mc_version.clone(),
@@ -860,11 +896,9 @@ pub(crate) async fn finalize_session(
         // The folder stays materialized so it remains a real Minecraft directory
         // for external tools adopting drop-ins now keeps the UI right on close
         crate::game::import_manual_content(&state.services, cluster, cwd).await;
-    } else {
-        if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await {
-            tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
-        }
-        crate::game::unlink_cluster_logs(cwd).await;
+    } else if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await
+    {
+        tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
     }
     state
         .services
@@ -873,7 +907,9 @@ pub(crate) async fn finalize_session(
 
     let name = &cluster.name;
     let reported = end.watch.as_ref().is_some_and(CrashWatch::reported_crash);
-    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported);
+    let load_failed = end.watch.as_ref().is_some_and(CrashWatch::load_failed);
+    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported)
+        || (load_failed && matches!(end.outcome, Exit::Observed { .. }));
 
     crate::bisect::record_bisect_exit(
         state,
@@ -1076,6 +1112,22 @@ pub async fn repair_cluster(state: &Arc<LauncherState>, cluster_id: i64) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn wayland_only_jvm_args(
+    display: Option<std::ffi::OsString>,
+    wayland_display: Option<std::ffi::OsString>,
+) -> Vec<String> {
+    let has_x11 = display.is_some_and(|d| !d.is_empty());
+    let has_wayland = wayland_display.is_some_and(|d| !d.is_empty());
+    if has_x11 || !has_wayland {
+        return Vec::new();
+    }
+    vec![
+        "-DMC_DEBUG_ENABLED=true".to_owned(),
+        "-DMC_DEBUG_PREFER_WAYLAND=true".to_owned(),
+    ]
+}
+
 fn base_command(profile: &GameSettingsProfile, java_path: &str) -> (Command, Option<String>) {
     let wrapper = profile
         .hook_wrapper
@@ -1229,6 +1281,23 @@ fn apply_env(command: &mut Command, profile: &GameSettingsProfile) {
                 command.env(key, value);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod launch_env_tests {
+    use super::{Command, GameSettingsProfile, apply_env};
+
+    #[test]
+    fn each_key_value_pair_reaches_the_game_process() {
+        let mut profile = GameSettingsProfile::default_global_profile();
+        profile.launch_env = Some("FOO=1  BAR=two NOT_A_PAIR".into());
+        let mut command = Command::new("java");
+        apply_env(&mut command, &profile);
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        assert!(envs.contains(&("FOO".as_ref(), Some("1".as_ref()))));
+        assert!(envs.contains(&("BAR".as_ref(), Some("two".as_ref()))));
+        assert!(!envs.iter().any(|(key, _)| *key == "NOT_A_PAIR"));
     }
 }
 
@@ -1420,5 +1489,26 @@ mod jvm_arg_tests {
         assert_eq!(jvm_args_with(None, Some("-Da=1")), "-Da=1");
         assert_eq!(jvm_args_with(Some("-Xss2m"), None), "-Xss2m");
         assert_eq!(jvm_args_with(None, None), "");
+    }
+}
+
+#[cfg(test)]
+mod wayland_tests {
+    use super::wayland_only_jvm_args;
+
+    #[test]
+    fn prefers_wayland_only_when_there_is_no_x_server() {
+        let wayland = Some("wayland-1".into());
+        assert_eq!(
+            wayland_only_jvm_args(None, wayland.clone()),
+            ["-DMC_DEBUG_ENABLED=true", "-DMC_DEBUG_PREFER_WAYLAND=true"]
+        );
+        assert_eq!(
+            wayland_only_jvm_args(Some("".into()), wayland.clone()).len(),
+            2
+        );
+        assert!(wayland_only_jvm_args(Some(":0".into()), wayland).is_empty());
+        assert!(wayland_only_jvm_args(Some(":0".into()), None).is_empty());
+        assert!(wayland_only_jvm_args(None, None).is_empty());
     }
 }

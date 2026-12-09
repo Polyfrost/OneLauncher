@@ -6,8 +6,8 @@ use oneclient_db::models::{ClusterId, ClusterKind};
 use std::path::PathBuf;
 
 use super::bundles::{
-    BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery, ImportedModpacksQuery,
-    ModpackSourcesQuery, UNCREATED_CLUSTER, bundle_plan,
+    AvailableBundlesQuery, BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery,
+    ImportedModpacksQuery, ModpackSourcesQuery, UNCREATED_CLUSTER, bundle_plan,
 };
 use super::cluster_content::{
     ClusterContentQuery, FolderPacksQuery, MigratableRoutesQuery, ShadowedModsQuery,
@@ -75,6 +75,11 @@ pub async fn invalidate_cluster_queries() {
     timed(
         "bundle_updates",
         QueriesStorage::<BundleUpdatesQuery>::invalidate_all(),
+    )
+    .await;
+    timed(
+        "available_bundles",
+        QueriesStorage::<AvailableBundlesQuery>::invalidate_all(),
     )
     .await;
     timed(
@@ -305,6 +310,10 @@ pub enum ClusterAction {
     DeleteSharedGroup {
         name: String,
     },
+    SetSharedPacks {
+        cluster_id: ClusterId,
+        enabled: bool,
+    },
     VerifyFiles {
         cluster_id: ClusterId,
     },
@@ -337,6 +346,14 @@ pub enum ClusterAction {
         cluster_id: ClusterId,
     },
     Batch(Vec<ClusterAction>),
+}
+
+impl ClusterMutation {
+    pub async fn run_detached(action: ClusterAction) -> Result<Option<ClusterId>, String> {
+        let result = Self.run(&action).await;
+        Self.on_settled(&action, &result).await;
+        result
+    }
 }
 
 impl MutationCapability for ClusterMutation {
@@ -604,6 +621,16 @@ impl MutationCapability for ClusterMutation {
             ClusterAction::DeleteSharedGroup { name } => state
                 .clusters
                 .delete_shared_group(name)
+                .await
+                .map_err(|err| oneclient_content::ContentError::InvalidData {
+                    reason: err.to_string(),
+                }),
+            ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled,
+            } => state
+                .clusters
+                .set_shared_packs(*cluster_id, *enabled)
                 .await
                 .map_err(|err| oneclient_content::ContentError::InvalidData {
                     reason: err.to_string(),

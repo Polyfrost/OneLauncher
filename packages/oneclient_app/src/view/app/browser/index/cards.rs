@@ -9,8 +9,8 @@ use oneclient_core::clusters::ModpackSource;
 
 use crate::components::{Button, Icon, IconType};
 use crate::hooks::{
-    ALL_VERSIONS, ClusterAction, SearchOverride, VERSIONS_PAGE_SIZE, content_type_for_slug,
-    use_cluster, use_dispatch, use_installs_snapshot, use_package_versions_when, version_list,
+    ClusterAction, SearchOverride, content_type_for_slug, query_is_loading, settled_or_loading,
+    use_cluster, use_dispatch, use_installs_snapshot, use_package_versions_when,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -210,6 +210,8 @@ impl Component for PackageCard {
                                     .font_size(text_size(14.))
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .width(Size::fill())
                                     .color(colors::fg_primary()),
                             )
                             .child(
@@ -330,6 +332,7 @@ impl Component for ListRow {
                     .child(
                         rect()
                             .horizontal()
+                            .width(Size::fill())
                             .cross_align(Alignment::Center)
                             .spacing(6.)
                             .child(
@@ -338,6 +341,8 @@ impl Component for ListRow {
                                     .font_size(text_size(15.))
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .max_width(Size::percent(60.))
                                     .color(colors::fg_primary()),
                             )
                             .child(
@@ -421,24 +426,34 @@ impl Component for InstallButton {
         let (game_version, loader, incompatible_mode) =
             use_version_filter(cluster_id, self.content_type, self.search_override.clone());
 
-        let versions = version_list(&use_package_versions_when(
-            self.installed.is_none(),
+        let target_version = game_version.clone().filter(|_| is_modpack);
+        let add_to_cluster = self.add_to_cluster;
+        let (query_version, query_loader, query_limit) = versions_request(
+            self.content_type,
             provider,
-            project_id.clone(),
             game_version,
             loader,
+            cluster
+                .as_ref()
+                .filter(|_| add_to_cluster)
+                .map(|c| (c.mc_version.clone(), c.mc_loader)),
+        );
+        let versions_query = use_package_versions_when(
+            self.installed.is_none() && (!add_to_cluster || cluster.is_some()),
+            provider,
+            project_id.clone(),
+            query_version,
+            query_loader,
             0,
-            if is_modpack {
-                ALL_VERSIONS
-            } else {
-                VERSIONS_PAGE_SIZE
-            },
-        ));
-        let add_to_cluster = self.add_to_cluster;
+            query_limit,
+        );
+        let versions_page = settled_or_loading(&versions_query);
+        let loaded = versions_page.is_some();
+        let versions = versions_page.map(|p| p.items).unwrap_or_default();
         let latest = if add_to_cluster {
             cluster.as_ref().and_then(|c| cluster_version(&versions, c))
         } else {
-            preferred_version(&versions, self.content_type)
+            preferred_version(&versions, self.content_type, None)
         }
         .map(|v| v.version_id.clone());
         let is_datapack = self.content_type == ContentType::DataPack;
@@ -483,7 +498,8 @@ impl Component for InstallButton {
                 .into_element();
         }
 
-        let incompatible = add_to_cluster && latest.is_none() && !versions.is_empty();
+        let incompatible = (add_to_cluster || is_modpack) && latest.is_none() && loaded;
+        let checking = add_to_cluster && (cluster.is_none() || query_is_loading(&versions_query));
 
         rect()
             // The card behind is one big press target stop here so the package page doesn't open on top of the install
@@ -513,11 +529,12 @@ impl Component for InstallButton {
                             } else if is_datapack {
                                 world_prompt.set(Some(version_id));
                             } else if is_modpack {
-                                let picks = minecraft_choices(&versions);
+                                let picks = minecraft_choices(&versions, target_version.as_deref());
                                 if picks.len() > 1 {
                                     choices.set(picks);
                                     modpack_prompt.set(true);
                                 } else {
+                                    let version_id = install_pick(&picks, version_id);
                                     dispatch.install_modpack(ModpackSource::Provider {
                                         provider,
                                         project_id: project_id.clone(),
@@ -550,7 +567,10 @@ impl Component for InstallButton {
                             .text(match (installing, add_to_cluster) {
                                 (true, true) => t("oneclient.browser.index.card.adding"),
                                 (true, false) => t("oneclient.browser.index.card.installing"),
-                                (false, true) if incompatible => {
+                                (false, true) if checking => {
+                                    t("oneclient.browser.index.card.checking")
+                                }
+                                (false, _) if incompatible => {
                                     t("oneclient.browser.index.card.incompatible")
                                 }
                                 (false, true) => t("oneclient.common.add"),

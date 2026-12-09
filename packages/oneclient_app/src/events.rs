@@ -184,6 +184,7 @@ impl EventPump {
                 Event::Game(GameEvent::Stage { cluster_id, stage }) => {
                     folded.saw_stage = true;
                     if stage == LaunchStage::Exited {
+                        folded.accounts = true;
                         crate::hooks::cloud_sync_signal(crate::hooks::CloudSignal::Exited(
                             cluster_id,
                         ));
@@ -370,7 +371,13 @@ impl EventPump {
             spawn_global(async move { crate::hooks::invalidate_cluster_queries().await });
         }
         if folded.java {
-            spawn_global(async move { crate::hooks::invalidate_java_queries().await });
+            spawn_global(async move {
+                crate::hooks::invalidate_java_queries().await;
+                crate::hooks::invalidate_profile_queries().await;
+            });
+        }
+        if folded.accounts {
+            spawn_global(async move { crate::hooks::invalidate_auth_queries(None).await });
         }
         if folded.chat_roster {
             let station = self.station;
@@ -499,6 +506,7 @@ struct Folded {
     launched: Vec<i64>,
     clusters: bool,
     java: bool,
+    accounts: bool,
     chat_roster: bool,
     chat_unknown_group: bool,
     chat_invites: bool,

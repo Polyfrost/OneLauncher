@@ -8,6 +8,7 @@ use crate::components::{Button, Icon, IconType, ScrollArea};
 use crate::hooks::{SearchOverride, game_versions, use_game_versions};
 use crate::i18n::t;
 use crate::theme::{colors, text_size};
+use crate::view::app::browser::uses_loader;
 use crate::view::app::cluster::dialog;
 
 const LOADERS: [GameLoader; 3] = [GameLoader::Fabric, GameLoader::Forge, GameLoader::NeoForge];
@@ -32,6 +33,7 @@ pub(crate) fn summary(search_override: &SearchOverride, uses_loader: bool) -> St
 pub(super) struct OverrideButton {
     pub(super) content_type: ContentType,
     pub(super) search_override: State<Option<SearchOverride>>,
+    pub(super) picked_loader: Option<GameLoader>,
     pub(super) cluster: Option<(GameLoader, String)>,
 }
 
@@ -39,7 +41,7 @@ impl Component for OverrideButton {
     fn render(&self) -> impl IntoElement {
         let mut open = use_state(|| false);
         let current = self.search_override.read().clone();
-        let uses_loader = self.content_type == ContentType::Mod;
+        let uses_loader = uses_loader(self.content_type);
 
         let button = Button::new()
             .small()
@@ -63,7 +65,8 @@ impl Component for OverrideButton {
                 .cluster
                 .as_ref()
                 .map(|(loader, _)| *loader)
-                .filter(|l| LOADERS.contains(l)),
+                .filter(|l| LOADERS.contains(l))
+                .or(self.picked_loader),
             version: self.cluster.as_ref().map(|(_, version)| version.clone()),
         });
 

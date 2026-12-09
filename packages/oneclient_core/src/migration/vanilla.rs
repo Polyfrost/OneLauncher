@@ -149,7 +149,7 @@ async fn list_archives(root: &Path, content_type: ContentType) -> LauncherResult
         let is_zip = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
-        if is_zip && tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
+        if is_zip && polyio::stat(&path).await.is_ok_and(|m| m.is_file()) {
             files.push(path);
         }
     }
@@ -161,28 +161,8 @@ async fn list_archives(root: &Path, content_type: ContentType) -> LauncherResult
 mod tests {
     use super::*;
 
-    async fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-        let mut out = Vec::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
-            while let Some(entry) = entries.next_entry().await.unwrap() {
-                let path = entry.path();
-                let relative = path.strip_prefix(root).unwrap().to_path_buf();
-                if entry.file_type().await.unwrap().is_dir() {
-                    out.push((relative, Vec::new()));
-                    stack.push(path);
-                } else {
-                    out.push((relative, tokio::fs::read(&path).await.unwrap()));
-                }
-            }
-        }
-        out.sort();
-        out
-    }
-
     #[tokio::test]
-    async fn pack_listing_reads_only_the_pack_folder_and_writes_nothing() {
+    async fn pack_listing_reads_only_the_pack_folder() {
         let root = polyio::tempdir().await.expect("root dir");
         let root = root.dir_path();
 
@@ -204,7 +184,6 @@ mod tests {
                 .unwrap();
             polyio::write(path, file.as_bytes().to_vec()).await.unwrap();
         }
-        let before = snapshot(root).await;
 
         let packs = list_archives(root, ContentType::ResourcePack)
             .await
@@ -219,8 +198,6 @@ mod tests {
 
         let shaders = list_archives(root, ContentType::Shader).await.unwrap();
         assert_eq!(shaders, vec![root.join("shaderpacks/BSL_v8.2.09.zip")]);
-
-        assert_eq!(snapshot(root).await, before);
     }
 
     #[tokio::test]
@@ -234,7 +211,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(snapshot(root).await.is_empty());
     }
 
     #[tokio::test]

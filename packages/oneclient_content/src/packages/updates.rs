@@ -19,7 +19,9 @@ use oneclient_events::GroupedProgressChild;
 
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::dependencies::{pick_version, resolve_required, resolves_dependencies};
+use crate::packages::dependencies::{
+    pick_version, resolve_required, resolves_dependencies, switch_off_outdated_copies,
+};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -443,7 +445,27 @@ pub async fn apply_browser_package_update(
             .await?
             .map(|link| link.enabled != 0);
 
-    install_new_dependencies(update.provider, update.cluster_id, &project, &version, ctx).await;
+    // Cached first so its own version bounds are known when resolving dependencies.
+    // A switched-off package keeps the dependencies it has.
+    let root_hash = if enabled_before == Some(false) {
+        None
+    } else {
+        PackageStore::download_and_cache(update.provider, &project, &version, false, child, ctx)
+            .await
+            .inspect_err(|err| tracing::warn!(%err, "could not download the update ahead of its dependencies"))
+            .ok()
+            .map(|artifact| artifact.hash)
+    };
+    install_new_dependencies(
+        update.provider,
+        update.cluster_id,
+        &project,
+        &version,
+        root_hash.as_deref(),
+        child,
+        ctx,
+    )
+    .await;
 
     // Compatibility is not re-checked
     // a provider disagreeing at install time would strand the user on a build
@@ -486,43 +508,72 @@ pub async fn apply_browser_package_update(
     Ok(installed.hash)
 }
 
-#[tracing::instrument(level = "debug", skip(project, version, ctx))]
+#[tracing::instrument(level = "debug", skip(project, version, child, ctx))]
 pub(crate) async fn install_new_dependencies(
     provider: ProviderId,
     cluster_id: i64,
     project: &crate::packages::types::ProjectDetail,
     version: &crate::packages::types::VersionDetail,
+    root_hash: Option<&str>,
+    child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) {
     if !resolves_dependencies(project.content_type) {
         return;
     }
 
-    let resolution = match resolve_required(provider, version, cluster_id, ctx).await {
-        Ok(resolution) => resolution,
-        Err(err) => {
-            tracing::warn!(%err, "dependency resolution failed, updating the package alone");
-            return;
-        }
-    };
+    let resolution =
+        match resolve_required(provider, Some(version), root_hash, cluster_id, ctx).await {
+            Ok(resolution) => resolution,
+            Err(err) => {
+                tracing::warn!(%err, "dependency resolution failed, updating the package alone");
+                return;
+            }
+        };
 
     for missing in &resolution.unresolved {
         tracing::warn!(dependency = %missing, "no compatible version for a new dependency");
     }
 
+    let bad_mods = crate::packages::load_bad_mods(ctx).await;
+    let screened = PackageStore::get_cluster(cluster_id, ctx)
+        .await
+        .is_ok_and(|cluster| cluster.user_created == 0);
+
     for dependency in &resolution.install {
-        match PackageStore::install_to_cluster(
+        if screened
+            && bad_mods
+                .check(&dependency.project, &dependency.version)
+                .is_some()
+        {
+            tracing::warn!(dependency = %dependency.project.name, "skipping a flagged dependency of the newer version");
+            continue;
+        }
+        let dependency_child = child.map(|child| {
+            child.sibling(
+                dependency.project.name.clone(),
+                dependency
+                    .version
+                    .primary_file()
+                    .map_or(0, |file| file.size),
+                oneclient_events::TaskCategory::Packages,
+            )
+        });
+        let result = PackageStore::install_to_cluster(
             provider,
             &dependency.project,
             &dependency.version,
             cluster_id,
             true,
             false,
-            None,
+            dependency_child.as_ref(),
             ctx,
         )
-        .await
-        {
+        .await;
+        if let Some(dependency_child) = &dependency_child {
+            dependency_child.finish();
+        }
+        match result {
             Ok((artifact, _)) => {
                 tracing::info!(
                     dependency = %dependency.project.name,
@@ -537,6 +588,9 @@ pub(crate) async fn install_new_dependencies(
                 .await
                 {
                     tracing::debug!(%err, "could not mark a new dependency as new");
+                }
+                if let Some(range) = resolution.raised_range(&dependency.version.project_id) {
+                    switch_off_outdated_copies(cluster_id, &artifact.hash, range, ctx).await;
                 }
             }
             Err(err) => tracing::warn!(

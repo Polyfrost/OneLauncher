@@ -63,6 +63,15 @@ impl PackageStore {
         Ok(ensure_compatible(project, version, &cluster).is_ok())
     }
 
+    pub async fn ensure_installable(
+        project: &ProjectDetail,
+        version: &VersionDetail,
+        cluster_id: i64,
+        ctx: &ContentCtx,
+    ) -> ContentResult<()> {
+        ensure_compatible(project, version, &Self::get_cluster(cluster_id, ctx).await?)
+    }
+
     #[tracing::instrument(level = "debug", skip(ctx))]
     pub async fn get_cluster(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<ClusterRow> {
         cluster_dao::get_by_id(&ctx.db, cluster_id)

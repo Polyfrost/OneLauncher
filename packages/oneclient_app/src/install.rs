@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use oneclient_core::LauncherState;
 
-use oneclient_content::packages::PackageStore;
+use oneclient_content::packages::{
+    ContentType, PackageStore, ProviderId, resolve_required, switch_off_outdated_copies,
+};
 use oneclient_events::Level;
 
 use crate::components::IconType;
@@ -369,22 +371,61 @@ pub async fn install_package(
         ));
     }
 
-    if incompatible == IncompatibleMode::Ask {
-        match PackageStore::check_compatible(&project, &version, cluster_id, &content).await {
-            Ok(true) => {}
-            Ok(false) => return Err(InstallBlocked::Incompatible { name: project.name }),
-            Err(err) => return Ok(PackageInstall::failed(err.into())),
+    match incompatible {
+        IncompatibleMode::Ask => {
+            match PackageStore::check_compatible(&project, &version, cluster_id, &content).await {
+                Ok(true) => {}
+                Ok(false) => return Err(InstallBlocked::Incompatible { name: project.name }),
+                Err(err) => return Ok(PackageInstall::failed(err.into())),
+            }
         }
+        IncompatibleMode::Refuse => {
+            if let Err(err) =
+                PackageStore::ensure_installable(&project, &version, cluster_id, &content).await
+            {
+                return Ok(PackageInstall::failed(err.into()));
+            }
+        }
+        IncompatibleMode::Allow => {}
     }
 
-    // Resolved before the session starts so its children can be announced up front
+    let session = oneclient_events::GroupedProgressSession::start(
+        &state.services.events,
+        tf("oneclient.install.installing", &[&project.name]),
+    );
+    let size = version.primary_file().map(|f| f.size).unwrap_or(0);
+    session.expect(oneclient_events::TaskCategory::Packages, 1, size);
+    let child = session.child(
+        project.name.clone(),
+        size,
+        oneclient_events::TaskCategory::Packages,
+    );
+
     let mut resolution = oneclient_content::packages::DependencyResolution::default();
     if oneclient_content::packages::resolves_dependencies(project.content_type) {
-        match oneclient_content::packages::resolve_required(
+        // The jar's own version bounds are only known once it is downloaded
+        let root_hash = if project.content_type == ContentType::Mod {
+            PackageStore::download_and_cache(
+                provider,
+                &project,
+                &version,
+                false,
+                Some(&child),
+                &content,
+            )
+                .await
+                .inspect_err(|err| tracing::warn!(%err, "could not download the package ahead of its dependencies"))
+                .ok()
+                .map(|artifact| artifact.hash)
+        } else {
+            None
+        };
+        match resolve_required(
             provider,
-            &version,
+            Some(&version),
+            root_hash.as_deref(),
             cluster_id,
-            &state.services.content(),
+            &content,
         )
         .await
         {
@@ -403,6 +444,7 @@ pub async fn install_package(
         })
     {
         tracing::warn!(dependency = %dependency.project.name, project = %project.name, "refusing to install flagged dependency");
+        session.abort();
         let name = tf(
             "oneclient.install.required_by",
             &[&dependency.project.name, &project.name],
@@ -412,12 +454,6 @@ pub async fn install_package(
         ));
     }
 
-    let session = oneclient_events::GroupedProgressSession::start(
-        &state.services.events,
-        tf("oneclient.install.installing", &[&project.name]),
-    );
-
-    let size = version.primary_file().map(|f| f.size).unwrap_or(0);
     let dependency_bytes: u64 = resolution
         .install
         .iter()
@@ -425,16 +461,16 @@ pub async fn install_package(
         .sum();
     session.expect(
         oneclient_events::TaskCategory::Packages,
-        1 + resolution.install.len() as u64,
-        size + dependency_bytes,
+        resolution.install.len() as u64,
+        dependency_bytes,
     );
 
     let mut installed_dependencies = Vec::new();
-    let mut missing_dependencies = resolution.unresolved;
+    let mut missing_dependencies = std::mem::take(&mut resolution.unresolved);
 
     // Dependencies first so the package is never in a cluster without them however the run ends
     for dependency in &resolution.install {
-        let child = session.child(
+        let dependency_child = session.child(
             dependency.project.name.clone(),
             dependency
                 .version
@@ -451,16 +487,19 @@ pub async fn install_package(
             cluster_id,
             false,
             false,
-            Some(&child),
+            Some(&dependency_child),
             &state.services.content(),
         )
         .await;
 
-        child.finish();
+        dependency_child.finish();
 
         match result {
             Ok((artifact, _)) => {
                 mark_new(cluster_id, &artifact.hash, state).await;
+                if let Some(range) = resolution.raised_range(&dependency.version.project_id) {
+                    switch_off_outdated_copies(cluster_id, &artifact.hash, range, &content).await;
+                }
                 installed_dependencies.push(dependency.project.name.clone());
             }
             Err(err) => {
@@ -473,12 +512,6 @@ pub async fn install_package(
             }
         }
     }
-
-    let child = session.child(
-        project.name.clone(),
-        size,
-        oneclient_events::TaskCategory::Packages,
-    );
 
     // An explicit install switches a link the user had turned off back on
     let result = async {
@@ -522,6 +555,107 @@ pub async fn install_package(
         missing_dependencies,
         live_deferred,
     })
+}
+
+/// A local jar has no provider listing, so only the installed dependencies its
+/// manifest needs a newer build of are updated. A flagged build is skipped
+/// rather than refusing the jar, which is already imported.
+pub async fn update_dependencies_for_local(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    imported: &[oneclient_db::models::ArtifactRow],
+) {
+    let content = state.services.content();
+    let bad_mods = oneclient_content::packages::load_bad_mods(&content).await;
+    let screened = !state
+        .clusters
+        .get(cluster_id)
+        .await
+        .is_ok_and(|cluster| cluster.user_created);
+
+    for row in imported
+        .iter()
+        .filter(|row| ContentType::from_repr(row.content_type as u8) == Some(ContentType::Mod))
+    {
+        let resolution = match resolve_required(
+            ProviderId::Modrinth,
+            None,
+            Some(&row.hash),
+            cluster_id,
+            &content,
+        )
+        .await
+        {
+            Ok(resolution) => resolution,
+            Err(err) => {
+                tracing::warn!(file = %row.file_name, %err, "could not check the dependencies of an imported jar");
+                continue;
+            }
+        };
+        let install: Vec<_> = resolution
+            .install
+            .iter()
+            .filter(|dependency| {
+                let flagged = screened
+                    && bad_mods
+                        .check(&dependency.project, &dependency.version)
+                        .is_some();
+                if flagged {
+                    tracing::warn!(dependency = %dependency.project.name, file = %row.file_name, "skipping a flagged dependency update");
+                }
+                !flagged
+            })
+            .collect();
+        if install.is_empty() {
+            continue;
+        }
+
+        let session = oneclient_events::GroupedProgressSession::start(
+            &state.services.events,
+            tf("oneclient.install.installing", &[&row.file_name]),
+        );
+        session.expect(
+            oneclient_events::TaskCategory::Packages,
+            install.len() as u64,
+            install
+                .iter()
+                .map(|dep| dep.version.primary_file().map_or(0, |f| f.size))
+                .sum(),
+        );
+        for dependency in install {
+            let child = session.child(
+                dependency.project.name.clone(),
+                dependency.version.primary_file().map_or(0, |f| f.size),
+                oneclient_events::TaskCategory::Packages,
+            );
+            let result = PackageStore::install_to_cluster(
+                ProviderId::Modrinth,
+                &dependency.project,
+                &dependency.version,
+                cluster_id,
+                false,
+                false,
+                Some(&child),
+                &content,
+            )
+            .await;
+            child.finish();
+            match result {
+                Ok((artifact, _)) => {
+                    mark_new(cluster_id, &artifact.hash, state).await;
+                    if let Some(range) = resolution.raised_range(&dependency.version.project_id) {
+                        switch_off_outdated_copies(cluster_id, &artifact.hash, range, &content)
+                            .await;
+                    }
+                }
+                Err(err) => tracing::warn!(
+                    dependency = %dependency.project.name,
+                    %err,
+                    "failed to update a dependency an imported jar needs"
+                ),
+            }
+        }
+    }
 }
 
 async fn install_datapack(

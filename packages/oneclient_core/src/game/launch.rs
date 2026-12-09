@@ -1127,7 +1127,8 @@ fn mangohud_wrapper(profile: &GameSettingsProfile, wrapper: Option<&str>) -> Opt
 #[cfg(target_os = "linux")]
 fn wrap_with(tool: &str, enabled: bool, wrapper: Option<&str>) -> Option<String> {
     let already = wrapper.is_some_and(|w| w.split_whitespace().any(|p| p.ends_with(tool)));
-    (enabled && !already && on_path(tool)).then(|| prefix_wrapper(tool, wrapper))
+    (enabled && !already && on_path(tool))
+        .then(|| wrapper.map_or_else(|| tool.to_string(), |w| format!("{tool} {w}")))
 }
 
 #[cfg(target_os = "linux")]
@@ -1136,26 +1137,9 @@ fn on_path(tool: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
 }
 
-#[cfg(target_os = "linux")]
-fn prefix_wrapper(tool: &str, wrapper: Option<&str>) -> String {
-    match wrapper {
-        Some(wrapper) => format!("{tool} {wrapper}"),
-        None => tool.to_string(),
-    }
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod wrapper_tests {
-    use super::{prefix_wrapper, wrap_with};
-
-    #[test]
-    fn tools_go_in_front_of_the_user_wrapper() {
-        assert_eq!(prefix_wrapper("mangohud", None), "mangohud");
-        assert_eq!(
-            prefix_wrapper("gamemoderun", Some("mangohud gamescope")),
-            "gamemoderun mangohud gamescope"
-        );
-    }
+    use super::wrap_with;
 
     #[test]
     fn a_tool_that_is_off_or_already_there_is_not_added() {

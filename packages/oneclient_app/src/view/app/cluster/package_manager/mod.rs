@@ -258,6 +258,9 @@ pub fn bundle_packages(
                 opted_in,
             );
             row.advanced = advanced;
+            if let BundleFileKind::Managed { version_id, .. } = &file.kind {
+                row.bundle_version_id = Some(version_id.clone());
+            }
             row.deleted = opted_in
                 && !enabled
                 && (ov == Some(OverrideType::Removed) || removed.contains(row.package_id.as_str()))
@@ -387,6 +390,8 @@ pub(crate) fn make_row(
         cluster_file_name,
         author,
         version,
+        version_id: installed_info.and_then(|i| i.version_id.clone()),
+        bundle_version_id: None,
         description,
         icon_url: m.and_then(|p| p.icon_url.clone()),
         size,

@@ -38,6 +38,7 @@ pub async fn pending_optional_mods(
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    let pinned = crate::bundles::pinned_packages(&overrides);
 
     let mut pending = Vec::new();
     for row in rows {
@@ -61,7 +62,9 @@ pub async fn pending_optional_mods(
             .iter()
             .find(|o| o.bundle_name == bundle_name && o.package_id == row.package_id)
             .and_then(|o| OverrideType::parse(&o.override_type));
-        if crate::bundles::effective_enabled(&file, user_override) {
+        if pinned.contains(&row.package_id)
+            || crate::bundles::effective_enabled(&file, user_override)
+        {
             tracing::debug!(
                 cluster_id,
                 package_id = %row.package_id,

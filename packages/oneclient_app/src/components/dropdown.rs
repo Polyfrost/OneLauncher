@@ -20,6 +20,8 @@ pub struct Dropdown {
     outlined: bool,
     checked: Option<Vec<bool>>,
     tooltip: Option<Box<str>>,
+    fit_menu_width: Option<f32>,
+    on_open: Option<EventHandler<()>>,
     key: DiffKey,
 }
 
@@ -35,6 +37,8 @@ impl Dropdown {
             outlined: false,
             checked: None,
             tooltip: None,
+            fit_menu_width: None,
+            on_open: None,
             key: DiffKey::None,
         }
     }
@@ -75,6 +79,16 @@ impl Dropdown {
         self.tooltip = Some(tooltip.into());
         self
     }
+
+    pub fn fit(mut self, menu_width: f32) -> Self {
+        self.fit_menu_width = Some(menu_width);
+        self
+    }
+
+    pub fn on_open(mut self, handler: impl Into<EventHandler<()>>) -> Self {
+        self.on_open = Some(handler.into());
+        self
+    }
 }
 
 impl KeyExt for Dropdown {
@@ -102,6 +116,8 @@ impl Component for Dropdown {
         let outlined = self.outlined;
         let checked = self.checked.clone();
         let multi = checked.is_some();
+        let on_open = self.on_open.clone();
+        let fit_menu_width = self.fit_menu_width;
         let is_open = open();
 
         use_overlay_claim_when(is_open);
@@ -134,9 +150,16 @@ impl Component for Dropdown {
             _ => 0.,
         };
 
-        let list_width = button_area()
-            .map(|b| Size::px(b.width()))
-            .unwrap_or_else(|| self.width.clone());
+        let list_width = match fit_menu_width {
+            Some(width) => Size::px(button_area().map_or(width, |b| b.width().max(width))),
+            None => button_area()
+                .map(|b| Size::px(b.width()))
+                .unwrap_or_else(|| self.width.clone()),
+        };
+        let (outer_width, trigger_width) = match fit_menu_width {
+            Some(_) => (Size::auto(), Size::auto()),
+            None => (self.width.clone(), Size::fill()),
+        };
 
         let on_global_pointer_up = move |e: Event<PointerEventData>| {
             let loc = e.global_location();
@@ -150,7 +173,7 @@ impl Component for Dropdown {
         };
 
         rect()
-            .width(self.width.clone())
+            .width(outer_width)
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
                 if e.key == Key::Named(NamedKey::Escape) {
                     open.set_if_modified(false);
@@ -159,7 +182,7 @@ impl Component for Dropdown {
             .child(
                 tooltip
                     .attach(rect())
-                    .width(Size::fill())
+                    .width(trigger_width)
                     .height(self.height.clone())
                     .horizontal()
                     .center()
@@ -187,6 +210,11 @@ impl Component for Dropdown {
                         e.prevent_default();
                         e.stop_propagation();
                         open.toggle();
+                        if open()
+                            && let Some(on_open) = &on_open
+                        {
+                            on_open.call(());
+                        }
                     })
                     .maybe_child(leading)
                     .child(
@@ -230,14 +258,19 @@ impl Component for Dropdown {
                                                 let checked = checked
                                                     .as_ref()
                                                     .map(|c| c.get(idx).copied().unwrap_or(false));
-                                                DropdownOption::new(option, checked, move |_| {
-                                                    if let Some(handler) = &on_select {
-                                                        handler.call(idx);
-                                                    }
-                                                    if !multi {
-                                                        open.set(false);
-                                                    }
-                                                })
+                                                DropdownOption::new(
+                                                    option,
+                                                    checked,
+                                                    move |e: Event<PressEventData>| {
+                                                        e.stop_propagation();
+                                                        if let Some(handler) = &on_select {
+                                                            handler.call(idx);
+                                                        }
+                                                        if !multi {
+                                                            open.set(false);
+                                                        }
+                                                    },
+                                                )
                                                 .into_element()
                                             },
                                         )),

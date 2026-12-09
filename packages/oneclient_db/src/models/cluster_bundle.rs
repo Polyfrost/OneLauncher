@@ -6,6 +6,7 @@ pub enum OverrideType {
     Disabled,
     /// Opt-in install a file the bundle manifest ships with `enabled: false`
     Enabled,
+    Pinned,
 }
 
 impl OverrideType {
@@ -14,6 +15,7 @@ impl OverrideType {
             Self::Removed => "removed",
             Self::Disabled => "disabled",
             Self::Enabled => "enabled",
+            Self::Pinned => "pinned",
         }
     }
 
@@ -22,6 +24,7 @@ impl OverrideType {
             "removed" => Some(Self::Removed),
             "disabled" => Some(Self::Disabled),
             "enabled" => Some(Self::Enabled),
+            "pinned" => Some(Self::Pinned),
             _ => None,
         }
     }

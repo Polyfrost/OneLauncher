@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -26,7 +25,6 @@ const BEFORE_LAUNCH_LIMIT: Duration = Duration::from_secs(90);
 
 static ENGINE: OnceLock<Option<Arc<CloudSync>>> = OnceLock::new();
 static SIGNALS: OnceLock<mpsc::UnboundedSender<CloudSignal>> = OnceLock::new();
-static SERVICE_OFF: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudSignal {
@@ -96,12 +94,6 @@ fn quiet(err: &LauncherError) -> bool {
 
 fn service_off(err: &LauncherError) -> bool {
     matches!(err, LauncherError::SyncError(SyncError::ServiceOff))
-}
-
-fn note_service_off<T>(outcome: &LauncherResult<T>) {
-    if outcome.as_ref().is_err_and(service_off) {
-        SERVICE_OFF.store(true, Ordering::Relaxed);
-    }
 }
 
 impl Actions {
@@ -205,6 +197,19 @@ impl Actions {
         }
     }
 
+    fn set_service_off(&self, off: bool) {
+        let mut guard = self.station.clone().write_channel(AppChannel::CloudSync);
+        if guard.cloud_sync.service_off != off {
+            guard.cloud_sync.service_off = off;
+        }
+    }
+
+    fn note_service_off<T>(&self, outcome: &LauncherResult<T>) {
+        if outcome.as_ref().is_err_and(service_off) {
+            self.set_service_off(true);
+        }
+    }
+
     pub async fn refresh_cloud_sync(&self) {
         let Some(engine) = cloud_engine() else { return };
         let Ok(state) = launcher::state() else { return };
@@ -229,7 +234,7 @@ impl Actions {
             }
         })
         .await;
-        fresh.service_off = fresh.signed_in && SERVICE_OFF.load(Ordering::Relaxed);
+        fresh.service_off = fresh.signed_in && self.station.peek().cloud_sync.service_off;
         let mut guard = self.station.clone().write_channel(AppChannel::CloudSync);
         if guard.cloud_sync != fresh {
             guard.cloud_sync = fresh;
@@ -246,8 +251,8 @@ impl Actions {
         })
         .await;
         match &report {
-            Ok(_) => SERVICE_OFF.store(false, Ordering::Relaxed),
-            Err(_) => note_service_off(&report),
+            Ok(_) => self.set_service_off(false),
+            Err(_) => self.note_service_off(&report),
         }
         self.refresh_cloud_sync().await;
         match report {
@@ -398,7 +403,7 @@ impl Actions {
         cluster_id: ClusterId,
         outcome: LauncherResult<SyncOutcome>,
     ) {
-        note_service_off(&outcome);
+        self.note_service_off(&outcome);
         self.refresh_cloud_sync().await;
         let name = state
             .clusters
@@ -477,7 +482,7 @@ impl Actions {
                 }
             })
             .await;
-            note_service_off(&done);
+            actions.note_service_off(&done);
             actions.refresh_cloud_sync().await;
             match done {
                 Ok(Some(outcome)) => {

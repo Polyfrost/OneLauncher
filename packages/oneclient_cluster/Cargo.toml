@@ -23,6 +23,7 @@ tokio.workspace = true
 
 bytes.workspace = true
 chrono.workspace = true
+dunce.workspace = true
 image.workspace = true
 reqwest.workspace = true
 regex.workspace = true

@@ -439,6 +439,7 @@ async fn populate(
             .await;
         }
         report.mods_left_out = drop_skipped_nested_mods(source, &game_dir, &choices.skip).await;
+        crate::migration::rebase_config_paths(source, &game_dir).await;
     }
 
     status.stage(match scanned.files.len() {

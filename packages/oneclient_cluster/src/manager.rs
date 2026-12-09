@@ -984,6 +984,7 @@ async fn copy_from_shared(
         }
         done += 1;
     }
+    crate::rebase::rebase_config_paths(shared, dest).await;
 
     let mut skipped = Vec::new();
     for name in worlds {
@@ -1106,6 +1107,44 @@ mod tests {
         assert!(!dest.join("saves/New/session.lock").exists());
         assert!(!dest.join("saves/junk").exists());
         assert!(!dest.join("screenshots").exists());
+    }
+
+    #[tokio::test]
+    async fn synced_config_paths_point_at_the_cluster_not_the_shared_folder() {
+        let shared = polyio::tempdir().await.expect("shared dir");
+        let dest = polyio::tempdir().await.expect("dest dir");
+        let (shared, dest) = (shared.dir_path(), dest.dir_path());
+        let shared_root = dunce::canonicalize(shared).unwrap();
+        let dest_root = dunce::canonicalize(dest).unwrap();
+
+        let data = "config/litematica/litematica_world.json";
+        polyio::create_dir_all(shared.join(data).parent().unwrap())
+            .await
+            .unwrap();
+        let json = serde_json::json!({
+            "last_directories": {
+                "schematic_load": shared_root.join("schematics").to_string_lossy(),
+            }
+        });
+        polyio::write(shared.join(data), json.to_string())
+            .await
+            .unwrap();
+
+        copy_from_shared(shared, dest, false, |_, _, _| {})
+            .await
+            .unwrap();
+
+        let synced: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dest.join(data)).unwrap()).unwrap();
+        assert_eq!(
+            synced["last_directories"]["schematic_load"],
+            dest_root.join("schematics").to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared.join(data)).unwrap(),
+            json.to_string(),
+            "the shared folder keeps its own paths"
+        );
     }
 
     #[tokio::test]

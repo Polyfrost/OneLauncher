@@ -75,11 +75,14 @@ impl Cli {
 
     #[must_use]
     pub fn launch_folder(&self) -> Option<String> {
-        self.launch.as_deref().and_then(oneclient_protocol::launch_folder).or_else(|| {
-            self.url
-                .as_deref()
-                .and_then(oneclient_protocol::parse_launch_url)
-        })
+        self.launch
+            .as_deref()
+            .and_then(oneclient_protocol::launch_folder)
+            .or_else(|| {
+                self.url
+                    .as_deref()
+                    .and_then(oneclient_protocol::parse_launch_url)
+            })
     }
 
     #[must_use]
@@ -482,5 +485,24 @@ mod tests {
             parse(&["--launch", "pack"]).window_request(),
             ipc::IpcCommand::Launch("pack".into()),
         );
+    }
+
+    #[test]
+    fn importing_from_minecraft_needs_no_files_and_takes_none() {
+        let strict = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("oneclient_cli").chain(args.iter().copied()))
+        };
+
+        let from_minecraft =
+            strict(&["package", "import", "c", "--from-minecraft", "-k", "shader"]);
+        assert!(matches!(
+            from_minecraft.map(|cli| cli.command),
+            Ok(Some(Command::Package(PackageCommand::Import {
+                from_minecraft: true,
+                ..
+            })))
+        ));
+        assert!(strict(&["package", "import", "c"]).is_err());
+        assert!(strict(&["package", "import", "c", "a.zip", "--from-minecraft"]).is_err());
     }
 }

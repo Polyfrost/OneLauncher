@@ -96,12 +96,14 @@ pub enum GameKey {
     Gpu,
     /// Feral GameMode on Linux, true or false
     Gamemode,
+    /// MangoHud performance overlay on Linux, true or false
+    Mangohud,
     /// What to do with package updates at launch: automatic, skip or prompt
     UpdateMode,
 }
 
 impl GameKey {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Memory,
         Self::Java,
         Self::JvmArgs,
@@ -114,6 +116,7 @@ impl GameKey {
         Self::HookPost,
         Self::Gpu,
         Self::Gamemode,
+        Self::Mangohud,
         Self::UpdateMode,
     ];
 
@@ -143,8 +146,12 @@ impl GameKey {
             Self::Gamemode => extra
                 .and_then(|extra| extra.enable_gamemode)
                 .map(|on| on.to_string()),
+            #[cfg(target_os = "linux")]
+            Self::Mangohud => extra
+                .and_then(|extra| extra.enable_mangohud)
+                .map(|on| on.to_string()),
             #[cfg(not(target_os = "linux"))]
-            Self::Gamemode => None,
+            Self::Gamemode | Self::Mangohud => None,
             Self::UpdateMode => profile
                 .browser_update_mode
                 .and_then(|mode| serde_json::to_value(mode).ok())
@@ -165,13 +172,15 @@ impl GameKey {
             Self::HookPre => to.hook_pre.clone_from(&from.hook_pre),
             Self::HookWrapper => to.hook_wrapper.clone_from(&from.hook_wrapper),
             Self::HookPost => to.hook_post.clone_from(&from.hook_post),
-            Self::Gpu | Self::Gamemode => {
+            Self::Gpu | Self::Gamemode | Self::Mangohud => {
                 let mut extra = to.os_extra.clone().unwrap_or_default();
                 let defaults = from.os_extra.clone().unwrap_or_default();
                 match self {
                     Self::Gpu => extra.gpu = defaults.gpu,
                     #[cfg(target_os = "linux")]
-                    _ => extra.enable_gamemode = defaults.enable_gamemode,
+                    Self::Gamemode => extra.enable_gamemode = defaults.enable_gamemode,
+                    #[cfg(target_os = "linux")]
+                    _ => extra.enable_mangohud = defaults.enable_mangohud,
                     #[cfg(not(target_os = "linux"))]
                     _ => {}
                 }
@@ -236,8 +245,18 @@ impl GameKey {
                     ..os_extra.unwrap_or_default()
                 });
             }
+            #[cfg(target_os = "linux")]
+            Self::Mangohud => {
+                let enabled = value.map(parse_bool).transpose()?;
+                update.os_extra = Patch::Set(SettingsOsExtra {
+                    enable_mangohud: enabled,
+                    ..os_extra.unwrap_or_default()
+                });
+            }
             #[cfg(not(target_os = "linux"))]
             Self::Gamemode => bail!("GameMode is only available on Linux"),
+            #[cfg(not(target_os = "linux"))]
+            Self::Mangohud => bail!("MangoHud is only available on Linux"),
             Self::UpdateMode => update.browser_update_mode = parse(value, parse_update_mode)?,
         }
         Ok(update)
@@ -465,7 +484,10 @@ pub(super) async fn cluster(
         GameSettingsCommand::Set { key, value } => {
             let own = own_profile(state, cluster).await?;
             ensure_profile(state, cluster, &global).await?;
-            let update = key.update(Some(&value), own.and_then(|p| p.os_extra))?;
+            let os_extra = own
+                .and_then(|p| p.os_extra)
+                .or_else(|| global.os_extra.clone());
+            let update = key.update(Some(&value), os_extra)?;
             state.clusters.update_profile(cluster.id, update).await?;
             out.line(format!(
                 "Set {} to {} for {}",
@@ -479,9 +501,12 @@ pub(super) async fn cluster(
             let own = own_profile(state, cluster).await?;
             ensure_profile(state, cluster, &global).await?;
             let update = match key {
-                GameKey::Gpu | GameKey::Gamemode => {
+                GameKey::Gpu | GameKey::Gamemode | GameKey::Mangohud => {
                     let mut own = own.unwrap_or_else(|| global.clone());
-                    key.copy(&GameSettingsProfile::default_global_profile(), &mut own);
+                    if own.os_extra.is_none() {
+                        own.os_extra.clone_from(&global.os_extra);
+                    }
+                    key.copy(&global, &mut own);
                     ProfileUpdate {
                         os_extra: match own.os_extra {
                             Some(extra) => Patch::Set(extra),
@@ -520,7 +545,9 @@ async fn ensure_profile(
 fn show(profile: &GameSettingsProfile, own: Option<Option<&GameSettingsProfile>>, out: &Output) {
     let rows: Vec<Vec<String>> = GameKey::ALL
         .iter()
-        .filter(|key| cfg!(target_os = "linux") || **key != GameKey::Gamemode)
+        .filter(|key| {
+            cfg!(target_os = "linux") || !matches!(key, GameKey::Gamemode | GameKey::Mangohud)
+        })
         .map(|key| {
             let value = key.read(profile).unwrap_or_else(|| dim("unset"));
             let mut row = vec![bold(key.name()), value];

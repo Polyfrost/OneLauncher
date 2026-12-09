@@ -251,7 +251,7 @@ fn crash_report(crash: &GameCrash) -> String {
     if !crash.excerpt.is_empty() {
         lines.push(console::style("Last lines of the log:").dim().to_string());
         for line in &crash.excerpt {
-            lines.push(format!("    {}", strip_formatting(line)));
+            lines.push(format!("    {}", oneclient_common::strip_formatting(line)));
         }
     }
 
@@ -271,20 +271,6 @@ fn crash_report(crash: &GameCrash) -> String {
     );
 
     lines.join("\n")
-}
-
-/// Minecraft colours text with a section sign followed by one code character
-fn strip_formatting(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c == '§' {
-            chars.next();
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 fn ask(request: &PromptRequest) -> Option<Answer> {

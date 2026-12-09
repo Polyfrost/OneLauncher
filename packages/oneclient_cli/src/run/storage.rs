@@ -25,7 +25,7 @@ pub enum StorageCommand {
         /// Only cached downloads no cluster uses
         #[arg(long)]
         cache: bool,
-        /// Only content left behind by old clusters and unused natives
+        /// Only files left behind by old clusters, and natives folders no game version uses
         #[arg(long)]
         leftovers: bool,
     },
@@ -140,7 +140,10 @@ pub(super) async fn run(
             }
             if leftovers || both {
                 let removed = oneclient_core::storage::clean_cluster_leftovers(state).await?;
-                out.line(format!("Removed {removed} leftover files"));
+                let noun = if removed == 1 { "item" } else { "items" };
+                out.line(format!(
+                    "Removed {removed} leftover {noun}, old cluster files and unused natives folders"
+                ));
             }
             super::clusters_changed(state);
             Ok(())

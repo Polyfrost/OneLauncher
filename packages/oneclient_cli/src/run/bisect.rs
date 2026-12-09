@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use clap::Subcommand;
-use oneclient_core::{BisectAnswer, BisectRole, BisectStatus, Cluster, LauncherState};
+use oneclient_core::{BisectAnswer, BisectRole, BisectStage, BisectStatus, Cluster, LauncherState};
 use serde::{Deserialize, Serialize};
 
 use super::find_cluster;
@@ -19,6 +19,10 @@ pub enum BisectCommand {
     Broken { cluster: String },
     /// Everything worked on the last launch
     Works { cluster: String },
+    /// A different crash or bug got in the way, so the last launch could not show the problem
+    Unsure { cluster: String },
+    /// Keep the found mods off and search the rest for a different problem
+    Continue { cluster: String },
     /// The last launch crashed because a mod that was off is missing, keep it on and launch again
     KeepOn {
         cluster: String,
@@ -74,8 +78,22 @@ pub(super) async fn run(
             print(state, &cluster, &status?, out);
             Ok(())
         }
-        BisectCommand::Broken { cluster } => answer(state, &cluster, true, out).await,
-        BisectCommand::Works { cluster } => answer(state, &cluster, false, out).await,
+        BisectCommand::Broken { cluster } => {
+            answer(state, &cluster, BisectAnswer::Broken, out).await
+        }
+        BisectCommand::Works { cluster } => answer(state, &cluster, BisectAnswer::Works, out).await,
+        BisectCommand::Unsure { cluster } => {
+            answer(state, &cluster, BisectAnswer::Unsure, out).await
+        }
+        BisectCommand::Continue { cluster } => {
+            let (cluster, status) = running(state, &cluster).await?;
+            if !status.can_continue {
+                bail!("there is nothing to keep looking for yet, finish this search first");
+            }
+            let status = oneclient_core::continue_bisect(state, cluster.id).await?;
+            print(state, &cluster, &status, out);
+            Ok(())
+        }
         BisectCommand::KeepOn {
             cluster,
             mods,
@@ -164,7 +182,7 @@ async fn running(
 async fn answer(
     state: &Arc<LauncherState>,
     query: &str,
-    broken: bool,
+    answer: BisectAnswer,
     out: &Output,
 ) -> anyhow::Result<()> {
     let (cluster, status) = running(state, query).await?;
@@ -180,11 +198,6 @@ async fn answer(
     if status.suggestion.is_some() {
         oneclient_core::decline_bisect_suggestion(state, cluster.id).await?;
     }
-    let answer = if broken {
-        BisectAnswer::Broken
-    } else {
-        BisectAnswer::Works
-    };
     let status = oneclient_core::answer_bisect(state, cluster.id, answer).await?;
     print(state, &cluster, &status, out);
     Ok(())
@@ -265,12 +278,25 @@ fn print(state: &LauncherState, cluster: &Cluster, status: &BisectStatus, out: &
         )
     } else if status.awaiting_answer() {
         format!(
-            "Did the problem happen? Run {} or {}. If it crashed because a mod is missing, {} or {}. {} asks next time",
+            "Did the problem happen? Run {} or {}, or {} if something else got in the way. If it crashed because a mod is missing, {} or {}. {} asks next time",
             cli("broken"),
             cli("works"),
+            cli("unsure"),
             cli("keep-on <mods>"),
             cli("keep-on --cleared"),
             cli("skip")
+        )
+    } else if status.stage == BisectStage::Halted {
+        format!(
+            "Run {} to answer the last launch again, or {} to search every mod again",
+            cli("undo"),
+            cli("restart")
+        )
+    } else if found(status) && status.can_continue {
+        format!(
+            "Run {} to turn the found mods off and the rest back on, or {} to look for another problem",
+            cli("stop --disable-found"),
+            cli("continue")
         )
     } else if found(status) {
         format!(

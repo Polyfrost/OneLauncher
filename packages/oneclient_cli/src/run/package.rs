@@ -81,7 +81,7 @@ pub enum PackageCommand {
         /// Put a data pack into this world
         #[arg(short, long)]
         world: Option<String>,
-        /// Install even when the package is known to cause problems or replaces a bundled version
+        /// Install even when the package is known to cause problems, does not fit the cluster or replaces a bundled version
         #[arg(long)]
         force: bool,
         /// The id is a mod id from a crash report, find the Modrinth project that provides it
@@ -91,10 +91,13 @@ pub enum PackageCommand {
     /// Add package files from disk to a cluster
     Import {
         cluster: String,
-        #[arg(required = true)]
+        #[arg(required_unless_present = "from_minecraft")]
         files: Vec<PathBuf>,
         #[arg(short, long, value_enum, default_value_t = Kind::Mod)]
         kind: Kind,
+        /// Copy every resource pack or shader from the Minecraft launcher's folder, pick which with --kind
+        #[arg(long, conflicts_with = "files")]
+        from_minecraft: bool,
     },
     /// Remove packages from a cluster
     #[command(visible_alias = "rm")]
@@ -307,16 +310,7 @@ pub(super) async fn run(
             }
             let mut packages = installed(state, &cluster).await?;
             packages.retain(|(_, p)| kind.is_none_or(|kind| p.content_type == kind));
-            let folders = if kind.is_none_or(|kind| kind == ContentType::ResourcePack) {
-                oneclient_core::game::list_folder_packs(
-                    &state.services,
-                    &cluster,
-                    ContentType::ResourcePack,
-                )
-                .await
-            } else {
-                Vec::new()
-            };
+            let folders = folder_packs(state, &cluster, kind).await;
             if packages.is_empty() && folders.is_empty() {
                 out.line(format!("{} has no packages", cluster.name));
                 return Ok(());
@@ -352,9 +346,9 @@ pub(super) async fn run(
                         )
                     })
                     .collect();
-                lines.extend(folders.iter().map(|pack| {
+                lines.extend(folders.iter().map(|(content_type, pack)| {
                     (
-                        ContentType::ResourcePack as u8,
+                        *content_type as u8,
                         pack.name.to_lowercase(),
                         folder_export_line(pack),
                     )
@@ -422,15 +416,15 @@ pub(super) async fn run(
                     row
                 })
                 .collect();
-            rows.extend(folders.iter().map(|pack| {
+            rows.extend(folders.iter().map(|(content_type, pack)| {
                 let mut row = vec![
                     if pack.enabled {
-                        bold(&pack.name)
+                        bold(oneclient_common::strip_formatting(&pack.name))
                     } else {
-                        dim(&pack.name)
+                        dim(oneclient_common::strip_formatting(&pack.name))
                     },
                     dim("folder pack"),
-                    ContentType::ResourcePack.to_string(),
+                    content_type.to_string(),
                     String::new(),
                     if pack.enabled {
                         good("enabled")
@@ -504,10 +498,30 @@ pub(super) async fn run(
             cluster,
             files,
             kind,
+            from_minecraft,
         } => {
             let cluster = find_cluster(state, &cluster).await?;
             let ctx = state.services.content();
             let kind = ContentType::from(kind);
+            let files = if from_minecraft {
+                let noun = match kind {
+                    ContentType::ResourcePack => "resource packs",
+                    ContentType::Shader => "shaders",
+                    _ => bail!("--from-minecraft takes --kind resourcepack or --kind shader"),
+                };
+                match oneclient_core::vanilla_pack_files(kind)
+                    .await
+                    .context("could not read your Minecraft folder")?
+                {
+                    Some((_, files)) if !files.is_empty() => files,
+                    Some((folder, _)) => {
+                        bail!("no {noun} found in {}", folder.display())
+                    }
+                    None => bail!("no Minecraft folder was found on this computer"),
+                }
+            } else {
+                files
+            };
             let files: Vec<(PathBuf, ContentType)> = files
                 .into_iter()
                 .map(|file| (dunce::canonicalize(&file).unwrap_or(file), kind))
@@ -546,11 +560,11 @@ pub(super) async fn run(
             let ctx = state.services.content();
             let bundled = Bundled::load(state, &cluster).await;
             for query in packages {
-                if let Some(pack) = folder_pack(state, &cluster, &query).await {
+                if let Some((content_type, pack)) = folder_pack(state, &cluster, &query).await {
                     oneclient_core::game::remove_folder_pack(
                         &state.services,
                         &cluster,
-                        ContentType::ResourcePack,
+                        content_type,
                         &pack.name,
                         pack.enabled,
                     )
@@ -903,7 +917,23 @@ async fn package_meta(
             Err(err) => tracing::warn!("could not load {provider} package names: {err:#}"),
         }
     }
+    let local: Vec<String> = packages
+        .iter()
+        .filter(|p| p.provider.is_none())
+        .map(|p| p.hash.clone())
+        .collect();
+    match oneclient_content::packages::fetch_package_meta(ctx, ProviderId::Local, &local).await {
+        Ok(metas) => meta.extend(metas),
+        Err(err) => tracing::warn!("could not load local package names: {err:#}"),
+    }
     meta
+}
+
+fn meta_key(package: &LinkedArtifactInfo) -> &str {
+    match package.provider {
+        Some(_) => package.project_id.as_deref().unwrap_or_default(),
+        None => &package.hash,
+    }
 }
 
 fn export_line(
@@ -937,7 +967,7 @@ fn export_line(
     segments.extend(url);
     segments.extend(version);
     segments.extend(
-        meta.get(id)
+        meta.get(meta_key(package))
             .map(|meta| &meta.author)
             .filter(|author| !author.is_empty())
             .map(|author| format!("by {author}")),
@@ -956,7 +986,7 @@ fn export_line(
 fn folder_export_line(pack: &FolderPack) -> String {
     format!(
         "- {} | Folder pack | {}",
-        pack.name,
+        oneclient_common::strip_formatting(&pack.name),
         if pack.enabled { "enabled" } else { "disabled" }
     )
 }
@@ -977,17 +1007,34 @@ fn list_header(cluster: &Cluster) -> String {
     )
 }
 
-async fn folder_pack(state: &LauncherState, cluster: &Cluster, query: &str) -> Option<FolderPack> {
-    let mut packs: Vec<FolderPack> = oneclient_core::game::list_folder_packs(
-        &state.services,
-        cluster,
-        ContentType::ResourcePack,
-    )
-    .await
-    .into_iter()
-    .filter(|pack| pack.name == query)
-    .collect();
-    packs.sort_by_key(|pack| !pack.enabled);
+async fn folder_packs(
+    state: &LauncherState,
+    cluster: &Cluster,
+    kind: Option<ContentType>,
+) -> Vec<(ContentType, FolderPack)> {
+    let mut packs = Vec::new();
+    for content_type in [ContentType::ResourcePack, ContentType::Shader] {
+        if kind.is_none_or(|kind| kind == content_type) {
+            let found =
+                oneclient_core::game::list_folder_packs(&state.services, cluster, content_type)
+                    .await;
+            packs.extend(found.into_iter().map(|pack| (content_type, pack)));
+        }
+    }
+    packs
+}
+
+async fn folder_pack(
+    state: &LauncherState,
+    cluster: &Cluster,
+    query: &str,
+) -> Option<(ContentType, FolderPack)> {
+    let mut packs: Vec<_> = folder_packs(state, cluster, None)
+        .await
+        .into_iter()
+        .filter(|(_, pack)| pack.name == query)
+        .collect();
+    packs.sort_by_key(|(_, pack)| !pack.enabled);
     packs.into_iter().next()
 }
 
@@ -999,14 +1046,14 @@ async fn toggle_folder_pack(
     out: &Output,
 ) -> anyhow::Result<bool> {
     let cluster = find_cluster(state, query_cluster).await?;
-    let Some(pack) = folder_pack(state, &cluster, query).await else {
+    let Some((content_type, pack)) = folder_pack(state, &cluster, query).await else {
         return Ok(false);
     };
     if pack.enabled != enabled {
         oneclient_core::game::set_folder_pack_enabled(
             &state.services,
             &cluster,
-            ContentType::ResourcePack,
+            content_type,
             &pack.name,
             enabled,
         )
@@ -1032,13 +1079,12 @@ async fn installed(
     Ok(packages
         .into_iter()
         .map(|package| {
-            let name = package
-                .project_id
-                .as_ref()
-                .and_then(|id| meta.get(id).map(|meta| meta.name.clone()))
+            let name = meta
+                .get(meta_key(&package))
+                .map(|meta| meta.name.clone())
                 .or_else(|| package.display_name.clone())
                 .unwrap_or_else(|| package.file_name.clone());
-            (name, package)
+            (oneclient_common::strip_formatting(&name), package)
         })
         .collect())
 }
@@ -1130,10 +1176,13 @@ async fn search(state: &Arc<LauncherState>, args: SearchArgs, out: &Output) -> a
         lines.push(format!("  {}", accent(&project.slug)));
         lines.push(String::new());
     }
+    let count = match (page.items.len(), page.total) {
+        (_, 1) => "1 result".to_string(),
+        (shown, total) if shown == total => format!("{total} results"),
+        (shown, total) => format!("{shown} of {total} results"),
+    };
     lines.push(dim(format!(
-        "{} of {} results, details with `oneclient_cli package info <slug>`",
-        page.items.len(),
-        page.total
+        "{count}, details with `oneclient_cli package info <slug>`"
     )));
     out.line(lines.join("\n"));
     Ok(())
@@ -1266,15 +1315,20 @@ async fn install(
         cluster.id,
         world,
         force,
-        oneclient_core::install::IncompatibleMode::Refuse,
+        if force {
+            oneclient_core::install::IncompatibleMode::Allow
+        } else {
+            oneclient_core::install::IncompatibleMode::Ask
+        },
         &oneclient_core::install::InstallText::ENGLISH,
     )
     .await
     {
         Ok(install) => install,
-        Err(oneclient_core::install::InstallBlocked::Incompatible { name }) => {
-            bail!("{name} does not fit {}", cluster.name)
-        }
+        Err(oneclient_core::install::InstallBlocked::Incompatible { name }) => bail!(
+            "{name} is not made for {}, add --force to install it anyway",
+            list_header(&cluster)
+        ),
         Err(oneclient_core::install::InstallBlocked::Flagged(flagged)) => bail!(
             "{} is known to cause problems on {}{}, add --force to install it anyway",
             flagged.name,

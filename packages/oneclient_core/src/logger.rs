@@ -177,6 +177,11 @@ pub fn init() -> LauncherResult<()> {
 }
 
 pub fn init_filtered(filter: impl FnOnce() -> String) -> LauncherResult<()> {
+    #[cfg(debug_assertions)]
+    let outcome = Ok(());
+    #[cfg(not(debug_assertions))]
+    let outcome;
+
     // `RUST_LOG` wins outright rather than merging appending ours would quietly
     // override the targets the user asked for
     let directives = std::env::var(EnvFilter::DEFAULT_ENV)
@@ -212,22 +217,17 @@ pub fn init_filtered(filter: impl FnOnce() -> String) -> LauncherResult<()> {
 
     #[cfg(not(debug_assertions))]
     {
-        let logs_dir = oneclient_common::paths::logs_dir()?;
-        std::fs::create_dir_all(&logs_dir)?;
-
-        let log_path = logs_dir.join(format!(
-            "{}.log",
-            chrono::Local::now().to_rfc3339().replace(':', "-")
-        ));
-
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
-
-        let file_layer = tracing_subscriber::fmt::layer()
-            .with_ansi(false)
-            .with_writer(file);
+        let (file_layer, log_file) = match open_log_file() {
+            Ok((path, file)) => (
+                Some(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(file),
+                ),
+                Ok(path),
+            ),
+            Err(err) => (None, Err(err)),
+        };
 
         tracing_subscriber::registry()
             .with(filter)
@@ -237,7 +237,11 @@ pub fn init_filtered(filter: impl FnOnce() -> String) -> LauncherResult<()> {
             .with(sentry_layer)
             .init();
 
-        tracing::info!(path = %log_path.display(), "writing logs to file");
+        match &log_file {
+            Ok(path) => tracing::info!(path = %path.display(), "writing logs to file"),
+            Err(err) => tracing::error!("could not open a log file: {err}"),
+        }
+        outcome = log_file.map(|_| ());
     }
 
     let previous = std::panic::take_hook();
@@ -254,5 +258,23 @@ pub fn init_filtered(filter: impl FnOnce() -> String) -> LauncherResult<()> {
         std::env::consts::ARCH,
     );
 
-    Ok(())
+    outcome
+}
+
+#[cfg(not(debug_assertions))]
+fn open_log_file() -> LauncherResult<(std::path::PathBuf, std::fs::File)> {
+    let logs_dir = oneclient_common::paths::logs_dir()?;
+    std::fs::create_dir_all(&logs_dir)?;
+
+    let log_path = logs_dir.join(format!(
+        "{}.log",
+        chrono::Local::now().to_rfc3339().replace(':', "-")
+    ));
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+
+    Ok((log_path, file))
 }

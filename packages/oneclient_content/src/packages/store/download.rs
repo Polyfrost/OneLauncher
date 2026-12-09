@@ -4,6 +4,8 @@ use oneclient_db::models::ArtifactRow;
 use super::paths::{artifact_absolute_path, cache_file_path, relative_cache_path};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::modpacks::BlockedFile;
+use crate::packages::error::PackageError;
 use crate::packages::types::{ExternalFile, VersionDetail, VersionFile};
 use oneclient_common::domain::{ContentType, ProviderId};
 use oneclient_events::GroupedProgressChild;
@@ -64,6 +66,22 @@ pub async fn download_version_file(
                 return Ok(row);
             }
         }
+    }
+
+    // curseforge hands out no url when the author turned off third-party downloads
+    if file.url.is_empty() {
+        return Err(PackageError::DownloadBlocked(Box::new(BlockedFile {
+            project_id: project_id.to_string(),
+            version_id: version.version_id.clone(),
+            project_name: file.file_name.clone(),
+            file_name: file.file_name.clone(),
+            path: file.file_name.clone(),
+            sha1: hash,
+            size: file.size,
+            content_type,
+            page_url: None,
+        }))
+        .into());
     }
 
     let dest = cache_file_path(

@@ -40,6 +40,7 @@ pub use settings::{
     collect_settings, is_setting_path,
 };
 
+pub(crate) use curseforge::download_page;
 pub use install::{
     ModpackInstallReport, find_blocked_downloads, import_blocked_files, install_modpack,
     store_modpack_archive,

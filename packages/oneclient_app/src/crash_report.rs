@@ -1,8 +1,15 @@
 use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::panic::PanicHookInfo;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+#[cfg(target_os = "linux")]
+use directories::BaseDirs;
 
 pub const REPORT_FILE: &str = "OneClient-crash.txt";
 
@@ -39,10 +46,19 @@ pub fn stage(stage: &'static str) {
     );
     let prepared = Box::new(Prepared {
         stage,
-        path: std::env::temp_dir().join(REPORT_FILE),
+        path: report_dir().join(REPORT_FILE),
         header,
     });
     CURRENT.store(Box::into_raw(prepared), Ordering::Release);
+}
+
+// /tmp is shared between users on Linux; Windows and macOS temp dirs are per-user.
+fn report_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(dirs) = BaseDirs::new() {
+        return dirs.cache_dir().to_path_buf();
+    }
+    std::env::temp_dir()
 }
 
 pub fn done() {
@@ -81,9 +97,26 @@ fn report(prepared: &Prepared, info: &PanicHookInfo<'_>) {
         std::backtrace::Backtrace::force_capture()
     );
 
-    let saved = std::fs::write(&prepared.path, &text).is_ok();
+    let saved = create(&prepared.path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .is_ok();
     eprintln!("{text}");
+    notify(prepared, &summary, saved);
+}
 
+fn create(path: &Path) -> std::io::Result<File> {
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)
+}
+
+fn notify(prepared: &Prepared, summary: &str, saved: bool) {
     if cfg!(not(debug_assertions)) {
         let mut message = format!(
             "OneClient crashed while {}.\n\n{summary}\n\n",
@@ -127,7 +160,6 @@ fn show_error(_message: &str) {}
 #[cfg(windows)]
 mod native {
     use std::ffi::c_int;
-    use std::fs::File;
     use std::io::Write;
 
     const SIGABRT: c_int = 22;
@@ -160,14 +192,18 @@ mod native {
         let Some(prepared) = super::current() else {
             return;
         };
-        if let Ok(mut file) = File::create(&prepared.path) {
-            let _ = file.write_all(prepared.header.as_bytes());
-            let _ = file.write_all(cause.as_bytes());
-        }
+        let saved = super::create(&prepared.path)
+            .and_then(|mut file| {
+                file.write_all(prepared.header.as_bytes())?;
+                file.write_all(cause.as_bytes())?;
+                file.write_all(b"\n")
+            })
+            .is_ok();
+        super::notify(prepared, cause, saved);
     }
 
     extern "C" fn on_abort(_sig: c_int) {
-        write("a native component called abort()\n");
+        write("a native component called abort()");
     }
 
     extern "C" fn on_invalid_parameter(
@@ -177,7 +213,7 @@ mod native {
         line: u32,
         reserved: usize,
     ) {
-        write("the C runtime rejected an invalid parameter\n");
+        write("the C runtime rejected an invalid parameter");
         unsafe { _invoke_watson(expression, function, file, line, reserved) }
     }
 }

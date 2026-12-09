@@ -833,11 +833,11 @@ mod tests {
     }
 
     #[test]
-    fn a_startup_download_says_what_the_button_is_waiting_for() {
+    fn a_startup_sync_says_what_the_button_is_waiting_for() {
         let game = GameState::default();
         assert_eq!(
             launch_button_state(&game, 1, true, false),
-            ("Downloading", false)
+            ("Syncing", false)
         );
 
         let mut running = GameState::default();

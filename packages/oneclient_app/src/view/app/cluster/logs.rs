@@ -8,8 +8,8 @@ use oneclient_core::{LogFileInfo, LogKind, LogLevel, LogTrim};
 
 use crate::components::upload_mclogs::UploadToMclogs;
 use crate::components::{
-    Button, Icon, IconType, LogViewer, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea, Segment,
-    SegmentedControl, TextInput,
+    Button, Icon, IconType, LogViewer, OVERLAY_BASE_LEVEL, OVERLAY_MAX_LEVEL, OverlayPopup,
+    ScrollArea, Segment, SegmentedControl, TextInput, use_transient_escape,
 };
 use crate::hooks::{
     ClusterLogsQuery, LogAction, UploadLogKeys, UseLogAction, UseUploadLog,
@@ -621,6 +621,51 @@ mod toolbar_tests {
     use std::time::Duration;
 
     #[test]
+    fn escape_closes_the_log_picker_before_its_workspace() {
+        fn app() -> impl IntoElement {
+            crate::hooks::use_provide_station(|| {
+                let mut app = crate::state::AppState::default();
+                app.settings.settings.animations_enabled = false;
+                app
+            });
+            crate::hooks::use_provide_overlay_claims();
+            let mut open = use_consume::<State<bool>>();
+            let category = use_state(|| Category::Logs);
+            rect().maybe_child(open().then(|| {
+                OverlayPopup::new()
+                    .overlay_level(7)
+                    .on_close(move |()| open.set(false))
+                    .child(LogPicker {
+                        label: "Latest log".into(),
+                        files: Vec::new(),
+                        category,
+                        width: Size::px(280.),
+                        on_select: (|_: PathBuf| {}).into(),
+                    })
+            }))
+        }
+
+        let (mut runner, open) = TestingRunner::new(
+            app,
+            (460., 480.).into(),
+            |runner| runner.provide_root_context(|| State::create(true)),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 5);
+        runner.click_cursor((32., 14.));
+        runner.run_in(|| assert!(!crate::components::overlay_is_topmost(7)));
+        runner.press_key(Key::Named(NamedKey::Escape));
+        runner.poll_n(Duration::ZERO, 3);
+        runner.run_in(|| {
+            assert!(*open.peek());
+            assert!(crate::components::overlay_is_topmost(7));
+        });
+        runner.press_key(Key::Named(NamedKey::Escape));
+        runner.poll_n(Duration::ZERO, 3);
+        runner.run_in(|| assert!(!*open.peek()));
+    }
+
+    #[test]
     fn compact_log_filters_leave_the_search_and_upload_row() {
         for (width, compact) in [(480., true), (800., false)] {
             let (mut test, ()) = TestingRunner::new(
@@ -685,9 +730,13 @@ impl Component for LogPicker {
         let files = self.files.clone();
         let on_select = self.on_select.clone();
         // Stays usable with an empty list the category selector lives inside the panel
-        let is_open = open();
+        let requested_open = open();
+        let (is_open, escape) = use_transient_escape(OVERLAY_MAX_LEVEL, requested_open);
 
         use_overlay_claim_when(is_open);
+        if requested_open && !is_open {
+            open.set(false);
+        }
 
         let query = SearchQuery::new(&filter.read());
         let no_files = files.is_empty();
@@ -724,8 +773,9 @@ impl Component for LogPicker {
         rect()
             .width(self.width.clone())
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
-                if e.key == Key::Named(NamedKey::Escape) {
-                    open.set_if_modified(false);
+                if e.key == Key::Named(NamedKey::Escape) && *open.peek() && escape.is_topmost() {
+                    open.set(false);
+                    a11y_id.request_focus();
                 }
             })
             .child(

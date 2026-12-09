@@ -48,7 +48,7 @@ mod notifications;
 mod onedrive_warning;
 mod optional_mods_popup;
 mod overlay_popup;
-pub(crate) use overlay_popup::{MountedDialog, mounted_dialogs};
+pub(crate) use overlay_popup::{MountedDialog, mounted_dialogs, use_transient_escape};
 mod package_delete_dialog;
 mod package_row;
 mod package_update_popup;

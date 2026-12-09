@@ -161,7 +161,7 @@ pub(super) fn is_inside_popup() -> bool {
     try_consume_context::<ContainingDialog>().is_some()
 }
 
-pub(super) fn use_transient_escape(level: u8, open: bool) -> (bool, EscapeOwner) {
+pub(crate) fn use_transient_escape(level: u8, open: bool) -> (bool, EscapeOwner) {
     let dialog = try_consume_context::<ContainingDialog>().map(|dialog| dialog.0);
     let top = try_consume_root_context::<MountedDialog>();
     // When a workspace opens over a retained page, remove the page's popover
@@ -172,14 +172,14 @@ pub(super) fn use_transient_escape(level: u8, open: bool) -> (bool, EscapeOwner)
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct EscapeOwner {
+pub(crate) struct EscapeOwner {
     window: u64,
     id: u64,
     mounted: Option<MountedDialog>,
 }
 
 impl EscapeOwner {
-    pub(super) fn is_topmost(self) -> bool {
+    pub(crate) fn is_topmost(self) -> bool {
         top_escape_owner(self.window, self.mounted).is_some_and(|entry| entry.id == self.id)
     }
 

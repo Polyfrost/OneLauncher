@@ -26,6 +26,7 @@ use crate::ui::{
 use crate::utils::{
     ClusterGroups, GridSelection, ReleaseLine, default_line, default_loader, default_version_key,
     format_duration, line_title, resolve_cluster, sort_clusters_for_home, split_clusters,
+    version_sort_key,
 };
 use crate::view::app::clusters::CreateInstanceModal;
 use crate::view::app::{launch_button_state, launch_syncing, use_shared_dir_taken};
@@ -518,13 +519,10 @@ pub(crate) fn shown<'a>(
     list
 }
 
-/// Orders Minecraft versions numerically, so `1.21.10` comes after `1.21.2`; versions that
+/// Orders Minecraft versions numerically, so `1.21.10` comes after `1.21.2`, and versions that
 /// don't parse, like snapshots, go last either way
 fn compare_versions(a: &str, b: &str, newest_first: bool) -> std::cmp::Ordering {
-    let key = |version: &str| {
-        oneclient_common::version::parse_mc_version(version)
-            .map(|v| (v.major, v.minor.unwrap_or(0), v.patch.unwrap_or(0)))
-    };
+    let key = |version: &str| Some(version_sort_key(version)).filter(|key| *key != (0, 0, 0));
     match (key(a), key(b)) {
         (Some(a), Some(b)) if newest_first => b.cmp(&a),
         (Some(a), Some(b)) => a.cmp(&b),

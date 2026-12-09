@@ -34,8 +34,8 @@ pub async fn rebase_config_paths(source: &Path, dest: &Path) {
 }
 
 fn rebase_blocking(source: &Path, dest: &Path) -> Vec<PathBuf> {
-    let source_config = source.join("config");
-    if !source_config.is_dir() {
+    let dest_config = dest.join("config");
+    if !std::fs::symlink_metadata(&dest_config).is_ok_and(|m| m.is_dir()) {
         return Vec::new();
     }
     let pairs = replacements(source, dest);
@@ -43,19 +43,20 @@ fn rebase_blocking(source: &Path, dest: &Path) -> Vec<PathBuf> {
         return Vec::new();
     }
 
+    let source_config = source.join("config");
     let mut rewritten = Vec::new();
-    for file in text_files(&source_config) {
-        let Ok(relative) = file.strip_prefix(&source_config) else {
+    for target in text_files(&dest_config) {
+        let Ok(relative) = target.strip_prefix(&dest_config) else {
             continue;
         };
-        let target = dest.join("config").join(relative);
-        if !std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file()) {
-            continue;
-        }
         let Ok(copied) = std::fs::read_to_string(&target) else {
             continue;
         };
-        if std::fs::read_to_string(&file).ok().as_deref() != Some(copied.as_str()) {
+        if std::fs::read_to_string(source_config.join(relative))
+            .ok()
+            .as_deref()
+            != Some(copied.as_str())
+        {
             continue;
         }
         let mut updated = copied.clone();
@@ -80,6 +81,9 @@ const IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
 fn replacements(source: &Path, dest: &Path) -> Vec<(String, String)> {
     let dest = dunce::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
     let dest = trim_separator(&dest.to_string_lossy()).to_string();
+    if dest.contains('"') {
+        return Vec::new();
+    }
 
     let mut sources = vec![source.to_path_buf()];
     if let Ok(canonical) = dunce::canonicalize(source) {
@@ -131,10 +135,14 @@ fn replace_root(text: &str, from: &str, to: &str, ignore_case: bool) -> String {
     while let Some(found) = haystack[pos..].find(&needle) {
         let index = pos + found;
         let end = index + needle.len();
-        let boundary = text[end..]
+        let starts = text[..index].chars().next_back().is_none_or(|c| {
+            matches!(c, '"' | '\'' | '=' | ':' | ',' | ';' | '[' | '(') || c.is_whitespace()
+        });
+        let ends = text[end..]
             .chars()
             .next()
             .is_none_or(|c| matches!(c, '/' | '\\' | '"' | '\'' | ',' | ';') || c.is_whitespace());
+        let boundary = starts && ends;
         out.push_str(&text[pos..index]);
         out.push_str(if boundary { to } else { &text[index..end] });
         pos = end;
@@ -180,10 +188,19 @@ mod tests {
 
     #[test]
     fn only_whole_roots_are_replaced() {
-        let text = r#"{"a": "/home/u/.minecraft/schematics", "b": "/home/u/.minecraft2/x", "c": "/home/u/.minecraft"}"#;
+        let text = r#"{"a": "/home/u/.minecraft/schematics", "b": "/home/u/.minecraft2/x", "c": "/home/u/.minecraft", "d": "/backup/home/u/.minecraft/x"}"#;
         assert_eq!(
             replace_root(text, "/home/u/.minecraft", "/data/oneclient", false),
-            r#"{"a": "/data/oneclient/schematics", "b": "/home/u/.minecraft2/x", "c": "/data/oneclient"}"#
+            r#"{"a": "/data/oneclient/schematics", "b": "/home/u/.minecraft2/x", "c": "/data/oneclient", "d": "/backup/home/u/.minecraft/x"}"#
+        );
+        assert_eq!(
+            replace_root(
+                "dir=/home/u/.minecraft/x",
+                "/home/u/.minecraft",
+                "/data",
+                false
+            ),
+            "dir=/data/x"
         );
     }
 
@@ -225,6 +242,46 @@ mod tests {
             .is_empty()
         );
         assert!(!replacements(Path::new("/data/game"), Path::new("/data/game2")).is_empty());
+    }
+
+    #[test]
+    fn a_destination_that_needs_escaping_is_left_alone() {
+        assert!(replacements(Path::new("/data/game"), Path::new("/data/\"quoted\"")).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_config_folders_are_rewritten_in_the_copy_only() {
+        let src = polyio::tempdir().await.expect("src dir");
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let linked = polyio::tempdir().await.expect("linked dir");
+        let (src, dst, linked) = (src.dir_path(), dst.dir_path(), linked.dir_path());
+        let src_root = dunce::canonicalize(src).unwrap();
+        let dst_root = dunce::canonicalize(dst).unwrap();
+        let json = serde_json::json!({ "dir": src_root.join("schematics") }).to_string();
+
+        std::fs::write(linked.join("litematica.json"), &json).unwrap();
+        std::fs::create_dir_all(src.join("config")).unwrap();
+        std::os::unix::fs::symlink(linked, src.join("config/litematica")).unwrap();
+        std::fs::create_dir_all(dst.join("config/litematica")).unwrap();
+        std::fs::write(dst.join("config/litematica/litematica.json"), &json).unwrap();
+
+        let rewritten = rebase_blocking(src, dst);
+
+        assert_eq!(
+            rewritten,
+            vec![dst.join("config/litematica/litematica.json")]
+        );
+        let rebased: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rewritten[0]).unwrap()).unwrap();
+        assert_eq!(
+            rebased["dir"],
+            dst_root.join("schematics").to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            std::fs::read_to_string(linked.join("litematica.json")).unwrap(),
+            json
+        );
     }
 
     #[tokio::test]

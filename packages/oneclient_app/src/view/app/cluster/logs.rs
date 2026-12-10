@@ -207,48 +207,21 @@ impl Component for ClusterLogs {
         let upload_path = selected_info.as_ref().map(|info| info.path.clone());
 
         let dump_button = running.then(|| {
-            Button::new()
-                .secondary()
-                .enabled(!dumping())
-                .tooltip(t("oneclient.cluster.logs.thread_dump.tooltip"))
-                .on_press(move |_| {
-                    let dispatch = dispatch.clone();
-                    dumping.set(true);
+            ThreadDumpButton::button(
+                cluster_id,
+                EventHandler::new(move |(path, too_long)| {
                     spawn(async move {
-                        let result = off_ui(async move {
-                            let state = crate::launcher::state()?;
-                            let path =
-                                oneclient_core::game::thread_dump(&state, cluster_id).await?;
-                            let too_long = oneclient_core::log_exceeds_upload_limit(&path)
-                                .await
-                                .unwrap_or_default();
-                            Ok::<_, oneclient_core::LauncherError>((path, too_long))
-                        })
-                        .await;
-                        dumping.set(false);
-                        match result {
-                            Ok(_) if *current_cluster.peek() != cluster_id => {}
-                            Ok((path, too_long)) => {
-                                invalidate_logs_queries().await;
-                                category.set(Category::Logs);
-                                selected.set(path);
-                                confirm.set(Some(if too_long {
-                                    Confirm::UploadTooLong
-                                } else {
-                                    Confirm::Upload
-                                }));
-                            }
-                            Err(err) => dispatch
-                                .notify(t("oneclient.cluster.logs.thread_dump.failed"))
-                                .body(err.to_string())
-                                .error()
-                                .send(),
-                        }
+                        invalidate_logs_queries().await;
                     });
-                })
-                .child(Icon::new(IconType::Terminal).size(15.))
-                .text(t("oneclient.cluster.logs.thread_dump"))
-                .into_element()
+                    category.set(Category::Logs);
+                    selected.set(path);
+                    confirm.set(Some(if too_long {
+                        Confirm::UploadTooLong
+                    } else {
+                        Confirm::Upload
+                    }));
+                }),
+            )
         });
 
         let lines = try_log_content(&content_query).unwrap_or_default();
@@ -302,6 +275,63 @@ impl Component for ClusterLogs {
                 confirm_overlay(kind, confirm, action, upload, selected_path.clone())
             }))
             .into_element()
+    }
+}
+
+/// Shared by the Logs page and the Live Log so both capture dumps the same way.
+/// `on_dump` gets the written file and whether it is too long to upload as-is.
+#[derive(PartialEq)]
+pub struct ThreadDumpButton {
+    cluster_id: i64,
+    on_dump: EventHandler<(PathBuf, bool)>,
+}
+
+impl ThreadDumpButton {
+    pub fn button(cluster_id: i64, on_dump: EventHandler<(PathBuf, bool)>) -> Element {
+        ThreadDumpButton { cluster_id, on_dump }.into_element()
+    }
+}
+
+impl Component for ThreadDumpButton {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let on_dump = self.on_dump.clone();
+        let dispatch = use_dispatch();
+        let mut dumping = use_state(|| false);
+        let current_cluster = use_reactive(&cluster_id);
+
+        Button::new()
+            .secondary()
+            .enabled(!dumping())
+            .tooltip(t("oneclient.cluster.logs.thread_dump.tooltip"))
+            .on_press(move |_| {
+                let dispatch = dispatch.clone();
+                let on_dump = on_dump.clone();
+                dumping.set(true);
+                spawn(async move {
+                    let result = off_ui(async move {
+                        let state = crate::launcher::state()?;
+                        let path = oneclient_core::game::thread_dump(&state, cluster_id).await?;
+                        let too_long = oneclient_core::log_exceeds_upload_limit(&path)
+                            .await
+                            .unwrap_or_default();
+                        Ok::<_, oneclient_core::LauncherError>((path, too_long))
+                    })
+                    .await;
+                    dumping.set(false);
+                    match result {
+                        Ok(_) if *current_cluster.peek() != cluster_id => {}
+                        Ok((path, too_long)) => on_dump.call((path, too_long)),
+                        Err(err) => dispatch
+                            .notify(t("oneclient.cluster.logs.thread_dump.failed"))
+                            .body(err.to_string())
+                            .error()
+                            .send(),
+                    }
+                });
+            })
+            .child(Icon::new(IconType::Terminal).size(15.))
+            .text(t("oneclient.cluster.logs.thread_dump"))
     }
 }
 

@@ -223,7 +223,8 @@ async fn check_bundle_updates_inner(
         .filter(|name| !loaded_bundle_names.contains(name))
         .collect();
 
-    let delisted_bundles: HashSet<String> = if unavailable_tracked.is_empty() {
+    let delisted_bundles: HashSet<String> = if unavailable_tracked.is_empty() || archives.is_empty()
+    {
         HashSet::new()
     } else {
         bundle_catalog_dao::list_delisted_names_for_version_loader(

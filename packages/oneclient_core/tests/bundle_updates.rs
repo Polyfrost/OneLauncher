@@ -616,6 +616,11 @@ async fn seed_delisted_bundle(state: &LauncherState) {
 async fn delisted_bundle_content_is_removed() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     seed_delisted_bundle(&state).await;
+    let mut sibling = manifest(vec![]);
+    sibling.name = "Sibling Bundle".to_string();
+    oneclient_core::dev::seed_bundle_archive(&state, sibling)
+        .await
+        .unwrap();
     let cluster_id = cluster_with_tracked_mod(&state).await;
 
     let check = check_bundle_updates(
@@ -632,6 +637,27 @@ async fn delisted_bundle_content_is_removed() {
         "content exclusive to a bundle the catalog dropped should be removed"
     );
     assert_eq!(check.removals_available[0].package_id, PROJECT_ID);
+}
+
+#[tokio::test]
+async fn retired_version_keeps_its_bundle_content() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        check.removals_available.is_empty(),
+        "a catalog that dropped every bundle for the version must not strip the cluster: {:?}",
+        check.removals_available
+    );
 }
 
 #[tokio::test]

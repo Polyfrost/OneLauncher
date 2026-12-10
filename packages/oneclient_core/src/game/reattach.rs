@@ -246,6 +246,9 @@ async fn stop_process(pid: u32, pid_started_at: Option<u64>) {
     {
         return;
     }
+    if !is_process_alive(pid, pid_started_at) {
+        return;
+    }
     tracing::warn!(pid, "game ignored the request to close; killing it");
     force_kill(pid);
     wait_for_exit(pid, pid_started_at).await;

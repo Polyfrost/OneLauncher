@@ -95,6 +95,103 @@ pub async fn launch_cluster_with(
     result
 }
 
+pub struct RepairText {
+    pub started_title: fn() -> String,
+    pub started_body: fn() -> String,
+    pub complete_title: fn() -> String,
+    pub failed: fn(&str, &str) -> String,
+}
+
+impl RepairText {
+    pub const ENGLISH: Self = Self {
+        started_title: || "Repairing installation".to_string(),
+        started_body: || {
+            "Some game files are missing. Checking and re-downloading them.".to_string()
+        },
+        complete_title: || "Repair complete".to_string(),
+        failed: |original, repair| format!("{original} (repair also failed: {repair})"),
+    };
+}
+
+/// Only ever one retry if the game still will not start after a full rehash and
+/// repair the problem is not missing files
+pub async fn launch_cluster_or_repair(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    account: &MinecraftAccount,
+    search_for_java: bool,
+    extra_jvm_arg: Option<&str>,
+    bundle_budget: Option<Duration>,
+    text: &RepairText,
+) -> anyhow::Result<LaunchedGame> {
+    let original = match launch_cluster_with(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        extra_jvm_arg,
+        bundle_budget,
+    )
+    .await
+    {
+        // A missing file is the one failure the launcher can fix itself and a
+        // path inside our metadata folder gives the user nothing to act on
+        Err(err) if err.indicates_missing_files() => err,
+        other => return Ok(other?),
+    };
+
+    let events = &state.services.events;
+    tracing::warn!(
+        cluster_id,
+        "launch failed on a missing file; repairing: {original:#}"
+    );
+    events
+        .notify((text.started_title)())
+        .body((text.started_body)())
+        .send();
+    // The repair is still this launch, so it shows as one and the launch
+    // button and anything following the stages keep waiting
+    state.games.set_stage(cluster_id, LaunchStage::Downloading);
+    events.game_stage(cluster_id, LaunchStage::Downloading);
+
+    let report = match crate::verify_cluster_files(state, cluster_id).await {
+        Ok(report) => report,
+        Err(repair_err) => {
+            state.games.remove(cluster_id);
+            events.game_stage(cluster_id, LaunchStage::Exited);
+            tracing::error!(cluster_id, "repair failed: {repair_err:#}");
+            // Lead with the original failure the repair failure explains why
+            // it was not fixed
+            anyhow::bail!((text.failed)(
+                &format!("{original:#}"),
+                &format!("{repair_err:#}")
+            ));
+        }
+    };
+
+    events
+        .notify((text.complete_title)())
+        .body(report.summary())
+        .send();
+
+    // Quietly, the retry announces `Checking` itself and refuses a cluster
+    // that still looks active
+    state.games.remove(cluster_id);
+    launch_cluster_with(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        extra_jvm_arg,
+        None,
+    )
+    .await
+    .inspect_err(|err| {
+        tracing::error!(cluster_id, "launch failed again after repair: {err:#}");
+    })
+    .map_err(Into::into)
+}
+
 fn jvm_args_with(profile_args: Option<&str>, extra: Option<&str>) -> String {
     match (profile_args.unwrap_or_default(), extra) {
         ("", Some(extra)) => extra.to_string(),

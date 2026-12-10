@@ -7,25 +7,13 @@
 //! the caller is handed a [`PendingDisable`] to put in front of them, and
 //! nothing is written until they confirm.
 
-use std::time::Duration;
-
 use freya::prelude::{State, WritableUtils, spawn_in_window};
-use oneclient_content::bundles::on_user_disable_artifact;
 pub use oneclient_content::packages::DisableRoot;
-use oneclient_content::packages::PackageStore;
 use oneclient_db::models::ClusterId;
 
 use crate::hooks::{Actions, invalidate_cluster_queries};
 use crate::i18n::{t, tf};
 use crate::launcher;
-
-/// How long the dependency backfill may hold up a toggle.
-///
-/// Only packages installed before the launcher recorded dependency lists need
-/// it, and only once each, but that first toggle should not sit on an
-/// unreachable provider. Past the budget the impact is worked out from what is
-/// stored, which is the same answer an offline launcher gives.
-const BACKFILL_BUDGET: Duration = Duration::from_secs(5);
 
 /// A bundle-provided row the cluster has not installed. Its state is an
 /// override on the bundle rather than a flag on an artifact, so it is carried
@@ -103,28 +91,8 @@ pub fn request(
 pub async fn resolve(request: DisableRequest) -> anyhow::Result<Option<PendingDisable>> {
     let state = launcher::state()?;
     let content = state.services.content();
-
-    // A cluster whose packages predate the dependency table has nothing to walk
-    // until this has run. It is a no-op from the second call on.
-    if let Err(_elapsed) = tokio::time::timeout(
-        BACKFILL_BUDGET,
-        oneclient_core::ensure_cluster_dependencies(request.cluster_id, &content),
-    )
-    .await
-    {
-        tracing::debug!(
-            cluster_id = request.cluster_id,
-            "dependency backfill ran out of time; using what is stored"
-        );
-    }
-
-    let impact =
-        oneclient_core::disable_impact(request.cluster_id, &request.roots, &content).await?;
-
-    // A `Package` root has nothing installed, so there is no flag to write —
-    // only the bundle override the caller carries.
-    let mut hashes = root_hashes(&request);
-    hashes.extend(impact.required_hashes());
+    let oneclient_core::DisablePlan { impact, hashes } =
+        oneclient_core::plan_disable(request.cluster_id, &request.roots, &content).await?;
 
     if impact.is_empty() {
         apply_now(&request, &hashes, &content).await?;
@@ -147,19 +115,8 @@ pub async fn apply(pending: &PendingDisable) -> anyhow::Result<()> {
 
 pub async fn apply_alone(pending: &PendingDisable) -> anyhow::Result<()> {
     let state = launcher::state()?;
-    let hashes = root_hashes(&pending.request);
+    let hashes = oneclient_content::packages::dependents::artifact_hashes(&pending.request.roots);
     apply_now(&pending.request, &hashes, &state.services.content()).await
-}
-
-fn root_hashes(request: &DisableRequest) -> Vec<String> {
-    request
-        .roots
-        .iter()
-        .filter_map(|root| match root {
-            DisableRoot::Artifact(hash) => Some(hash.clone()),
-            DisableRoot::Package(..) => None,
-        })
-        .collect()
 }
 
 async fn apply_now(
@@ -173,10 +130,7 @@ async fn apply_now(
         .map(|bundle| (bundle.bundle_name.clone(), bundle.package_id.clone()))
         .collect();
 
-    PackageStore::disable_artifacts(request.cluster_id, hashes, &overrides, content).await?;
-    for hash in hashes {
-        on_user_disable_artifact(request.cluster_id, hash, content).await?;
-    }
+    oneclient_core::apply_disable(request.cluster_id, hashes, &overrides, content).await?;
     Ok(())
 }
 

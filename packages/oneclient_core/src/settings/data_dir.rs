@@ -11,6 +11,7 @@ pub const FOLDER_NAME: &str = "OneClient";
 const LOW_SPACE_BYTES: u64 = 5 * 1000 * 1000 * 1000;
 
 const PROBE_NAME: &str = ".oneclient_write_test";
+const LINK_PROBE_NAME: &str = ".oneclient_link_test";
 
 const OS_CLUTTER: &[&str] = &[
     ".DS_Store",
@@ -54,7 +55,10 @@ pub async fn looks_empty(dir: &Path, ignored: &[OsString]) -> bool {
             return false;
         };
 
-        if !is_os_clutter(name.as_ref()) {
+        if !is_os_clutter(name.as_ref())
+            && !name.starts_with(PROBE_NAME)
+            && !name.starts_with(LINK_PROBE_NAME)
+        {
             return false;
         }
     }
@@ -134,21 +138,39 @@ pub async fn check_exact(path: &Path) -> Result<DataDirCheck, String> {
     let writable = polyio::write(&probe, b"".as_slice()).await;
     polyio::remove_file(&probe).await.ok();
 
-    if let Err(err) = writable {
-        if !existed {
-            polyio::remove_dir(&path).await.ok();
-        }
-        return Err(format!("Can't write to {}: {err}", path.display()));
-    }
+    let result = match writable {
+        Err(err) => Err(format!("Can't write to {}: {err}", path.display())),
+        Ok(()) if !links_work(&path).await => Err(format!(
+            "{} is on a drive that can't hold folder links (exFAT, FAT32 or a network drive?). Pick a folder on an NTFS, ext4, APFS or similar drive.",
+            path.display()
+        )),
+        Ok(()) => Ok(()),
+    };
 
     if !existed {
         polyio::remove_dir(&path).await.ok();
     }
+    result?;
 
     Ok(DataDirCheck {
         warning: low_space_warning(&path),
         path,
     })
+}
+
+async fn links_work(dir: &Path) -> bool {
+    let target = dir.join(LINK_PROBE_NAME);
+    let link = dir.join(format!("{LINK_PROBE_NAME}_link"));
+    polyio::remove_symlink_dir(&link).await.ok();
+    polyio::remove_dir(&target).await.ok();
+
+    let works = polyio::create_dir_all(&target).await.is_ok()
+        && polyio::symlink_dir_relative(&target, &link).await.is_ok()
+        && polyio::read_dir(&link).await.is_ok();
+
+    polyio::remove_symlink_dir(&link).await.ok();
+    polyio::remove_dir(&target).await.ok();
+    works
 }
 
 pub async fn apply(picked: Option<PathBuf>) -> Result<(), String> {
@@ -483,6 +505,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checking_a_folder_that_exists_leaves_no_probes() {
+        let root = polyio::testing::ScratchDir::new("data_dir_check_exact");
+        polyio::create_dir_all(root.path()).await.unwrap();
+
+        let checked = check_exact(root.path()).await.unwrap();
+        assert_eq!(checked.path, root.path());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[tokio::test]
     async fn a_writable_folder_passes_and_is_not_left_behind() {
         let root = polyio::testing::ScratchDir::new("data_dir_check");
         polyio::create_dir_all(root.path()).await.unwrap();
@@ -497,6 +531,11 @@ mod tests {
             !checked.path.exists(),
             "a folder the user has not confirmed yet is litter"
         );
+        let left: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![OsString::from("holiday.jpg")]);
 
         std::fs::remove_dir_all(root.path()).ok();
     }

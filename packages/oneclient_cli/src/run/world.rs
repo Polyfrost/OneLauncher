@@ -11,37 +11,26 @@ use crate::Output;
 use crate::output::{bold, bytes, dim, table, when};
 
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
-pub enum WorldCommand {
-    /// List a cluster's worlds
+pub enum DatapackCommand {
+    /// List a world's data packs
     #[command(visible_alias = "ls")]
     List {
-        cluster: String,
-        /// Also add up how much space each world takes
-        #[arg(long)]
-        size: bool,
-    },
-    /// Move a world to the trash
-    #[command(visible_alias = "rm")]
-    Delete {
+        #[arg(skip)]
         cluster: String,
         world: String,
-        /// Do not ask for confirmation
-        #[arg(short, long)]
-        yes: bool,
     },
-    /// Open a world's folder in the file manager
-    Open { cluster: String, world: String },
-    /// List a world's data packs
-    Datapacks { cluster: String, world: String },
-    /// Copy data pack files into a world
-    AddDatapack {
+    /// Copy data pack files into a world, add one from Modrinth with `package add <id> --world <world>`
+    Add {
+        #[arg(skip)]
         cluster: String,
         world: String,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
     /// Move one of a world's data packs to the trash
-    RemoveDatapack {
+    #[command(name = "rm", visible_alias = "remove")]
+    Remove {
+        #[arg(skip)]
         cluster: String,
         world: String,
         name: String,
@@ -49,18 +38,55 @@ pub enum WorldCommand {
 }
 
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
+pub enum WorldCommand {
+    /// List a cluster's worlds
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(skip)]
+        cluster: String,
+        /// Also add up how much space each world takes
+        #[arg(long)]
+        size: bool,
+    },
+    /// Move a world to the trash
+    #[command(name = "rm", visible_alias = "delete")]
+    Delete {
+        #[arg(skip)]
+        cluster: String,
+        world: String,
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Open a world's folder in the file manager
+    Open {
+        #[arg(skip)]
+        cluster: String,
+        world: String,
+    },
+    /// List, add or remove a world's data packs
+    #[command(subcommand)]
+    Datapack(DatapackCommand),
+}
+
+#[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
 pub enum ScreenshotCommand {
     /// List a cluster's screenshots
     #[command(visible_alias = "ls")]
-    List { cluster: String },
+    List {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Open a screenshot, or the screenshots folder
     Open {
+        #[arg(skip)]
         cluster: String,
         name: Option<String>,
     },
     /// Move screenshots to the trash
-    #[command(visible_alias = "rm")]
+    #[command(name = "rm", visible_alias = "delete")]
     Delete {
+        #[arg(skip)]
         cluster: String,
         #[arg(required = true)]
         names: Vec<String>,
@@ -89,19 +115,30 @@ fn pick_world<'a>(
         })
 }
 
-fn refuse_while_running(state: &LauncherState, cluster: &Cluster) -> anyhow::Result<()> {
-    if state.games.is_active(cluster.id)
-        || state
-            .games
-            .dir_in_use_by(&cluster.game_dir()?, None)
-            .is_some()
-    {
-        bail!(
+async fn refuse_while_running(state: &LauncherState, cluster: &Cluster) -> anyhow::Result<()> {
+    let holder = if state.games.is_active(cluster.id) {
+        Some(cluster.id)
+    } else {
+        state.games.dir_in_use_by(&cluster.game_dir()?, None)
+    };
+    match holder {
+        None => Ok(()),
+        Some(id) if id == cluster.id => bail!(
             "close {} first, its worlds cannot change while the game runs",
             cluster.name
-        );
+        ),
+        Some(id) => {
+            let other = state
+                .clusters
+                .get(id)
+                .await
+                .map_or_else(|_| format!("cluster {id}"), |other| other.name);
+            bail!(
+                "close {other} first, it shares {}'s game folder and its worlds cannot change while the game runs",
+                cluster.name
+            )
+        }
     }
-    Ok(())
 }
 
 pub(super) async fn run(
@@ -146,7 +183,7 @@ pub(super) async fn run(
             ..
         } => {
             let cluster = find_cluster(state, &cluster).await?;
-            refuse_while_running(state, &cluster)?;
+            refuse_while_running(state, &cluster).await?;
             let world = world(&cluster, &name)?;
             let folder = world.folder_name.clone();
             let target = cluster.clone();
@@ -166,10 +203,10 @@ pub(super) async fn run(
             out.line(format!("Opened {}", world.path.display()));
             Ok(())
         }
-        WorldCommand::Datapacks {
+        WorldCommand::Datapack(DatapackCommand::List {
             cluster,
             world: name,
-        } => {
+        }) => {
             let cluster = find_cluster(state, &cluster).await?;
             let world = world(&cluster, &name)?;
             let packs = oneclient_core::list_world_datapacks(&cluster, &world.folder_name).await?;
@@ -190,13 +227,13 @@ pub(super) async fn run(
             out.line(table(&["DATA PACK", "SIZE", "DESCRIPTION"], &rows));
             Ok(())
         }
-        WorldCommand::AddDatapack {
+        WorldCommand::Datapack(DatapackCommand::Add {
             cluster,
             world: name,
             files,
-        } => {
+        }) => {
             let cluster = find_cluster(state, &cluster).await?;
-            refuse_while_running(state, &cluster)?;
+            refuse_while_running(state, &cluster).await?;
             let world = world(&cluster, &name)?;
             oneclient_core::add_world_datapacks(&cluster, &world.folder_name, &files).await?;
             clusters_changed(state);
@@ -208,13 +245,13 @@ pub(super) async fn run(
             ));
             Ok(())
         }
-        WorldCommand::RemoveDatapack {
+        WorldCommand::Datapack(DatapackCommand::Remove {
             cluster,
             world: name,
             name: pack,
-        } => {
+        }) => {
             let cluster = find_cluster(state, &cluster).await?;
-            refuse_while_running(state, &cluster)?;
+            refuse_while_running(state, &cluster).await?;
             let world = world(&cluster, &name)?;
             oneclient_core::delete_world_datapack(&cluster, &world.folder_name, &pack)?;
             clusters_changed(state);

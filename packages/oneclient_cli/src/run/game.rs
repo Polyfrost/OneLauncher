@@ -5,8 +5,9 @@ use anyhow::{Context, bail};
 use clap::Args;
 use oneclient_core::busy::{self, LaunchClaim};
 use oneclient_core::{Cluster, LauncherState};
-use oneclient_events::{Choice, Prompt};
+use oneclient_events::{Choice, GameEvent, LaunchStage, Prompt};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 use super::{Host, clusters_changed, find_account, find_cluster, logs};
 use crate::Output;
@@ -15,11 +16,9 @@ use crate::output::{bold, dim, good, table};
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
 pub struct LaunchArgs {
-    /// Cluster id, folder name or name
-    #[arg(required_unless_present = "last")]
+    #[arg(skip)]
     pub cluster: Option<String>,
-    /// Launch the most recently played cluster
-    #[arg(long, conflicts_with = "cluster")]
+    #[arg(skip)]
     pub last: bool,
     /// Account to play with instead of the default one
     #[arg(long)]
@@ -56,6 +55,66 @@ async fn launch_target(state: &LauncherState, args: &LaunchArgs) -> anyhow::Resu
     }
 }
 
+/// How long the app gets to start a forwarded launch before it counts as
+/// refused, it refuses with a notification of its own and no launch event
+const APP_LAUNCH_START: Duration = Duration::from_secs(10);
+/// The core ends a failed launch with `Exited` and the app's failure message
+/// follows it
+const FAILURE_GRACE: Duration = Duration::from_secs(2);
+
+/// Waits for a launch the app runs: Ok once the game is running, the app's
+/// message when it fails. Answers to the app's dialogs have no time limit
+async fn follow_app_launch(
+    launches: &mut tokio::sync::broadcast::Receiver<GameEvent>,
+    cluster_id: i64,
+    start_limit: Duration,
+) -> anyhow::Result<()> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let mut limit = Some(start_limit);
+    let mut exited = false;
+    loop {
+        let event = match limit {
+            Some(limit) => match tokio::time::timeout(limit, launches.recv()).await {
+                Ok(event) => event,
+                Err(_) if exited => bail!("the launch was cancelled in OneClient"),
+                Err(_) => bail!("OneClient did not start the launch, see its window for why"),
+            },
+            None => launches.recv().await,
+        };
+        match event {
+            Ok(GameEvent::Stage {
+                cluster_id: id,
+                stage,
+            }) if id == cluster_id => match stage {
+                LaunchStage::Running => return Ok(()),
+                LaunchStage::Exited => {
+                    exited = true;
+                    limit = Some(FAILURE_GRACE);
+                }
+                _ => limit = None,
+            },
+            Ok(GameEvent::Failed {
+                cluster_id: id,
+                message,
+            }) if id == cluster_id => {
+                bail!(message)
+            }
+            Ok(GameEvent::Crashed(crash)) if crash.cluster_id == cluster_id => {
+                bail!(
+                    "{} crashed while starting: {}",
+                    crash.cluster_name,
+                    crash.title
+                )
+            }
+            // ponytail: a lagged receiver could miss `Running`, 64 slots of
+            // stage events only is far more than one launch sends
+            Ok(_) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => bail!("OneClient stopped reporting the launch"),
+        }
+    }
+}
+
 pub(super) async fn launch(
     host: Host,
     state: &Arc<LauncherState>,
@@ -71,13 +130,29 @@ pub(super) async fn launch(
             );
         }
         if args.logs {
-            out.error("--logs is ignored while OneClient is open, see `oneclient_cli logs follow`");
+            out.error("--logs is ignored while OneClient is open, see `oneclient cluster <cluster> log follow`");
         }
         if !args.detach {
-            out.error("OneClient launches the game, this command does not wait for it to close");
+            out.error("OneClient runs the game, this command returns once it has started");
         }
+        if state.games.is_active(cluster.id) {
+            bail!("{} is already running", cluster.name);
+        }
+        // The app holds launches until its setup is done, which could be much later
+        if !state.settings.read().seen_onboarding {
+            bail!("finish setting up OneClient in its window first, then launch again");
+        }
+        let mut launches = oneclient_events::watch_launches();
         ipc::send(IpcCommand::Launch(cluster.folder_name.clone()));
         out.line(format!("Launching {} in OneClient", bold(&cluster.name)));
+        follow_app_launch(&mut launches, cluster.id, APP_LAUNCH_START)
+            .await
+            .with_context(|| format!("{} did not start", cluster.name))?;
+        out.line(format!(
+            "{} {} is running, OneClient follows it from here",
+            good("✓"),
+            cluster.name
+        ));
         return Ok(());
     }
 
@@ -107,11 +182,11 @@ pub(super) async fn launch(
             .auth
             .default_account_for_launch()
             .await?
-            .context("add a Minecraft account first with `oneclient_cli account login`")?,
+            .context("add a Minecraft account first with `oneclient account login`")?,
     };
     if account.needs_sign_in() {
         out.error(format!(
-            "{} is signed out and plays offline, sign in again with `oneclient_cli account refresh {}` or `oneclient_cli account login`",
+            "{} is signed out and plays offline, sign in again with `oneclient account refresh {}` or `oneclient account login`",
             account.username, account.username
         ));
     }
@@ -155,6 +230,7 @@ pub(super) async fn launch(
     let follow = args
         .logs
         .then(|| tokio::spawn(logs::follow(cluster.clone(), out.clone())));
+    let mut launches = oneclient_events::watch_launches();
 
     while state.games.is_active(cluster.id) && !out.is_closed() && !ipc::winding_down() {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -170,7 +246,21 @@ pub(super) async fn launch(
     tokio::time::sleep(Duration::from_secs(2)).await;
     out.line(format!("{} closed", cluster.name));
     super::share::cloud_sync_synced(state, &cluster, out).await;
+    if crashed(&mut launches, cluster.id) {
+        bail!("{} crashed", cluster.name);
+    }
     Ok(())
+}
+
+/// Whether a crash of the cluster came through, so scripts see a failed exit code
+fn crashed(launches: &mut broadcast::Receiver<GameEvent>, cluster_id: i64) -> bool {
+    loop {
+        match launches.try_recv() {
+            Ok(GameEvent::Crashed(crash)) if crash.cluster_id == cluster_id => return true,
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 pub(super) async fn stop(
@@ -243,8 +333,9 @@ async fn prepare(
 
     if cluster.uses_bundles() {
         choose_bundles(state, cluster).await;
-        oneclient_core::game::sync_bundle_catalog_for_launch(state, cluster.id, false).await;
-        bundle_updates(state, cluster, false).await?;
+        let synced =
+            oneclient_core::game::sync_bundle_catalog_for_launch(state, cluster.id, false).await;
+        bundle_updates(state, cluster, false, synced).await?;
     }
 
     package_updates(state, cluster, false, out).await;
@@ -297,10 +388,14 @@ async fn bundle_updates(
     state: &Arc<LauncherState>,
     cluster: &Cluster,
     manual: bool,
+    synced: bool,
 ) -> anyhow::Result<()> {
-    let failures = oneclient_core::game::apply_bundle_updates_for_launch(state, cluster.id, manual)
-        .await
-        .failures;
+    let outcome =
+        oneclient_core::game::apply_bundle_updates_for_launch(state, cluster.id, manual).await;
+    if synced && outcome.settled {
+        oneclient_core::game::record_bundle_check(cluster.id);
+    }
+    let failures = outcome.failures;
     if failures.is_empty() {
         return Ok(());
     }
@@ -419,7 +514,7 @@ pub(super) async fn check_updates(
     if cluster.uses_bundles() {
         choose_bundles(state, cluster).await;
         state.bundles.sync(&state.services.content()).await?;
-        bundle_updates(state, cluster, true).await?;
+        bundle_updates(state, cluster, true, true).await?;
     }
     let packages = package_updates(state, cluster, true, out).await;
     clusters_changed(state);
@@ -482,5 +577,113 @@ async fn optional_mods(state: &Arc<LauncherState>, cluster: &Cluster) {
             }
             OptionalAnswer::Skip => oneclient_core::install::skip_optional_mods(state, &mods).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(cluster_id: i64, stage: LaunchStage) -> GameEvent {
+        GameEvent::Stage { cluster_id, stage }
+    }
+
+    async fn follow(events: Vec<GameEvent>) -> anyhow::Result<()> {
+        let (tx, mut rx) = broadcast::channel(16);
+        for event in events {
+            tx.send(event).unwrap();
+        }
+        follow_app_launch(&mut rx, 1, Duration::from_millis(50)).await
+    }
+
+    fn crash(cluster_id: i64) -> GameEvent {
+        GameEvent::Crashed(Box::new(oneclient_events::GameCrash {
+            cluster_id,
+            cluster_name: "Pack".into(),
+            title: "Sodium is not made for this version".into(),
+            exit: String::new(),
+            played_secs: 0,
+            cause: None,
+            suspects: Vec::new(),
+            remedy: None,
+            fixes: Vec::new(),
+            excerpt: Vec::new(),
+            game_dir: None,
+            mod_issues: Vec::new(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_crash_while_starting_names_it() {
+        let events = vec![stage(1, LaunchStage::Checking), crash(1)];
+        let err = follow(events).await.unwrap_err().to_string();
+        assert!(err.contains("crashed while starting"), "{err}");
+    }
+
+    #[test]
+    fn only_this_clusters_crash_fails_the_wait() {
+        let (tx, mut rx) = broadcast::channel(16);
+        tx.send(crash(2)).unwrap();
+        tx.send(stage(1, LaunchStage::Exited)).unwrap();
+        assert!(!crashed(&mut rx, 1));
+        tx.send(crash(1)).unwrap();
+        assert!(crashed(&mut rx, 1));
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_reaches_running_succeeds() {
+        let events = vec![
+            stage(2, LaunchStage::Exited),
+            stage(1, LaunchStage::Checking),
+            stage(1, LaunchStage::Downloading),
+            stage(1, LaunchStage::Running),
+        ];
+        follow(events).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failure_carries_the_apps_message() {
+        let events = vec![
+            stage(1, LaunchStage::Checking),
+            stage(1, LaunchStage::Exited),
+            GameEvent::Failed {
+                cluster_id: 1,
+                message: "no java".to_string(),
+            },
+        ];
+        assert_eq!(follow(events).await.unwrap_err().to_string(), "no java");
+    }
+
+    #[tokio::test]
+    async fn an_exit_without_a_message_is_a_cancellation() {
+        let events = vec![
+            stage(1, LaunchStage::Checking),
+            stage(1, LaunchStage::Exited),
+        ];
+        let err = follow(events).await.unwrap_err().to_string();
+        assert!(err.contains("cancelled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_launch_the_app_never_starts_is_reported() {
+        let err = follow(vec![stage(2, LaunchStage::Checking)])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not start"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_started_launch_waits_past_the_start_limit() {
+        let (tx, mut rx) = broadcast::channel(16);
+        tx.send(stage(1, LaunchStage::Checking)).unwrap();
+        let waiting =
+            tokio::spawn(
+                async move { follow_app_launch(&mut rx, 1, Duration::from_millis(50)).await },
+            );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished());
+        tx.send(stage(1, LaunchStage::Running)).unwrap();
+        waiting.await.unwrap().unwrap();
     }
 }

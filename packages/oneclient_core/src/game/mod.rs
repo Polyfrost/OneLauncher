@@ -55,8 +55,9 @@ pub use oneclient_mc::{
     verify_game_files,
 };
 pub use preflight::{
-    BundleLaunchApply, LaunchUpdatePlan, apply_bundle_updates_for_launch,
-    plan_package_updates_for_launch, refresh_bad_lists, sync_bundle_catalog_for_launch,
+    BundleLaunchApply, LaunchUpdatePlan, apply_bundle_updates_for_launch, bundle_check_due,
+    plan_package_updates_for_launch, record_bundle_check, refresh_bad_lists,
+    sync_bundle_catalog_for_launch,
 };
 pub use process::{
     DirBusy, GameProcess, GameProcessManager, SyncBlock, SyncGuard, is_process_alive, kill_process,

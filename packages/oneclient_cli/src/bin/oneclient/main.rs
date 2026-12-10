@@ -6,7 +6,6 @@ mod term;
 
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser};
 use oneclient_cli::ipc::{self, Claim, Request};
 use oneclient_cli::{
     Cli, ClusterCommand, Command, LaunchArgs, LogsCommand, ModpackCommand, RecoveryCommand,
@@ -15,10 +14,13 @@ use oneclient_cli::{
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_full();
     init_logging(cli.verbose);
 
-    let mut command = match (cli.command.clone(), cli.launch_folder()) {
+    let mut command = match (
+        cli.command.clone().map(oneclient_cli::CliCommand::lower),
+        cli.launch_folder(),
+    ) {
         (Some(command), _) => command,
         (None, None) if let Some(code) = cli.share_code() => Command::Share(ShareCommand::Import {
             code,
@@ -38,7 +40,7 @@ fn main() -> ExitCode {
                 && cli.share.is_none()
                 && let Some(word) = cli.url.as_deref().filter(|url| !url.contains("://")) =>
         {
-            Cli::command()
+            Cli::full_command()
                 .error(
                     clap::error::ErrorKind::InvalidSubcommand,
                     format!("unrecognized subcommand '{word}'"),
@@ -53,7 +55,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         (None, None) => {
-            let _ = Cli::command().print_help();
+            let _ = Cli::full_command().print_help();
             return ExitCode::SUCCESS;
         }
     };

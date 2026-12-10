@@ -148,6 +148,7 @@ pub async fn invalidate_after_cli() {
     super::screenshots::invalidate_screenshots_queries().await;
     super::storage::invalidate_storage_queries().await;
     super::storage::invalidate_leftovers_queries().await;
+    super::worlds::invalidate_all_world_queries().await;
     super::auth::invalidate_auth_queries(None).await;
 }
 

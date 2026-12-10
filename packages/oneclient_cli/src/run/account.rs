@@ -42,7 +42,7 @@ pub(super) async fn run(
         AccountCommand::List => {
             let accounts = state.auth.list_accounts().await;
             if accounts.is_empty() {
-                out.line("No accounts yet, add one with `oneclient_cli account login`");
+                out.line("No accounts yet, add one with `oneclient account login`");
                 return Ok(());
             }
             let default = state.auth.default_account().await.ok().flatten();

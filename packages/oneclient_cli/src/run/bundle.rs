@@ -17,8 +17,10 @@ use crate::{Loader, Output};
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
 pub enum BundleCommand {
     /// Fetch the newest bundle catalog and set up the clusters it adds
+    #[command(skip)]
     Sync,
     /// List the bundles offered for a Minecraft version and loader
+    #[command(skip)]
     Available {
         #[arg(short = 'V', long = "version")]
         mc_version: String,
@@ -27,9 +29,13 @@ pub enum BundleCommand {
     },
     /// List a cluster's bundles and what each one installs
     #[command(visible_alias = "ls")]
-    List { cluster: String },
+    List {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Take or drop an optional bundle
     Choose {
+        #[arg(skip)]
         cluster: String,
         bundle: String,
         #[arg(value_parser = parse_bool, action = clap::ArgAction::Set)]
@@ -37,6 +43,7 @@ pub enum BundleCommand {
     },
     /// Turn one of a bundle's packages on or off
     Toggle {
+        #[arg(skip)]
         cluster: String,
         bundle: String,
         /// Package file name or project id
@@ -45,13 +52,25 @@ pub enum BundleCommand {
         enabled: bool,
     },
     /// Install every package of a bundle
-    Install { cluster: String, bundle: String },
-    /// List the bundle changes waiting for a cluster
-    Updates { cluster: String },
+    Install {
+        #[arg(skip)]
+        cluster: String,
+        bundle: String,
+    },
+    /// List the bundle changes waiting for the cluster
+    #[command(name = "outdated")]
+    Updates {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Apply the waiting bundle changes now instead of at the next launch
-    Update { cluster: String },
+    Update {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// List, take or turn down the optional mods bundles offer
     Optional {
+        #[arg(skip)]
         cluster: String,
         /// Packages to turn on
         #[arg(long)]
@@ -208,7 +227,7 @@ pub(super) async fn run(
                 cluster.name
             ));
             out.line(dim(
-                "This applies at the next launch, or now with `oneclient_cli bundle update`",
+                "This applies at the next launch, or now with `oneclient cluster <cluster> bundle update`",
             ));
             Ok(())
         }
@@ -235,7 +254,7 @@ pub(super) async fn run(
                 })
                 .with_context(|| {
                     format!(
-                        "{} has no package \"{package}\", see `bundle list`",
+                        "{} has no package \"{package}\", see `cluster <cluster> bundle list`",
                         archive.display_name()
                     )
                 })?;
@@ -276,7 +295,7 @@ pub(super) async fn run(
             ));
             if waits {
                 out.line(dim(
-                    "This applies at the next launch, or now with `oneclient_cli bundle update`",
+                    "This applies at the next launch, or now with `oneclient cluster <cluster> bundle update`",
                 ));
             }
             Ok(())
@@ -340,7 +359,7 @@ pub(super) async fn run(
                     .unwrap_or(0);
             if offered > 0 {
                 out.line(dim(format!(
-                    "{offered} optional mods on offer, see `bundle optional {}`",
+                    "{offered} optional mods on offer, see `cluster {} bundle optional`",
                     cluster.id
                 )));
             }
@@ -395,7 +414,7 @@ async fn find_bundle(
         })
         .with_context(|| {
             format!(
-                "no bundle \"{query}\" for {}, see `bundle list`",
+                "no bundle \"{query}\" for {}, see `cluster <cluster> bundle list`",
                 cluster.name
             )
         })
@@ -441,6 +460,9 @@ async fn apply(state: &Arc<LauncherState>, cluster: &Cluster, out: &Output) -> a
     )
     .await?;
     clusters_changed(state);
+    if result.settled() {
+        oneclient_core::game::record_bundle_check(cluster.id);
+    }
 
     let changed = result.updates_applied.len()
         + result.additions_applied.len()

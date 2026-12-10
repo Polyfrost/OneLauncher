@@ -14,19 +14,38 @@ use crate::output::{accent, bold, dim, table, warn};
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
 pub enum BisectCommand {
     /// Show the search and what to do next
-    Status { cluster: String },
+    Status {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Turn half the mods off at a time to find the one causing a problem
-    Start { cluster: String },
+    Start {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// The problem happened on the last launch
-    Broken { cluster: String },
+    Broken {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Everything worked on the last launch
-    Works { cluster: String },
+    Works {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// A different crash or bug got in the way, so the last launch could not show the problem
-    Unsure { cluster: String },
+    Unsure {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Keep the found mods off and search the rest for a different problem
-    Continue { cluster: String },
+    Continue {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// The last launch crashed because a mod that was off is missing, keep it on and launch again
     KeepOn {
+        #[arg(skip)]
         cluster: String,
         /// Mods to keep on, the one the crash names when left out
         mods: Vec<String>,
@@ -35,13 +54,23 @@ pub enum BisectCommand {
         cleared: bool,
     },
     /// Ask about the last launch next time instead
-    Skip { cluster: String },
+    Skip {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Go back one launch, in case the last answer was wrong
-    Undo { cluster: String },
+    Undo {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Put the mods back and start over with the mods the cluster has now
-    Restart { cluster: String },
+    Restart {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Stop searching and turn every mod back on
     Stop {
+        #[arg(skip)]
         cluster: String,
         /// Leave the mods that were found turned off
         #[arg(long)]
@@ -62,7 +91,7 @@ pub(super) async fn run(
                 None => out.line(format!(
                     "No problem mod search is running for {}, start one with {}",
                     cluster.name,
-                    accent(format!("oneclient_cli bisect start {}", cluster.id))
+                    accent(format!("oneclient cluster {} bisect start", cluster.id))
                 )),
             }
             Ok(())
@@ -277,7 +306,7 @@ fn print(state: &LauncherState, cluster: &Cluster, status: &BisectStatus, out: &
         .collect();
     out.line(table(&["MOD", "ROLE"], &rows));
 
-    let cli = |args: &str| accent(format!("oneclient_cli bisect {args} {}", cluster.id));
+    let cli = |args: &str| accent(format!("oneclient cluster {} bisect {args}", cluster.id));
     if game_active {
         return;
     }
@@ -324,7 +353,7 @@ fn print(state: &LauncherState, cluster: &Cluster, status: &BisectStatus, out: &
     } else {
         format!(
             "Launch it with {}, then answer once the game has closed",
-            accent(format!("oneclient_cli launch {}", cluster.id))
+            accent(format!("oneclient cluster {} launch", cluster.id))
         )
     };
     out.line(dim(next));

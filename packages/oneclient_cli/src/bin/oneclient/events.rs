@@ -80,7 +80,7 @@ pub fn spawn(mut events: EventReceiver) {
                         bar.set_style(flat.clone());
                         bar
                     });
-                    bar.set_message(label);
+                    bar.set_message(crate::term::sanitize(&label));
                     bar.set_length(total);
                     bar.set_position(current);
                 }
@@ -103,7 +103,7 @@ pub fn spawn(mut events: EventReceiver) {
                     GroupedProgressEvent::Start { session_id, title } => {
                         let bar = bars.add(ProgressBar::new(1));
                         bar.set_style(parent.clone());
-                        bar.set_message(title);
+                        bar.set_message(crate::term::sanitize(&title));
                         groups.insert(
                             session_id,
                             Group {
@@ -122,7 +122,7 @@ pub fn spawn(mut events: EventReceiver) {
                         if let Some(group) = groups.get_mut(&session_id) {
                             let bar = bars.insert_after(&group.parent, ProgressBar::new(total));
                             bar.set_style(child.clone());
-                            bar.set_message(label);
+                            bar.set_message(crate::term::sanitize(&label));
                             group.children.insert(child_id, (bar, 0, total));
                             group.refresh();
                         }
@@ -229,10 +229,10 @@ fn crash_report(crash: &GameCrash) -> String {
         for row in std::iter::once(&issue.target).chain(&issue.sources) {
             fixes.extend(row.action.as_ref().map(|action| match action {
                 CrashModAction::Enable { hash } => {
-                    format!("oneclient_cli package enable {id} {hash}")
+                    format!("oneclient cluster {id} package enable {hash}")
                 }
                 CrashModAction::Install { mod_id, .. } => {
-                    format!("oneclient_cli package install {id} {mod_id} --mod-id")
+                    format!("oneclient cluster {id} package add {mod_id} --mod-id")
                 }
             }));
         }
@@ -256,13 +256,13 @@ fn crash_report(crash: &GameCrash) -> String {
     }
 
     fixes.extend(crash.remedy.map(|remedy| match remedy {
-        CrashRemedy::VerifyFiles => format!("oneclient_cli cluster repair {id}"),
-        CrashRemedy::RaiseMemory => format!("oneclient_cli cluster settings {id}"),
-        CrashRemedy::OpenJavaSettings => "oneclient_cli java list".to_string(),
-        CrashRemedy::OpenMods => format!("oneclient_cli package list {id}"),
+        CrashRemedy::VerifyFiles => format!("oneclient cluster {id} repair"),
+        CrashRemedy::RaiseMemory => format!("oneclient cluster {id} config set memory <MB>"),
+        CrashRemedy::OpenJavaSettings => "oneclient java list".to_string(),
+        CrashRemedy::OpenMods => format!("oneclient cluster {id} package list"),
     }));
-    fixes.push(format!("oneclient_cli logs show {id}"));
-    fixes.push(format!("oneclient_cli logs upload {id}"));
+    fixes.push(format!("oneclient cluster {id} log show"));
+    fixes.push(format!("oneclient cluster {id} log upload"));
     lines.push("Try:".to_string());
     lines.extend(
         fixes
@@ -274,9 +274,12 @@ fn crash_report(crash: &GameCrash) -> String {
 }
 
 fn ask(request: &PromptRequest) -> Option<Answer> {
-    eprintln!("\n{}", console::style(&request.title).bold());
+    eprintln!(
+        "\n{}",
+        console::style(crate::term::sanitize(&request.title)).bold()
+    );
     if !request.body.is_empty() {
-        eprintln!("{}", request.body);
+        eprintln!("{}", crate::term::sanitize(&request.body));
     }
     if !std::io::stdin().is_terminal() {
         eprintln!("No terminal to answer on, declining");
@@ -284,10 +287,10 @@ fn ask(request: &PromptRequest) -> Option<Answer> {
     }
 
     for (n, choice) in request.choices.iter().enumerate() {
-        eprintln!("  {}) {}", n + 1, choice.label);
+        eprintln!("  {}) {}", n + 1, crate::term::sanitize(&choice.label));
     }
     let dismiss = request.dismiss.as_deref().unwrap_or("Cancel");
-    eprintln!("  0) {dismiss}");
+    eprintln!("  0) {}", crate::term::sanitize(dismiss));
 
     let pick = loop {
         let line = read_line("Choose: ")?;

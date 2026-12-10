@@ -94,7 +94,7 @@ pub enum GameKey {
     HookWrapper,
     /// Command run after the game exits
     HookPost,
-    /// GPU to run on, see `game-settings show`
+    /// GPU to run on, see `config game show`
     Gpu,
     /// Feral GameMode on Linux, true or false
     Gamemode,
@@ -397,9 +397,9 @@ pub(super) async fn run(
         }
         SettingsCommand::Get { key } => {
             let key = normalize(&key);
-            let value = fields.get(&key).with_context(|| {
-                format!("no setting \"{key}\", see `oneclient_cli settings list`")
-            })?;
+            let value = fields
+                .get(&key)
+                .with_context(|| format!("no setting \"{key}\", see `oneclient config list`"))?;
             out.line(render(&masked(&key, value)));
             Ok(())
         }
@@ -458,10 +458,10 @@ async fn change(
 
 fn ensure_changeable(fields: &serde_json::Map<String, Value>, key: &str) -> anyhow::Result<()> {
     if let Some((_, command)) = OWNED.iter().find(|(owned, _)| *owned == key) {
-        bail!("{key} is changed with `oneclient_cli {command}`");
+        bail!("{key} is changed with `oneclient {command}`");
     }
     if !fields.contains_key(key) || HIDDEN.contains(&key) {
-        bail!("no setting \"{key}\", see `oneclient_cli settings list`");
+        bail!("no setting \"{key}\", see `oneclient config list`");
     }
     Ok(())
 }
@@ -547,7 +547,7 @@ pub(super) async fn cluster(
         && *key == GameKey::Gpu
     {
         bail!(
-            "the GPU is the same for every cluster, change it with `oneclient_cli game-settings set gpu`"
+            "the GPU is the same for every cluster, change it with `oneclient config game set gpu`"
         );
     }
     match command {

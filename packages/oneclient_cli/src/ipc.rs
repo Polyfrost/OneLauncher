@@ -13,6 +13,7 @@ use crate::{Command, Output, Reply};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const CLAIM_ATTEMPTS: usize = 3;
+const TAKEN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_REQUEST: u64 = 1 << 20;
 const DIFFERENT_VERSION: &str = "the running OneClient is a different version, restart it";
 const BUSY: &str = "OneClient is busy running a command line task, try again once it finishes";
@@ -73,10 +74,20 @@ enum Exchange {
 
 pub async fn claim(request: &Request, mut on_reply: impl FnMut(Reply)) -> Claim {
     let mut taken = 0;
+    let mut released = 0;
     loop {
         match ask(request, &mut on_reply).await {
             Exchange::Done(code) => return Claim::Forwarded(code),
-            Exchange::Released => continue,
+            // The owner lets go before it answers, so the next ask binds or
+            // finds a new owner, an endpoint that keeps releasing is not
+            // waited on forever
+            Exchange::Released => {
+                released += 1;
+                if released == CLAIM_ATTEMPTS {
+                    return Claim::Busy;
+                }
+                continue;
+            }
             Exchange::Gone => {}
         }
 
@@ -87,6 +98,8 @@ pub async fn claim(request: &Request, mut on_reply: impl FnMut(Reply)) -> Claim 
                 if taken == CLAIM_ATTEMPTS {
                     return Claim::Busy;
                 }
+                // Long enough for an owner that just let go to close its end
+                tokio::time::sleep(TAKEN_BACKOFF).await;
             }
             Err(BindError::Io(err)) => return Claim::Solo(err.to_string()),
         }
@@ -476,6 +489,25 @@ mod imp {
         (ok != 0 && len > 0).then_some(buffer)
     }
 
+    /// Retried until it works or the process lets go of the pipe, giving up
+    /// would leave the next CLI or second launch running beside this one
+    async fn next_instance() -> Option<NamedPipeServer> {
+        let mut wait = Duration::from_millis(50);
+        loop {
+            match ServerOptions::new().create(endpoint()) {
+                Ok(server) => return Some(server),
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not open another IPC pipe instance, retrying");
+                }
+            }
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = super::RELEASE.notified() => return None,
+            }
+            wait = (wait * 2).min(Duration::from_secs(1));
+        }
+    }
+
     pub async fn serve(listener: Listener, commands: UnboundedSender<Incoming>, windowed: bool) {
         let mut server = listener.server;
 
@@ -483,9 +515,9 @@ mod imp {
             tokio::select! {
                 connected = server.connect() => {
                     if connected.is_err() {
-                        match ServerOptions::new().create(endpoint()) {
-                            Ok(fresh) => server = fresh,
-                            Err(_) => return,
+                        match next_instance().await {
+                            Some(fresh) => server = fresh,
+                            None => return,
                         }
                         continue;
                     }
@@ -493,9 +525,8 @@ mod imp {
                 () = super::RELEASE.notified() => return,
             }
 
-            let next = match ServerOptions::new().create(endpoint()) {
-                Ok(next) => next,
-                Err(_) => return,
+            let Some(next) = next_instance().await else {
+                return;
             };
             let connected = std::mem::replace(&mut server, next);
 

@@ -20,14 +20,21 @@ use crate::{Level, Output};
 pub enum LogsCommand {
     /// List a cluster's log files and crash reports
     #[command(visible_alias = "ls")]
-    List { cluster: String },
+    List {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Show a log file in a pager
     Show(ShowLogArgs),
     /// Print the game output as it is written
-    Follow { cluster: String },
+    Follow {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Delete a log file
-    #[command(visible_alias = "rm")]
+    #[command(name = "rm", visible_alias = "delete")]
     Delete {
+        #[arg(skip)]
         cluster: String,
         file: String,
         /// Do not ask for confirmation
@@ -36,6 +43,7 @@ pub enum LogsCommand {
     },
     /// Upload a log to mclo.gs and print the link
     Upload {
+        #[arg(skip)]
         cluster: String,
         /// Log file name, the latest game output when left out
         file: Option<String>,
@@ -47,6 +55,7 @@ pub enum LogsCommand {
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
 pub struct ShowLogArgs {
+    #[arg(skip)]
     pub cluster: String,
     /// Log file name, the latest game output when left out
     pub file: Option<String>,

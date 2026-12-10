@@ -9,6 +9,7 @@ use super::PackageProvider;
 use super::http::fetch_json;
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::PackageError;
 use crate::packages::dependencies::base_game_version;
 use crate::packages::file_identity::FileIdentity;
 use crate::packages::types::{
@@ -35,6 +36,37 @@ async fn fetch_categories(class_id: u32, ctx: &ContentCtx) -> ContentResult<Vec<
     let response: CfData<Vec<CfCategory>> =
         fetch_json(&ctx.net, Method::GET, url.as_str(), None).await?;
     Ok(response.data)
+}
+
+/// CurseForge only looks projects up by number, a slug is unique per class so it goes through search
+async fn find_by_slug(slug: &str, ctx: &ContentCtx) -> ContentResult<ProjectDetail> {
+    let mut url = Url::parse(&api_url("/mods/search"))?;
+    url.query_pairs_mut()
+        .append_pair("gameId", &CURSEFORGE_GAME_ID.to_string())
+        .append_pair("slug", slug);
+    let response: CfPaged<Vec<CfMod>> =
+        fetch_json(&ctx.net, Method::GET, url.as_str(), None).await?;
+    let mut found = response.data;
+    match found.len() {
+        0 => Err(PackageError::NotFound(slug.to_string()).into()),
+        1 => Ok(found.remove(0).into_detail()),
+        _ => Err(PackageError::AmbiguousSlug(
+            slug.to_string(),
+            found
+                .into_iter()
+                .map(|m| {
+                    format!(
+                        "cf:{} {} ({})",
+                        m.id,
+                        m.name,
+                        cf_class_to_type(m.class_id).modrinth_type()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+        .into()),
+    }
 }
 
 #[inline(always)]
@@ -138,6 +170,9 @@ impl PackageProvider for CurseForgeProvider {
         project_id: &str,
         ctx: &ContentCtx,
     ) -> ContentResult<ProjectDetail> {
+        if !project_id.bytes().all(|b| b.is_ascii_digit()) {
+            return find_by_slug(project_id, ctx).await;
+        }
         let response: CfData<CfMod> = fetch_json(
             &ctx.net,
             Method::GET,

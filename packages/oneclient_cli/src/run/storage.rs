@@ -116,14 +116,14 @@ pub(super) async fn run(
             let leftovers = report.legacy_cluster_content.bytes + report.unused_natives.bytes;
             lines.push(String::new());
             lines.push(format!(
-                "{} {} in unused downloads, {} in leftovers, free them with `oneclient_cli storage clean`",
+                "{} {} in unused downloads, {} in leftovers, free them with `oneclient storage clean`",
                 dim("Reclaimable:"),
                 bytes(report.unreferenced_cache.bytes),
                 bytes(leftovers)
             ));
             if let Some(old) = oneclient_core::relocate::leftovers(state).await {
                 lines.push(format!(
-                    "{} {} in the old data folder {}, remove it with `oneclient_cli storage discard-old`",
+                    "{} {} in the old data folder {}, remove it with `oneclient storage discard-old`",
                     dim("Old folder:"),
                     bytes(old.bytes),
                     accent(old.path.display())
@@ -189,7 +189,7 @@ pub(super) async fn run(
                 )));
             }
             out.line(dim(
-                "The old folder stays until you run `oneclient_cli storage discard-old`",
+                "The old folder stays until you run `oneclient storage discard-old`",
             ));
             Ok(())
         }

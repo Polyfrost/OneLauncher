@@ -11,8 +11,8 @@ homepage.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "oneclient_cli"
-path = "src/bin/oneclient_cli/main.rs"
+name = "oneclient"
+path = "src/bin/oneclient/main.rs"
 
 [dependencies]
 oneclient_auth.workspace = true
@@ -37,6 +37,7 @@ indicatif.workspace = true
 pulldown-cmark.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+url.workspace = true
 sysinfo.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

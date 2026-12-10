@@ -19,7 +19,7 @@ use crate::output::{accent, bold, bytes, count, dim, good, heading, table, warn,
 use crate::{Kind, Loader, Output, Provider, Side, Sort};
 
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
-pub enum PackageCommand {
+pub enum PackageBrowse {
     /// Search Modrinth or CurseForge
     Search(SearchArgs),
     /// List the categories a search can filter by
@@ -31,7 +31,7 @@ pub enum PackageCommand {
     },
     /// Show a package's details
     Info {
-        /// Project id or slug
+        /// Project id, slug or link, `cf:` for CurseForge
         id: String,
         #[arg(short, long, value_enum, default_value_t = Provider::Modrinth)]
         provider: Provider,
@@ -43,7 +43,7 @@ pub enum PackageCommand {
     },
     /// List a package's versions
     Versions {
-        /// Project id or slug
+        /// Project id, slug or link, `cf:` for CurseForge
         id: String,
         #[arg(short, long, value_enum, default_value_t = Provider::Modrinth)]
         provider: Provider,
@@ -53,9 +53,27 @@ pub enum PackageCommand {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Show what changed in a version of a package
+    Changelog {
+        /// Project id, slug or link, `cf:` for CurseForge
+        id: String,
+        #[arg(short, long, value_enum, default_value_t = Provider::Modrinth)]
+        provider: Provider,
+        /// Version id, the newest when left out
+        #[arg(long = "version")]
+        version_id: Option<String>,
+        /// Print straight to the terminal
+        #[arg(long)]
+        no_pager: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
+pub enum PackageCommand {
     /// List the packages in a cluster
     #[command(visible_alias = "ls")]
     List {
+        #[arg(skip)]
         cluster: String,
         /// Only this kind of package
         #[arg(short, long, value_enum)]
@@ -68,15 +86,18 @@ pub enum PackageCommand {
         #[arg(short, long, value_enum, default_value_t = ListSort::Name)]
         sort: ListSort,
     },
-    /// Add a package and its dependencies to a cluster
-    #[command(visible_alias = "add")]
+    /// Add packages and their dependencies to the cluster
+    #[command(name = "add", visible_alias = "install")]
     Install {
+        #[arg(skip)]
         cluster: String,
-        /// Project id or slug
-        id: String,
+        /// Project ids, slugs or links. `cf:` or `mr:` picks the provider for one, `@<version id>` a version
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Provider for the ids without a `cf:` or `mr:` prefix
         #[arg(short, long, value_enum, default_value_t = Provider::Modrinth)]
         provider: Provider,
-        /// Version id, the newest that fits the cluster when left out
+        /// Version id, the newest that fits the cluster when left out, same as `<id>@<version>`
         #[arg(long = "version")]
         version_id: Option<String>,
         /// Put a data pack into this world
@@ -91,6 +112,7 @@ pub enum PackageCommand {
     },
     /// Add package files from disk to a cluster
     Import {
+        #[arg(skip)]
         cluster: String,
         #[arg(required_unless_present = "from_minecraft")]
         files: Vec<PathBuf>,
@@ -101,8 +123,9 @@ pub enum PackageCommand {
         from_minecraft: bool,
     },
     /// Remove packages from a cluster
-    #[command(visible_alias = "rm")]
+    #[command(name = "rm", visible_alias = "remove")]
     Remove {
+        #[arg(skip)]
         cluster: String,
         /// Package names, file names or project ids
         #[arg(required = true)]
@@ -116,31 +139,21 @@ pub enum PackageCommand {
     },
     /// Bring back bundled packages that were removed
     Restore {
+        #[arg(skip)]
         cluster: String,
         #[arg(required = true)]
         packages: Vec<String>,
     },
-    /// Show what changed in a version of a package
-    Changelog {
-        /// Project id or slug
-        id: String,
-        #[arg(short, long, value_enum, default_value_t = Provider::Modrinth)]
-        provider: Provider,
-        /// Version id, the newest when left out
-        #[arg(long = "version")]
-        version_id: Option<String>,
-        /// Print straight to the terminal
-        #[arg(long)]
-        no_pager: bool,
-    },
     /// Turn packages back on
     Enable {
+        #[arg(skip)]
         cluster: String,
         #[arg(required = true)]
         packages: Vec<String>,
     },
     /// Turn packages off without removing them
     Disable {
+        #[arg(skip)]
         cluster: String,
         #[arg(required = true)]
         packages: Vec<String>,
@@ -151,8 +164,10 @@ pub enum PackageCommand {
         #[arg(long)]
         force: bool,
     },
-    /// List the updates found for a cluster's packages
+    /// List the updates found for the cluster's packages
+    #[command(name = "outdated")]
     Updates {
+        #[arg(skip)]
         cluster: String,
         /// Ask Modrinth and CurseForge again instead of showing the last check
         #[arg(long)]
@@ -160,6 +175,7 @@ pub enum PackageCommand {
     },
     /// Update packages to their newest version
     Update {
+        #[arg(skip)]
         cluster: String,
         packages: Vec<String>,
         /// Every package with an update, skipped ones included
@@ -167,9 +183,20 @@ pub enum PackageCommand {
         all: bool,
     },
     /// Stop offering the update found for a package
-    SkipUpdate { cluster: String, package: String },
+    #[command(name = "skip")]
+    SkipUpdate {
+        #[arg(skip)]
+        cluster: String,
+        package: String,
+    },
     /// Print where a package's file is stored
-    Path { cluster: String, package: String },
+    Path {
+        #[arg(skip)]
+        cluster: String,
+        package: String,
+    },
+    #[command(skip)]
+    Browse(PackageBrowse),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, Serialize, Deserialize)]
@@ -223,18 +250,19 @@ pub(super) async fn run(
     out: &Output,
 ) -> anyhow::Result<()> {
     match command {
-        PackageCommand::Search(args) => search(state, args, out).await,
-        PackageCommand::Info {
+        PackageCommand::Browse(PackageBrowse::Search(args)) => search(state, args, out).await,
+        PackageCommand::Browse(PackageBrowse::Info {
             id,
             provider,
             json,
             no_pager,
-        } => {
+        }) => {
+            let target = PackageRef::parse(&id, provider.into());
             let project = state
                 .services
                 .packages
-                .get(provider.into())?
-                .get_project_with_body(&id, &state.services.content())
+                .get(target.provider)?
+                .get_project_with_body(&target.id, &state.services.content())
                 .await?;
             if json {
                 out.line(serde_json::to_string_pretty(&project)?);
@@ -245,15 +273,16 @@ pub(super) async fn run(
             }
             Ok(())
         }
-        PackageCommand::Versions {
+        PackageCommand::Browse(PackageBrowse::Versions {
             id,
             provider,
             cluster,
             limit,
-        } => {
+        }) => {
+            let target = PackageRef::parse(&id, provider.into());
             let ctx = state.services.content();
-            let provider = state.services.packages.get(provider.into())?;
-            let project = provider.get_project(&id, &ctx).await?;
+            let provider = state.services.packages.get(target.provider)?;
+            let project = provider.get_project(&target.id, &ctx).await?;
             let cluster = match cluster {
                 Some(query) => Some(find_cluster(state, &query).await?),
                 None => None,
@@ -461,44 +490,47 @@ pub(super) async fn run(
         }
         PackageCommand::Install {
             cluster,
-            id,
+            ids,
             provider,
             version_id,
             world,
             force,
             mod_id,
         } => {
-            let (id, provider, version_id) = if mod_id {
-                let found = find_cluster(state, &cluster).await?;
-                let target = oneclient_content::packages::find_mod_for_cluster(
-                    state.services.packages.get(ProviderId::Modrinth)?,
-                    &id,
-                    None,
-                    None,
-                    found.id,
-                    &state.services.content(),
+            if ids.len() > 1 && version_id.is_some() {
+                bail!("--version picks one version, give each package its own with <id>@<version>");
+            }
+            let mut failed = Vec::new();
+            for raw in ids {
+                let target = PackageRef::parse(&raw, provider.into());
+                let version_id = target.version.or_else(|| version_id.clone());
+                let result = add_one(
+                    state,
+                    &cluster,
+                    target.id,
+                    target.provider,
+                    version_id,
+                    world.clone(),
+                    force,
+                    mod_id,
+                    out,
                 )
-                .await?
-                .with_context(|| {
-                    format!(
-                        "no version of {id} for {}'s Minecraft version and loader is on Modrinth",
-                        found.name
-                    )
-                })?;
-                (
-                    target.project_id,
-                    ProviderId::Modrinth,
-                    Some(target.version_id),
-                )
-            } else {
-                (id, provider.into(), version_id)
-            };
-            install(
-                state, &cluster, &id, provider, version_id, world, force, out,
-            )
-            .await
+                .await;
+                if let Err(err) = result {
+                    out.error(format!("{}: {err:#}", bold(&raw)));
+                    failed.push(raw);
+                }
+            }
+            match failed.len() {
+                0 => Ok(()),
+                n => bail!(
+                    "{n} package{} not added: {}",
+                    if n == 1 { " was" } else { "s were" },
+                    failed.join(", ")
+                ),
+            }
         }
-        PackageCommand::Categories { provider, kind } => {
+        PackageCommand::Browse(PackageBrowse::Categories { provider, kind }) => {
             let categories = state
                 .services
                 .packages
@@ -595,7 +627,8 @@ pub(super) async fn run(
                     list = Some(installed(state, &cluster).await?);
                 }
                 let (name, package) =
-                    find_package(list.as_deref().unwrap_or_default(), &cluster, &query)?;
+                    find_package(state, list.as_deref().unwrap_or_default(), &cluster, &query)
+                        .await?;
                 if bundled.contains(&package) {
                     targets.push((Removal::Bundled(name, package), 0));
                     continue;
@@ -671,17 +704,18 @@ pub(super) async fn run(
         PackageCommand::Restore { cluster, packages } => {
             restore(state, &cluster, &packages, out).await
         }
-        PackageCommand::Changelog {
+        PackageCommand::Browse(PackageBrowse::Changelog {
             id,
             provider,
             version_id,
             no_pager,
-        } => {
-            let provider_id = ProviderId::from(provider);
+        }) => {
+            let target = PackageRef::parse(&id, provider.into());
+            let provider_id = target.provider;
             let ctx = state.services.content();
             let provider = state.services.packages.get(provider_id)?;
-            let project = provider.get_project(&id, &ctx).await?;
-            let version_id = match version_id {
+            let project = provider.get_project(&target.id, &ctx).await?;
+            let version_id = match version_id.or(target.version) {
                 Some(version_id) => version_id,
                 None => {
                     provider
@@ -823,12 +857,12 @@ pub(super) async fn run(
                 let list = installed(state, &cluster).await?;
                 let mut chosen = Vec::new();
                 for query in &packages {
-                    let (name, package) = find_package(&list, &cluster, query)?;
+                    let (name, package) = find_package(state, &list, &cluster, query).await?;
                     let update = updates
                         .iter()
                         .find(|u| u.hash == package.hash)
                         .with_context(|| {
-                            format!("{name} has no update, see `package updates --check`")
+                            format!("{name} has no update, see `package outdated --check`")
                         })?;
                     chosen.push(update.clone());
                 }
@@ -854,8 +888,13 @@ pub(super) async fn run(
         }
         PackageCommand::SkipUpdate { cluster, package } => {
             let cluster = find_cluster(state, &cluster).await?;
-            let (name, package) =
-                find_package(&installed(state, &cluster).await?, &cluster, &package)?;
+            let (name, package) = find_package(
+                state,
+                &installed(state, &cluster).await?,
+                &cluster,
+                &package,
+            )
+            .await?;
             oneclient_core::skip_browser_package_update(
                 cluster.id,
                 &package.hash,
@@ -868,8 +907,13 @@ pub(super) async fn run(
         }
         PackageCommand::Path { cluster, package } => {
             let cluster = find_cluster(state, &cluster).await?;
-            let (name, package) =
-                find_package(&installed(state, &cluster).await?, &cluster, &package)?;
+            let (name, package) = find_package(
+                state,
+                &installed(state, &cluster).await?,
+                &cluster,
+                &package,
+            )
+            .await?;
             let artifact = oneclient_db::dao::artifact::get_artifact_by_hash(
                 &state.services.db,
                 &package.hash,
@@ -1268,7 +1312,10 @@ async fn search(state: &Arc<LauncherState>, args: SearchArgs, out: &Output) -> a
         if !project.summary.is_empty() {
             lines.push(format!("  {}", project.summary));
         }
-        lines.push(format!("  {}", accent(&project.slug)));
+        lines.push(format!(
+            "  {}",
+            accent(handle(project.provider, &project.slug))
+        ));
         lines.push(String::new());
     }
     let count = match (page.items.len(), page.total) {
@@ -1277,7 +1324,7 @@ async fn search(state: &Arc<LauncherState>, args: SearchArgs, out: &Output) -> a
         (shown, total) => format!("{shown} of {total} results"),
     };
     lines.push(dim(format!(
-        "{count}, details with `oneclient_cli package info <slug>`"
+        "{count}, details with `oneclient package info <name>`, add with `oneclient cluster <cluster> package add <name>`"
     )));
     out.line(lines.join("\n"));
     Ok(())
@@ -1339,6 +1386,108 @@ fn describe(project: &ProjectDetail) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn add_one(
+    state: &Arc<LauncherState>,
+    cluster: &str,
+    id: String,
+    provider: ProviderId,
+    version_id: Option<String>,
+    world: Option<String>,
+    force: bool,
+    mod_id: bool,
+    out: &Output,
+) -> anyhow::Result<()> {
+    let (id, provider, version_id) = if mod_id {
+        let found = find_cluster(state, cluster).await?;
+        let target = oneclient_content::packages::find_mod_for_cluster(
+            state.services.packages.get(ProviderId::Modrinth)?,
+            &id,
+            None,
+            None,
+            found.id,
+            &state.services.content(),
+        )
+        .await?
+        .with_context(|| {
+            format!(
+                "no version of {id} for {}'s Minecraft version and loader is on Modrinth",
+                found.name
+            )
+        })?;
+        (
+            target.project_id,
+            ProviderId::Modrinth,
+            Some(target.version_id),
+        )
+    } else {
+        (id, provider, version_id)
+    };
+    install(state, cluster, &id, provider, version_id, world, force, out).await
+}
+
+/// The name search prints, what `package add` and `package info` take back
+fn handle(provider: ProviderId, slug: &str) -> String {
+    match provider {
+        ProviderId::CurseForge => format!("cf:{slug}"),
+        _ => slug.to_string(),
+    }
+}
+
+/// What `package add` accepts: `sodium`, `mr:sodium`, `cf:jei`, `cf:238222@4593548` or a project link
+#[derive(Debug, PartialEq, Eq)]
+struct PackageRef {
+    provider: ProviderId,
+    id: String,
+    version: Option<String>,
+}
+
+impl PackageRef {
+    fn parse(raw: &str, default: ProviderId) -> Self {
+        let raw = raw.trim();
+        if let Some(found) = Self::from_link(raw) {
+            return found;
+        }
+        let (provider, rest) = match raw.split_once(':') {
+            Some(("cf" | "curseforge", rest)) => (ProviderId::CurseForge, rest),
+            Some(("mr" | "modrinth", rest)) => (ProviderId::Modrinth, rest),
+            _ => (default, raw),
+        };
+        let (id, version) = match rest.split_once('@') {
+            Some((id, version)) => (id, (!version.is_empty()).then(|| version.to_string())),
+            None => (rest, None),
+        };
+        Self {
+            provider,
+            id: id.to_string(),
+            version,
+        }
+    }
+
+    /// modrinth.com/<kind>/<slug>[/version/<id>] and curseforge.com/minecraft/<class>/<slug>[/files/<id>]
+    fn from_link(raw: &str) -> Option<Self> {
+        let url = url::Url::parse(raw).ok()?;
+        let host = url.host_str()?.trim_start_matches("www.");
+        let parts: Vec<&str> = url.path_segments()?.filter(|p| !p.is_empty()).collect();
+        let (provider, id, rest) = match (host, parts.as_slice()) {
+            ("modrinth.com", [_, slug, rest @ ..]) => (ProviderId::Modrinth, *slug, rest),
+            ("curseforge.com", ["minecraft", _, slug, rest @ ..]) => {
+                (ProviderId::CurseForge, *slug, rest)
+            }
+            _ => return None,
+        };
+        let version = match rest {
+            ["version" | "files", version, ..] => Some((*version).to_string()),
+            _ => None,
+        };
+        Some(Self {
+            provider,
+            id: id.to_string(),
+            version,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn install(
     state: &Arc<LauncherState>,
     cluster: &str,
@@ -1355,35 +1504,81 @@ async fn install(
     let project = provider.get_project(id, &ctx).await?;
     if project.content_type == ContentType::Modpack {
         bail!(
-            "{} is a modpack, install it with `oneclient_cli modpack install {}`",
+            "{} is a modpack, install it with `oneclient import modpack {}`",
             project.name,
             project.slug
         );
     }
 
     let version_id = match version_id {
-        Some(version_id) => version_id,
+        // people type the version number they see, the providers want their own id
+        Some(given) => {
+            let mut found = None;
+            'search: for mc_version in [Some(cluster.mc_version.as_str()), None] {
+                let mut offset = 0;
+                loop {
+                    let page = provider
+                        .list_versions(&project.id, mc_version, None, offset, 200, &ctx)
+                        .await?;
+                    let fetched = page.items.len();
+                    found = page.items.into_iter().find(|v| {
+                        v.version_id == given || v.version_number == given || v.name == given
+                    });
+                    offset += fetched;
+                    if found.is_some() {
+                        break 'search;
+                    }
+                    if fetched == 0 || offset >= page.total {
+                        break;
+                    }
+                }
+            }
+            found.map_or(given, |v| v.version_id)
+        }
         None => {
-            provider
-                .list_versions(
-                    &project.id,
-                    Some(&cluster.mc_version),
-                    loader_filter(&project, &cluster),
-                    0,
-                    1,
-                    &ctx,
-                )
+            // a project can ship both a mod and a data pack build, the data pack has no loader
+            let loader = if world.is_some() {
+                None
+            } else {
+                loader_filter(&project, &cluster)
+            };
+            let versions: Vec<_> = provider
+                .list_versions(&project.id, Some(&cluster.mc_version), loader, 0, 20, &ctx)
                 .await?
                 .items
                 .into_iter()
-                .next()
-                .with_context(|| {
-                    format!(
-                        "{} has no version for {} {}",
-                        project.name, cluster.mc_loader, cluster.mc_version
+                .filter(|v| world.is_none() || !v.loaders.iter().any(|l| l.is_modded()))
+                .collect();
+            let newest = versions.first().with_context(|| {
+                format!(
+                    "{} has no version for {} {}",
+                    project.name, cluster.mc_loader, cluster.mc_version
+                )
+            })?;
+            // CurseForge authors can turn third-party downloads off per file
+            match versions.iter().find(|v| !v.blocked) {
+                Some(version) => {
+                    if version.version_id != newest.version_id {
+                        out.line(dim(format!(
+                            "CurseForge does not allow {} to be downloaded for you, using the newest version that is: {}",
+                            newest.name, version.name
+                        )));
+                    }
+                    version.version_id.clone()
+                }
+                None => bail!(
+                    "CurseForge does not allow {} to be downloaded for you. Download it from {}, then add it with `oneclient cluster {} package import <file>`",
+                    project.name,
+                    oneclient_content::packages::types::version_web_url(
+                        provider_id,
+                        &project.id,
+                        &newest.version_id,
+                        project.web_url().as_deref(),
                     )
-                })?
-                .version_id
+                    .unwrap_or_else(|| project.name.clone()),
+                    cluster.id
+                ),
+            }
         }
     };
 
@@ -1463,7 +1658,35 @@ async fn install(
     Ok(())
 }
 
-fn find_package(
+/// [`find_installed`], and when nothing matches, the query read as a slug or link and looked up for its project id
+async fn find_package(
+    state: &LauncherState,
+    installed: &[(String, LinkedArtifactInfo)],
+    cluster: &Cluster,
+    query: &str,
+) -> anyhow::Result<(String, LinkedArtifactInfo)> {
+    let err = match find_installed(installed, cluster, query) {
+        Ok(found) => return Ok(found),
+        Err(err) => err,
+    };
+    let ctx = state.services.content();
+    let target = PackageRef::parse(query, ProviderId::Modrinth);
+    let mut providers = vec![target.provider];
+    if !query.contains(':') {
+        providers.push(ProviderId::CurseForge);
+    }
+    for provider in providers {
+        if let Ok(provider) = state.services.packages.get(provider)
+            && let Ok(project) = provider.get_project(&target.id, &ctx).await
+            && let Ok(found) = find_installed(installed, cluster, &project.id)
+        {
+            return Ok(found);
+        }
+    }
+    Err(err)
+}
+
+fn find_installed(
     installed: &[(String, LinkedArtifactInfo)],
     cluster: &Cluster,
     query: &str,
@@ -1484,7 +1707,7 @@ fn find_package(
     match <[(String, LinkedArtifactInfo); 1]>::try_from(matches) {
         Ok([only]) => Ok(only),
         Err(matches) if matches.is_empty() => bail!(
-            "{} has no package \"{query}\", see `oneclient_cli package list`",
+            "{} has no package \"{query}\", see `oneclient cluster <cluster> package list`",
             cluster.name
         ),
         Err(matches) => bail!(
@@ -1598,7 +1821,7 @@ async fn enable(
     package: &str,
     out: &Output,
 ) -> anyhow::Result<()> {
-    let (name, package) = find_package(installed, cluster, package)?;
+    let (name, package) = find_package(state, installed, cluster, package).await?;
     let live = oneclient_core::set_artifact_enabled_to(
         cluster.id,
         &package.hash,
@@ -1628,7 +1851,7 @@ async fn disable(
     let list = installed(state, cluster).await?;
     let mut found = Vec::new();
     for package in packages {
-        found.push(find_package(&list, cluster, package)?);
+        found.push(find_package(state, &list, cluster, package).await?);
     }
     let names: Vec<String> = found.iter().map(|(name, _)| name.clone()).collect();
     let roots: Vec<_> = found
@@ -1755,6 +1978,39 @@ async fn acknowledge_disable_warnings(
 mod tests {
     use super::*;
 
+    #[test]
+    fn package_addresses() {
+        let parse = |raw| PackageRef::parse(raw, ProviderId::Modrinth);
+        let r = |provider, id: &str, version: Option<&str>| PackageRef {
+            provider,
+            id: id.into(),
+            version: version.map(Into::into),
+        };
+        use ProviderId::{CurseForge as Cf, Modrinth as Mr};
+        assert_eq!(parse("sodium"), r(Mr, "sodium", None));
+        assert_eq!(parse("mr:sodium@abc"), r(Mr, "sodium", Some("abc")));
+        assert_eq!(parse("cf:jei"), r(Cf, "jei", None));
+        assert_eq!(parse("cf:238222@4593548"), r(Cf, "238222", Some("4593548")));
+        assert_eq!(parse("sodium@"), r(Mr, "sodium", None));
+        assert_eq!(
+            PackageRef::parse("jei", Cf),
+            r(Cf, "jei", None),
+            "-p curseforge sets the default"
+        );
+        assert_eq!(
+            parse("https://modrinth.com/mod/sodium/version/mc1.21-0.6"),
+            r(Mr, "sodium", Some("mc1.21-0.6"))
+        );
+        assert_eq!(
+            parse("https://www.curseforge.com/minecraft/mc-mods/jei/files/4593548"),
+            r(Cf, "jei", Some("4593548"))
+        );
+        assert_eq!(
+            parse("https://www.curseforge.com/minecraft/texture-packs/faithful-32x"),
+            r(Cf, "faithful-32x", None)
+        );
+    }
+
     fn linked(file_name: &str, project_id: Option<&str>, hash: &str) -> LinkedArtifactInfo {
         LinkedArtifactInfo {
             hash: hash.into(),
@@ -1775,7 +2031,7 @@ mod tests {
     }
 
     #[test]
-    fn find_package_matches_name_file_project_or_hash() {
+    fn find_installed_matches_name_file_project_or_hash() {
         let cluster = super::super::test_cluster(1, "Pack", "pack");
         let installed = vec![
             (
@@ -1787,7 +2043,7 @@ mod tests {
                 linked("lithium.jar", Some("gvQqBUqZ"), "abcdef456"),
             ),
         ];
-        let name = |query| find_package(&installed, &cluster, query).map(|(name, _)| name);
+        let name = |query| find_installed(&installed, &cluster, query).map(|(name, _)| name);
         assert_eq!(name("sodium").unwrap(), "Sodium");
         assert_eq!(name("lithium.jar").unwrap(), "Lithium");
         assert_eq!(name("gvQqBUqZ").unwrap(), "Lithium");

@@ -6,7 +6,6 @@ use std::time::Duration;
 use freya::prelude::spawn_global;
 use oneclient_cluster::ClusterManager;
 use oneclient_content::modpacks::{SHARE_EXTENSION, SettingFile, ShareExportReport};
-use oneclient_core::LauncherState;
 use oneclient_core::busy::{Busy, ExportSlot};
 use oneclient_core::clusters::{
     ExportMode, ExportOptions, ModpackSource, SettingsChoice, export_cluster_with,
@@ -14,8 +13,9 @@ use oneclient_core::clusters::{
 };
 use oneclient_core::sharing::{
     self, Collaborator, LinkedPush, PublishedShare, RemoteShare, ShareCode, ShareRole, ShareUpdate,
-    SharedInstance,
+    SharedInstance, SharingError, UnlistedApproval,
 };
+use oneclient_core::{LauncherError, LauncherState};
 use oneclient_db::models::ClusterId;
 use oneclient_events::{Choice, GroupedProgressSession, Prompt};
 
@@ -445,15 +445,16 @@ impl Actions {
         cluster_id: ClusterId,
         name: &str,
     ) {
-        let applied = off_ui({
+        let update = |unlisted: UnlistedApproval| {
             let state = state.clone();
             let title = tf("oneclient.actions.share.updating", &[&name]);
-            async move {
+            off_ui(async move {
                 let session = GroupedProgressSession::start(&state.services.events, title);
                 let applied = async {
                     let store = sharing::default_store(state.auth.clone());
                     let ledger = sharing::default_linked_ledger()?;
-                    sharing::apply_update(&state, store.as_ref(), &ledger, cluster_id).await
+                    sharing::apply_update(&state, store.as_ref(), &ledger, cluster_id, &unlisted)
+                        .await
                 }
                 .await;
                 if applied.is_ok() {
@@ -462,9 +463,34 @@ impl Actions {
                     session.abort();
                 }
                 applied
+            })
+        };
+        let mut approved: Vec<String> = Vec::new();
+        let mut applied = update(UnlistedApproval::Ask).await;
+        while let Err(LauncherError::SharingError(SharingError::Unlisted(mods))) = &applied {
+            let names: Vec<&str> = mods.iter().map(|unlisted| unlisted.name.as_str()).collect();
+            let prompt = Prompt::new(
+                tf("oneclient.actions.share.unlisted.title", &[&name]),
+                tf(
+                    "oneclient.actions.share.unlisted.body",
+                    &[&names.join(", "), &name],
+                ),
+            )
+            .option(
+                Choice::danger(
+                    "share.unlisted.update",
+                    t("oneclient.actions.share.unlisted.update"),
+                ),
+                (),
+            )
+            .dismiss(t("oneclient.actions.share.unlisted.keep"));
+            if !matches!(self.events().ask(prompt).await, Ok(Some(_))) {
+                return;
             }
-        })
-        .await;
+            // Only what was shown, a revision pushed meanwhile asks again
+            approved.extend(mods.iter().map(|unlisted| unlisted.sha1.clone()));
+            applied = update(UnlistedApproval::Approved(approved.clone())).await;
+        }
         if let Ok(state) = launcher::state() {
             state
                 .services

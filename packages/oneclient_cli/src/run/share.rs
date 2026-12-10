@@ -7,10 +7,11 @@ use anyhow::{Context, bail};
 use clap::{Subcommand, ValueEnum};
 use oneclient_core::clusters::{ExportMode, ModpackSource, SettingsChoice};
 use oneclient_core::sharing::{
-    self, LinkedPush, PublishedShare, ShareCode, ShareRole, ShareStore, ShareUpdate,
+    self, LinkedLedger, LinkedPush, PublishedShare, ShareCode, ShareRole, ShareStore, ShareUpdate,
+    SharingError, UnlistedApproval,
 };
 use oneclient_core::sync::{self, CloudSync, Resolution, SyncAccount, SyncOutcome, SyncStatus};
-use oneclient_core::{Cluster, LauncherState};
+use oneclient_core::{Cluster, LauncherError, LauncherState};
 use oneclient_events::{Choice, GroupedProgressSession, Prompt};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,7 @@ pub enum ShareCommand {
     ///
     /// Without export flags an update keeps what the share included last time.
     Publish {
+        #[arg(skip)]
         cluster: String,
         #[command(flatten)]
         options: ExportArgs,
@@ -34,10 +36,17 @@ pub enum ShareCommand {
         settings_only: bool,
     },
     /// Show a cluster's share code, or the share it was imported from
-    Status { cluster: String },
+    Status {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Take a cluster's share down so its code stops working
-    Stop { cluster: String },
-    /// Import a shared cluster by its code or link
+    Stop {
+        #[arg(skip)]
+        cluster: String,
+    },
+    /// Import a shared cluster by its code or link, see `oneclient import`
+    #[command(skip)]
     Import {
         code: String,
         /// Name for the new cluster
@@ -51,41 +60,81 @@ pub enum ShareCommand {
         force: bool,
     },
     /// Update a cluster from the share it was imported from
-    Pull { cluster: String },
+    Pull {
+        #[arg(skip)]
+        cluster: String,
+        /// Update even when the share adds mods that are not on Modrinth or CurseForge
+        #[arg(long)]
+        force: bool,
+    },
     /// Stop a cluster following the share it was imported from
-    Unlink { cluster: String },
-    /// List the players who can update a cluster's share
-    Collaborators { cluster: String },
-    /// Let a player update a cluster's share
-    AddCollaborator { cluster: String, username: String },
-    /// Stop a player updating a cluster's share
-    RemoveCollaborator { cluster: String, player: String },
+    Unlink {
+        #[arg(skip)]
+        cluster: String,
+    },
+    /// List, add or remove the players who can update the cluster's share
+    #[command(subcommand)]
+    Collaborator(CollaboratorCommand),
     /// Keep clusters the same on every computer you sign in on
     #[command(subcommand)]
     Cloud(CloudCommand),
 }
 
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
+pub enum CollaboratorCommand {
+    /// List the players who can update the cluster's share
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(skip)]
+        cluster: String,
+    },
+    /// Let a player update the cluster's share
+    Add {
+        #[arg(skip)]
+        cluster: String,
+        username: String,
+    },
+    /// Stop a player updating the cluster's share
+    #[command(name = "rm", visible_alias = "remove")]
+    Remove {
+        #[arg(skip)]
+        cluster: String,
+        player: String,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
 pub enum CloudCommand {
     /// List the clusters synced to the cloud
-    #[command(visible_alias = "ls")]
+    #[command(skip)]
     List,
     /// Start syncing a cluster to the cloud
-    Enable { cluster: String },
+    Enable {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Stop syncing a cluster and remove it from the cloud, copies elsewhere stay
-    Disable { cluster: String },
-    /// Sync one cluster now, or all of them and bring in new ones from your other computers
-    Sync { cluster: Option<String> },
+    Disable {
+        #[arg(skip)]
+        cluster: String,
+    },
+    /// Sync the cluster now
+    Sync {
+        #[arg(skip)]
+        cluster: Option<String>,
+    },
     /// Pick the copy to keep after a cluster changed here and on another computer
     Resolve {
+        #[arg(skip)]
         cluster: String,
         #[arg(value_enum)]
         keep: Keep,
     },
     /// Show or set the settings files that stay on this computer instead of syncing
     LocalFiles {
+        #[arg(skip)]
         cluster: String,
-        /// Replaces the list, see `cluster setting-files`
+        /// Replaces the list, see `setting-files`
         paths: Vec<String>,
         /// Sync every settings file again
         #[arg(long, conflicts_with = "paths")]
@@ -188,7 +237,7 @@ pub(super) async fn run(
             .await;
             match linked {
                 Ok(_) => out.line(dim(format!(
-                    "It follows {}, bring in its updates with `oneclient_cli share pull {cluster_id}`",
+                    "It follows {}, bring in its updates with `oneclient cluster {cluster_id} share pull`",
                     fetched.code.pretty()
                 ))),
                 Err(err) => out.error(warn(format!(
@@ -198,7 +247,9 @@ pub(super) async fn run(
             }
             Ok(())
         }
-        ShareCommand::Pull { cluster } => pull(state, store.as_ref(), &cluster, out).await,
+        ShareCommand::Pull { cluster, force } => {
+            pull(state, store.as_ref(), &cluster, force, out).await
+        }
         ShareCommand::Unlink { cluster } => {
             let cluster = find_cluster(state, &cluster).await?;
             let links = sharing::default_linked_ledger()?;
@@ -211,7 +262,7 @@ pub(super) async fn run(
             ));
             Ok(())
         }
-        ShareCommand::Collaborators { cluster } => {
+        ShareCommand::Collaborator(CollaboratorCommand::List { cluster }) => {
             let code = owned_code(state, store.as_ref(), &cluster).await?;
             let people = store.collaborators(&code).await?;
             if people.is_empty() {
@@ -225,7 +276,7 @@ pub(super) async fn run(
             out.line(table(&["PLAYER", "UUID"], &rows));
             Ok(())
         }
-        ShareCommand::AddCollaborator { cluster, username } => {
+        ShareCommand::Collaborator(CollaboratorCommand::Add { cluster, username }) => {
             let code = owned_code(state, store.as_ref(), &cluster).await?;
             let person = store.add_collaborator(&code, username.trim()).await?;
             out.line(format!(
@@ -235,7 +286,7 @@ pub(super) async fn run(
             ));
             Ok(())
         }
-        ShareCommand::RemoveCollaborator { cluster, player } => {
+        ShareCommand::Collaborator(CollaboratorCommand::Remove { cluster, player }) => {
             let code = owned_code(state, store.as_ref(), &cluster).await?;
             let person = store
                 .collaborators(&code)
@@ -387,7 +438,7 @@ async fn status(
     let link = links.find(cluster.id).await?;
     if owned.is_none() && link.is_none() {
         out.line(format!(
-            "{} is not shared, share it with `oneclient_cli share publish {}`",
+            "{} is not shared, share it with `oneclient cluster {} share publish`",
             cluster.name, cluster.id
         ));
         return Ok(());
@@ -414,16 +465,16 @@ async fn status(
                 )));
                 if status.behind {
                     out.line(warn(
-                        "  Someone updated the share since, bring it in with `oneclient_cli share pull` first",
+                        "  Someone updated the share since, bring it in with `oneclient cluster <cluster> share pull` first",
                     ));
                 }
                 match (status.content_changed, status.settings_changed) {
                     (false, false) => out.line(good("  Up to date")),
                     (true, _) => out.line(warn(
-                        "  The cluster changed since it was shared, send it with `oneclient_cli share publish`",
+                        "  The cluster changed since it was shared, send it with `oneclient cluster <cluster> share publish`",
                     )),
                     (false, true) => out.line(warn(
-                        "  Its settings changed since it was shared, send them with `oneclient_cli share publish --settings-only`",
+                        "  Its settings changed since it was shared, send them with `oneclient cluster <cluster> share publish --settings-only`",
                     )),
                 }
             }
@@ -442,7 +493,7 @@ async fn status(
         match sharing::check_update(store, &links, cluster.id).await {
             Ok(Some(ShareUpdate::Available { changes, .. })) => {
                 out.line(warn(format!(
-                    "  An update is out, bring it in with `oneclient_cli share pull {}`",
+                    "  An update is out, bring it in with `oneclient cluster {} share pull`",
                     cluster.id
                 )));
                 for line in changes.describe() {
@@ -463,6 +514,7 @@ async fn pull(
     state: &Arc<LauncherState>,
     store: &dyn ShareStore,
     query: &str,
+    force: bool,
     out: &Output,
 ) -> anyhow::Result<()> {
     let cluster = idle_cluster(state, query).await?;
@@ -487,18 +539,7 @@ async fn pull(
                 out.line(dim(line));
             }
             let _job = Job::claim(state, Some(&cluster)).await?;
-            let session = GroupedProgressSession::start(
-                &state.services.events,
-                format!("Updating {}", cluster.name),
-            );
-            let applied = sharing::apply_update(state, store, &links, cluster.id).await;
-            if applied.is_ok() {
-                session.finish();
-            } else {
-                session.abort();
-            }
-            clusters_changed(state);
-            let applied = applied?;
+            let applied = apply_share_update(state, store, &links, &cluster, force).await?;
             out.line(format!("{} Updated {}", good("✓"), bold(&cluster.name)));
             if applied != cluster.id {
                 out.line(dim(format!(
@@ -510,6 +551,62 @@ async fn pull(
             Ok(())
         }
     }
+}
+
+/// Applies a share update, asking first when it brings mods nobody checked
+async fn apply_share_update(
+    state: &Arc<LauncherState>,
+    store: &dyn ShareStore,
+    links: &LinkedLedger,
+    cluster: &Cluster,
+    force: bool,
+) -> anyhow::Result<i64> {
+    let session =
+        GroupedProgressSession::start(&state.services.events, format!("Updating {}", cluster.name));
+    let mut approval = if force {
+        UnlistedApproval::All
+    } else {
+        UnlistedApproval::Ask
+    };
+    let applied = loop {
+        let applied = sharing::apply_update(state, store, links, cluster.id, &approval).await;
+        let Err(LauncherError::SharingError(SharingError::Unlisted(mods))) = &applied else {
+            break applied;
+        };
+        let prompt = Prompt::new(
+            format!("Update {} with unchecked mods?", cluster.name),
+            format!(
+                "The update adds mods that are not on Modrinth or CurseForge, nobody has checked them and they could contain malware: {}",
+                mods.iter()
+                    .map(|unlisted| unlisted.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+        .option(Choice::danger("share.unlisted.update", "Update anyway"), ())
+        .dismiss("Cancel");
+        if !matches!(state.services.events.ask(prompt).await, Ok(Some(_))) {
+            session.abort();
+            bail!(
+                "left {} as it was, add --force to `share pull` to take the update with unchecked mods",
+                cluster.name
+            );
+        }
+        // Grows with each answer, a newer revision only asks about what is new
+        let mut approved = match approval {
+            UnlistedApproval::Approved(approved) => approved,
+            _ => Vec::new(),
+        };
+        approved.extend(mods.iter().map(|unlisted| unlisted.sha1.clone()));
+        approval = UnlistedApproval::Approved(approved);
+    };
+    if applied.is_ok() {
+        session.finish();
+    } else {
+        session.abort();
+    }
+    clusters_changed(state);
+    Ok(applied?)
 }
 
 async fn owned_code(
@@ -524,7 +621,7 @@ async fn owned_code(
         .await?
         .with_context(|| {
             format!(
-                "{} is not shared by you, share it with `oneclient_cli share publish {}`",
+                "{} is not shared by you, share it with `oneclient cluster {} share publish`",
                 cluster.name, cluster.id
             )
         })?
@@ -571,7 +668,7 @@ async fn cloud_command(
             }
             if rows.is_empty() {
                 out.line(
-                    "No clusters sync to the cloud, start with `oneclient_cli share cloud enable <cluster>`",
+                    "No clusters sync to the cloud, start with `oneclient cluster <cluster> share cloud enable`",
                 );
                 return Ok(());
             }
@@ -644,7 +741,7 @@ async fn cloud_command(
             if !conflicts.is_empty() {
                 any = true;
                 out.error(warn(format!(
-                    "Changed here and on another computer, pick a copy with `oneclient_cli share cloud resolve`: {conflicts}"
+                    "Changed here and on another computer, pick a copy with `oneclient cluster <cluster> share cloud resolve`: {conflicts}"
                 )));
             }
             for (_, message) in &report.failed {
@@ -700,7 +797,7 @@ async fn cloud_command(
                     .collect();
             if let Some(unknown) = paths.iter().find(|path| !known.contains(path)) {
                 bail!(
-                    "{} has no settings file {unknown}, see `oneclient_cli cluster setting-files {}`",
+                    "{} has no settings file {unknown}, see `oneclient cluster {} setting-files`",
                     cluster.name,
                     cluster.id
                 );
@@ -755,7 +852,7 @@ async fn report(state: &LauncherState, cluster: &Cluster, outcome: SyncOutcome, 
             bold(name_of(copy_cluster_id).await)
         )),
         SyncOutcome::Conflict { .. } => out.error(warn(format!(
-            "{} changed here and on another computer, pick a copy with `oneclient_cli share cloud resolve {} local|cloud|both`",
+            "{} changed here and on another computer, pick a copy with `oneclient cluster {} share cloud resolve local|cloud|both`",
             cluster.name, cluster.id
         ))),
         SyncOutcome::RemovedFromCloud => out.line(format!(
@@ -868,18 +965,8 @@ async fn share_update(state: &Arc<LauncherState>, cluster: &Cluster, out: &Outpu
                 }
             }
             UpdateAnswer::Update => {
-                let session = GroupedProgressSession::start(
-                    &state.services.events,
-                    format!("Updating {}", cluster.name),
-                );
                 let applied =
-                    sharing::apply_update(state, store.as_ref(), &links, cluster.id).await;
-                if applied.is_ok() {
-                    session.finish();
-                } else {
-                    session.abort();
-                }
-                clusters_changed(state);
+                    apply_share_update(state, store.as_ref(), &links, cluster, false).await;
                 match applied {
                     Ok(applied) if applied != cluster.id => out.line(dim(format!(
                         "The share moved to another Minecraft version, so it was set up as cluster {applied}"

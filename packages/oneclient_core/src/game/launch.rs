@@ -149,10 +149,16 @@ pub async fn launch_cluster_or_repair(
         .notify((text.started_title)())
         .body((text.started_body)())
         .send();
+    // The repair is still this launch, so it shows as one and the launch
+    // button and anything following the stages keep waiting
+    state.games.set_stage(cluster_id, LaunchStage::Downloading);
+    events.game_stage(cluster_id, LaunchStage::Downloading);
 
     let report = match crate::verify_cluster_files(state, cluster_id).await {
         Ok(report) => report,
         Err(repair_err) => {
+            state.games.remove(cluster_id);
+            events.game_stage(cluster_id, LaunchStage::Exited);
             tracing::error!(cluster_id, "repair failed: {repair_err:#}");
             // Lead with the original failure the repair failure explains why
             // it was not fixed
@@ -168,6 +174,9 @@ pub async fn launch_cluster_or_repair(
         .body(report.summary())
         .send();
 
+    // Quietly, the retry announces `Checking` itself and refuses a cluster
+    // that still looks active
+    state.games.remove(cluster_id);
     launch_cluster_with(
         state,
         cluster_id,

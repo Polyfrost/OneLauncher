@@ -22,9 +22,24 @@ use crate::output::{accent, bold, bytes, dim, duration, good, heading, table, wa
 use crate::{Loader, Output};
 
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
+pub enum FolderTarget {
+    /// A game folder of its own, it starts empty
+    Dedicated,
+    /// The default shared folder, or a named group
+    Shared {
+        /// Shared folder group to join
+        #[arg(long)]
+        group: Option<String>,
+        /// Create the group if it does not exist yet
+        #[arg(long, requires = "group")]
+        create: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
 pub enum ClusterCommand {
     /// List clusters
-    #[command(visible_alias = "ls")]
+    #[command(skip)]
     List {
         #[arg(short, long, value_enum, default_value_t = ListFilter::All)]
         filter: ListFilter,
@@ -36,19 +51,26 @@ pub enum ClusterCommand {
     },
     /// Show a cluster's details
     Info {
+        #[arg(skip)]
         cluster: String,
         #[arg(long)]
         json: bool,
     },
     /// Create a cluster
+    #[command(skip)]
     Create(CreateArgs),
     /// Change a cluster's name, description, tags or cover
     Edit(EditArgs),
     /// Rename a cluster
-    Rename { cluster: String, name: String },
-    /// Delete a cluster
-    #[command(visible_alias = "rm")]
+    Rename {
+        #[arg(skip)]
+        cluster: String,
+        name: String,
+    },
+    /// Delete the cluster
+    #[command(name = "rm", visible_alias = "delete")]
     Delete {
+        #[arg(skip)]
         cluster: String,
         /// Keep the game folder on disk
         #[arg(long)]
@@ -58,9 +80,13 @@ pub enum ClusterCommand {
         yes: bool,
     },
     /// Check every game file and download what is missing or damaged
-    Repair { cluster: String },
+    Repair {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Put a cluster back to how it was when created, moving its changes aside
     Reset {
+        #[arg(skip)]
         cluster: String,
         /// Do not ask for confirmation
         #[arg(short, long)]
@@ -68,30 +94,43 @@ pub enum ClusterCommand {
     },
     /// Open one of the cluster's folders in the file manager
     Open {
+        #[arg(skip)]
         cluster: String,
-        #[arg(short, long, value_enum, default_value_t = Folder::Game)]
+        #[arg(value_enum, default_value_t = Folder::Game)]
         folder: Folder,
     },
     /// Print one of the cluster's folders
     Path {
+        #[arg(skip)]
         cluster: String,
-        #[arg(short, long, value_enum, default_value_t = Folder::Game)]
+        #[arg(value_enum, default_value_t = Folder::Game)]
         folder: Folder,
     },
-    /// Show or change a cluster's game settings
+    /// Show or change the cluster's game settings, the ones it does not set follow `oneclient config`
+    #[command(name = "config")]
     Settings {
+        #[arg(skip)]
         cluster: String,
         #[command(subcommand)]
         action: Option<GameSettingsCommand>,
     },
-    /// Give a cluster its own game folder, or put it back in the shared one
+    /// Give the cluster its own game folder, or put it in a shared one
+    Folder {
+        #[arg(skip)]
+        cluster: String,
+        #[command(subcommand)]
+        target: FolderTarget,
+    },
+    #[command(skip)]
     Dedicated {
+        #[arg(skip)]
         cluster: String,
         #[arg(value_parser = super::settings::parse_bool, action = clap::ArgAction::Set)]
         enabled: bool,
     },
-    /// Put a cluster in a shared game folder, the default one or a named group
+    #[command(skip)]
     Share {
+        #[arg(skip)]
         cluster: String,
         /// Shared folder group to join, the default shared folder when left out
         #[arg(long)]
@@ -100,9 +139,9 @@ pub enum ClusterCommand {
         #[arg(long, requires = "group")]
         create: bool,
     },
-    /// List the named shared folder groups
+    #[command(skip)]
     Groups,
-    /// Delete a named shared folder group no cluster uses, with its worlds and settings
+    #[command(skip)]
     DeleteGroup {
         group: String,
         /// Do not ask for confirmation
@@ -110,24 +149,37 @@ pub enum ClusterCommand {
         yes: bool,
     },
     /// Show or set the renderer Minecraft 26.2 and later uses: default, opengl or vulkan
+    #[command(name = "renderer")]
     Graphics {
+        #[arg(skip)]
         cluster: String,
         #[arg(value_parser = super::settings::parse_graphics_backend)]
         backend: Option<oneclient_common::domain::GraphicsBackend>,
     },
-    /// Switch a cluster to another loader version
-    LoaderVersion { cluster: String, version: String },
+    /// Switch the cluster to another loader version
+    #[command(name = "loader")]
+    LoaderVersion {
+        #[arg(skip)]
+        cluster: String,
+        version: String,
+    },
     /// Create a desktop shortcut that launches a cluster
     Shortcut {
+        #[arg(skip)]
         cluster: String,
         /// Folder to put it in, the desktop when left out
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// Check a cluster for loader, bundle and package updates now
-    CheckUpdates { cluster: String },
+    /// Check the cluster for loader, bundle and package updates now
+    #[command(name = "updates")]
+    CheckUpdates {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Save a cluster as a .mrpack that OneClient and other launchers can open
     Export {
+        #[arg(skip)]
         cluster: String,
         /// Where to write it, <name>.mrpack in the current folder when left out
         #[arg(short, long)]
@@ -136,9 +188,13 @@ pub enum ClusterCommand {
         options: ExportArgs,
     },
     /// List the settings files an export or share can include
-    SettingFiles { cluster: String },
+    SettingFiles {
+        #[arg(skip)]
+        cluster: String,
+    },
     /// Copy settings, and with --worlds also worlds, from a shared folder into a cluster
     Sync {
+        #[arg(skip)]
         cluster: String,
         /// Shared folder group to copy from, the default shared folder when left out
         #[arg(long)]
@@ -149,6 +205,7 @@ pub enum ClusterCommand {
     },
     /// Copy the packages of another cluster into this one
     Migrate {
+        #[arg(skip)]
         cluster: String,
         /// Cluster to copy from
         #[arg(long)]
@@ -170,7 +227,7 @@ pub struct ExportArgs {
     /// Include the cluster's settings files, like options.txt and mod configs
     #[arg(long)]
     pub settings: bool,
-    /// Include only this settings file, repeat for several, see `cluster setting-files`
+    /// Include only this settings file, repeat for several, see `setting-files`
     #[arg(long = "setting", value_name = "PATH")]
     pub setting_files: Vec<String>,
 }
@@ -212,7 +269,7 @@ impl ExportArgs {
             .collect();
         if let Some(unknown) = self.setting_files.iter().find(|path| !known.contains(path)) {
             bail!(
-                "{} has no settings file {unknown}, see `oneclient_cli cluster setting-files {}`",
+                "{} has no settings file {unknown}, see `oneclient cluster {} setting-files`",
                 cluster.name,
                 cluster.id
             );
@@ -286,6 +343,7 @@ pub struct CreateArgs {
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
 pub struct EditArgs {
+    #[arg(skip)]
     pub cluster: String,
     #[arg(short, long)]
     pub name: Option<String>,
@@ -434,11 +492,32 @@ pub(super) async fn run(
             )
             .await
         }
+        ClusterCommand::Folder { cluster, target } => {
+            let dedicated = find_cluster(state, &cluster).await?.uses_dedicated_dir();
+            let command = match target {
+                FolderTarget::Dedicated => ClusterCommand::Dedicated {
+                    cluster,
+                    enabled: true,
+                },
+                FolderTarget::Shared { group: None, .. } if dedicated => {
+                    ClusterCommand::Dedicated {
+                        cluster,
+                        enabled: false,
+                    }
+                }
+                FolderTarget::Shared { group, create } => ClusterCommand::Share {
+                    cluster,
+                    group,
+                    create,
+                },
+            };
+            Box::pin(run(host, state, command, out)).await
+        }
         ClusterCommand::Dedicated { cluster, enabled } => {
             let cluster = idle_cluster(state, &cluster).await?;
             if oneclient_core::clusters::has_imported_modpacks(state, cluster.id).await {
                 bail!(
-                    "remove the modpacks added to {} before changing its folder, see `modpack added`",
+                    "remove the modpacks added to {} before changing its folder, see `modpack list`",
                     cluster.name
                 );
             }
@@ -458,7 +537,7 @@ pub(super) async fn run(
                 && let oneclient_core::clusters::DirTarget::Shared(group) = &cluster.dir_target
             {
                 out.line(dim(format!(
-                    "It starts empty, bring the shared settings and worlds along with `oneclient_cli cluster sync {}{} --worlds`",
+                    "It starts empty, bring the shared settings and worlds along with `oneclient cluster {} sync{} --worlds`",
                     cluster.id,
                     group
                         .as_deref()
@@ -479,7 +558,7 @@ pub(super) async fn run(
             }
             if oneclient_core::clusters::has_imported_modpacks(state, cluster.id).await {
                 bail!(
-                    "remove the modpacks added to {} before changing its folder, see `modpack added`",
+                    "remove the modpacks added to {} before changing its folder, see `modpack list`",
                     cluster.name
                 );
             }
@@ -500,7 +579,7 @@ pub(super) async fn run(
         ClusterCommand::Groups => {
             let groups = state.clusters.list_shared_groups().await?;
             if groups.is_empty() {
-                out.line("No shared folder groups, create one with `cluster share <cluster> --group <name> --create`");
+                out.line("No shared folder groups, create one with `oneclient cluster <cluster> folder shared --group <name> --create`");
             }
             for group in groups {
                 out.line(group);
@@ -565,7 +644,7 @@ pub(super) async fn run(
             };
             if !available.contains(&version) {
                 bail!(
-                    "{} {version} is not available for Minecraft {}, see `oneclient_cli versions {}`",
+                    "{} {version} is not available for Minecraft {}, see `oneclient versions {}`",
                     cluster.mc_loader,
                     cluster.mc_version,
                     cluster.mc_version
@@ -836,7 +915,7 @@ fn app_exe() -> anyhow::Result<PathBuf> {
         .parent()
         .map(|dir| dir.join(name))
         .filter(|exe| exe.is_file())
-        .with_context(|| format!("could not find {name} next to oneclient_cli"))?;
+        .with_context(|| format!("could not find {name} next to oneclient"))?;
     Ok(dunce::canonicalize(&exe).unwrap_or(exe))
 }
 
@@ -900,7 +979,7 @@ async fn list(
         return Ok(());
     }
     if clusters.is_empty() {
-        out.line("No clusters match, make one with `oneclient_cli cluster create`");
+        out.line("No clusters match, make one with `oneclient clusters create`");
         return Ok(());
     }
 
@@ -1015,7 +1094,7 @@ async fn create(state: &Arc<LauncherState>, args: CreateArgs, out: &Output) -> a
         let known = oneclient_core::get_version_ids(&mut metadata, &ctx).await?;
         if !known.iter().any(|version| version.id == args.mc_version) {
             bail!(
-                "Minecraft {} does not exist, see `oneclient_cli versions`",
+                "Minecraft {} does not exist, see `oneclient versions`",
                 args.mc_version
             );
         }
@@ -1062,7 +1141,7 @@ async fn create(state: &Arc<LauncherState>, args: CreateArgs, out: &Output) -> a
             .find(|name| !archives.iter().any(|archive| named(archive, name)))
         {
             bail!(
-                "no bundle named \"{unknown}\" for {loader} {}, see `oneclient_cli bundle available`",
+                "no bundle named \"{unknown}\" for {loader} {}, see `oneclient bundle available`",
                 args.mc_version
             );
         }

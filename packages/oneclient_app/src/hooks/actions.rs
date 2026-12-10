@@ -61,25 +61,6 @@ pub static COPIES_REQUEST: Mutex<Option<(i64, Vec<String>)>> = Mutex::new(None);
 /// Over-disabling is the cheaper mistake a dead button beats a second game
 const LAUNCH_HOLD: Duration = Duration::from_secs(2);
 
-const BUNDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
-
-#[derive(Debug, Default)]
-struct BundleCheckLog {
-    checked_at: HashMap<ClusterId, Instant>,
-}
-
-impl BundleCheckLog {
-    fn due(&self, cluster_id: ClusterId, now: Instant) -> bool {
-        self.checked_at
-            .get(&cluster_id)
-            .is_none_or(|last| now.duration_since(*last) >= BUNDLE_CHECK_INTERVAL)
-    }
-
-    fn record(&mut self, cluster_id: ClusterId, now: Instant) {
-        self.checked_at.insert(cluster_id, now);
-    }
-}
-
 /// The pump alone owns the toast timers so adding or removing a toast has to
 /// tell it to re-arm hover-pause is a timer property not component state
 #[derive(Debug, Clone, PartialEq)]
@@ -103,7 +84,6 @@ pub struct Actions {
     station: RadioStation<AppState, AppChannel>,
     pump: mpsc::UnboundedSender<PumpSignal>,
     events: oneclient_events::EventBus,
-    bundle_checks: Arc<Mutex<BundleCheckLog>>,
 }
 
 impl Actions {
@@ -128,30 +108,11 @@ impl Actions {
             station,
             pump,
             events,
-            bundle_checks: Arc::new(Mutex::new(BundleCheckLog::default())),
         }
     }
 
     pub(super) fn nudge(&self, signal: PumpSignal) {
         let _ = self.pump.send(signal);
-    }
-
-    fn bundle_check_due(&self, cluster_id: ClusterId) -> bool {
-        self.bundle_checks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .due(cluster_id, Instant::now())
-    }
-
-    fn record_bundle_checks(&self, cluster_ids: impl IntoIterator<Item = ClusterId>) {
-        let now = Instant::now();
-        let mut log = self
-            .bundle_checks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for cluster_id in cluster_ids {
-            log.record(cluster_id, now);
-        }
     }
 
     fn with_engine(&self, mutate: impl FnOnce(&mut AppState)) {
@@ -1132,12 +1093,31 @@ impl Actions {
             self.refuse_during_update_check(cluster_id);
             return None;
         };
-        self.station
+        let begun = self
+            .station
             .clone()
             .write_channel(AppChannel::Game)
             .game
-            .begin_update_check(cluster_id)
-            .then_some(claim)
+            .begin_update_check(cluster_id);
+        if begun {
+            return Some(claim);
+        }
+        let playing = {
+            let game = &self.station.peek().game;
+            game.is_running(cluster_id)
+                || game.is_active(cluster_id)
+                || game.is_launch_pending(cluster_id)
+        };
+        if playing {
+            self.notify(t("oneclient.actions.update_check.running.title"))
+                .body(t("oneclient.actions.update_check.running.body"))
+                .send();
+        } else {
+            self.notify(t("oneclient.actions.update_check.busy.title"))
+                .body(t("oneclient.actions.update_check.busy.body"))
+                .send();
+        }
+        None
     }
 
     pub fn check_cluster_updates(&self, cluster_id: ClusterId) {
@@ -1918,7 +1898,7 @@ impl Actions {
             };
 
             if result.settled() {
-                actions.record_bundle_checks([cluster_id]);
+                oneclient_core::game::record_bundle_check(cluster_id);
             }
 
             let failures: Vec<String> = result
@@ -2087,7 +2067,7 @@ impl Actions {
         cluster_id: ClusterId,
         manual: bool,
     ) -> Option<UpdateCheck> {
-        if !manual && !self.bundle_check_due(cluster_id) {
+        if !manual && !oneclient_core::game::bundle_check_due(cluster_id) {
             tracing::debug!(cluster_id, "bundle update check skipped, checked recently");
             return Some(UpdateCheck::default());
         }
@@ -2137,7 +2117,7 @@ impl Actions {
         })
         .await;
         if synced && outcome.settled {
-            self.record_bundle_checks([cluster_id]);
+            oneclient_core::game::record_bundle_check(cluster_id);
         }
         let changed = outcome.changed;
         if outcome.gave_up {
@@ -2816,45 +2796,5 @@ impl NotificationBuilder {
 
     pub fn send(self) {
         self.actions.push_notification(self.spec);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_cluster_that_was_never_checked_is_due() {
-        assert!(BundleCheckLog::default().due(1, Instant::now()));
-    }
-
-    #[test]
-    fn a_relaunch_inside_the_window_reuses_the_last_check() {
-        let mut log = BundleCheckLog::default();
-        let now = Instant::now();
-        log.record(1, now);
-
-        assert!(!log.due(1, now));
-        assert!(!log.due(1, now + BUNDLE_CHECK_INTERVAL / 2));
-    }
-
-    #[test]
-    fn the_window_reopens_once_the_interval_has_passed() {
-        let mut log = BundleCheckLog::default();
-        let now = Instant::now();
-        log.record(1, now);
-
-        assert!(log.due(1, now + BUNDLE_CHECK_INTERVAL));
-        assert!(log.due(1, now + BUNDLE_CHECK_INTERVAL * 2));
-    }
-
-    #[test]
-    fn clusters_are_throttled_independently() {
-        let mut log = BundleCheckLog::default();
-        let now = Instant::now();
-        log.record(1, now);
-
-        assert!(!log.due(1, now));
-        assert!(log.due(2, now));
     }
 }

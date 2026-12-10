@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use oneclient_common::domain::PackageUpdateMode;
@@ -116,6 +118,49 @@ pub async fn plan_package_updates_for_launch(
 
     let mode = launch_update_mode(state, cluster_id, manual).await;
     Some(plan_launch_updates(mode, check.pending()))
+}
+
+const BUNDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// When each cluster's bundles were last brought up to date, shared by the
+/// app and the CLI commands it runs so neither checks again right after the other
+static BUNDLE_CHECKS: Mutex<BundleCheckLog> = Mutex::new(BundleCheckLog { checked_at: None });
+
+#[derive(Debug, Default)]
+struct BundleCheckLog {
+    checked_at: Option<HashMap<i64, Instant>>,
+}
+
+impl BundleCheckLog {
+    fn due(&self, cluster_id: i64, now: Instant) -> bool {
+        self.checked_at
+            .as_ref()
+            .and_then(|checked| checked.get(&cluster_id))
+            .is_none_or(|last| now.duration_since(*last) >= BUNDLE_CHECK_INTERVAL)
+    }
+
+    fn record(&mut self, cluster_id: i64, now: Instant) {
+        self.checked_at
+            .get_or_insert_default()
+            .insert(cluster_id, now);
+    }
+}
+
+/// Whether a launch should check the cluster's bundles again
+#[must_use]
+pub fn bundle_check_due(cluster_id: i64) -> bool {
+    BUNDLE_CHECKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .due(cluster_id, Instant::now())
+}
+
+/// Call once the catalog was synced and the cluster's bundle updates settled
+pub fn record_bundle_check(cluster_id: i64) {
+    BUNDLE_CHECKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .record(cluster_id, Instant::now());
 }
 
 pub async fn sync_bundle_catalog_for_launch(
@@ -264,5 +309,51 @@ mod tests {
                 "{mode:?} must not hold a launch up over an empty list",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bundle_check_tests {
+    use super::*;
+
+    #[test]
+    fn a_cluster_that_was_never_checked_is_due() {
+        assert!(BundleCheckLog::default().due(1, Instant::now()));
+    }
+
+    #[test]
+    fn a_relaunch_inside_the_window_reuses_the_last_check() {
+        let mut log = BundleCheckLog::default();
+        let now = Instant::now();
+        log.record(1, now);
+
+        assert!(!log.due(1, now));
+        assert!(!log.due(1, now + BUNDLE_CHECK_INTERVAL / 2));
+    }
+
+    #[test]
+    fn the_window_reopens_once_the_interval_has_passed() {
+        let mut log = BundleCheckLog::default();
+        let now = Instant::now();
+        log.record(1, now);
+
+        assert!(log.due(1, now + BUNDLE_CHECK_INTERVAL));
+        assert!(log.due(1, now + BUNDLE_CHECK_INTERVAL * 2));
+    }
+
+    #[test]
+    fn clusters_are_throttled_independently() {
+        let mut log = BundleCheckLog::default();
+        let now = Instant::now();
+        log.record(1, now);
+
+        assert!(!log.due(1, now));
+        assert!(log.due(2, now));
+    }
+
+    #[test]
+    fn a_recorded_check_is_seen_process_wide() {
+        record_bundle_check(-7);
+        assert!(!bundle_check_due(-7));
     }
 }

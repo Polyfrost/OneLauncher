@@ -187,7 +187,7 @@ pub(super) async fn java(
                 .await?
             {
                 Some(oneclient_core::clusters::JavaInUse::Global) => bail!(
-                    "the global game settings use this runtime, change it with `oneclient_cli game-settings set java auto` first"
+                    "the global game settings use this runtime, change it with `oneclient config game set java auto` first"
                 ),
                 Some(oneclient_core::clusters::JavaInUse::Clusters(pinned)) => bail!(
                     "{} uses this runtime, change its java setting first",

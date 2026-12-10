@@ -575,6 +575,34 @@ mod tests {
         (cluster_id, ("bundle".into(), package_id.into()))
     }
 
+    fn body(dependencies: &[&str], missing: &[&str], live_deferred: bool) -> String {
+        let owned = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        install_body(
+            &InstallText::ENGLISH,
+            "Sodium",
+            &owned(dependencies),
+            &owned(missing),
+            live_deferred,
+        )
+    }
+
+    #[test]
+    fn the_install_body_says_what_happened() {
+        assert_eq!(body(&[], &[], false), "Added Sodium.");
+        assert_eq!(
+            body(&["Fabric API"], &[], false),
+            "Added Sodium with 1 dependency."
+        );
+        assert_eq!(
+            body(&["a", "b"], &["c", "d"], false),
+            "Added Sodium with 2 dependencies. Could not add: c, d."
+        );
+        assert_eq!(
+            body(&[], &[], true),
+            "Added Sodium. Minecraft is running, so it will be there at the next launch."
+        );
+    }
+
     #[test]
     fn optional_mods_are_grouped_per_cluster_in_order() {
         let mods = [

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use oneclient_events::EventBus;
 use oneclient_net::RequestClient;
@@ -44,17 +44,21 @@ struct RenewalFailure {
     step: MinecraftAuthStep,
     status_code: StatusCode,
     delay: Duration,
-    retry_at: Instant,
+    failed_at: SystemTime,
 }
 
 impl RenewalFailure {
     const FIRST_DELAY: Duration = Duration::from_secs(30);
-    const MAX_DELAY: Duration = Duration::from_secs(10 * 60);
+    const MAX_DELAY: Duration = Duration::from_secs(60 * 60);
 
     fn after(previous: Option<&Self>, step: MinecraftAuthStep, status_code: StatusCode) -> Self {
-        let now = Instant::now();
         let delay = previous
-            .filter(|previous| now.saturating_duration_since(previous.retry_at) < Self::MAX_DELAY)
+            .filter(|previous| {
+                previous
+                    .failed_at
+                    .elapsed()
+                    .is_ok_and(|since| since.saturating_sub(previous.delay) < Self::MAX_DELAY)
+            })
             .map_or(Self::FIRST_DELAY, |previous| {
                 (previous.delay * 2).min(Self::MAX_DELAY)
             });
@@ -62,7 +66,7 @@ impl RenewalFailure {
             step,
             status_code,
             delay,
-            retry_at: now + delay,
+            failed_at: SystemTime::now(),
         }
     }
 
@@ -300,7 +304,12 @@ impl AuthService {
             .lock()
             .expect("renewal failure registry poisoned")
             .get(&id)
-            .filter(|failure| Instant::now() < failure.retry_at)
+            .filter(|failure| {
+                failure
+                    .failed_at
+                    .elapsed()
+                    .is_ok_and(|since| since < failure.delay)
+            })
             .map(RenewalFailure::error)
     }
 
@@ -320,6 +329,7 @@ impl AuthService {
                 );
                 failures.insert(id, failure);
             }
+            Err(err) if store::is_transient_auth_error(err) => {}
             _ => {
                 failures.remove(&id);
             }
@@ -399,12 +409,11 @@ impl AuthService {
                 })
             }
             Err(err) => {
-                let err = AuthError::from(err);
                 if store::is_transient_auth_error(&err) {
                     tracing::warn!("keeping existing token after transient renewal failure: {err}");
                     Ok(existing)
                 } else {
-                    Err(err)
+                    Err(err.into())
                 }
             }
         }
@@ -694,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn renewal_backoff_grows_and_a_success_clears_it() {
+    fn renewal_backoff_grows_and_any_other_answer_clears_it() {
         let (service, id) = expired_service();
 
         service.note_renewal(id, &rate_limited());
@@ -704,8 +713,27 @@ mod tests {
         assert_eq!(first, RenewalFailure::FIRST_DELAY);
         assert_eq!(second, first * 2);
 
+        service.note_renewal(id, &Err(MinecraftAuthError::HashError));
+        assert!(service.recent_renewal_failure(id).is_none());
+
+        service.note_renewal(id, &rate_limited());
         let account = service.store.try_lock().unwrap().users[&id].clone();
         service.note_renewal(id, &Ok(account));
+        assert!(service.recent_renewal_failure(id).is_none());
+    }
+
+    #[test]
+    fn a_revoked_token_clears_the_backoff() {
+        let (service, id) = expired_service();
+        service.note_renewal(id, &rate_limited());
+
+        service.note_renewal(
+            id,
+            &Err(MinecraftAuthError::RefreshTokenRevoked {
+                error: "invalid_grant".to_string(),
+            }),
+        );
+
         assert!(service.recent_renewal_failure(id).is_none());
     }
 
@@ -715,7 +743,7 @@ mod tests {
             step: MinecraftAuthStep::MinecraftToken,
             status_code: StatusCode::TOO_MANY_REQUESTS,
             delay: RenewalFailure::MAX_DELAY,
-            retry_at: Instant::now() - RenewalFailure::MAX_DELAY * 2,
+            failed_at: SystemTime::now() - RenewalFailure::MAX_DELAY * 3,
         };
         let next = RenewalFailure::after(
             Some(&stale),

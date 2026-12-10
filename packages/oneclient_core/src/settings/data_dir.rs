@@ -159,16 +159,20 @@ pub async fn check_exact(path: &Path) -> Result<DataDirCheck, String> {
 }
 
 async fn links_work(dir: &Path) -> bool {
-    let target = dir.join(LINK_PROBE_NAME);
-    let link = dir.join(format!("{LINK_PROBE_NAME}_link"));
-    polyio::remove_symlink_dir(&link).await.ok();
-    polyio::remove_dir(&target).await.ok();
+    let unique = uuid::Uuid::new_v4().simple();
+    let target = dir.join(format!("{LINK_PROBE_NAME}_{unique}"));
+    let link = dir.join(format!("{LINK_PROBE_NAME}_{unique}_link"));
 
-    let works = polyio::create_dir_all(&target).await.is_ok()
-        && polyio::symlink_dir_relative(&target, &link).await.is_ok()
-        && polyio::read_dir(&link).await.is_ok();
+    if polyio::create_dir(&target).await.is_err() {
+        return false;
+    }
 
-    polyio::remove_symlink_dir(&link).await.ok();
+    let linked = polyio::symlink_dir_relative(&target, &link).await.is_ok();
+    let works = linked && polyio::read_dir(&link).await.is_ok();
+
+    if linked {
+        polyio::remove_symlink_dir(&link).await.ok();
+    }
     polyio::remove_dir(&target).await.ok();
     works
 }
@@ -189,14 +193,15 @@ pub async fn apply(picked: Option<PathBuf>) -> Result<(), String> {
         chosen = Some(checked.path);
     }
 
+    if let Some(chosen) = &chosen {
+        adopt(chosen).await?;
+    }
+
     save_settings(&settings)
         .await
         .map_err(|err| format!("Couldn't save your settings: {err}"))?;
 
     if let Some(chosen) = chosen {
-        if let Err(err) = adopt(&chosen).await {
-            tracing::warn!(%err, "could not claim the data folder; the next launch retries");
-        }
         paths::set_data_dir(chosen);
     }
 
@@ -508,10 +513,13 @@ mod tests {
     async fn checking_a_folder_that_exists_leaves_no_probes() {
         let root = polyio::testing::ScratchDir::new("data_dir_check_exact");
         polyio::create_dir_all(root.path()).await.unwrap();
+        let mine = root.join(format!("{LINK_PROBE_NAME}_link"));
+        polyio::write(&mine, b"mine".as_slice()).await.unwrap();
 
         let checked = check_exact(root.path()).await.unwrap();
         assert_eq!(checked.path, root.path());
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 
         std::fs::remove_dir_all(root.path()).ok();
     }

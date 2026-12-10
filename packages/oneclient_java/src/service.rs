@@ -130,6 +130,17 @@ impl JavaService {
         self.revalidate(runtime).await
     }
 
+    pub async fn pinned_major(&self, java_path: Option<&str>) -> JavaResult<Option<u32>> {
+        let Some(path) = java_path else {
+            return Ok(None);
+        };
+        Ok(self
+            .store
+            .get_by_path(path)
+            .await?
+            .map(|runtime| runtime.major))
+    }
+
     #[tracing::instrument(level = "debug", skip(self))]
     async fn revalidate(&self, runtime: JavaRuntime) -> JavaResult<Option<JavaRuntime>> {
         if !self.recorded_here(&runtime) {
@@ -888,6 +899,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert_eq!(service.pinned_major(Some(foreign)).await.unwrap(), Some(21));
         assert_eq!(
             store.list().await.unwrap().len(),
             1,

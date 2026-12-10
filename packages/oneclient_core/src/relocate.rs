@@ -207,10 +207,17 @@ async fn left_behind(state: &LauncherState, dir: &Path) -> Option<String> {
     }
 
     let previous = state.settings.read().previous_data_dir.clone()?;
-    same_folder(&previous, dir).then(|| {
-        format!(
+    if same_folder(&previous, dir) {
+        return Some(format!(
             "{} is the old copy from your last move. Your game data lives in the current folder.",
             dir.display()
+        ));
+    }
+
+    (inside(dir, &previous) || inside(&previous, dir)).then(|| {
+        format!(
+            "Clear the old copy in {} first, or pick a folder outside it (one cannot hold the other).",
+            previous.display()
         )
     })
 }
@@ -1281,6 +1288,24 @@ mod tests {
         game_data(&shared).await;
 
         assert!(plan(&state, &shared).await.unwrap().switch);
+    }
+
+    #[tokio::test]
+    async fn a_switch_never_nests_with_the_uncleared_leftover() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_switch_nested_leftover");
+        let leftover = root.join("Leftover");
+        let inner = leftover.join("Inner");
+        game_data(&leftover).await;
+        game_data(&inner).await;
+
+        state.settings.write().previous_data_dir = Some(leftover.clone());
+        let refused = plan(&state, &inner).await.unwrap_err();
+        assert!(refused.contains("Clear the old copy"), "{refused}");
+
+        state.settings.write().previous_data_dir = Some(inner);
+        let refused = plan(&state, &leftover).await.unwrap_err();
+        assert!(refused.contains("Clear the old copy"), "{refused}");
     }
 
     #[tokio::test]

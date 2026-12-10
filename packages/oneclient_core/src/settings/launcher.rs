@@ -99,7 +99,12 @@ pub struct LauncherSettings {
     pub data_dir_adopted: bool,
     /// Set once the database has been opened in `data_dir`, so a later start
     /// that finds it gone knows the folder is missing rather than new
+    #[serde(default = "seen_before_tracking")]
     pub data_dir_seen: bool,
+}
+
+fn seen_before_tracking() -> bool {
+    true
 }
 
 impl LauncherSettings {
@@ -203,5 +208,15 @@ mod tests {
         assert_eq!(migrated(Some(4096), 3072), None);
         assert_eq!(migrated(Some(3072), 3072), None);
         assert_eq!(migrated(Some(6144), 3072), Some(6144));
+    }
+
+    #[test]
+    fn settings_saved_before_the_seen_flag_expect_game_data() {
+        let old: LauncherSettings = serde_json::from_str(r#"{"data_dir":"/mnt/data"}"#).unwrap();
+        assert!(old.expects_game_data());
+
+        let fresh = serde_json::to_string(&LauncherSettings::default()).unwrap();
+        let fresh: LauncherSettings = serde_json::from_str(&fresh).unwrap();
+        assert!(!fresh.expects_game_data());
     }
 }

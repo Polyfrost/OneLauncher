@@ -15,6 +15,7 @@ default = []
 
 [dependencies]
 oneclient_auth.workspace = true
+oneclient_cli.workspace = true
 oneclient_cluster.workspace = true
 oneclient_common.workspace = true
 oneclient_content.workspace = true
@@ -22,6 +23,7 @@ oneclient_events.workspace = true
 oneclient_java.workspace = true
 oneclient_mc.workspace = true
 oneclient_polyplus.workspace = true
+oneclient_protocol.workspace = true
 oneclient_net.workspace = true
 oneclient_core.workspace = true
 oneclient_db.workspace = true
@@ -50,15 +52,12 @@ anyhow.workspace = true
 regex.workspace = true
 emojis.workspace = true
 directories.workspace = true
-dunce.workspace = true
-percent-encoding.workspace = true
 
 cargo-packager-updater = "=0.2.3"
 
 # rfd = "=0.17.2"
 # open = "=5.4.0"
 rfd.workspace = true
-open.workspace = true
 url.workspace = true
 
 # clipboard image copy + decode for it
@@ -69,6 +68,7 @@ freya-skia-safe.workspace = true
 plusrenderer.workspace = true
 freya.workspace = true
 freya-core.workspace = true
+freya-winit.workspace = true
 pulldown-cmark.workspace = true
 # inlines svg logos embedded in markdown badges as data urls
 base64.workspace = true
@@ -83,7 +83,6 @@ mimalloc = "=0.1.52"
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(windows)'.dependencies]
-freya-winit.workspace = true
 windows = { version = "=0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
@@ -188,6 +187,7 @@ SectionEnd
 """
 
 [package.metadata.packager.deb]
+depends = ["libdecor-0-plugin-1-cairo"]
 desktop-template = "distribution/linux/org.polyfrost.oneclient.template"
 
 [package.metadata.packager.appimage]

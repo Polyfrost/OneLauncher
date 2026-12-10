@@ -28,6 +28,7 @@ mod mutations;
 mod package_updates;
 mod packages;
 mod player_profile;
+mod schematics;
 mod screenshots;
 mod settings_profiles;
 mod skin;
@@ -70,7 +71,7 @@ pub use changelog::{
 };
 pub use cluster_content::{
     cluster_content_items, use_cluster_content, use_folder_packs, use_is_migration_source,
-    use_migratable_routes, use_mods_folder_sync, use_shadowed_mods,
+    use_migratable_routes, use_mods_folder_sync, use_packs_folder_watch, use_shadowed_mods,
 };
 pub use clusters::{
     GraphicsBackendQuery, use_cluster, use_clusters, use_graphics_backend, use_has_game_options,
@@ -95,8 +96,8 @@ pub use logs::{
 pub use migration::{MigrationQuery, has_migration_data, migration_detection, use_migration};
 pub(crate) use mutations::{take_bundles, turn_on_bundles};
 pub use mutations::{
-    ClusterAction, ClusterMutation, invalidate_cluster_content_queries, invalidate_cluster_queries,
-    invalidate_profile_queries, use_cluster_mutation,
+    ClusterAction, ClusterMutation, invalidate_after_cli, invalidate_cluster_content_queries,
+    invalidate_cluster_queries, invalidate_profile_queries, use_cluster_mutation,
 };
 pub use package_updates::{PackageUpdatesQuery, package_updates, stale_hashes, use_package_updates};
 pub use packages::ALL_VERSIONS;
@@ -107,6 +108,10 @@ pub use packages::{
     use_package_versions_when, use_project_web_urls, version_list, versions_total,
 };
 pub use player_profile::use_player_profile;
+pub use schematics::{
+    ClusterSchematicsQuery, try_cluster_schematics, use_cluster_schematics,
+    use_schematic_folder_watch,
+};
 pub use screenshots::{
     ScreenshotAction, UseScreenshotAction, invalidate_screenshots_queries, try_cluster_screenshots,
     use_cluster_screenshots, use_local_image, use_screenshot_action, use_screenshot_folder_watch,

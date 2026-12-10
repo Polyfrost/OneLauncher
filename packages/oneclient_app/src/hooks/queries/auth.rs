@@ -1,19 +1,32 @@
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use freya::query::{
     Mutation, MutationCapability, MutationStateData, QueriesStorage, Query, QueryCapability,
     UseMutation, UseQuery, use_mutation, use_query,
 };
-use oneclient_auth::{AccountKind, MicrosoftLoginSession, MinecraftAccount};
+use oneclient_auth::{AccountKind, LoginPageCopy, MicrosoftLoginSession, MinecraftAccount};
 use oneclient_core::LauncherError;
 use uuid::Uuid;
 
-const SIGN_OUT_LEAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+use crate::i18n::{t, tf};
+
+fn login_page_copy() -> LoginPageCopy {
+    LoginPageCopy {
+        waiting_heading: t("oneclient.components.microsoft_login.page.waiting_heading").into(),
+        waiting_body: t("oneclient.components.microsoft_login.page.waiting_body").into(),
+        success_heading: t("oneclient.components.microsoft_login.page.success_heading").into(),
+        success_body: t("oneclient.components.microsoft_login.page.success_body").into(),
+        failed_heading: t("oneclient.components.microsoft_login.page.failed_heading").into(),
+        failed_body: t("oneclient.components.microsoft_login.page.failed_body").into(),
+    }
+}
 
 static HANDLED_LOGIN_CODE: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn login_code_already_handled(user_code: &str) -> bool {
-    let mut handled = HANDLED_LOGIN_CODE.lock().unwrap();
+    let mut handled = HANDLED_LOGIN_CODE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if handled.as_deref() == Some(user_code) {
         return true;
     }
@@ -22,7 +35,9 @@ pub fn login_code_already_handled(user_code: &str) -> bool {
 }
 
 pub fn reset_login_code_dedup() {
-    *HANDLED_LOGIN_CODE.lock().unwrap() = None;
+    *HANDLED_LOGIN_CODE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,6 +141,21 @@ pub async fn invalidate_auth_queries(account_id: Option<Uuid>) {
     }
 }
 
+async fn notify_account_added(account: &MinecraftAccount) {
+    let Ok(state) = crate::launcher::state() else {
+        return;
+    };
+    state
+        .services
+        .events
+        .notify(t("oneclient.mutations.accounts.added.title"))
+        .body(tf(
+            "oneclient.mutations.accounts.added.body",
+            &[&account.username],
+        ))
+        .send();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BeginMicrosoftLoginMutation;
 
@@ -137,7 +167,7 @@ impl MutationCapability for BeginMicrosoftLoginMutation {
     async fn run(&self, _keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
         Ok(crate::launcher::state()?
             .auth
-            .begin_microsoft_login()
+            .begin_microsoft_login(login_page_copy())
             .await?)
     }
 }
@@ -160,6 +190,7 @@ impl MutationCapability for FinishMicrosoftLoginMutation {
     async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
         if let Ok(account) = result {
             invalidate_auth_queries(Some(account.id)).await;
+            notify_account_added(account).await;
         }
     }
 }
@@ -197,13 +228,14 @@ impl MutationCapability for AddMicrosoftAccountMutation {
 
     async fn run(&self, _keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
         let state = crate::launcher::state()?;
-        let flow = state.auth.begin_microsoft_login().await?;
+        let flow = state.auth.begin_microsoft_login(login_page_copy()).await?;
         Ok(state.auth.finish_microsoft_login(flow).await?)
     }
 
     async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
         if let Ok(account) = result {
             invalidate_auth_queries(Some(account.id)).await;
+            notify_account_added(account).await;
         }
     }
 }
@@ -235,28 +267,6 @@ impl MutationCapability for AddOfflineAccountMutation {
     }
 }
 
-async fn leave_party_before_sign_out(auth: std::sync::Arc<oneclient_auth::AuthService>, id: Uuid) {
-    let left = crate::launcher::off_ui(async move {
-        tokio::time::timeout(SIGN_OUT_LEAVE_LIMIT, async {
-            let account = auth
-                .account_for_launch(id)
-                .await
-                .map_err(|err| err.to_string())?;
-            oneclient_polyplus::party::leave_for_sign_out(&account)
-                .await
-                .map_err(|err| err.to_string())
-        })
-        .await
-        .map_err(|_| "timed out".to_string())
-        .and_then(|left| left)
-    })
-    .await;
-
-    if let Err(err) = left {
-        tracing::warn!(%id, "could not leave the party before signing out: {err}");
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RemoveAccountMutation;
 
@@ -272,7 +282,11 @@ impl MutationCapability for RemoveAccountMutation {
 
     async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
         let state = crate::launcher::state()?;
-        leave_party_before_sign_out(state.auth.clone(), keys.id).await;
+        let (auth, id) = (state.auth.clone(), keys.id);
+        crate::launcher::off_ui(async move {
+            oneclient_core::accounts::leave_party_before_sign_out(&auth, id).await;
+        })
+        .await;
         Ok(state.auth.remove_account(keys.id).await?)
     }
 

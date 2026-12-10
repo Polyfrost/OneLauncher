@@ -5,7 +5,7 @@ mod version;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
 
 use oneclient_common::domain::ContentType;
@@ -242,6 +242,112 @@ impl BisectStatus {
     #[must_use]
     pub fn role_of(&self, hash: &str) -> Option<BisectRole> {
         self.mods.iter().find(|m| m.hash == hash).map(|m| m.role)
+    }
+
+    /// The headline and next step a frontend shows for the search
+    #[must_use]
+    pub fn summary(&self, game_active: bool) -> (String, String) {
+        if self.finishing {
+            return (
+                "Restoring your mods".to_string(),
+                "Some mods couldn't be switched back yet. Close anything using the mod files, then try again.".to_string(),
+            );
+        }
+
+        let culprits: Vec<&str> = self.culprits().iter().map(|m| m.name.as_str()).collect();
+        let together = culprits.join(" + ");
+        let round = if self.round > 1 {
+            format!("Problem {} · ", self.round)
+        } else {
+            String::new()
+        };
+        let playing = "Play until the problem shows up, or until you're sure it won't. Close the game when you're done.";
+
+        match self.stage {
+            BisectStage::Complete if culprits.is_empty() => (
+                "No problem mod found".to_string(),
+                "Every mod was tested and none of them caused the problem. It may only happen sometimes, or come from something other than a mod.".to_string(),
+            ),
+            BisectStage::Complete => (
+                format!("Found it: {together}"),
+                if culprits.len() == 1 {
+                    "The problem still happens with only this mod and the mods it needs on."
+                        .to_string()
+                } else {
+                    "The problem only happens when all of these are on together. Turning off any one of them fixes it.".to_string()
+                },
+            ),
+            BisectStage::Halted => (
+                "The search is stuck".to_string(),
+                match &self.groups {
+                    Some((a, b)) if b.is_empty() && !a.is_empty() => format!(
+                        "The test of {} gave an unclear answer, so the search can't tell if it's part of the problem. Undo to answer again, or start over.",
+                        a.join(", ")
+                    ),
+                    _ => "Both halves of the remaining mods gave an unclear answer, so the search can't tell where the problem is. Something else may be breaking each half.".to_string(),
+                },
+            ),
+            BisectStage::Verifying => (
+                format!("{round}Checking {together} on their own"),
+                if game_active {
+                    playing.to_string()
+                } else {
+                    "Only the mods found so far and what they need are on. Launch the game to check if they cause the problem on their own.".to_string()
+                },
+            ),
+            BisectStage::Testing => {
+                let title = format!(
+                    "{round}Running mod diagnostics · test {} of about {}",
+                    self.tests_this_round + 1,
+                    self.estimate.max(1)
+                );
+                if game_active {
+                    return (title, playing.to_string());
+                }
+                let found = if culprits.is_empty() {
+                    String::new()
+                } else {
+                    format!("Found so far: {together}. ")
+                };
+                let part = |role, one: &str, other: &str| {
+                    let n = self.count(role);
+                    format!("{n} {}", if n == 1 { one } else { other })
+                };
+                (
+                    title,
+                    format!(
+                        "{found}{}, {}, {}. Launch the game and check if the problem happens.",
+                        part(BisectRole::Testing, "mod is being tested", "mods are being tested"),
+                        part(BisectRole::Cleared, "already passed and stays on", "already passed and stay on"),
+                        part(BisectRole::Waiting, "is off", "are off"),
+                    ),
+                )
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn mods_changed(&self) -> bool {
+        !self.removed.is_empty() || !self.pending.is_empty()
+    }
+
+    /// Why the search changed once the cluster's mods changed mid search
+    #[must_use]
+    pub fn changed_note(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.removed.is_empty() {
+            parts.push(format!(
+                "{} left the cluster and was dropped from the search.",
+                self.removed.join(", ")
+            ));
+        }
+        if !self.pending.is_empty() {
+            parts.push(format!(
+                "{} will join the search after the next check.",
+                self.pending.join(", ")
+            ));
+        }
+        parts.join(" ")
     }
 }
 
@@ -1435,20 +1541,29 @@ struct Switching(i64);
 
 impl Drop for Switching {
     fn drop(&mut self) {
-        SWITCHING.lock().unwrap().remove(&self.0);
+        SWITCHING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
 /// Whether a search is changing this cluster's mods right now
 #[must_use]
 pub fn is_switching(cluster_id: i64) -> bool {
-    SWITCHING.lock().unwrap().contains(&cluster_id)
+    SWITCHING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&cluster_id)
 }
 
 /// Claims the cluster before checking for a game, while a launch marks itself active before
 /// checking `is_switching`, so the two can't both go ahead
 fn ensure_idle(state: &Arc<LauncherState>, cluster_id: i64) -> Result<Switching, BisectError> {
-    SWITCHING.lock().unwrap().insert(cluster_id);
+    SWITCHING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(cluster_id);
     let claim = Switching(cluster_id);
     if state.games.is_active(cluster_id) {
         Err(BisectError::GameRunning)
@@ -2289,5 +2404,61 @@ mod tests {
         assert!(can_undo(&saved));
         saved.state = State::new(hashes(&["b"]), 2);
         assert!(!can_undo(&saved));
+    }
+
+    #[test]
+    fn the_summary_counts_mods_and_names_what_was_found() {
+        let role_mod = |name: &str, role| BisectMod {
+            hash: name.into(),
+            name: name.into(),
+            role,
+            choice: BisectChoice::Search,
+            on: role != BisectRole::Waiting,
+        };
+        let mut status = BisectStatus {
+            cluster_id: 1,
+            stage: BisectStage::Testing,
+            round: 1,
+            iteration: 0,
+            tests_this_round: 0,
+            estimate: 3,
+            pending_exit: BisectExit::None,
+            mods: vec![
+                role_mod("a", BisectRole::Testing),
+                role_mod("b", BisectRole::Waiting),
+                role_mod("c", BisectRole::Waiting),
+            ],
+            current: ConflictReport::default(),
+            earlier: Vec::new(),
+            pending: Vec::new(),
+            removed: Vec::new(),
+            can_undo: false,
+            can_continue: false,
+            groups: None,
+            can_look_for_hidden: false,
+            hidden: Vec::new(),
+            unresolvable: Vec::new(),
+            history: Vec::new(),
+            resolution_problem: None,
+            retry_note: None,
+            suggestion: None,
+            finishing: false,
+        };
+
+        let (title, body) = status.summary(false);
+        assert_eq!(title, "Running mod diagnostics · test 1 of about 3");
+        assert_eq!(
+            body,
+            "1 mod is being tested, 0 already passed and stay on, 2 are off. Launch the game and check if the problem happens."
+        );
+
+        status.stage = BisectStage::Complete;
+        status.current.mods = vec![CascadeMod {
+            hash: "a".into(),
+            name: "a".into(),
+            also: Vec::new(),
+            maybe: Vec::new(),
+        }];
+        assert_eq!(status.summary(false).0, "Found it: a");
     }
 }

@@ -1,4 +1,5 @@
 #![recursion_limit = "256"]
+mod common;
 use oneclient_common::domain::GameLoader;
 use oneclient_content::packages::PackageStore;
 use oneclient_core::{
@@ -14,19 +15,6 @@ fn jar(tag: &str) -> Vec<u8> {
     bytes
 }
 
-async fn write_archive(path: &std::path::Path, entries: Vec<(&str, Vec<u8>)>) {
-    let file = tokio::fs::File::create(path).await.unwrap();
-    let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
-    for (name, data) in entries {
-        let builder = async_zip::ZipEntryBuilder::new(
-            name.to_string().into(),
-            async_zip::Compression::Stored,
-        );
-        writer.write_entry_whole(builder, &data).await.unwrap();
-    }
-    writer.close().await.unwrap();
-}
-
 #[tokio::test]
 async fn a_prism_export_zip_imports_as_an_instance() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
@@ -39,7 +27,7 @@ async fn a_prism_export_zip_imports_as_an_instance() {
             {"uid": "net.fabricmc.fabric-loader", "version": "0.16.5"}
         ]
     });
-    write_archive(
+    common::write_archive(
         &archive,
         vec![
             (
@@ -56,7 +44,7 @@ async fn a_prism_export_zip_imports_as_an_instance() {
 
     assert!(is_instance_archive(&archive).await);
     let mrpack = scratch.path().join("not-an-instance.zip");
-    write_archive(&mrpack, vec![("modrinth.index.json", b"{}".to_vec())]).await;
+    common::write_archive(&mrpack, vec![("modrinth.index.json", b"{}".to_vec())]).await;
     assert!(!is_instance_archive(&mrpack).await);
     assert!(open_instance_archive(&mrpack).await.is_err());
 
@@ -125,7 +113,7 @@ async fn commands_from_an_instance_file_are_not_imported() {
         "OverrideJavaArgs=true\n",
         "JvmArgs=-XX:OnOutOfMemoryError=calc.exe\n",
     );
-    write_archive(
+    common::write_archive(
         &archive,
         vec![
             ("instance.cfg", cfg.as_bytes().to_vec()),
@@ -185,7 +173,7 @@ async fn ornithe_instances_are_not_mistaken_for_fabric() {
     ]);
 
     let patched = scratch.path().join("patched.zip");
-    write_archive(
+    common::write_archive(
         &patched,
         vec![
             ("instance.cfg", cfg.clone()),
@@ -206,7 +194,7 @@ async fn ornithe_instances_are_not_mistaken_for_fabric() {
     discard_instance_archive(&opened.workdir).await;
 
     let component = scratch.path().join("component.zip");
-    write_archive(
+    common::write_archive(
         &component,
         vec![
             ("instance.cfg", cfg.clone()),
@@ -228,7 +216,7 @@ async fn ornithe_instances_are_not_mistaken_for_fabric() {
     discard_instance_archive(&opened.workdir).await;
 
     let plain = scratch.path().join("plain.zip");
-    write_archive(
+    common::write_archive(
         &plain,
         vec![
             ("instance.cfg", cfg),
@@ -260,7 +248,7 @@ async fn import_pinned_ornithe(version: &str) -> Option<String> {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let scratch = polyio::testing::ScratchDir::new("instance-archive-pin");
     let archive = scratch.path().join("Pinned.zip");
-    write_archive(
+    common::write_archive(
         &archive,
         vec![
             (
@@ -312,7 +300,7 @@ async fn jar_mods_are_reported_and_unsupported_loaders_refused() {
     let cfg = b"[General]\nInstanceType=OneSix\nname=Old Setup\n".to_vec();
 
     let jarmod = scratch.path().join("jarmod.zip");
-    write_archive(
+    common::write_archive(
         &jarmod,
         vec![
             ("instance.cfg", cfg.clone()),
@@ -347,7 +335,7 @@ async fn jar_mods_are_reported_and_unsupported_loaders_refused() {
     assert_eq!(report.parts_skipped, vec!["OptiFine HD U M5".to_string()]);
 
     let legacy = scratch.path().join("legacy.zip");
-    write_archive(
+    common::write_archive(
         &legacy,
         vec![
             ("instance.cfg", cfg),
@@ -373,7 +361,7 @@ async fn jar_mods_are_reported_and_unsupported_loaders_refused() {
     );
 
     let mixed = scratch.path().join("mixed.zip");
-    write_archive(
+    common::write_archive(
         &mixed,
         vec![
             (
@@ -434,7 +422,7 @@ async fn a_zip_with_several_instances_yields_all_of_them_and_moves_their_files()
         "1.21.1",
         serde_json::json!([{"uid": "net.fabricmc.fabric-loader", "version": "0.16.5"}]),
     );
-    write_archive(
+    common::write_archive(
         &archive,
         vec![
             (

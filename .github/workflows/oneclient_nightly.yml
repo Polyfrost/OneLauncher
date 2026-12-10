@@ -55,6 +55,11 @@ jobs:
             os_key: windows
             arch: x86_64
             formats: nsis
+          - platform: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            os_key: windows
+            arch: aarch64
+            formats: nsis
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -93,9 +98,25 @@ jobs:
           tool: cargo-packager
           version: 0.11.8
 
+      - name: (Windows ARM) Set up Skia build environment
+        if: matrix.platform == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          if (-not $vs) { Write-Error 'no Visual Studio installation found'; exit 1 }
+          if (-not (Test-Path "$env:ProgramFiles\LLVM\bin\clang-cl.exe")) { Write-Error 'LLVM is not installed'; exit 1 }
+          New-Item -ItemType Junction -Force -Path "$env:ProgramFiles\Microsoft Visual Studio\2022\BuildTools" -Target $vs -ErrorAction Stop
+          "LLVM_HOME=$env:ProgramFiles\LLVM" >> $env:GITHUB_ENV
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+
       - name: Build release binary
         shell: bash
         run: |
+          if [ "${{ matrix.platform }}" = windows-11-arm ]; then
+            subst T: "$(cygpath -w "$GITHUB_WORKSPACE")"
+            export CARGO_TARGET_DIR=T:/target
+          fi
           if [ -n "${{ matrix.target }}" ]; then
             cargo build --release --bin oneclient_app --target ${{ matrix.target }}
           else
@@ -133,12 +154,12 @@ jobs:
           test -f "$out/Assets.car" || { echo "::error::actool produced no Assets.car"; exit 1; }
 
       - name: (Windows) Stage app-local VC++ runtime
-        if: matrix.platform == 'windows-latest'
+        if: matrix.os_key == 'windows'
         shell: bash
-        run: python3 distribution/windows/bundle-crt.py
+        run: python distribution/windows/bundle-crt.py --arch ${{ matrix.arch == 'aarch64' && 'arm64' || 'x64' }}
 
       - name: (Windows) Verify staged runtime is Microsoft-signed
-        if: matrix.platform == 'windows-latest'
+        if: matrix.os_key == 'windows'
         shell: pwsh
         run: |
           $dlls = @(Get-ChildItem 'target/crt/*.dll')
@@ -155,6 +176,19 @@ jobs:
               exit 1
             }
           }
+
+      # cargo-packager writes AppRun as 0764 and copies it into the AppDir; appimagetool
+      # now rejects AppRun that is not 0755. cargo-packager skips files already present,
+      # so pre-seed it with the right mode.
+      - name: (Linux) Pre-seed AppRun with executable mode
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$dir/AppRun-x86_64"
 
       - name: Package (unsigned)
         shell: bash
@@ -195,7 +229,7 @@ jobs:
           cp target/generate-rpm/*.rpm "${{ steps.outdir.outputs.dir }}/"
 
       - name: (Windows) Smoke-test installer layout
-        if: matrix.platform == 'windows-latest'
+        if: matrix.os_key == 'windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -240,8 +274,8 @@ jobs:
             echo "Sentry credentials not configured (need SENTRY_AUTH_TOKEN secret + SENTRY_ORG/SENTRY_PROJECT vars); skipping debug-symbol upload."
             exit 0
           fi
-          curl -sL https://sentry.io/get-cli/ | bash
-          export PATH="/usr/local/bin:$PATH"
+          tool_dir="$(bash .github/scripts/install-sentry-cli.sh)"
+          export PATH="$tool_dir:$PATH"
           SYMS="$(mktemp -d)"
           shopt -s nullglob
           for f in "$OUT_DIR"/oneclient_app "$OUT_DIR"/oneclient_app.exe \
@@ -322,8 +356,81 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  cli:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            os_key: darwin
+            arch: aarch64
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+            os_key: darwin
+            arch: x86_64
+            macos_deployment_target: '10.14'
+          - platform: ubuntu-22.04
+            target: ''
+            os_key: linux
+            arch: x86_64
+          - platform: windows-latest
+            target: ''
+            os_key: windows
+            arch: x86_64
+          - platform: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            os_key: windows
+            arch: aarch64
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: (macOS) Pin deployment target
+        if: matrix.macos_deployment_target != ''
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          target: ${{ matrix.target }}
+          save-cache: true
+          restore-cache: true
+          cache-namespace: nightly-cache
+
+      - name: (Windows ARM) Put LLVM on PATH
+        if: matrix.platform == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:ProgramFiles\LLVM\bin\clang-cl.exe")) { Write-Error 'LLVM is not installed'; exit 1 }
+          "LLVM_HOME=$env:ProgramFiles\LLVM" >> $env:GITHUB_ENV
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Build CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p oneclient_cli --bin oneclient ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}
+          dir="target/${{ matrix.target != '' && format('{0}/', matrix.target) || '' }}release"
+          ext=""
+          [ "${{ matrix.os_key }}" = windows ] && ext=".exe"
+          mkdir -p dist
+          cp "$dir/oneclient$ext" "dist/oneclient-cli-${{ matrix.os_key }}-${{ matrix.arch }}$ext"
+
+      - name: Upload unsigned CLI
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: dist/oneclient-cli-${{ matrix.os_key }}-${{ matrix.arch }}*
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
   prune-caches:
-    needs: build
+    needs: [build, cli]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -334,7 +441,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh cache list --key v0-rust- --ref refs/heads/main --limit 500 \
+          gh cache list --key v1-rust- --ref refs/heads/main --limit 500 \
             --sort created_at --order desc --json id,key \
             --jq '.[] | "\(.id) \(.key | sub("(-[0-9a-f]{8}){2}$"; ""))"' |
             awk 'seen[$2]++ { print $1 }' |

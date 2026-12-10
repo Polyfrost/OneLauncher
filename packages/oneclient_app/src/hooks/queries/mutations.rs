@@ -1,12 +1,13 @@
 use freya::query::{Mutation, MutationCapability, QueriesStorage, UseMutation, use_mutation};
-use oneclient_common::domain::GameLoader;
+use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::LiveSync;
+use oneclient_core::clusters::Cluster;
 use oneclient_db::models::{ClusterId, ClusterKind};
 use std::path::PathBuf;
 
 use super::bundles::{
-    BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery, ImportedModpacksQuery,
-    ModpackSourcesQuery, UNCREATED_CLUSTER, bundle_plan,
+    AvailableBundlesQuery, BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery,
+    ImportedModpacksQuery, ModpackSourcesQuery,
 };
 use super::cluster_content::{
     ClusterContentQuery, FolderPacksQuery, MigratableRoutesQuery, ShadowedModsQuery,
@@ -77,6 +78,11 @@ pub async fn invalidate_cluster_queries() {
     )
     .await;
     timed(
+        "available_bundles",
+        QueriesStorage::<AvailableBundlesQuery>::invalidate_all(),
+    )
+    .await;
+    timed(
         "package_updates",
         QueriesStorage::<PackageUpdatesQuery>::invalidate_all(),
     )
@@ -132,6 +138,18 @@ async fn invalidate_enabled_flag_queries() {
         QueriesStorage::<BundleUpdatesQuery>::invalidate_all(),
     )
     .await;
+}
+
+pub async fn invalidate_after_cli() {
+    invalidate_cluster_queries().await;
+    invalidate_profile_queries().await;
+    super::java::invalidate_java_queries().await;
+    super::logs::invalidate_logs_queries().await;
+    super::screenshots::invalidate_screenshots_queries().await;
+    super::storage::invalidate_storage_queries().await;
+    super::storage::invalidate_leftovers_queries().await;
+    super::worlds::invalidate_all_world_queries().await;
+    super::auth::invalidate_auth_queries(None).await;
 }
 
 pub async fn invalidate_profile_queries() {
@@ -195,53 +213,14 @@ async fn set_up_bundles(
     cluster: &oneclient_core::clusters::Cluster,
     selected: Option<&[String]>,
 ) -> Option<String> {
-    let content = &state.services.content();
-    if let Some(selected) = selected {
-        let archives = state
-            .bundles
-            .archives_for(content, &cluster.mc_version, cluster.mc_loader)
-            .await
-            .unwrap_or_default();
-        let (overrides, choices) = bundle_plan(
-            UNCREATED_CLUSTER,
-            &archives,
-            &selected.iter().cloned().collect(),
-        );
-        if let Err(err) =
-            oneclient_core::set_bundle_package_overrides(cluster.id, &overrides, content).await
-        {
-            tracing::warn!(cluster_id = cluster.id, error = %err, "failed to record the bundle choices for the new instance");
-        }
-        if let Err(err) =
-            oneclient_content::bundles::set_bundle_choices(cluster.id, &choices, content).await
-        {
-            tracing::warn!(cluster_id = cluster.id, error = %err, "failed to record the bundle choices for the new instance");
-        }
-    }
-
     let session = oneclient_events::GroupedProgressSession::start(
         &state.services.events,
         tf("oneclient.mutations.setting_up", &[&cluster.name]),
     );
-    let mut failure = None;
-    if let Err(err) = oneclient_content::bundles::install_cluster_bundles(
-        cluster.id,
-        state.bundles.as_ref(),
-        Some(&session),
-        content,
-        None,
-    )
-    .await
-    {
-        tracing::warn!(cluster_id = cluster.id, error = %err, "failed to install bundle content for the new instance");
-        failure = Some(err.to_string());
-    }
-    if let Err(err) =
-        oneclient_core::apply_bundle_java_override(state, cluster.id, true, true, Some(&session))
-            .await
-    {
-        tracing::warn!(cluster_id = cluster.id, error = %err, "failed to apply the bundle java override for the new instance");
-    }
+    let selected: Option<std::collections::HashSet<String>> =
+        selected.map(|selected| selected.iter().cloned().collect());
+    let failure =
+        oneclient_core::clusters::set_up_bundles(state, cluster, selected.as_ref(), &session).await;
     session.finish();
     failure
 }
@@ -266,11 +245,13 @@ pub enum ClusterAction {
     },
     SetFolderPackEnabled {
         cluster_id: ClusterId,
+        content_type: ContentType,
         name: String,
         enabled: bool,
     },
     RemoveFolderPack {
         cluster_id: ClusterId,
+        content_type: ContentType,
         name: String,
         enabled: bool,
     },
@@ -301,6 +282,10 @@ pub enum ClusterAction {
     },
     DeleteSharedGroup {
         name: String,
+    },
+    SetSharedPacks {
+        cluster_id: ClusterId,
+        enabled: bool,
     },
     VerifyFiles {
         cluster_id: ClusterId,
@@ -334,6 +319,14 @@ pub enum ClusterAction {
         cluster_id: ClusterId,
     },
     Batch(Vec<ClusterAction>),
+}
+
+impl ClusterMutation {
+    pub async fn run_detached(action: ClusterAction) -> Result<Option<ClusterId>, String> {
+        let result = Self.run(&action).await;
+        Self.on_settled(&action, &result).await;
+        result
+    }
 }
 
 impl MutationCapability for ClusterMutation {
@@ -398,21 +391,39 @@ impl MutationCapability for ClusterMutation {
             }
             ClusterAction::SetFolderPackEnabled {
                 cluster_id,
+                content_type,
                 name,
                 enabled,
             } => {
-                folder_pack_op(&state, *cluster_id, |dir| async move {
-                    oneclient_core::game::set_folder_pack_enabled(&dir, name, *enabled).await
+                let launcher = state.clone();
+                folder_pack_op(&state, *cluster_id, |cluster| async move {
+                    oneclient_core::game::set_folder_pack_enabled(
+                        &launcher.services,
+                        &cluster,
+                        *content_type,
+                        name,
+                        *enabled,
+                    )
+                    .await
                 })
                 .await
             }
             ClusterAction::RemoveFolderPack {
                 cluster_id,
+                content_type,
                 name,
                 enabled,
             } => {
-                folder_pack_op(&state, *cluster_id, |dir| async move {
-                    oneclient_core::game::remove_folder_pack(&dir, name, *enabled).await
+                let launcher = state.clone();
+                folder_pack_op(&state, *cluster_id, |cluster| async move {
+                    oneclient_core::game::remove_folder_pack(
+                        &launcher.services,
+                        &cluster,
+                        *content_type,
+                        name,
+                        *enabled,
+                    )
+                    .await
                 })
                 .await
             }
@@ -507,72 +518,18 @@ impl MutationCapability for ClusterMutation {
                         reason: t("oneclient.mutations.blocked.modpacks_before_folder").to_string(),
                     })
                 } else {
-                    use oneclient_core::clusters::{ClusterError, DirTarget};
-                    let previous = state
-                        .clusters
-                        .get(*cluster_id)
-                        .await
-                        .ok()
-                        .map(|cluster| cluster.dir_target);
-                    let mut target = target.clone();
-                    let mut result = Ok(());
-                    if *create && state.games.is_active(*cluster_id) {
-                        result = Err(ClusterError::AlreadyRunning(*cluster_id).to_string());
-                    } else if let DirTarget::Shared(Some(name)) = &target {
-                        let resolved = if *create {
-                            state.clusters.create_shared_group(name).await.map(Some)
-                        } else {
-                            state.clusters.find_shared_group(name).await
-                        };
-                        match resolved {
-                            Ok(Some(group)) => target = DirTarget::Shared(Some(group)),
-                            Ok(None) => {
-                                result =
-                                    Err(ClusterError::SharedGroupMissing(name.clone()).to_string())
-                            }
-                            Err(err) => result = Err(err.to_string()),
+                    oneclient_core::game::switch_game_folder(
+                        &state,
+                        *cluster_id,
+                        target.clone(),
+                        *create,
+                    )
+                    .await
+                    .map_err(|err| {
+                        oneclient_content::ContentError::InvalidData {
+                            reason: err.to_string(),
                         }
-                    }
-                    let switching = previous.as_ref().is_some_and(|from| *from != target);
-                    if result.is_ok() {
-                        result = state
-                            .clusters
-                            .set_dir_target(
-                                *cluster_id,
-                                &target,
-                                state.games.is_active(*cluster_id),
-                            )
-                            .await
-                            .map_err(|err| err.to_string());
-                    }
-                    if result.is_ok()
-                        && switching
-                        && let Ok(cluster) = state.clusters.get(*cluster_id).await
-                    {
-                        if let Some(DirTarget::Shared(from)) = &previous
-                            && let Ok(dir) = cluster.dir()
-                            && let Err(err) = oneclient_core::game::leave_shared_folder(
-                                &state.services,
-                                &cluster,
-                                &dir,
-                                from.as_deref(),
-                            )
-                            .await
-                        {
-                            if let Some(previous) = &previous {
-                                state
-                                    .clusters
-                                    .set_dir_target(*cluster_id, previous, false)
-                                    .await
-                                    .ok();
-                            }
-                            result = Err(err.to_string());
-                        } else if matches!(target, DirTarget::Shared(_)) {
-                            oneclient_core::game::join_shared_folder(&state.services, &cluster)
-                                .await;
-                        }
-                    }
-                    result.map_err(|reason| oneclient_content::ContentError::InvalidData { reason })
+                    })
                 }
             }
             ClusterAction::DeleteSharedGroup { .. } if state.games.any_syncing() => {
@@ -583,6 +540,16 @@ impl MutationCapability for ClusterMutation {
             ClusterAction::DeleteSharedGroup { name } => state
                 .clusters
                 .delete_shared_group(name)
+                .await
+                .map_err(|err| oneclient_content::ContentError::InvalidData {
+                    reason: err.to_string(),
+                }),
+            ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled,
+            } => state
+                .clusters
+                .set_shared_packs(*cluster_id, *enabled)
                 .await
                 .map_err(|err| oneclient_content::ContentError::InvalidData {
                     reason: err.to_string(),
@@ -907,7 +874,7 @@ async fn folder_pack_op<F, Fut>(
     op: F,
 ) -> Result<(), oneclient_content::ContentError>
 where
-    F: FnOnce(PathBuf) -> Fut,
+    F: FnOnce(Cluster) -> Fut,
     Fut: std::future::Future<Output = std::io::Result<()>>,
 {
     let invalid = |err: &dyn std::fmt::Display| oneclient_content::ContentError::InvalidData {
@@ -918,8 +885,7 @@ where
         .get(cluster_id)
         .await
         .map_err(|e| invalid(&e))?;
-    let dir = cluster.game_dir().map_err(|e| invalid(&e))?;
-    op(dir).await.map_err(|e| invalid(&e))
+    op(cluster).await.map_err(|e| invalid(&e))
 }
 
 fn notify_reset(

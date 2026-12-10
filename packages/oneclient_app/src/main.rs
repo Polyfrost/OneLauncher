@@ -5,16 +5,16 @@
 #![recursion_limit = "256"]
 
 use freya::prelude::*;
-use oneclient_app::ipc::{self, Claim};
 use oneclient_app::state::{AppState, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,
     EssentialConfirmOverlay, EssentialGuardState, EventPump, LinkConfirmState, StartMaximizedState,
-    cli, constants, events, microsoft_java, platform, router, theme, translations,
-    use_provide_actions, use_provide_disable_confirm, use_provide_essential_guard,
-    use_provide_link_confirm, use_provide_start_maximized, use_provide_station,
-    use_settings_snapshot,
+    constants, events, microsoft_java, platform, router, theme, translations, use_provide_actions,
+    use_provide_disable_confirm, use_provide_essential_guard, use_provide_link_confirm,
+    use_provide_start_maximized, use_provide_station, use_settings_snapshot,
 };
+use oneclient_cli::Reply;
+use oneclient_cli::ipc::{self, Claim, Request};
 use std::cell::Cell;
 use tokio::runtime::Builder;
 
@@ -116,6 +116,32 @@ impl App for OneClientApp {
         theme::colors::bind_revision(palette_revision);
         let appearance = use_settings_snapshot().settings;
         let platform = Platform::get().current_window();
+        #[cfg(target_os = "linux")]
+        use_hook(move || {
+            let mut preferred = platform.preferred_theme;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            // a plain thread so it never holds up runtime shutdown while waiting for signals
+            std::thread::spawn(move || {
+                let result = oneclient_app::platform::watch_portal_color_scheme(|dark| {
+                    let _ = tx.send(dark);
+                });
+                if let Err(err) = result {
+                    tracing::debug!(%err, "settings portal unavailable, not following the desktop color scheme");
+                }
+            });
+            spawn(async move {
+                while let Some(dark) = rx.recv().await {
+                    let want = if dark {
+                        PreferredTheme::Dark
+                    } else {
+                        PreferredTheme::Light
+                    };
+                    if *preferred.peek() != want {
+                        preferred.set(want);
+                    }
+                }
+            });
+        });
         let system_dark = *platform.preferred_theme.read() == PreferredTheme::Dark;
         let scale_factor = *platform.scale_factor.read() as f32;
         let theme_id = theme::system_aware(&appearance.theme, system_dark);
@@ -153,7 +179,7 @@ impl App for OneClientApp {
 }
 
 fn main() {
-    let cli = cli::parse();
+    let cli = oneclient_cli::parse();
 
     let mut builder = Builder::new_multi_thread();
     builder.enable_all().max_blocking_threads(64);
@@ -180,9 +206,25 @@ fn main() {
     let needs_location = never_set_up && !has_database && !was_damaged;
 
     let mut unprotected = None;
-    match rt.block_on(ipc::claim(&cli)) {
-        Claim::Forwarded => return,
-        Claim::Primary(listener) => ipc::listen(listener),
+    let mut refusal = Vec::new();
+    let request = Request::Start(cli.window_request());
+    let claim = rt.block_on(ipc::claim(&request, |reply| {
+        if let Reply::Err(message) = reply {
+            refusal.push(message);
+        }
+    }));
+    match claim {
+        Claim::Forwarded(0) => return,
+        Claim::Forwarded(_) => {
+            rfd::MessageDialog::new()
+                .set_title(constants::WINDOW_TITLE)
+                .set_description(refusal.join("\n"))
+                .set_level(rfd::MessageLevel::Warning)
+                .show();
+            return;
+        }
+        Claim::Primary(listener) => ipc::listen(listener, true),
+        Claim::Busy => unprotected = Some("the endpoint kept changing hands".to_string()),
         Claim::Solo(reason) => unprotected = Some(reason),
     }
 
@@ -220,13 +262,13 @@ fn main() {
         tracing::warn!("no single-instance endpoint, a second launcher can start: {reason}");
     }
 
-    match oneclient_app::shortcut::launcher_exe()
-        .and_then(|exe| oneclient_app::protocol::register(&exe))
+    match oneclient_protocol::shortcut::launcher_exe()
+        .and_then(|exe| oneclient_protocol::register(&exe))
     {
         Ok(()) => {}
         Err(err) => tracing::warn!(
             "could not register the {}:// handler: {err:#}",
-            oneclient_app::protocol::SCHEME
+            oneclient_protocol::SCHEME
         ),
     }
 
@@ -264,8 +306,8 @@ fn main() {
         OneClientApp {
             needs_location,
             start_maximized,
-            boot_launch: Cell::new(cli.launch.clone()),
-            boot_share: Cell::new(cli.share.clone()),
+            boot_launch: Cell::new(cli.launch_folder()),
+            boot_share: Cell::new(cli.share_code()),
         },
         start_maximized,
     );
@@ -286,7 +328,8 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
-        launch_config = launch_config.with_plugin(platform::frame::FramePlugin(settings.window_frame_fix));
+        launch_config =
+            launch_config.with_plugin(platform::frame::FramePlugin(settings.window_frame_fix));
     }
 
     if show_tray_icon {
@@ -302,26 +345,27 @@ fn main() {
 
 fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig {
     let window_config = WindowConfig::new_app(app)
-    .with_title(constants::WINDOW_TITLE)
-    .with_app_id(constants::WINDOW_APP_ID)
-    .with_icon(LaunchConfig::window_icon(include_bytes!(
-        "../icons/128x128.png"
-    )))
-    .with_size(1200., 800.)
-    .with_min_size(800., 600.)
-    .with_transparency(false)
-    .with_background(Color::BLACK)
-    // A half-copied data folder is unrecoverable, so the window refuses to
-    // close while one is being moved; the move screen says as much
-    .with_on_close(|_, _| {
-        if oneclient_core::relocate::in_progress() {
-            tracing::warn!("close request ignored, the data folder is still being moved");
-        } else {
-            oneclient_app::close_chat_window();
-            ipc::send(ipc::IpcCommand::Close);
-        }
-        CloseDecision::KeepOpen
-    });
+        .with_title(constants::WINDOW_TITLE)
+        .with_renderer(platform::renderer())
+        .with_app_id(constants::WINDOW_APP_ID)
+        .with_icon(LaunchConfig::window_icon(include_bytes!(
+            "../icons/128x128.png"
+        )))
+        .with_size(1200., 800.)
+        .with_min_size(800., 600.)
+        .with_transparency(false)
+        .with_background(Color::BLACK)
+        // A half-copied data folder is unrecoverable, so the window refuses to
+        // close while one is being moved; the move screen says as much
+        .with_on_close(|_, _| {
+            if oneclient_core::relocate::in_progress() {
+                tracing::warn!("close request ignored, the data folder is still being moved");
+            } else {
+                oneclient_app::close_chat_window();
+                ipc::send(ipc::IpcCommand::Close);
+            }
+            CloseDecision::KeepOpen
+        });
 
     #[cfg(target_os = "macos")]
     let window_config =

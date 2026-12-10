@@ -11,6 +11,7 @@ use oneclient_core::settings::{GameSettingsProfile, PackageUpdateMode, ProfileUp
 use oneclient_core::sync::SyncStatus;
 use oneclient_java::JavaRuntime;
 
+use crate::account_prompt::{load_account_prompt_skipped, save_account_prompt_skipped};
 use crate::components::{
     Button, ContextMenu, Dropdown, FileChoice, Icon, IconType, OverlayPopup, ScrollArea,
     SwitchSide, TextInput, kebab_button, memory_field, pill_switch, settings_file_picker, toggle,
@@ -99,7 +100,6 @@ impl Component for ClusterSettings {
 
         let instance_row = {
             InstanceRow {
-                editable: cluster.user_created,
                 facts: InstanceFacts {
                     cluster_id,
                     name: cluster.name.clone(),
@@ -192,6 +192,18 @@ impl Component for ClusterSettings {
             Vec::new()
         };
 
+        let shared_packs_row: Vec<Element> = if cluster.is_isolated() {
+            vec![
+                SharedPacksRow {
+                    cluster_id,
+                    enabled: cluster.uses_shared_packs(),
+                }
+                .into_element(),
+            ]
+        } else {
+            Vec::new()
+        };
+
         let sync_row: Vec<Element> = if cluster.is_isolated() {
             Vec::new()
         } else {
@@ -241,6 +253,7 @@ impl Component for ClusterSettings {
                         }
                         .into_element(),
                     )
+                    .child(AccountPromptRow { cluster_id }.into_element())
                     .append_children(sync_row)
                     .child(section_header(t(
                         "oneclient.cluster.settings.section.sharing",
@@ -272,6 +285,7 @@ impl Component for ClusterSettings {
                         }
                         .into_element(),
                     ))
+                    .append_children(shared_packs_row)
                     .append_children(take_bundles_row)
                     .append_children(copy_mod_files_row)
                     .append_children(migrate_row)
@@ -337,6 +351,11 @@ impl Component for ClusterSettings {
                         generation,
                         "GameArgs",
                         text_row(cluster_id, TextField::GameArgs, &profile, &global),
+                    ))
+                    .child(profile_row(
+                        generation,
+                        "LaunchEnv",
+                        text_row(cluster_id, TextField::LaunchEnv, &profile, &global),
                     ))
                     .child(section_header(t(
                         "oneclient.cluster.settings.section.process",
@@ -526,7 +545,6 @@ impl Component for ToggleRow {
 
 #[derive(PartialEq)]
 struct InstanceRow {
-    editable: bool,
     facts: InstanceFacts,
 }
 
@@ -538,24 +556,16 @@ impl Component for InstanceRow {
         let name = self.facts.name.clone();
         let facts = self.facts.clone();
 
-        let editable = self.editable;
-        let description = if editable {
-            t("oneclient.cluster.settings.instance.description.editable")
-        } else {
-            t("oneclient.cluster.settings.instance.description")
-        };
-
         let buttons = rect()
             .horizontal()
             .spacing(8.)
-            .maybe_child(editable.then(|| {
+            .child(
                 Button::new()
                     .small()
                     .secondary()
                     .on_press(move |_| editing.set(true))
-                    .text(t("oneclient.common.edit"))
-                    .into_element()
-            }))
+                    .text(t("oneclient.common.edit")),
+            )
             .child(
                 Button::new()
                     .small()
@@ -570,7 +580,7 @@ impl Component for InstanceRow {
             .child(settings_row(
                 IconType::Pencil01,
                 t("oneclient.cluster.settings.instance.title"),
-                description,
+                t("oneclient.cluster.settings.instance.description"),
                 buttons,
             ))
             .maybe_child(editing.read().then(|| {
@@ -844,6 +854,76 @@ impl Component for ResetInstanceRow {
                 )
                 .into_element()
             }))
+    }
+}
+
+#[derive(PartialEq)]
+struct SharedPacksRow {
+    cluster_id: i64,
+    enabled: bool,
+}
+
+impl Component for SharedPacksRow {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let enabled = self.enabled;
+        let mutation = use_cluster_mutation();
+
+        let on_toggle: EventHandler<()> = (move |()| {
+            mutation.mutate(ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled: !enabled,
+            });
+        })
+        .into();
+
+        settings_row(
+            IconType::PaintPour,
+            t("oneclient.cluster.settings.shared_packs.title"),
+            t("oneclient.cluster.settings.shared_packs.description"),
+            toggle_controlled(enabled, on_toggle),
+        )
+    }
+}
+
+#[derive(PartialEq)]
+struct AccountPromptRow {
+    cluster_id: i64,
+}
+
+impl Component for AccountPromptRow {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let game = use_game_snapshot();
+        let launching = game.is_launch_pending(cluster_id) || game.is_active(cluster_id);
+        let mut asking = use_state(|| true);
+        let mut saving = use_state(|| false);
+        use_side_effect_with_deps(&launching, move |_| {
+            spawn(async move {
+                asking.set(!load_account_prompt_skipped(cluster_id).await);
+            });
+        });
+
+        let enabled = *asking.read();
+        let on_toggle: EventHandler<()> = (move |()| {
+            if *saving.peek() {
+                return;
+            }
+            saving.set(true);
+            asking.set(!enabled);
+            spawn(async move {
+                save_account_prompt_skipped(cluster_id, enabled).await;
+                saving.set(false);
+            });
+        })
+        .into();
+
+        settings_row(
+            IconType::Users01,
+            t("oneclient.cluster.settings.account_prompt.title"),
+            t("oneclient.cluster.settings.account_prompt.description"),
+            toggle_controlled(enabled, on_toggle),
+        )
     }
 }
 
@@ -1216,6 +1296,7 @@ impl Component for ResolutionRow {
 enum TextField {
     JvmArgs,
     GameArgs,
+    LaunchEnv,
     Pre,
     Wrapper,
     Post,
@@ -1235,6 +1316,12 @@ impl TextField {
                 t("oneclient.cluster.settings.game_args.title"),
                 t("oneclient.cluster.settings.game_args.description"),
                 "--tracy --tracyNoImages",
+            ),
+            Self::LaunchEnv => (
+                IconType::CodeSnippet02,
+                t("oneclient.cluster.settings.launch_env.title"),
+                t("oneclient.cluster.settings.launch_env.description"),
+                "MESA_GL_VERSION_OVERRIDE=4.6",
             ),
             Self::Pre => (
                 IconType::FilePlus02,
@@ -1261,6 +1348,7 @@ impl TextField {
         match self {
             Self::JvmArgs => profile.launch_args.clone(),
             Self::GameArgs => profile.game_args.clone(),
+            Self::LaunchEnv => profile.launch_env.clone(),
             Self::Pre => profile.hook_pre.clone(),
             Self::Wrapper => profile.hook_wrapper.clone(),
             Self::Post => profile.hook_post.clone(),
@@ -1272,6 +1360,7 @@ impl TextField {
         match self {
             Self::JvmArgs => u.launch_args = value,
             Self::GameArgs => u.game_args = value,
+            Self::LaunchEnv => u.launch_env = value,
             Self::Pre => u.hook_pre = value,
             Self::Wrapper => u.hook_wrapper = value,
             Self::Post => u.hook_post = value,
@@ -1326,10 +1415,7 @@ impl Component for TextRow {
                     return;
                 }
                 last.set(raw.clone());
-                let patch = match raw.trim() {
-                    "" => Patch::Clear,
-                    v => Patch::Set(v.to_string()),
-                };
+                let patch = Patch::Set(raw.trim().to_string());
                 dispatch.update_cluster_profile(cluster_id, field.patch(patch));
             });
         }
@@ -1650,7 +1736,7 @@ impl Component for MigrateFromRow {
                     .spacing(8.)
                     .child(button)
                     .maybe_child(
-                        (is_source && source_loader.is_some())
+                        (is_source && source_loader.is_some() && !checking)
                             .then(|| kebab_button((move |point| menu_at.set(Some(point))).into())),
                     ),
             ))
@@ -1739,8 +1825,10 @@ impl Component for CloudSyncRow {
         }
 
         let on = status.is_some();
+        let service_off = cloud.service_off;
         let busy = matches!(status, Some(SyncStatus::Syncing));
         let description = match &status {
+            _ if service_off => t("oneclient.cluster.settings.cloud_sync.unavailable").to_string(),
             None => t("oneclient.cluster.settings.cloud_sync.off").to_string(),
             Some(SyncStatus::Synced) => {
                 t("oneclient.cluster.settings.cloud_sync.synced").to_string()
@@ -1770,9 +1858,11 @@ impl Component for CloudSyncRow {
                 })
                 .into(),
             )
+            .disabled(service_off)
         };
 
         let action = match &status {
+            _ if service_off => None,
             Some(SyncStatus::Conflict { .. }) => {
                 let dispatch = dispatch.clone();
                 Some(
@@ -1817,14 +1907,27 @@ impl Component for CloudSyncRow {
             .maybe_child(action)
             .child(toggle);
 
-        rect()
-            .width(Size::fill())
-            .child(settings_row(
+        let row = if service_off {
+            settings_row_disabled(
                 IconType::DownloadCloud02,
                 t("oneclient.cluster.settings.cloud_sync.title"),
                 description,
                 trailing,
-            ))
+            )
+            .into_element()
+        } else {
+            settings_row(
+                IconType::DownloadCloud02,
+                t("oneclient.cluster.settings.cloud_sync.title"),
+                description,
+                trailing,
+            )
+            .into_element()
+        };
+
+        rect()
+            .width(Size::fill())
+            .child(row)
             .maybe_child(choosing.read().then(|| {
                 SyncFilesModal {
                     cluster_id,
@@ -2001,6 +2104,8 @@ impl Component for GameOptionsModal {
                 .color(colors::fg_secondary())
                 .into_element(),
             TextInput::new(search)
+                .search()
+                .clearable()
                 .placeholder(t("oneclient.cluster.settings.game_options.search"))
                 .width(Size::fill())
                 .into_element(),

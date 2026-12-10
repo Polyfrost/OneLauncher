@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::PoisonError;
 
 use super::*;
 
@@ -15,6 +16,7 @@ use crate::components::{
 };
 use crate::hooks::{ClusterAction, PackageCheck, Selection, use_cluster_mutation, use_dispatch};
 use crate::i18n::{t, tf};
+use crate::launcher::off_ui;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, rounded_px, text_size};
 use crate::ui::border_all_color;
@@ -433,6 +435,8 @@ pub(super) fn toolbar_bar(
 
     let mut controls: Vec<Element> = vec![
         TextInput::new(search)
+            .search()
+            .clearable()
             .placeholder(t("oneclient.cluster.package_manager.search"))
             .width(Size::px(180.))
             .leading(
@@ -462,6 +466,14 @@ pub(super) fn toolbar_bar(
             noun_plural,
             move || package_list_text(&export, content_type, header.as_deref()),
         ));
+    }
+    if local_tab && imports_from_minecraft(content_type) {
+        controls.push(
+            minecraft_import_button(cluster_id, content_type, noun_plural, dispatch.clone())
+                .height(Size::px(34.))
+                .font_size(text_size(12.))
+                .into_element(),
+        );
     }
     controls.push(
         Button::new()
@@ -804,6 +816,72 @@ fn add_from_file_button(
         .text(t("oneclient.cluster.package_manager.add_from_file"))
 }
 
+fn imports_from_minecraft(content_type: ContentType) -> bool {
+    matches!(
+        content_type,
+        ContentType::ResourcePack | ContentType::Shader
+    )
+}
+
+fn import_from_minecraft(
+    cluster_id: i64,
+    content_type: ContentType,
+    noun_plural: &'static str,
+    dispatch: Actions,
+) {
+    spawn(async move {
+        let listed = off_ui(oneclient_core::vanilla_pack_files(content_type)).await;
+        match listed {
+            Ok(Some((_, files))) if !files.is_empty() => dispatch.import_local_files(
+                cluster_id,
+                files.into_iter().map(|path| (path, content_type)).collect(),
+            ),
+            Ok(Some((folder, _))) => {
+                let folder = folder.display().to_string();
+                dispatch
+                    .notify(t(
+                        "oneclient.cluster.package_manager.import_minecraft.empty.title",
+                    ))
+                    .body(tf(
+                        "oneclient.cluster.package_manager.import_minecraft.empty.body",
+                        &[&noun_plural, &folder],
+                    ))
+                    .send();
+            }
+            Ok(None) => dispatch
+                .notify(t(
+                    "oneclient.cluster.package_manager.import_minecraft.empty.title",
+                ))
+                .body(t(
+                    "oneclient.cluster.package_manager.import_minecraft.missing.body",
+                ))
+                .send(),
+            Err(err) => dispatch
+                .notify(t(
+                    "oneclient.cluster.package_manager.import_minecraft.failed.title",
+                ))
+                .body(err.to_string())
+                .error()
+                .send(),
+        }
+    });
+}
+
+fn minecraft_import_button(
+    cluster_id: i64,
+    content_type: ContentType,
+    noun_plural: &'static str,
+    dispatch: Actions,
+) -> Button {
+    Button::new()
+        .secondary()
+        .on_press(move |_| {
+            import_from_minecraft(cluster_id, content_type, noun_plural, dispatch.clone());
+        })
+        .child(Icon::new(IconType::FolderDownload).size(14.))
+        .text(t("oneclient.cluster.package_manager.import_minecraft"))
+}
+
 fn open_browser(cluster_id: i64, package_type: &'static str) {
     let _ = RouterContext::get().push(Route::Browser {
         cluster_id,
@@ -988,7 +1066,9 @@ impl Component for ContentBox {
             })
             .collect();
         use_side_effect_with_deps(&copy_groups, move |groups| {
-            let mut request = crate::hooks::COPIES_REQUEST.lock().unwrap();
+            let mut request = crate::hooks::COPIES_REQUEST
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let Some((_, wanted)) = request.as_ref().filter(|(cluster, _)| *cluster == cluster_id)
             else {
                 return;
@@ -1018,6 +1098,7 @@ impl Component for ContentBox {
                 cluster.mutate(match parse_folder_pack_id(&hash) {
                     Some((name, enabled)) => ClusterAction::RemoveFolderPack {
                         cluster_id,
+                        content_type,
                         name: name.to_string(),
                         enabled,
                     },
@@ -1045,7 +1126,7 @@ impl Component for ContentBox {
                 let order = order.clone();
                 let click_key = key.clone();
                 let copies_key = key.clone();
-                PackageRow::new(item, cluster_id, package_type)
+                PackageRow::new(item, cluster_id, package_type, content_type)
                     .layout(layout)
                     .selection(is_selected, selecting, move |()| {
                         selection.click(click_key.clone(), &order)
@@ -1123,7 +1204,7 @@ impl Component for ContentBox {
                         .width(Size::fill())
                         .height(Size::px(CARD_H))
                         .child(
-                            PackageRow::new(entry, cluster_id, package_type)
+                            PackageRow::new(entry, cluster_id, package_type, content_type)
                                 .on_context(move |(x, y)| menu.set(Some((x, y, for_menu.clone()))))
                                 .key(key),
                         )
@@ -1379,6 +1460,19 @@ fn local_empty(
             )))
         })
         .child(rect().height(Size::px(6.)))
-        .child(add_from_file_button(cluster_id, content_type, dispatch))
+        .child(
+            rect()
+                .horizontal()
+                .spacing(8.)
+                .maybe(imports_from_minecraft(content_type), |row| {
+                    row.child(minecraft_import_button(
+                        cluster_id,
+                        content_type,
+                        noun_plural,
+                        dispatch.clone(),
+                    ))
+                })
+                .child(add_from_file_button(cluster_id, content_type, dispatch)),
+        )
         .into_element()
 }

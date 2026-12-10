@@ -31,7 +31,6 @@ use crate::hooks::{
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, centered_note, divider, fixed_grid, note};
-use crate::utils::bundle_display_name;
 use crate::view::app::cluster::package_manager::make_row;
 use crate::view::onboarding::{UNCREATED_CLUSTER, is_default_file, pkg_key};
 use oneclient_common::GameLoader;
@@ -82,10 +81,7 @@ pub fn body(wizard: Wizard, picks: &Picks) -> Element {
         .key(key)
         .width(Size::fill())
         .height(
-            if matches!(
-                picks.step,
-                Step::Folder | Step::Version | Step::Import
-            ) {
+            if matches!(picks.step, Step::Folder | Step::Version | Step::Import) {
                 Size::fill()
             } else {
                 Size::auto()
@@ -660,6 +656,8 @@ fn version_controls(mut wizard: Wizard, picks: &Picks) -> Element {
         .child(
             rect().width(Size::flex(1.0)).child(
                 TextInput::new(wizard.query)
+                    .search()
+                    .clearable()
                     .placeholder(t("oneclient.clusters.instance.steps.version.search"))
                     .width(Size::fill())
                     .leading(Icon::new(IconType::SearchMd).size(14.)),
@@ -1004,7 +1002,7 @@ fn bundles_step(mut wizard: Wizard, picks: &Picks) -> Element {
 
             cell_card(CellCard {
                 id: name,
-                title: bundle_display_name(archive),
+                title: archive.display_name(),
                 blurb: bundle_blurb(
                     shown_files(archive, &picks.bundles.picked, taken),
                     &picks.bundles.names,
@@ -1112,7 +1110,7 @@ fn bundle_mods(mut wizard: Wizard, picks: &Picks, archive: &BundleArchive) -> El
                 )
                 .child(
                     label()
-                        .text(bundle_display_name(archive))
+                        .text(archive.display_name())
                         .font_size(text_size(14.))
                         .font_weight(FontWeight::MEDIUM)
                         .max_lines(1)

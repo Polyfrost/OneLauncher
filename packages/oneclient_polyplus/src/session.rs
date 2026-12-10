@@ -1,10 +1,12 @@
 use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, TryStreamExt};
 use rand::Rng;
+use reqwest::StatusCode;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest_websocket::{Message, Upgrade};
 use uuid::Uuid;
 
@@ -14,7 +16,7 @@ use oneclient_net::RequestError;
 
 use crate::packets::{ClientboundPacket, ServerboundPacket};
 use crate::{
-    PlusClient, PlusError, REQUEST_TIMEOUT, api, base_url, party, plus_blocked, social_allowed,
+    PlusClient, PlusError, REQUEST_TIMEOUT, api, base_url, colors, party, plus_blocked, social_allowed,
 };
 
 const MOJANG_JOIN_URL: &str = "https://sessionserver.mojang.com/session/minecraft/join";
@@ -23,6 +25,11 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(15);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(300);
+
+const DEFAULT_LOGIN_PAUSE: Duration = Duration::from_secs(60);
+const MAX_LOGIN_PAUSE: Duration = Duration::from_secs(300);
+
+static LOGIN_PAUSED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
 const MAX_PLAYERS_PER_PACKET: usize = 64;
 const MAX_WATCHED_PLAYERS: usize = 512;
@@ -43,6 +50,7 @@ enum Frame {
     Ping,
     Restart,
     Watch,
+    Colors(colors::Request),
     Message(Option<Message>),
 }
 
@@ -181,6 +189,7 @@ async fn run_session(
 
     let account_id = account.id;
     let mut watched = client.watched_players();
+    let mut requests = colors::open(account_id);
     let url = session_url.as_str();
     pump(
         &mut websocket,
@@ -189,6 +198,7 @@ async fn run_session(
         account_id,
         restart,
         &mut watched,
+        &mut requests,
         || async move {
             plus_blocked()
                 || !social_allowed()
@@ -199,6 +209,7 @@ async fn run_session(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump<F, Fut>(
     websocket: &mut reqwest_websocket::WebSocket,
     events: &EventBus,
@@ -206,6 +217,7 @@ async fn pump<F, Fut>(
     account_id: Uuid,
     restart: &mut tokio::sync::watch::Receiver<u64>,
     watched: &mut tokio::sync::watch::Receiver<Vec<Uuid>>,
+    requests: &mut tokio::sync::mpsc::Receiver<colors::Request>,
     should_stop: F,
 ) -> Result<Ended, PlusError>
 where
@@ -216,6 +228,7 @@ where
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
 
+    let mut pending = colors::Pending::default();
     let mut subscribed = HashSet::new();
     let wanted = watched.borrow_and_update().clone();
     sync_watched(websocket, &mut subscribed, &wanted).await?;
@@ -225,6 +238,7 @@ where
             _ = ping.tick() => Frame::Ping,
             _ = restart.changed() => Frame::Restart,
             Ok(()) = watched.changed() => Frame::Watch,
+            Some(request) = requests.recv() => Frame::Colors(request),
             message = websocket.try_next() => Frame::Message(message?),
         };
 
@@ -242,7 +256,18 @@ where
                 let wanted = watched.borrow_and_update().clone();
                 sync_watched(websocket, &mut subscribed, &wanted).await?;
             }
+            Frame::Colors(request) => {
+                websocket.send(Message::Text(pending.begin(request))).await?;
+            }
             Frame::Message(Some(Message::Text(payload))) => {
+                if let Some(snapshot) = pending.answer(&payload) {
+                    // Saved colors come with a subscription to oneself, which isn't wanted after
+                    if snapshot && !subscribed.contains(&account_id) {
+                        let players = &[account_id];
+                        send(websocket, &ServerboundPacket::UnsubscribePlayers { players }).await?;
+                    }
+                    continue;
+                }
                 dispatch(events, account_id, &payload);
                 party::dispatch(&payload);
             }
@@ -409,6 +434,17 @@ pub(crate) async fn login(
         return Err(PlusError::ConsentRequired);
     }
 
+    let paused = LOGIN_PAUSED_UNTIL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|until| Instant::now() < until);
+    if paused {
+        return Err(PlusError::LoginRejected {
+            username: account.username.clone(),
+            status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        });
+    }
+
     let server_id = generate_server_id();
 
     let join = client
@@ -441,6 +477,13 @@ pub(crate) async fn login(
         .send()
         .await?;
 
+    if login.status() == StatusCode::SERVICE_UNAVAILABLE {
+        let pause = login_pause(login.headers());
+        *LOGIN_PAUSED_UNTIL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + pause);
+        tracing::warn!("[plus] sign-in is rate limited by Mojang; pausing logins for {pause:?}");
+    }
     if !login.status().is_success() {
         return Err(PlusError::LoginRejected {
             username: account.username.clone(),
@@ -449,6 +492,34 @@ pub(crate) async fn login(
     }
 
     Ok(login.json::<LoginResponse>().await?.token)
+}
+
+pub(crate) async fn refresh(client: &reqwest::Client, token: &str) -> Result<String, PlusError> {
+    let response = client
+        .post(format!("{}/account/refresh", base_url()))
+        .timeout(REQUEST_TIMEOUT)
+        .bearer_auth(token)
+        .header("Accept", "application/json")
+        .send()
+        .await?;
+
+    if !response.status().is_success() {
+        return Err(PlusError::Api {
+            status: response.status().as_u16(),
+            body: response.text().await.unwrap_or_default(),
+        });
+    }
+
+    Ok(response.json::<LoginResponse>().await?.token)
+}
+
+fn login_pause(headers: &HeaderMap) -> Duration {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+        .map_or(DEFAULT_LOGIN_PAUSE, Duration::from_secs)
+        .min(MAX_LOGIN_PAUSE)
 }
 
 fn generate_server_id() -> String {
@@ -559,6 +630,7 @@ mod tests {
                 Uuid::nil(),
                 &mut quiet,
                 &mut nobody,
+                &mut tokio::sync::mpsc::channel(1).1,
                 || async { false },
             ),
         )
@@ -630,6 +702,7 @@ mod tests {
                 Uuid::nil(),
                 &mut quiet,
                 &mut friends,
+                &mut tokio::sync::mpsc::channel(1).1,
                 || async { false },
             )
             .await
@@ -689,6 +762,7 @@ mod tests {
                 Uuid::nil(),
                 &mut quiet,
                 &mut nobody,
+                &mut tokio::sync::mpsc::channel(1).1,
                 || async { false },
             ),
         )
@@ -711,6 +785,100 @@ mod tests {
 
         assert_eq!(received, party_id);
         assert!(bus.try_recv().is_err(), "party traffic stays off the chat bus");
+    }
+
+    #[tokio::test]
+    async fn colors_are_read_and_saved_over_the_live_session() {
+        let account = Uuid::from_u128(0xc0105);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut server = accept_async(stream).await.expect("handshake");
+            let mut packets: Vec<serde_json::Value> = Vec::new();
+            while packets.len() < 3 {
+                let Some(Ok(ServerMessage::Text(text))) = server.next().await else {
+                    break;
+                };
+                let packet: serde_json::Value = serde_json::from_str(text.as_str()).expect("json");
+                let id = &packet["request_id"];
+                let reply = match packet["type"].as_str() {
+                    Some("SubscribePlayers") => Some(format!(
+                        r#"{{"type":"SubscriptionSnapshot","users":["{account}"],"request_id":{id},
+                            "saved_colors":{{"4":{{"felt":255}}}},"saved_colors_active":[4]}}"#
+                    )),
+                    Some("SetCosmeticColors") => Some(format!(
+                        r#"{{"type":"Error","error_code":"bad_request","message":"no","request_id":{id}}}"#
+                    )),
+                    _ => None,
+                };
+                packets.push(packet);
+                if let Some(reply) = reply {
+                    server
+                        .send(ServerMessage::Text(reply.into()))
+                        .await
+                        .expect("send");
+                }
+            }
+            packets
+        });
+
+        let mut websocket = connect(&format!("ws://127.0.0.1:{port}/websocket")).await;
+        let (events, mut bus) = EventBus::channel();
+        let mut requests = colors::open(account);
+        let pumping = tokio::spawn(async move {
+            let restart = tokio::sync::watch::Sender::new(0u64);
+            let watched = tokio::sync::watch::Sender::new(Vec::new());
+            let _ = pump(
+                &mut websocket,
+                &events,
+                Duration::from_secs(60),
+                account,
+                &mut restart.subscribe(),
+                &mut watched.subscribe(),
+                &mut requests,
+                || async { false },
+            )
+            .await;
+        });
+
+        // A signed out account must not read or write another's colors
+        assert!(matches!(
+            colors::saved(Uuid::from_u128(1)).await,
+            Err(PlusError::NotConnected)
+        ));
+        let saved = colors::saved(account).await.expect("saved colors");
+        let felt = colors::Palette::from([("felt".to_string(), 255)]);
+        assert_eq!(saved.worn(4), felt);
+        assert!(matches!(
+            colors::save(account, 4, &colors::Palette::new(), true).await,
+            Err(PlusError::Rejected { code, .. }) if code == "bad_request"
+        ));
+
+        let packets = server.await.expect("server");
+        assert_eq!(packets[0]["players"], serde_json::json!([account]));
+        assert_eq!(packets[1]["type"], "UnsubscribePlayers");
+        assert_eq!(packets[2]["type"], "SetCosmeticColors");
+        assert!(packets[2]["colors"].is_null());
+        pumping.abort();
+        let _ = pumping.await;
+        assert!(bus.try_recv().is_err(), "colors stay off the chat bus");
+        assert!(matches!(colors::saved(account).await, Err(PlusError::NotConnected)));
+    }
+
+    #[test]
+    fn login_pause_follows_retry_after_within_bounds() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(login_pause(&headers), DEFAULT_LOGIN_PAUSE);
+
+        headers.insert(RETRY_AFTER, "30".parse().unwrap());
+        assert_eq!(login_pause(&headers), Duration::from_secs(30));
+
+        headers.insert(RETRY_AFTER, "86400".parse().unwrap());
+        assert_eq!(login_pause(&headers), MAX_LOGIN_PAUSE);
+
+        headers.insert(RETRY_AFTER, "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap());
+        assert_eq!(login_pause(&headers), DEFAULT_LOGIN_PAUSE);
     }
 
     #[test]

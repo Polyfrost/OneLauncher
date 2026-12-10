@@ -1,3 +1,79 @@
+## 2.14.1 (2026-12-04)
+
+### Fixes
+
+- If you change your account in-game, it's also changed in launcher by [Wyvest](https://github.com/Wyvest)
+- Bundles that fail to download retry in the background and show up without restarting the launcher by [Wyvest](https://github.com/Wyvest)
+- Long mod names on mod cards now end with an ellipsis instead of spilling past the card by [Wyvest](https://github.com/Wyvest)
+- The launcher no longer shows "No internet connection" on networks that block Cloudflare by [Wyvest](https://github.com/Wyvest)
+- Fixed renamed copies of the same pack getting lost by [Wyvest](https://github.com/Wyvest)
+- A damaged mod jar is re-downloaded before launch, and when one still crashes the game the crash dialog names it and offers Verify Files. When the launcher is offline it skips the download and says which file is damaged and that going online will repair it by [Wyvest](https://github.com/Wyvest)
+- Added gift codes in wardrobe by [rozwader](https://github.com/rozwader)
+- Install latest now picks releases by [Wyvest](https://github.com/Wyvest)
+- A Java 25 build picked for a profile is only replaced by a fixed build from the same vendor, never by another vendor by [Wyvest](https://github.com/Wyvest)
+- Custom JVM flags that need a newer Java than the one selected no longer stop the game from starting by [Wyvest](https://github.com/Wyvest)
+- Added checking if the cluster you're launching has been used by other account and offering to use it
+- Vanilla Minecraft 1.5.2 and older play sounds and keep their settings in the instance folder by [Wyvest](https://github.com/Wyvest)
+- Added Litematica support in launcher
+- Creating an instance from the migrate or invite flow no longer crashes the launcher by [Wyvest](https://github.com/Wyvest)
+- The launcher re-downloads missing game assets before launch and explains when it cannot, instead of starting the game to a black screen by [Wyvest](https://github.com/Wyvest)
+- Added overrides in modpacks browser
+- The mod page sidebar now lists game versions newest first, so current versions are no longer hidden behind the "+N" pill by [Wyvest](https://github.com/Wyvest)
+- Added a setting to use the shared resource packs and shaders in a custom instance by [Wyvest](https://github.com/Wyvest)
+- The default memory now follows the computer's RAM again, so 8 GB machines that kept the old 4 GB default get 3 GB by [Wyvest](https://github.com/Wyvest)
+- Fixed cluster launching with stale gpu choice by [Wyvest](https://github.com/Wyvest)
+- The launcher UI uses Vulkan on Windows on ARM to fix a laggy menu by [Wyvest](https://github.com/Wyvest)
+
+## 2.14.0 (2026-11-30)
+
+### Features
+
+- Added emoji search and full emoji browsing to the chat picker by [FlawlessGG](https://github.com/FlawlessGG)
+- The wardrobe now supports nameplates, effects, tails and the new cosmetic bundles, and previews them on your player. Cosmetics that support it can be recolored by [LynithDev](https://github.com/LynithDev)
+- Added a native Windows ARM64 build by [Wyvest](https://github.com/Wyvest)
+
+### Fixes
+
+- The "Account added" notification now follows the launcher language by [Abasing](https://github.com/Abasing)
+- The AUR package now ships the desktop entry under the same name as the deb and rpm packages, so the running window matches it and the taskbar shows an icon by [Abasing](https://github.com/Abasing)
+- Stability: the bisect tests no longer race each other for the ops mutex when run in parallel by [Abasing](https://github.com/Abasing)
+- Access tokens in quoted command lines are censored again by [r00tkrnl](https://github.com/r00tkrnl)
+- Clearing a search bar now keeps the cursor in it by [LynithDev](https://github.com/LynithDev)
+- Clearing an instance's Java, game or hook command field now overrides the global value instead of inheriting it by [Wyvest](https://github.com/Wyvest)
+- Translations can now reorder month and year headings by [Abasing](https://github.com/Abasing)
+- The .deb package now pulls in the libdecor cairo plugin so Minecraft 26.3+ windows get a title bar on GNOME Wayland by [Wyvest](https://github.com/Wyvest)
+- Built-in versions can be edited like instances: name, description, tags and background image by [simply-sunny](https://github.com/simply-sunny)
+- Java 25 builds older than 25.0.5 are replaced with a newer one, since they have G1 bugs that corrupt the heap and crash the game by [Wyvest](https://github.com/Wyvest)
+- The launch log no longer contains access tokens or secret environment values by [r00tkrnl](https://github.com/r00tkrnl)
+- The System theme follows your desktop's dark mode on Linux by [tunaseckin](https://github.com/tunaseckin)
+- Dropping in mods that the bundles already ship no longer crashes the launcher after pressing install by [LynithDev](https://github.com/LynithDev)
+- The pages the browser shows during a Microsoft sign-in now follow the launcher language by [LynithDev](https://github.com/LynithDev)
+- Fixed multiple lines in social input by [rozwader](https://github.com/rozwader)
+- The crash dialog can now install OneConfig when a mod asks for it as `oneconfigv1` by [Abasing](https://github.com/Abasing)
+- Saved sign in tokens can no longer be read by other users of the computer by [r00tkrnl](https://github.com/r00tkrnl)
+- Resource packs and shaders copied into an instance folder now show up on the Textures and Shaders pages right away instead of after the next launch by [Wyvest](https://github.com/Wyvest)
+- Links only open when they are valid and use an allowed scheme by [r00tkrnl](https://github.com/r00tkrnl)
+- Scrolling over a popup on the Versions page no longer sends the page back to Home by [simply-sunny](https://github.com/simply-sunny)
+- Showing hidden packages now stays on after searching or leaving the page by [LynithDev](https://github.com/LynithDev)
+- Search bars have an X to clear them by [simply-sunny](https://github.com/simply-sunny)
+- Ctrl/Cmd+, opens Settings, and Ctrl/Cmd+F or Ctrl/Cmd+L jumps to the search on screen by [simply-sunny](https://github.com/simply-sunny)
+- Toggles no longer flash off when list rows scroll into view by [Wyvest](https://github.com/Wyvest)
+- Discord Rich Presence now follows the launcher language by [LynithDev](https://github.com/LynithDev)
+- Playtime and countdown durations now take their unit letters from the locale by [LynithDev](https://github.com/LynithDev)
+- "Don't show again?" in the updates popup is now remembered when you press Cancel or close the popup, not only Proceed by [Wyvest](https://github.com/Wyvest)
+- Launch requests that name a path instead of an instance are ignored by [r00tkrnl](https://github.com/r00tkrnl)
+- Verify and repair now clears Fabric's cached mod jars, so a corrupt one no longer keeps crashing the game by [Wyvest](https://github.com/Wyvest)
+- Automatic Java on Windows on ARM now uses native Java for Minecraft 1.21.2 and newer, and installs it when only an emulated x64 one is found by [Wyvest](https://github.com/Wyvest)
+- Windows on ARM installs of the x64 launcher now update to the ARM64 build by [Wyvest](https://github.com/Wyvest)
+- ZGC is no longer picked automatically on machines with fewer than 12 cores, matching Poly+ by [Abasing](https://github.com/Abasing)
+
+## 2.13.1 (2026-11-28)
+
+### Fixes
+
+- G1 now targets 50ms pauses and runs System.gc() concurrently instead of as a full GC by [Wyvest](https://github.com/Wyvest)
+- Microsoft JDK installs no longer fail with a hash mismatch when Microsoft respins a build by [Wyvest](https://github.com/Wyvest)
+
 ## 2.13.0 (2026-11-26)
 
 ### Features

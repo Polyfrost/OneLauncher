@@ -10,7 +10,7 @@ mod event;
 pub mod progress;
 pub mod prompt;
 
-pub use bus::{EventBus, EventReceiver, NotificationBuilder};
+pub use bus::{EventBus, EventReceiver, NotificationBuilder, watch_launches};
 pub use error::{EventError, EventResult};
 pub use event::{
     ChatEvent, CrashFix, CrashMod, CrashModAction, CrashModIssue, CrashModIssueKind, CrashRemedy,

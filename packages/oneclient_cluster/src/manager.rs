@@ -172,7 +172,7 @@ impl ClusterManager {
             folder_stem.clone()
         };
 
-        let folder_name = resolve_unique_folder_name(&folder_stem).await?;
+        let folder_name = resolve_unique_folder_name(&self.db, &folder_stem).await?;
         let cluster_path = oneclient_common::paths::clusters_dir()?.join(&folder_name);
 
         match create_inner(
@@ -215,28 +215,22 @@ impl ClusterManager {
             ensure_profile_exists(&self.db, profile_name).await?;
         }
 
-        if existing.user_created {
-            if let Some(raw) = update.name.as_deref()
-                && raw.trim() != existing.name
-            {
-                let limit = existing
-                    .linked_modpack_hash
-                    .is_none()
-                    .then_some(crate::naming::MAX_NAME_CHARS);
-                crate::naming::validate_name(raw, limit).map_err(ClusterError::InvalidName)?;
-            }
-            for tag in update.tags.iter().flatten() {
-                if !existing.tags.contains(tag) {
-                    crate::naming::validate_tag(tag).map_err(ClusterError::InvalidName)?;
-                }
+        if let Some(raw) = update.name.as_deref()
+            && raw.trim() != existing.name
+        {
+            let limit = existing
+                .linked_modpack_hash
+                .is_none()
+                .then_some(crate::naming::MAX_NAME_CHARS);
+            crate::naming::validate_name(raw, limit).map_err(ClusterError::InvalidName)?;
+        }
+        for tag in update.tags.iter().flatten() {
+            if !existing.tags.contains(tag) {
+                crate::naming::validate_tag(tag).map_err(ClusterError::InvalidName)?;
             }
         }
 
-        let name = match update.name.as_deref() {
-            Some(raw) if existing.user_created => Some(raw.trim().to_string()),
-            Some(raw) => Some(Self::sanitize_name(raw)),
-            None => None,
-        };
+        let name = update.name.as_deref().map(|raw| raw.trim().to_string());
         if name.as_deref().is_some_and(str::is_empty) {
             return Err(ClusterError::EmptyName);
         }
@@ -569,6 +563,25 @@ impl ClusterManager {
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
+    pub async fn set_shared_packs(
+        &self,
+        cluster_id: ClusterId,
+        enabled: bool,
+    ) -> ClusterResult<()> {
+        let marker = self
+            .get(cluster_id)
+            .await?
+            .dir()?
+            .join(oneclient_common::paths::SHARED_PACKS_MARKER);
+        if enabled {
+            polyio::write(&marker, b"").await?;
+        } else if marker.exists() {
+            polyio::remove_file(&marker).await?;
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(level = "debug", skip(self))]
     pub async fn list_shared_groups(&self) -> ClusterResult<Vec<String>> {
         let Ok(mut entries) = polyio::read_dir(oneclient_common::paths::shared_groups_dir()?).await
         else {
@@ -883,25 +896,26 @@ fn cap_folder_stem(name: &str) -> String {
         .collect()
 }
 
-async fn resolve_unique_folder_name(name: &str) -> ClusterResult<String> {
+async fn resolve_unique_folder_name(db: &DbPool, name: &str) -> ClusterResult<String> {
     let cluster_dir = oneclient_common::paths::clusters_dir()?;
-    let mut folder_name = name.to_string();
-    let mut path = cluster_dir.join(&folder_name);
+    let rows: std::collections::HashSet<String> = cluster_dao::list_all(db)
+        .await?
+        .into_iter()
+        .map(|row| row.folder_name.to_lowercase())
+        .collect();
+    Ok(unique_folder_name(name, |candidate| {
+        cluster_dir.join(candidate).exists() || rows.contains(&candidate.to_lowercase())
+    }))
+}
 
-    if path.exists() {
-        let mut which = 1;
-        loop {
-            let candidate = format!("{folder_name} ({which})");
-            path = cluster_dir.join(&candidate);
-            if !path.exists() {
-                folder_name = candidate;
-                break;
-            }
-            which += 1;
-        }
+fn unique_folder_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut candidate = name.to_string();
+    let mut which = 0;
+    while taken(&candidate) {
+        which += 1;
+        candidate = format!("{name} ({which})");
     }
-
-    Ok(folder_name)
+    candidate
 }
 
 #[tracing::instrument(level = "debug")]
@@ -1027,8 +1041,16 @@ pub struct SyncReport {
 mod tests {
     use super::{
         COVER_MAX_EDGE, ClusterManager, cap_folder_stem, copy_from_shared, is_cover_file,
-        shrink_cover,
+        shrink_cover, unique_folder_name,
     };
+
+    #[test]
+    fn a_folder_left_by_a_row_differing_only_in_case_is_taken() {
+        let rows = ["pack".to_string(), "pack (1)".to_string()];
+        let taken = |candidate: &str| rows.contains(&candidate.to_lowercase());
+        assert_eq!(unique_folder_name("Pack", taken), "Pack (2)");
+        assert_eq!(unique_folder_name("Other", taken), "Other");
+    }
 
     #[tokio::test]
     async fn syncing_overwrites_settings_but_never_an_existing_world() {
@@ -1113,7 +1135,9 @@ mod tests {
             polyio::create_dir_all(path.parent().unwrap())
                 .await
                 .unwrap();
-            polyio::write(&path, body.as_bytes().to_vec()).await.unwrap();
+            polyio::write(&path, body.as_bytes().to_vec())
+                .await
+                .unwrap();
             set_read_only(&path, true);
         }
 

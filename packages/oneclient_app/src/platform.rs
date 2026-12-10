@@ -1,14 +1,17 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use freya::prelude::{Platform, WindowConfig, WinitPlatformExt, spawn_global};
+use freya::prelude::{
+    Code, GpuPreference, Key, Modifiers, Platform, RendererContext, RendererPreference,
+    WindowConfig, WinitPlatformExt, spawn_global,
+};
 use freya::radio::RadioStation;
 use freya::winit::window::WindowId;
+use freya_core::integration::{KeyboardEventName, PlatformEvent};
+use freya_winit::plugins::PluginHandle;
 use oneclient_core::settings::LaunchBehaviour;
 
 use crate::state::{AppChannel, AppState};
-
-const ALLOWED_URL_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
 
 thread_local! {
     /// `None` while the main window is closed to the background
@@ -16,6 +19,19 @@ thread_local! {
     static REOPENING: Cell<bool> = const { Cell::new(false) };
     static MAIN_WINDOW_CONFIG: RefCell<Option<Box<dyn Fn() -> WindowConfig>>> =
         const { RefCell::new(None) };
+}
+
+#[must_use]
+pub fn renderer() -> RendererPreference {
+    if cfg!(all(target_os = "windows", target_arch = "aarch64"))
+        && std::env::var_os("FREYA_RENDERER").is_none()
+    {
+        RendererPreference::Vulkan {
+            gpu_preference: GpuPreference::Auto,
+        }
+    } else {
+        RendererPreference::Auto
+    }
 }
 
 /// Builds the main window again after it was closed to the background
@@ -31,6 +47,29 @@ pub fn register_main_window(id: WindowId) {
 #[must_use]
 pub fn main_window() -> Option<WindowId> {
     MAIN_WINDOW.get()
+}
+
+#[must_use]
+pub fn type_line_break() -> bool {
+    if MAIN_WINDOW_CONFIG.with_borrow(Option::is_none) {
+        return false;
+    }
+
+    let window = Platform::window_id();
+    drop(
+        Platform::get().post_callback(move |ctx: &mut RendererContext| {
+            PluginHandle::new(ctx.proxy).send_platform_event(
+                PlatformEvent::Keyboard {
+                    name: KeyboardEventName::KeyDown,
+                    key: Key::Character("\n".into()),
+                    code: Code::Unidentified,
+                    modifiers: Modifiers::empty(),
+                },
+                window,
+            );
+        }),
+    );
+    true
 }
 
 pub fn focus_window() {
@@ -85,6 +124,12 @@ pub fn close() {
 pub fn quit() {
     let platform = Platform::get();
     spawn_global(async move {
+        oneclient_cli::ipc::release().await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            oneclient_cli::ipc::settle(),
+        )
+        .await;
         if let Ok(state) = crate::launcher::state() {
             oneclient_core::shutdown(&state).await;
         }
@@ -127,25 +172,32 @@ pub fn follow_game(
 }
 
 pub fn open_url(url: &str) {
-    if !has_allowed_scheme(url) {
-        tracing::warn!("refused to open url with a disallowed scheme: {url}");
-        return;
-    }
-
-    open_target(url);
+    let url = url.to_owned();
+    std::thread::spawn(move || {
+        if let Err(err) = oneclient_protocol::open::url(&url) {
+            tracing::warn!("{err:#}");
+        }
+    });
 }
 
 /// For paths the launcher itself produced, which carry no url scheme.
 pub fn open_path(path: &str) {
-    open_target(path);
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        if let Err(err) = oneclient_protocol::open::path(&path) {
+            tracing::warn!("{err:#}");
+        }
+    });
 }
 
 pub fn reveal_file(path: std::path::PathBuf) {
     std::thread::spawn(move || {
         if let Err(err) = select_in_file_manager(&path) {
             tracing::debug!(%err, "failed to select {}, opening its folder", path.display());
-            if let Some(dir) = path.parent() {
-                open_target(&dir.to_string_lossy());
+            if let Some(dir) = path.parent()
+                && let Err(err) = oneclient_protocol::open::path(dir)
+            {
+                tracing::warn!("{err:#}");
             }
         }
     });
@@ -189,105 +241,53 @@ fn select_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
         .map_err(std::io::Error::other)
 }
 
-fn has_allowed_scheme(url: &str) -> bool {
-    let Some((scheme, _)) = url.split_once(':') else {
-        return false;
-    };
-
-    ALLOWED_URL_SCHEMES
-        .iter()
-        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
-}
-
+/// winit can't see the desktop color scheme on Linux, so ask the settings portal.
+/// Calls `on_change` with `true` for dark and `false` for light, once at startup and then on
+/// every change. It blocks while the portal is around, so keep it off the UI thread
 #[cfg(target_os = "linux")]
-fn portal_open(target: &str) -> zbus::Result<()> {
-    use std::collections::HashMap;
-    use zbus::zvariant::{Fd, Value};
+pub fn watch_portal_color_scheme(mut on_change: impl FnMut(bool)) -> zbus::Result<()> {
+    use zbus::zvariant::OwnedValue;
 
-    const DESTINATION: &str = "org.freedesktop.portal.Desktop";
-    const PATH: &str = "/org/freedesktop/portal/desktop";
-    const INTERFACE: &str = "org.freedesktop.portal.OpenURI";
+    const NAMESPACE: &str = "org.freedesktop.appearance";
+    const KEY: &str = "color-scheme";
 
     let connection = zbus::blocking::Connection::session()?;
-    let options = HashMap::<&str, Value>::new();
-    if has_allowed_scheme(target) {
-        connection.call_method(
-            Some(DESTINATION),
-            PATH,
-            Some(INTERFACE),
-            "OpenURI",
-            &("", target, options),
-        )?;
-    } else {
-        let file = std::fs::File::open(target)?;
-        connection.call_method(
-            Some(DESTINATION),
-            PATH,
-            Some(INTERFACE),
-            "OpenFile",
-            &("", Fd::from(&file), options),
-        )?;
+    let proxy = zbus::blocking::Proxy::new(
+        &connection,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+    )?;
+    // subscribe before the first read so a change in between is not lost
+    let changes = proxy.receive_signal_with_args("SettingChanged", &[(0, NAMESPACE), (1, KEY)])?;
+    let initial: OwnedValue = proxy
+        .call("ReadOne", &(NAMESPACE, KEY))
+        .or_else(|_| proxy.call("Read", &(NAMESPACE, KEY)))?;
+    if let Some(dark) = scheme_is_dark(&initial) {
+        on_change(dark);
+    }
+    for message in changes {
+        let Ok((_, _, value)) = message.body().deserialize::<(String, String, OwnedValue)>() else {
+            continue;
+        };
+        if let Some(dark) = scheme_is_dark(&value) {
+            on_change(dark);
+        }
     }
     Ok(())
 }
 
+/// 0 is no preference, 1 is dark and 2 is light. `Read` wraps the u32 in an extra variant
 #[cfg(target_os = "linux")]
-fn file_manager_show(target: &str) -> zbus::Result<()> {
-    let uri = url::Url::from_directory_path(target)
-        .map_err(|()| zbus::Error::Failure(format!("not an absolute path: {target}")))?;
+fn scheme_is_dark(value: &zbus::zvariant::Value<'_>) -> Option<bool> {
+    use zbus::zvariant::Value;
 
-    zbus::blocking::Connection::session()?.call_method(
-        Some("org.freedesktop.FileManager1"),
-        "/org/freedesktop/FileManager1",
-        Some("org.freedesktop.FileManager1"),
-        "ShowFolders",
-        &(vec![uri.as_str()], ""),
-    )?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn open_target(target: &str) {
-    use std::process::Stdio;
-
-    let target = target.to_owned();
-    std::thread::spawn(move || {
-        if std::path::Path::new(&target).is_dir() {
-            let Err(err) = file_manager_show(&target) else {
-                return;
-            };
-            tracing::debug!(%err, "file manager failed to show {target}, falling back");
-        }
-
-        let Err(err) = portal_open(&target) else {
-            return;
-        };
-        tracing::debug!(%err, "portal failed to open {target}, falling back");
-
-        let opened = open::commands(&target).into_iter().any(|mut command| {
-            oneclient_common::process::strip_appimage_env(&mut command);
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        });
-
-        if !opened {
-            tracing::warn!("failed to open {target}");
-        }
-    });
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open_target(target: &str) {
-    let target = target.to_owned();
-    std::thread::spawn(move || {
-        if let Err(err) = open::that_detached(&target) {
-            tracing::warn!("failed to open {target}: {err}");
-        }
-    });
+    match value {
+        Value::U32(1) => Some(true),
+        Value::U32(2) => Some(false),
+        Value::Value(inner) => scheme_is_dark(inner),
+        _ => None,
+    }
 }
 
 pub fn copy_image_to_clipboard(path: std::path::PathBuf) {
@@ -325,7 +325,7 @@ pub mod tray {
 
     use crate::constants;
     use crate::i18n::t;
-    use crate::ipc::{self, IpcCommand};
+    use oneclient_cli::ipc::{self, IpcCommand};
 
     const OPEN_ID: &str = "oneclient.open";
     const PLAY_ID: &str = "oneclient.play";
@@ -707,7 +707,7 @@ pub mod macos {
 
         // BOOL is one byte on both Intel and Apple silicon
         unsafe extern "C" fn should_handle_reopen(_: Id, _: Id, _: Id, _: i8) -> i8 {
-            crate::ipc::send(crate::ipc::IpcCommand::Focus);
+            oneclient_cli::ipc::send(oneclient_cli::ipc::IpcCommand::Focus);
             1
         }
 

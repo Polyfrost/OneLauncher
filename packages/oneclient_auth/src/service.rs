@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use oneclient_events::EventBus;
 use oneclient_net::RequestClient;
+use reqwest::StatusCode;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::data::{LoginPageCopy, MicrosoftLoginSession, MinecraftAccount};
-use crate::error::{AuthError, AuthResult, MinecraftAuthError};
+use crate::error::{AuthError, AuthResult, MinecraftAuthError, MinecraftAuthStep};
 use crate::msa::{self, PendingBrowserLogin};
 use crate::store::{self, CredentialsStore};
 
@@ -33,8 +35,43 @@ pub struct AuthService {
     /// Serialises token renewal per account Microsoft rotates the refresh token
     /// on every use so concurrent renewals would sign the account out
     refresh_guards: StdMutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    renewal_failures: StdMutex<HashMap<Uuid, RenewalFailure>>,
     net: RequestClient,
     events: EventBus,
+}
+
+struct RenewalFailure {
+    step: MinecraftAuthStep,
+    status_code: StatusCode,
+    delay: Duration,
+    retry_at: Instant,
+}
+
+impl RenewalFailure {
+    const FIRST_DELAY: Duration = Duration::from_secs(30);
+    const MAX_DELAY: Duration = Duration::from_secs(10 * 60);
+
+    fn after(previous: Option<&Self>, step: MinecraftAuthStep, status_code: StatusCode) -> Self {
+        let now = Instant::now();
+        let delay = previous
+            .filter(|previous| now.saturating_duration_since(previous.retry_at) < Self::MAX_DELAY)
+            .map_or(Self::FIRST_DELAY, |previous| {
+                (previous.delay * 2).min(Self::MAX_DELAY)
+            });
+        Self {
+            step,
+            status_code,
+            delay,
+            retry_at: now + delay,
+        }
+    }
+
+    fn error(&self) -> MinecraftAuthError {
+        MinecraftAuthError::ServiceError {
+            step: self.step,
+            status_code: self.status_code,
+        }
+    }
 }
 
 impl AuthService {
@@ -54,6 +91,7 @@ impl AuthService {
             store: Mutex::new(store),
             pending_logins: Mutex::new(HashMap::new()),
             refresh_guards: StdMutex::new(HashMap::new()),
+            renewal_failures: StdMutex::new(HashMap::new()),
             net,
             events,
         }
@@ -257,6 +295,37 @@ impl AuthService {
         )
     }
 
+    fn recent_renewal_failure(&self, id: Uuid) -> Option<MinecraftAuthError> {
+        self.renewal_failures
+            .lock()
+            .expect("renewal failure registry poisoned")
+            .get(&id)
+            .filter(|failure| Instant::now() < failure.retry_at)
+            .map(RenewalFailure::error)
+    }
+
+    fn note_renewal(&self, id: Uuid, result: &Result<MinecraftAccount, MinecraftAuthError>) {
+        let mut failures = self
+            .renewal_failures
+            .lock()
+            .expect("renewal failure registry poisoned");
+        match result {
+            Err(MinecraftAuthError::ServiceError { step, status_code }) => {
+                let failure = RenewalFailure::after(failures.get(&id), *step, *status_code);
+                tracing::warn!(
+                    ?step,
+                    %status_code,
+                    "token renewal failed; not retrying for {:?}",
+                    failure.delay
+                );
+                failures.insert(id, failure);
+            }
+            _ => {
+                failures.remove(&id);
+            }
+        }
+    }
+
     async fn account_snapshot(&self, id: Uuid) -> AuthResult<MinecraftAccount> {
         self.store()
             .await
@@ -297,8 +366,14 @@ impl AuthService {
             return Ok(existing);
         }
 
+        if !force && let Some(err) = self.recent_renewal_failure(id) {
+            return Err(err.into());
+        }
+
         tracing::info!(username = %existing.username, "renewing Microsoft access token");
-        match msa::refresh_microsoft_account(self.net.http(), &existing).await {
+        let result = msa::refresh_microsoft_account(self.net.http(), &existing).await;
+        self.note_renewal(id, &result);
+        match result {
             Ok(refreshed) => {
                 self.store()
                     .await
@@ -571,6 +646,83 @@ mod tests {
             service.get_account(id).await.is_some(),
             "the entry must stay listed"
         );
+    }
+
+    fn expired_service() -> (AuthService, Uuid) {
+        let mut account = crate::offline::offline_account("MsaUser".to_string());
+        account.kind = crate::data::AccountKind::Microsoft;
+        account.refresh_token = "refresh-token".to_string();
+        account.access_token = "access-token".to_string();
+        account.expires = chrono::DateTime::UNIX_EPOCH;
+        let id = account.id;
+
+        let mut store = CredentialsStore::default();
+        store.users.insert(id, account);
+        store.default_user = Some(id);
+
+        let (events, _rx) = EventBus::channel();
+        let net = RequestClient::new(NetConfig::default()).expect("net client");
+        (AuthService::with_store(store, net, events), id)
+    }
+
+    fn rate_limited() -> Result<MinecraftAccount, MinecraftAuthError> {
+        Err(MinecraftAuthError::ServiceError {
+            step: MinecraftAuthStep::MinecraftToken,
+            status_code: StatusCode::TOO_MANY_REQUESTS,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_failed_renewal_is_not_retried_by_every_caller() {
+        let (service, id) = expired_service();
+        service.note_renewal(id, &rate_limited());
+
+        for _ in 0..3 {
+            let err = service.default_account_for_launch().await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AuthError::Minecraft(MinecraftAuthError::ServiceError {
+                        step: MinecraftAuthStep::MinecraftToken,
+                        status_code: StatusCode::TOO_MANY_REQUESTS,
+                    })
+                ),
+                "{err}"
+            );
+        }
+        assert!(!service.get_account(id).await.unwrap().needs_sign_in());
+    }
+
+    #[test]
+    fn renewal_backoff_grows_and_a_success_clears_it() {
+        let (service, id) = expired_service();
+
+        service.note_renewal(id, &rate_limited());
+        let first = service.renewal_failures.lock().unwrap()[&id].delay;
+        service.note_renewal(id, &rate_limited());
+        let second = service.renewal_failures.lock().unwrap()[&id].delay;
+        assert_eq!(first, RenewalFailure::FIRST_DELAY);
+        assert_eq!(second, first * 2);
+
+        let account = service.store.try_lock().unwrap().users[&id].clone();
+        service.note_renewal(id, &Ok(account));
+        assert!(service.recent_renewal_failure(id).is_none());
+    }
+
+    #[test]
+    fn a_failure_long_after_the_last_starts_the_backoff_over() {
+        let stale = RenewalFailure {
+            step: MinecraftAuthStep::MinecraftToken,
+            status_code: StatusCode::TOO_MANY_REQUESTS,
+            delay: RenewalFailure::MAX_DELAY,
+            retry_at: Instant::now() - RenewalFailure::MAX_DELAY * 2,
+        };
+        let next = RenewalFailure::after(
+            Some(&stale),
+            MinecraftAuthStep::MinecraftToken,
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+        assert_eq!(next.delay, RenewalFailure::FIRST_DELAY);
     }
 
     #[tokio::test]

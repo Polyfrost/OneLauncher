@@ -82,9 +82,12 @@ struct InstallContext<'a> {
     ctx: &'a ContentCtx,
 }
 
+/// `pack_hash` is the archive's hash, which names the pack on Modrinth when it
+/// was downloaded from there
 #[tracing::instrument(skip(manifest, progress, ctx), fields(pack = %manifest.name))]
 pub async fn install_modpack(
     archive_path: &Path,
+    pack_hash: Option<&str>,
     manifest: &ModpackManifest,
     cluster_id: i64,
     bundle_name: &str,
@@ -95,6 +98,7 @@ pub async fn install_modpack(
     let contents = &manifest.contents;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let root = paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated())?;
+    let meta = &modpack_download_meta(&cluster, pack_hash, ctx).await;
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let present = PresentContent::load(cluster_id, ctx).await?;
@@ -164,7 +168,7 @@ pub async fn install_modpack(
         bundle_name,
         true,
         progress,
-        Some(&store::DownloadMeta::for_cluster(&cluster)),
+        Some(meta),
         ctx,
         None,
     )
@@ -229,7 +233,6 @@ pub async fn install_modpack(
     }
 
     let game_dir = root.as_path();
-    let meta = &store::DownloadMeta::for_cluster(&cluster);
     let loose = futures_util::stream::iter(to_write.into_iter().map(|file| async move {
         let result = install_loose_file(&file, game_dir, Some(meta), progress, ctx).await;
         (file, result)
@@ -600,6 +603,27 @@ async fn import_override_content(
     }
 
     Ok(hashes)
+}
+
+async fn modpack_download_meta(
+    cluster: &ClusterRow,
+    pack_hash: Option<&str>,
+    ctx: &ContentCtx,
+) -> store::DownloadMeta {
+    let release = match pack_hash {
+        Some(hash) => artifact_dao::get_release_by_hash(&ctx.db, hash)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    store::DownloadMeta {
+        reason: Some(store::DownloadReason::Modpack),
+        dependent_on: release
+            .filter(|release| release.provider == ProviderId::Modrinth as i64)
+            .map(|release| release.version_id),
+        ..store::DownloadMeta::for_cluster(cluster)
+    }
 }
 
 pub(super) async fn install_loose_file(

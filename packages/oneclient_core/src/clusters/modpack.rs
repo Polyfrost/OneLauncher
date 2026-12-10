@@ -383,6 +383,7 @@ pub async fn install_modpack_instance(
     }
     let report = modpacks::install_modpack(
         &prepared.archive_path,
+        Some(&prepared.artifact_hash),
         &prepared.manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,
@@ -456,6 +457,7 @@ pub async fn update_modpack_cluster(
 
     let report = modpacks::install_modpack(
         &archive_path,
+        Some(&artifact.hash),
         &manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,
@@ -507,6 +509,7 @@ pub async fn repair_modpack_cluster(
 
     let report = modpacks::install_modpack(
         &archive_path,
+        cluster.linked_modpack_hash.as_deref(),
         &manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,

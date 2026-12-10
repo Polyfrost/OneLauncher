@@ -721,6 +721,7 @@ pub(super) async fn install_shared_instance(
     if share.modpack.is_some() {
         report = modpacks::install_modpack(
             &prepared.archive_path,
+            Some(&prepared.artifact_hash),
             &prepared.manifest,
             cluster_id,
             modpacks::MODPACK_BUNDLE_NAME,

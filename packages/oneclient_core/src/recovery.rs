@@ -311,10 +311,7 @@ async fn relink_cluster_files(
     for content_type in FILE_CONTENT_TYPES {
         let dir = cluster_root.join(content_type.folder_name());
 
-        if polyio::symlink_metadata(&dir)
-            .await
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-        {
+        if polyio::is_any_link(&dir).await {
             continue;
         }
 

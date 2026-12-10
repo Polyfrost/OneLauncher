@@ -466,7 +466,7 @@ async fn adopt_into_global(own_root: &Path, global_root: &Path) {
 
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name();
-            if entry.file_type().await.is_ok_and(|t| t.is_symlink())
+            if polyio::is_any_link(entry.path()).await
                 && polyio::symlink_metadata(shared.join(&name)).await.is_ok()
             {
                 if polyio::remove_file(entry.path()).await.is_err() {
@@ -575,7 +575,8 @@ async fn link_dir(link: &Path, target: &Path, take_empty_dir: bool) -> LauncherR
                 (polyio::canonicalize(link), polyio::canonicalize(target)),
                 (Ok(from), Ok(to)) if from == to
             );
-            if aimed_right {
+            // A link written by another system can resolve yet not open here
+            if aimed_right && polyio::read_dir(link).await.is_ok() {
                 return Ok(DirLink::Kept);
             }
 
@@ -2929,10 +2930,7 @@ async fn prune_mods_links_in(root: &Path, known: &HashSet<PathBuf>) {
     };
 
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let Ok(file_type) = entry.file_type().await else {
-            continue;
-        };
-        if !file_type.is_symlink() {
+        if !polyio::is_any_link(entry.path()).await {
             continue;
         }
 
@@ -3045,7 +3043,7 @@ async fn stash_content_files(
             continue;
         };
 
-        if file_type.is_symlink() {
+        if polyio::is_any_link(&path).await {
             if points_into_clusters_dir(&path).await {
                 continue;
             }
@@ -3103,7 +3101,7 @@ async fn restore_stashed(
         };
         // A link into the artifact cache managed content is materialized from
         // the database not from here
-        if file_type.is_symlink() {
+        if polyio::is_any_link(&path).await {
             continue;
         }
 
@@ -3376,6 +3374,81 @@ mod tests {
             body.extend_from_slice(&unit.to_le_bytes());
         }
         std::fs::write(path, body).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_link_that_cannot_be_listed_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = polyio::testing::ScratchDir::new("link_dir_unlistable");
+        let target = root.join("clusters").join("c").join("mods");
+        let link = root.join("shared").join("mods").join("c");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let outcome = link_dir(&link, &target, false).await;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(outcome.unwrap(), DirLink::Linked);
+        assert_eq!(
+            link_dir(&link, &target, false).await.unwrap(),
+            DirLink::Kept
+        );
+    }
+
+    #[tokio::test]
+    async fn ntfs3g_link_files_are_dropped_not_stashed_or_restored() {
+        let root = polyio::testing::ScratchDir::new("interix_stash");
+        let dir = root.join("game").join("mods");
+        let stash = root.join("cluster").join("mods");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&stash).unwrap();
+        interix_link(&dir.join("elsewhere"), "/home/me/elsewhere");
+        interix_link(&stash.join("old-link"), "../../somewhere");
+
+        stash_content_files(&dir, &stash, ContentType::Mod, &HashSet::new()).await;
+        assert!(!dir.join("elsewhere").exists());
+        assert!(!stash.join("elsewhere").exists());
+
+        restore_stashed(&stash, &dir, ContentType::Mod, &HashSet::new()).await;
+        assert!(!dir.join("old-link").exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_linux_link_in_a_shared_folder_is_replaced_by_one_windows_lists() {
+        let root = polyio::testing::ScratchDir::new("link_dir_windows");
+        let target = root.join("clusters").join("c").join("mods");
+        let links = root.join("shared").join("mods");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::write(target.join("user.jar"), b"user").unwrap();
+
+        let ntfs3g = links.join("ntfs-3g");
+        interix_link(&ntfs3g, "../../clusters/c/mods");
+        let file_symlink = links.join("file-symlink");
+        let has_file_symlink =
+            std::os::windows::fs::symlink_file(r"..\..\clusters\c\mods", &file_symlink).is_ok();
+
+        assert_eq!(
+            link_dir(&ntfs3g, &target, false).await.unwrap(),
+            DirLink::Linked
+        );
+        assert!(ntfs3g.join("user.jar").is_file());
+        if has_file_symlink {
+            assert_eq!(
+                link_dir(&file_symlink, &target, false).await.unwrap(),
+                DirLink::Linked
+            );
+            assert!(file_symlink.join("user.jar").is_file());
+        }
+        assert_eq!(
+            link_dir(&ntfs3g, &target, false).await.unwrap(),
+            DirLink::Kept
+        );
+        assert_eq!(std::fs::read(target.join("user.jar")).unwrap(), b"user");
     }
 
     #[cfg(unix)]

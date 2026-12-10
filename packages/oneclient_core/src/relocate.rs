@@ -486,7 +486,8 @@ async fn repoint_links(root: &Path, old: &Path, raw_old: &Path) -> Result<(), po
                 continue;
             }
 
-            if !kind.is_symlink() {
+            let interix = !kind.is_symlink();
+            if interix && !polyio::is_interix_link(&path).await {
                 continue;
             }
 
@@ -502,7 +503,7 @@ async fn repoint_links(root: &Path, old: &Path, raw_old: &Path) -> Result<(), po
                 .strip_prefix(old)
                 .or_else(|_| target.strip_prefix(raw_old))
             {
-                Ok(_) if relative => continue,
+                Ok(_) if relative && !interix => continue,
                 Ok(rest) => root.join(rest),
                 Err(_) if relative => target,
                 Err(_) => continue,
@@ -1578,6 +1579,11 @@ mod tests {
         std::os::unix::fs::symlink(old.join("metadata").join("a.jar"), mods.join("a.jar")).unwrap();
         std::os::unix::fs::symlink("../../../metadata/b.jar", mods.join("b.jar")).unwrap();
         std::os::unix::fs::symlink("../../../../outside.jar", mods.join("o.jar")).unwrap();
+        let mut ntfs3g = b"IntxLNK\x01".to_vec();
+        for unit in "../../../metadata/a.jar".encode_utf16() {
+            ntfs3g.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(mods.join("i.jar"), ntfs3g).unwrap();
         std::fs::remove_dir_all(&old).unwrap();
         let inode = |name: &str| {
             use std::os::unix::fs::MetadataExt;
@@ -1596,6 +1602,7 @@ mod tests {
             ("a.jar", b"a".as_slice()),
             ("b.jar", b"b"),
             ("o.jar", b"outside"),
+            ("i.jar", b"a"),
         ] {
             let link = mods.join(name);
             assert!(std::fs::read_link(&link).unwrap().is_relative(), "{name}");

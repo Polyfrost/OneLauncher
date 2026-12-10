@@ -2041,6 +2041,24 @@ async fn desired_linked(
     if let Some(mods_dir) = parked_in
         && wanted.contains(&ContentType::Mod)
     {
+        let sharing = if cluster.shares_content(ContentType::Mod) {
+            oneclient_content::packages::store::sharing_cluster_ids(
+                &services.db,
+                cluster.shared_group().as_deref(),
+            )
+            .await?
+        } else {
+            vec![cluster.id]
+        };
+        let removed_by_hand: HashSet<String> =
+            artifact_dao::removed_by_hand_in(&services.db, &sharing)
+                .await?
+                .into_iter()
+                .collect();
+        let disabled = disabled
+            .into_iter()
+            .filter(|link| !removed_by_hand.contains(&link.hash))
+            .collect();
         let parked = parked_mods(services, mods_dir, disabled, live_projects, &desired).await?;
         desired.extend(parked);
     }

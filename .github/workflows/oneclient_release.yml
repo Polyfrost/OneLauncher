@@ -642,19 +642,23 @@ jobs:
           set -euo pipefail
           out="packages/oneclient_app/icons/generated"
           mkdir -p "$out"
-          # The macOS 26 icon catalog needs an SDK that can compile for macOS 26;
-          # older SDKs flatten the catalog for their own target instead
+          # The macOS 26 icon catalog needs the macOS 26 SDK: older SDKs cannot
+          # compile a .icon catalog at all (actool emits just the partial plist,
+          # no Assets.car). macOS 26 only runs on Apple silicon, so Intel builds
+          # would never read the catalog anyway - the prebuilt icon.icns in the
+          # packager resources is their bundle icon, and the Assets.car packager
+          # resource resolves to nothing on these runners.
           sdk="$(xcrun --show-sdk-version | cut -d. -f1)"
-          target="26.0"
           if [ "$sdk" -lt 26 ]; then
-            target="${sdk}.0"
+            echo "SDK $sdk cannot compile the macOS 26 icon catalog; shipping the prebuilt icns"
+            exit 0
           fi
           xcrun actool packages/oneclient_app/icons/OneClient.icon \
             --compile "$out" \
             --app-icon OneClient \
             --output-partial-info-plist "$out/partial.plist" \
             --platform macosx \
-            --minimum-deployment-target "$target" \
+            --minimum-deployment-target 26.0 \
             --errors --warnings --notices
           rm -f "$out/OneClient.icns"
           test -f "$out/Assets.car" || { echo "::error::actool produced no Assets.car"; exit 1; }

@@ -829,6 +829,20 @@ pub async fn list_removed_by_hand(
     .await
 }
 
+pub async fn removed_by_hand_in(
+    pool: &SqlitePool,
+    cluster_ids: &[i64],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT hash FROM cluster_artifacts \
+         WHERE enabled = 0 AND removed_by_hand_at IS NOT NULL \
+         AND cluster_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(json_ids(cluster_ids))
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn forget_removed_by_hand(
     pool: &SqlitePool,
     cluster_id: i64,

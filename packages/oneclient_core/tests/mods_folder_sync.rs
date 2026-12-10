@@ -825,6 +825,77 @@ async fn a_hidden_library_missing_from_disk_comes_back_instead_of_being_switched
 }
 
 #[tokio::test]
+async fn a_mod_deleted_by_hand_is_not_parked_back_when_linked() {
+    deleted_mod_is_not_parked_back(false).await;
+}
+
+#[tokio::test]
+async fn a_mod_deleted_by_hand_is_not_parked_back_when_copied() {
+    deleted_mod_is_not_parked_back(true).await;
+}
+
+async fn deleted_mod_is_not_parked_back(copy_mod_files: bool) {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = library_cluster(
+        &state,
+        if copy_mod_files {
+            "Deleted Copies"
+        } else {
+            "Deleted Links"
+        },
+        &[("deleted", false, &[]), ("renamed", false, &[])],
+    )
+    .await;
+    let game_dir = cluster.game_dir().unwrap();
+    let mods = cluster.dir().unwrap().join("mods");
+    let launch = || async {
+        materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &game_dir,
+            true,
+            copy_mod_files,
+        )
+        .await
+        .unwrap();
+    };
+    launch().await;
+
+    std::fs::remove_file(mods.join("deleted.jar")).unwrap();
+    std::fs::rename(mods.join("renamed.jar"), mods.join("renamed.jar.disabled")).unwrap();
+
+    for _ in 0..2 {
+        launch().await;
+        assert!(!mods.join("deleted.jar").exists());
+        assert!(
+            !mods.join("deleted.jar.disabled").exists(),
+            "a mod deleted by hand is not parked back"
+        );
+        assert!(!mods.join("renamed.jar").exists());
+        assert!(mods.join("renamed.jar.disabled").exists());
+    }
+    assert!(
+        !linked(&state, cluster.id, "deleted.jar").await.enabled,
+        "a mod deleted by hand keeps its card"
+    );
+
+    let hash = linked(&state, cluster.id, "deleted.jar").await.hash;
+    PackageStore::set_artifact_enabled_to(cluster.id, &hash, true, &state.services.content())
+        .await
+        .unwrap();
+    launch().await;
+    assert!(
+        mods.join("deleted.jar").exists(),
+        "switching it back on in the launcher restores it"
+    );
+    dematerialize_content(&state.services, &cluster, &game_dir)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_hidden_library_renamed_to_disabled_by_hand_stays_off() {
     let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();

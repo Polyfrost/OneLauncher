@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use oneclient_events::{EventBus, GroupedProgressChild, TaskPhase};
 use polyio::{Checksum, ChecksumStream, normalize_hash};
-use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, RANGE};
+use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, HeaderMap, RANGE};
 use reqwest::{Method, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -58,8 +58,13 @@ fn worth_resuming(err: &reqwest::Error) -> bool {
         && crate::error::classify_network_failure(err) == crate::error::NetworkFailure::Generic
 }
 
-fn file_request(url: &str, range: Option<(u64, u64)>) -> Result<HttpRequest, RequestError> {
+fn file_request(
+    url: &str,
+    headers: &HeaderMap,
+    range: Option<(u64, u64)>,
+) -> Result<HttpRequest, RequestError> {
     let mut request = reqwest::Request::new(Method::GET, url.parse()?);
+    request.headers_mut().extend(headers.clone());
     if let Some((start, end)) = range {
         request
             .headers_mut()
@@ -104,11 +109,36 @@ pub async fn matches_on_disk(path: &Path, expected_sha1: &str) -> bool {
 
 /// `dest` is only created once the hash matches so a failed attempt leaves
 /// nothing behind for a later `exists()` check to trip over
-#[tracing::instrument(level = "debug", skip(client, events, notify), fields(%url))]
 pub async fn download_verified(
     client: &RequestClient,
     events: &EventBus,
     url: &str,
+    dest: &Path,
+    expected: Option<&Checksum>,
+    expected_size: u64,
+    notify: Option<ResponseNotifyOptions>,
+) -> Result<(), RequestError> {
+    download_verified_with_headers(
+        client,
+        events,
+        url,
+        &HeaderMap::new(),
+        dest,
+        expected,
+        expected_size,
+        notify,
+    )
+    .await
+}
+
+/// [`download_verified`] with extra headers sent on every request for the file
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(level = "debug", skip(client, events, headers, notify), fields(%url))]
+pub async fn download_verified_with_headers(
+    client: &RequestClient,
+    events: &EventBus,
+    url: &str,
+    headers: &HeaderMap,
     dest: &Path,
     expected: Option<&Checksum>,
     expected_size: u64,
@@ -131,6 +161,7 @@ pub async fn download_verified(
             client,
             events,
             url,
+            headers,
             dest,
             expected,
             expected_size,
@@ -163,6 +194,7 @@ async fn download_attempt(
     client: &RequestClient,
     events: &EventBus,
     url: &str,
+    headers: &HeaderMap,
     dest: &Path,
     expected: Option<&Checksum>,
     expected_size: u64,
@@ -175,7 +207,7 @@ async fn download_attempt(
     }
 
     let started = Instant::now();
-    let response = client.send(file_request(url, None)?).await?;
+    let response = client.send(file_request(url, headers, None)?).await?;
     let version = response.version();
     let remote = response.remote_addr();
 
@@ -201,7 +233,7 @@ async fn download_attempt(
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"bytes"))
     {
         return download_ranged(
-            client, events, url, dest, expected, length, response, notify,
+            client, events, url, headers, dest, expected, length, response, notify,
         )
         .await;
     }
@@ -295,6 +327,7 @@ async fn download_ranged(
     client: &RequestClient,
     events: &EventBus,
     url: &str,
+    headers: &HeaderMap,
     dest: &Path,
     expected: &Checksum,
     length: u64,
@@ -331,7 +364,8 @@ async fn download_ranged(
             .map(|(start, end)| {
                 let first = if start == 0 { probe.take() } else { None };
                 download_part(
-                    client, events, url, &tmp, start, end, length, &received, first, notify,
+                    client, events, url, headers, &tmp, start, end, length, &received, first,
+                    notify,
                 )
             });
         futures_util::future::try_join_all(parts).await?;
@@ -410,6 +444,7 @@ async fn download_part(
     client: &RequestClient,
     events: &EventBus,
     url: &str,
+    headers: &HeaderMap,
     tmp: &Path,
     start: u64,
     end: u64,
@@ -439,7 +474,7 @@ async fn download_part(
             Some(response) => response,
             None => {
                 let response = match client
-                    .send(file_request(url, Some((start + got, end)))?)
+                    .send(file_request(url, headers, Some((start + got, end)))?)
                     .await
                 {
                     Ok(response) => response,
@@ -1008,6 +1043,7 @@ mod tests {
             &client,
             &events,
             &url,
+            &HeaderMap::new(),
             &dest,
             Some(&expected),
             0,

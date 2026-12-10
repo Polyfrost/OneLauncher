@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use chrono::Utc;
 use oneclient_db::dao::bundle as bundle_dao;
 use oneclient_db::dao::package_metadata as meta_dao;
-use oneclient_db::models::{BundleRow, NewBundle};
+use oneclient_db::models::{BundleRow, ClusterRow, NewBundle};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::bundles::error::BundleError;
@@ -16,6 +16,7 @@ use crate::bundles::polymrpack::{self, PolyMrpackMeta};
 use crate::bundles::types::{BundleArchive, BundleFileKind};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use crate::packages::store::{DownloadMeta, DownloadReason};
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_net::RequestError;
@@ -85,6 +86,21 @@ impl BundlesManager {
             catalog_revision: AtomicU64::new(0),
             incomplete: AtomicBool::new(false),
             syncing: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Bundle files are credited to the OneClient modpack on Modrinth
+    pub async fn download_meta(&self, cluster: &ClusterRow) -> DownloadMeta {
+        DownloadMeta {
+            reason: Some(DownloadReason::Modpack),
+            dependent_on: self
+                .manifest
+                .read()
+                .await
+                .modrinth_versions
+                .get(&cluster.mc_version)
+                .cloned(),
+            ..DownloadMeta::for_cluster(cluster)
         }
     }
 

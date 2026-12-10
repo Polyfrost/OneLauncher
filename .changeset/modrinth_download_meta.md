@@ -2,4 +2,4 @@
 default: patch
 ---
 
-Credit the OneClient modpack for mod downloads from Modrinth
+Send the game version and loader with mod downloads from Modrinth

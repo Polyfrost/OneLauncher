@@ -14,6 +14,7 @@ use oneclient_content::modpacks::{
     SharedFileSource, SharedJava, SharedModpack, SharedPlaytime, SharedSession,
 };
 use oneclient_content::packages::PackageStore;
+use oneclient_content::packages::store::DownloadMeta;
 use oneclient_content::{ContentCtx, ContentError};
 use oneclient_db::dao::cluster as cluster_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
@@ -146,10 +147,12 @@ pub(super) async fn resolve_base_modpack(
     pack: &SharedModpack,
     notices: &mut Vec<String>,
 ) -> LauncherResult<(ArtifactRow, bool)> {
+    let meta = DownloadMeta::new(&share.mc_version, share.mc_loader);
     match PackageStore::resolve_or_download(
         pack.provider,
         &pack.project_id,
         &pack.version_id,
+        Some(&meta),
         None,
         content,
     )
@@ -183,6 +186,7 @@ pub(super) async fn resolve_base_modpack(
         pack.provider,
         &pack.project_id,
         &version.version_id,
+        Some(&meta),
         None,
         content,
     )

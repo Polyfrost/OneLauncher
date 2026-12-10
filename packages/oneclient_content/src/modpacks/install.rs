@@ -164,6 +164,7 @@ pub async fn install_modpack(
         bundle_name,
         true,
         progress,
+        Some(&store::DownloadMeta::for_cluster(&cluster)),
         ctx,
         None,
     )
@@ -228,8 +229,9 @@ pub async fn install_modpack(
     }
 
     let game_dir = root.as_path();
+    let meta = &store::DownloadMeta::for_cluster(&cluster);
     let loose = futures_util::stream::iter(to_write.into_iter().map(|file| async move {
-        let result = install_loose_file(&file, game_dir, progress, ctx).await;
+        let result = install_loose_file(&file, game_dir, Some(meta), progress, ctx).await;
         (file, result)
     }))
     .buffer_unordered(LOOSE_CONCURRENCY)
@@ -603,6 +605,7 @@ async fn import_override_content(
 pub(super) async fn install_loose_file(
     file: &LooseFile,
     root: &Path,
+    meta: Option<&store::DownloadMeta>,
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
@@ -613,9 +616,10 @@ pub(super) async fn install_loose_file(
         child
     });
 
-    let result = store::ensure_artifact_file(&file.sha1, &file.url, &dest, child.as_ref(), ctx)
-        .await
-        .map(|_| ());
+    let result =
+        store::ensure_artifact_file(&file.sha1, &file.url, &dest, meta, child.as_ref(), ctx)
+            .await
+            .map(|_| ());
 
     if let Some(child) = child {
         child.finish();

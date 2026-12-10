@@ -6,7 +6,9 @@ pub mod undo;
 mod paths;
 
 pub(crate) use download::store_release_dependencies;
-pub use download::{download_external, download_version_file, ensure_artifact_file};
+pub use download::{
+    DownloadMeta, DownloadReason, download_external, download_version_file, ensure_artifact_file,
+};
 pub use gc::{
     GcReport, collect_unused_artifacts, evict_if_unused, find_unreferenced_files,
     remove_unreferenced_files,
@@ -88,6 +90,7 @@ impl PackageStore {
         project: &ProjectDetail,
         version: &VersionDetail,
         force: bool,
+        meta: Option<&DownloadMeta>,
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
@@ -100,6 +103,7 @@ impl PackageStore {
             project.content_type,
             file,
             force,
+            meta,
             child,
             ctx,
         )
@@ -146,11 +150,19 @@ impl PackageStore {
             ensure_compatible(project, version, &cluster)?;
         }
 
-        let artifact =
-            Self::download_and_cache(provider_id, project, version, force_download, child, ctx)
-                .await?;
+        let artifact = Self::download_and_cache(
+            provider_id,
+            project,
+            version,
+            force_download,
+            Some(&DownloadMeta::for_cluster(&cluster)),
+            child,
+            ctx,
+        )
+        .await?;
 
-        let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
+        let (enabled, added_at) =
+            Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
         Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
             .await?;
@@ -586,6 +598,7 @@ impl PackageStore {
         provider_id: ProviderId,
         project_id: &str,
         version_id: &str,
+        meta: Option<&DownloadMeta>,
         progress: Option<&oneclient_events::GroupedProgressSession>,
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
@@ -596,8 +609,16 @@ impl PackageStore {
         let project = provider.get_project(project_id, ctx).await?;
 
         let Some(session) = progress else {
-            return Self::download_and_cache(provider_id, &project, &version, false, None, ctx)
-                .await;
+            return Self::download_and_cache(
+                provider_id,
+                &project,
+                &version,
+                false,
+                meta,
+                None,
+                ctx,
+            )
+            .await;
         };
         let size = version.primary_file().map_or(0, |file| file.size).max(1);
         session.expect(oneclient_events::TaskCategory::Packages, 1, size);
@@ -613,6 +634,7 @@ impl PackageStore {
                         &project,
                         &version,
                         false,
+                        meta,
                         Some(&child),
                         ctx,
                     )

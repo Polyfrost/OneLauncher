@@ -2926,6 +2926,50 @@ async fn launch_install_stops_waiting_at_the_deadline() {
 }
 
 #[tokio::test]
+async fn launch_install_starts_every_bundle_download_before_the_deadline_cuts_the_wait() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let stall = Some(std::time::Duration::from_millis(1500));
+    let mut servers = Vec::new();
+    for (name, modulo) in [("Bundle A", 233u32), ("Bundle B", 241)] {
+        let body: Vec<u8> = (0..64 * 1024).map(|i| (i % modulo) as u8).collect();
+        let sha1 = polyio::sha1_bytes(&body);
+        let size = body.len() as u64;
+        let (url, connections) = serve_jar(body, stall).await;
+        let mut file = github_mod_served(&url, &sha1, size);
+        file.path = format!("mods/{name}.jar");
+        if let BundleFileKind::External { file: ext, id, .. } = &mut file.kind {
+            ext.name = format!("{name}.jar");
+            *id = Some(format!("{GITHUB_MOD_ID}-{modulo}"));
+        }
+        seed_bundle_with_pack(&state, named_manifest(name, vec![file])).await;
+        servers.push(connections);
+    }
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+
+    let started = std::time::Instant::now();
+    let deadline = Some(started + std::time::Duration::from_millis(300));
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+
+    let requested = || servers.iter().all(|c| c.load(Ordering::SeqCst) == 1);
+    let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !requested() && std::time::Instant::now() < wait_until {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        requested(),
+        "a bundle reached after the deadline must still start its download"
+    );
+}
+
+#[tokio::test]
 async fn first_launch_install_waits_past_the_deadline() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 193) as u8).collect();

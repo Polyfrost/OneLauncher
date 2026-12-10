@@ -130,10 +130,10 @@ pub(crate) async fn prefetch_until(
         }
         None
     };
+    let task = shared_prefetch(file, child, ctx);
     if past(deadline) {
         return skip();
     }
-    let task = shared_prefetch(file, child, ctx);
     match deadline {
         Some(deadline) => {
             match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task).await {
@@ -666,8 +666,7 @@ pub async fn apply_bundle_updates_with(
         .collect();
     // Largest first. Six fetches run at once and the phase waits for the last
     // one, so a large file that starts late becomes a tail the small ones have
-    // already finished in front of. Started first, it overlaps them instead,
-    // and it also gets in before `deadline` stops new fetches from starting.
+    // already finished in front of. Started first, it overlaps them instead.
     to_fetch.sort_by_key(|file| std::cmp::Reverse(file.size));
     let fetched = futures_util::stream::iter(to_fetch.into_iter().map(|file| async move {
         let child = session.map(|s| {
@@ -1848,7 +1847,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_download_starts_once_the_deadline_has_passed() {
+    async fn a_download_past_the_deadline_starts_without_waiting() {
         let dir = polyio::tempdir().await.unwrap();
         let (ctx, events, mut rx) = test_ctx(dir.dir_path()).await;
         let session = GroupedProgressSession::start(&events, "test");
@@ -1871,7 +1870,7 @@ mod tests {
         .await;
 
         assert!(results.is_empty());
-        assert!(ctx.prefetches.running.lock().unwrap().is_empty());
+        assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 1);
         let finished = std::iter::from_fn(|| rx.try_recv().ok())
             .filter(|event| {
                 matches!(

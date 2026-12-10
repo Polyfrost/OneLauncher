@@ -60,7 +60,8 @@ impl JavaRuntimeProvider for CorrettoRuntimeProvider {
 
             // Prefer the versioned URL the `latest` redirect resolves at
             // download time and can move away from this index's checksum
-            let download_url = entry.get("resource").and_then(Value::as_str).map_or_else(
+            let resource = entry.get("resource").and_then(Value::as_str);
+            let download_url = resource.map_or_else(
                 || latest_url(this_major, arch, CORRETTO_EXT.0),
                 |resource| format!("https://corretto.aws{resource}"),
             );
@@ -70,17 +71,25 @@ impl JavaRuntimeProvider for CorrettoRuntimeProvider {
                 .and_then(Value::as_str)
                 .map(Checksum::sha256);
 
-            let name = format!(
-                "amazon-corretto-{this_major}-{}-{CORRETTO_OS}-jdk.{}",
-                corretto_arch(arch),
-                CORRETTO_EXT.0
-            );
+            let (java_version, name) = resource
+                .and_then(|resource| versioned_resource(resource, this_major))
+                .map_or_else(
+                    || {
+                        let name = format!(
+                            "amazon-corretto-{this_major}-{}-{CORRETTO_OS}-jdk.{}",
+                            corretto_arch(arch),
+                            CORRETTO_EXT.0
+                        );
+                        (vec![this_major], name)
+                    },
+                    |(version, file_name)| (version, file_name.to_string()),
+                );
 
             packages.push(
                 JavaPackage {
                     archive: CORRETTO_EXT.1,
                     download_url,
-                    java_version: vec![this_major],
+                    java_version,
                     name,
                     vendor: JavaVendor::Corretto,
                     checksum: None,
@@ -94,6 +103,21 @@ impl JavaRuntimeProvider for CorrettoRuntimeProvider {
         tracing::debug!(count = packages.len(), "listed Corretto packages");
         Ok(packages)
     }
+}
+
+fn versioned_resource(resource: &str, major: u32) -> Option<(Vec<u32>, &str)> {
+    let (build, file_name) = resource
+        .strip_prefix("/downloads/resources/")?
+        .split_once('/')?;
+    let numbers: Vec<u32> = build
+        .split('.')
+        .map_while(|part| part.parse().ok())
+        .collect();
+    (numbers.len() > 1
+        && numbers.first() == Some(&major)
+        && !file_name.contains('/')
+        && !file_name.starts_with('.'))
+    .then_some((numbers, file_name))
 }
 
 fn latest_url(major: u32, arch: HostArch, ext: &str) -> String {
@@ -123,3 +147,63 @@ const CORRETTO_EXT: (&str, PackageArchive) = (
     HostTarget::CURRENT.archive_ext(),
     HostTarget::CURRENT.archive(),
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_and_names_come_from_the_resource_path() {
+        assert_eq!(
+            versioned_resource(
+                "/downloads/resources/25.0.5.1.2/amazon-corretto-25.0.5.1.2-linux-x64.tar.gz",
+                25
+            ),
+            Some((
+                vec![25, 0, 5, 1, 2],
+                "amazon-corretto-25.0.5.1.2-linux-x64.tar.gz"
+            ))
+        );
+        assert_eq!(
+            versioned_resource(
+                "/downloads/resources/8.514.01.1/amazon-corretto-8.514.01.1-windows-x64-jdk.zip",
+                8
+            ),
+            Some((
+                vec![8, 514, 1, 1],
+                "amazon-corretto-8.514.01.1-windows-x64-jdk.zip"
+            ))
+        );
+        assert_eq!(
+            versioned_resource(
+                "/downloads/resources/21.0.13.1.2/amazon-corretto-21.0.13.1.2-macosx-aarch64.tar.gz",
+                25
+            ),
+            None
+        );
+        assert_eq!(
+            versioned_resource(
+                "/downloads/latest/amazon-corretto-25-x64-linux-jdk.tar.gz",
+                25
+            ),
+            None
+        );
+        assert_eq!(
+            versioned_resource("/downloads/resources/25.0.5.1.2/../../evil.tar.gz", 25),
+            None
+        );
+    }
+
+    #[test]
+    fn a_new_build_installs_beside_the_old_one() {
+        let old = versioned_resource(
+            "/downloads/resources/25.0.1.8.1/amazon-corretto-25.0.1.8.1-windows-x64-jdk.zip",
+            25,
+        );
+        let new = versioned_resource(
+            "/downloads/resources/25.0.5.1.2/amazon-corretto-25.0.5.1.2-windows-x64-jdk.zip",
+            25,
+        );
+        assert_ne!(old.map(|(_, name)| name), new.map(|(_, name)| name));
+    }
+}

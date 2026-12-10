@@ -108,8 +108,8 @@ impl JavaRuntimeProvider for MojangRuntimeProvider {
             })
             .filter_map(|(component, entries)| {
                 let entry = entries.into_iter().next()?;
-                let this_major = leading_major(&entry.version.name)?;
-                if major.is_some_and(|filter| filter != this_major) {
+                let java_version = version_numbers(&entry.version.name)?;
+                if major.is_some_and(|filter| java_version.first() != Some(&filter)) {
                     return None;
                 }
 
@@ -120,7 +120,7 @@ impl JavaRuntimeProvider for MojangRuntimeProvider {
                             "{INSTALL_PREFIX}{platform}-{component}-{}",
                             entry.version.name
                         ),
-                        java_version: vec![this_major],
+                        java_version,
                         vendor: JavaVendor::Mojang,
                         archive: HostTarget::CURRENT.archive(),
                         checksum: None,
@@ -295,6 +295,20 @@ fn leading_major(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+fn version_numbers(name: &str) -> Option<Vec<u32>> {
+    let major = leading_major(name)?;
+    let build = name.split('-').next().unwrap_or(name);
+    let numbers: Vec<u32> = build
+        .split('.')
+        .map_while(|part| part.parse().ok())
+        .collect();
+    if numbers.first() == Some(&major) {
+        Some(numbers)
+    } else {
+        Some(vec![major])
+    }
+}
+
 const fn mojang_platform(os: HostOs, arch: HostArch) -> Option<&'static str> {
     match (os, arch) {
         (HostOs::Windows, HostArch::X86_64) => Some("windows-x64"),
@@ -318,6 +332,15 @@ mod tests {
         assert_eq!(leading_major("16.0.1.9.1_3"), Some(16));
         assert_eq!(leading_major("21.0.7"), Some(21));
         assert_eq!(leading_major("beta"), None);
+    }
+
+    #[test]
+    fn versions_keep_the_full_build() {
+        assert_eq!(version_numbers("25.0.5.1-1"), Some(vec![25, 0, 5, 1]));
+        assert_eq!(version_numbers("25.0.1"), Some(vec![25, 0, 1]));
+        assert_eq!(version_numbers("16.0.1.9.1_3"), Some(vec![16, 0, 1, 9]));
+        assert_eq!(version_numbers("8u74-cacert462b08"), Some(vec![8]));
+        assert_eq!(version_numbers("beta"), None);
     }
 
     #[test]

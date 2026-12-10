@@ -97,6 +97,9 @@ impl LauncherState {
         services.requester.set_config(net_config);
         let auth =
             Arc::new(AuthService::load(services.requester.clone(), services.events.clone()).await?);
+        for account in auth.list_accounts().await {
+            oneclient_cluster::logs::censor_username(&account.username);
+        }
         let host = crate::relocate::install_id().await.unwrap_or_else(|err| {
             tracing::warn!("Java runtimes are not tagged with this install: {err}");
             String::new()

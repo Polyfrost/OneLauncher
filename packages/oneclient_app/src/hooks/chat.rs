@@ -4,7 +4,6 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use freya::prelude::spawn_global;
-use freya::query::{MutationStateData, UseMutation};
 use freya::radio::RadioStation;
 use oneclient_auth::MinecraftAccount;
 use oneclient_common::GameLoader;
@@ -530,7 +529,7 @@ async fn add_polyplus(actions: &Actions, invite_id: i32) -> bool {
         .await?
         .ok_or_else(|| anyhow::anyhow!("no Poly+ version fits this cluster"))?;
 
-        let install = crate::install::install_package(
+        let install = oneclient_core::install::install_package(
             &state,
             POLYPLUS.provider,
             &target.project_id,
@@ -539,6 +538,7 @@ async fn add_polyplus(actions: &Actions, invite_id: i32) -> bool {
             None,
             false,
             crate::install::IncompatibleMode::Refuse,
+            &crate::install::TEXT,
         )
         .await
         .map_err(|blocked| match blocked {
@@ -1402,23 +1402,14 @@ impl Actions {
         self.nudge(PumpSignal::JoinInvite(invite_id));
     }
 
-    pub fn create_cluster_and_join(
-        &self,
-        mutation: UseMutation<ClusterMutation>,
-        action: ClusterAction,
-        invite_id: i32,
-    ) {
+    pub fn create_cluster_and_join(&self, action: ClusterAction, invite_id: i32) {
         let Some(claim) = claim_join(invite_id) else {
             return;
         };
         let actions = self.clone();
         let owner = owner_of(self.station());
         spawn_global(async move {
-            let failed = matches!(
-                &*mutation.mutate_async(action).await.state(),
-                MutationStateData::Settled { res: Err(_), .. }
-            );
-            if !failed {
+            if ClusterMutation::run_detached(action).await.is_ok() {
                 finish_invite_join(actions, invite_id, owner, claim).await;
             }
         });

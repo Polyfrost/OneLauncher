@@ -1,11 +1,11 @@
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
 use thiserror::Error;
 
 use crate::cluster::Cluster;
 use crate::error::ClusterResult;
+use crate::pack_meta::{parse_description, read_pack_meta, store_pack_icon};
 
 pub(crate) const SAVES_DIR: &str = "saves";
 const DATAPACKS_DIR: &str = "datapacks";
@@ -250,77 +250,11 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
 }
 
 async fn zip_meta(path: &Path) -> (Option<String>, Option<PackIcon>) {
-    let Ok(entries) =
-        polyio::read_zip_file_entries(path, |name| name == PACK_META || name == PACK_ICON).await
-    else {
-        return (None, None);
+    let pack = read_pack_meta(path).await;
+    let icon = match &pack.icon {
+        Some(bytes) => store_pack_icon(bytes).await.map(PackIcon::Cached),
+        None => None,
     };
-
-    let mut description = None;
-    let mut icon = None;
-    for (name, raw) in entries {
-        if name == PACK_META {
-            description = parse_description(&raw);
-        } else {
-            icon = store_icon(&raw).await;
-        }
-    }
-    (description, icon)
+    (pack.description, icon)
 }
 
-async fn store_icon(bytes: &[u8]) -> Option<PackIcon> {
-    if bytes.is_empty() {
-        return None;
-    }
-
-    let mut hash = polyio::Sha1Stream::new();
-    hash.update(bytes);
-    let dir = oneclient_common::paths::local_icons_dir().ok()?;
-    let name = format!("{}.png", hash.finish());
-    let target = dir.join(&name);
-    if !target.is_file() {
-        polyio::create_dir_all(&dir).await.ok()?;
-        polyio::write(&target, bytes).await.ok()?;
-    }
-    Some(PackIcon::Cached(format!(
-        "{}{name}",
-        oneclient_common::paths::LOCAL_IMAGE_SCHEME
-    )))
-}
-
-fn parse_description(raw: &[u8]) -> Option<String> {
-    let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
-    let meta: Value = serde_json::from_slice(raw).ok()?;
-    let text = strip_formatting(flatten_text(meta.get("pack")?.get("description")?).trim());
-    (!text.is_empty()).then_some(text)
-}
-
-fn flatten_text(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => items.iter().map(flatten_text).collect(),
-        Value::Object(map) => {
-            let mut out = map.get("text").map(flatten_text).unwrap_or_default();
-            if let Some(extra) = map.get("extra") {
-                out.push_str(&flatten_text(extra));
-            }
-            out
-        }
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Null => String::new(),
-    }
-}
-
-fn strip_formatting(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '§' {
-            chars.next();
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}

@@ -34,6 +34,9 @@ pub use oneclient_common::domain::PackageUpdateMode;
 pub struct SettingsOsExtra {
     #[cfg(target_os = "linux")]
     pub enable_gamemode: Option<bool>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_mangohud: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<String>,
     #[serde(flatten)]
@@ -45,6 +48,8 @@ impl Default for SettingsOsExtra {
         Self {
             #[cfg(target_os = "linux")]
             enable_gamemode: Some(true),
+            #[cfg(target_os = "linux")]
+            enable_mangohud: None,
             gpu: None,
             unknown: serde_json::Map::new(),
         }

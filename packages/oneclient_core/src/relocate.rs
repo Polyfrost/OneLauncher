@@ -551,6 +551,13 @@ fn busy_reason(state: &LauncherState) -> Option<String> {
         return Some("Wait for the sync from the shared folder to finish first.".to_string());
     }
 
+    if crate::busy::any_cluster_writing()
+        || !crate::busy::modpack_job_idle()
+        || crate::busy::import_running()
+    {
+        return Some("Wait for the running install or import to finish first.".to_string());
+    }
+
     let active = state.games.active_ids().len();
     if active == 0 {
         return None;
@@ -592,6 +599,8 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
             paths::auth_file(),
             paths::install_id_file(),
             paths::logs_dir(),
+            paths::ipc_socket(),
+            paths::ipc_lock(),
         ]
         .into_iter()
         .flatten()
@@ -625,6 +634,10 @@ async fn drop_materialized_content(state: &LauncherState) {
                 if cluster.uses_dedicated_dir()
                     && let Ok(dir) = cluster.game_dir()
                 {
+                    {
+                        let _manifest = manifest::lock().await;
+                        crate::game::unlink_shared_packs(&dir).await;
+                    }
                     dirs.push((dir, manifest::MANIFEST_NAME));
                 }
             }
@@ -1189,6 +1202,7 @@ mod tests {
                 vec![manifest::ManifestEntry {
                     path: "resourcepacks/pack.zip".to_string(),
                     hash: "abc".to_string(),
+                    stamp: None,
                 }],
             ),
         )

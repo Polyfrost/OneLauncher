@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const MANIFEST_NAME: &str = ".oneclient-materialized.json";
 pub const MODS_MANIFEST_NAME: &str = ".oneclient-mods.json";
 pub const GLOBAL_MANIFEST_NAME: &str = ".oneclient-global.json";
+pub const SHARED_PACKS_MANIFEST_NAME: &str = ".oneclient-shared-packs.json";
 
 const MANIFEST_VERSION: u32 = 1;
 
@@ -13,6 +14,24 @@ const MANIFEST_VERSION: u32 = 1;
 pub struct ManifestEntry {
     pub path: String,
     pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<FileStamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub size: u64,
+    pub modified: std::time::SystemTime,
+}
+
+impl FileStamp {
+    #[must_use]
+    pub fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        Some(Self {
+            size: meta.len(),
+            modified: meta.modified().ok()?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +140,7 @@ mod tests {
             vec![ManifestEntry {
                 path: "mods/sodium.jar".into(),
                 hash: "abc".into(),
+                stamp: None,
             }],
         )
     }

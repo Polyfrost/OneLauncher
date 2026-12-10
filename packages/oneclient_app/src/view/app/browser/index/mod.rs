@@ -96,7 +96,7 @@ fn loaders() -> [(Option<GameLoader>, &'static str); 4] {
     ]
 }
 
-fn sides() -> [(Option<SearchSide>, &'static str); 3] {
+fn sides() -> [(Option<SearchSide>, &'static str); 4] {
     [
         (None, t("oneclient.browser.index.side.any")),
         (
@@ -106,6 +106,10 @@ fn sides() -> [(Option<SearchSide>, &'static str); 3] {
         (
             Some(SearchSide::Server),
             t("oneclient.browser.index.side.server"),
+        ),
+        (
+            Some(SearchSide::Both),
+            t("oneclient.browser.index.side.both"),
         ),
     ]
 }
@@ -683,7 +687,11 @@ fn results_toolbar(
     // Blank rather than a stale count while a page is in flight
     let summary = match (pending, pages) {
         (false, Some(pages)) => tf(
-            "oneclient.browser.index.summary",
+            if total == 1 {
+                "oneclient.browser.index.summary.one"
+            } else {
+                "oneclient.browser.index.summary"
+            },
             &[
                 &abbreviate_number(total as u64),
                 &(current_page + 1),

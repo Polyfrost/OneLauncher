@@ -170,6 +170,9 @@ impl PackageProvider for CurseForgeProvider {
         project_id: &str,
         ctx: &ContentCtx,
     ) -> ContentResult<ProjectDetail> {
+        if project_id.is_empty() {
+            return Err(PackageError::NotFound(String::new()).into());
+        }
         if !project_id.bytes().all(|b| b.is_ascii_digit()) {
             return find_by_slug(project_id, ctx).await;
         }

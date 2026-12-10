@@ -124,6 +124,12 @@ pub fn close() {
 pub fn quit() {
     let platform = Platform::get();
     spawn_global(async move {
+        oneclient_cli::ipc::release().await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            oneclient_cli::ipc::settle(),
+        )
+        .await;
         if let Ok(state) = crate::launcher::state() {
             oneclient_core::shutdown(&state).await;
         }

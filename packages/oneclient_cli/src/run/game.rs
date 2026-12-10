@@ -333,9 +333,12 @@ async fn prepare(
 
     if cluster.uses_bundles() {
         choose_bundles(state, cluster).await;
-        let synced =
-            oneclient_core::game::sync_bundle_catalog_for_launch(state, cluster.id, false).await;
-        bundle_updates(state, cluster, false, synced).await?;
+        if oneclient_core::game::bundle_check_due(cluster.id) {
+            let synced =
+                oneclient_core::game::sync_bundle_catalog_for_launch(state, cluster.id, false)
+                    .await;
+            bundle_updates(state, cluster, false, synced).await?;
+        }
     }
 
     package_updates(state, cluster, false, out).await;

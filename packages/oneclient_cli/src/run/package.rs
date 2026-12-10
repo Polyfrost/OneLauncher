@@ -1533,7 +1533,23 @@ async fn install(
                     }
                 }
             }
-            found.map_or(given, |v| v.version_id)
+            match found {
+                Some(v) if v.blocked => bail!(
+                    "CurseForge does not allow {} {} to be downloaded for you. Download it from {}, then add it with `oneclient cluster {} package import <file>`",
+                    project.name,
+                    v.name,
+                    oneclient_content::packages::types::version_web_url(
+                        provider_id,
+                        &project.id,
+                        &v.version_id,
+                        project.web_url().as_deref(),
+                    )
+                    .unwrap_or_else(|| project.name.clone()),
+                    cluster.id
+                ),
+                Some(v) => v.version_id,
+                None => given,
+            }
         }
         None => {
             // a project can ship both a mod and a data pack build, the data pack has no loader

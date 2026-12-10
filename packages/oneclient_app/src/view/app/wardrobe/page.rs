@@ -1950,7 +1950,7 @@ impl Header {
             .width(Size::fill())
             .spacing(10.)
             .child(top)
-            .child(bottom)
+            .maybe_child((history || current == Section::Cosmetics).then_some(bottom))
             .into_element()
     }
 }

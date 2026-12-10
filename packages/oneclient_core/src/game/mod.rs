@@ -60,8 +60,8 @@ pub use preflight::{
     sync_bundle_catalog_for_launch,
 };
 pub use process::{
-    DirBusy, GameProcess, GameProcessManager, SyncBlock, SyncGuard, is_process_alive, kill_process,
-    process_start_time,
+    DirBusy, GameProcess, GameProcessManager, SyncBlock, SyncGuard, force_kill, is_process_alive,
+    process_start_time, request_close,
 };
 pub use reattach::recover_sessions;
 pub use shared_dir::{

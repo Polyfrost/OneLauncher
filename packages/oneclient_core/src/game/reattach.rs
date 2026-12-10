@@ -10,9 +10,9 @@ use oneclient_db::dao::game_session as session_dao;
 use oneclient_db::models::UnfinishedSession;
 
 use crate::clusters::Cluster;
-use crate::game::launch::{Exit, SessionEnd, finalize_session};
+use crate::game::launch::{Exit, GRACEFUL_STOP_TIMEOUT, SessionEnd, finalize_session};
 use crate::game::log_replay::{self, ServerSpan};
-use crate::game::process::{is_process_alive, kill_process};
+use crate::game::process::{force_kill, is_process_alive, request_close};
 use crate::game::session::SessionRecorder;
 use crate::game::tail::spawn_log_tail;
 use crate::state::LauncherState;
@@ -211,10 +211,7 @@ async fn readopt(
     tokio::spawn(async move {
         tokio::select! {
             () = wait_for_exit(pid, pid_started_at) => {}
-            _ = kill_rx => {
-                kill_process(pid);
-                wait_for_exit(pid, pid_started_at).await;
-            }
+            _ = kill_rx => stop_process(pid, pid_started_at).await,
         }
 
         tail.stop().await;
@@ -239,6 +236,19 @@ async fn readopt(
         )
         .await;
     });
+}
+
+async fn stop_process(pid: u32, pid_started_at: Option<u64>) {
+    if request_close(pid)
+        && tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, wait_for_exit(pid, pid_started_at))
+            .await
+            .is_ok()
+    {
+        return;
+    }
+    tracing::warn!(pid, "game ignored the request to close; killing it");
+    force_kill(pid);
+    wait_for_exit(pid, pid_started_at).await;
 }
 
 async fn wait_for_exit(pid: u32, pid_started_at: Option<u64>) {

@@ -157,7 +157,7 @@ pub use player_model::PlayerModel;
 pub use progress_track::progress_track;
 pub use recents_row::RecentsRow;
 pub use release_migration_popup::ReleaseMigrationPopup;
-pub use screenshot_viewer::{ScreenshotViewer, screenshot_context_menu};
+pub use screenshot_viewer::{ScreenshotViewer, copy_screenshot, screenshot_context_menu};
 pub(crate) use scrollview::SCROLLBAR_GUTTER;
 pub use scrollview::{LazySection, PageWheelInput, PrimaryList, ScrollArea, ScrollAreaCtx};
 pub(crate) use scrollview::{corrected_scroll, normalize_wheel_delta};

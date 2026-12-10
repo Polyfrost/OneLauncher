@@ -28,6 +28,7 @@ use crate::ui::{
 use crate::utils::{
     ClusterGroups, GridSelection, ReleaseLine, default_line, default_loader, default_version_key,
     format_duration, line_title, resolve_cluster, sort_clusters_for_home, split_clusters,
+    version_sort_key,
 };
 use crate::view::app::clusters::CreateInstanceModal;
 use crate::view::app::{
@@ -131,14 +132,18 @@ pub(crate) enum Sort {
     OldestFirst,
     NameAsc,
     NameDesc,
+    VersionNewest,
+    VersionOldest,
 }
 
 impl Sort {
-    const ALL: [Sort; 4] = [
+    const ALL: [Sort; 6] = [
         Sort::RecentFirst,
         Sort::OldestFirst,
         Sort::NameAsc,
         Sort::NameDesc,
+        Sort::VersionNewest,
+        Sort::VersionOldest,
     ];
 
     fn label(self) -> &'static str {
@@ -147,6 +152,8 @@ impl Sort {
             Sort::OldestFirst => t("oneclient.clusters.page.sort.oldest"),
             Sort::NameAsc => t("oneclient.clusters.page.sort.name_asc"),
             Sort::NameDesc => t("oneclient.clusters.page.sort.name_desc"),
+            Sort::VersionNewest => t("oneclient.clusters.page.sort.version_newest"),
+            Sort::VersionOldest => t("oneclient.clusters.page.sort.version_oldest"),
         }
     }
 }
@@ -520,8 +527,27 @@ pub(crate) fn shown<'a>(
         Sort::OldestFirst => list.reverse(),
         Sort::NameAsc => list.sort_by_key(|c| c.name.to_lowercase()),
         Sort::NameDesc => list.sort_by_key(|c| std::cmp::Reverse(c.name.to_lowercase())),
+        Sort::VersionNewest => {
+            list.sort_by(|a, b| compare_versions(&a.mc_version, &b.mc_version, true))
+        }
+        Sort::VersionOldest => {
+            list.sort_by(|a, b| compare_versions(&a.mc_version, &b.mc_version, false))
+        }
     }
     list
+}
+
+/// Orders Minecraft versions numerically, so `1.21.10` comes after `1.21.2`, and versions that
+/// don't parse, like snapshots, go last either way
+fn compare_versions(a: &str, b: &str, newest_first: bool) -> std::cmp::Ordering {
+    let key = |version: &str| Some(version_sort_key(version)).filter(|key| *key != (0, 0, 0));
+    match (key(a), key(b)) {
+        (Some(a), Some(b)) if newest_first => b.cmp(&a),
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
 }
 
 fn cluster_caption(cluster: &Cluster) -> String {
@@ -1250,5 +1276,34 @@ mod tests {
         assert!((card_width_for(316., 2, 16.) - 150.).abs() < 1e-4);
         assert!((card_width_for(300., 1, 16.) - 300.).abs() < 1e-4);
         assert!(card_width_for(0., 3, 16.).abs() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod version_sort_tests {
+    use super::compare_versions;
+
+    fn sorted(newest_first: bool) -> Vec<&'static str> {
+        let mut list = vec![
+            "1.21.10", "26.1.2", "1.8.9", "25w14a", "1.21.2", "26.3", "1.21",
+        ];
+        list.sort_by(|a, b| compare_versions(a, b, newest_first));
+        list
+    }
+
+    #[test]
+    fn versions_sort_by_number_not_by_text() {
+        assert_eq!(
+            sorted(true),
+            [
+                "26.3", "26.1.2", "1.21.10", "1.21.2", "1.21", "1.8.9", "25w14a"
+            ]
+        );
+        assert_eq!(
+            sorted(false),
+            [
+                "1.8.9", "1.21", "1.21.2", "1.21.10", "26.1.2", "26.3", "25w14a"
+            ]
+        );
     }
 }

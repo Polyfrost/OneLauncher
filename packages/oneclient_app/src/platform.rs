@@ -13,8 +13,6 @@ use oneclient_core::settings::LaunchBehaviour;
 
 use crate::state::{AppChannel, AppState};
 
-const ALLOWED_URL_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
-
 thread_local! {
     /// `None` while the main window is closed to the background
     static MAIN_WINDOW: Cell<Option<WindowId>> = const { Cell::new(None) };
@@ -126,6 +124,12 @@ pub fn close() {
 pub fn quit() {
     let platform = Platform::get();
     spawn_global(async move {
+        oneclient_cli::ipc::release().await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            oneclient_cli::ipc::settle(),
+        )
+        .await;
         if let Ok(state) = crate::launcher::state() {
             oneclient_core::shutdown(&state).await;
         }
@@ -168,26 +172,32 @@ pub fn follow_game(
 }
 
 pub fn open_url(url: &str) {
-    let url = url.trim();
-    if !has_allowed_scheme(url) {
-        tracing::warn!("refused to open url with a disallowed scheme: {url}");
-        return;
-    }
-
-    open_target(url);
+    let url = url.to_owned();
+    std::thread::spawn(move || {
+        if let Err(err) = oneclient_protocol::open::url(&url) {
+            tracing::warn!("{err:#}");
+        }
+    });
 }
 
 /// For paths the launcher itself produced, which carry no url scheme.
 pub fn open_path(path: &str) {
-    open_target(path);
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        if let Err(err) = oneclient_protocol::open::path(&path) {
+            tracing::warn!("{err:#}");
+        }
+    });
 }
 
 pub fn reveal_file(path: std::path::PathBuf) {
     std::thread::spawn(move || {
         if let Err(err) = select_in_file_manager(&path) {
             tracing::debug!(%err, "failed to select {}, opening its folder", path.display());
-            if let Some(dir) = path.parent() {
-                open_target(&dir.to_string_lossy());
+            if let Some(dir) = path.parent()
+                && let Err(err) = oneclient_protocol::open::path(dir)
+            {
+                tracing::warn!("{err:#}");
             }
         }
     });
@@ -280,110 +290,6 @@ fn scheme_is_dark(value: &zbus::zvariant::Value<'_>) -> Option<bool> {
     }
 }
 
-/// Some url handlers split arguments on control characters, so those are refused
-fn has_allowed_scheme(url: &str) -> bool {
-    if url != url.trim() || url.chars().any(char::is_control) {
-        return false;
-    }
-
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-
-    ALLOWED_URL_SCHEMES.contains(&parsed.scheme())
-}
-
-#[cfg(target_os = "linux")]
-fn portal_open(target: &str) -> zbus::Result<()> {
-    use std::collections::HashMap;
-    use zbus::zvariant::{Fd, Value};
-
-    const DESTINATION: &str = "org.freedesktop.portal.Desktop";
-    const PATH: &str = "/org/freedesktop/portal/desktop";
-    const INTERFACE: &str = "org.freedesktop.portal.OpenURI";
-
-    let connection = zbus::blocking::Connection::session()?;
-    let options = HashMap::<&str, Value>::new();
-    if has_allowed_scheme(target) {
-        connection.call_method(
-            Some(DESTINATION),
-            PATH,
-            Some(INTERFACE),
-            "OpenURI",
-            &("", target, options),
-        )?;
-    } else {
-        let file = std::fs::File::open(target)?;
-        connection.call_method(
-            Some(DESTINATION),
-            PATH,
-            Some(INTERFACE),
-            "OpenFile",
-            &("", Fd::from(&file), options),
-        )?;
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn file_manager_show(target: &str) -> zbus::Result<()> {
-    let uri = url::Url::from_directory_path(target)
-        .map_err(|()| zbus::Error::Failure(format!("not an absolute path: {target}")))?;
-
-    zbus::blocking::Connection::session()?.call_method(
-        Some("org.freedesktop.FileManager1"),
-        "/org/freedesktop/FileManager1",
-        Some("org.freedesktop.FileManager1"),
-        "ShowFolders",
-        &(vec![uri.as_str()], ""),
-    )?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn open_target(target: &str) {
-    use std::process::Stdio;
-
-    let target = target.to_owned();
-    std::thread::spawn(move || {
-        if std::path::Path::new(&target).is_dir() {
-            let Err(err) = file_manager_show(&target) else {
-                return;
-            };
-            tracing::debug!(%err, "file manager failed to show {target}, falling back");
-        }
-
-        let Err(err) = portal_open(&target) else {
-            return;
-        };
-        tracing::debug!(%err, "portal failed to open {target}, falling back");
-
-        let opened = open::commands(&target).into_iter().any(|mut command| {
-            oneclient_common::process::strip_appimage_env(&mut command);
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        });
-
-        if !opened {
-            tracing::warn!("failed to open {target}");
-        }
-    });
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open_target(target: &str) {
-    let target = target.to_owned();
-    std::thread::spawn(move || {
-        if let Err(err) = open::that_detached(&target) {
-            tracing::warn!("failed to open {target}: {err}");
-        }
-    });
-}
-
 pub async fn copy_image_to_clipboard(path: std::path::PathBuf) -> Result<(), String> {
     crate::launcher::off_ui_blocking(move || write_clipboard_image(&path)).await
 }
@@ -438,7 +344,7 @@ pub mod tray {
 
     use crate::constants;
     use crate::i18n::t;
-    use crate::ipc::{self, IpcCommand};
+    use oneclient_cli::ipc::{self, IpcCommand};
 
     const OPEN_ID: &str = "oneclient.open";
     const PLAY_ID: &str = "oneclient.play";
@@ -820,7 +726,7 @@ pub mod macos {
 
         // BOOL is one byte on both Intel and Apple silicon
         unsafe extern "C" fn should_handle_reopen(_: Id, _: Id, _: Id, _: i8) -> i8 {
-            crate::ipc::send(crate::ipc::IpcCommand::Focus);
+            oneclient_cli::ipc::send(oneclient_cli::ipc::IpcCommand::Focus);
             1
         }
 
@@ -848,33 +754,6 @@ pub mod macos {
                 should_handle_reopen as *const core::ffi::c_void,
                 c"c@:@c".as_ptr(),
             );
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::has_allowed_scheme;
-
-    #[test]
-    fn only_well_formed_links_with_an_allowed_scheme_open() {
-        for url in [
-            "https://polyfrost.org",
-            "HTTP://localhost:8000/icon.png",
-            "mailto:someone@example.com",
-        ] {
-            assert!(has_allowed_scheme(url), "{url}");
-        }
-        for url in [
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            r"C:\Windows\System32",
-            "https:",
-            " https://polyfrost.org",
-            "https://polyfrost.org\n--flag",
-            "http://example.com\u{0}",
-        ] {
-            assert!(!has_allowed_scheme(url), "{url:?}");
         }
     }
 }

@@ -227,7 +227,7 @@ fn native_download_size(lib: &Library, java_arch: &str) -> u64 {
     native_download(lib, java_arch).map_or(0, |native| u64::from(native.size))
 }
 
-const NATIVES_RECEIPTS: &str = ".extracted";
+pub const NATIVES_RECEIPTS: &str = ".extracted";
 
 fn natives_receipt(natives_dir: &Path, lib: &Library) -> PathBuf {
     natives_dir
@@ -263,7 +263,7 @@ const NATIVE_SUFFIXES: &[&str] = if cfg!(windows) {
     &[".so"]
 };
 
-fn is_native_file(name: &str) -> bool {
+pub fn is_native_file(name: &str) -> bool {
     NATIVE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 

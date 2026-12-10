@@ -1,21 +1,18 @@
 use std::collections::HashMap;
 
 use freya::prelude::spawn_global;
-use std::collections::HashSet;
 
 use oneclient_content::packages::release_migration::{
     ReleaseMigrationDependency, ReleaseMigrationPackage, ReleaseMigrationPlan,
-    ReleaseMigrationSkip, SkipReason, add_to_waitlist, apply_release_migration_dependency,
-    apply_release_migration_package, plan_release_migrations, process_waitlist,
-    revalidate_release_migration,
+    ReleaseMigrationSkip, SkipReason, plan_release_migrations, process_waitlist,
 };
 use oneclient_content::packages::{
     ContentType, GameLoader, PackageBody, ProjectDetail, ProviderId, VersionDetail, VersionFile,
 };
 use oneclient_core::ReleaseTarget;
 use oneclient_core::clusters::{
-    Cluster, OfferLookup, ReleaseMigrationOffer, copy_configs, manual_migration_partners,
-    record_new_versions, release_migration_offer,
+    Cluster, MigrationOutcome, OfferLookup, ReleaseMigrationOffer, manual_migration_partners,
+    migrate_release_packages_with, record_new_versions, release_migration_offer,
 };
 use oneclient_events::Level;
 
@@ -36,29 +33,6 @@ fn release_key(cluster: &Cluster) -> String {
         loader: cluster.mc_loader,
     }
     .key()
-}
-
-// A validation failure leaves the offer available on the next startup.
-async fn validate_and_consume_offer<T>(
-    validation: impl Future<Output = oneclient_content::ContentResult<T>>,
-    consume: impl FnOnce(),
-) -> oneclient_content::ContentResult<T> {
-    let plan = validation.await?;
-    consume();
-    Ok(plan)
-}
-
-async fn inherit_after_migration<F>(
-    migrated: usize,
-    inherit: impl FnOnce() -> F,
-) -> oneclient_content::ContentResult<()>
-where
-    F: Future<Output = oneclient_content::ContentResult<()>>,
-{
-    if migrated == 0 {
-        return Ok(());
-    }
-    inherit().await
 }
 
 enum SourcePlan {
@@ -773,52 +747,39 @@ impl Actions {
             PromptOrigin::NewRelease | PromptOrigin::Manual => vec![release_key(&target)],
         };
 
-        let (source_id, target_id) = (source.id, target.id);
-        if packages.is_empty() {
-            spawn_global(async move {
-                let Ok(state) = launcher::state() else { return };
-                if let Err(err) = oneclient_content::bundles::inherit_bundle_choices(
-                    source_id,
-                    target_id,
-                    &state.services.content(),
-                )
-                .await
-                {
-                    tracing::warn!(error = %err, "could not carry the bundle choices over to the target");
-                }
-            });
-            self.remove_pending_release_migrations(pending);
-            return;
-        }
-
-        let unavailable: Vec<_> = match prompt.plan() {
-            Some(ReleasePlanState::Ready(plan)) => plan
-                .unavailable
-                .iter()
-                .filter(|skip| skip.reason == SkipReason::NoCompatibleVersion)
-                .cloned()
-                .collect(),
-            _ => Vec::new(),
+        let plan = match prompt.plan() {
+            Some(ReleasePlanState::Ready(plan)) => Some(plan.clone()),
+            _ => None,
         };
-        let waitlisted = !prompt.is_cross_loader();
 
         let actions = self.clone();
         let write = super::ClusterWrite::take(target.id);
         spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
-            let content = state.services.content();
-            let source = copy_configs_too.then_some(source);
             let target_title = crate::utils::instance_display_name(&target);
-            let instance = oneclient_content::packages::instance_package_guard(target.id).await;
-            let mutation = oneclient_content::packages::package_mutation_guard().await;
-            let (packages, dependencies) = match validate_and_consume_offer(
-                revalidate_release_migration(target.id, packages, state.bundles.as_ref(), &content),
+            let title = tf(
+                "oneclient.actions.release_migration.migrating",
+                &[&target_title],
+            );
+            let outcome = migrate_release_packages_with(
+                &state,
+                Some(&source),
+                &target,
+                plan.as_ref(),
+                packages,
+                copy_configs_too,
+                title,
                 || actions.remove_pending_release_migrations(pending),
             )
-            .await
-            {
-                Ok(plan) => plan,
+            .await;
+            let MigrationOutcome {
+                migrated,
+                total,
+                session_id,
+            } = match outcome {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => return,
                 Err(err) => {
                     tracing::warn!(target_cluster_id = target.id, %err, "could not revalidate migration dependencies");
                     actions
@@ -831,108 +792,8 @@ impl Actions {
                     return;
                 }
             };
-            let total = packages.len() + dependencies.len();
-
-            let session = oneclient_events::GroupedProgressSession::start(
-                &state.services.events,
-                tf(
-                    "oneclient.actions.release_migration.migrating",
-                    &[&target_title],
-                ),
-            );
-            session.expect(
-                oneclient_events::TaskCategory::Packages,
-                total as u64,
-                total as u64,
-            );
-
-            let mut migrated = 0usize;
-            let mut blocked: HashSet<String> = HashSet::new();
-            for dependency in &dependencies {
-                let enabled = dependency.enabled_for(&packages);
-                let child = session.child(
-                    dependency.project.name.clone(),
-                    1,
-                    oneclient_events::TaskCategory::Packages,
-                );
-                match apply_release_migration_dependency(
-                    target.id,
-                    dependency,
-                    enabled,
-                    Some(&child),
-                    &content,
-                )
-                .await
-                {
-                    Ok(_) => migrated += 1,
-                    Err(err) => {
-                        tracing::warn!(
-                            dependency = %dependency.project.name,
-                            error = %err,
-                            "release migration failed for dependency"
-                        );
-                        blocked.extend(dependency.required_by.iter().cloned());
-                    }
-                }
-                child.finish();
-            }
-
-            for package in &packages {
-                let child = session.child(
-                    package.display_name.clone(),
-                    1,
-                    oneclient_events::TaskCategory::Packages,
-                );
-                if blocked.contains(&package.source_hash) {
-                    tracing::warn!(
-                        package = %package.display_name,
-                        "skipping release migration for a package whose dependency failed"
-                    );
-                    child.finish();
-                    continue;
-                }
-                match apply_release_migration_package(target.id, package, Some(&child), &content)
-                    .await
-                {
-                    Ok(_) => migrated += 1,
-                    Err(err) => tracing::warn!(
-                        package = %package.display_name,
-                        error = %err,
-                        "release migration failed for package"
-                    ),
-                }
-                child.finish();
-            }
-
-            drop(mutation);
-            if let Err(err) = inherit_after_migration(migrated, || {
-                oneclient_content::bundles::inherit_bundle_choices(source_id, target_id, &content)
-            })
-            .await
-            {
-                tracing::warn!(error = %err, "could not carry the bundle choices over to the target");
-            }
-            drop(instance);
-
-            if !waitlisted {
-                tracing::info!(
-                    target_cluster_id = target.id,
-                    skipped = unavailable.len(),
-                    "cross-loader migration, not adding packages without a build to the waitlist"
-                );
-            } else if let Err(err) = add_to_waitlist(target.id, &unavailable, &content).await {
-                tracing::warn!(error = %err, "could not add packages without a build to the migration waitlist");
-            }
-
-            if let Some(source) = &source {
-                match copy_configs(&state, source, &target).await {
-                    Ok(copied) => tracing::info!(copied, "copied config files into the target"),
-                    Err(err) => tracing::warn!(error = %err, "could not copy config files"),
-                }
-            }
 
             let failed = total - migrated;
-            let session_id = session.detach();
             let spec = Some(NotificationSpec {
                 title: tf(
                     "oneclient.actions.release_migration.migrated.title",
@@ -972,50 +833,5 @@ impl Actions {
 
             super::super::invalidate_cluster_queries().await;
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::future::ready;
-
-    #[tokio::test]
-    async fn failed_migration_does_not_copy_bundle_choices() {
-        use std::cell::Cell;
-        let copies = Cell::new(0);
-        inherit_after_migration(0, || {
-            copies.set(copies.get() + 1);
-            ready(Ok(()))
-        })
-        .await
-        .unwrap();
-        assert_eq!(copies.get(), 0);
-        inherit_after_migration(1, || {
-            copies.set(copies.get() + 1);
-            ready(Ok(()))
-        })
-        .await
-        .unwrap();
-        assert_eq!(copies.get(), 1);
-    }
-
-    #[tokio::test]
-    async fn failed_recheck_keeps_the_pending_offer_for_a_successful_retry() {
-        let mut pending = vec!["release-offer".to_owned()];
-        let failed = ready(Err::<(), _>(oneclient_content::ContentError::InvalidData {
-            reason: "a required build disappeared".into(),
-        }));
-        assert!(
-            validate_and_consume_offer(failed, || pending.clear())
-                .await
-                .is_err()
-        );
-        assert_eq!(pending, ["release-offer"]);
-
-        validate_and_consume_offer(ready(Ok(())), || pending.clear())
-            .await
-            .unwrap();
-        assert!(pending.is_empty());
     }
 }

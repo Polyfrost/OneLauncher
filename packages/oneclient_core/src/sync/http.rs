@@ -63,6 +63,7 @@ fn sync_error(err: Remote, id: Option<&ShareCode>, size: u64) -> SyncError {
         }
         Remote::Plus(err) => SyncError::Unavailable(err.to_string()),
         Remote::Invalid(message) => SyncError::Unavailable(message),
+        Remote::Api(err) if err.status == 503 && err.code == "unavailable" => SyncError::ServiceOff,
         Remote::Api(err) => coded_error(&err).map_or_else(
             || match (err.status, id) {
                 (401, _) => SyncError::NotSignedIn,
@@ -260,4 +261,32 @@ impl SyncStore for HttpSyncStore {
 
 fn cursor_param(cursor: &str) -> String {
     cursor.chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sharing::http::ApiError;
+
+    fn api(status: u16, code: &str) -> Remote {
+        Remote::Api(ApiError {
+            status,
+            code: code.into(),
+            message: "Cloud sync is not available right now".into(),
+            revision: None,
+            retry_after: None,
+        })
+    }
+
+    #[test]
+    fn service_switched_off_is_its_own_error() {
+        assert!(matches!(
+            sync_error(api(503, "unavailable"), None, 0),
+            SyncError::ServiceOff
+        ));
+        assert!(matches!(
+            sync_error(api(503, "internal"), None, 0),
+            SyncError::Unavailable(_)
+        ));
+    }
 }

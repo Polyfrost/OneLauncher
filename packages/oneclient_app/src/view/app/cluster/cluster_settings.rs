@@ -406,6 +406,11 @@ impl Component for ClusterSettings {
                     generation,
                     "GameArgs",
                     text_row(cluster_id, TextField::GameArgs, &profile, &global),
+                ))
+                .child(profile_row(
+                    generation,
+                    "LaunchEnv",
+                    text_row(cluster_id, TextField::LaunchEnv, &profile, &global),
                 )),
             SettingsCategory::Advanced => page
                 .child(first_section_header(t(
@@ -1353,6 +1358,7 @@ impl Component for ResolutionRow {
 enum TextField {
     JvmArgs,
     GameArgs,
+    LaunchEnv,
     Pre,
     Wrapper,
     Post,
@@ -1372,6 +1378,12 @@ impl TextField {
                 t("oneclient.cluster.settings.game_args.title"),
                 t("oneclient.cluster.settings.game_args.description"),
                 "--tracy --tracyNoImages",
+            ),
+            Self::LaunchEnv => (
+                IconType::CodeSnippet02,
+                t("oneclient.cluster.settings.launch_env.title"),
+                t("oneclient.cluster.settings.launch_env.description"),
+                "MESA_GL_VERSION_OVERRIDE=4.6",
             ),
             Self::Pre => (
                 IconType::FilePlus02,
@@ -1398,6 +1410,7 @@ impl TextField {
         match self {
             Self::JvmArgs => profile.launch_args.clone(),
             Self::GameArgs => profile.game_args.clone(),
+            Self::LaunchEnv => profile.launch_env.clone(),
             Self::Pre => profile.hook_pre.clone(),
             Self::Wrapper => profile.hook_wrapper.clone(),
             Self::Post => profile.hook_post.clone(),
@@ -1409,6 +1422,7 @@ impl TextField {
         match self {
             Self::JvmArgs => u.launch_args = value,
             Self::GameArgs => u.game_args = value,
+            Self::LaunchEnv => u.launch_env = value,
             Self::Pre => u.hook_pre = value,
             Self::Wrapper => u.hook_wrapper = value,
             Self::Post => u.hook_post = value,
@@ -1900,8 +1914,10 @@ impl Component for CloudSyncRow {
         }
 
         let on = status.is_some();
+        let service_off = cloud.service_off;
         let busy = matches!(status, Some(SyncStatus::Syncing));
         let description = match &status {
+            _ if service_off => t("oneclient.cluster.settings.cloud_sync.unavailable").to_string(),
             None => t("oneclient.cluster.settings.cloud_sync.off").to_string(),
             Some(SyncStatus::Synced) => {
                 t("oneclient.cluster.settings.cloud_sync.synced").to_string()
@@ -1931,9 +1947,11 @@ impl Component for CloudSyncRow {
                 })
                 .into(),
             )
+            .disabled(service_off)
         };
 
         let action = match &status {
+            _ if service_off => None,
             Some(SyncStatus::Conflict { .. }) => {
                 let dispatch = dispatch.clone();
                 Some(
@@ -1978,14 +1996,27 @@ impl Component for CloudSyncRow {
             .maybe_child(action)
             .child(toggle);
 
-        rect()
-            .width(Size::fill())
-            .child(settings_row(
+        let row = if service_off {
+            settings_row_disabled(
                 IconType::DownloadCloud02,
                 t("oneclient.cluster.settings.cloud_sync.title"),
                 description,
                 trailing,
-            ))
+            )
+            .into_element()
+        } else {
+            settings_row(
+                IconType::DownloadCloud02,
+                t("oneclient.cluster.settings.cloud_sync.title"),
+                description,
+                trailing,
+            )
+            .into_element()
+        };
+
+        rect()
+            .width(Size::fill())
+            .child(row)
             .maybe_child(choosing.read().then(|| {
                 SyncFilesModal {
                     cluster_id,

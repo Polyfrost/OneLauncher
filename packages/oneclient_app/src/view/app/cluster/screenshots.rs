@@ -7,7 +7,7 @@ use oneclient_core::settings::ViewLayout;
 use crate::components::{
     Button, ContextMenu, GRID_GAP, Icon, IconType, LocalImage, OverlayPopup, ROW_GAP, ROW_ICON,
     ROW_RADIUS, ScreenshotViewer, joined_line, meta_size, row_line, row_surface, row_title,
-    screenshot_context_menu,
+    copy_screenshot, screenshot_context_menu,
 };
 use crate::hooks::{
     ScreenshotAction, Selection, query_is_loading, try_cluster_screenshots,
@@ -124,6 +124,7 @@ impl Component for ClusterScreenshots {
             let grid = *view_mode.read() == ViewLayout::Grid;
             let cols = columns_for(*grid_width.read(), TILE_MIN_W, TILE_MAX_COLS, GRID_GAP);
             let preview_h = tile_preview_height(*grid_width.read(), cols, GRID_GAP);
+            let covered = viewing.read().is_some() || menu.read().is_some();
             let mut items: Vec<Element> = Vec::new();
             for (idx, info) in shots.iter().enumerate() {
                 let info = info.clone();
@@ -150,6 +151,8 @@ impl Component for ClusterScreenshots {
                         info,
                         selected: is_selected,
                         preview_h,
+                        edit_mode: editing,
+                        covered,
                         on_activate: on_activate.into(),
                         on_context,
                     }
@@ -495,9 +498,11 @@ fn confirm_panel(
 fn res_badge(res: Option<(u32, u32)>) -> Option<Element> {
     res.map(format_res).map(|text| {
         rect()
-            .position(Position::new_absolute().bottom(6.).right(6.))
-            .padding(Gaps::new_symmetric(2., 6.))
-            .corner_radius(rounded(5.))
+            .position(Position::new_absolute().bottom(7.).right(7.))
+            .height(Size::px(CHIP_H))
+            .padding(Gaps::new_symmetric(0., 8.))
+            .main_align(Alignment::Center)
+            .corner_radius(rounded(6.))
             .background(Color::from_argb(170, 0, 0, 0))
             .layer(Layer::Relative(3))
             .child(
@@ -529,11 +534,58 @@ fn selection_outline(radius: f32) -> Element {
         .into_element()
 }
 
+const CHIP_H: f32 = 26.;
+
+/// The preview's actions in its bottom-left corner, across from the resolution badge.
+fn action_chips(chips: Vec<Element>) -> Element {
+    rect()
+        .position(Position::new_absolute().bottom(7.).left(7.))
+        .layer(Layer::Relative(3))
+        .horizontal()
+        .spacing(4.)
+        .children(chips)
+        .into_element()
+}
+
+fn action_chip(
+    icon: IconType,
+    alt: &'static str,
+    mut hovered: State<bool>,
+    mut on_press: impl FnMut() + 'static,
+) -> Element {
+    rect()
+        .width(Size::px(CHIP_H))
+        .height(Size::px(CHIP_H))
+        .center()
+        .corner_radius(rounded(6.))
+        .background(Color::from_argb(
+            if *hovered.read() { 220 } else { 170 },
+            0,
+            0,
+            0,
+        ))
+        .cursor(CursorIcon::Pointer)
+        .a11y_role(AccessibilityRole::Button)
+        .a11y_alt(alt)
+        .on_pointer_enter(move |_| hovered.set(true))
+        .on_pointer_leave(move |_| hovered.set(false))
+        // The tile behind opens the screenshot on press
+        .on_press(move |e: Event<PressEventData>| {
+            e.stop_propagation();
+            on_press();
+        })
+        .child(Icon::new(icon).size(14.).color(Color::WHITE))
+        .into_element()
+}
+
 #[derive(PartialEq)]
 struct ScreenshotTile {
     info: ScreenshotInfo,
     selected: bool,
     preview_h: f32,
+    edit_mode: bool,
+    /// The viewer or a menu is on top, so the pointer isn't really over the tile
+    covered: bool,
     on_activate: EventHandler<()>,
     on_context: EventHandler<(f32, f32)>,
 }
@@ -542,6 +594,16 @@ impl Component for ScreenshotTile {
     fn render(&self) -> impl IntoElement {
         let info = self.info.clone();
         let mut hovered = use_state(|| false);
+        let dispatch = use_dispatch();
+        // Tracked by position: enter and leave flicker as the copy button comes and goes
+        let mut area = use_state(Area::default);
+        let mut over = use_state(|| false);
+        let show_copy = *over.read() && !self.covered;
+        let copy_hover = use_state(|| false);
+        let folder_hover = use_state(|| false);
+        let folder_path = info.path.clone();
+        let can_copy = !self.edit_mode;
+        let copy_path = info.path.clone();
 
         let on_activate = self.on_activate.clone();
         let on_context = self.on_context.clone();
@@ -562,6 +624,14 @@ impl Component for ScreenshotTile {
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovered.set(true))
             .on_pointer_leave(move |_| hovered.set(false))
+            .on_sized(move |e: Event<SizedEventData>| area.set_if_modified(e.area))
+            .on_global_pointer_move(move |e: Event<PointerEventData>| {
+                let at = e.global_location();
+                let a = *area.peek();
+                let inside = (a.min_x()..=a.max_x()).contains(&(at.x as f32))
+                    && (a.min_y()..=a.max_y()).contains(&(at.y as f32));
+                over.set_if_modified(inside);
+            })
             .on_press(move |_| on_activate.call(()))
             .on_secondary_down(move |e: Event<PressEventData>| {
                 if let PressEventData::Mouse(m) = e.data() {
@@ -575,7 +645,23 @@ impl Component for ScreenshotTile {
                     .overflow(Overflow::Clip)
                     .background(colors::component_bg())
                     .child(thumbnail(info.path.clone()))
-                    .maybe_child(res_badge(info.resolution)),
+                    .maybe_child(res_badge(info.resolution))
+                    .maybe_child((can_copy && show_copy).then(|| {
+                        action_chips(vec![
+                            action_chip(
+                                IconType::Copy01,
+                                t("oneclient.common.copy"),
+                                copy_hover,
+                                move || copy_screenshot(&dispatch, copy_path.clone()),
+                            ),
+                            action_chip(
+                                IconType::Folder,
+                                t("oneclient.components.screenshot_viewer.open_in_folder"),
+                                folder_hover,
+                                move || crate::platform::reveal_file(folder_path.clone()),
+                            ),
+                        ])
+                    })),
             )
             .child(
                 rect()

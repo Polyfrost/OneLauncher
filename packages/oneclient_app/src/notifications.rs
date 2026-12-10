@@ -455,6 +455,7 @@ struct GroupedTasks {
     reserved_count: HashMap<TaskCategory, u64>,
     reserved_units: HashMap<TaskCategory, u64>,
     meter: TransferMeter,
+    last_done: Option<String>,
 }
 
 impl GroupedTasks {
@@ -510,12 +511,42 @@ impl GroupedTasks {
 
         if !downloads.is_empty() {
             let minecraft = downloads.iter().any(|child| child.category.is_minecraft());
-            let phase = downloads
+            let active: Vec<&ChildRec> = downloads
                 .iter()
+                .copied()
                 .filter(|child| child.category.is_minecraft() == minecraft)
+                .collect();
+            let downloading = TaskPhase::Downloading.label();
+            let phase = active
+                .iter()
                 .map(|child| child.phase)
-                .find(|phase| *phase != "Downloading")
-                .unwrap_or("Downloading");
+                .find(|phase| *phase != downloading);
+            if phase.is_none()
+                && let Some(lead) = active.iter().max_by_key(|child| child.total)
+            {
+                let count = |counts: &HashMap<TaskCategory, u64>, cat| {
+                    counts.get(cat).copied().unwrap_or(0)
+                };
+                let remaining: u64 = CATEGORY_ORDER
+                    .iter()
+                    .filter(|cat| cat.is_minecraft() == minecraft)
+                    .map(|cat| {
+                        count(&self.seen_count, cat)
+                            .max(count(&self.reserved_count, cat))
+                            .saturating_sub(count(&self.done_count, cat))
+                    })
+                    .sum();
+                let more = remaining.saturating_sub(1);
+                return Some(if more == 0 {
+                    tf("oneclient.notifications.downloading", &[&lead.label])
+                } else {
+                    tf(
+                        "oneclient.notifications.downloading_more",
+                        &[&lead.label, &more],
+                    )
+                });
+            }
+            let phase = phase.unwrap_or(downloading);
             return Some(if minecraft {
                 tf("oneclient.notifications.phase.minecraft", &[&phase])
             } else {
@@ -528,7 +559,9 @@ impl GroupedTasks {
         if self.children.values().any(|c| c.phase == exporting) {
             return Some(t("oneclient.notifications.exporting_instance").to_string());
         }
-        None
+        self.last_done
+            .as_ref()
+            .map(|label| tf("oneclient.notifications.downloaded", &[label]))
     }
 }
 
@@ -1266,6 +1299,9 @@ impl NotificationState {
                 {
                     *group.done_units.entry(task.category).or_default() += task.total;
                     *group.done_count.entry(task.category).or_default() += 1;
+                    if task.phase == TaskPhase::Downloading.label() {
+                        group.last_done = Some(task.label);
+                    }
                 }
                 self.refresh_grouped_entry(inbox, session_id);
             }
@@ -1403,6 +1439,60 @@ fn progress_body(label: &str, current: u64, total: u64) -> String {
 
     let percent = ((current as f64 / total as f64) * 100.0).round() as u64;
     format!("{label} - {percent}%")
+}
+
+#[cfg(test)]
+mod grouped_download_name_tests {
+    use super::*;
+
+    fn child(label: &str, total: u64) -> ChildRec {
+        ChildRec {
+            category: TaskCategory::Packages,
+            label: label.into(),
+            phase: TaskPhase::Downloading.label(),
+            current: 0,
+            total,
+        }
+    }
+
+    #[test]
+    fn the_body_names_what_is_being_downloaded() {
+        let mut group = GroupedTasks::default();
+        group
+            .children
+            .insert(Uuid::new_v4(), child("Sodium 0.5.8", 100));
+        assert_eq!(
+            group.active_body().as_deref(),
+            Some("Downloading Sodium 0.5.8")
+        );
+
+        group.children.insert(Uuid::new_v4(), child("Lithium", 40));
+        group.seen_count.insert(TaskCategory::Packages, 2);
+        assert_eq!(
+            group.active_body().as_deref(),
+            Some("Downloading Sodium 0.5.8 and 1 more")
+        );
+
+        group.reserved_count.insert(TaskCategory::Packages, 10);
+        group.done_count.insert(TaskCategory::Packages, 3);
+        assert_eq!(
+            group.active_body().as_deref(),
+            Some("Downloading Sodium 0.5.8 and 6 more")
+        );
+    }
+
+    #[test]
+    fn the_body_says_what_finished_once_the_downloads_drain() {
+        let mut group = GroupedTasks::default();
+        group.last_done = Some("Sodium 0.5.8".into());
+        assert_eq!(
+            group.active_body().as_deref(),
+            Some("Downloaded Sodium 0.5.8")
+        );
+
+        group.children.insert(Uuid::new_v4(), child("Lithium", 40));
+        assert_eq!(group.active_body().as_deref(), Some("Downloading Lithium"));
+    }
 }
 
 #[cfg(test)]
@@ -1717,7 +1807,7 @@ mod package_update_tests {
     fn an_install_keeps_its_undo_in_the_center_after_the_toast_goes() {
         let mut state = NotificationState::default();
         let mut inbox = Vec::new();
-        let undo = crate::install::InstallUndo::for_test(3);
+        let undo = crate::install::InstallUndo::new(3, Vec::new());
 
         let expired = state.push_custom(&mut inbox, undo_spec(&undo));
         state.expire_toast(&mut inbox, expired);
@@ -1733,8 +1823,8 @@ mod package_update_tests {
     fn a_running_undo_hides_its_toast_and_a_successful_one_is_consumed() {
         let mut state = NotificationState::default();
         let mut inbox = Vec::new();
-        let undo = crate::install::InstallUndo::for_test(3);
-        let other = crate::install::InstallUndo::for_test(3);
+        let undo = crate::install::InstallUndo::new(3, Vec::new());
+        let other = crate::install::InstallUndo::new(3, Vec::new());
 
         let id = state.push_custom(&mut inbox, undo_spec(&undo));
         let kept = state.push_custom(&mut inbox, undo_spec(&other));
@@ -1771,8 +1861,8 @@ mod package_update_tests {
     fn deleting_an_instance_consumes_only_its_undos() {
         let mut state = NotificationState::default();
         let mut inbox = Vec::new();
-        let deleted = crate::install::InstallUndo::for_test(3);
-        let other = crate::install::InstallUndo::for_test(4);
+        let deleted = crate::install::InstallUndo::new(3, Vec::new());
+        let other = crate::install::InstallUndo::new(4, Vec::new());
         let original = state.push_custom(&mut inbox, undo_spec(&deleted));
         let retry = state.push_custom(&mut inbox, undo_spec(&deleted));
         let kept = state.push_custom(&mut inbox, undo_spec(&other));
@@ -1797,12 +1887,12 @@ mod grouped_body_tests {
 
     fn group(phases: &[&'static str]) -> GroupedTasks {
         let mut group = GroupedTasks::default();
-        for phase in phases {
+        for (index, phase) in phases.iter().enumerate() {
             group.children.insert(
                 Uuid::new_v4(),
                 ChildRec {
                     category: TaskCategory::Packages,
-                    label: format!("{phase} stage"),
+                    label: format!("item {index}"),
                     phase,
                     current: 0,
                     total: 1,
@@ -1821,7 +1911,7 @@ mod grouped_body_tests {
         );
         assert_eq!(
             group(&[exporting, "Downloading"]).active_body().as_deref(),
-            Some("Downloading Packages")
+            Some("Downloading item 1")
         );
         assert_eq!(group(&[]).active_body(), None);
     }
@@ -1829,13 +1919,10 @@ mod grouped_body_tests {
     #[test]
     fn an_import_shows_the_stage_it_is_in() {
         let importing = TaskPhase::Importing.label();
-        assert_eq!(
-            group(&[importing]).active_body().as_deref(),
-            Some("Importing stage")
-        );
+        assert_eq!(group(&[importing]).active_body().as_deref(), Some("item 0"));
         assert_eq!(
             group(&[importing, "Downloading"]).active_body().as_deref(),
-            Some("Downloading Packages")
+            Some("Downloading item 1")
         );
     }
 }

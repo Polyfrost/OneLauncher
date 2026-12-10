@@ -209,7 +209,7 @@ impl Component for ScreenshotViewer {
                                         Button::new()
                                             .secondary()
                                             .on_press(move |_| {
-                                                copy_screenshot(copy_path.clone(), copy_dispatch.clone());
+                                                copy_screenshot(&copy_dispatch, copy_path.clone());
                                             })
                                             .child(Icon::new(IconType::Copy01).size(14.))
                                             .text(t("oneclient.common.copy")),
@@ -271,7 +271,7 @@ pub fn screenshot_context_menu(
             },
         )
         .action(IconType::Copy01, t("oneclient.common.copy"), move |()| {
-            copy_screenshot(copy_path.clone(), dispatch.clone());
+            copy_screenshot(&dispatch, copy_path.clone());
         })
         .separator()
         .danger_action(IconType::Trash01, t("oneclient.common.delete"), move |()| {
@@ -282,7 +282,8 @@ pub fn screenshot_context_menu(
         })
 }
 
-fn copy_screenshot(path: PathBuf, dispatch: Actions) {
+pub fn copy_screenshot(dispatch: &Actions, path: PathBuf) {
+    let dispatch = dispatch.clone();
     spawn_global(async move {
         match crate::platform::copy_image_to_clipboard(path).await {
             Ok(()) => dispatch

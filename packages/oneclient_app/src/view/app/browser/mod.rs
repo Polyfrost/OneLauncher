@@ -130,7 +130,7 @@ pub(crate) fn use_version_filter(
     }
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
@@ -334,6 +334,38 @@ impl Installed {
     }
 }
 
+/// What the cluster's bundles say about each package whichever bundle lists it, indexed once so every
+/// bundled package is a lookup. Reads the same as the Mods page: a declined bundle's overrides say
+/// nothing, and Disabled wins over Removed
+fn package_overrides<'a>(
+    bundles: &'a [BundleWithUpdateStatus],
+    overrides: &'a HashMap<(String, String), String>,
+) -> HashMap<&'a str, OverrideType> {
+    let declined: HashSet<&str> = bundles
+        .iter()
+        .filter(|bundle| !bundle.taken)
+        .map(|bundle| bundle.archive.manifest.name.as_str())
+        .collect();
+    let mut index = HashMap::new();
+    for ((bundle_name, package_id), value) in overrides {
+        if declined.contains(bundle_name.as_str()) {
+            continue;
+        }
+        match OverrideType::parse(value) {
+            Some(OverrideType::Disabled) => {
+                index.insert(package_id.as_str(), OverrideType::Disabled);
+            }
+            Some(OverrideType::Removed) => {
+                index
+                    .entry(package_id.as_str())
+                    .or_insert(OverrideType::Removed);
+            }
+            Some(OverrideType::Enabled) | None => {}
+        }
+    }
+    index
+}
+
 /// Local files and a bundle's external files are left out they have no project id to match against
 pub(crate) fn installed_map(
     content: Vec<LinkedArtifactInfo>,
@@ -372,6 +404,7 @@ pub(crate) fn installed_map(
 
     // Look up the bundle's tracked release when it differs from the current
     // manifest. A missing pin still belongs in the map alongside manual links.
+    let shared_overrides = package_overrides(bundles, overrides);
     for bundle in bundles {
         let bundle_name = &bundle.archive.manifest.name;
         for (file, status) in &bundle.files {
@@ -394,14 +427,20 @@ pub(crate) fn installed_map(
                 } if !installed_version_id.is_empty() => installed_version_id,
                 _ => version_id,
             };
+            let package_id = file.kind.package_id();
+            let shared = shared_overrides.get(package_id.as_str()).copied();
+            // This bundle's own override first, then what the other taken bundles say
+            let user_override = overrides
+                .get(&(bundle_name.clone(), package_id.clone()))
+                .and_then(|value| OverrideType::parse(value))
+                .filter(|ty| bundle.taken || *ty != OverrideType::Removed)
+                .or(shared);
             let pin = BundlePin {
                 bundle_name: bundle_name.clone(),
-                package_id: file.kind.package_id(),
+                package_id,
                 manifest_default: file.enabled,
-                removed: overrides.iter().any(|((_, package_id), value)| {
-                    package_id == &file.kind.package_id()
-                        && OverrideType::parse(value) == Some(OverrideType::Removed)
-                }),
+                removed: shared == Some(OverrideType::Removed)
+                    && user_override != Some(OverrideType::Enabled),
             };
             let installed = map
                 .entry((*provider, project_id.clone()))
@@ -422,9 +461,6 @@ pub(crate) fn installed_map(
                 version.source = InstallSource::Bundled;
                 version.bundle.get_or_insert(pin);
             } else {
-                let user_override = overrides
-                    .get(&(bundle_name.clone(), pin.package_id.clone()))
-                    .and_then(|o| OverrideType::parse(o));
                 installed.versions.push(InstalledVersion {
                     version_id: bundle_version.clone(),
                     display_version: None,
@@ -1188,6 +1224,51 @@ mod tests {
             sodium.disabled_bundled().and_then(|v| v.enable_action(7)),
             Some(ClusterAction::SetBundlePackageRemoved { removed: false, .. })
         ));
+    }
+
+    #[test]
+    fn a_declined_bundles_removal_does_not_mark_a_taken_bundles_mod_removed() {
+        let mut bundles = bundles(vec![managed("sodium", "v1")]);
+        bundles.push(BundleWithUpdateStatus {
+            archive: archive("extras", false, vec![managed("sodium", "v1")]),
+            files: vec![(managed("sodium", "v1"), FileUpdateStatus::UpToDate)],
+            has_updates: false,
+            opted_in_types: Default::default(),
+            taken: false,
+        });
+        let pin = |overrides: &HashMap<(String, String), String>| {
+            let map = super::installed_map(Vec::new(), &bundles, overrides);
+            let version = entry(&map, "sodium").find_version("v1").cloned().unwrap();
+            let removed = version.bundle.as_ref().unwrap().removed;
+            (removed, version.enabled)
+        };
+        let [taken, declined] = [0, 1].map(|index: usize| {
+            (
+                bundles[index].archive.manifest.name.clone(),
+                "sodium".to_string(),
+            )
+        });
+        let removed = OverrideType::Removed.as_str().to_string();
+
+        assert_eq!(
+            pin(&HashMap::from([(declined.clone(), removed.clone())])),
+            (false, true),
+            "a bundle the cluster turned down removes nothing"
+        );
+        assert_eq!(
+            pin(&HashMap::from([(taken.clone(), removed.clone())])),
+            (true, false),
+            "a taken bundle's removal still counts"
+        );
+
+        // The Mods page reads a package another bundle disabled as disabled, not removed
+        bundles[1].taken = true;
+        let disabled = OverrideType::Disabled.as_str().to_string();
+        let both = HashMap::from([(taken, removed), (declined, disabled)]);
+        let map = super::installed_map(Vec::new(), &bundles, &both);
+        let version = entry(&map, "sodium").find_version("v1").cloned().unwrap();
+        assert!(!version.bundle.unwrap().removed);
+        assert!(!version.enabled);
     }
 
     #[test]

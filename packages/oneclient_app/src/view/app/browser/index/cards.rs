@@ -865,6 +865,41 @@ fn downloads_row(downloads: u64) -> impl IntoElement {
         )
 }
 
+/// Says why every Install button is off when the instance's content can't be read, and offers Retry
+pub(super) fn ownership_banner(on_retry: EventHandler<()>) -> Element {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .spacing(10.)
+        .padding(Gaps::new_symmetric(8., 12.))
+        .corner_radius(rounded(8.))
+        .background(colors::component_bg())
+        .border(border_all_color(1., colors::component_border()))
+        .child(
+            Icon::new(IconType::AlertCircle)
+                .size(16.)
+                .color(colors::code_error()),
+        )
+        .child(
+            label()
+                .text(t("oneclient.browser.package.load_failed"))
+                .width(Size::flex(1.0))
+                .font_size(text_size(12.))
+                .color(colors::fg_primary()),
+        )
+        .child(
+            Button::new()
+                .secondary()
+                .small()
+                .on_press(move |_| on_retry.call(()))
+                .child(Icon::new(IconType::RefreshCw01).size(13.))
+                .text(t("oneclient.common.retry")),
+        )
+        .into_element()
+}
+
 pub(super) fn empty_state() -> impl IntoElement {
     rect()
         .width(Size::fill())

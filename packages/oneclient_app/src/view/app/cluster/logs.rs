@@ -317,7 +317,7 @@ impl Component for ClusterLogs {
                 pane_width.set_if_modified(event.area.width());
             })
             .child(top_bar(
-                files.clone(),
+                files,
                 selected_info.clone(),
                 folder,
                 selected,
@@ -727,8 +727,6 @@ impl Component for LogPicker {
 
         let category = self.category;
         let label_text = self.label.clone();
-        let files = self.files.clone();
-        let on_select = self.on_select.clone();
         // Stays usable with an empty list the category selector lives inside the panel
         let requested_open = open();
         let (is_open, escape) = use_transient_escape(OVERLAY_MAX_LEVEL, requested_open);
@@ -737,38 +735,6 @@ impl Component for LogPicker {
         if requested_open && !is_open {
             open.set(false);
         }
-
-        let query = SearchQuery::new(&filter.read());
-        let no_files = files.is_empty();
-        let rows: Vec<Element> = files
-            .into_iter()
-            .filter(|f| query.matches(&f.name) || query.matches(kind_badge(f.kind)))
-            .map(|file| {
-                let on_select = on_select.clone();
-                let path = file.path.clone();
-                PickerRow {
-                    file,
-                    on_press: (move |_: Event<PressEventData>| {
-                        on_select.call(path.clone());
-                        open.set(false);
-                    })
-                    .into(),
-                }
-                .into_element()
-            })
-            .collect();
-        let available_list_height = if is_open {
-            let window_height = Platform::get().current_window().root_size.read().height;
-            trigger_bottom().map_or(PICKER_LIST_MAX_H, |bottom| {
-                // Leave room for the category tabs, search field and the window gutter.
-                (window_height - bottom - 104.).clamp(0., PICKER_LIST_MAX_H)
-            })
-        } else {
-            PICKER_LIST_MAX_H
-        };
-        let list_h = ((rows.len() as f32 * (PICKER_ROW_H + PICKER_ROW_SPACING))
-            - PICKER_ROW_SPACING)
-            .clamp(0., available_list_height);
 
         rect()
             .width(self.width.clone())
@@ -824,7 +790,37 @@ impl Component for LogPicker {
                             .color(colors::fg_secondary()),
                     ),
             )
+            // Rows are built only while the panel is open: rotated logs add up to a long list
             .maybe_child(is_open.then(|| {
+                let query = SearchQuery::new(&filter.read());
+                let no_files = self.files.is_empty();
+                let rows: Vec<Element> = self
+                    .files
+                    .iter()
+                    .filter(|f| query.matches(&f.name) || query.matches(kind_badge(f.kind)))
+                    .map(|file| {
+                        let on_select = self.on_select.clone();
+                        let path = file.path.clone();
+                        PickerRow {
+                            file: file.clone(),
+                            on_press: (move |_: Event<PressEventData>| {
+                                on_select.call(path.clone());
+                                open.set(false);
+                            })
+                            .into(),
+                        }
+                        .into_element()
+                    })
+                    .collect();
+                let window_height = Platform::get().current_window().root_size.read().height;
+                let available_list_height = trigger_bottom().map_or(PICKER_LIST_MAX_H, |bottom| {
+                    // Leave room for the category tabs, search field and the window gutter.
+                    (window_height - bottom - 104.).clamp(0., PICKER_LIST_MAX_H)
+                });
+                let list_h = ((rows.len() as f32 * (PICKER_ROW_H + PICKER_ROW_SPACING))
+                    - PICKER_ROW_SPACING)
+                    .clamp(0., available_list_height);
+
                 rect()
                     .height(Size::px(0.))
                     .width(Size::px(0.))

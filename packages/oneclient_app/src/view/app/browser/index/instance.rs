@@ -2,6 +2,7 @@
 //! results as its content pages, so adding content never looks like leaving the instance.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use oneclient_content::packages::types::ProjectSummary;
 
@@ -121,7 +122,7 @@ pub(super) struct InstanceBrowse {
     /// way, so switching provider never slides the provider switch or the sort picker.
     pub side_slot: bool,
     pub packages: Vec<ProjectSummary>,
-    pub installed: InstalledMap,
+    pub installed: Rc<InstalledMap>,
     pub ownership_ready: bool,
     pub add_to_cluster: bool,
     pub search_override: Option<SearchOverride>,

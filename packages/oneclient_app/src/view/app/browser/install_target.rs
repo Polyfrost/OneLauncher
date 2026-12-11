@@ -7,11 +7,12 @@ use crate::hooks::{
     ClusterAction, VERSIONS_PAGE_SIZE, bundle_overrides_map, bundles_with_status_items,
     cluster_content_items, mutation_error, mutation_is_running, mutation_ok, query_error,
     query_is_busy, settled_or_loading, use_bundle_overrides, use_bundles_with_status,
-    use_cluster_content, use_cluster_mutation, use_clusters, use_dispatch,
+    use_cluster_content, use_cluster_mutation, use_clusters, use_dispatch, use_installs_snapshot,
     use_package_versions_when,
 };
 use crate::i18n::{t, tf};
 use crate::install::IncompatibleMode;
+use crate::state::InstallState;
 use crate::view::app::ClusterPickerModal;
 use crate::view::app::cluster::dialog;
 
@@ -89,6 +90,20 @@ enum TargetIntent {
     Enable(ClusterAction),
     BundleConflict(PendingBundledInstall),
     Install(String),
+    /// This project is already being installed on the chosen instance
+    Busy,
+}
+
+/// The card that opened the picker names no instance, so it can't tell. A data pack goes into a
+/// world, and the same pack may be on its way into another one
+fn installing_on(
+    installs: &InstallState,
+    kind: ContentType,
+    cluster_id: i64,
+    provider: ProviderId,
+    project_id: &str,
+) -> bool {
+    kind != ContentType::DataPack && installs.is_installing(cluster_id, provider, project_id)
 }
 
 fn target_intent(
@@ -161,6 +176,15 @@ impl Component for SelectedInstall {
         let mut pending_conflict = use_state(|| None::<PendingBundledInstall>);
         let mut followup = use_state(|| false);
         let mut started = use_state(|| false);
+        // Set once an install was seen running here: afterwards the next one waits for a press, so a
+        // failed or held back install is never repeated on its own
+        let mut waited = use_state(|| false);
+        let installs = use_installs_snapshot();
+        // Our own install counts as running too once started
+        let busy = !started() && installing_on(&installs, kind, cluster_id, provider, &project_id);
+        if busy && !*waited.peek() {
+            waited.set(true);
+        }
         let latest = self.install.version.is_none();
         let versions = use_package_versions_when(
             latest,
@@ -217,28 +241,36 @@ impl Component for SelectedInstall {
         } else {
             None
         };
-        let intent = ownership_ready
-            .then(|| {
-                target_intent(
-                    &self.install,
-                    provider,
-                    cluster_id,
-                    installed.as_ref(),
-                    result
-                        .as_ref()
-                        .and_then(|value| value.as_ref().ok())
-                        .map(String::as_str),
-                )
-            })
-            .flatten();
+        let intent = if busy {
+            Some(TargetIntent::Busy)
+        } else {
+            ownership_ready
+                .then(|| {
+                    target_intent(
+                        &self.install,
+                        provider,
+                        cluster_id,
+                        installed.as_ref(),
+                        result
+                            .as_ref()
+                            .and_then(|value| value.as_ref().ok())
+                            .map(String::as_str),
+                    )
+                })
+                .flatten()
+        };
         let on_close = self.on_close.clone();
         let install_close = on_close.clone();
         let install_project = project_id.clone();
         let instance_name = crate::utils::instance_display_name(&self.cluster);
         let toast_instance = instance_name.clone();
+        let press_dispatch = dispatch.clone();
         use_side_effect_with_deps(&intent, move |intent| {
             let Some(intent) = intent else { return };
-            if *started.peek() || matches!(intent, TargetIntent::Enable(_)) {
+            if *started.peek()
+                || matches!(intent, TargetIntent::Enable(_) | TargetIntent::Busy)
+                || (*waited.peek() && matches!(intent, TargetIntent::Install(_)))
+            {
                 return;
             }
             started.set(true);
@@ -286,7 +318,7 @@ impl Component for SelectedInstall {
                     );
                     install_close.call(());
                 }
-                TargetIntent::Enable(_) => {}
+                TargetIntent::Enable(_) | TargetIntent::Busy => {}
             }
         });
         let done =
@@ -327,6 +359,34 @@ impl Component for SelectedInstall {
         let running = mutation_is_running(&enable);
         let on_back = self.on_back.clone();
         let (body, control, primary) = match intent {
+            Some(TargetIntent::Busy) => (
+                instance_name,
+                Some(centered_spinner(t("oneclient.browser.index.card.installing")).into_element()),
+                Button::new()
+                    .primary()
+                    .enabled(false)
+                    .text(t("oneclient.common.install")),
+            ),
+            Some(TargetIntent::Install(version)) if waited() && !datapack => {
+                let install_project = project_id.clone();
+                let close = self.on_close.clone();
+                let button = Button::new()
+                    .primary()
+                    .text(t("oneclient.common.install"))
+                    .on_press(move |_| {
+                        started.set(true);
+                        press_dispatch.install_package(
+                            cluster_id,
+                            provider,
+                            install_project.clone(),
+                            version.clone(),
+                            None,
+                            IncompatibleMode::Ask,
+                        );
+                        close.call(());
+                    });
+                (instance_name, None, button)
+            }
             Some(TargetIntent::Enable(action)) => {
                 let button = Button::new()
                     .primary()
@@ -397,7 +457,12 @@ impl Component for SelectedInstall {
             [
                 Button::new()
                     .secondary()
-                    .text(t("oneclient.common.cancel"))
+                    // Closing leaves a running install alone, so it must not read as cancelling it
+                    .text(if busy {
+                        t("oneclient.common.close")
+                    } else {
+                        t("oneclient.common.cancel")
+                    })
                     .on_press({
                         let close = self.on_close.clone();
                         move |_| close.call(())
@@ -442,6 +507,24 @@ mod tests {
             }],
             unversioned_enabled: None,
         }
+    }
+
+    #[test]
+    fn an_install_running_on_the_chosen_instance_blocks_only_that_instance() {
+        let mut installs = InstallState::default();
+        installs.begin(3, ProviderId::Modrinth, "sodium".into());
+        let busy = |installs: &InstallState, kind, cluster, project| {
+            installing_on(installs, kind, cluster, ProviderId::Modrinth, project)
+        };
+
+        assert!(busy(&installs, ContentType::Mod, 3, "sodium"));
+        assert!(!busy(&installs, ContentType::Mod, 4, "sodium"));
+        assert!(!busy(&installs, ContentType::Mod, 3, "lithium"));
+        // Another world can still take the same data pack
+        assert!(!busy(&installs, ContentType::DataPack, 3, "sodium"));
+
+        installs.finish(3, ProviderId::Modrinth, "sodium");
+        assert!(!busy(&installs, ContentType::Mod, 3, "sodium"));
     }
 
     #[test]

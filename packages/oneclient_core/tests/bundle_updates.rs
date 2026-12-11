@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
+use oneclient_common::domain::{ContentType, GameLoader, PackageUpdateMode, ProviderId};
 use oneclient_content::ContentCtx;
 use oneclient_content::bundles::{
     BundleFile, BundleFileKind, BundleFileType, BundleManifest, check_bundle_updates,
@@ -14,7 +14,7 @@ use oneclient_content::bundles::{
     set_bundle_package_removed, wanted_bundle_files,
 };
 use oneclient_core::LauncherState;
-use oneclient_core::clusters::CreateClusterOptions;
+use oneclient_core::clusters::{ClusterUpdate, CreateClusterOptions, set_loader_update_policy};
 use oneclient_db::dao::cluster::ClusterMigration;
 use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bisect as bisect_dao,
@@ -4179,4 +4179,70 @@ async fn the_running_copy_stays_on_through_a_second_bundle_update() {
         .enabled
         != 0;
     assert!(v3_enabled);
+}
+
+async fn loader_after_bundle_apply(policy: Option<PackageUpdateMode>) -> Option<String> {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(true)]))
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    state
+        .clusters
+        .update(
+            cluster_id,
+            ClusterUpdate::default().loader_version("0.15.0"),
+        )
+        .await
+        .unwrap();
+    if let Some(policy) = policy {
+        set_loader_update_policy(&state, cluster_id, policy)
+            .await
+            .unwrap();
+    }
+
+    let result = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.failures().count(), 0);
+
+    state
+        .clusters
+        .get(cluster_id)
+        .await
+        .unwrap()
+        .mc_loader_version
+}
+
+#[tokio::test]
+async fn a_picked_older_loader_survives_a_bundle_apply() {
+    assert_eq!(
+        loader_after_bundle_apply(Some(PackageUpdateMode::Skip))
+            .await
+            .as_deref(),
+        Some("0.15.0")
+    );
+}
+
+#[tokio::test]
+async fn a_prompted_loader_is_not_raised_silently_by_a_bundle_apply() {
+    assert_eq!(
+        loader_after_bundle_apply(Some(PackageUpdateMode::Prompt))
+            .await
+            .as_deref(),
+        Some("0.15.0")
+    );
+}
+
+#[tokio::test]
+async fn an_automatic_loader_is_raised_to_the_bundle_loader() {
+    assert_eq!(
+        loader_after_bundle_apply(None).await.as_deref(),
+        Some("0.16.0")
+    );
 }

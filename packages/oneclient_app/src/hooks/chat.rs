@@ -527,6 +527,7 @@ async fn add_polyplus(actions: &Actions, invite_id: i32) -> bool {
             &content,
         )
         .await?
+        .found()
         .ok_or_else(|| anyhow::anyhow!("no Poly+ version fits this cluster"))?;
 
         let install = oneclient_core::install::install_package(

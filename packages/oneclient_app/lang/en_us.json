@@ -101,6 +101,7 @@
   "oneclient.actions.migration_import.body": "Copied your files from %s.",
   "oneclient.actions.migration_import.title": "Import complete",
   "oneclient.actions.missing_mod.no_match": "No version of %s for this cluster's Minecraft version and loader is on Modrinth.",
+  "oneclient.actions.missing_mod.no_project": "No mod called %s is on Modrinth.",
   "oneclient.actions.missing_mod.no_match_range": "No version of %s on Modrinth matches both this cluster and the version the other mods ask for.",
   "oneclient.actions.missing_mod.title": "Could not find %s",
   "oneclient.actions.modpacks.a_file": "a file",

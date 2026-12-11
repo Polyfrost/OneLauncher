@@ -13,7 +13,7 @@ use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
 use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
-use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
+use crate::bundles::updates::prefetch_until;
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
@@ -1596,12 +1596,12 @@ pub async fn install_cluster_bundles(
         "installing enabled bundle content"
     );
     let deadline = match deadline {
-        Some(given) if !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? => {
+        Some(_) if !has_live_bundle_content(cluster_id, ctx).await? => {
             tracing::info!(
                 cluster_id,
-                "first bundle install, allowing extra time before launch"
+                "no bundle content installed yet, waiting for the downloads before launch"
             );
-            Some(given.max(Instant::now() + FIRST_BUNDLE_INSTALL_BUDGET))
+            None
         }
         deadline => deadline,
     };
@@ -1620,6 +1620,55 @@ pub async fn install_cluster_bundles(
         );
     }
     restore_needed_hidden_libraries(cluster_id, &archives, ctx).await
+}
+
+async fn has_live_bundle_content(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<bool> {
+    Ok(bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+        .await?
+        .iter()
+        .any(|row| row.enabled != 0))
+}
+
+#[tracing::instrument(level = "debug", skip(bundles, ctx))]
+pub async fn bundle_content_missing(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<bool> {
+    let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
+        return Ok(false);
+    };
+    if has_live_bundle_content(cluster_id, ctx).await? {
+        return Ok(false);
+    }
+    let loader = GameLoader::from_repr(cluster.mc_loader as u8).ok_or_else(|| {
+        ContentError::InvalidData {
+            reason: format!("unknown loader {}", cluster.mc_loader),
+        }
+    })?;
+
+    let archives = bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    let accepted = accepted_bundles(cluster_id, ctx).await?;
+    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    let suppressors =
+        overrides_outside_declined(cluster_id, &archives, overrides.clone(), ctx).await?;
+    let present = PresentContent::load(cluster_id, ctx).await?;
+
+    Ok(archives.iter().any(|archive| {
+        let taken = takes_bundle(archive, &accepted);
+        archive.manifest.files.iter().any(|file| {
+            let package_id = file.kind.package_id();
+            wants_file(
+                file,
+                find_override(&overrides, &archive.manifest.name, &package_id)
+                    .or_else(|| find_user_suppression(&suppressors, &package_id)),
+                taken,
+            ) && find_user_suppression(&overrides, &package_id) != Some(OverrideType::Removed)
+                && !present.contains(file)
+        })
+    }))
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]

@@ -67,6 +67,11 @@ pub enum GameError {
     )]
     ModLinkFailed(String),
 
+    #[error(
+        "OneClient's mods for this instance couldn't be downloaded, so the game would start without any of them. Check your connection (turn off VPN or proxy, allow OneClient in your antivirus) and launch again; finished downloads are kept"
+    )]
+    BundleContentMissing,
+
     #[error("failed to spawn the game process: {0}")]
     Spawn(String),
 

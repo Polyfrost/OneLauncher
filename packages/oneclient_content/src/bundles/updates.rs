@@ -58,8 +58,6 @@ impl Default for Prefetches {
 }
 
 pub const BUNDLE_APPLY_BUDGET: Duration = Duration::from_secs(60);
-/// Longer launch budget for an instance with no bundle files yet, so it doesn't start with an empty mods folder
-pub(crate) const FIRST_BUNDLE_INSTALL_BUDGET: Duration = Duration::from_secs(5 * 60);
 
 fn prefetch_key(file: &BundleFile) -> String {
     let sha1 = match &file.kind {

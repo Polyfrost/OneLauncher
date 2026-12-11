@@ -8,10 +8,10 @@ use std::sync::atomic::Ordering;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_content::ContentCtx;
 use oneclient_content::bundles::{
-    BundleFile, BundleFileKind, BundleFileType, BundleManifest, check_bundle_updates,
-    get_bundles_with_update_status, install_cluster_bundles, on_user_disable_artifact,
-    on_user_enable_artifact, on_user_remove_artifact, set_bundle_package_enabled,
-    set_bundle_package_removed, wanted_bundle_files,
+    BundleFile, BundleFileKind, BundleFileType, BundleManifest, bundle_content_missing,
+    check_bundle_updates, get_bundles_with_update_status, install_cluster_bundles,
+    on_user_disable_artifact, on_user_enable_artifact, on_user_remove_artifact,
+    set_bundle_package_enabled, set_bundle_package_removed, wanted_bundle_files,
 };
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::CreateClusterOptions;
@@ -2955,6 +2955,128 @@ async fn first_launch_install_waits_past_the_deadline() {
         "an instance with no bundle content yet must not launch without it"
     );
     assert_eq!(connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn launch_install_waits_when_only_switched_off_bundle_content_is_tracked() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 181) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, Some(std::time::Duration::from_millis(1000))).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+    oneclient_content::bundles::set_artifact_enabled_to(cluster_id, HASH, false, &ctx)
+        .await
+        .unwrap();
+
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+
+    assert!(
+        linked(&state, cluster_id, &sha1).await,
+        "nothing live means the launch would start an empty mods folder"
+    );
+    assert!(
+        !bundle_content_missing(cluster_id, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+    );
+}
+
+async fn untouched_cluster(state: &LauncherState) -> i64 {
+    let global = state.settings.read().global_game_settings.clone();
+    state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Untouched", MC_VERSION, GameLoader::Fabric),
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn a_first_install_that_downloads_nothing_leaves_bundle_content_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 197) as u8).collect();
+    let wrong_sha1 = polyio::sha1_bytes(b"cut off mid download");
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, None).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![github_mod_served(&url, &wrong_sha1, size)]),
+    )
+    .await;
+    let untouched = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    install_cluster_bundles(untouched, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+
+    assert!(!linked(&state, untouched, &wrong_sha1).await);
+    assert!(
+        bundle_content_missing(untouched, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap(),
+        "a launch now would start Fabric with an empty mods folder"
+    );
+}
+
+#[tokio::test]
+async fn bundle_content_is_not_missing_once_installed() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 199) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, None).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let untouched = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+
+    assert!(
+        bundle_content_missing(untouched, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+    );
+    install_cluster_bundles(untouched, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+
+    assert!(linked(&state, untouched, &sha1).await);
+    assert!(
+        !bundle_content_missing(untouched, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn bundle_content_removed_by_the_user_is_not_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 211) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, None).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let untouched = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+
+    set_bundle_package_removed(untouched, BUNDLE, GITHUB_MOD_ID, None, true, &ctx)
+        .await
+        .unwrap();
+
+    assert!(
+        !bundle_content_missing(untouched, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]

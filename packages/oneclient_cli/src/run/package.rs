@@ -1414,7 +1414,6 @@ async fn add_one(
                 "no version of {id} for {}'s Minecraft version and loader is on Modrinth",
                 found.name
             ),
-            ModLookup::NoProject => bail!("no mod called {id} is on Modrinth"),
         };
         (
             target.project_id,

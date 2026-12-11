@@ -1402,9 +1402,6 @@ impl Actions {
                         ModLookup::NoVersion { ranged: true } => {
                             tf("oneclient.actions.missing_mod.no_match_range", &[&name])
                         }
-                        ModLookup::NoProject => {
-                            tf("oneclient.actions.missing_mod.no_project", &[&name])
-                        }
                         _ => tf("oneclient.actions.missing_mod.no_match", &[&name]),
                     })
                     .error()

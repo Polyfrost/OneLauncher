@@ -179,7 +179,6 @@ pub struct ModInstallTarget {
 pub enum ModLookup {
     Found(ModInstallTarget),
     NoVersion { ranged: bool },
-    NoProject,
 }
 
 impl ModLookup {
@@ -187,7 +186,7 @@ impl ModLookup {
     pub fn found(self) -> Option<ModInstallTarget> {
         match self {
             Self::Found(target) => Some(target),
-            Self::NoVersion { .. } | Self::NoProject => None,
+            Self::NoVersion { .. } => None,
         }
     }
 }
@@ -221,7 +220,7 @@ pub async fn find_mod_for_cluster(
     }
 
     let Some((project_id, name)) = project else {
-        return Ok(ModLookup::NoProject);
+        return Ok(ModLookup::NoVersion { ranged: false });
     };
 
     let Some(version) = pick_mod_version(provider, &project_id, range, &cluster, ctx).await? else {

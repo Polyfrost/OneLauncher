@@ -332,6 +332,11 @@ fn main() {
             launch_config.with_plugin(platform::frame::FramePlugin(settings.window_frame_fix));
     }
 
+    #[cfg(target_os = "linux")]
+    if start_maximized {
+        launch_config = launch_config.with_plugin(platform::MaximizeOnShowPlugin::default());
+    }
+
     if show_tray_icon {
         launch_config = launch_config.with_tray(platform::tray::build, platform::tray::handle);
     }

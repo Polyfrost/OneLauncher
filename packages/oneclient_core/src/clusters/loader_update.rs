@@ -93,12 +93,21 @@ pub async fn set_loader_version(
             return Err(err.into());
         }
     };
-    if skipped
-        && matches!(cluster.mc_loader, GameLoader::Fabric | GameLoader::Ornithe)
-        && matches!(available_loader_update(state, &cluster).await, Ok(None))
-        && state.clusters.get(cluster_id).await?.mc_loader_version == cluster.mc_loader_version
-    {
+    let no_newer = matches!(available_loader_update(state, &cluster).await, Ok(None))
+        && state.clusters.get(cluster_id).await?.mc_loader_version == cluster.mc_loader_version;
+    if skipped && no_newer {
         set_loader_update_policy(state, cluster_id, PackageUpdateMode::Automatic).await?;
+    }
+    if no_newer && matches!(cluster.mc_loader, GameLoader::Fabric | GameLoader::Ornithe) {
+        flag_dao::clear(&state.services.db, cluster_id, ClusterFlag::LoaderPick).await?;
+    } else {
+        flag_dao::set(
+            &state.services.db,
+            cluster_id,
+            ClusterFlag::LoaderPick,
+            cluster.mc_loader_version.as_deref(),
+        )
+        .await?;
     }
     Ok(cluster)
 }

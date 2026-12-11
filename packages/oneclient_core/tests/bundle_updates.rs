@@ -4187,20 +4187,26 @@ async fn the_running_copy_stays_on_through_a_second_bundle_update() {
     assert!(v3_enabled);
 }
 
-async fn loader_after_bundle_apply(policy: Option<PackageUpdateMode>) -> Option<String> {
+async fn loader_after_bundle_apply(
+    policy: Option<PackageUpdateMode>,
+    picked: bool,
+) -> Option<String> {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(true)]))
         .await
         .unwrap();
     let cluster_id = cluster_with_tracked_mod(&state).await;
-    state
-        .clusters
-        .update(
-            cluster_id,
-            ClusterUpdate::default().loader_version("0.15.0"),
-        )
-        .await
-        .unwrap();
+    if picked {
+        set_loader_version(&state, cluster_id, "0.15.0".to_string())
+            .await
+            .unwrap();
+    } else {
+        state
+            .clusters
+            .update(cluster_id, ClusterUpdate::default().loader_version("0.15.0"))
+            .await
+            .unwrap();
+    }
     if let Some(policy) = policy {
         set_loader_update_policy(&state, cluster_id, policy)
             .await
@@ -4228,7 +4234,15 @@ async fn loader_after_bundle_apply(policy: Option<PackageUpdateMode>) -> Option<
 #[tokio::test]
 async fn a_picked_older_loader_survives_a_bundle_apply() {
     assert_eq!(
-        loader_after_bundle_apply(Some(PackageUpdateMode::Skip))
+        loader_after_bundle_apply(None, true).await.as_deref(),
+        Some("0.15.0")
+    );
+}
+
+#[tokio::test]
+async fn a_picked_loader_survives_a_bundle_apply_under_a_prompt_policy() {
+    assert_eq!(
+        loader_after_bundle_apply(Some(PackageUpdateMode::Prompt), true)
             .await
             .as_deref(),
         Some("0.15.0")
@@ -4236,21 +4250,17 @@ async fn a_picked_older_loader_survives_a_bundle_apply() {
 }
 
 #[tokio::test]
-async fn a_prompted_loader_is_not_raised_silently_by_a_bundle_apply() {
-    assert_eq!(
-        loader_after_bundle_apply(Some(PackageUpdateMode::Prompt))
-            .await
-            .as_deref(),
-        Some("0.15.0")
-    );
-}
-
-#[tokio::test]
-async fn an_automatic_loader_is_raised_to_the_bundle_loader() {
-    assert_eq!(
-        loader_after_bundle_apply(None).await.as_deref(),
-        Some("0.16.0")
-    );
+async fn an_unpicked_loader_is_raised_to_the_bundle_loader_under_any_policy() {
+    for policy in [
+        None,
+        Some(PackageUpdateMode::Prompt),
+        Some(PackageUpdateMode::Skip),
+    ] {
+        assert_eq!(
+            loader_after_bundle_apply(policy, false).await.as_deref(),
+            Some("0.16.0")
+        );
+    }
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ use oneclient_db::dao::cluster_flag::{self as flag_dao, ClusterFlag};
 use oneclient_db::dao::cluster_optional_mod as optional_dao;
 use oneclient_db::models::ClusterPatch;
 use oneclient_db::models::{
-    BundleTrackedArtifactRow, ClusterBundleOverrideRow, ClusterKind, ClusterRow, OptionalModStatus,
+    BundleTrackedArtifactRow, ClusterBundleOverrideRow, ClusterRow, OptionalModStatus,
     OverrideType, SeenStatus,
 };
 use oneclient_events::GroupedProgressChild;
@@ -39,7 +39,7 @@ use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
-use oneclient_common::domain::{ContentType, GameLoader, PackageUpdateMode, ProviderId};
+use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 
 static CLUSTER_UPDATE_LOCKS: OnceLock<Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>> = OnceLock::new();
 
@@ -1063,19 +1063,8 @@ async fn sync_cluster_loader_version_from_bundles(
 }
 
 async fn keeps_chosen_loader(cluster: &ClusterRow, ctx: &ContentCtx) -> ContentResult<bool> {
-    if cluster.mc_loader_version.is_none() {
-        return Ok(false);
-    }
-    let policy = flag_dao::get(&ctx.db, cluster.id, ClusterFlag::LoaderUpdate)
-        .await?
-        .as_deref()
-        .and_then(PackageUpdateMode::parse)
-        .unwrap_or(if cluster.kind() == ClusterKind::OneClient {
-            PackageUpdateMode::Automatic
-        } else {
-            PackageUpdateMode::Prompt
-        });
-    Ok(policy != PackageUpdateMode::Automatic)
+    let pick = flag_dao::get(&ctx.db, cluster.id, ClusterFlag::LoaderPick).await?;
+    Ok(pick.is_some() && pick == cluster.mc_loader_version)
 }
 
 #[tracing::instrument(level = "debug", skip(bundles, ctx))]

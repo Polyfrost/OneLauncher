@@ -7,7 +7,6 @@ pub enum ClusterFlag {
     ResetUnfinished,
     BundleJavaOverride,
     LoaderUpdate,
-    /// The loader version the user picked by hand, which bundle updates keep while it is current
     LoaderPick,
     LastAccount,
     SkipAccountPrompt,

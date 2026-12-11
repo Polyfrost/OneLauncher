@@ -4,7 +4,7 @@ use std::{
 };
 
 use freya::{
-    animation::{AnimNum, Ease, Function, OnCreation, use_animation},
+    animation::{AnimNum, Ease, Function, OnChange, OnCreation, use_animation_with_dependencies},
     prelude::*,
 };
 
@@ -81,18 +81,29 @@ pub fn overlay_is_topmost(level: u8) -> bool {
 
 /// Entry progress of a panel inside an [`OverlayPopup`], for [`popup_surface`].
 pub fn use_popup_intro() -> f32 {
-    let intro = use_animation(|conf| {
-        conf.on_creation(OnCreation::Run);
+    popup_intro_progress(None)
+}
+
+fn popup_intro_progress(external: Option<f32>) -> f32 {
+    let animations_enabled = popup_animations_enabled();
+    let intro = use_animation_with_dependencies(&external.is_some(), |conf, &controlled| {
+        if controlled {
+            conf.on_change(OnChange::Finish);
+        } else {
+            conf.on_creation(OnCreation::Run).on_change(OnChange::Rerun);
+        }
         AnimNum::new(0., 1.)
             .time(220)
             .ease(Ease::Out)
             .function(Function::Cubic)
     });
-    if popup_animations_enabled() {
-        intro.read().value()
-    } else {
-        1.
-    }
+    external.unwrap_or_else(|| {
+        if animations_enabled {
+            intro.read().value()
+        } else {
+            1.
+        }
+    })
 }
 
 pub(super) fn popup_animations_enabled() -> bool {
@@ -397,8 +408,7 @@ impl Component for OverlayPopup {
             use_overlay_level_id(level, Some(EscapeScope::Dialog(a11y_id, previous_focus)));
         let offset = escape.dialog_offset(level);
 
-        let intro = use_popup_intro();
-        let progress = self.intro_progress.unwrap_or(intro);
+        let progress = popup_intro_progress(self.intro_progress);
 
         let scrim_alpha = if self.backdrop {
             if colors::active_theme().liquid_glass {

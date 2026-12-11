@@ -279,14 +279,16 @@ impl Component for AnimatedAppOutlet {
         };
 
         let chrome_opacity = if kind == Enter::Up { p } else { 1.0 };
+        let liquid_glass = theme::colors::active_theme().liquid_glass;
 
         let (content_dy, content_opacity) = if anim_finished || matches!(kind, Enter::None) {
             (0., 1.)
         } else {
+            let alpha = if liquid_glass { 1. } else { p };
             match kind {
                 Enter::None => (0., 1.),
-                Enter::Up => ((1. - p) * 48., p),
-                Enter::Fade => ((1. - p) * 22., p),
+                Enter::Up => ((1. - p) * 48., alpha),
+                Enter::Fade => ((1. - p) * 22., alpha),
                 Enter::Slide => ((1. - p) * 32., 1.),
             }
         };
@@ -306,7 +308,9 @@ impl Component for AnimatedAppOutlet {
 
         let back = (!is_home).then(|| {
             rect()
-                .opacity(if fullscreen { 1. } else { chrome_opacity })
+                .maybe(!fullscreen && !liquid_glass, |el| {
+                    el.opacity(chrome_opacity)
+                })
                 .child(
                     back_button(&back_title, || navigate_back(false))
                         .margin(Gaps::new(0., 0., 0., 32.)),

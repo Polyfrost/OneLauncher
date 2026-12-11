@@ -3,10 +3,15 @@ use std::time::Instant;
 use freya::prelude::*;
 use skia_safe::{Color4f, Paint, TileMode, gradient};
 
+pub(super) type Cursor = State<Option<(f32, f32)>>;
+
+pub(super) fn cursor_moved((old_x, old_y): (f32, f32), (x, y): (f32, f32)) -> bool {
+    (x - old_x).powi(2) + (y - old_y).powi(2) >= 0.25
+}
+
 #[derive(PartialEq)]
 pub(super) struct Reflection {
-    pub cursor: State<Option<(usize, f32, f32)>>,
-    pub index: usize,
+    pub cursor: Cursor,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -38,11 +43,7 @@ impl Component for Reflection {
     fn render(&self) -> impl IntoElement {
         let light_theme = crate::theme::colors::is_light();
         let animate = crate::motion::use_animations_enabled();
-        let point = self
-            .cursor
-            .read()
-            .filter(|p| p.0 == self.index)
-            .map(|(_, x, y)| (x, y));
+        let point = *self.cursor.read();
         let mut pose = use_state(Light::default);
         let mut target = use_state(Light::default);
         let mut running = use_state(|| false);
@@ -71,14 +72,16 @@ impl Component for Reflection {
             let ticker = ticker.clone();
             spawn(async move {
                 let window = Platform::get().current_window();
+                let clock = AnimationClock::get();
                 let mut last = Instant::now();
                 loop {
                     window.request_redraw();
                     ticker.tick().await;
                     let now = Instant::now();
                     let goal = *target.peek();
-                    let next = pose.peek().approach(goal, (now - last).as_secs_f32());
+                    let dt = clock.correct_elapsed_duration(now - last).as_secs_f32();
                     last = now;
+                    let next = pose.peek().approach(goal, dt);
                     if next.settled(goal) {
                         pose.set_if_modified(goal);
                         break;
@@ -140,6 +143,13 @@ impl Component for Reflection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflection_ignores_movement_under_half_a_pixel() {
+        assert!(!cursor_moved((10., 20.), (10.2, 20.3)));
+        assert!(cursor_moved((10., 20.), (10.5, 20.)));
+        assert!(cursor_moved((10., 20.), (9.625, 20.375)));
+    }
 
     #[test]
     fn reflection_tracks_elapsed_time_across_refresh_rates() {

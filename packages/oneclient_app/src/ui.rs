@@ -354,6 +354,7 @@ pub(crate) fn sidebar_motion_layer(
     let (slide, progress) = motion;
     // Avoid a blank frame when the route and animation start in the same update.
     let opacity = 0.42 + 0.58 * progress;
+    let liquid_glass = crate::theme::colors::active_theme().liquid_glass;
     rect()
         .width(Size::fill())
         .height(Size::fill())
@@ -364,7 +365,7 @@ pub(crate) fn sidebar_motion_layer(
             rect()
                 .width(Size::fill())
                 .height(Size::fill())
-                .opacity(opacity)
+                .maybe(!liquid_glass, |el| el.opacity(opacity))
                 .child(child),
         )
 }

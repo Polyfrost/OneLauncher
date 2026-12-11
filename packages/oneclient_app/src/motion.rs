@@ -74,7 +74,7 @@ pub(crate) fn use_menu_slide<T: Clone + PartialEq + 'static>(
     let enabled = use_animations_enabled();
     let mut previous = use_state(|| selection.clone());
     let mut distance = use_state(|| 0.);
-    let anim = use_animation(|_| {
+    let mut anim = use_animation(|_| {
         AnimNum::new(0., 1.)
             .time(240)
             .ease(Ease::Out)
@@ -86,10 +86,20 @@ pub(crate) fn use_menu_slide<T: Clone + PartialEq + 'static>(
     };
     if let Some(shift) = shift {
         previous.set(selection.clone());
-        distance.set(if enabled { shift } else { 0. });
         if enabled && shift != 0. {
-            anim.run(AnimDirection::Forward);
+            let from = if *anim.is_running().peek() {
+                *distance.peek() * (1. - anim.peek().value())
+            } else {
+                shift
+            };
+            distance.set(from);
+            anim.start();
+        } else {
+            distance.set(0.);
+            anim.finish();
         }
+    } else if !enabled && *anim.is_running().peek() {
+        anim.finish();
     }
     if enabled && *distance.peek() != 0. {
         *distance.peek() * (1. - anim.read().value())

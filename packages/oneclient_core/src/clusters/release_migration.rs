@@ -296,7 +296,7 @@ async fn copy_settings(from: &Path, to: &Path, bundled: &HashSet<String>) -> Lau
     let mut copied = 0;
     for name in SYNCED_SETTINGS {
         let src = from.join(name);
-        let Ok(meta) = polyio::symlink_metadata(&src).await else {
+        let Ok(meta) = polyio::stat(&src).await else {
             continue;
         };
         let dst = to.join(name);

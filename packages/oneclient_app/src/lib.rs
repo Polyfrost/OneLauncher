@@ -8,6 +8,7 @@ mod assets;
 pub mod chat;
 mod components;
 pub mod disable;
+mod emoji;
 pub mod essential;
 pub mod invite_join;
 pub mod events;

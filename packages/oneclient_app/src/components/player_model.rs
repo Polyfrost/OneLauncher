@@ -21,7 +21,7 @@ use plusrenderer::{Affine, Arms, BodySlot, Camera, Scene, bundle};
 use skia_safe::vertices::VertexMode;
 use skia_safe::{
     AlphaType, BlendMode, Canvas, ColorType, Data, FilterMode, ImageInfo, Matrix, MipmapMode,
-    Paint, Point, SamplingOptions, Surface, TileMode, Vertices, images, surfaces,
+    Paint, Point, RuntimeEffect, SamplingOptions, Surface, TileMode, Vertices, images, surfaces,
 };
 
 use super::cosmetic_bundle::{CosmeticBundle, EngineAsset, Pixels};
@@ -892,7 +892,7 @@ impl EffectQuad {
         let Some(shader) = textures
             .get(self.texture)
             .and_then(Option::as_ref)
-            .and_then(texture_shader)
+            .and_then(|image| texture_shader(image, &Matrix::new_identity(), None))
         else {
             return;
         };
@@ -912,11 +912,65 @@ impl EffectQuad {
     }
 }
 
+thread_local! {
+    static SMOOTH_TEXELS: Option<RuntimeEffect> = RuntimeEffect::make_for_shader(
+        "uniform shader image; uniform float2 k;
+        half4 main(float2 p) {
+            float2 q = p - 0.5;
+            return image.eval(floor(q) + clamp((fract(q) - 0.5) * k + 0.5, 0, 1) + 0.5);
+        }",
+        None,
+    )
+    .ok();
+}
+
 /// Samples an image by coordinates from 0 to 1
-fn texture_shader(image: &SkImage) -> Option<skia_safe::Shader> {
-    let sampling = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
-    let to_uv = Matrix::scale((1.0 / image.width() as f32, 1.0 / image.height() as f32));
-    image.to_shader((TileMode::Clamp, TileMode::Clamp), sampling, &to_uv)
+fn texture_shader(
+    image: &SkImage,
+    to_screen: &Matrix,
+    pixels_per_uv: Option<[f32; 2]>,
+) -> Option<skia_safe::Shader> {
+    let (w, h) = (image.width() as f32, image.height() as f32);
+    let local = Matrix::concat(to_screen, &Matrix::scale((1.0 / w, 1.0 / h)));
+    let clamp = (TileMode::Clamp, TileMode::Clamp);
+    let Some([u, v]) = pixels_per_uv else {
+        let sampling = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
+        return image.to_shader(clamp, sampling, &local);
+    };
+    let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+    let texels = image.to_shader(clamp, linear, None)?;
+    let k = [(u / w).to_ne_bytes(), (v / h).to_ne_bytes()].concat();
+    SMOOTH_TEXELS.with(|effect| {
+        effect
+            .as_ref()?
+            .make_shader(Data::new_copy(&k), &[texels.into()], &local)
+    })
+}
+
+fn pixels_per_uv(b: &Buffers, i: u16, to_screen: &Matrix, device: f32) -> [f32; 2] {
+    let at = Point::new(b.uvs[i as usize * 2], b.uvs[i as usize * 2 + 1]);
+    let step = 1. / 1024.;
+    let origin = to_screen.map_point(at);
+    let span = |d: Point| (to_screen.map_point(at + d) - origin).length() / step * device;
+    [span(Point::new(step, 0.)), span(Point::new(0., step))]
+}
+
+fn uv_to_screen(b: &Buffers, [i, j, k]: [u16; 3]) -> Option<Matrix> {
+    let [i, j, k] = [i, j, k].map(usize::from);
+    let (t, d, p) = (&b.uvs, &b.depths, &b.positions);
+    #[rustfmt::skip]
+    let uvs = Matrix::new_all(
+        t[i * 2], t[j * 2], t[k * 2],
+        t[i * 2 + 1], t[j * 2 + 1], t[k * 2 + 1],
+        1.0, 1.0, 1.0,
+    );
+    #[rustfmt::skip]
+    let screen = Matrix::new_all(
+        p[i * 2] * d[i], p[j * 2] * d[j], p[k * 2] * d[k],
+        p[i * 2 + 1] * d[i], p[j * 2 + 1] * d[j], p[k * 2 + 1] * d[k],
+        d[i], d[j], d[k],
+    );
+    Some(Matrix::concat(&screen, &uvs.invert()?))
 }
 
 fn utf8(bytes: &[u8]) -> Option<&str> {
@@ -966,23 +1020,33 @@ fn draw(
             .collect::<Vec<_>>()
     };
     let positions = points(&buffers.positions);
-    let uvs = points(&buffers.uvs);
+    let device = canvas.local_to_device_as_3x3().scale_x();
+    let smooth = canvas.recording_context().is_some();
     let colors: Vec<skia_safe::Color> = buffers
         .colors
         .iter()
         .map(|&c| skia_safe::Color::new(c))
         .collect();
 
-    for run in &buffers.runs {
+    let polygons = buffers.runs.iter().flat_map(|run| {
+        let indices = &buffers.indices[run.start as usize..(run.start + run.count) as usize];
+        let polygons = indices.as_chunks::<3>().0.chunk_by(|a, b| a[0] == b[0]);
+        polygons.map(move |polygon| (run, polygon))
+    });
+    for (run, polygon) in polygons {
         let Some(Some(image)) = textures.get(run.texture as usize) else {
             continue;
         };
 
-        let Some(shader) = texture_shader(image) else {
+        let Some(to_screen) = uv_to_screen(buffers, polygon[0]) else {
+            continue;
+        };
+        let pixels = smooth.then(|| pixels_per_uv(buffers, polygon[0][0], &to_screen, device));
+        let Some(shader) = texture_shader(image, &to_screen, pixels) else {
             continue;
         };
 
-        let indices = &buffers.indices[run.start as usize..(run.start + run.count) as usize];
+        let indices = polygon.as_flattened();
         let (Some(&first), Some(&last)) = (indices.iter().min(), indices.iter().max()) else {
             continue;
         };
@@ -1008,11 +1072,11 @@ fn draw(
             }
             _ => &colors[range.clone()],
         };
-        let (run_positions, run_uvs) = (&positions[range.clone()], &uvs[range.clone()]);
+        let run_positions = &positions[range.clone()];
         let vertices = Vertices::new_copy(
             VertexMode::Triangles,
             run_positions,
-            run_uvs,
+            run_positions,
             run_colors,
             Some(&local),
         );
@@ -1022,13 +1086,13 @@ fn draw(
         canvas.draw_vertices(&vertices, BlendMode::Modulate, &paint);
 
         if let Some((_, image)) = glow.filter(|(index, _)| *index == run.texture as usize)
-            && let Some(shader) = texture_shader(image)
+            && let Some(shader) = texture_shader(image, &to_screen, pixels)
         {
             let lit = vec![skia_safe::Color::WHITE; run_positions.len()];
             let vertices = Vertices::new_copy(
                 VertexMode::Triangles,
                 run_positions,
-                run_uvs,
+                run_positions,
                 &lit,
                 Some(&local),
             );

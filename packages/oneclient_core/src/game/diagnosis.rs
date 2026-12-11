@@ -176,12 +176,10 @@ const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
     "Incompatible magic value",
 ];
 
-const OUT_OF_MEMORY_MARKERS: [&str; 2] = [
-    "java.lang.OutOfMemoryError",
-    "Could not reserve enough space for",
-];
+const OUT_OF_MEMORY_MARKERS: [&str; 1] = ["java.lang.OutOfMemoryError"];
 
-const NATIVE_OUT_OF_MEMORY_MARKERS: [&str; 2] = [
+const NATIVE_OUT_OF_MEMORY_MARKERS: [&str; 3] = [
+    "Could not reserve enough space for",
     "There is insufficient memory for the Java Runtime Environment",
     "Native memory allocation (",
 ];
@@ -1378,6 +1376,10 @@ mod tests {
                 "# Native memory allocation (malloc) failed to allocate 65552 bytes. \
                  Error detail: Chunk::new"
             ),
+            Some(CrashDiagnosis::NativeOutOfMemory)
+        );
+        assert_eq!(
+            diagnose("Error: Could not reserve enough space for 16777216KB object heap"),
             Some(CrashDiagnosis::NativeOutOfMemory)
         );
         assert_eq!(

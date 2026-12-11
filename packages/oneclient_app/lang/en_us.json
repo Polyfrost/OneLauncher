@@ -985,7 +985,7 @@
   "oneclient.cluster.settings.features.checking": "Checking availability...",
   "oneclient.cluster.settings.features.chip_tip": "Change this in the instance's settings",
   "oneclient.cluster.settings.features.close_game": "Close Minecraft for %s to change this.",
-  "oneclient.cluster.settings.features.confirm.body": "OneClient's mods and HUD are removed from %s. Your own mods, worlds and settings stay as they are.",
+  "oneclient.cluster.settings.features.confirm.body": "OneClient stops managing features for %s and removes only mods it tracked as its own. Older installs may keep their mods. Your worlds and settings stay as they are.",
   "oneclient.cluster.settings.features.confirm.again": "You can turn them back on any time.",
   "oneclient.cluster.settings.features.confirm.again_unavailable": "They aren't available for this version anymore, so you may not be able to turn them back on.",
   "oneclient.cluster.settings.features.confirm.loader_back": "%s goes back to %s.",

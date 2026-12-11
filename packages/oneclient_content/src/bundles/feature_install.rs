@@ -9,8 +9,8 @@ use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::read_jar_manifest;
 use crate::packages::store::{
-    PackageStore, artifact_absolute_path, download_external, drop_unmanaged_mod, ensure_mods_unlocked,
-    try_unlink_materialized,
+    PackageStore, artifact_absolute_path, download_external, drop_unmanaged_mod,
+    ensure_mods_unlocked, try_unlink_materialized,
 };
 
 use super::install::{
@@ -192,15 +192,41 @@ async fn link_prepared(
     let package = file.kind.package_id();
     let content_type = file.content_type();
     let root = paths::cluster_dir(&cluster.folder_name)?.join(content_type.folder_name());
-    let collision = polyio::try_exists(root.join(&name)).await?
-        || polyio::try_exists(root.join(format!("{name}.disabled"))).await?;
     let mut linked = artifact_dao::list_cluster_artifacts_detailed(&ctx.db, id).await?;
+    // A materialized copy of the previous version is ours only while its
+    // contents still match the tracked hash. Keep player replacements safe.
+    let mut previous = None;
+    if let Some(row) = linked
+        .iter()
+        .find(|row| Some(row.hash.as_str()) == replacing && row.content_type == content_type as i64)
+    {
+        let path = root.join(&row.cluster_file_name);
+        for candidate in [
+            path,
+            root.join(format!("{}.disabled", row.cluster_file_name)),
+        ] {
+            if polyio::sha1_file(&candidate)
+                .await
+                .is_ok_and(|hash| hash == row.hash)
+            {
+                previous = Some(candidate);
+                break;
+            }
+        }
+    }
+    let mut collision = false;
+    for candidate in [root.join(&name), root.join(format!("{name}.disabled"))] {
+        if previous.as_ref() != Some(&candidate) && polyio::try_exists(&candidate).await? {
+            collision = true;
+        }
+    }
     linked.retain(|row| Some(row.hash.as_str()) != replacing);
     let name_in_use = linked.iter().any(|row| {
         row.content_type == content_type as i64 && row.cluster_file_name.eq_ignore_ascii_case(&name)
     });
     let duplicate_mod = content_type == ContentType::Mod
-        && duplicates_existing_mod(cluster, &artifact.path, &linked, ctx).await?;
+        && duplicates_existing_mod(cluster, &artifact.path, &linked, previous.as_deref(), ctx)
+            .await?;
     if collision || name_in_use || duplicate_mod {
         cluster_feature::displace_package(&ctx.db, id, bundle, &package).await?;
         return Ok(None);
@@ -224,6 +250,7 @@ async fn duplicates_existing_mod(
     cluster: &ClusterRow,
     artifact_path: &str,
     linked: &[oneclient_db::models::LinkedArtifactRow],
+    previous: Option<&std::path::Path>,
     ctx: &ContentCtx,
 ) -> ContentResult<bool> {
     let artifact = artifact_absolute_path(artifact_path)?;
@@ -247,6 +274,9 @@ async fn duplicates_existing_mod(
     if let Ok(mut files) = polyio::read_dir(mods).await {
         while let Some(file) = files.next_entry().await? {
             let path = file.path();
+            if previous == Some(path.as_path()) {
+                continue;
+            }
             if path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))

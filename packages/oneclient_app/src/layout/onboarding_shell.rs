@@ -22,6 +22,7 @@ impl Component for OnboardingShell {
     fn render(&self) -> impl IntoElement {
         let mut selected = use_state(HashSet::new);
         let user_touched = use_state(|| false);
+        let importing_client = use_state(|| false);
         let migrated_categories = use_state(|| None::<Vec<String>>);
         let language = use_state(|| "English".to_string());
         let reduce_motion = use_state(|| false);
@@ -42,6 +43,7 @@ impl Component for OnboardingShell {
         use_provide_onboarding_selection(OnboardingSelectionState {
             selected,
             user_touched,
+            importing_client,
             migrated_categories,
             language,
             reduce_motion,
@@ -72,7 +74,13 @@ impl Component for OnboardingShell {
             let Some(items) = onboarding_bundles_items(&bundles) else {
                 return;
             };
-            let categories = migrated_categories.read().clone();
+            let mut categories = migrated_categories.read().clone();
+            if *importing_client.read() {
+                let wanted = categories.get_or_insert_with(Vec::new);
+                if !wanted.iter().any(|c| c.eq_ignore_ascii_case("PvP")) {
+                    wanted.push("PvP".to_string());
+                }
+            }
             let defaults = default_selection(&items, categories.as_deref());
             if *selected.peek() != defaults {
                 selected.set(defaults);

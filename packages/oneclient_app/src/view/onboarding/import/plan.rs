@@ -591,7 +591,7 @@ pub(crate) struct PlannedImport<'a> {
 /// Every picked instance with where it goes and what comes along. New
 /// instances first, then the main versions oldest-played first, so the
 /// most recently played settings are the ones left in place. One instance
-/// per client hands over its HUD settings, the last one
+/// per client and destination hands over its HUD settings, the last one
 pub(crate) fn planned_imports<'a>(
     plan: &ImportPlan,
     detections: &'a [ExternalDetection],
@@ -634,22 +634,19 @@ pub(crate) fn planned_imports<'a>(
     }
     planned.sort_by_key(|p| (p.into.is_some(), p.instance.hints.last_played));
 
-    let mut handed: Vec<(ExternalLauncher, std::path::PathBuf)> = Vec::new();
+    let mut handed = std::collections::HashSet::new();
     for job in planned.iter_mut().rev() {
         if !job.parts.contains(Part::ClientSettings) {
             continue;
         }
-        let dir = job.instance.layout.settings_dir.clone();
-        let first = dir.as_ref().is_some_and(|dir| {
-            !handed
-                .iter()
-                .any(|(l, d)| *l == job.instance.launcher && d == dir)
-        });
-        if first {
-            if let Some(dir) = dir {
-                handed.push((job.instance.launcher, dir));
-            }
-        } else {
+        let Some(dir) = &job.instance.layout.settings_dir else {
+            job.parts.remove(Part::ClientSettings);
+            continue;
+        };
+        if let Some(target) = job.into
+            && let Ok(game) = target.cluster.game_dir()
+            && !handed.insert((job.instance.launcher, dir, game))
+        {
             job.parts.remove(Part::ClientSettings);
         }
     }
@@ -1189,6 +1186,16 @@ mod tests {
             .map(|j| j.instance.id.as_str())
             .collect();
         assert_eq!(handing, ["lunar-262"], "the most recently played, last");
+
+        let mut dedicated = items.clone();
+        dedicated[0].cluster.kind = oneclient_db::models::ClusterKind::Modded;
+        let jobs = planned_imports(&plan, &detections, &dedicated, &|_| None);
+        let targets: Vec<_> = jobs
+            .iter()
+            .filter(|job| job.parts.contains(Part::ClientSettings))
+            .map(|job| job.instance.id.as_str())
+            .collect();
+        assert_eq!(targets, ["lunar-189", "lunar-262"]);
     }
 
     #[test]

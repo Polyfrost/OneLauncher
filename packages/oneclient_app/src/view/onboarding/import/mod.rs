@@ -52,10 +52,6 @@ pub(crate) use bring::part_label;
 pub(crate) use plan::{PlannedImport, left_out_by_source, planned_imports};
 pub(crate) use sources::{import_sources, onboarding_sources};
 
-/// The bundle category that carries the client-style features (HUD mods,
-/// keystrokes, toggle sprint) players coming from Lunar or Dawn expect
-const CLIENT_CATEGORY: &str = "PvP";
-
 /// Everything the screens draw from, gathered once per render
 #[derive(Clone)]
 pub(crate) struct ImportCtx {
@@ -168,7 +164,7 @@ impl Component for OnboardingImport {
         let entry_direction = use_step_direction();
         let plan = selection.import_plan;
         let extra = selection.import_extra;
-        let mut categories = selection.migrated_categories;
+        let mut importing_client = selection.importing_client;
         // Re-renders when the bundle catalog syncs, so the feature check
         // below runs again against the new catalog, as Settings' does
         let _launcher = use_launcher();
@@ -291,16 +287,7 @@ impl Component for OnboardingImport {
             forward: EventHandler::new(move |client: bool| {
                 // Coming from a client, OneClient's client-style bundle is
                 // the closest match to what the player had
-                if client {
-                    let mut wanted = categories.peek().clone().unwrap_or_default();
-                    if !wanted
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(CLIENT_CATEGORY))
-                    {
-                        wanted.push(CLIENT_CATEGORY.to_string());
-                    }
-                    categories.set(Some(wanted));
-                }
+                importing_client.set(client);
                 let _ = RouterContext::get().replace(Route::OnboardingBundlePicker {});
             }),
         };
@@ -429,10 +416,7 @@ pub(crate) fn import_screen(
                     } else {
                         tf("oneclient.onboarding.import.bring.subtitle.other", &[&n])
                     },
-                    bring::bring_body(
-                        ctx,
-                        source,
-                    ),
+                    bring::bring_body(ctx, source),
                     Some(note_line(
                         IconType::InfoCircle,
                         bring::bring_note(source),

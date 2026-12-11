@@ -15,8 +15,8 @@ pub(crate) mod test_support;
 mod welcome;
 
 pub(crate) use selection::{
-    UNCREATED_CLUSTER, bundle_plan, bundle_taken, default_selection,
-    is_default_bundle, is_default_file, pkg_key, set_archive_selected,
+    UNCREATED_CLUSTER, bundle_plan, bundle_taken, default_selection, is_default_bundle,
+    is_default_file, pkg_key, set_archive_selected,
 };
 
 pub use account::OnboardingAccount;
@@ -49,10 +49,10 @@ use crate::hooks::{
     external_launchers, migration_detection, use_external_launchers, use_migration,
     use_onboarding_selection,
 };
-use oneclient_core::MigrationSource;
 use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, entrance_motion_layer};
+use oneclient_core::MigrationSource;
 
 /// Which optional steps this run shows
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,15 +67,19 @@ pub struct OnboardingFlow {
 pub(crate) fn use_onboarding_flow() -> OnboardingFlow {
     let migration_query = use_migration();
     let imports_query = use_external_launchers();
-    let imports = external_launchers(&imports_query)
-        .is_some_and(|found| !import_sources(found).is_empty());
+    let imports =
+        external_launchers(&imports_query).is_some_and(|found| !import_sources(found).is_empty());
     // The import step lists the Minecraft Launcher's profiles itself, so the
     // plain folder copy is only the fallback
     let migration = migration_detection(&migration_query).is_some_and(|detection| {
         !detection.instances.is_empty()
             && (detection.source != MigrationSource::Vanilla || !imports)
     });
-    OnboardingFlow { migration, imports }
+    // Manual folder selection is available even when the scan finds nothing.
+    OnboardingFlow {
+        migration,
+        imports: true,
+    }
 }
 
 pub fn onboarding_total(flow: OnboardingFlow, picks_location: bool) -> usize {

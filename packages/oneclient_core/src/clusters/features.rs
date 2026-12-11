@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use oneclient_cluster::{Cluster, ClusterStage};
 use oneclient_common::domain::{ContentType, GameLoader};
-use oneclient_content::bundles::{self, BundleArchive, BundleFile};
+use oneclient_content::bundles::{self, BundleArchive};
 use oneclient_content::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
 use oneclient_content::{ContentCtx, ContentError};
 use oneclient_db::dao::{
@@ -11,7 +11,7 @@ use oneclient_db::dao::{
     cluster_flag::{self as flag_dao, ClusterFlag},
     setting_profile as profile_dao,
 };
-use oneclient_db::models::{ClusterId, ClusterKind, OverrideType};
+use oneclient_db::models::{ClusterId, ClusterKind};
 use oneclient_events::GroupedProgressSession;
 
 use crate::{LauncherResult, LauncherState};
@@ -557,129 +557,4 @@ async fn save_selection(
     Ok(())
 }
 
-pub const UNCREATED_CLUSTER: ClusterId = 0;
-
-pub fn pkg_key(cluster_id: ClusterId, bundle_name: &str, package_id: &str) -> String {
-    format!("{cluster_id}|{bundle_name}|{package_id}")
-}
-
-type BundleOverrides = Vec<(String, String, OverrideType)>;
-type BundleChoices = Vec<(String, bool)>;
-
-pub fn bundle_plan(
-    cluster_id: i64,
-    archives: &[BundleArchive],
-    selected: &HashSet<String>,
-) -> (BundleOverrides, BundleChoices) {
-    let kept = kept_package_ids(cluster_id, archives, selected);
-    let in_taken: HashSet<String> = archives
-        .iter()
-        .filter(|archive| bundle_taken(cluster_id, archive, selected))
-        .flat_map(|archive| {
-            archive
-                .manifest
-                .files
-                .iter()
-                .map(|file| file.kind.package_id())
-        })
-        .collect();
-    let overrides = archives
-        .iter()
-        .flat_map(|archive| archive_overrides(cluster_id, archive, selected, &kept, &in_taken))
-        .collect();
-    let choices = archives
-        .iter()
-        .filter(|archive| !archive.manifest.enabled)
-        .map(|archive| {
-            let taken = bundle_taken(cluster_id, archive, selected);
-            (archive.manifest.name.clone(), taken)
-        })
-        .collect();
-    (overrides, choices)
-}
-
-/// True once anything visible in the bundle was taken including one opted-in extra that would otherwise lose its dependencies
-pub fn bundle_taken(cluster_id: i64, archive: &BundleArchive, selected: &HashSet<String>) -> bool {
-    archive.manifest.files.iter().any(|file| {
-        !file.hidden
-            && selected.contains(&pkg_key(
-                cluster_id,
-                &archive.manifest.name,
-                &file.kind.package_id(),
-            ))
-    })
-}
-
-/// Bundles overlap deciding each archive alone recorded a removal for a package an accepted bundle was about to install
-fn kept_package_ids(
-    cluster_id: i64,
-    archives: &[BundleArchive],
-    selected: &HashSet<String>,
-) -> HashSet<String> {
-    let mut kept = HashSet::new();
-
-    for archive in archives {
-        let takes_hidden = bundle_taken(cluster_id, archive, selected);
-        for file in &archive.manifest.files {
-            let package_id = file.kind.package_id();
-            let wanted = if file.hidden {
-                takes_hidden
-            } else {
-                selected.contains(&pkg_key(cluster_id, &archive.manifest.name, &package_id))
-            };
-            if wanted {
-                kept.insert(package_id);
-            }
-        }
-    }
-
-    kept
-}
-
-fn archive_overrides(
-    cluster_id: i64,
-    archive: &BundleArchive,
-    selected: &HashSet<String>,
-    kept_elsewhere: &HashSet<String>,
-    in_taken: &HashSet<String>,
-) -> Vec<(String, String, OverrideType)> {
-    let bundle_name = &archive.manifest.name;
-    let wants = |file: &BundleFile| {
-        selected.contains(&pkg_key(cluster_id, bundle_name, &file.kind.package_id()))
-    };
-
-    // Hidden files follow the bundle kept if anything from it was taken dropped if not
-    let takes_hidden = bundle_taken(cluster_id, archive, selected);
-
-    let mut overrides = Vec::new();
-    for file in &archive.manifest.files {
-        let wanted = if file.hidden {
-            takes_hidden
-        } else {
-            wants(file)
-        };
-
-        let override_type = match (wanted, file.enabled) {
-            // Matches the manifest default nothing to record
-            (true, true) | (false, false) => continue,
-            // Opting into a mod the bundle ships turned off
-            (true, false) => OverrideType::Enabled,
-            // Only really declined if no bundle the user took ships the same package
-            (false, true) => {
-                if kept_elsewhere.contains(&file.kind.package_id()) {
-                    continue;
-                }
-                if takes_hidden {
-                    OverrideType::Disabled
-                } else if in_taken.contains(&file.kind.package_id()) {
-                    continue;
-                } else {
-                    OverrideType::Removed
-                }
-            }
-        };
-
-        overrides.push((bundle_name.clone(), file.kind.package_id(), override_type));
-    }
-    overrides
-}
+pub use super::bundle_setup::{UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key};

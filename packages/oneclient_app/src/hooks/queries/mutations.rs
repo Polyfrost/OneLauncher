@@ -1,14 +1,14 @@
 use freya::query::{Mutation, MutationCapability, QueriesStorage, UseMutation, use_mutation};
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::LiveSync;
-use oneclient_core::clusters::features::{self, BundleSelection};
 use oneclient_core::clusters::Cluster;
+use oneclient_core::clusters::features::{self, BundleSelection};
 use oneclient_db::models::{ClusterId, ClusterKind};
 use std::path::PathBuf;
 
 use super::bundles::{
-    BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery, FeatureSupportQuery,
-    ImportedModpacksQuery, ModpackSourcesQuery, OnboardingBundlesQuery,
+    AvailableBundlesQuery, BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery,
+    FeatureSupportQuery, ImportedModpacksQuery, ModpackSourcesQuery, OnboardingBundlesQuery,
 };
 use super::cluster_content::{
     ClusterContentQuery, FolderPacksQuery, MigratableRoutesQuery, ShadowedModsQuery,
@@ -176,6 +176,9 @@ pub(crate) async fn take_bundles(
     name: &str,
     bundles: &[String],
 ) {
+    if bundles.is_empty() {
+        return;
+    }
     if let Err(reason) = set_up_bundles(state, cluster_id, name, Some(bundles)).await {
         actions
             .notify(tf("oneclient.mutations.take_bundles_failed", &[&name]))
@@ -194,7 +197,7 @@ async fn set_up_bundles(
     let state = state.clone();
     let title = tf("oneclient.mutations.setting_up", &[&name]);
     let selection = match selected {
-        Some(keys) if !keys.is_empty() => BundleSelection::Picked(keys.to_vec()),
+        Some(keys) => BundleSelection::Picked(keys.to_vec()),
         _ => BundleSelection::Defaults,
     };
     crate::launcher::off_ui(async move {

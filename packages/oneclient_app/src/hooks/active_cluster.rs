@@ -229,6 +229,7 @@ pub struct OnboardingSelectionState {
     /// late-settling bundle list still gets the right defaults
     pub user_touched: State<bool>,
     /// `None` means "no migration decision yet"
+    pub importing_client: State<bool>,
     pub migrated_categories: State<Option<Vec<String>>>,
     pub language: State<String>,
     pub reduce_motion: State<bool>,

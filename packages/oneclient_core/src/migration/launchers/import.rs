@@ -163,6 +163,9 @@ impl ScannedContent {
     fn keep_parts(&mut self, parts: PartSet) {
         self.files.retain(|file| parts.wants(file.content_type));
         self.loose.retain(|(_, relative)| {
+            if let Some(part) = Part::owning(&relative.to_string_lossy().replace('\\', "/")) {
+                return parts.contains(part);
+            }
             let first = relative
                 .components()
                 .next()
@@ -318,10 +321,12 @@ pub async fn import_instance(
     let name = unique_name(&instance_name(&instance.name), &taken);
 
     // A modpack without its mods is no modpack; the files come as they are
-    let linked = instance
-        .linked_pack
-        .as_ref()
-        .filter(|_| choices.parts.contains(Part::Mods));
+    let linked = instance.linked_pack.as_ref().filter(|_| {
+        // A linked pack would reinstall unchecked content from its manifest.
+        [Part::Mods, Part::ResourcePacks, Part::Shaders]
+            .into_iter()
+            .all(|part| choices.parts.contains(part))
+    });
     let prepared = match linked {
         Some(pack) => {
             status.stage("Fetching the modpack");
@@ -1315,6 +1320,13 @@ async fn copy_tree_except(
 
             let child_src = entry.path();
             let child_dst = cur_dst.join(&name);
+            // Never combine the level or region files of two distinct worlds.
+            if shown(&cur_src).eq_ignore_ascii_case("saves")
+                && child_dst.try_exists().unwrap_or(true)
+            {
+                skipped.push(shown(&child_src));
+                continue;
+            }
             if !skip_nested.is_empty() {
                 let relative = shown(&child_src);
                 if skip_nested
@@ -1547,6 +1559,11 @@ async fn merge_into(
             // The worlds and options are in; a handoff that could not be
             // written only means the in-game setup starts from defaults
             Err(err) => {
+                report.files_skipped.push(format!(
+                    "{}/{}.json",
+                    super::client_settings::HANDOFF_DIR,
+                    launcher.id()
+                ));
                 tracing::warn!(error = %err, "could not hand the client's settings to the game")
             }
         }
@@ -1583,6 +1600,20 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
     if let Some(parent) = dst.parent() {
         polyio::create_dir_all(parent).await?;
     }
+    if dst.file_name().is_some_and(|n| {
+        n.eq_ignore_ascii_case("options.txt") || n.eq_ignore_ascii_case("servers.dat")
+    }) {
+        let incoming = polyio::read(src).await?;
+        if polyio::try_exists(dst).await? {
+            let original = polyio::read(dst).await?;
+            if incoming == original {
+                return Ok(());
+            }
+            let backup = dst.with_added_extension(format!("{}.bak", uuid::Uuid::new_v4()));
+            polyio::write_atomic(backup, original).await?;
+        }
+        return polyio::write_atomic(dst, incoming).await;
+    }
     polyio::copy(src, dst).await?;
     Ok(())
 }
@@ -1590,6 +1621,55 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn existing_world_is_never_combined_with_incoming_world() {
+        let temp = polyio::tempdir().await.unwrap();
+        let src = temp.dir_path().join("source");
+        let dst = temp.dir_path().join("target");
+        touch(src.join("saves/World/level.dat")).await;
+        touch(src.join("saves/World/region/new.mca")).await;
+        touch(dst.join("saves/World/level.dat")).await;
+        touch(src.join("options.txt")).await;
+        touch(dst.join("options.txt")).await;
+        let original = polyio::read(dst.join("saves/World/level.dat"))
+            .await
+            .unwrap();
+        let mut skipped = Vec::new();
+        copy_tree(&src, &dst, &src, &[], &mut skipped).await;
+        assert_eq!(skipped, ["saves/World"]);
+        assert_eq!(
+            polyio::read(dst.join("saves/World/level.dat"))
+                .await
+                .unwrap(),
+            original
+        );
+        assert!(!dst.join("saves/World/region/new.mca").exists());
+        let backup = std::fs::read_dir(&dst)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().extension().is_some_and(|ext| ext == "bak"))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(backup.path()).unwrap(),
+            dst.join("options.txt").to_string_lossy()
+        );
+        assert_eq!(
+            polyio::read(dst.join("options.txt")).await.unwrap(),
+            polyio::read(src.join("options.txt")).await.unwrap()
+        );
+    }
+
+    #[test]
+    fn leaving_maps_behind_also_excludes_maps_in_mods() {
+        let mut scan = ScannedContent::default();
+        scan.loose
+            .push(("source".into(), "mods/mamiyaotaru".into()));
+        let mut parts = PartSet::all();
+        parts.remove(Part::MapData);
+        scan.keep_parts(parts);
+        assert!(scan.loose.is_empty());
+    }
 
     async fn touch(path: PathBuf) {
         polyio::create_dir_all(path.parent().unwrap())

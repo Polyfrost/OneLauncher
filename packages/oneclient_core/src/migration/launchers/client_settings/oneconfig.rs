@@ -96,7 +96,23 @@ pub(super) fn folder_name(name: &str) -> String {
             c => c,
         })
         .collect();
-    let cleaned = cleaned.trim_start_matches('.').trim().to_string();
+    let cleaned = cleaned
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            stem.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+    {
+        return format!("_{cleaned}");
+    }
     if cleaned.is_empty() {
         "Imported".to_string()
     } else {
@@ -796,6 +812,8 @@ mod tests {
 
     #[test]
     fn folder_names_are_safe_for_oneconfig() {
+        assert_eq!(folder_name("AUX."), "_AUX");
+        assert_eq!(folder_name("com1.json"), "_com1.json");
         assert_eq!(folder_name("1.8"), "1.8");
         assert_eq!(folder_name("  Bed/Wars $ "), "Bed-Wars -");
         assert_eq!(folder_name(".hidden"), "hidden");

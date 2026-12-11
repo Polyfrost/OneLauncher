@@ -87,13 +87,28 @@ pub(super) fn from_glfw(code: i64) -> Option<String> {
         92 => "backslash".to_string(),
         93 => "right.bracket".to_string(),
         96 => "grave.accent".to_string(),
+        257 => "enter".to_string(),
         258 => "tab".to_string(),
+        259 => "backspace".to_string(),
+        260 => "insert".to_string(),
+        261 => "delete".to_string(),
         262 => "right".to_string(),
         263 => "left".to_string(),
         264 => "down".to_string(),
         265 => "up".to_string(),
+        266 => "page.up".to_string(),
+        267 => "page.down".to_string(),
+        268 => "home".to_string(),
+        269 => "end".to_string(),
         290..=314 => format!("f{}", code - 289),
         320..=329 => format!("keypad.{}", code - 320),
+        330 => "keypad.decimal".to_string(),
+        331 => "keypad.divide".to_string(),
+        332 => "keypad.multiply".to_string(),
+        333 => "keypad.subtract".to_string(),
+        334 => "keypad.add".to_string(),
+        335 => "keypad.enter".to_string(),
+        336 => "keypad.equal".to_string(),
         340 => "left.shift".to_string(),
         341 => "left.control".to_string(),
         342 => "left.alt".to_string(),
@@ -139,6 +154,8 @@ mod tests {
         assert_eq!(from_glfw(86).as_deref(), Some("key.keyboard.v"));
         assert_eq!(from_glfw(341).as_deref(), Some("key.keyboard.left.control"));
         assert_eq!(from_glfw(294).as_deref(), Some("key.keyboard.f5"));
+        assert_eq!(from_glfw(268).as_deref(), Some("key.keyboard.home"));
+        assert_eq!(to_glfw("key.keyboard.keypad.enter"), Some(335));
         assert_eq!(from_glfw(0), None);
         assert_eq!(to_glfw("key.keyboard.l"), Some(76));
         assert_eq!(to_glfw("key.keyboard.period"), Some(46));

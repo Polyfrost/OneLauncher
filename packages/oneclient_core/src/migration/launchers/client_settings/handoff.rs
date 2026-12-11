@@ -20,7 +20,7 @@ use crate::LauncherResult;
 use crate::migration::launchers::ExternalLauncher;
 
 /// The handoff's layout; the game ignores a file of a newer one
-pub const HANDOFF_FORMAT: u32 = 2;
+pub const HANDOFF_FORMAT: u32 = 1;
 
 /// Where handoffs wait, relative to the game folder
 pub const HANDOFF_DIR: &str = "oneclient/client-import";
@@ -236,7 +236,20 @@ pub async fn hand_over(
     if let Some(parent) = path.parent() {
         polyio::create_dir_all(parent).await?;
     }
-    polyio::write(&path, serde_json::to_vec_pretty(&handoff)?).await?;
+    // Older readers only apply global. New readers use sharedGlobal and
+    // the openingOps of whichever profile the player actually selected.
+    let mut wire = serde_json::to_value(&handoff)?;
+    wire["sharedGlobal"] = wire["global"].clone();
+    if let Some(active) = handoff
+        .profiles
+        .iter()
+        .find(|p| p.plan.name == handoff.active)
+    {
+        let mut legacy = handoff.global.clone();
+        legacy.extend_from_slice(&active.plan.opening_ops);
+        wire["global"] = serde_json::to_value(legacy)?;
+    }
+    polyio::write_atomic(&path, serde_json::to_vec_pretty(&wire)?).await?;
     let plan = oneconfig::SettingsPlan {
         profiles: handoff.profiles.iter().map(|p| p.plan.clone()).collect(),
         global: handoff.global,
@@ -362,6 +375,9 @@ mod tests {
 
         // The ops read the way the game's side expects them
         let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(raw["format"], 1);
+        assert_eq!(raw["sharedGlobal"].as_array().unwrap().len(), 1);
+        assert_eq!(raw["global"][1], raw["profiles"][1]["openingOps"][0]);
         let ops = raw["profiles"][1]["ops"].as_array().unwrap();
         assert_eq!(ops[0]["op"], "removeHuds");
         assert_eq!(ops[0]["dir"], "profiles/Hypixel/huds");

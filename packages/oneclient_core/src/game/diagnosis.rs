@@ -22,6 +22,7 @@ pub enum CrashDiagnosis {
         file: Option<String>,
     },
     OutOfMemory,
+    NativeOutOfMemory,
     UnsupportedJava,
     ModLoadFailure {
         problems: Vec<ModProblem>,
@@ -46,6 +47,7 @@ impl CrashDiagnosis {
         match self {
             Self::CorruptArchive { .. } => "A damaged file crashed the game".to_string(),
             Self::OutOfMemory => "Minecraft ran out of memory".to_string(),
+            Self::NativeOutOfMemory => "Your PC ran out of memory".to_string(),
             Self::UnsupportedJava => "This Java version cannot run the game".to_string(),
             Self::ModLoadFailure { problems } => problems_title(problems),
             Self::ModLinkage => "A mod does not fit this version of Minecraft".to_string(),
@@ -73,6 +75,9 @@ impl CrashDiagnosis {
             Self::OutOfMemory => "The game asked for more memory than it was allowed. \
                  Raising the memory allocation usually fixes this, and so does running \
                  fewer mods."
+                .to_string(),
+            Self::NativeOutOfMemory => "Your computer had no memory left for the game. Close \
+                 other programs, or lower the memory allocation if it is more than half your RAM."
                 .to_string(),
             Self::UnsupportedJava => "The game was built for a different Java version than \
                  the one it launched with. Switching this cluster to the Java version it \
@@ -132,7 +137,7 @@ impl CrashDiagnosis {
     pub fn remedy(&self) -> Option<CrashRemedy> {
         match self {
             Self::CorruptArchive { .. } => Some(CrashRemedy::VerifyFiles),
-            Self::OutOfMemory => Some(CrashRemedy::RaiseMemory),
+            Self::OutOfMemory | Self::NativeOutOfMemory => Some(CrashRemedy::RaiseMemory),
             Self::UnsupportedJava => Some(CrashRemedy::OpenJavaSettings),
             Self::ModLoadFailure { .. } | Self::ModLinkage | Self::NativeCrash { .. } => {
                 Some(CrashRemedy::OpenMods)
@@ -149,7 +154,7 @@ impl CrashDiagnosis {
 
     #[must_use]
     pub fn leaves_game_broken(&self) -> bool {
-        matches!(self, Self::OutOfMemory)
+        matches!(self, Self::OutOfMemory | Self::NativeOutOfMemory)
     }
 
     #[must_use]
@@ -171,10 +176,14 @@ const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
     "Incompatible magic value",
 ];
 
-const OUT_OF_MEMORY_MARKERS: [&str; 3] = [
+const OUT_OF_MEMORY_MARKERS: [&str; 2] = [
     "java.lang.OutOfMemoryError",
     "Could not reserve enough space for",
+];
+
+const NATIVE_OUT_OF_MEMORY_MARKERS: [&str; 2] = [
     "There is insufficient memory for the Java Runtime Environment",
+    "Native memory allocation (",
 ];
 
 const UNSUPPORTED_JAVA_MARKERS: [&str; 3] = [
@@ -221,6 +230,10 @@ pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
     // jar named anywhere in it is still the thing to fix
     if hit(&SHUTDOWN_WATCHDOG_MARKERS) {
         return Some(CrashDiagnosis::ShutdownTimeout);
+    }
+
+    if hit(&NATIVE_OUT_OF_MEMORY_MARKERS) {
+        return Some(CrashDiagnosis::NativeOutOfMemory);
     }
 
     if hit(&OUT_OF_MEMORY_MARKERS) {
@@ -970,7 +983,11 @@ impl Watched {
         if !damage_behind_load_failure
             && matches!(
                 self.diagnosis,
-                Some(CrashDiagnosis::ModLoadFailure { .. } | CrashDiagnosis::OutOfMemory)
+                Some(
+                    CrashDiagnosis::ModLoadFailure { .. }
+                        | CrashDiagnosis::OutOfMemory
+                        | CrashDiagnosis::NativeOutOfMemory
+                )
             )
         {
             return;
@@ -978,7 +995,7 @@ impl Watched {
 
         let replaces = self.diagnosis.is_none()
             || damage_behind_load_failure
-            || diagnosis == CrashDiagnosis::OutOfMemory
+            || diagnosis.leaves_game_broken()
             || (self.crash_report && !self.report_cause);
         if !replaces {
             return;
@@ -1349,6 +1366,19 @@ mod tests {
         assert_eq!(
             diagnose("java.lang.OutOfMemoryError: Java heap space"),
             Some(CrashDiagnosis::OutOfMemory)
+        );
+        assert_eq!(
+            diagnose(
+                "# There is insufficient memory for the Java Runtime Environment to continue."
+            ),
+            Some(CrashDiagnosis::NativeOutOfMemory)
+        );
+        assert_eq!(
+            diagnose(
+                "# Native memory allocation (malloc) failed to allocate 65552 bytes. \
+                 Error detail: Chunk::new"
+            ),
+            Some(CrashDiagnosis::NativeOutOfMemory)
         );
         assert_eq!(
             diagnose("java.lang.UnsupportedClassVersionError: net/minecraft/client/Main"),

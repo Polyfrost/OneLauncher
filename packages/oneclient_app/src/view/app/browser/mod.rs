@@ -10,22 +10,29 @@ mod modpack_prompt;
 mod world_prompt;
 use modpack_prompt::{
     ModpackInstancePrompt, ModpackLoaderPrompt, ModpackVersionPrompt, cluster_version,
-    cluster_versions, instance_choices, loader_options, minecraft_choices,
+    cluster_versions, install_pick, instance_choices, loader_options, minecraft_choices,
+    prefer_release,
 };
 use world_prompt::WorldInstallPrompt;
 
 /// Projects shipping both a mod and a data pack tag the mod files with a loader
-fn preferred_version(
-    versions: &[oneclient_content::packages::types::VersionSummary],
+fn preferred_version<'a>(
+    versions: &'a [oneclient_content::packages::types::VersionSummary],
     content_type: oneclient_content::packages::ContentType,
-) -> Option<&oneclient_content::packages::types::VersionSummary> {
-    if content_type == oneclient_content::packages::ContentType::DataPack {
-        versions
-            .iter()
-            .find(|v| v.loaders.is_empty())
-    } else {
-        versions.first()
+    installed: Option<&Installed>,
+) -> Option<&'a oneclient_content::packages::types::VersionSummary> {
+    let loaderless = content_type == ContentType::DataPack;
+    let pool = versions
+        .iter()
+        .filter(move |v| !loaderless || v.loaders.is_empty());
+    let prerelease_installed = pool.clone().any(|v| {
+        !matches!(v.release_type, ReleaseType::Release)
+            && installed.is_some_and(|i| i.is_version(&v.version_id))
+    });
+    if prerelease_installed {
+        return pool.clone().next();
     }
+    prefer_release(pool)
 }
 // Limit a latest-data-pack lookup without restricting the version-history pager.
 const DATAPACK_VERSION_LIMIT: usize = 200;
@@ -44,11 +51,49 @@ fn settled_page(page: usize, total: usize, page_size: usize, settled: bool) -> u
     }
 }
 
+pub(crate) const fn uses_loader(content_type: ContentType) -> bool {
+    matches!(content_type, ContentType::Mod | ContentType::Modpack)
+}
 
-pub(crate) fn use_saved_override(cluster_id: i64, package_type: &str) -> Option<SearchOverride> {
+const CURSEFORGE_MODPACK_VERSIONS: usize = 50;
+
+/// Cards and the package page share one query so both pick the same version
+pub(crate) fn versions_request(
+    content_type: ContentType,
+    provider: ProviderId,
+    game_version: Option<String>,
+    loader: Option<GameLoader>,
+    add_to: Option<(String, GameLoader)>,
+) -> (Option<String>, Option<GameLoader>, usize) {
+    if content_type != ContentType::Modpack {
+        let limit = if content_type == ContentType::DataPack {
+            DATAPACK_VERSION_LIMIT
+        } else {
+            VERSIONS_PAGE_SIZE
+        };
+        return (game_version, loader, limit);
+    }
+    match add_to {
+        Some((version, loader)) => (
+            Some(version),
+            Some(loader).filter(|l| l.is_modded()),
+            ALL_VERSIONS,
+        ),
+        None if provider == ProviderId::CurseForge => {
+            (game_version, loader, CURSEFORGE_MODPACK_VERSIONS)
+        }
+        None => (game_version, loader, ALL_VERSIONS),
+    }
+}
+
+pub(crate) fn use_saved_override(
+    cluster_id: i64,
+    package_type: &str,
+    pick_cluster: bool,
+) -> Option<SearchOverride> {
     use_browser_state_store()
         .read()
-        .get(&state_key(cluster_id, package_type, false))
+        .get(&state_key(cluster_id, package_type, pick_cluster))
         .and_then(|saved| saved.search_override.clone())
 }
 
@@ -59,10 +104,14 @@ pub(crate) fn use_version_filter(
 ) -> (Option<String>, Option<GameLoader>, IncompatibleMode) {
     let compat = *use_browser_compat().read();
     let cluster = use_cluster(cluster_id);
-    let uses_loader = content_type == ContentType::Mod;
+    let uses_loader = uses_loader(content_type);
 
     if content_type == ContentType::Modpack {
-        return (None, None, IncompatibleMode::Refuse);
+        return (
+            search_override.as_ref().and_then(|o| o.version.clone()),
+            search_override.and_then(|o| o.loader),
+            IncompatibleMode::Refuse,
+        );
     }
     if let Some(o) = search_override {
         return (
@@ -81,10 +130,11 @@ pub(crate) fn use_version_filter(
     }
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
+use oneclient_content::packages::types::ReleaseType;
 use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::{
     BundleFileKind, BundleWithUpdateStatus, FileUpdateStatus, LinkedArtifactInfo,
@@ -93,8 +143,9 @@ use oneclient_db::models::OverrideType;
 
 use crate::components::{Button, Icon, IconType, set_enabled_action};
 use crate::hooks::{
-    ClusterAction, SearchOverride, loaded_image, mutation_is_running, use_browser_compat,
-    use_browser_state_store, use_cached_image, use_cluster, use_cluster_mutation,
+    ALL_VERSIONS, ClusterAction, SearchOverride, VERSIONS_PAGE_SIZE, loaded_image,
+    mutation_is_running, use_browser_compat, use_browser_state_store, use_cached_image,
+    use_cluster, use_cluster_mutation,
 };
 use crate::i18n::t;
 use crate::install::IncompatibleMode;
@@ -283,6 +334,38 @@ impl Installed {
     }
 }
 
+/// What the cluster's bundles say about each package whichever bundle lists it, indexed once so every
+/// bundled package is a lookup. Reads the same as the Mods page: a declined bundle's overrides say
+/// nothing, and Disabled wins over Removed
+fn package_overrides<'a>(
+    bundles: &'a [BundleWithUpdateStatus],
+    overrides: &'a HashMap<(String, String), String>,
+) -> HashMap<&'a str, OverrideType> {
+    let declined: HashSet<&str> = bundles
+        .iter()
+        .filter(|bundle| !bundle.taken)
+        .map(|bundle| bundle.archive.manifest.name.as_str())
+        .collect();
+    let mut index = HashMap::new();
+    for ((bundle_name, package_id), value) in overrides {
+        if declined.contains(bundle_name.as_str()) {
+            continue;
+        }
+        match OverrideType::parse(value) {
+            Some(OverrideType::Disabled) => {
+                index.insert(package_id.as_str(), OverrideType::Disabled);
+            }
+            Some(OverrideType::Removed) => {
+                index
+                    .entry(package_id.as_str())
+                    .or_insert(OverrideType::Removed);
+            }
+            Some(OverrideType::Enabled) | None => {}
+        }
+    }
+    index
+}
+
 /// Local files and a bundle's external files are left out they have no project id to match against
 pub(crate) fn installed_map(
     content: Vec<LinkedArtifactInfo>,
@@ -321,6 +404,7 @@ pub(crate) fn installed_map(
 
     // Look up the bundle's tracked release when it differs from the current
     // manifest. A missing pin still belongs in the map alongside manual links.
+    let shared_overrides = package_overrides(bundles, overrides);
     for bundle in bundles {
         let bundle_name = &bundle.archive.manifest.name;
         for (file, status) in &bundle.files {
@@ -343,14 +427,20 @@ pub(crate) fn installed_map(
                 } if !installed_version_id.is_empty() => installed_version_id,
                 _ => version_id,
             };
+            let package_id = file.kind.package_id();
+            let shared = shared_overrides.get(package_id.as_str()).copied();
+            // This bundle's own override first, then what the other taken bundles say
+            let user_override = overrides
+                .get(&(bundle_name.clone(), package_id.clone()))
+                .and_then(|value| OverrideType::parse(value))
+                .filter(|ty| bundle.taken || *ty != OverrideType::Removed)
+                .or(shared);
             let pin = BundlePin {
                 bundle_name: bundle_name.clone(),
-                package_id: file.kind.package_id(),
+                package_id,
                 manifest_default: file.enabled,
-                removed: overrides.iter().any(|((_, package_id), value)| {
-                    package_id == &file.kind.package_id()
-                        && OverrideType::parse(value) == Some(OverrideType::Removed)
-                }),
+                removed: shared == Some(OverrideType::Removed)
+                    && user_override != Some(OverrideType::Enabled),
             };
             let installed = map
                 .entry((*provider, project_id.clone()))
@@ -371,9 +461,6 @@ pub(crate) fn installed_map(
                 version.source = InstallSource::Bundled;
                 version.bundle.get_or_insert(pin);
             } else {
-                let user_override = overrides
-                    .get(&(bundle_name.clone(), pin.package_id.clone()))
-                    .and_then(|o| OverrideType::parse(o));
                 installed.versions.push(InstalledVersion {
                     version_id: bundle_version.clone(),
                     display_version: None,
@@ -703,6 +790,120 @@ mod tests {
         assert_eq!(settled_page(1, 40, 20, true), 1);
     }
 
+    #[test]
+    fn the_latest_install_skips_a_newer_beta_for_a_release() {
+        use oneclient_content::packages::types::VersionSummary;
+
+        let version = |id: &str, release_type, loaders: Vec<GameLoader>| VersionSummary {
+            version_id: id.to_string(),
+            project_id: String::new(),
+            name: String::new(),
+            version_number: String::new(),
+            published: Default::default(),
+            release_type,
+            game_versions: vec!["26.2".to_string()],
+            loaders,
+            downloads: 0,
+            file_size: 0,
+            dependencies: Vec::new(),
+            blocked: false,
+        };
+        let pick = |versions: &[VersionSummary], content_type| {
+            preferred_version(versions, content_type, None).map(|v| v.version_id.clone())
+        };
+        let fabric = || vec![GameLoader::Fabric];
+
+        let sodium = [
+            version("0.9.4-beta.1", ReleaseType::Beta, fabric()),
+            version("0.9.2", ReleaseType::Release, fabric()),
+        ];
+        assert_eq!(pick(&sodium, ContentType::Mod), Some("0.9.2".into()));
+
+        let betas = [
+            version("b2", ReleaseType::Beta, fabric()),
+            version("a1", ReleaseType::Alpha, fabric()),
+        ];
+        assert_eq!(pick(&betas, ContentType::Mod), Some("b2".into()));
+
+        let datapack = [
+            version("mod", ReleaseType::Release, fabric()),
+            version("pack-beta", ReleaseType::Beta, Vec::new()),
+        ];
+        assert_eq!(
+            pick(&datapack, ContentType::DataPack),
+            Some("pack-beta".into())
+        );
+
+        let installed = Installed {
+            unversioned_enabled: None,
+            source: InstallSource::Manual,
+            bundled_version: None,
+            versions: vec![InstalledVersion {
+                version_id: "0.9.4-beta.1".to_string(),
+                display_version: None,
+                hash: Some("linked-beta".to_owned()),
+                enabled: true,
+                source: InstallSource::Manual,
+                bundle: None,
+            }],
+        };
+        let kept = preferred_version(&sodium, ContentType::Mod, Some(&installed));
+        assert_eq!(kept.map(|v| v.version_id.as_str()), Some("0.9.4-beta.1"));
+
+        let newer_beta = [
+            version("0.9.4-beta.3", ReleaseType::Beta, fabric()),
+            version("0.9.4-beta.1", ReleaseType::Beta, fabric()),
+            version("0.9.2", ReleaseType::Release, fabric()),
+        ];
+        let offered = preferred_version(&newer_beta, ContentType::Mod, Some(&installed));
+        assert_eq!(offered.map(|v| v.version_id.as_str()), Some("0.9.4-beta.3"));
+    }
+
+    #[test]
+    fn a_card_asks_for_the_versions_its_button_installs() {
+        let version = || Some("1.21.1".to_string());
+        let fabric = Some(GameLoader::Fabric);
+        let request = |content_type, provider, add_to: Option<GameLoader>| {
+            versions_request(
+                content_type,
+                provider,
+                version(),
+                fabric,
+                add_to.map(|loader| ("1.20.1".to_string(), loader)),
+            )
+        };
+        let (pack, curseforge) = (ContentType::Modpack, ProviderId::CurseForge);
+        let target = Some("1.20.1".to_string());
+
+        assert_eq!(
+            request(pack, curseforge, Some(GameLoader::Forge)),
+            (target.clone(), Some(GameLoader::Forge), ALL_VERSIONS)
+        );
+        assert_eq!(
+            request(pack, curseforge, Some(GameLoader::Vanilla)),
+            (target, None, ALL_VERSIONS)
+        );
+        assert_eq!(
+            request(pack, curseforge, None),
+            (version(), fabric, CURSEFORGE_MODPACK_VERSIONS)
+        );
+        assert_eq!(
+            request(pack, ProviderId::Modrinth, None),
+            (version(), fabric, ALL_VERSIONS)
+        );
+        assert_eq!(
+            request(ContentType::Mod, curseforge, None),
+            (version(), fabric, VERSIONS_PAGE_SIZE)
+        );
+    }
+
+    #[test]
+    fn the_modpack_browser_shares_one_state_across_clusters() {
+        let standalone = state_key(1, "modpack", true);
+        assert_eq!(standalone, state_key(2, "modpack", true));
+        assert_ne!(standalone, state_key(1, "modpack", false));
+    }
+
     fn linked(project_id: &str, version_id: Option<&str>, hash: &str) -> LinkedArtifactInfo {
         disabled_linked(project_id, version_id, hash, true)
     }
@@ -1021,11 +1222,53 @@ mod tests {
         let sodium = entry(&map, "sodium");
         assert!(matches!(
             sodium.disabled_bundled().and_then(|v| v.enable_action(7)),
-            Some(ClusterAction::SetBundlePackageRemoved {
-                removed: false,
-                ..
-            })
+            Some(ClusterAction::SetBundlePackageRemoved { removed: false, .. })
         ));
+    }
+
+    #[test]
+    fn a_declined_bundles_removal_does_not_mark_a_taken_bundles_mod_removed() {
+        let mut bundles = bundles(vec![managed("sodium", "v1")]);
+        bundles.push(BundleWithUpdateStatus {
+            archive: archive("extras", false, vec![managed("sodium", "v1")]),
+            files: vec![(managed("sodium", "v1"), FileUpdateStatus::UpToDate)],
+            has_updates: false,
+            opted_in_types: Default::default(),
+            taken: false,
+        });
+        let pin = |overrides: &HashMap<(String, String), String>| {
+            let map = super::installed_map(Vec::new(), &bundles, overrides);
+            let version = entry(&map, "sodium").find_version("v1").cloned().unwrap();
+            let removed = version.bundle.as_ref().unwrap().removed;
+            (removed, version.enabled)
+        };
+        let [taken, declined] = [0, 1].map(|index: usize| {
+            (
+                bundles[index].archive.manifest.name.clone(),
+                "sodium".to_string(),
+            )
+        });
+        let removed = OverrideType::Removed.as_str().to_string();
+
+        assert_eq!(
+            pin(&HashMap::from([(declined.clone(), removed.clone())])),
+            (false, true),
+            "a bundle the cluster turned down removes nothing"
+        );
+        assert_eq!(
+            pin(&HashMap::from([(taken.clone(), removed.clone())])),
+            (true, false),
+            "a taken bundle's removal still counts"
+        );
+
+        // The Mods page reads a package another bundle disabled as disabled, not removed
+        bundles[1].taken = true;
+        let disabled = OverrideType::Disabled.as_str().to_string();
+        let both = HashMap::from([(taken, removed), (declined, disabled)]);
+        let map = super::installed_map(Vec::new(), &bundles, &both);
+        let version = entry(&map, "sodium").find_version("v1").cloned().unwrap();
+        assert!(!version.bundle.unwrap().removed);
+        assert!(!version.enabled);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::utils::capitalize;
 use crate::view::app::browser::control_radius;
+use crate::view::app::browser::uses_loader;
 
 const LOADERS: [GameLoader; 3] = [GameLoader::Fabric, GameLoader::Forge, GameLoader::NeoForge];
 const LIST_H: f32 = 260.;
@@ -35,6 +36,7 @@ pub(super) struct OverrideButton {
     pub(super) height: f32,
     pub(super) content_type: ContentType,
     pub(super) search_override: State<Option<SearchOverride>>,
+    pub(super) picked_loader: Option<GameLoader>,
     pub(super) cluster: Option<(GameLoader, String)>,
 }
 
@@ -42,7 +44,7 @@ impl Component for OverrideButton {
     fn render(&self) -> impl IntoElement {
         let mut open = use_state(|| false);
         let current = self.search_override.read().clone();
-        let uses_loader = self.content_type == ContentType::Mod;
+        let uses_loader = uses_loader(self.content_type);
 
         let button = Button::new()
             .small()
@@ -64,7 +66,8 @@ impl Component for OverrideButton {
                 .cluster
                 .as_ref()
                 .map(|(loader, _)| *loader)
-                .filter(|l| LOADERS.contains(l)),
+                .filter(|l| LOADERS.contains(l))
+                .or(self.picked_loader),
             version: self.cluster.as_ref().map(|(_, version)| version.clone()),
         });
 

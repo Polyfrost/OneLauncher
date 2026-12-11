@@ -7,7 +7,7 @@ use super::LogLevel;
 
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(--accessToken|--session(?:Id)?)(['"]?[\s,=]+['"]?)[^\s,\[\]'"]+|(\(Session ID is )[^)\s]+|(token:)[^:\s]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"#,
+        r#"(--accessToken|--session(?:Id)?)(['"]?[\s,=]+['"]?)[^\s,\[\]'"]+|(\(Session ID is )[^)\s]+|(token:)[^:\s]+|(Setting user: [^,\s]+, )\S+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"#,
     )
     .expect("secret pattern")
 });
@@ -31,7 +31,7 @@ pub fn censor_username(name: &str) {
 }
 
 pub fn censor(line: &str) -> Cow<'_, str> {
-    let out = SECRET.replace_all(line, "${1}${2}${3}${4}[censored]");
+    let out = SECRET.replace_all(line, "${1}${2}${3}${4}${5}[censored]");
     let names = NAMES.read().unwrap_or_else(|err| err.into_inner());
     censor_names(out, &names)
 }
@@ -87,7 +87,7 @@ mod tests {
     #[test]
     fn redacts_names_in_registration_order_after_secrets() {
         let line = "--accessToken SYNTHETIC EchoGuest EchoGuest123 EchoGuest";
-        let redacted = SECRET.replace_all(line, "${1}${2}${3}${4}[censored]");
+        let redacted = SECRET.replace_all(line, "${1}${2}${3}${4}${5}[censored]");
         let names = [String::from("EchoGuest"), String::from("EchoGuest123")];
 
         assert_eq!(
@@ -105,6 +105,14 @@ mod tests {
         assert_eq!(
             censor("\"--session\" \"SYNTHETIC\""),
             "\"--session\" \"[censored]\""
+        );
+    }
+
+    #[test]
+    fn legacy_applet_session_is_censored() {
+        assert_eq!(
+            censor("Setting user: Steve, 0123456789abcdef"),
+            "Setting user: Steve, [censored]"
         );
     }
 }

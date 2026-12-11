@@ -348,15 +348,33 @@ impl Component for HomeArtWarm {
 #[derive(PartialEq, Clone, Copy)]
 pub struct AppHomeBackground;
 
+fn home_parallax_visible(
+    on_home: bool,
+    fullscreen_workspace: bool,
+    theme: &crate::theme::Theme,
+) -> bool {
+    if fullscreen_workspace && !theme.liquid_glass && theme.colors.page.0.a() == u8::MAX {
+        return false;
+    }
+    // Only the non-glass dark page overlay leaves the header artwork exposed.
+    on_home || (!theme.liquid_glass && !theme.colors.light)
+}
+
 impl Component for AppHomeBackground {
     fn render(&self) -> impl IntoElement {
         let route = super::use_app_page();
         let stack = crate::components::use_home_stack();
         let on_home = matches!(route, Route::Home {})
             && !stack.is_some_and(|stack| *stack.on_versions.read());
-        let show_art = on_home || !colors::active_theme().liquid_glass;
-        let parallax_enabled =
-            use_settings_snapshot().settings.dynamic_background_enabled && show_art;
+        let theme = colors::active_theme();
+        let settings = use_settings_snapshot().settings;
+        let workspace = super::workspace_dialog::WorkspaceDialog::for_route(&use_route::<Route>());
+        let parallax_enabled = settings.dynamic_background_enabled
+            && home_parallax_visible(
+                on_home,
+                settings.fullscreen_workspaces && workspace.is_some(),
+                &theme,
+            );
         let clusters_query = use_clusters();
         let active_id = use_active_cluster_id();
         let launcher = use_launcher();
@@ -537,7 +555,6 @@ impl Component for ParallaxArt {
                 el.on_capture_global_pointer_move(move |e: Event<PointerEventData>| {
                     let (sw, sh) = *size.peek();
                     if sw > 0.0 && sh > 0.0 {
-                        Platform::get().current_window().request_redraw();
                         let loc = e.global_location();
                         target.set((
                             (loc.x as f32 / sw) * 2.0 - 1.0,
@@ -670,4 +687,28 @@ pub(crate) fn back_button(destination: &str, on_back: impl Fn() + 'static) -> Bu
         .on_press(move |_| on_back())
         .child(Icon::new(IconType::ArrowLeft).size(12.))
         .text(tf("oneclient.layout.back_to", &[&destination]))
+}
+
+#[cfg(test)]
+mod parallax_tests {
+    use super::home_parallax_visible;
+    use crate::theme::Theme;
+
+    fn builtin(id: &str) -> Theme {
+        let bytes = crate::AppAssets::get_bytes(&format!("themes/{id}.json")).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn motion_follows_the_page_covering_the_home_art() {
+        let light = builtin("light");
+        let dark = builtin("dark");
+        let glass = builtin("polyglass-dark");
+        assert!(home_parallax_visible(true, false, &light));
+        assert!(!home_parallax_visible(false, false, &light));
+        assert!(home_parallax_visible(false, false, &dark));
+        assert!(!home_parallax_visible(true, true, &dark));
+        assert!(!home_parallax_visible(false, false, &glass));
+        assert!(home_parallax_visible(true, true, &glass));
+    }
 }

@@ -2,12 +2,14 @@ pub mod logs;
 mod overview;
 pub(crate) mod package_manager;
 
+mod account_prompt_row;
 mod bisect;
 mod cluster_settings;
 mod datapacks;
 mod features;
 mod folder_list;
 mod imported_modpacks;
+mod litematica;
 mod modpack_settings;
 mod mods;
 mod process_logs;
@@ -16,6 +18,7 @@ mod shaders;
 mod textures;
 mod worlds;
 
+pub use litematica::{ClusterLitematica, is_litematica};
 pub use logs::{ClusterLogs, OpenGameOutput};
 pub use overview::ClusterOverview;
 

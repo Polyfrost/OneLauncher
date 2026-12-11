@@ -87,6 +87,11 @@ pub async fn invalidate_cluster_queries() {
     )
     .await;
     timed(
+        "available_bundles",
+        QueriesStorage::<AvailableBundlesQuery>::invalidate_all(),
+    )
+    .await;
+    timed(
         "package_updates",
         QueriesStorage::<PackageUpdatesQuery>::invalidate_all(),
     )
@@ -142,6 +147,18 @@ async fn invalidate_enabled_flag_queries() {
         QueriesStorage::<BundleUpdatesQuery>::invalidate_all(),
     )
     .await;
+}
+
+pub async fn invalidate_after_cli() {
+    invalidate_cluster_queries().await;
+    invalidate_profile_queries().await;
+    super::java::invalidate_java_queries().await;
+    super::logs::invalidate_logs_queries().await;
+    super::screenshots::invalidate_screenshots_queries().await;
+    super::storage::invalidate_storage_queries().await;
+    super::storage::invalidate_leftovers_queries().await;
+    super::worlds::invalidate_all_world_queries().await;
+    super::auth::invalidate_auth_queries(None).await;
 }
 
 pub async fn invalidate_profile_queries() {
@@ -252,6 +269,10 @@ pub enum ClusterAction {
     DeleteSharedGroup {
         name: String,
     },
+    SetSharedPacks {
+        cluster_id: ClusterId,
+        enabled: bool,
+    },
     VerifyFiles {
         cluster_id: ClusterId,
     },
@@ -284,6 +305,14 @@ pub enum ClusterAction {
         cluster_id: ClusterId,
     },
     Batch(Vec<ClusterAction>),
+}
+
+impl ClusterMutation {
+    pub async fn run_detached(action: ClusterAction) -> Result<Option<ClusterId>, String> {
+        let result = Self.run(&action).await;
+        Self.on_settled(&action, &result).await;
+        result
+    }
 }
 
 impl MutationCapability for ClusterMutation {
@@ -550,72 +579,18 @@ impl MutationCapability for ClusterMutation {
                         reason: t("oneclient.mutations.blocked.modpacks_before_folder").to_string(),
                     })
                 } else {
-                    use oneclient_core::clusters::{ClusterError, DirTarget};
-                    let previous = state
-                        .clusters
-                        .get(*cluster_id)
-                        .await
-                        .ok()
-                        .map(|cluster| cluster.dir_target);
-                    let mut target = target.clone();
-                    let mut result = Ok(());
-                    if *create && state.games.is_active(*cluster_id) {
-                        result = Err(ClusterError::AlreadyRunning(*cluster_id).to_string());
-                    } else if let DirTarget::Shared(Some(name)) = &target {
-                        let resolved = if *create {
-                            state.clusters.create_shared_group(name).await.map(Some)
-                        } else {
-                            state.clusters.find_shared_group(name).await
-                        };
-                        match resolved {
-                            Ok(Some(group)) => target = DirTarget::Shared(Some(group)),
-                            Ok(None) => {
-                                result =
-                                    Err(ClusterError::SharedGroupMissing(name.clone()).to_string())
-                            }
-                            Err(err) => result = Err(err.to_string()),
+                    oneclient_core::game::switch_game_folder(
+                        &state,
+                        *cluster_id,
+                        target.clone(),
+                        *create,
+                    )
+                    .await
+                    .map_err(|err| {
+                        oneclient_content::ContentError::InvalidData {
+                            reason: err.to_string(),
                         }
-                    }
-                    let switching = previous.as_ref().is_some_and(|from| *from != target);
-                    if result.is_ok() {
-                        result = state
-                            .clusters
-                            .set_dir_target(
-                                *cluster_id,
-                                &target,
-                                state.games.is_active(*cluster_id),
-                            )
-                            .await
-                            .map_err(|err| err.to_string());
-                    }
-                    if result.is_ok()
-                        && switching
-                        && let Ok(cluster) = state.clusters.get(*cluster_id).await
-                    {
-                        if let Some(DirTarget::Shared(from)) = &previous
-                            && let Ok(dir) = cluster.dir()
-                            && let Err(err) = oneclient_core::game::leave_shared_folder(
-                                &state.services,
-                                &cluster,
-                                &dir,
-                                from.as_deref(),
-                            )
-                            .await
-                        {
-                            if let Some(previous) = &previous {
-                                state
-                                    .clusters
-                                    .set_dir_target(*cluster_id, previous, false)
-                                    .await
-                                    .ok();
-                            }
-                            result = Err(err.to_string());
-                        } else if matches!(target, DirTarget::Shared(_)) {
-                            oneclient_core::game::join_shared_folder(&state.services, &cluster)
-                                .await;
-                        }
-                    }
-                    result.map_err(|reason| oneclient_content::ContentError::InvalidData { reason })
+                    })
                 }
             }
             ClusterAction::DeleteSharedGroup { .. } if state.games.any_syncing() => {
@@ -626,6 +601,16 @@ impl MutationCapability for ClusterMutation {
             ClusterAction::DeleteSharedGroup { name } => state
                 .clusters
                 .delete_shared_group(name)
+                .await
+                .map_err(|err| oneclient_content::ContentError::InvalidData {
+                    reason: err.to_string(),
+                }),
+            ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled,
+            } => state
+                .clusters
+                .set_shared_packs(*cluster_id, *enabled)
                 .await
                 .map_err(|err| oneclient_content::ContentError::InvalidData {
                     reason: err.to_string(),

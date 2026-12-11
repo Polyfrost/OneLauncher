@@ -40,6 +40,7 @@ use crate::view::app::settings::{
 };
 use oneclient_core::clusters::{DirTarget, rank_migration_sources, rank_migration_targets};
 
+use super::account_prompt_row::AccountPromptRow;
 use super::cluster_not_found;
 use super::imported_modpacks::ImportedModpacksSection;
 use super::modpack_settings::{ModpackRepairRow, ModpackUpdateRow};
@@ -229,6 +230,18 @@ impl Component for ClusterSettings {
             Vec::new()
         };
 
+        let shared_packs_row: Vec<Element> = if cluster.is_isolated() {
+            vec![
+                SharedPacksRow {
+                    cluster_id,
+                    enabled: cluster.uses_shared_packs(),
+                }
+                .into_element(),
+            ]
+        } else {
+            Vec::new()
+        };
+
         let sync_row: Vec<Element> = if cluster.is_isolated() {
             Vec::new()
         } else {
@@ -287,6 +300,7 @@ impl Component for ClusterSettings {
                     }
                     .into_element(),
                 )
+                .child(AccountPromptRow { cluster_id }.into_element())
                 .append_children(sync_row)
                 .child(section_header(t(
                     "oneclient.cluster.settings.section.sharing",
@@ -318,6 +332,7 @@ impl Component for ClusterSettings {
                     }
                     .into_element(),
                 ))
+                .append_children(shared_packs_row)
                 .append_children(copy_mod_files_row)
                 .append_children(migrate_row)
                 .child(section_header(t(
@@ -385,6 +400,11 @@ impl Component for ClusterSettings {
                     generation,
                     "GameArgs",
                     text_row(cluster_id, TextField::GameArgs, &profile, &global),
+                ))
+                .child(profile_row(
+                    generation,
+                    "LaunchEnv",
+                    text_row(cluster_id, TextField::LaunchEnv, &profile, &global),
                 )),
             SettingsCategory::Advanced => page
                 .child(first_section_header(t(
@@ -836,6 +856,35 @@ impl Component for ResetInstanceRow {
 }
 
 #[derive(PartialEq)]
+struct SharedPacksRow {
+    cluster_id: i64,
+    enabled: bool,
+}
+
+impl Component for SharedPacksRow {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let enabled = self.enabled;
+        let mutation = use_cluster_mutation();
+
+        let on_toggle: EventHandler<()> = (move |()| {
+            mutation.mutate(ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled: !enabled,
+            });
+        })
+        .into();
+
+        settings_row(
+            IconType::PaintPour,
+            t("oneclient.cluster.settings.shared_packs.title"),
+            t("oneclient.cluster.settings.shared_packs.description"),
+            toggle_controlled(enabled, on_toggle),
+        )
+    }
+}
+
+#[derive(PartialEq)]
 struct SyncSharedRow {
     cluster_id: i64,
     target: DirTarget,
@@ -1264,6 +1313,7 @@ impl Component for ResolutionRow {
 enum TextField {
     JvmArgs,
     GameArgs,
+    LaunchEnv,
     Pre,
     Wrapper,
     Post,
@@ -1283,6 +1333,12 @@ impl TextField {
                 t("oneclient.cluster.settings.game_args.title"),
                 t("oneclient.cluster.settings.game_args.description"),
                 "--tracy --tracyNoImages",
+            ),
+            Self::LaunchEnv => (
+                IconType::CodeSnippet02,
+                t("oneclient.cluster.settings.launch_env.title"),
+                t("oneclient.cluster.settings.launch_env.description"),
+                "MESA_GL_VERSION_OVERRIDE=4.6",
             ),
             Self::Pre => (
                 IconType::FilePlus02,
@@ -1309,6 +1365,7 @@ impl TextField {
         match self {
             Self::JvmArgs => profile.launch_args.clone(),
             Self::GameArgs => profile.game_args.clone(),
+            Self::LaunchEnv => profile.launch_env.clone(),
             Self::Pre => profile.hook_pre.clone(),
             Self::Wrapper => profile.hook_wrapper.clone(),
             Self::Post => profile.hook_post.clone(),
@@ -1320,6 +1377,7 @@ impl TextField {
         match self {
             Self::JvmArgs => u.launch_args = value,
             Self::GameArgs => u.game_args = value,
+            Self::LaunchEnv => u.launch_env = value,
             Self::Pre => u.hook_pre = value,
             Self::Wrapper => u.hook_wrapper = value,
             Self::Post => u.hook_post = value,
@@ -1722,7 +1780,7 @@ impl Component for MigrateFromRow {
                     .spacing(8.)
                     .child(button)
                     .maybe_child(
-                        (is_source && source_loader.is_some())
+                        (is_source && source_loader.is_some() && !checking)
                             .then(|| kebab_button((move |point| menu_at.set(Some(point))).into())),
                     ),
             ))
@@ -1811,8 +1869,10 @@ impl Component for CloudSyncRow {
         }
 
         let on = status.is_some();
+        let service_off = cloud.service_off;
         let busy = matches!(status, Some(SyncStatus::Syncing));
         let description = match &status {
+            _ if service_off => t("oneclient.cluster.settings.cloud_sync.unavailable").to_string(),
             None => t("oneclient.cluster.settings.cloud_sync.off").to_string(),
             Some(SyncStatus::Synced) => {
                 t("oneclient.cluster.settings.cloud_sync.synced").to_string()
@@ -1842,9 +1902,11 @@ impl Component for CloudSyncRow {
                 })
                 .into(),
             )
+            .disabled(service_off)
         };
 
         let action = match &status {
+            _ if service_off => None,
             Some(SyncStatus::Conflict { .. }) => {
                 let dispatch = dispatch.clone();
                 Some(
@@ -1889,14 +1951,27 @@ impl Component for CloudSyncRow {
             .maybe_child(action)
             .child(toggle);
 
-        rect()
-            .width(Size::fill())
-            .child(settings_row(
+        let row = if service_off {
+            settings_row_disabled(
                 IconType::DownloadCloud02,
                 t("oneclient.cluster.settings.cloud_sync.title"),
                 description,
                 trailing,
-            ))
+            )
+            .into_element()
+        } else {
+            settings_row(
+                IconType::DownloadCloud02,
+                t("oneclient.cluster.settings.cloud_sync.title"),
+                description,
+                trailing,
+            )
+            .into_element()
+        };
+
+        rect()
+            .width(Size::fill())
+            .child(row)
             .maybe_child(choosing.read().then(|| {
                 SyncFilesModal {
                     cluster_id,

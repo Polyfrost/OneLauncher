@@ -1,6 +1,10 @@
 #![allow(dead_code)]
 use std::time::{Duration, Instant};
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use freya::prelude::*;
 use freya::torin::geometry::Point2D;
@@ -56,19 +60,19 @@ pub(crate) const SCROLLBAR_GUTTER: f32 = 14.;
 const BOTTOM_SLOP: f32 = 2.;
 const DEFAULT_FADE_HEIGHT: f32 = 18.;
 
-const AUTOSCROLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+const AUTOSCROLL_MAX_DT: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy)]
 struct AutoScroll {
     id: u64,
     anchor_y: f64,
-    cursor_y: f64,
 }
 
-fn autoscroll_step(offset: f64) -> f32 {
+fn autoscroll_step(offset: f64, elapsed: Duration) -> f32 {
     let displacement = offset as f32;
     let distance = (displacement.abs() - 8.).max(0.);
-    -displacement.signum() * (distance * 0.17).min(42.)
+    let speed = (distance * (0.17 / 0.016)).min(42. / 0.016);
+    -displacement.signum() * speed * elapsed.min(AUTOSCROLL_MAX_DT).as_secs_f32()
 }
 
 pub(crate) fn normalize_wheel_delta(delta: f64, source: WheelSource, scale_factor: f64) -> f32 {
@@ -684,7 +688,11 @@ impl ScrollArea {
         let mut shift_held = use_state(|| false);
         let mut auto_scroll = use_state(|| None::<AutoScroll>);
         let mut auto_scroll_id = use_state(|| 0u64);
-        let app_focused = Platform::get().current_window().is_app_focused;
+        let auto_cursor = use_hook(|| Rc::new(Cell::new(0.)));
+        let move_cursor = auto_cursor.clone();
+        let window = Platform::get().current_window();
+        let app_focused = window.is_app_focused;
+        let window_size = window.root_size;
 
         let reset_key = self.reset_key;
         let mut last_reset = use_state(|| reset_key);
@@ -1014,19 +1022,24 @@ impl ScrollArea {
             auto_scroll_id.set(id);
             let started_focused = *app_focused.peek();
             let anchor_y = e.global_location().y;
-            auto_scroll.set(Some(AutoScroll {
-                id,
-                anchor_y,
-                cursor_y: anchor_y,
-            }));
+            auto_cursor.set(anchor_y);
+            auto_scroll.set(Some(AutoScroll { id, anchor_y }));
             controller.stop();
 
             let on_user_scroll = us_auto.clone();
-            spawn_in_window(async move {
+            let ticker = RenderingTicker::get();
+            let window = window.clone();
+            let cursor = auto_cursor.clone();
+            spawn(async move {
                 let mut motion = 0.;
                 let mut notified = false;
+                let mut last = Instant::now();
                 loop {
-                    tokio::time::sleep(AUTOSCROLL_INTERVAL).await;
+                    window.request_redraw();
+                    ticker.tick().await;
+                    let now = Instant::now();
+                    let elapsed = now - last;
+                    last = now;
                     let Some(held) = auto_scroll.try_peek().and_then(|value| *value) else {
                         break;
                     };
@@ -1037,7 +1050,7 @@ impl ScrollArea {
                         auto_scroll.set(None);
                         break;
                     }
-                    let step = autoscroll_step(held.cursor_y - held.anchor_y);
+                    let step = autoscroll_step(cursor.get() - held.anchor_y, elapsed);
                     if step == 0. {
                         motion = 0.;
                         continue;
@@ -1067,10 +1080,20 @@ impl ScrollArea {
         };
 
         let on_global_move = move |e: Event<PointerEventData>| {
-            let held = *auto_scroll.peek();
-            if let Some(mut held) = held {
-                held.cursor_y = e.global_location().y;
-                auto_scroll.set(Some(held));
+            if auto_scroll.peek().is_some() && matches!(e.data(), PointerEventData::Mouse(_)) {
+                let pos = e.global_location();
+                let size = *window_size.peek();
+                // Captured movement can reach here outside the native window. Stop at the
+                // boundary as well as on release in case the platform loses mouse capture.
+                if pos.x < 0.
+                    || pos.y < 0.
+                    || pos.x >= size.width as f64
+                    || pos.y >= size.height as f64
+                {
+                    auto_scroll.set(None);
+                } else {
+                    move_cursor.set(pos.y);
+                }
                 e.stop_propagation();
                 return;
             }
@@ -1218,30 +1241,6 @@ impl ScrollArea {
                             })
                             .child(content_el),
                     )
-                    .map(
-                        self.bottom_fade.filter(|_| {
-                            can_scroll_v && !scrolled_to_bottom(ct_h, vp_h, corrected_y)
-                        }),
-                        |el, surface| {
-                            el.child(
-                                rect()
-                                    .position(
-                                        Position::new_absolute()
-                                            .bottom(0.)
-                                            .left(0.)
-                                            .right(if show_v { SCROLLBAR_GUTTER } else { 0. }),
-                                    )
-                                    .height(Size::px(self.bottom_fade_height))
-                                    .width(Size::fill())
-                                    .layer(Layer::Relative(9))
-                                    .background(
-                                        LinearGradient::new()
-                                            .stop((surface.with_a(0), 0.))
-                                            .stop((surface, 100.)),
-                                    ),
-                            )
-                        },
-                    )
                     .maybe_child(show_h.then(|| {
                         ScrollThumb {
                             vertical: false,
@@ -1265,7 +1264,32 @@ impl ScrollArea {
                             on_down: on_thumb_down.into(),
                         }
                         .into_element()
-                    })),
+                    }))
+                    .map(self.bottom_fade, |el, surface| {
+                        let visible = can_scroll_v && !scrolled_to_bottom(ct_h, vp_h, corrected_y);
+                        el.child(
+                            rect()
+                                .position(
+                                    Position::new_absolute()
+                                        .bottom(0.)
+                                        .left(0.)
+                                        .right(if show_v { SCROLLBAR_GUTTER } else { 0. }),
+                                )
+                                .height(Size::px(if visible {
+                                    self.bottom_fade_height
+                                } else {
+                                    0.
+                                }))
+                                .width(Size::fill())
+                                .interactive(false)
+                                .layer(Layer::Relative(9))
+                                .background(
+                                    LinearGradient::new()
+                                        .stop((surface.with_a(0), 0.))
+                                        .stop((surface, 100.)),
+                                ),
+                        )
+                    }),
             )
     }
 }
@@ -1318,40 +1342,49 @@ const SCROLLBAR_FADE: Duration = Duration::from_millis(160);
 fn use_scrollbar_visibility(auto_hide: bool, position: f32, held: bool) -> f32 {
     let mut previous = use_state(|| position);
     let mut opacity = use_state(|| if auto_hide { 0. } else { 1. });
-    let mut pending = use_state(|| None::<OwnedTaskHandle>);
+    let last_moved = use_hook(|| Rc::new(Cell::new(None::<Instant>)));
+    let running = use_hook(|| Rc::new(Cell::new(false)));
     use_side_effect_with_deps(
         &(auto_hide, position, held),
         move |&(auto_hide, position, held)| {
-            pending.set(None);
             let moved = *previous.peek() != position;
             previous.set_if_modified(position);
             if !auto_hide || held || moved {
                 opacity.set_if_modified(1.);
             }
             if !auto_hide || held || *opacity.peek() == 0. {
+                last_moved.set(None);
                 return;
             }
 
+            last_moved.set(Some(Instant::now()));
+            if running.replace(true) {
+                return;
+            }
+            let last_moved = last_moved.clone();
+            let running = running.clone();
             let clock = AnimationClock::get();
-            let task = spawn(async move {
-                tokio::time::sleep(SCROLLBAR_IDLE).await;
-                let start = Instant::now();
-                let from = *opacity.peek();
-                let ticker = RenderingTicker::get();
-                let window = Platform::get().current_window();
-                loop {
-                    let elapsed = clock.correct_elapsed_duration(start.elapsed());
+            let ticker = RenderingTicker::get();
+            let window = Platform::get().current_window();
+            spawn(async move {
+                while let Some(moved) = last_moved.get() {
+                    let elapsed = moved.elapsed();
+                    if elapsed < SCROLLBAR_IDLE {
+                        tokio::time::sleep(SCROLLBAR_IDLE - elapsed).await;
+                        continue;
+                    }
+                    let fade = clock.correct_elapsed_duration(elapsed - SCROLLBAR_IDLE);
                     let remaining =
-                        (1. - elapsed.as_secs_f32() / SCROLLBAR_FADE.as_secs_f32()).max(0.);
-                    opacity.set_if_modified(from * remaining);
+                        (1. - fade.as_secs_f32() / SCROLLBAR_FADE.as_secs_f32()).max(0.);
+                    opacity.set_if_modified(remaining);
                     if remaining == 0. {
                         break;
                     }
                     window.request_redraw();
                     ticker.tick().await;
                 }
+                running.set(false);
             });
-            pending.set(Some(task.owned()));
         },
     );
     *opacity.read()
@@ -1644,11 +1677,24 @@ mod tests {
 
     #[test]
     fn middle_scroll_uses_a_dead_zone_and_caps_speed() {
-        assert_eq!(autoscroll_step(8.), 0.);
-        assert_eq!(autoscroll_step(-6.), 0.);
-        assert!(autoscroll_step(20.) < 0.);
-        assert!(autoscroll_step(-20.) > 0.);
-        assert_eq!(autoscroll_step(5000.), -42.);
+        let frame = Duration::from_millis(16);
+        assert_eq!(autoscroll_step(8., frame), 0.);
+        assert_eq!(autoscroll_step(-6., frame), 0.);
+        assert!(autoscroll_step(20., frame) < 0.);
+        assert!(autoscroll_step(-20., frame) > 0.);
+        assert!((autoscroll_step(5000., frame) + 42.).abs() < 0.001);
+    }
+
+    #[test]
+    fn middle_scroll_travel_depends_on_elapsed_time() {
+        let travel = |frames| {
+            frames as f32 * autoscroll_step(100., Duration::from_secs_f64(1. / frames as f64))
+        };
+        assert!((travel(30) - travel(144)).abs() < 0.001);
+        assert_eq!(
+            autoscroll_step(100., Duration::from_secs(1)),
+            autoscroll_step(100., AUTOSCROLL_MAX_DT)
+        );
     }
 
     #[tokio::test]
@@ -1685,16 +1731,17 @@ mod tests {
 
         for _ in 0..8 {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            runner.sync_and_update();
+            runner.poll_n(Duration::ZERO, 3);
         }
         let moved = offset.get();
         assert!(moved < -15., "scroll position while held: {moved}");
 
-        runner.send_event(middle(MouseEventName::MouseUp, 136.));
+        // A button release may arrive with coordinates outside the window under capture.
+        runner.send_event(middle(MouseEventName::MouseUp, 260.));
         runner.sync_and_update();
         for _ in 0..4 {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            runner.sync_and_update();
+            runner.poll_n(Duration::ZERO, 3);
         }
         assert_eq!(offset.get(), moved);
     }

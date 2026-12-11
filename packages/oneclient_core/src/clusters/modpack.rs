@@ -146,20 +146,7 @@ pub async fn prepare_modpack(
     let instance_name = unique_name(&instance_name(&share.name), &taken);
     let extras = modpacks::read_share_extras(&archive_path, &share).await?;
     let bundled = planned_bundle_content(state, &share).await;
-    let mut checked = manifest.clone();
-    checked.contents.loose.extend(
-        share
-            .downloads
-            .iter()
-            .filter(|download| modpacks::trusted_download(&download.url))
-            .map(|download| modpacks::LooseFile {
-                path: download.path.clone(),
-                url: download.url.clone(),
-                sha1: download.sha1.clone(),
-                size: download.size,
-            }),
-    );
-    let unlisted = unlisted_mods(&archive_path, &checked, &content).await;
+    let unlisted = share_unlisted(&archive_path, &manifest, Some(&share), &content).await;
     let mut shared = SharedCluster {
         archive_path: archive_path.clone(),
         manifest: manifest.clone(),
@@ -206,6 +193,30 @@ pub async fn prepare_modpack(
         share: Some(shared),
         choices: PackChoices::default(),
     })
+}
+
+/// The pack's mods and the share's own downloads from trusted hosts, `None`
+/// when they could not be checked
+pub(crate) async fn share_unlisted(
+    archive_path: &std::path::Path,
+    manifest: &ModpackManifest,
+    share: Option<&modpacks::ClusterShare>,
+    content: &ContentCtx,
+) -> Option<modpacks::UnlistedReport> {
+    let mut checked = manifest.clone();
+    checked.contents.loose.extend(
+        share
+            .iter()
+            .flat_map(|share| &share.downloads)
+            .filter(|download| modpacks::trusted_download(&download.url))
+            .map(|download| modpacks::LooseFile {
+                path: download.path.clone(),
+                url: download.url.clone(),
+                sha1: download.sha1.clone(),
+                size: download.size,
+            }),
+    );
+    unlisted_mods(archive_path, &checked, content).await
 }
 
 async fn unlisted_mods(

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use oneclient_db::DbPool;
 use oneclient_db::dao::game_session as session_dao;
 use oneclient_db::models::{ArtifactRow, ClusterRow};
+use polyio::IOError;
 
 use crate::error::ContentResult;
 use oneclient_common::domain::ContentType;
@@ -117,8 +118,17 @@ pub async fn materialize_file(src: &Path, dest: &Path, copy: bool) -> ContentRes
 }
 
 pub async fn remove_entry(path: &Path) -> ContentResult<()> {
-    if polyio::symlink_metadata(path).await.is_err() {
-        return Ok(());
+    match polyio::symlink_metadata(path).await {
+        Ok(_) => {}
+        Err(IOError::PathIOError { source, .. })
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
     }
 
     polyio::remove_file(path).await?;
@@ -319,6 +329,7 @@ pub async fn try_link_materialized(
     loaded.entries.push(manifest::ManifestEntry {
         path: relative,
         hash: artifact.hash.clone(),
+        stamp: None,
     });
     manifest::save(&root, manifest_name, &loaded).await;
 

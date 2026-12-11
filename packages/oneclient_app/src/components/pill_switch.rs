@@ -75,6 +75,9 @@ impl Component for SwitchButton {
         let mut hovered = use_state(|| false);
         let on_press = self.side.on_press.clone();
         let liquid = self.pill.is_some();
+        if liquid && *hovered.peek() {
+            hovered.set(false);
+        }
 
         rect()
             .width(Size::flex(1.0))
@@ -85,12 +88,15 @@ impl Component for SwitchButton {
             } else {
                 rounded(RADIUS_PX - INSET_PX)
             })
-            .background(match (self.side.active, hovered()) {
-                _ if liquid => Color::TRANSPARENT,
-                (true, _) if self.side.accent => colors::brand(),
-                (true, _) => colors::component_bg(),
-                (false, true) => colors::ghost_overlay(),
-                (false, false) => Color::TRANSPARENT,
+            .maybe(!liquid, |el| {
+                el.background(match self.side.active {
+                    true if self.side.accent => colors::brand(),
+                    true => colors::component_bg(),
+                    false if hovered() => colors::ghost_overlay(),
+                    false => Color::TRANSPARENT,
+                })
+                .on_pointer_over(move |_| hovered.set(true))
+                .on_pointer_out(move |_| hovered.set(false))
             })
             .maybe(
                 if liquid {
@@ -104,8 +110,6 @@ impl Component for SwitchButton {
             .a11y_id(a11y_id)
             .a11y_focusable(true)
             .a11y_role(AccessibilityRole::Button)
-            .on_pointer_over(move |_| hovered.set(true))
-            .on_pointer_out(move |_| hovered.set(false))
             .map(self.pill, |el, (track, index)| {
                 track.option(el, index, true)
             })

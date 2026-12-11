@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use freya::prelude::*;
 use freya::router::*;
@@ -192,7 +193,6 @@ impl Component for SettingsShell {
             last_route.set(route.clone());
             search.set_if_modified(String::new());
         }
-        let slide = crate::motion::use_menu_slide(&route, |_, _| if searching { 0. } else { -24. });
         let children: Vec<Element> = if !searching {
             vec![Outlet::<Route>::new().into_element()]
         } else {
@@ -206,7 +206,18 @@ impl Component for SettingsShell {
         } else {
             active.label()
         };
-        let rail = sidebar(&route, active, changelog_unread, layout, search).into_element();
+        let pane_left = workspace_rail::pane_slide_space(layout);
+        let rail = sidebar(
+            &route,
+            active,
+            changelog_unread,
+            WorkspaceLayout {
+                padding: layout.padding - pane_left,
+                ..layout
+            },
+            search,
+        )
+        .into_element();
         let pane = if layout.fullscreen {
             ScrollArea::new()
         } else {
@@ -240,13 +251,13 @@ impl Component for SettingsShell {
                         .width(Size::flex(1.))
                         .height(Size::fill())
                         .spacing(18.)
-                        .padding(Gaps::new(0., 0., 0., layout.padding))
                         .child(
                             rect()
                                 .horizontal()
                                 .content(Content::Flex)
                                 .cross_align(Alignment::Center)
                                 .width(Size::fill())
+                                .padding(Gaps::new(0., 0., 0., pane_left + layout.padding))
                                 .spacing(12.)
                                 .child(
                                     label()
@@ -269,14 +280,16 @@ impl Component for SettingsShell {
                                 .width(Size::fill())
                                 .height(Size::flex(1.))
                                 .overflow(Overflow::Clip)
-                                .child(crate::ui::entrance_motion_layer(
-                                    slide,
-                                    0.,
-                                    1.,
-                                    pane.height(Size::fill())
+                                .child(SettingsTabPane {
+                                    route,
+                                    searching,
+                                    left: pane_left + layout.padding,
+                                    pane: pane
+                                        .height(Size::fill())
                                         .scrollbar_gutter(true)
-                                        .padding(Gaps::new(0., FULL_PAGE_SCROLL_INSET, 8., 0.)),
-                                )),
+                                        .padding(Gaps::new(0., FULL_PAGE_SCROLL_INSET, 8., 0.))
+                                        .into_element(),
+                                }),
                         ),
                 );
         }
@@ -323,19 +336,34 @@ impl Component for SettingsShell {
                             .height(Size::fill())
                             .padding(Gaps::new(0., 0., layout.padding, 0.))
                             .overflow(Overflow::Clip)
-                            .child(crate::ui::entrance_motion_layer(
-                                slide,
-                                0.,
-                                1.,
-                                pane.height(Size::fill()).padding(Gaps::new(
-                                    CONTENT_TOP,
-                                    layout.padding,
-                                    0.,
-                                    0.,
-                                )),
-                            )),
+                            .child(SettingsTabPane {
+                                route,
+                                searching,
+                                left: pane_left,
+                                pane: pane
+                                    .height(Size::fill())
+                                    .padding(Gaps::new(CONTENT_TOP, layout.padding, 0., 0.))
+                                    .into_element(),
+                            }),
                     ),
             )
+    }
+}
+
+#[derive(PartialEq)]
+struct SettingsTabPane {
+    route: Route,
+    searching: bool,
+    left: f32,
+    pane: Element,
+}
+
+impl Component for SettingsTabPane {
+    fn render(&self) -> impl IntoElement {
+        let motion = crate::motion::use_sidebar_transition(&self.route, 340, |_| {
+            if self.searching { 0. } else { -46. }
+        });
+        crate::ui::sidebar_motion_layer(motion, self.left, 0., self.pane.clone())
     }
 }
 
@@ -588,20 +616,25 @@ fn sidebar(
         .child(
             workspace_rail::footer(layout)
                 .child(workspace_rail::divider())
-                .child(SidebarInfo::new(layout.row_height)),
+                .child(SidebarInfo {
+                    height: layout.row_height,
+                }),
         )
 }
 
 #[derive(PartialEq)]
 struct SidebarInfo {
     height: f32,
+}
+
+struct HardwareInfo {
     kernel_version: String,
     ram_mb: u64,
     cpu_kind: String,
 }
 
-impl SidebarInfo {
-    fn new(height: f32) -> Self {
+impl HardwareInfo {
+    fn detect() -> Self {
         let system = System::new_with_specifics(
             RefreshKind::nothing()
                 .with_memory(MemoryRefreshKind::nothing().with_ram())
@@ -617,7 +650,6 @@ impl SidebarInfo {
             .unwrap_or_default();
 
         Self {
-            height,
             kernel_version,
             ram_mb,
             cpu_kind: cpu_kind.to_string(),
@@ -629,11 +661,16 @@ impl Component for SidebarInfo {
     fn render(&self) -> impl IntoElement {
         let dispatch = use_dispatch();
         let copy_label = t("oneclient.layout.settings.info.copy_tooltip");
+        static HARDWARE: OnceLock<HardwareInfo> = OnceLock::new();
+        let hardware = HARDWARE.get_or_init(HardwareInfo::detect);
         let items: [Cow<'static, str>; 4] = [
             Cow::Borrowed(oneclient_common::constants::LAUNCHER_LABEL),
-            Cow::Owned(self.kernel_version.clone()),
-            Cow::Owned(self.cpu_kind.clone()),
-            Cow::Owned(tf("oneclient.layout.settings.info.ram", &[&self.ram_mb])),
+            Cow::Borrowed(&hardware.kernel_version),
+            Cow::Borrowed(&hardware.cpu_kind),
+            Cow::Owned(tf(
+                "oneclient.layout.settings.info.ram",
+                &[&hardware.ram_mb],
+            )),
         ];
 
         let text = items

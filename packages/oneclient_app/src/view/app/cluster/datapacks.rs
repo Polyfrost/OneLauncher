@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use freya::prelude::*;
 use freya::router::RouterContext;
@@ -25,14 +26,16 @@ use super::folder_list::{
 };
 use super::package_manager::copy_list_button;
 
-fn copy_datapack_list(dispatch: crate::Actions, mut names: Vec<String>) -> Element {
-    names.sort_by_key(|name| name.to_lowercase());
+/// The names are copied and sorted only when the button is pressed, not on every render
+fn copy_datapack_list(dispatch: crate::Actions, packs: Rc<[DataPackInfo]>) -> Element {
     copy_list_button(
         dispatch,
-        names.len(),
+        packs.len(),
         t("oneclient.cluster.datapacks.noun.one"),
         t("oneclient.cluster.datapacks.noun.other"),
         move || {
+            let mut names: Vec<&str> = packs.iter().map(|p| p.file_name.as_str()).collect();
+            names.sort_by_key(|name| name.to_lowercase());
             names
                 .iter()
                 .map(|name| format!("- {name}"))
@@ -146,7 +149,7 @@ impl Component for ClusterDataPacks {
             .ok()
             .map(|d| d.join("saves").join(&world).join("datapacks"));
 
-        let all = try_world_datapacks(&packs_query).unwrap_or_default();
+        let all: Rc<[DataPackInfo]> = try_world_datapacks(&packs_query).unwrap_or_default().into();
         let needle = search.read().trim().to_lowercase();
         let packs: Vec<DataPackInfo> = all
             .iter()
@@ -244,10 +247,7 @@ impl Component for ClusterDataPacks {
 
         let add_world = world.clone();
         let add_dispatch = dispatch.clone();
-        let mut controls = vec![copy_datapack_list(
-            dispatch.clone(),
-            all.iter().map(|p| p.file_name.clone()).collect(),
-        )];
+        let mut controls = vec![copy_datapack_list(dispatch.clone(), all.clone())];
         controls.push(open_folder_action(
             folder.clone(),
             tf("oneclient.cluster.folder.tip.datapacks", &[&world]),

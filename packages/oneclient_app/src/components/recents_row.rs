@@ -1,7 +1,8 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freya::animation::*;
 use freya::prelude::*;
+use freya::query::QueryStateData;
 use freya::router::RouterContext;
 use oneclient_core::clusters::Cluster;
 
@@ -16,7 +17,7 @@ use crate::components::{
     ART_PREVIEW_EDGE, ClusterContextMenu, ClusterMenuTarget, DynamicArt, Icon, IconType,
     LocalImage, use_home_stack,
 };
-use crate::hooks::{settled_or_loading, use_active_cluster_id, use_clusters};
+use crate::hooks::{use_active_cluster_id, use_clusters};
 use crate::motion::use_animations_enabled;
 use crate::routes::Route;
 use crate::theme;
@@ -52,7 +53,16 @@ impl Component for RecentsRow {
         let clusters_query = use_clusters();
         let root_size = Platform::get().current_window().root_size;
 
-        let clusters = settled_or_loading(&clusters_query).unwrap_or_default();
+        let reader = clusters_query.read();
+        let state = reader.state();
+        let clusters = state.ok().cloned().unwrap_or_default();
+        // A refresh can restore a missing icon at the same path.
+        let refreshed = match &*state {
+            QueryStateData::Settled {
+                settlement_instant, ..
+            } => Some(*settlement_instant),
+            _ => None,
+        };
 
         let sorted: Vec<Cluster> = sort_clusters_for_home(clusters);
 
@@ -83,6 +93,7 @@ impl Component for RecentsRow {
             .children(display.iter().enumerate().map(|(index, cluster)| {
                 ClusterCard {
                     cluster: cluster.clone(),
+                    refreshed,
                     index,
                     items,
                     progress,
@@ -117,6 +128,7 @@ fn stagger_eased(progress: f32, index: usize, items: usize) -> f32 {
 
 struct ClusterCard {
     cluster: Cluster,
+    refreshed: Option<Instant>,
     index: usize,
     items: usize,
     progress: f32,
@@ -133,6 +145,7 @@ impl PartialEq for ClusterCard {
     fn eq(&self, other: &Self) -> bool {
         self.cluster.id == other.cluster.id
             && self.cluster.name == other.cluster.name
+            && self.cluster.folder_name == other.cluster.folder_name
             && self.cluster.cover_path == other.cluster.cover_path
             && self.cluster.linked_modpack_hash == other.cluster.linked_modpack_hash
             && self.cluster.mc_loader == other.cluster.mc_loader
@@ -140,6 +153,7 @@ impl PartialEq for ClusterCard {
             && self.cluster.kind == other.cluster.kind
             && self.cluster.user_created == other.cluster.user_created
             && self.cluster.uses_bundles() == other.cluster.uses_bundles()
+            && (self.cluster.linked_modpack_hash.is_none() || self.refreshed == other.refreshed)
             && self.index == other.index
             && self.items == other.items
             && self.progress == other.progress
@@ -162,7 +176,6 @@ impl Component for ClusterCard {
         let eased = stagger_eased(self.progress, self.index, self.items);
         let rise = (1.0 - eased) * CARD_RISE_PX;
 
-        let art_scale = super::art_zoom::use_art_scale(hovered || focus() == Focus::Keyboard);
         let branded_title = builtin_oneclient_title(&self.cluster);
         let branded = branded_title.is_some();
         let title = branded_title.unwrap_or_else(|| cluster_title(&self.cluster));
@@ -171,10 +184,13 @@ impl Component for ClusterCard {
         let mut target = ClusterMenuTarget::for_cluster(&self.cluster, true);
         target.title.clone_from(&title);
         let modpack = self.cluster.linked_modpack_hash.is_some();
-        let modpack_icon = self
-            .cluster
-            .modpack_icon_file()
-            .filter(|icon| icon.is_file());
+        let icon_source = use_reactive(&(
+            self.cluster.modpack_icon_file(),
+            self.cluster.linked_modpack_hash.clone(),
+            self.refreshed,
+        ));
+        let modpack_icon =
+            use_memo(move || icon_source.read().0.clone().filter(|icon| icon.is_file()));
         let on_press = move |event: Event<PressEventData>| {
             opened_by_touch.set_if_modified(matches!(event.data(), PressEventData::Touch(_)));
             *active_id.write() = Some(cluster_id);
@@ -242,15 +258,18 @@ impl Component for ClusterCard {
                                     .width(Size::fill())
                                     .height(Size::fill())
                                     .position(Position::new_absolute())
-                                    .layer(Layer::Relative(1))
-                                    .scale(art_scale)
-                                    .child(
-                                        DynamicArt::for_cluster(&self.cluster)
-                                            .max_edge(ART_PREVIEW_EDGE),
-                                    )
+                                    // ArtZoom adds two nested rects; -1 keeps the artwork strictly
+                                    // below recent_card_title's gradient scrim (Layer::Relative(4)).
+                                    .layer(Layer::Relative(-1))
+                                    .child(super::art_zoom::ArtZoom {
+                                        highlighted: hovered || focus() == Focus::Keyboard,
+                                        art: DynamicArt::for_cluster(&self.cluster)
+                                            .max_edge(ART_PREVIEW_EDGE)
+                                            .into_element(),
+                                    })
                                     .into_element()
                             })
-                            .maybe_child(modpack_icon.map(|icon| {
+                            .maybe_child(modpack_icon.read().clone().map(|icon| {
                                 rect()
                                     .width(Size::fill())
                                     .height(Size::fill())
@@ -632,6 +651,7 @@ mod tests {
         cluster.kind = oneclient_db::models::ClusterKind::Modded;
         let card = |cluster| ClusterCard {
             cluster,
+            refreshed: None,
             index: 0,
             items: 1,
             progress: 1.,

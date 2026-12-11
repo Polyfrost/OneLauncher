@@ -28,6 +28,7 @@ use crate::ui::{
 use crate::utils::{
     ClusterGroups, GridSelection, ReleaseLine, default_line, default_loader, default_version_key,
     format_duration, line_title, resolve_cluster, sort_clusters_for_home, split_clusters,
+    version_sort_key,
 };
 use crate::view::app::clusters::CreateInstanceModal;
 use crate::view::app::{
@@ -131,14 +132,18 @@ pub(crate) enum Sort {
     OldestFirst,
     NameAsc,
     NameDesc,
+    VersionNewest,
+    VersionOldest,
 }
 
 impl Sort {
-    const ALL: [Sort; 4] = [
+    const ALL: [Sort; 6] = [
         Sort::RecentFirst,
         Sort::OldestFirst,
         Sort::NameAsc,
         Sort::NameDesc,
+        Sort::VersionNewest,
+        Sort::VersionOldest,
     ];
 
     fn label(self) -> &'static str {
@@ -147,6 +152,8 @@ impl Sort {
             Sort::OldestFirst => t("oneclient.clusters.page.sort.oldest"),
             Sort::NameAsc => t("oneclient.clusters.page.sort.name_asc"),
             Sort::NameDesc => t("oneclient.clusters.page.sort.name_desc"),
+            Sort::VersionNewest => t("oneclient.clusters.page.sort.version_newest"),
+            Sort::VersionOldest => t("oneclient.clusters.page.sort.version_oldest"),
         }
     }
 }
@@ -332,16 +339,12 @@ impl Component for Clusters {
                 let picked = cluster
                     .as_ref()
                     .filter(|c| is_selected && list.iter().any(|listed| listed.id == c.id));
-                let target = picked
-                    .or_else(|| {
-                        let id = default_line_cluster(list, active_cluster.as_ref())?;
-                        list.iter().find(|cluster| cluster.id == id)
-                    })
-                    .or_else(|| list.first())?;
+                let target = line_action_target(list, picked, active_cluster.as_ref(), matches)?;
                 let line_menu = Some(ClusterMenuTarget::for_cluster(target, list.len() == 1));
+                let target_id = target.id;
                 let on_press = move |_| {
                     selected.set(Some(item));
-                    selected_cluster.set(None);
+                    selected_cluster.set(Some(target_id));
                 };
                 Some(if grid {
                     VersionCard::new(line, list, target, is_selected, on_press)
@@ -377,9 +380,16 @@ impl Component for Clusters {
                 .collect()
         };
 
-        let sidebar = match (instance, line, cluster) {
+        let sidebar = match (instance, line, cluster.as_ref()) {
             (Some(instance), _, _) => Sidebar::for_instance(&instance, sidebar_w).into_element(),
             (None, Some(line), Some(cluster)) => {
+                let matched = line_action_target(
+                    &clusters_for_line,
+                    Some(cluster),
+                    active_cluster.as_ref(),
+                    matches,
+                );
+                let cluster = matched.unwrap_or(cluster);
                 let parsed = parse_mc_version(&cluster.mc_version);
                 LineSidebar {
                     major: line.major,
@@ -387,9 +397,15 @@ impl Component for Clusters {
                     loader: cluster.mc_loader,
                     has_own_name: cluster.has_own_name(),
                     base: Sidebar {
-                        picker: line_picker(line, &cluster, &clusters_for_line, selected_cluster),
+                        picker: line_picker(
+                            line,
+                            cluster,
+                            &clusters_for_line,
+                            selected_cluster,
+                            |sibling| matched.is_none() || matches(sibling),
+                        ),
                         description: cluster.description.clone(),
-                        ..Sidebar::base(&cluster, sidebar_w)
+                        ..Sidebar::base(cluster, sidebar_w)
                     },
                 }
                 .into_element()
@@ -511,8 +527,27 @@ pub(crate) fn shown<'a>(
         Sort::OldestFirst => list.reverse(),
         Sort::NameAsc => list.sort_by_key(|c| c.name.to_lowercase()),
         Sort::NameDesc => list.sort_by_key(|c| std::cmp::Reverse(c.name.to_lowercase())),
+        Sort::VersionNewest => {
+            list.sort_by(|a, b| compare_versions(&a.mc_version, &b.mc_version, true))
+        }
+        Sort::VersionOldest => {
+            list.sort_by(|a, b| compare_versions(&a.mc_version, &b.mc_version, false))
+        }
     }
     list
+}
+
+/// Orders Minecraft versions numerically, so `1.21.10` comes after `1.21.2`, and versions that
+/// don't parse, like snapshots, go last either way
+fn compare_versions(a: &str, b: &str, newest_first: bool) -> std::cmp::Ordering {
+    let key = |version: &str| Some(version_sort_key(version)).filter(|key| *key != (0, 0, 0));
+    match (key(a), key(b)) {
+        (Some(a), Some(b)) if newest_first => b.cmp(&a),
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
 }
 
 fn cluster_caption(cluster: &Cluster) -> String {
@@ -529,8 +564,25 @@ fn picker_caption(cluster: &Cluster) -> String {
     if cluster.has_own_name() {
         format!("{} \u{b7} {}", cluster.name, cluster_caption(cluster))
     } else {
-        crate::utils::builtin_oneclient_title(cluster).unwrap_or_else(|| cluster_caption(cluster))
+        crate::utils::builtin_oneclient_title(cluster)
+            .map(|title| format!("{title} \u{b7} {}", cluster.mc_loader))
+            .unwrap_or_else(|| cluster_caption(cluster))
     }
+}
+
+fn line_action_target<'a>(
+    clusters: &'a [Cluster],
+    picked: Option<&Cluster>,
+    active: Option<&Cluster>,
+    matches: impl Fn(&Cluster) -> bool,
+) -> Option<&'a Cluster> {
+    let preferred = picked
+        .map(|cluster| cluster.id)
+        .or_else(|| default_line_cluster(clusters, active));
+    clusters
+        .iter()
+        .find(|cluster| Some(cluster.id) == preferred && matches(cluster))
+        .or_else(|| clusters.iter().find(|cluster| matches(cluster)))
 }
 
 fn default_line_cluster(clusters: &[Cluster], active: Option<&Cluster>) -> Option<i64> {
@@ -696,16 +748,15 @@ fn line_picker(
     cluster: &Cluster,
     siblings: &[Cluster],
     mut selected_cluster: State<Option<i64>>,
+    matches: impl Fn(&Cluster) -> bool,
 ) -> Option<Element> {
-    if siblings.len() <= 1 {
+    let others: Vec<&Cluster> = siblings
+        .iter()
+        .filter(|c| c.id != cluster.id && matches(c))
+        .collect();
+    if others.is_empty() {
         return None;
     }
-
-    let current = siblings
-        .iter()
-        .find(|c| c.id == cluster.id)
-        .unwrap_or(&siblings[0]);
-    let others: Vec<&Cluster> = siblings.iter().filter(|c| c.id != current.id).collect();
     let options: Vec<String> = others.iter().map(|c| picker_caption(c)).collect();
     let ids: Vec<i64> = others.iter().map(|c| c.id).collect();
 
@@ -718,14 +769,14 @@ fn line_picker(
                 label()
                     .text(tf(
                         "oneclient.clusters.page.instances_on",
-                        &[&siblings.len(), &line_title(line, siblings)],
+                        &[&(others.len() + 1), &line_title(line, siblings)],
                     ))
                     .font_size(text_size(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .color(colors::fg_secondary()),
             )
             .child(
-                Dropdown::new(picker_caption(current), options)
+                Dropdown::new(picker_caption(cluster), options)
                     .outlined()
                     .width(Size::fill())
                     .height(Size::px(40.))
@@ -1150,6 +1201,25 @@ mod tests {
     }
 
     #[test]
+    fn quick_actions_respect_loader_filters_even_with_a_different_sibling_selected() {
+        use crate::view::onboarding::test_support::cluster;
+
+        let mut fabric = cluster(1);
+        fabric.mc_loader = GameLoader::Fabric;
+        let mut forge = cluster(2);
+        forge.mc_loader = GameLoader::Forge;
+        let siblings = [fabric, forge];
+        let loader_filter = vec![GameLoader::Forge.to_string()];
+        let target = line_action_target(
+            &siblings,
+            Some(&siblings[0]),
+            Some(&siblings[0]),
+            |cluster| cluster_matches(cluster, &loader_filter, ""),
+        );
+        assert_eq!(target.map(|cluster| cluster.id), Some(2));
+    }
+
+    #[test]
     fn card_grid_fits_compact_and_wide_windows() {
         let main_width = |window, sidebar| {
             window - PAGE_PADDING.left() - PAGE_PADDING.right() - sidebar - COLUMN_GAP_PX
@@ -1206,5 +1276,34 @@ mod tests {
         assert!((card_width_for(316., 2, 16.) - 150.).abs() < 1e-4);
         assert!((card_width_for(300., 1, 16.) - 300.).abs() < 1e-4);
         assert!(card_width_for(0., 3, 16.).abs() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod version_sort_tests {
+    use super::compare_versions;
+
+    fn sorted(newest_first: bool) -> Vec<&'static str> {
+        let mut list = vec![
+            "1.21.10", "26.1.2", "1.8.9", "25w14a", "1.21.2", "26.3", "1.21",
+        ];
+        list.sort_by(|a, b| compare_versions(a, b, newest_first));
+        list
+    }
+
+    #[test]
+    fn versions_sort_by_number_not_by_text() {
+        assert_eq!(
+            sorted(true),
+            [
+                "26.3", "26.1.2", "1.21.10", "1.21.2", "1.21", "1.8.9", "25w14a"
+            ]
+        );
+        assert_eq!(
+            sorted(false),
+            [
+                "1.8.9", "1.21", "1.21.2", "1.21.10", "26.1.2", "26.3", "25w14a"
+            ]
+        );
     }
 }

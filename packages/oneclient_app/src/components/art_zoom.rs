@@ -47,13 +47,15 @@ pub(super) fn use_art_scale(highlighted: bool) -> f32 {
         }
         let duration = if highlighted { 0.22 } else { 0.18 };
         let ticker = RenderingTicker::get();
+        let clock = AnimationClock::get();
         let window = Platform::get().current_window();
         let handle = spawn(async move {
             let start = Instant::now();
             loop {
                 window.request_redraw();
                 ticker.tick().await;
-                let t = (start.elapsed().as_secs_f32() / duration).min(1.);
+                let elapsed = clock.correct_elapsed_duration(start.elapsed());
+                let t = (elapsed.as_secs_f32() / duration).min(1.);
                 scale.set(to + (from - to) * (1. - t).powi(3));
                 if t >= 1. {
                     break;

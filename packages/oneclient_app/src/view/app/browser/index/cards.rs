@@ -10,8 +10,8 @@ use oneclient_core::clusters::ModpackSource;
 
 use crate::components::{Button, Icon, IconType};
 use crate::hooks::{
-    ALL_VERSIONS, ClusterAction, SearchOverride, VERSIONS_PAGE_SIZE, content_type_for_slug,
-    use_cluster, use_dispatch, use_installs_snapshot, use_package_versions_when, version_list,
+    ClusterAction, SearchOverride, content_type_for_slug, query_is_loading, settled_or_loading,
+    use_cluster, use_dispatch, use_installs_snapshot, use_package_versions_when,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -439,7 +439,7 @@ impl Component for ListRow {
                     .width(Size::fill())
                     .cross_align(Alignment::Center)
                     .spacing(6.)
-                    .child(name)
+                    .child(name.max_width(Size::percent(60.)))
                     .child(meta(tf(
                         "oneclient.browser.index.card.author",
                         &[&item.author],
@@ -652,33 +652,41 @@ impl Component for InstallButton {
         let (game_version, loader, incompatible_mode) =
             use_version_filter(cluster_id, self.content_type, self.search_override.clone());
 
-        let versions = version_list(&use_package_versions_when(
-            self.installed.is_none() && !choose_target,
+        let target_version = game_version.clone().filter(|_| is_modpack);
+        let add_to_cluster = self.add_to_cluster;
+        let (query_version, query_loader, query_limit) = versions_request(
+            self.content_type,
             provider,
-            project_id.clone(),
             game_version,
             loader,
+            cluster
+                .as_ref()
+                .filter(|_| add_to_cluster)
+                .map(|c| (c.mc_version.clone(), c.mc_loader)),
+        );
+        let versions_query = use_package_versions_when(
+            self.installed.is_none() && !choose_target && (!add_to_cluster || cluster.is_some()),
+            provider,
+            project_id.clone(),
+            query_version,
+            query_loader,
             0,
-            if is_modpack {
-                ALL_VERSIONS
-            } else if self.content_type == ContentType::DataPack {
-                super::super::DATAPACK_VERSION_LIMIT
-            } else {
-                VERSIONS_PAGE_SIZE
-            },
-        ));
-        let add_to_cluster = self.add_to_cluster;
+            query_limit,
+        );
+        let versions_page = settled_or_loading(&versions_query);
+        let loaded = versions_page.is_some();
+        let versions = versions_page.map(|p| p.items).unwrap_or_default();
         let latest = if add_to_cluster {
             cluster.as_ref().and_then(|c| cluster_version(&versions, c))
         } else {
-            preferred_version(&versions, self.content_type)
+            preferred_version(&versions, self.content_type, None)
         }
         .map(|v| v.version_id.clone());
         let is_datapack = self.content_type == ContentType::DataPack;
         let mut world_prompt = use_state(|| None::<(String, crate::install::IncompatibleMode)>);
         let mut modpack_prompt = use_state(|| false);
         let mut choices = use_state(Vec::new);
-        let mut target_prompt = use_state(|| false);
+        let mut install_target = use_consume::<State<Option<BrowseInstallPicker>>>();
 
         // Nothing to start twice while an install is running or before versions arrive
         let (installing, waiting) =
@@ -717,7 +725,9 @@ impl Component for InstallButton {
                 .into_element();
         }
 
-        let incompatible = add_to_cluster && latest.is_none() && !versions.is_empty();
+        let incompatible = (add_to_cluster || is_modpack) && latest.is_none() && loaded;
+        let checking = add_to_cluster && (cluster.is_none() || query_is_loading(&versions_query));
+
         rect()
             // The card behind is one big press target stop here so the package page doesn't open on top of the install
             .on_press(|e: Event<PressEventData>| e.stop_propagation())
@@ -736,9 +746,20 @@ impl Component for InstallButton {
                     )
                     .on_press({
                         let project_id = project_id.clone();
+                        let picker = BrowseInstallPicker {
+                            provider,
+                            content_type: self.content_type,
+                            package_type: self.package_type.clone(),
+                            install: InstallRequest {
+                                project_id: project_id.clone(),
+                                project_name: self.project_name.clone(),
+                                version: None,
+                            },
+                            on_close: (move |()| install_target.set(None)).into(),
+                        };
                         move |_| {
                             if choose_target {
-                                target_prompt.set(true);
+                                install_target.set(Some(picker.clone()));
                                 return;
                             }
                             let Some(version_id) = latest.clone() else {
@@ -757,11 +778,12 @@ impl Component for InstallButton {
                                 world_prompt
                                     .set(Some((version_id, crate::install::IncompatibleMode::Ask)));
                             } else if is_modpack {
-                                let picks = minecraft_choices(&versions);
+                                let picks = minecraft_choices(&versions, target_version.as_deref());
                                 if picks.len() > 1 {
                                     choices.set(picks);
                                     modpack_prompt.set(true);
                                 } else {
+                                    let version_id = install_pick(&picks, version_id);
                                     dispatch.install_modpack(ModpackSource::Provider {
                                         provider,
                                         project_id: project_id.clone(),
@@ -794,7 +816,10 @@ impl Component for InstallButton {
                             .text(match (installing, add_to_cluster) {
                                 (true, true) => t("oneclient.browser.index.card.adding"),
                                 (true, false) => t("oneclient.browser.index.card.installing"),
-                                (false, true) if incompatible => {
+                                (false, true) if checking => {
+                                    t("oneclient.browser.index.card.checking")
+                                }
+                                (false, _) if incompatible => {
                                     t("oneclient.browser.index.card.incompatible")
                                 }
                                 (false, true) => t("oneclient.common.add"),
@@ -806,17 +831,6 @@ impl Component for InstallButton {
                             .color(colors::fg_primary()),
                     ),
             )
-            .maybe_child(target_prompt.read().then(|| BrowseInstallPicker {
-                provider,
-                content_type: self.content_type,
-                package_type: self.package_type.clone(),
-                install: InstallRequest {
-                    project_id: project_id.clone(),
-                    project_name: self.project_name.clone(),
-                    version: None,
-                },
-                on_close: (move |()| target_prompt.set(false)).into(),
-            }))
             .maybe_child(world_prompt.read().is_some().then_some(WorldInstallPrompt {
                 cluster_id,
                 provider,
@@ -849,6 +863,41 @@ fn downloads_row(downloads: u64) -> impl IntoElement {
                 .font_size(text_size(11.))
                 .color(colors::fg_primary().with_a(140)),
         )
+}
+
+/// Says why every Install button is off when the instance's content can't be read, and offers Retry
+pub(super) fn ownership_banner(on_retry: EventHandler<()>) -> Element {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .spacing(10.)
+        .padding(Gaps::new_symmetric(8., 12.))
+        .corner_radius(rounded(8.))
+        .background(colors::component_bg())
+        .border(border_all_color(1., colors::component_border()))
+        .child(
+            Icon::new(IconType::AlertCircle)
+                .size(16.)
+                .color(colors::code_error()),
+        )
+        .child(
+            label()
+                .text(t("oneclient.browser.package.load_failed"))
+                .width(Size::flex(1.0))
+                .font_size(text_size(12.))
+                .color(colors::fg_primary()),
+        )
+        .child(
+            Button::new()
+                .secondary()
+                .small()
+                .on_press(move |_| on_retry.call(()))
+                .child(Icon::new(IconType::RefreshCw01).size(13.))
+                .text(t("oneclient.common.retry")),
+        )
+        .into_element()
 }
 
 pub(super) fn empty_state() -> impl IntoElement {

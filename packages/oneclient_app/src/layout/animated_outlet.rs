@@ -45,7 +45,6 @@ fn escape_action(route: &Route, fullscreen: bool) -> EscapeAction {
 }
 
 fn mouse_history_allowed(
-    route: &Route,
     modal_workspace: bool,
     has_claim: bool,
     workspace_is_topmost: bool,
@@ -53,10 +52,6 @@ fn mouse_history_allowed(
 ) -> bool {
     if !modal_workspace {
         return !has_claim;
-    }
-    // The log picker owns a claim without registering a dialog or overlay level.
-    if matches!(route, Route::ClusterLogs { .. } | Route::ProcessLogs { .. }) {
-        return false;
     }
     workspace_is_topmost && mounted_dialog_count == 1
 }
@@ -113,7 +108,7 @@ impl Component for AnimatedAppOutlet {
         }
         rendered.set_if_modified((route.clone(), fullscreen));
         let modal_workspace = workspace.is_some() && !fullscreen;
-        let at_home = !fullscreen && matches!(&page, Route::Home {});
+        let at_home = matches!(&route, Route::Home {});
         let escape = escape_action(&route, fullscreen);
         let search_targets = use_search_targets();
 
@@ -136,7 +131,6 @@ impl Component for AnimatedAppOutlet {
 
         let key_claims = use_overlay_claims();
         let pointer_claims = key_claims.clone();
-        let pointer_route = route.clone();
         let workspace_origin = page.clone();
 
         let on_global_key = move |e: Event<KeyboardEventData>| {
@@ -192,7 +186,6 @@ impl Component for AnimatedAppOutlet {
                 return;
             }
             if !mouse_history_allowed(
-                &pointer_route,
                 modal_workspace,
                 pointer_claims.any(),
                 modal_workspace && crate::components::overlay_is_topmost(7),
@@ -286,14 +279,16 @@ impl Component for AnimatedAppOutlet {
         };
 
         let chrome_opacity = if kind == Enter::Up { p } else { 1.0 };
+        let liquid_glass = theme::colors::active_theme().liquid_glass;
 
         let (content_dy, content_opacity) = if anim_finished || matches!(kind, Enter::None) {
             (0., 1.)
         } else {
+            let alpha = if liquid_glass { 1. } else { p };
             match kind {
                 Enter::None => (0., 1.),
-                Enter::Up => ((1. - p) * 48., p),
-                Enter::Fade => ((1. - p) * 22., p),
+                Enter::Up => ((1. - p) * 48., alpha),
+                Enter::Fade => ((1. - p) * 22., alpha),
                 Enter::Slide => ((1. - p) * 32., 1.),
             }
         };
@@ -313,7 +308,9 @@ impl Component for AnimatedAppOutlet {
 
         let back = (!is_home).then(|| {
             rect()
-                .opacity(if fullscreen { 1. } else { chrome_opacity })
+                .maybe(!fullscreen && !liquid_glass, |el| {
+                    el.opacity(chrome_opacity)
+                })
                 .child(
                     back_button(&back_title, || navigate_back(false))
                         .margin(Gaps::new(0., 0., 0., 32.)),
@@ -465,36 +462,11 @@ mod tests {
 
     #[test]
     fn mouse_history_is_limited_to_the_uncovered_workspace() {
-        let browse = Route::Browser {
-            cluster_id: 42,
-            package_type: "mod".into(),
-            pick_cluster: false,
-            in_instance: true,
-        };
-        assert!(mouse_history_allowed(&browse, true, true, true, 1));
-        assert!(!mouse_history_allowed(&browse, true, true, false, 1));
-        assert!(!mouse_history_allowed(&browse, true, true, true, 2));
-        assert!(!mouse_history_allowed(
-            &Route::Home {},
-            false,
-            true,
-            true,
-            0
-        ));
-        assert!(mouse_history_allowed(
-            &Route::Home {},
-            false,
-            false,
-            true,
-            0
-        ));
-        assert!(mouse_history_allowed(&browse, false, false, false, 0));
-        assert!(!mouse_history_allowed(
-            &Route::ClusterLogs { cluster_id: 42 },
-            true,
-            true,
-            true,
-            1
-        ));
+        assert!(mouse_history_allowed(true, true, true, 1));
+        assert!(!mouse_history_allowed(true, true, false, 1));
+        assert!(!mouse_history_allowed(true, true, true, 2));
+        assert!(!mouse_history_allowed(false, true, true, 0));
+        assert!(mouse_history_allowed(false, false, true, 0));
+        assert!(mouse_history_allowed(false, false, false, 0));
     }
 }

@@ -88,7 +88,7 @@ impl Component for Navbar {
                             .spacing(GLASS_GROUP_GAP)
                     })
                     .offset_y(slide)
-                    .opacity(eased)
+                    .maybe(!theme.liquid_glass, |row| row.opacity(eased))
                     .child(navbar_left(
                         show_logo,
                         over_art || (theme.liquid_glass && home_visible),

@@ -5,6 +5,9 @@ use freya::prelude::*;
 use oneclient_events::{Answer, ChoiceInput, ChoiceStyle};
 use oneclient_java::JAVA_CHOICE_DOWNLOAD;
 
+use crate::account_prompt::{
+    ACCOUNT_CHOICE_NEVER, ACCOUNT_CHOICE_SWITCH, NICK_MARK, nick_paragraph,
+};
 use crate::components::{Button, OVERLAY_BASE_LEVEL, OverlayPopup};
 use crate::hooks::{use_dispatch, use_notifications_snapshot};
 use crate::microsoft_java::MICROSOFT_JAVA_CHOICE_INSTALL;
@@ -12,6 +15,8 @@ use crate::notifications::PendingPromptView;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::updater::UPDATE_CHOICE_INSTALL;
+
+const BODY_MAX_H: f32 = 320.;
 
 fn claimed_elsewhere(prompt: &PendingPromptView) -> bool {
     prompt.has_choice(JAVA_CHOICE_DOWNLOAD)
@@ -37,6 +42,8 @@ impl Component for GenericPromptOverlay {
         }
 
         let close = dispatch.clone();
+        let stacked = prompt.has_choice(ACCOUNT_CHOICE_SWITCH);
+        let mut stack = rect().vertical().width(Size::fill()).spacing(8.);
 
         let mut secondary = rect()
             .horizontal()
@@ -47,14 +54,19 @@ impl Component for GenericPromptOverlay {
             .spacing(8.);
         let mut primary = rect().horizontal().spacing(8.);
 
+        let mut dismiss_button = None;
+        let mut trailing_button = None;
         if let Some(dismiss) = prompt.dismiss.clone() {
             let cancel = dispatch.clone();
-            secondary = secondary.child(
-                Button::new()
-                    .secondary()
-                    .text(dismiss)
-                    .on_press(move |_| cancel.dismiss_prompt()),
-            );
+            let button = Button::new()
+                .secondary()
+                .text(dismiss)
+                .on_press(move |_| cancel.dismiss_prompt());
+            if stacked {
+                dismiss_button = Some(button.width(Size::fill()));
+            } else {
+                secondary = secondary.child(button);
+            }
         }
 
         for choice in &prompt.choices {
@@ -62,8 +74,12 @@ impl Component for GenericPromptOverlay {
             let id = choice.id;
             let input = choice.input.clone();
 
-            let button = Button::new().text(choice.label.clone());
+            let button = Button::new()
+                .alt(choice.label.replace(NICK_MARK, ""))
+                .child(nick_paragraph(&choice.label).max_lines(1));
+            let trailing = stacked && id == ACCOUNT_CHOICE_NEVER;
             let (button, is_secondary) = match choice.style {
+                _ if trailing => (button.ghost(), true),
                 ChoiceStyle::Primary => (button.primary(), false),
                 ChoiceStyle::Danger => (button.danger(), false),
                 ChoiceStyle::Secondary => (button.secondary(), true),
@@ -95,7 +111,11 @@ impl Component for GenericPromptOverlay {
                 }
                 None => dispatch.answer_prompt(Answer::new(id)),
             });
-            if is_secondary {
+            if trailing {
+                trailing_button = Some(button.width(Size::fill()));
+            } else if stacked {
+                stack = stack.child(button.width(Size::fill()));
+            } else if is_secondary {
                 secondary = secondary.child(button);
             } else {
                 primary = primary.child(button);
@@ -109,6 +129,13 @@ impl Component for GenericPromptOverlay {
             .spacing(8.)
             .child(secondary)
             .child(primary);
+        let buttons = if stacked {
+            stack
+                .maybe_child(dismiss_button)
+                .maybe_child(trailing_button)
+        } else {
+            buttons
+        };
 
         OverlayPopup::new()
             .overlay_level(OVERLAY_BASE_LEVEL + 3)
@@ -133,15 +160,24 @@ impl Component for GenericPromptOverlay {
                                     .text(prompt.title.clone())
                                     .font_size(text_size(16.))
                                     .font_weight(FontWeight::SEMI_BOLD)
+                                    .max_lines(2)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .width(Size::fill())
                                     .color(colors::fg_primary()),
                             )
                             .child(
-                                label()
-                                    .text(prompt.question.clone())
-                                    .font_size(text_size(12.))
-                                    .max_lines(6)
+                                ScrollView::new()
                                     .width(Size::fill())
-                                    .color(colors::fg_secondary()),
+                                    .height(Size::Inner)
+                                    .max_height(Size::px(BODY_MAX_H))
+                                    .child(
+                                        nick_paragraph(&prompt.question)
+                                            .font_size(text_size(12.))
+                                            .width(Size::fill())
+                                            .color(colors::fg_secondary())
+                                            .into_element(),
+                                    )
+                                    .into_element(),
                             )
                             .child(buttons),
                     ),

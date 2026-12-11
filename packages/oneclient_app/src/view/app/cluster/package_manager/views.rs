@@ -17,6 +17,7 @@ use crate::components::{
 };
 use crate::hooks::{ClusterAction, PackageCheck, Selection, use_cluster_mutation, use_dispatch};
 use crate::i18n::{t, tf};
+use crate::launcher::off_ui;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -418,6 +419,12 @@ pub(super) fn toolbar_bar(
             move || package_list_text(&export, content_type, header.as_deref()),
         ));
         controls.push(open_folder_action(folder, folder_tip(content_type, shared)));
+        if local_tab && imports_from_minecraft(content_type) {
+            controls.push(
+                minecraft_import_button(cluster_id, content_type, noun_plural, dispatch.clone())
+                    .into_element(),
+            );
+        }
         controls.push(add_button(
             local_tab,
             cluster_id,
@@ -671,6 +678,72 @@ fn import_from_file(cluster_id: i64, content_type: ContentType, dispatch: Action
             );
         }
     });
+}
+
+fn imports_from_minecraft(content_type: ContentType) -> bool {
+    matches!(
+        content_type,
+        ContentType::ResourcePack | ContentType::Shader
+    )
+}
+
+fn import_from_minecraft(
+    cluster_id: i64,
+    content_type: ContentType,
+    noun_plural: &'static str,
+    dispatch: Actions,
+) {
+    spawn(async move {
+        let listed = off_ui(oneclient_core::vanilla_pack_files(content_type)).await;
+        match listed {
+            Ok(Some((_, files))) if !files.is_empty() => dispatch.import_local_files(
+                cluster_id,
+                files.into_iter().map(|path| (path, content_type)).collect(),
+            ),
+            Ok(Some((folder, _))) => {
+                let folder = folder.display().to_string();
+                dispatch
+                    .notify(t(
+                        "oneclient.cluster.package_manager.import_minecraft.empty.title",
+                    ))
+                    .body(tf(
+                        "oneclient.cluster.package_manager.import_minecraft.empty.body",
+                        &[&noun_plural, &folder],
+                    ))
+                    .send();
+            }
+            Ok(None) => dispatch
+                .notify(t(
+                    "oneclient.cluster.package_manager.import_minecraft.empty.title",
+                ))
+                .body(t(
+                    "oneclient.cluster.package_manager.import_minecraft.missing.body",
+                ))
+                .send(),
+            Err(err) => dispatch
+                .notify(t(
+                    "oneclient.cluster.package_manager.import_minecraft.failed.title",
+                ))
+                .body(err.to_string())
+                .error()
+                .send(),
+        }
+    });
+}
+
+fn minecraft_import_button(
+    cluster_id: i64,
+    content_type: ContentType,
+    noun_plural: &'static str,
+    dispatch: Actions,
+) -> Button {
+    toolbar_secondary(
+        IconType::FolderDownload,
+        t("oneclient.cluster.package_manager.import_minecraft"),
+    )
+    .on_press(move |_| {
+        import_from_minecraft(cluster_id, content_type, noun_plural, dispatch.clone())
+    })
 }
 
 fn open_browser(cluster_id: i64, package_type: &'static str) {
@@ -1323,6 +1396,15 @@ fn local_empty(
 ) -> Element {
     let hint = (!utils::is_wayland())
         .then(|| t("oneclient.cluster.package_manager.local_empty.hint").to_string());
+    let mut actions = Vec::new();
+    if imports_from_minecraft(content_type) {
+        actions.push(
+            minecraft_import_button(cluster_id, content_type, noun_plural, dispatch.clone())
+                .into_element(),
+        );
+    }
+    actions.push(import_button(cluster_id, content_type, dispatch, true).into_element());
+    actions.push(open_folder_button(folder));
 
     content_empty(
         IconType::FilePlus02,
@@ -1331,10 +1413,7 @@ fn local_empty(
             &[&noun_plural],
         ),
         hint,
-        vec![
-            import_button(cluster_id, content_type, dispatch, true).into_element(),
-            open_folder_button(folder),
-        ],
+        actions,
     )
 }
 

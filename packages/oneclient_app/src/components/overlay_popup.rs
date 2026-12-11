@@ -4,7 +4,7 @@ use std::{
 };
 
 use freya::{
-    animation::{AnimNum, Ease, Function, OnCreation, use_animation},
+    animation::{AnimNum, Ease, Function, OnChange, OnCreation, use_animation_with_dependencies},
     prelude::*,
 };
 
@@ -81,18 +81,29 @@ pub fn overlay_is_topmost(level: u8) -> bool {
 
 /// Entry progress of a panel inside an [`OverlayPopup`], for [`popup_surface`].
 pub fn use_popup_intro() -> f32 {
-    let intro = use_animation(|conf| {
-        conf.on_creation(OnCreation::Run);
+    popup_intro_progress(None)
+}
+
+fn popup_intro_progress(external: Option<f32>) -> f32 {
+    let animations_enabled = popup_animations_enabled();
+    let intro = use_animation_with_dependencies(&external.is_some(), |conf, &controlled| {
+        if controlled {
+            conf.on_change(OnChange::Finish);
+        } else {
+            conf.on_creation(OnCreation::Run).on_change(OnChange::Rerun);
+        }
         AnimNum::new(0., 1.)
             .time(220)
             .ease(Ease::Out)
             .function(Function::Cubic)
     });
-    if popup_animations_enabled() {
-        intro.read().value()
-    } else {
-        1.
-    }
+    external.unwrap_or_else(|| {
+        if animations_enabled {
+            intro.read().value()
+        } else {
+            1.
+        }
+    })
 }
 
 pub(super) fn popup_animations_enabled() -> bool {
@@ -161,7 +172,7 @@ pub(super) fn is_inside_popup() -> bool {
     try_consume_context::<ContainingDialog>().is_some()
 }
 
-pub(super) fn use_transient_escape(level: u8, open: bool) -> (bool, EscapeOwner) {
+pub(crate) fn use_transient_escape(level: u8, open: bool) -> (bool, EscapeOwner) {
     let dialog = try_consume_context::<ContainingDialog>().map(|dialog| dialog.0);
     let top = try_consume_root_context::<MountedDialog>();
     // When a workspace opens over a retained page, remove the page's popover
@@ -172,14 +183,14 @@ pub(super) fn use_transient_escape(level: u8, open: bool) -> (bool, EscapeOwner)
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct EscapeOwner {
+pub(crate) struct EscapeOwner {
     window: u64,
     id: u64,
     mounted: Option<MountedDialog>,
 }
 
 impl EscapeOwner {
-    pub(super) fn is_topmost(self) -> bool {
+    pub(crate) fn is_topmost(self) -> bool {
         top_escape_owner(self.window, self.mounted).is_some_and(|entry| entry.id == self.id)
     }
 
@@ -397,8 +408,7 @@ impl Component for OverlayPopup {
             use_overlay_level_id(level, Some(EscapeScope::Dialog(a11y_id, previous_focus)));
         let offset = escape.dialog_offset(level);
 
-        let intro = use_popup_intro();
-        let progress = self.intro_progress.unwrap_or(intro);
+        let progress = popup_intro_progress(self.intro_progress);
 
         let scrim_alpha = if self.backdrop {
             if colors::active_theme().liquid_glass {

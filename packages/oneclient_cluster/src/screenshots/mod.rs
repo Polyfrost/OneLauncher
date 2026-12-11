@@ -14,7 +14,7 @@ pub enum ScreenshotsError {
     Io(#[from] std::io::Error),
     #[error("path is not inside a cluster directory: {0}")]
     InvalidPath(String),
-    #[error("failed to move screenshot to trash: {0}")]
+    #[error("failed to move file to trash: {0}")]
     Trash(String),
 }
 

@@ -14,13 +14,38 @@ pub(crate) fn use_folder_watch(
     relevant: fn(&Path, &Event) -> bool,
     on_change: impl Fn() + 'static,
 ) {
+    use_watch(
+        folder,
+        RecursiveMode::NonRecursive,
+        watch_children,
+        relevant,
+        on_change,
+    );
+}
+
+pub(crate) fn use_recursive_folder_watch(
+    folder: Option<PathBuf>,
+    relevant: fn(&Path, &Event) -> bool,
+    on_change: impl Fn() + 'static,
+) {
+    use_watch(folder, RecursiveMode::Recursive, false, relevant, on_change);
+}
+
+fn use_watch(
+    folder: Option<PathBuf>,
+    mode: RecursiveMode,
+    watch_children: bool,
+    relevant: fn(&Path, &Event) -> bool,
+    on_change: impl Fn() + 'static,
+) {
     use_hook(move || {
         let Some(folder) = folder else {
             return;
         };
 
         spawn(async move {
-            if let Err(err) = watch_folder(&folder, watch_children, relevant, on_change).await {
+            if let Err(err) = watch_folder(&folder, mode, watch_children, relevant, on_change).await
+            {
                 tracing::warn!(
                     folder = %folder.display(),
                     error = %err,
@@ -33,6 +58,7 @@ pub(crate) fn use_folder_watch(
 
 async fn watch_folder(
     folder: &Path,
+    mode: RecursiveMode,
     watch_children: bool,
     relevant: fn(&Path, &Event) -> bool,
     on_change: impl Fn(),
@@ -49,7 +75,7 @@ async fn watch_folder(
             Ok(_) => {}
             Err(err) => tracing::debug!(error = %err, "folder watcher reported an error"),
         })?;
-    watcher.watch(folder, RecursiveMode::NonRecursive)?;
+    watcher.watch(folder, mode)?;
 
     let mut children = HashSet::new();
     if watch_children {

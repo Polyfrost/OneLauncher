@@ -1,6 +1,6 @@
-use std::time::Instant;
+use std::{cell::RefCell, time::Instant};
 
-use freya::prelude::*;
+use freya::{prelude::*, torin::geometry::Area};
 
 use super::{GlassSurface, render_panel};
 
@@ -13,6 +13,35 @@ struct Slot {
 }
 
 impl Slot {
+    fn at(area: Area, vertical: bool) -> Self {
+        let (start, cross_start) = axis_coords(vertical, area.min_x(), area.min_y());
+        let (end, cross_end) = axis_coords(vertical, area.max_x(), area.max_y());
+        Self {
+            start,
+            end,
+            cross_start,
+            cross_end,
+        }
+    }
+
+    fn relative_to(self, (along, cross): (f32, f32)) -> Self {
+        Self {
+            start: self.start - along,
+            end: self.end - along,
+            cross_start: self.cross_start - cross,
+            cross_end: self.cross_end - cross,
+        }
+    }
+
+    fn matches(self, other: Self) -> bool {
+        const TOLERANCE: f32 = 0.25;
+        (self.end > self.start) == (other.end > other.start)
+            && (self.start - other.start).abs() <= TOLERANCE
+            && (self.end - other.end).abs() <= TOLERANCE
+            && (self.cross_start - other.cross_start).abs() <= TOLERANCE
+            && (self.cross_end - other.cross_end).abs() <= TOLERANCE
+    }
+
     fn center(self) -> f32 {
         (self.start + self.end) / 2.
     }
@@ -21,6 +50,12 @@ impl Slot {
 struct SlotLayout {
     slots: Vec<Slot>,
     revision: u64,
+}
+
+struct Measurements {
+    slots: Vec<Option<Slot>>,
+    origin: Option<(f32, f32)>,
+    queued: bool,
 }
 
 fn edges_at(slots: &[Slot], x: f32) -> (f32, f32) {
@@ -47,13 +82,14 @@ struct Drag {
     pointer_cross: f32,
 }
 
-/// Measure the real tab bounds in window coordinates, including alignment and display scaling.
+/// Measure option bounds in the lens container, with window bounds for pointer events.
 #[derive(Clone, Copy, PartialEq)]
 pub struct PillTrack {
     layout: State<SlotLayout>,
+    measurements: State<RefCell<Measurements>>,
     vertical: bool,
     viewport: State<Option<(f32, f32)>>,
-    hover: State<Option<(usize, f32, f32)>>,
+    hover: State<RefCell<Vec<super::hover::Cursor>>>,
     drag: State<Option<Drag>>,
     /// Option under a dragged lens. Changes only when the lens crosses into another option,
     /// so labels can follow the drag without re-rendering on every pointer move.
@@ -73,25 +109,41 @@ fn use_track(count: usize, vertical: bool) -> PillTrack {
         slots: vec![Slot::default(); count],
         revision: 0,
     });
+    let measurements = use_state(|| {
+        RefCell::new(Measurements {
+            slots: vec![None; count],
+            origin: None,
+            queued: false,
+        })
+    });
+    let hover = use_state(|| RefCell::new(Vec::new()));
+    {
+        let hover = hover.peek();
+        let mut hover = hover.borrow_mut();
+        hover.resize_with(count, || State::create(None));
+    }
     if layout.peek().slots.len() != count {
+        measurements.peek().borrow_mut().slots.resize(count, None);
         let mut layout = layout.write();
         layout.slots.resize(count, Slot::default());
         layout.revision = layout.revision.wrapping_add(1);
     }
     PillTrack {
         layout,
+        measurements,
         vertical,
         viewport: use_state(|| None),
-        hover: use_state(|| None),
+        hover,
         drag: use_state(|| None),
         over: use_state(|| None),
     }
 }
 
-fn nearest(slots: &[Slot], center: f32, viewport: Option<(f32, f32)>) -> Option<usize> {
+fn nearest(slots: &[Option<Slot>], center: f32, viewport: Option<(f32, f32)>) -> Option<usize> {
     slots
         .iter()
         .enumerate()
+        .filter_map(|(index, slot)| slot.map(|slot| (index, slot)))
         .filter(|(_, slot)| {
             viewport.is_none_or(|(start, end)| {
                 slot.end > slot.start && slot.end > start && slot.start < end
@@ -132,79 +184,104 @@ impl PillTrack {
         slots_ready(&self.layout.read().slots)
     }
 
-    pub fn option(self, rect: Rect, index: usize, enabled: bool) -> Rect {
-        let mut layout = self.layout;
-        let vertical = self.vertical;
-        let mut drag = self.drag;
-        let mut hover = self.hover;
-        rect.on_sized(move |event: Event<SizedEventData>| {
-            let area = event.data().area;
-            let slot = if vertical {
-                Slot {
-                    start: area.min_y(),
-                    end: area.max_y(),
-                    cross_start: area.min_x(),
-                    cross_end: area.max_x(),
-                }
-            } else {
-                Slot {
-                    start: area.min_x(),
-                    end: area.max_x(),
-                    cross_start: area.min_y(),
-                    cross_end: area.max_y(),
-                }
+    fn measure(self, update: impl FnOnce(&mut Measurements) -> bool) {
+        let measurements = self.measurements.peek();
+        let mut measurements = measurements.borrow_mut();
+        if !update(&mut measurements) || measurements.queued {
+            return;
+        }
+        measurements.queued = true;
+
+        // Freya dispatches separate size events for the origin and each option. Read the
+        // final positions together so a track translation never looks like slot movement.
+        spawn_in_window(async move {
+            let Some(measurements) = self.measurements.try_peek() else {
+                return;
             };
-            if layout
+            let mut measurements = measurements.borrow_mut();
+            measurements.queued = false;
+            let Some(origin) = measurements.origin else {
+                return;
+            };
+            let relative = |slot: &Option<Slot>| {
+                slot.map_or_else(Slot::default, |slot| slot.relative_to(origin))
+            };
+            let mut layout = self.layout;
+            let changed = layout
                 .peek()
                 .slots
-                .get(index)
-                .is_some_and(|old| *old != slot)
-            {
+                .iter()
+                .zip(&measurements.slots)
+                .any(|(old, slot)| !old.matches(relative(slot)));
+            if changed {
                 let mut layout = layout.write();
-                layout.slots[index] = slot;
+                for (old, slot) in layout.slots.iter_mut().zip(&measurements.slots) {
+                    let slot = relative(slot);
+                    if !old.matches(slot) {
+                        *old = slot;
+                    }
+                }
                 layout.revision = layout.revision.wrapping_add(1);
             }
+        });
+    }
+
+    pub fn option(self, rect: Rect, index: usize, enabled: bool) -> Rect {
+        let vertical = self.vertical;
+        let mut drag = self.drag;
+        let cursor = if enabled {
+            self.hover.peek().borrow().get(index).copied()
+        } else {
+            None
+        };
+        rect.on_sized(move |event: Event<SizedEventData>| {
+            self.measure(|measurements| {
+                let bounds = Slot::at(event.area, vertical);
+                measurements
+                    .slots
+                    .get_mut(index)
+                    .is_some_and(|slot| slot.replace(bounds) != Some(bounds))
+            });
         })
-        .maybe(enabled, |el| {
-            el.child(super::hover::Reflection {
-                cursor: hover,
-                index,
-            })
-            .on_pointer_move(move |event: Event<PointerEventData>| {
-                if matches!(event.data(), PointerEventData::Mouse(_)) {
-                    let p = event.element_location();
-                    hover.set_if_modified(Some((index, p.x as f32, p.y as f32)));
-                }
-            })
-            .on_pointer_leave(move |_| {
-                if hover.peek().is_some_and(|sample| sample.0 == index) {
-                    hover.set(None);
-                }
-            })
-            .on_pointer_down(move |event: Event<PointerEventData>| {
-                // Leave touch scrolling to the sidebar's scroll area.
-                if event.data().is_primary()
-                    && (!vertical || matches!(event.data(), PointerEventData::Mouse(_)))
-                {
-                    let point = event.global_location();
-                    let (start, pointer_cross) =
-                        axis_coords(vertical, point.x as f32, point.y as f32);
-                    drag.set(Some(Drag {
-                        start,
-                        option: index,
-                        delta: None,
-                        pointer_cross,
-                    }));
-                    event.stop_propagation();
-                }
-            })
+        .map(cursor, |el, mut cursor| {
+            el.child(super::hover::Reflection { cursor })
+                .on_pointer_move(move |event: Event<PointerEventData>| {
+                    if matches!(event.data(), PointerEventData::Mouse(_)) {
+                        let p = event.element_location();
+                        let point = (p.x as f32, p.y as f32);
+                        if cursor
+                            .peek()
+                            .is_none_or(|old| super::hover::cursor_moved(old, point))
+                        {
+                            cursor.set(Some(point));
+                        }
+                    }
+                })
+                .on_pointer_leave(move |_| cursor.set_if_modified(None))
+                .on_pointer_down(move |event: Event<PointerEventData>| {
+                    // Leave touch scrolling to the sidebar's scroll area.
+                    if event.data().is_primary()
+                        && (!vertical || matches!(event.data(), PointerEventData::Mouse(_)))
+                    {
+                        let point = event.global_location();
+                        let (start, pointer_cross) =
+                            axis_coords(vertical, point.x as f32, point.y as f32);
+                        drag.set(Some(Drag {
+                            start,
+                            option: index,
+                            delta: None,
+                            pointer_cross,
+                        }));
+                        event.stop_propagation();
+                    }
+                })
         })
     }
 
     pub fn events(self, rect: Rect, mut select: impl FnMut(usize) + 'static) -> Rect {
         let mut drag = self.drag;
         let mut over = self.over;
-        let layout = self.layout;
+        let measurements = self.measurements;
         let viewport = self.viewport;
         let vertical = self.vertical;
         rect.on_capture_global_pointer_move(move |event: Event<PointerEventData>| {
@@ -223,10 +300,12 @@ impl PillTrack {
                 held.delta = Some(delta);
                 held.pointer_cross = cross;
                 drag.set(Some(held));
-                let layout = layout.peek();
-                let slots = &layout.slots;
+                let measurements = measurements.peek();
+                let slots = &measurements.borrow().slots;
                 let under = slots
                     .get(held.option)
+                    .copied()
+                    .flatten()
                     .and_then(|start| nearest(slots, start.center() + delta, *viewport.peek()));
                 if *over.peek() != under {
                     over.set(under);
@@ -248,11 +327,11 @@ impl PillTrack {
             if over.peek().is_some() {
                 over.set(None);
             }
-            let layout = layout.peek();
-            let slots = &layout.slots;
+            let measurements = measurements.peek();
+            let slots = &measurements.borrow().slots;
             let point = event.global_location();
             let (along, cross) = axis_coords(vertical, point.x as f32, point.y as f32);
-            let Some(start) = slots.get(held.option) else {
+            let Some(start) = slots.get(held.option).copied().flatten() else {
                 return;
             };
             let cross_size = start.cross_end - start.cross_start;
@@ -332,6 +411,23 @@ impl Component for PillIndicator {
             raised,
             layout_revision,
         );
+        let track = self.track;
+        use_drop(move || {
+            if let Some(measurements) = track.measurements.try_peek() {
+                measurements.borrow_mut().origin = None;
+            }
+        });
+        let container = rect()
+            .position(Position::new_absolute().left(0.).top(0.))
+            // Keep the lens in the same paint layer after introducing the origin wrapper.
+            .layer(Layer::Relative(-1))
+            .width(Size::px(0.))
+            .height(Size::px(0.))
+            .interactive(false)
+            .on_sized(move |event: Event<SizedEventData>| {
+                let origin = axis_coords(track.vertical, event.area.min_x(), event.area.min_y());
+                track.measure(|measurements| measurements.origin.replace(origin) != Some(origin));
+            });
         if ready && (active.is_some() || held.is_some()) {
             let center = (left + right) * 0.5;
             // Unequal labels resize naturally along the row; only elastic strain changes height.
@@ -349,22 +445,16 @@ impl Component for PillIndicator {
                 (1. - strain) * (1. + 0.05 * lift)
             };
             let cross_start = selected.cross_start + cross_size * (1. - cross_scale) * 0.5;
-            let position = if self.snap_on_layout_change {
-                // The navbar starts at its first tab and can move before its new bounds arrive.
-                Position::new_absolute()
-                    .left(start - slots[0].start)
-                    .top(cross_start - slots[0].cross_start)
-            } else {
-                let (x, y) = axis_coords(vertical, start, cross_start);
-                Position::new_global().left(x).top(y)
-            };
+            let (x, y) = axis_coords(vertical, start, cross_start);
             let (width, height) =
                 axis_coords(vertical, (end - start).max(1.), cross_size * cross_scale);
+            let origin = self.track.measurements.peek().borrow().origin;
             let finger = held.and_then(|held| {
+                let (along, cross) = origin?;
                 Some(axis_coords(
                     vertical,
-                    held.start + held.delta? - start,
-                    held.pointer_cross - cross_start,
+                    held.start + held.delta? - along - start,
+                    held.pointer_cross - cross - cross_start,
                 ))
             });
             let light = theme.colors.light;
@@ -375,9 +465,9 @@ impl Component for PillIndicator {
             } else {
                 Color::from_argb(alpha, 108, 114, 128)
             };
-            render_panel(
+            container.child(render_panel(
                 rect()
-                    .position(position)
+                    .position(Position::new_absolute().left(x).top(y))
                     .width(Size::px(width))
                     .height(Size::px(height))
                     .interactive(false),
@@ -389,13 +479,9 @@ impl Component for PillIndicator {
                     lift,
                     finger,
                 },
-            )
-            .into_element()
+            ))
         } else {
-            rect()
-                .position(Position::new_absolute())
-                .interactive(false)
-                .into_element()
+            container
         }
     }
 }
@@ -537,12 +623,14 @@ fn use_spring_edges(
             let ticker = ticker.clone();
             spawn(async move {
                 let window = Platform::get().current_window();
+                let clock = AnimationClock::get();
                 let mut last = Instant::now();
                 loop {
                     window.request_redraw();
                     ticker.tick().await;
-                    let dt = last.elapsed().as_secs_f32();
-                    last = Instant::now();
+                    let now = Instant::now();
+                    let dt = clock.correct_elapsed_duration(now - last).as_secs_f32();
+                    last = now;
                     let goal = *current.peek();
                     let raise = *lift_goal.peek();
                     let (start, end) = goal.edges;
@@ -580,6 +668,126 @@ mod tests {
     use super::*;
 
     #[test]
+    fn track_translation_preserves_relative_slots_on_both_axes() {
+        let first = Area::new((106., 207.).into(), (50., 30.).into());
+        let translated = Area::new((146., 127.).into(), first.size);
+        for vertical in [false, true] {
+            let relative = Slot::at(first, vertical).relative_to(axis_coords(vertical, 100., 200.));
+            let moved =
+                Slot::at(translated, vertical).relative_to(axis_coords(vertical, 140., 120.));
+            let (start, cross_start) = axis_coords(vertical, 6., 7.);
+            let (end, cross_end) = axis_coords(vertical, 56., 37.);
+            assert!(relative.matches(Slot {
+                start,
+                end,
+                cross_start,
+                cross_end
+            }));
+            assert!(relative.matches(moved));
+        }
+    }
+
+    #[test]
+    fn slot_tolerance_ignores_jitter_but_keeps_real_resizes() {
+        let slot = Slot {
+            start: 10.,
+            end: 42.,
+            cross_start: 5.,
+            cross_end: 37.,
+        };
+        assert!(slot.matches(Slot {
+            start: 10.25,
+            cross_end: 36.8,
+            ..slot
+        }));
+        assert!(!slot.matches(Slot { end: 42.26, ..slot }));
+        assert!(!slot.matches(Slot {
+            cross_start: 4.7,
+            ..slot
+        }));
+        assert!(!Slot::default().matches(Slot {
+            end: 0.2,
+            ..Slot::default()
+        }));
+    }
+
+    #[test]
+    fn scrolling_the_padded_track_keeps_the_same_layout_revision() {
+        use freya_testing::TestingRunner;
+        use std::{cell::Cell, rc::Rc, time::Duration};
+
+        let measured = Rc::new(Cell::new(None::<PillTrack>));
+        let sample = measured.clone();
+        let (mut runner, ()) = TestingRunner::new(
+            move || {
+                crate::hooks::use_provide_station(crate::state::AppState::default);
+                let track = use_vertical_pill_track(2);
+                sample.set(Some(track));
+                let mut step = use_state(|| 0);
+                let step_now = step();
+                rect()
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .on_pointer_down(move |_: Event<PointerEventData>| step.set(step_now + 1))
+                    .child(
+                        rect().offset_y(if step_now > 0 { -12. } else { 0. }).child(
+                            rect()
+                                .vertical()
+                                .width(Size::px(100.))
+                                .padding(10.)
+                                .child(track.indicator(Some(0)))
+                                .child(rect().vertical().width(Size::fill()).children((0..2).map(
+                                    |index| {
+                                        track
+                                            .option(
+                                                rect().width(Size::fill()).height(Size::px(
+                                                    if step_now > 1 { 30. } else { 20. },
+                                                )),
+                                                index,
+                                                false,
+                                            )
+                                            .into_element()
+                                    },
+                                ))),
+                        ),
+                    )
+            },
+            (220., 180.).into(),
+            |_| (),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 8);
+        let track = measured.get().unwrap();
+        let snapshot = || {
+            let layout = track.layout.peek();
+            let origin = track.measurements.peek().borrow().origin.unwrap();
+            (layout.revision, layout.slots[0], origin)
+        };
+        let (revision, first, origin) = snapshot();
+        assert!(first.matches(Slot {
+            start: 0.,
+            end: 20.,
+            cross_start: 0.,
+            cross_end: 80.,
+        }));
+
+        runner.press_cursor((160., 120.));
+        runner.release_cursor((160., 120.));
+        runner.poll_n(Duration::ZERO, 8);
+        let (translated_revision, translated, moved_origin) = snapshot();
+        assert_eq!(translated_revision, revision);
+        assert!(translated.matches(first));
+        assert_eq!(moved_origin.0, origin.0 - 12.);
+
+        runner.press_cursor((160., 120.));
+        runner.release_cursor((160., 120.));
+        runner.poll_n(Duration::ZERO, 8);
+        let (resized_revision, resized, _) = snapshot();
+        assert!(resized_revision > revision);
+        assert_eq!(resized.end - resized.start, 30.);
+    }
+
+    #[test]
     fn navbar_geometry_changes_snap_but_selection_changes_animate() {
         let previous = Goal {
             edges: (10., 50.),
@@ -607,11 +815,13 @@ mod tests {
 
     #[test]
     fn vertical_release_excludes_tabs_outside_the_scroll_view() {
-        let slots = [0., 34., 68.].map(|start| Slot {
-            start,
-            end: start + 32.,
-            cross_start: 20.,
-            cross_end: 160.,
+        let slots = [0., 34., 68.].map(|start| {
+            Some(Slot {
+                start,
+                end: start + 32.,
+                cross_start: 20.,
+                cross_end: 160.,
+            })
         });
         let viewport = Some((33., 104.));
 

@@ -48,7 +48,7 @@ mod notifications;
 mod onedrive_warning;
 mod optional_mods_popup;
 mod overlay_popup;
-pub(crate) use overlay_popup::{MountedDialog, mounted_dialogs};
+pub(crate) use overlay_popup::{MountedDialog, mounted_dialogs, use_transient_escape};
 mod package_delete_dialog;
 mod package_row;
 mod package_update_popup;
@@ -84,7 +84,10 @@ pub use avatar::Avatar;
 pub use blocked_downloads_popup::BlockedDownloadsPopup;
 pub use bundle_choices_popup::BundleChoicesPopup;
 pub use bundled_install_warning::{BundledInstallWarning, PendingBundledInstall};
-pub use button::{Button, ButtonSize, ButtonVariant, copy_button, link_button, open_folder_button};
+pub use button::{
+    Button, ButtonSize, ButtonVariant, copy_button, link_button, open_folder_button,
+    sized_open_folder_button,
+};
 pub use charts::{BarChart, PieChart, ValueUnit, slice_color};
 pub use checkbox::checkbox_labeled;
 pub(crate) use cluster_menu::open_menu_at;
@@ -154,7 +157,7 @@ pub use player_model::PlayerModel;
 pub use progress_track::progress_track;
 pub use recents_row::RecentsRow;
 pub use release_migration_popup::ReleaseMigrationPopup;
-pub use screenshot_viewer::{ScreenshotViewer, screenshot_context_menu};
+pub use screenshot_viewer::{ScreenshotViewer, copy_screenshot, screenshot_context_menu};
 pub(crate) use scrollview::SCROLLBAR_GUTTER;
 pub use scrollview::{LazySection, PageWheelInput, PrimaryList, ScrollArea, ScrollAreaCtx};
 pub(crate) use scrollview::{corrected_scroll, normalize_wheel_delta};

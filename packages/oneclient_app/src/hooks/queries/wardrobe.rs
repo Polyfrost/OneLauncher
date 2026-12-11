@@ -490,6 +490,7 @@ impl QueryCapability for SkinsQuery {
 pub struct CosmeticBundleKeys {
     pub url: String,
     pub variant: Option<String>,
+    pub cape: bool,
     /// Applied when drawing, so they aren't part of the download
     pub colors: Palette,
 }
@@ -499,6 +500,7 @@ impl CosmeticBundleKeys {
         Self {
             url,
             variant: None,
+            cape: false,
             colors: Palette::new(),
         }
     }
@@ -507,6 +509,7 @@ impl CosmeticBundleKeys {
         Some(Self {
             url: variant.url.clone()?,
             variant: variant.variant_key.clone(),
+            cape: false,
             colors: Palette::new(),
         })
     }
@@ -521,11 +524,14 @@ impl QueryCapability for CosmeticBundleQuery {
     type Keys = Option<CosmeticBundleKeys>;
 
     async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
-        let Some(CosmeticBundleKeys { url, variant, .. }) = keys.clone() else {
+        let Some(CosmeticBundleKeys {
+            url, variant, cape, ..
+        }) = keys.clone()
+        else {
             return Err("No cosmetic".into());
         };
         let files = api::bundle_files(&url).await.map_err(plus_message)?;
-        tokio::task::spawn_blocking(move || CosmeticBundle::read(files, variant.as_deref()))
+        tokio::task::spawn_blocking(move || CosmeticBundle::read(files, variant.as_deref(), cape))
             .await
             .map_err(|err| err.to_string())?
             .inspect_err(|err| tracing::warn!("[wardrobe] could not read {url}: {err}"))
@@ -753,10 +759,12 @@ impl QueryCapability for SwatchQuery {
                 .map_err(|err| err.to_string());
         }
         // Variants share a bundle, so its texture alone can't tell them apart
-        let bundle = CosmeticBundleQuery.run(&Some(bundle)).await?;
+        let bundle = CosmeticBundleQuery
+            .run(&Some(CosmeticBundleKeys { cape, ..bundle }))
+            .await?;
         tokio::task::spawn_blocking(move || {
             let texture = bundle.swatch().ok_or("No texture")?;
-            api::build_swatch(&texture, cape).map_err(|err| err.to_string())
+            api::build_swatch(&texture, bundle.glow.as_deref(), cape).map_err(|err| err.to_string())
         })
         .await
         .map_err(|err| err.to_string())?
@@ -802,9 +810,9 @@ async fn invalidate_after(action: &WardrobeAction) {
         | WardrobeAction::RenameOutfit { .. }
         | WardrobeAction::FavoriteOutfit { .. }
         | WardrobeAction::DeleteOutfit { .. } => (false, false, true, true, false),
-        WardrobeAction::Checkout { .. } | WardrobeAction::BuyNow { .. } => {
-            (false, true, false, false, true)
-        }
+        WardrobeAction::Checkout { .. }
+        | WardrobeAction::BuyNow { .. }
+        | WardrobeAction::RedeemGiftCode { .. } => (false, true, false, false, true),
     };
     if look {
         QueriesStorage::<MojangLookQuery>::invalidate_all().await;
@@ -963,6 +971,10 @@ pub enum WardrobeAction {
         cosmetic: i32,
         name: String,
     },
+    RedeemGiftCode {
+        account: Uuid,
+        code: String,
+    },
     RenameSkin {
         account: Uuid,
         id: i32,
@@ -1051,6 +1063,7 @@ impl WardrobeAction {
             Self::Checkout { .. } | Self::BuyNow { .. } => {
                 Some(t("oneclient.wardrobe.pending.checkout").into())
             }
+            Self::RedeemGiftCode { .. } => Some(t("oneclient.wardrobe.pending.redeeming").into()),
             Self::DeleteSkin { name, .. } | Self::DeleteOutfit { name, .. } => {
                 Some(tf("oneclient.wardrobe.pending.deleting", &[&name]))
             }
@@ -1082,6 +1095,7 @@ impl WardrobeAction {
             | Self::AddSkinUsername { account, .. }
             | Self::Checkout { account, .. }
             | Self::BuyNow { account, .. }
+            | Self::RedeemGiftCode { account, .. }
             | Self::RenameSkin { account, .. }
             | Self::FavoriteSkin { account, .. }
             | Self::SkinArms { account, .. }
@@ -1439,6 +1453,7 @@ async fn run_action(account: &MinecraftAccount, action: &WardrobeAction) -> Resu
         }
         WardrobeAction::ApplyOutfit { id, name, .. } => apply_outfit(account, *id, name).await,
         WardrobeAction::Checkout { products, .. } => checkout(account, products).await,
+        WardrobeAction::RedeemGiftCode { code, .. } => redeem_gift_code(account, code).await,
         WardrobeAction::BuyNow { cosmetic, name, .. } => {
             let product = api::store_product_id(*cosmetic)
                 .await
@@ -1569,6 +1584,50 @@ async fn checkout(account: &MinecraftAccount, products: &[String]) -> Result<Str
     Ok(t("oneclient.wardrobe.checkout.opened").into())
 }
 
+async fn redeem_gift_code(account: &MinecraftAccount, code: &str) -> Result<String, String> {
+    match api::redeem_gift_code(account, code).await {
+        Ok(granted) => Ok(granted_message(&granted)),
+        Err(PlusError::Reqwest(err)) if err.is_decode() => {
+            tracing::warn!("[wardrobe] gift code reply didn't parse: {err}");
+            Ok(t("oneclient.wardrobe.redeem.done").into())
+        }
+        Err(PlusError::Api { status: 404, body }) if !body.trim().is_empty() => {
+            Err(t("oneclient.wardrobe.redeem.invalid").into())
+        }
+        Err(PlusError::Api { status: 404, .. }) => {
+            Err(t("oneclient.wardrobe.plus.unexpected_response").into())
+        }
+        Err(PlusError::Api { status: 409, .. }) => {
+            Err(t("oneclient.wardrobe.redeem.already").into())
+        }
+        Err(other) => Err(plus_message(other)),
+    }
+}
+
+fn granted_message(granted: &[api::Granted]) -> String {
+    let parts: Vec<String> = granted
+        .iter()
+        .filter_map(|reward| match reward {
+            api::Granted::Cosmetic {
+                cosmetic_ids,
+                emote_ids,
+            } => match cosmetic_ids.len() + emote_ids.len() {
+                0 => None,
+                1 => Some(t("oneclient.wardrobe.redeem.cosmetic").into()),
+                count => Some(tf("oneclient.wardrobe.redeem.cosmetics", &[&count])),
+            },
+            api::Granted::Coupon { code } => Some(tf("oneclient.wardrobe.redeem.coupon", &[code])),
+            api::Granted::External { name, message } => Some(format!("{name}: {message}")),
+            api::Granted::Unknown => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        t("oneclient.wardrobe.redeem.done").into()
+    } else {
+        tf("oneclient.wardrobe.redeem.done_with", &[&parts.join(" · ")])
+    }
+}
+
 async fn apply_outfit(account: &MinecraftAccount, id: i32, name: &str) -> Result<String, String> {
     let state = crate::launcher::state().map_err(|err| err.to_string())?;
     let requester = &state.services.requester;
@@ -1657,6 +1716,38 @@ async fn apply_outfit(account: &MinecraftAccount, id: i32, name: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn granted_rewards_read_into_one_message() {
+        let granted: Vec<api::Granted> = serde_json::from_str(
+            r#"[
+                {"type": "cosmetic", "cosmetic_ids": [1, 2], "emote_ids": [3]},
+                {"type": "cosmetic", "cosmetic_ids": [4], "emote_ids": []},
+                {"type": "cosmetic", "cosmetic_ids": [], "emote_ids": []},
+                {"type": "coupon", "code": "SAVE10", "discount_id": 7, "expires_at": null},
+                {"type": "external", "name": "Discord role", "message": "Ask a mod", "preview_url": null},
+                {"type": "subscription", "months": 1}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(granted.last(), Some(&api::Granted::Unknown));
+        assert_eq!(
+            granted_message(&granted),
+            tf(
+                "oneclient.wardrobe.redeem.done_with",
+                &[&format!(
+                    "{} · {} · {} · Discord role: Ask a mod",
+                    tf("oneclient.wardrobe.redeem.cosmetics", &[&3]),
+                    t("oneclient.wardrobe.redeem.cosmetic"),
+                    tf("oneclient.wardrobe.redeem.coupon", &[&"SAVE10"]),
+                )]
+            )
+        );
+        assert_eq!(
+            granted_message(&[api::Granted::Unknown]),
+            t("oneclient.wardrobe.redeem.done")
+        );
+    }
 
     #[test]
     fn editing_colors_keeps_the_rest_of_the_palette() {

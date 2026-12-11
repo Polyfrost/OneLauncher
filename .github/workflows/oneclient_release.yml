@@ -251,6 +251,19 @@ jobs:
           path: target/${{ matrix.target }}/release/oneclient_app
           overwrite: true
 
+      # cargo-packager writes AppRun as 0764 and copies it into the AppDir; appimagetool
+      # now rejects AppRun that is not 0755. cargo-packager skips files already present,
+      # so pre-seed it with the right mode.
+      - name: (Linux) Pre-seed AppRun with executable mode
+        if: matrix.os_key == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$dir/AppRun-x86_64"
+
       - name: Package
         shell: bash
         if: matrix.os_key == 'linux'
@@ -641,6 +654,154 @@ jobs:
           name: manifest-darwin-${{ matrix.arch }}
           path: fragments/*.json
           overwrite: true
+
+  cli:
+    needs: prepare
+    permissions:
+      contents: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            os_key: darwin
+            arch: aarch64
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+            os_key: darwin
+            arch: x86_64
+            macos_deployment_target: '10.14'
+          - platform: ubuntu-22.04
+            target: ''
+            os_key: linux
+            arch: x86_64
+          - platform: windows-latest
+            target: ''
+            os_key: windows
+            arch: x86_64
+          - platform: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            os_key: windows
+            arch: aarch64
+
+    runs-on: ${{ matrix.platform }}
+    env:
+      CLI_NAME: oneclient-cli-${{ matrix.os_key }}-${{ matrix.arch }}${{ matrix.os_key == 'windows' && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: (macOS) Pin deployment target
+        if: matrix.macos_deployment_target != ''
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          target: ${{ matrix.target }}
+          save-cache: true
+          restore-cache: true
+
+      - name: (Windows ARM) Put LLVM on PATH
+        if: matrix.platform == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:ProgramFiles\LLVM\bin\clang-cl.exe")) { Write-Error 'LLVM is not installed'; exit 1 }
+          "LLVM_HOME=$env:ProgramFiles\LLVM" >> $env:GITHUB_ENV
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Build CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p oneclient_cli --bin oneclient ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}
+          dir="target/${{ matrix.target != '' && format('{0}/', matrix.target) || '' }}release"
+          ext=""
+          [ "${{ matrix.os_key }}" = windows ] && ext=".exe"
+          mkdir -p dist
+          cp "$dir/oneclient$ext" "dist/$CLI_NAME"
+
+      - name: (Windows) Upload unsigned CLI artifact
+        id: win_unsigned
+        if: matrix.os_key == 'windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oneclient-cli-windows-${{ matrix.arch }}-unsigned
+          path: ${{ matrix.target != '' && format('target/{0}/release', matrix.target) || 'target/release' }}/oneclient.exe
+          overwrite: true
+
+      - name: (Windows) Submit SignPath signing request for CLI
+        if: matrix.os_key == 'windows'
+        uses: signpath/github-action-submit-signing-request@ced31329c0317e779dad2eec2a7c3bb46ea1343e # v1.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: onelauncher
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: onelauncher-cli
+          github-artifact-id: ${{ steps.win_unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed-cli
+
+      - name: (Windows) Swap in signed CLI
+        if: matrix.os_key == 'windows'
+        shell: pwsh
+        run: |
+          $signed = 'signed-cli/oneclient.exe'
+          if (-not (Test-Path $signed)) { Get-ChildItem -Recurse signed-cli; Write-Error "SignPath did not return $signed"; exit 1 }
+          $sig = Get-AuthenticodeSignature $signed
+          Write-Host "Authenticode status: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -eq 'NotSigned') { Write-Error 'oneclient.exe carries no Authenticode signature'; exit 1 }
+          Copy-Item -Force $signed "dist/$env:CLI_NAME"
+
+      - name: (macOS) Sign and notarize CLI
+        if: matrix.os_key == 'darwin'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          echo "$APPLE_CERTIFICATE" | base64 --decode > certificate.p12
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security set-keychain-settings -t 3600 -u build.keychain
+          security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
+          rm -f certificate.p12
+          CERT_ID=$(security find-identity -v -p codesigning build.keychain | awk -F'"' '/Developer ID Application/ {print $2; exit}')
+          if [ -z "$CERT_ID" ]; then
+            echo "::error::No Developer ID Application certificate found in keychain."
+            exit 1
+          fi
+          codesign --force --options runtime --timestamp --sign "$CERT_ID" "dist/$CLI_NAME"
+          codesign --verify --strict --verbose=2 "dist/$CLI_NAME"
+          ditto -c -k "dist/$CLI_NAME" notarize.zip
+          status="$(xcrun notarytool submit notarize.zip \
+            --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+            --wait --output-format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
+          echo "notarization status: $status"
+          if [ "$status" != "Accepted" ]; then
+            echo "::error::Notarization of $CLI_NAME finished as $status"
+            exit 1
+          fi
+
+      - name: Upload CLI to release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release upload "$TAG" "dist/$CLI_NAME" --clobber --repo "$GITHUB_REPOSITORY"
 
   manifest:
     needs: [prepare, package, windows-sign, macos-sign]

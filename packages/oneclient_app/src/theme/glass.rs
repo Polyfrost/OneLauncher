@@ -5,7 +5,10 @@ use skia_safe::runtime_effect::RuntimeShaderBuilder;
 use skia_safe::{
     Color4f, ImageFilter, Paint, Rect as SkRect, RuntimeEffect, TileMode, image_filters,
 };
-use std::cell::OnceCell;
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::VecDeque,
+};
 
 use super::Theme;
 mod hover;
@@ -22,7 +25,7 @@ const CONTROL_RADIUS: f32 = 18.;
 const NAV_LIGHT_TINT_ALPHA: u8 = 105;
 const NAV_BLUR: f32 = 1.1;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum GlassSurface {
     Panel {
         light: bool,
@@ -37,8 +40,65 @@ enum GlassSurface {
     },
 }
 
+const FILTER_CACHE_CAPACITY: usize = 48;
+
+#[derive(Clone, Copy, PartialEq)]
+struct FilterKey {
+    size: (f32, f32),
+    radius: f32,
+    tint: Color,
+    surface: GlassSurface,
+}
+
+impl FilterKey {
+    fn new(w: f32, h: f32, radius: f32, tint: Color, surface: GlassSurface) -> Self {
+        let quarter_px = |value: f32| (value * 4.).round() * 0.25;
+        let size = (quarter_px(w), quarter_px(h));
+        let surface = match surface {
+            GlassSurface::Selector {
+                light,
+                lift,
+                finger,
+            } => GlassSurface::Selector {
+                light,
+                lift: (lift.clamp(0., 1.) * 64.).round() / 64.,
+                finger: finger.map(|(x, y)| ((x * 2.).round() * 0.5, (y * 2.).round() * 0.5)),
+            },
+            panel => panel,
+        };
+        Self {
+            size,
+            radius: quarter_px(radius).min(size.0.min(size.1) * 0.5),
+            tint,
+            surface,
+        }
+    }
+}
+
 thread_local! {
     static LENS: OnceCell<Option<RuntimeEffect>> = const { OnceCell::new() };
+    static FILTERS: RefCell<VecDeque<(FilterKey, Option<ImageFilter>)>> = const {
+        RefCell::new(VecDeque::new())
+    };
+}
+
+fn cached_filter(key: FilterKey) -> Option<ImageFilter> {
+    FILTERS.with_borrow_mut(|filters| {
+        if let Some(index) = filters.iter().position(|(cached, _)| *cached == key) {
+            let entry = filters.remove(index).unwrap();
+            let filter = entry.1.clone();
+            filters.push_front(entry);
+            return filter;
+        }
+
+        let (w, h) = key.size;
+        let filter = lens(w, h, key.radius, Color4f::from(key.tint), key.surface);
+        if filters.len() == FILTER_CACHE_CAPACITY {
+            filters.pop_back();
+        }
+        filters.push_front((key, filter.clone()));
+        filter
+    })
 }
 
 /// Corners for buttons, fields and menu triggers: the capsule in PolyGlass, and the theme's
@@ -187,10 +247,7 @@ fn render_panel(
         return rect.background(tint);
     }
 
-    let tint = Color4f::from(tint);
-    // Retain the filter, never the sampled image: stationary glass still refracts live content.
-    let mut filter_size = (0., 0.);
-    let mut filter = None;
+    // Cache the filter across renders. Its input is the live backdrop on each draw.
     rect.corner_radius(CornerRadius::new_all(radius))
         .background(RenderCallback::new(move |ctx: &mut FillRenderContext| {
             let RenderTarget::Background { canvas, .. } = &ctx.target else {
@@ -202,16 +259,13 @@ fn render_panel(
             }
             let area = SkRect::from_wh(w, h);
             let radius = radius.min(w.min(h) * 0.5);
-            if filter_size != (w, h) {
-                filter = lens(w, h, radius, tint, surface);
-                filter_size = (w, h);
-            }
-            if let Some(filter) = &filter {
+            let key = FilterKey::new(w, h, radius, tint, surface);
+            if let Some(filter) = cached_filter(key) {
                 let layer =
-                    canvas.save_layer(&SaveLayerRec::default().bounds(&area).backdrop(filter));
+                    canvas.save_layer(&SaveLayerRec::default().bounds(&area).backdrop(&filter));
                 canvas.restore_to_count(layer);
             } else {
-                canvas.draw_rect(area, &Paint::new(tint, None));
+                canvas.draw_rect(area, &Paint::new(Color4f::from(tint), None));
             }
         }))
 }
@@ -306,6 +360,30 @@ fn lens(w: f32, h: f32, radius: f32, tint: Color4f, surface: GlassSurface) -> Op
 mod tests {
     use super::*;
     use skia_safe::{ClipOp, Color as SkColor, RRect, surfaces};
+
+    #[test]
+    fn filter_key_shares_subpixel_geometry_and_distinguishes_optical_inputs() {
+        let make = |w, tint, light, finger| {
+            FilterKey::new(
+                w,
+                36.,
+                18.,
+                tint,
+                GlassSurface::Selector {
+                    light,
+                    lift: 0.,
+                    finger,
+                },
+            )
+        };
+        let tint = Color::WHITE.with_a(142);
+        let key = make(96., tint, true, Some((12., 9.)));
+        assert!(key == make(96.1, tint, true, Some((12.2, 9.1))));
+        assert!(key != make(96.3, tint, true, Some((12., 9.))));
+        assert!(key != make(96., tint.with_a(141), true, Some((12., 9.))));
+        assert!(key != make(96., tint, false, Some((12., 9.))));
+        assert!(key != make(96., tint, true, None));
+    }
 
     #[test]
     fn selector_refracts_side_detail_without_duplicating_the_track_rim() {

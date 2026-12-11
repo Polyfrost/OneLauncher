@@ -1,13 +1,15 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use freya::prelude::*;
 use oneclient_core::ScreenshotInfo;
 use oneclient_core::settings::ViewLayout;
 
 use crate::components::{
-    Button, ContextMenu, GRID_GAP, Icon, IconType, LocalImage, OverlayPopup, ROW_GAP, ROW_ICON,
-    ROW_RADIUS, ScreenshotViewer, joined_line, meta_size, row_line, row_surface, row_title,
-    screenshot_context_menu,
+    Button, CARD_H as ROW_CARD_H, ContextMenu, GRID_GAP, Icon, IconType, LocalImage, OverlayPopup,
+    ROW_GAP, ROW_ICON, ROW_RADIUS, ScreenshotViewer, copy_screenshot, joined_line, meta_size,
+    row_line, row_surface, row_title, screenshot_context_menu,
 };
 use crate::hooks::{
     ScreenshotAction, Selection, query_is_loading, try_cluster_screenshots,
@@ -15,9 +17,9 @@ use crate::hooks::{
     use_selection,
 };
 use crate::i18n::{t, tf};
-use crate::layout::cluster_content;
+use crate::layout::{ClusterShell, cluster_content};
 use crate::theme::{colors, rounded, text_size};
-use crate::ui::{border_all_color, columns_for, flow_grid, fmt_date};
+use crate::ui::{border_all_color, columns_for, fmt_date};
 use crate::utils::{format_res, format_size};
 
 use super::package_manager::instance_only_notice;
@@ -31,6 +33,8 @@ use super::folder_list::{
 use crate::hooks::use_cluster;
 
 const THUMB_EDGE: u32 = 480;
+const TILE_FOOTER_PAD: f32 = 10.;
+const TILE_FOOTER_GAP: f32 = 2.;
 /// Narrowest screenshot tile; tiles grow to fill the row
 const TILE_MIN_W: f32 = 240.;
 const TILE_MAX_COLS: usize = 6;
@@ -69,9 +73,9 @@ impl Component for ClusterScreenshots {
         let search = use_state(String::new);
 
         let selection = use_selection::<PathBuf>();
-        let mut viewing = use_state(|| None::<usize>);
+        let mut viewing = use_state(|| None::<PathBuf>);
         let mut confirm_delete = use_state(|| false);
-        let grid_width = use_state(|| 0f32);
+        let mut grid_width = use_state(|| 0f32);
         let mut menu = use_state(|| None::<(f32, f32, PathBuf)>);
 
         let Some(cluster) = cluster else {
@@ -79,18 +83,24 @@ impl Component for ClusterScreenshots {
         };
 
         let needle = search.read().trim().to_lowercase();
-        let shots: Vec<ScreenshotInfo> = all
+        // Shared with every row and handler rather than copied into each
+        let shots: Rc<[ScreenshotInfo]> = all
             .iter()
             .filter(|shot| matches_search(&needle, &[&shot.name]))
             .cloned()
             .collect();
-        let order: Vec<PathBuf> = shots.iter().map(|s| s.path.clone()).collect();
+        let order: Rc<[PathBuf]> = shots.iter().map(|s| s.path.clone()).collect();
         let selected = selection.selected_in(&order);
+        let selected_set: Rc<HashSet<PathBuf>> = Rc::new(selected.iter().cloned().collect());
         let editing = selection.is_active();
+        // Nothing left to view, so a screenshot taken later doesn't reopen the viewer by itself
+        if shots.is_empty() && viewing.peek().is_some() && !query_is_loading(&query) {
+            viewing.set(None);
+        }
 
         let actions = toolbar_actions(
             self.cluster_id,
-            &shots,
+            order.clone(),
             !cluster.uses_dedicated_dir(),
             folder.clone(),
             selection,
@@ -122,60 +132,79 @@ impl Component for ClusterScreenshots {
             }
         } else {
             let grid = *view_mode.read() == ViewLayout::Grid;
-            let cols = columns_for(*grid_width.read(), TILE_MIN_W, TILE_MAX_COLS, GRID_GAP);
-            let preview_h = tile_preview_height(*grid_width.read(), cols, GRID_GAP);
-            let mut items: Vec<Element> = Vec::new();
-            for (idx, info) in shots.iter().enumerate() {
-                let info = info.clone();
-                let is_selected = selected.contains(&info.path);
+            let pane = ClusterShell::workspace_pane_size();
+            // The pane stands in for the first frame, so it doesn't mount a screenful of flat tiles
+            let width = match *grid_width.read() {
+                measured if measured > 0. => measured,
+                _ => pane.0,
+            };
+            let covered = viewing.read().is_some() || menu.read().is_some();
 
-                let activate_path = info.path.clone();
-                let activate_order = order.clone();
-                let on_activate = move |_| {
+            let shots = shots.clone();
+            let order = order.clone();
+            let selected = selected_set.clone();
+            // Only the rows on screen are built, so a handler exists only for those
+            let handlers = move |path: PathBuf| {
+                let order = order.clone();
+                let activate_path = path.clone();
+                let on_activate = EventHandler::new(move |()| {
                     if editing || selection.modifier_held() {
-                        selection.click(activate_path.clone(), &activate_order);
+                        selection.click(activate_path.clone(), &order);
                     } else {
-                        viewing.set(Some(idx));
+                        viewing.set(Some(activate_path.clone()));
                     }
-                };
-
-                let ctx_path = info.path.clone();
-                let on_context: EventHandler<(f32, f32)> = (move |(x, y)| {
-                    menu.set(Some((x, y, ctx_path.clone())));
-                })
-                .into();
-
-                items.push(if grid {
-                    ScreenshotTile {
-                        info,
-                        selected: is_selected,
-                        preview_h,
-                        on_activate: on_activate.into(),
-                        on_context,
-                    }
-                    .into_element()
-                } else {
-                    ScreenshotRow {
-                        info,
-                        selected: is_selected,
-                        on_activate: on_activate.into(),
-                        on_context,
-                    }
-                    .into_element()
                 });
-            }
+                let on_context = EventHandler::new(move |(x, y): (f32, f32)| {
+                    menu.set(Some((x, y, path.clone())));
+                });
+                (on_activate, on_context)
+            };
+            let list = content_scroll().initial_viewport(pane);
 
             let list = if grid {
-                flow_grid(items, cols, grid_width, GRID_GAP)
+                let cols = columns_for(width, TILE_MIN_W, TILE_MAX_COLS, GRID_GAP);
+                let preview_h = tile_preview_height(width, cols, GRID_GAP);
+                let tile_h = preview_h + tile_footer_height();
+                list.lazy(shots.len().div_ceil(cols), tile_h, GRID_GAP, move |row| {
+                    let start = row * cols;
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .height(Size::px(tile_h))
+                        .spacing(GRID_GAP)
+                        .content(Content::Flex)
+                        .children((start..start + cols).map(|idx| {
+                            let Some(info) = shots.get(idx) else {
+                                return rect().width(Size::flex(1.0)).into_element();
+                            };
+                            let (on_activate, on_context) = handlers(info.path.clone());
+                            ScreenshotTile {
+                                selected: selected.contains(&info.path),
+                                info: info.clone(),
+                                preview_h,
+                                edit_mode: editing,
+                                covered,
+                                on_activate,
+                                on_context,
+                            }
+                            .into_element()
+                        }))
+                        .into_element()
+                })
             } else {
-                rect()
-                    .vertical()
-                    .width(Size::fill())
-                    .spacing(ROW_GAP)
-                    .children(items)
+                list.lazy(shots.len(), ROW_CARD_H, ROW_GAP, move |idx| {
+                    let info = &shots[idx];
+                    let (on_activate, on_context) = handlers(info.path.clone());
+                    ScreenshotRow {
+                        selected: selected.contains(&info.path),
+                        info: info.clone(),
+                        on_activate,
+                        on_context,
+                    }
                     .into_element()
+                })
             };
-            content_scroll().children(vec![list]).into_element()
+            list.into_element()
         };
 
         let confirm_overlay = confirm_delete.read().then(|| {
@@ -204,6 +233,7 @@ impl Component for ClusterScreenshots {
             } else {
                 let all = order.clone();
                 let every = !selected.is_empty() && selected.len() == order.len();
+                let is_selected = selected_set.contains(&path);
                 let (icon, text) = if every {
                     (
                         IconType::XClose,
@@ -215,7 +245,7 @@ impl Component for ClusterScreenshots {
                         t("oneclient.cluster.package_manager.select.select_all"),
                     )
                 };
-                let own = if selected.contains(&path) {
+                let own = if is_selected {
                     (
                         IconType::XClose,
                         t("oneclient.cluster.package_manager.select.unselect"),
@@ -264,9 +294,18 @@ impl Component for ClusterScreenshots {
                     .width(Size::fill())
                     .height(Size::fill())
                     .child(toolbar)
-                    .child(content_area(Vec::new()).child(content)),
+                    .child(
+                        content_area(Vec::new())
+                            .on_sized(move |event: Event<SizedEventData>| {
+                                let w = event.data().area.width();
+                                if (w - *grid_width.peek()).abs() > 0.5 {
+                                    grid_width.set(w);
+                                }
+                            })
+                            .child(content),
+                    ),
             )
-            .maybe_child((*viewing.read()).map(|start| {
+            .maybe_child(viewing.read().clone().map(|start| {
                 ScreenshotViewer::new(shots.clone(), start, move |_| viewing.clone().set(None))
                     .into_element()
             }))
@@ -278,15 +317,13 @@ impl Component for ClusterScreenshots {
 
 fn toolbar_actions(
     cluster_id: i64,
-    shots: &[ScreenshotInfo],
+    all_paths: Rc<[PathBuf]>,
     shared: bool,
     folder: Option<PathBuf>,
     selection: Selection<PathBuf>,
     count: usize,
     mut confirm_delete: State<bool>,
 ) -> Vec<Element> {
-    let all_paths: Vec<PathBuf> = shots.iter().map(|s| s.path.clone()).collect();
-
     if !selection.is_active() {
         let noun = t("oneclient.cluster.screenshots.title").to_lowercase();
         let tip = if shared {
@@ -301,7 +338,7 @@ fn toolbar_actions(
                 t("oneclient.layout.cluster.screenshots_folder").to_string(),
             ),
         ];
-        if !shots.is_empty() {
+        if !all_paths.is_empty() {
             actions.push(
                 toolbar_secondary(
                     IconType::Pencil01,
@@ -495,9 +532,11 @@ fn confirm_panel(
 fn res_badge(res: Option<(u32, u32)>) -> Option<Element> {
     res.map(format_res).map(|text| {
         rect()
-            .position(Position::new_absolute().bottom(6.).right(6.))
-            .padding(Gaps::new_symmetric(2., 6.))
-            .corner_radius(rounded(5.))
+            .position(Position::new_absolute().bottom(7.).right(7.))
+            .height(Size::px(CHIP_H))
+            .padding(Gaps::new_symmetric(0., 8.))
+            .main_align(Alignment::Center)
+            .corner_radius(rounded(6.))
             .background(Color::from_argb(170, 0, 0, 0))
             .layer(Layer::Relative(3))
             .child(
@@ -508,6 +547,12 @@ fn res_badge(res: Option<(u32, u32)>) -> Option<Element> {
             )
             .into_element()
     })
+}
+
+/// The name and details under a tile's preview. Fixed so the virtual list knows every row's height
+fn tile_footer_height() -> f32 {
+    let line = |size| (text_size(size) * 1.4).ceil();
+    TILE_FOOTER_PAD * 2. + line(14.) + TILE_FOOTER_GAP + line(12.)
 }
 
 fn thumbnail(path: PathBuf) -> LocalImage {
@@ -529,11 +574,58 @@ fn selection_outline(radius: f32) -> Element {
         .into_element()
 }
 
+const CHIP_H: f32 = 26.;
+
+/// The preview's actions in its bottom-left corner, across from the resolution badge.
+fn action_chips(chips: Vec<Element>) -> Element {
+    rect()
+        .position(Position::new_absolute().bottom(7.).left(7.))
+        .layer(Layer::Relative(3))
+        .horizontal()
+        .spacing(4.)
+        .children(chips)
+        .into_element()
+}
+
+fn action_chip(
+    icon: IconType,
+    alt: &'static str,
+    mut hovered: State<bool>,
+    mut on_press: impl FnMut() + 'static,
+) -> Element {
+    rect()
+        .width(Size::px(CHIP_H))
+        .height(Size::px(CHIP_H))
+        .center()
+        .corner_radius(rounded(6.))
+        .background(Color::from_argb(
+            if *hovered.read() { 220 } else { 170 },
+            0,
+            0,
+            0,
+        ))
+        .cursor(CursorIcon::Pointer)
+        .a11y_role(AccessibilityRole::Button)
+        .a11y_alt(alt)
+        .on_pointer_enter(move |_| hovered.set(true))
+        .on_pointer_leave(move |_| hovered.set(false))
+        // The tile behind opens the screenshot on press
+        .on_press(move |e: Event<PressEventData>| {
+            e.stop_propagation();
+            on_press();
+        })
+        .child(Icon::new(icon).size(14.).color(Color::WHITE))
+        .into_element()
+}
+
 #[derive(PartialEq)]
 struct ScreenshotTile {
     info: ScreenshotInfo,
     selected: bool,
     preview_h: f32,
+    edit_mode: bool,
+    /// The viewer or a menu is on top, so the pointer isn't really over the tile
+    covered: bool,
     on_activate: EventHandler<()>,
     on_context: EventHandler<(f32, f32)>,
 }
@@ -542,6 +634,16 @@ impl Component for ScreenshotTile {
     fn render(&self) -> impl IntoElement {
         let info = self.info.clone();
         let mut hovered = use_state(|| false);
+        let dispatch = use_dispatch();
+        // Tracked by position: enter and leave flicker as the copy button comes and goes
+        let mut area = use_state(Area::default);
+        let mut over = use_state(|| false);
+        let show_copy = *over.read() && !self.covered;
+        let copy_hover = use_state(|| false);
+        let folder_hover = use_state(|| false);
+        let folder_path = info.path.clone();
+        let can_copy = !self.edit_mode;
+        let copy_path = info.path.clone();
 
         let on_activate = self.on_activate.clone();
         let on_context = self.on_context.clone();
@@ -562,6 +664,14 @@ impl Component for ScreenshotTile {
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovered.set(true))
             .on_pointer_leave(move |_| hovered.set(false))
+            .on_sized(move |e: Event<SizedEventData>| area.set_if_modified(e.area))
+            .on_global_pointer_move(move |e: Event<PointerEventData>| {
+                let at = e.global_location();
+                let a = *area.peek();
+                let inside = (a.min_x()..=a.max_x()).contains(&(at.x as f32))
+                    && (a.min_y()..=a.max_y()).contains(&(at.y as f32));
+                over.set_if_modified(inside);
+            })
             .on_press(move |_| on_activate.call(()))
             .on_secondary_down(move |e: Event<PressEventData>| {
                 if let PressEventData::Mouse(m) = e.data() {
@@ -575,14 +685,32 @@ impl Component for ScreenshotTile {
                     .overflow(Overflow::Clip)
                     .background(colors::component_bg())
                     .child(thumbnail(info.path.clone()))
-                    .maybe_child(res_badge(info.resolution)),
+                    .maybe_child(res_badge(info.resolution))
+                    .maybe_child((can_copy && show_copy).then(|| {
+                        action_chips(vec![
+                            action_chip(
+                                IconType::Copy01,
+                                t("oneclient.common.copy"),
+                                copy_hover,
+                                move || copy_screenshot(&dispatch, copy_path.clone()),
+                            ),
+                            action_chip(
+                                IconType::Folder,
+                                t("oneclient.components.screenshot_viewer.open_in_folder"),
+                                folder_hover,
+                                move || crate::platform::reveal_file(folder_path.clone()),
+                            ),
+                        ])
+                    })),
             )
             .child(
                 rect()
                     .vertical()
                     .width(Size::fill())
-                    .padding(Gaps::new_symmetric(10., 12.))
-                    .spacing(2.)
+                    .height(Size::px(tile_footer_height()))
+                    .main_align(Alignment::Center)
+                    .padding(Gaps::new_symmetric(TILE_FOOTER_PAD, 12.))
+                    .spacing(TILE_FOOTER_GAP)
                     .child(row_title(info.name.clone(), colors::fg_primary()))
                     .child(row_line(
                         joined_line([

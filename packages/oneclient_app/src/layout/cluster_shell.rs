@@ -2,10 +2,16 @@ use freya::prelude::*;
 use freya::router::*;
 use oneclient_db::models::ClusterKind;
 
+use oneclient_content::packages::ContentType;
+
 use crate::components::{
-    ART_PREVIEW_EDGE, Button, DynamicArt, Icon, IconType, TooltipPlacement, use_tooltip_anchor,
+    ART_PREVIEW_EDGE, Button, DynamicArt, Icon, IconType, TooltipPlacement,
+    sized_open_folder_button, use_tooltip_anchor,
 };
-use crate::hooks::{use_bisect, use_cluster, use_dispatch, use_game_snapshot, use_launcher};
+use crate::hooks::{
+    cluster_content_items, query_is_loading, use_bisect, use_cluster, use_cluster_content,
+    use_dispatch, use_game_snapshot, use_launcher,
+};
 use crate::i18n::t;
 use crate::routes::Route;
 use crate::theme::{colors, glass, rounded, text_size};
@@ -13,6 +19,7 @@ use crate::theme::{colors, glass, rounded, text_size};
 use super::workspace_dialog::{CONTENT_TOP, WorkspaceLayout, close_button, header_divider};
 use super::workspace_rail;
 use crate::view::app::ExportInstanceModal;
+use crate::view::app::cluster::is_litematica;
 use crate::view::app::{
     launch_button_label, launch_button_state, launch_syncing, use_shared_dir_taken,
 };
@@ -35,6 +42,7 @@ pub enum ClusterViewShellTab {
     Textures,
     DataPacks,
     Worlds,
+    Litematica,
     Screenshots,
     Logs,
     GameLog,
@@ -53,6 +61,7 @@ impl ClusterViewShellTab {
             Self::Textures => t("oneclient.layout.cluster.tab.textures"),
             Self::Worlds => t("oneclient.layout.cluster.tab.worlds"),
             Self::DataPacks => t("oneclient.layout.cluster.tab.data_packs"),
+            Self::Litematica => t("oneclient.layout.cluster.tab.litematica"),
             Self::Settings => t("oneclient.layout.cluster.tab.settings"),
         }
     }
@@ -67,6 +76,7 @@ impl ClusterViewShellTab {
             Self::Shaders => Route::ClusterShaders { cluster_id },
             Self::Textures => Route::ClusterTextures { cluster_id },
             Self::Worlds => Route::ClusterWorlds { cluster_id },
+            Self::Litematica => Route::ClusterLitematica { cluster_id },
             Self::DataPacks => Route::ClusterDataPacks { cluster_id },
             Self::Settings => Route::ClusterSettings { cluster_id },
         }
@@ -80,6 +90,7 @@ impl ClusterViewShellTab {
             Self::Textures => IconType::LayersThree01,
             Self::DataPacks => IconType::Database01,
             Self::Worlds => IconType::Globe01,
+            Self::Litematica => IconType::File02,
             Self::Screenshots => IconType::Eye,
             Self::Logs => IconType::File02,
             Self::GameLog => IconType::Terminal,
@@ -103,6 +114,7 @@ fn route_cluster(route: &Route) -> Option<(i64, ClusterViewShellTab)> {
         Route::ClusterTextures { cluster_id } => (*cluster_id, ClusterViewShellTab::Textures),
         Route::ClusterWorlds { cluster_id } => (*cluster_id, ClusterViewShellTab::Worlds),
         Route::ClusterDataPacks { cluster_id } => (*cluster_id, ClusterViewShellTab::DataPacks),
+        Route::ClusterLitematica { cluster_id } => (*cluster_id, ClusterViewShellTab::Litematica),
         Route::ClusterSettings { cluster_id } => (*cluster_id, ClusterViewShellTab::Settings),
         _ => return None,
     })
@@ -145,16 +157,7 @@ impl Component for ClusterShell {
         let layout = WorkspaceLayout::current();
         let (cluster_id, active_tab) =
             route_cluster(&route).unwrap_or((0, ClusterViewShellTab::Overview));
-        let slide = crate::motion::use_menu_slide(
-            &(cluster_id, active_tab),
-            |&(from_instance, from), &(to_instance, to)| {
-                if from_instance == to_instance {
-                    24. * f32::from(to as i8 - from as i8).signum()
-                } else {
-                    0.
-                }
-            },
-        );
+        let pane_left = workspace_rail::pane_slide_space(layout);
         // Settings and Overview put their scrollbar in this inset from inside their viewport.
         let pane_right = if matches!(
             active_tab,
@@ -173,6 +176,8 @@ impl Component for ClusterShell {
             .as_ref()
             .is_none_or(|c| crate::view::app::cluster::supports_datapacks(&c.mc_version));
         let show_mod_tabs = cluster.as_ref().is_none_or(|c| !c.lacks_mod_loader());
+        let mods_query = use_cluster_content(cluster_id, ContentType::Mod);
+        let show_litematica = is_litematica(&cluster_content_items(&mods_query));
         let bisecting = use_bisect(cluster_id).is_some();
         let mut question_hidden = use_state(|| false);
         let open_game_output = use_state(|| false);
@@ -186,6 +191,7 @@ impl Component for ClusterShell {
         let hidden_tab = match active_tab {
             ClusterViewShellTab::Mods | ClusterViewShellTab::Shaders => !show_mod_tabs,
             ClusterViewShellTab::DataPacks => !show_datapacks,
+            ClusterViewShellTab::Litematica => !show_litematica && !query_is_loading(&mods_query),
             _ => false,
         };
         use_side_effect_with_deps(
@@ -225,12 +231,7 @@ impl Component for ClusterShell {
                     .width(Size::fill())
                     .height(Size::flex(1.))
                     // the rail column includes the gap to the page
-                    .padding(Gaps::new(
-                        CONTENT_TOP,
-                        pane_right,
-                        layout.padding,
-                        layout.padding,
-                    ))
+                    .padding(Gaps::new(CONTENT_TOP, 0., layout.padding, layout.padding))
                     .child(cluster_tabs(
                         &route,
                         active_tab,
@@ -239,9 +240,13 @@ impl Component for ClusterShell {
                             game_log: show_game_log,
                             datapacks: show_datapacks,
                             mod_tabs: show_mod_tabs,
+                            litematica: show_litematica,
                         },
                         game_folder,
-                        layout,
+                        WorkspaceLayout {
+                            padding: layout.padding - pane_left,
+                            ..layout
+                        },
                     ))
                     .child(
                         rect()
@@ -258,12 +263,12 @@ impl Component for ClusterShell {
                                 .into_element()
                             }))
                             .child(rect().width(Size::fill()).height(Size::flex(1.)).child(
-                                crate::ui::entrance_motion_layer(
-                                    slide,
-                                    0.,
-                                    1.,
-                                    Outlet::<Route>::new(),
-                                ),
+                                ClusterTabPane {
+                                    cluster_id,
+                                    active_tab,
+                                    pane_left,
+                                    pane_right,
+                                },
                             )),
                     ),
             )
@@ -274,6 +279,41 @@ impl Component for ClusterShell {
                 }
                 .into_element()
             }))
+    }
+}
+
+#[derive(PartialEq)]
+struct ClusterTabPane {
+    cluster_id: i64,
+    active_tab: ClusterViewShellTab,
+    pane_left: f32,
+    pane_right: f32,
+}
+
+impl Component for ClusterTabPane {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let active_tab = self.active_tab;
+        let motion = crate::motion::use_sidebar_transition(
+            &(cluster_id, active_tab),
+            300,
+            |&(from_instance, from)| {
+                if from_instance != cluster_id {
+                    0.
+                } else if self.pane_right == 0. {
+                    // Slide from the rail side when the scrollbar owns the right inset.
+                    -44.
+                } else {
+                    44. * f32::from(active_tab as i8 - from as i8).signum()
+                }
+            },
+        );
+        crate::ui::sidebar_motion_layer(
+            motion,
+            self.pane_left,
+            self.pane_right,
+            Outlet::<Route>::new(),
+        )
     }
 }
 
@@ -392,6 +432,11 @@ impl Component for InstanceHeader {
                             .color(colors::fg_secondary()),
                     ),
             )
+            .maybe_child(cluster.dir().ok().map(|folder| {
+                sized_open_folder_button(folder, ACTION_ICON_SIZE)
+                    .width(Size::px(ACTION_HEIGHT))
+                    .height(Size::px(ACTION_HEIGHT))
+            }))
             .child(
                 Button::new()
                     .secondary()
@@ -453,6 +498,7 @@ struct TabVisibility {
     game_log: bool,
     datapacks: bool,
     mod_tabs: bool,
+    litematica: bool,
 }
 
 fn cluster_tabs(
@@ -467,22 +513,25 @@ fn cluster_tabs(
         game_log: show_game_log,
         datapacks: show_datapacks,
         mod_tabs: show_mod_tabs,
+        litematica: show_litematica,
     } = visible;
     use ClusterViewShellTab::*;
 
     let groups = [
-        [Some(Overview), None, None, None, None],
+        [Some(Overview), None, None, None, None, None],
         [
             show_mod_tabs.then_some(Mods),
             show_mod_tabs.then_some(Shaders),
             Some(Textures),
             show_datapacks.then_some(DataPacks),
             Some(Worlds),
+            show_litematica.then_some(Litematica),
         ],
         [
             Some(Screenshots),
             Some(Logs),
             (show_game_log || active == GameLog).then_some(GameLog),
+            None,
             None,
             None,
         ],
@@ -714,6 +763,7 @@ mod tests {
                         game_log: true,
                         datapacks: true,
                         mod_tabs: true,
+                        litematica: false,
                     },
                     Some(GameFolder {
                         path: std::path::PathBuf::new(),
@@ -787,6 +837,7 @@ mod tests {
                         game_log: true,
                         datapacks: true,
                         mod_tabs: true,
+                        litematica: false,
                     },
                     Some(GameFolder {
                         path: std::path::PathBuf::new(),
@@ -848,6 +899,7 @@ mod tests {
                         game_log: true,
                         datapacks: true,
                         mod_tabs: true,
+                        litematica: false,
                     },
                     None,
                     WorkspaceLayout::for_size(800., 600., false),

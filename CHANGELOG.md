@@ -1,3 +1,29 @@
+## 2.14.1 (2026-12-04)
+
+### Fixes
+
+- If you change your account in-game, it's also changed in launcher by [Wyvest](https://github.com/Wyvest)
+- Bundles that fail to download retry in the background and show up without restarting the launcher by [Wyvest](https://github.com/Wyvest)
+- Long mod names on mod cards now end with an ellipsis instead of spilling past the card by [Wyvest](https://github.com/Wyvest)
+- The launcher no longer shows "No internet connection" on networks that block Cloudflare by [Wyvest](https://github.com/Wyvest)
+- Fixed renamed copies of the same pack getting lost by [Wyvest](https://github.com/Wyvest)
+- A damaged mod jar is re-downloaded before launch, and when one still crashes the game the crash dialog names it and offers Verify Files. When the launcher is offline it skips the download and says which file is damaged and that going online will repair it by [Wyvest](https://github.com/Wyvest)
+- Added gift codes in wardrobe by [rozwader](https://github.com/rozwader)
+- Install latest now picks releases by [Wyvest](https://github.com/Wyvest)
+- A Java 25 build picked for a profile is only replaced by a fixed build from the same vendor, never by another vendor by [Wyvest](https://github.com/Wyvest)
+- Custom JVM flags that need a newer Java than the one selected no longer stop the game from starting by [Wyvest](https://github.com/Wyvest)
+- Added checking if the cluster you're launching has been used by other account and offering to use it
+- Vanilla Minecraft 1.5.2 and older play sounds and keep their settings in the instance folder by [Wyvest](https://github.com/Wyvest)
+- Added Litematica support in launcher
+- Creating an instance from the migrate or invite flow no longer crashes the launcher by [Wyvest](https://github.com/Wyvest)
+- The launcher re-downloads missing game assets before launch and explains when it cannot, instead of starting the game to a black screen by [Wyvest](https://github.com/Wyvest)
+- Added overrides in modpacks browser
+- The mod page sidebar now lists game versions newest first, so current versions are no longer hidden behind the "+N" pill by [Wyvest](https://github.com/Wyvest)
+- Added a setting to use the shared resource packs and shaders in a custom instance by [Wyvest](https://github.com/Wyvest)
+- The default memory now follows the computer's RAM again, so 8 GB machines that kept the old 4 GB default get 3 GB by [Wyvest](https://github.com/Wyvest)
+- Fixed cluster launching with stale gpu choice by [Wyvest](https://github.com/Wyvest)
+- The launcher UI uses Vulkan on Windows on ARM to fix a laggy menu by [Wyvest](https://github.com/Wyvest)
+
 ## 2.14.0 (2026-11-30)
 
 ### Features

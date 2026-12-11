@@ -1,21 +1,21 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use freya::prelude::spawn_global;
 use oneclient_cluster::ClusterManager;
 use oneclient_content::modpacks::{SHARE_EXTENSION, SettingFile, ShareExportReport};
-use oneclient_core::LauncherState;
+use oneclient_core::busy::{Busy, ExportSlot};
 use oneclient_core::clusters::{
     ExportMode, ExportOptions, ModpackSource, SettingsChoice, export_cluster_with,
     list_embedded_files, list_setting_files,
 };
 use oneclient_core::sharing::{
     self, Collaborator, LinkedPush, PublishedShare, RemoteShare, ShareCode, ShareRole, ShareUpdate,
-    SharedInstance,
+    SharedInstance, SharingError, UnlistedApproval,
 };
+use oneclient_core::{LauncherError, LauncherState};
 use oneclient_db::models::ClusterId;
 use oneclient_events::{Choice, GroupedProgressSession, Prompt};
 
@@ -46,71 +46,36 @@ enum UpdateAnswer {
     Unlink,
 }
 
-const NOT_EXPORTING: i64 = -1;
-
-static EXPORTING: AtomicI64 = AtomicI64::new(NOT_EXPORTING);
-
-struct ExportSlot;
-
-impl ExportSlot {
-    fn claim(cluster_id: ClusterId) -> Option<Self> {
-        EXPORTING
-            .compare_exchange(
-                NOT_EXPORTING,
-                cluster_id,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-            .then_some(Self)
-    }
-}
-
-impl Drop for ExportSlot {
-    fn drop(&mut self) {
-        EXPORTING.store(NOT_EXPORTING, Ordering::Release);
-    }
-}
-
-#[must_use]
-pub fn exporting(cluster_id: ClusterId) -> bool {
-    EXPORTING.load(Ordering::Acquire) == cluster_id
-}
-
 impl Actions {
     fn claim_export(&self, cluster_id: ClusterId) -> Option<ExportSlot> {
-        if super::modpacks::modpack_job_running(cluster_id) {
-            self.notify(t("oneclient.actions.share.blocked.installing.title"))
-                .body(t("oneclient.actions.share.blocked.installing.body"))
-                .error()
-                .send();
-            return None;
-        }
-        if oneclient_core::clusters::is_resetting(cluster_id) {
-            self.notify(t("oneclient.actions.share.blocked.resetting.title"))
-                .body(t("oneclient.actions.share.blocked.resetting.body"))
-                .error()
-                .send();
-            return None;
-        }
-        if self.refuse_during_update_check(cluster_id) {
-            return None;
-        }
-        if super::external_import::import_running() {
-            self.notify(t("oneclient.actions.share.blocked.importing.title"))
-                .body(t("oneclient.actions.share.blocked.importing.body"))
-                .error()
-                .send();
-            return None;
-        }
-        let slot = ExportSlot::claim(cluster_id);
-        if slot.is_none() {
-            self.notify(t("oneclient.actions.share.blocked.exporting.title"))
-                .body(t("oneclient.actions.share.blocked.exporting.body"))
-                .error()
-                .send();
-        }
-        slot
+        let busy = match oneclient_core::busy::claim_export(cluster_id) {
+            Ok(slot) => return Some(slot),
+            Err(busy) => busy,
+        };
+        let (title, body) = match busy {
+            Busy::ModpackJob => (
+                t("oneclient.actions.share.blocked.installing.title"),
+                t("oneclient.actions.share.blocked.installing.body"),
+            ),
+            Busy::Resetting => (
+                t("oneclient.actions.share.blocked.resetting.title"),
+                t("oneclient.actions.share.blocked.resetting.body"),
+            ),
+            Busy::Importing => (
+                t("oneclient.actions.share.blocked.importing.title"),
+                t("oneclient.actions.share.blocked.importing.body"),
+            ),
+            Busy::CheckingUpdates => (
+                t("oneclient.actions.update_check.busy.title"),
+                t("oneclient.actions.update_check.busy.body"),
+            ),
+            _ => (
+                t("oneclient.actions.share.blocked.exporting.title"),
+                t("oneclient.actions.share.blocked.exporting.body"),
+            ),
+        };
+        self.notify(title).body(body).error().send();
+        None
     }
 
     pub fn export_cluster(&self, cluster_id: ClusterId, options: ExportOptions) {
@@ -480,15 +445,16 @@ impl Actions {
         cluster_id: ClusterId,
         name: &str,
     ) {
-        let applied = off_ui({
+        let update = |unlisted: UnlistedApproval| {
             let state = state.clone();
             let title = tf("oneclient.actions.share.updating", &[&name]);
-            async move {
+            off_ui(async move {
                 let session = GroupedProgressSession::start(&state.services.events, title);
                 let applied = async {
                     let store = sharing::default_store(state.auth.clone());
                     let ledger = sharing::default_linked_ledger()?;
-                    sharing::apply_update(&state, store.as_ref(), &ledger, cluster_id).await
+                    sharing::apply_update(&state, store.as_ref(), &ledger, cluster_id, &unlisted)
+                        .await
                 }
                 .await;
                 if applied.is_ok() {
@@ -497,9 +463,34 @@ impl Actions {
                     session.abort();
                 }
                 applied
+            })
+        };
+        let mut approved: Vec<String> = Vec::new();
+        let mut applied = update(UnlistedApproval::Ask).await;
+        while let Err(LauncherError::SharingError(SharingError::Unlisted(mods))) = &applied {
+            let names: Vec<&str> = mods.iter().map(|unlisted| unlisted.name.as_str()).collect();
+            let prompt = Prompt::new(
+                tf("oneclient.actions.share.unlisted.title", &[&name]),
+                tf(
+                    "oneclient.actions.share.unlisted.body",
+                    &[&names.join(", "), &name],
+                ),
+            )
+            .option(
+                Choice::danger(
+                    "share.unlisted.update",
+                    t("oneclient.actions.share.unlisted.update"),
+                ),
+                (),
+            )
+            .dismiss(t("oneclient.actions.share.unlisted.keep"));
+            if !matches!(self.events().ask(prompt).await, Ok(Some(_))) {
+                return;
             }
-        })
-        .await;
+            // Only what was shown, a revision pushed meanwhile asks again
+            approved.extend(mods.iter().map(|unlisted| unlisted.sha1.clone()));
+            applied = update(UnlistedApproval::Approved(approved.clone())).await;
+        }
         if let Ok(state) = launcher::state() {
             state
                 .services
@@ -933,17 +924,6 @@ fn export_details(report: &ShareExportReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_one_export_runs_at_a_time() {
-        let first = ExportSlot::claim(7).expect("nothing is exporting yet");
-        assert!(exporting(7));
-        assert!(!exporting(8));
-        assert!(ExportSlot::claim(8).is_none());
-        drop(first);
-        assert!(!exporting(7));
-        assert!(ExportSlot::claim(8).is_some());
-    }
 
     #[test]
     fn counts_read_naturally() {

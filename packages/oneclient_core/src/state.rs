@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use oneclient_db::DbPool;
 use tokio::sync::Mutex;
@@ -83,6 +84,9 @@ impl LauncherState {
         services.requester.set_config(net_config);
         let auth =
             Arc::new(AuthService::load(services.requester.clone(), services.events.clone()).await?);
+        for account in auth.list_accounts().await {
+            oneclient_cluster::logs::censor_username(&account.username);
+        }
         let java = JavaService::new(
             std::sync::Arc::new(crate::java_store::SqlJavaStore::new(services.db.clone())),
             services.requester.clone(),
@@ -173,6 +177,9 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
         if let Err(err) = bundles_res {
             tracing::error!("bundle catalog sync failed: {err:#}");
         }
+        if background.bundles.is_incomplete() {
+            tokio::spawn(retry_bundle_sync(Arc::clone(&background)));
+        }
 
         let art = Arc::clone(&background);
         tokio::spawn(async move {
@@ -212,6 +219,33 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
             .events
             .signal(oneclient_events::Signal::SyncComplete);
     });
+}
+
+async fn retry_bundle_sync(state: Arc<LauncherState>) {
+    let mut delay = Duration::from_secs(30);
+    loop {
+        tokio::time::sleep(delay).await;
+        if let Err(err) = state.bundles.sync(&state.services.content()).await {
+            tracing::warn!("bundle catalog retry failed: {err:#}");
+        }
+        if !state.bundles.is_incomplete() {
+            break;
+        }
+        delay = (delay * 2).min(Duration::from_secs(600));
+    }
+    while !state.games.running_ids().is_empty() {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+    if let Err(err) = crate::clusters::apply_remote_migrations(&state).await {
+        tracing::error!("cluster migrations failed: {err:#}");
+    }
+    if let Err(err) = crate::clusters::ensure_from_bundles(&state).await {
+        tracing::error!("bundle cluster provisioning failed: {err:#}");
+    }
+    state
+        .services
+        .events
+        .signal(oneclient_events::Signal::ClustersChanged);
 }
 
 pub async fn shutdown(state: &LauncherState) {

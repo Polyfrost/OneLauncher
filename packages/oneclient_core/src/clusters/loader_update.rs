@@ -94,6 +94,7 @@ pub async fn set_loader_version(
         }
     };
     if skipped
+        && matches!(cluster.mc_loader, GameLoader::Fabric | GameLoader::Ornithe)
         && matches!(available_loader_update(state, &cluster).await, Ok(None))
         && state.clusters.get(cluster_id).await?.mc_loader_version == cluster.mc_loader_version
     {

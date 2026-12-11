@@ -14,7 +14,9 @@ use oneclient_content::bundles::{
     set_bundle_package_removed, wanted_bundle_files,
 };
 use oneclient_core::LauncherState;
-use oneclient_core::clusters::{ClusterUpdate, CreateClusterOptions, set_loader_update_policy};
+use oneclient_core::clusters::{
+    ClusterUpdate, CreateClusterOptions, set_loader_update_policy, set_loader_version,
+};
 use oneclient_db::dao::cluster::ClusterMigration;
 use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bisect as bisect_dao,
@@ -79,12 +81,16 @@ fn manifest(files: Vec<BundleFile>) -> BundleManifest {
 }
 
 async fn cluster_with_tracked_mod(state: &LauncherState) -> i64 {
+    cluster_with_tracked_mod_on(state, GameLoader::Fabric).await
+}
+
+async fn cluster_with_tracked_mod_on(state: &LauncherState, loader: GameLoader) -> i64 {
     let global = state.settings.read().global_game_settings.clone();
     let cluster = state
         .clusters
         .create(
             &global,
-            CreateClusterOptions::new("Bundle Cluster", MC_VERSION, GameLoader::Fabric),
+            CreateClusterOptions::new("Bundle Cluster", MC_VERSION, loader),
         )
         .await
         .unwrap();
@@ -4244,5 +4250,45 @@ async fn an_automatic_loader_is_raised_to_the_bundle_loader() {
     assert_eq!(
         loader_after_bundle_apply(None).await.as_deref(),
         Some("0.16.0")
+    );
+}
+
+#[tokio::test]
+async fn a_picked_forge_loader_survives_a_bundle_apply() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        BundleManifest {
+            loader: GameLoader::Forge,
+            loader_version: "47.3.0".to_string(),
+            ..manifest(vec![managed_file(true)])
+        },
+    )
+    .await
+    .unwrap();
+    let cluster_id = cluster_with_tracked_mod_on(&state, GameLoader::Forge).await;
+    set_loader_version(&state, cluster_id, "47.2.0".to_string())
+        .await
+        .unwrap();
+
+    let result = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.failures().count(), 0);
+
+    assert_eq!(
+        state
+            .clusters
+            .get(cluster_id)
+            .await
+            .unwrap()
+            .mc_loader_version
+            .as_deref(),
+        Some("47.2.0")
     );
 }

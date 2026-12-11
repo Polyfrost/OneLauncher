@@ -498,6 +498,245 @@ async fn versioned_jar(path: &std::path::Path, id: &str, version: &str) {
     writer.close().await.unwrap();
 }
 
+async fn swap_cluster(state: &LauncherState, name: &str) -> (Cluster, std::path::PathBuf) {
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new(name, "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    let cluster_dir = cluster.dir().unwrap();
+    let mods = cluster_dir.join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    manifest::save(
+        &cluster_dir,
+        manifest::MODS_MANIFEST_NAME,
+        &MaterializedManifest::new(cluster.id, Vec::new()),
+    )
+    .await;
+    (cluster, mods)
+}
+
+async fn cards(state: &LauncherState, cluster_id: i64) -> Vec<(String, bool)> {
+    let mut cards: Vec<(String, bool)> =
+        PackageStore::list_linked_artifacts(cluster_id, &state.services.content())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|link| (link.cluster_file_name, link.enabled))
+            .collect();
+    cards.sort();
+    cards
+}
+
+fn card(name: &str, enabled: bool) -> (String, bool) {
+    (name.to_owned(), enabled)
+}
+
+async fn cached_jar(state: &LauncherState, hash: &str) -> std::path::PathBuf {
+    let row = oneclient_db::dao::artifact::get_artifact_by_hash(&state.services.db, hash)
+        .await
+        .unwrap()
+        .unwrap();
+    oneclient_content::packages::store::artifact_absolute_path(&row.path).unwrap()
+}
+
+fn files_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn swapping_builds_by_hand_leaves_one_card() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = swap_cluster(&state, "Swap").await;
+    let mut builds = Vec::new();
+
+    versioned_jar(&mods.join("other.jar"), "other", "1.0.0").await;
+    versioned_jar(&mods.join("polydium-fse1.jar"), "polydium", "1.4.30-fse1").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    builds.push(linked(&state, cluster.id, "polydium-fse1.jar").await.hash);
+
+    std::fs::remove_file(mods.join("other.jar")).unwrap();
+    std::fs::remove_file(mods.join("polydium-fse1.jar")).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("other.jar", false), card("polydium-fse1.jar", false)]
+    );
+
+    versioned_jar(&mods.join("polydium-fse2.jar"), "polydium", "1.4.30-fse2").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    builds.push(linked(&state, cluster.id, "polydium-fse2.jar").await.hash);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("other.jar", false), card("polydium-fse2.jar", true)]
+    );
+
+    std::fs::remove_file(mods.join("polydium-fse2.jar")).unwrap();
+    versioned_jar(&mods.join("polydium-fse3.jar"), "polydium", "1.4.30-fse3").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    builds.push(linked(&state, cluster.id, "polydium-fse3.jar").await.hash);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("other.jar", false), card("polydium-fse3.jar", true)]
+    );
+
+    std::fs::remove_file(mods.join("polydium-fse3.jar")).unwrap();
+    versioned_jar(&mods.join("polydium-fse3.jar"), "polydium", "1.4.30-fse4").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    builds.push(linked(&state, cluster.id, "polydium-fse3.jar").await.hash);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("other.jar", false), card("polydium-fse3.jar", true)]
+    );
+
+    std::fs::remove_file(mods.join("polydium-fse3.jar")).unwrap();
+    versioned_jar(&mods.join("polydium-fse5.jar"), "polydium", "1.4.30-fse5").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    builds.push(linked(&state, cluster.id, "polydium-fse5.jar").await.hash);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("other.jar", false), card("polydium-fse5.jar", true)]
+    );
+
+    assert_eq!(builds.len(), 5);
+    assert_eq!(
+        builds
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        5
+    );
+    for hash in &builds {
+        assert!(
+            cached_jar(&state, hash).await.exists(),
+            "no cached build is deleted"
+        );
+    }
+    assert_eq!(files_in(&mods), vec!["polydium-fse5.jar"]);
+}
+
+#[tokio::test]
+async fn copying_the_new_build_in_before_deleting_the_old_one_leaves_one_card() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = swap_cluster(&state, "Copy First").await;
+
+    versioned_jar(&mods.join("polydium-a.jar"), "polydium", "a").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    versioned_jar(&mods.join("polydium-b.jar"), "polydium", "b").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium-a.jar", true), card("polydium-b.jar", true)]
+    );
+
+    std::fs::remove_file(mods.join("polydium-a.jar")).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium-b.jar", true)]
+    );
+    assert_eq!(files_in(&mods), vec!["polydium-b.jar"]);
+}
+
+#[tokio::test]
+async fn a_build_switched_off_in_the_launcher_survives_a_new_build_added_by_hand() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = swap_cluster(&state, "Switched Off").await;
+    let ctx = state.services.content();
+
+    versioned_jar(&mods.join("polydium-a.jar"), "polydium", "a").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    let a = linked(&state, cluster.id, "polydium-a.jar").await.hash;
+    PackageStore::set_artifact_enabled_to(cluster.id, &a, false, &ctx)
+        .await
+        .unwrap();
+    assert!(!mods.join("polydium-a.jar").exists());
+
+    versioned_jar(&mods.join("polydium-b.jar"), "polydium", "b").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium-a.jar", false), card("polydium-b.jar", true)]
+    );
+    assert_eq!(files_in(&mods), vec!["polydium-b.jar"]);
+}
+
+#[tokio::test]
+async fn a_build_put_back_by_hand_then_switched_off_in_the_launcher_is_kept() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = swap_cluster(&state, "Put Back").await;
+    let ctx = state.services.content();
+
+    versioned_jar(&mods.join("polydium-a.jar"), "polydium", "a").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    let a = linked(&state, cluster.id, "polydium-a.jar").await.hash;
+    let kept = std::fs::read(mods.join("polydium-a.jar")).unwrap();
+
+    std::fs::remove_file(mods.join("polydium-a.jar")).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    std::fs::write(mods.join("polydium-a.jar"), &kept).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert!(linked(&state, cluster.id, "polydium-a.jar").await.enabled);
+
+    PackageStore::set_artifact_enabled_to(cluster.id, &a, false, &ctx)
+        .await
+        .unwrap();
+    assert!(!mods.join("polydium-a.jar").exists());
+    versioned_jar(&mods.join("polydium-b.jar"), "polydium", "b").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium-a.jar", false), card("polydium-b.jar", true)]
+    );
+}
+
+#[tokio::test]
+async fn a_different_mod_added_by_hand_keeps_the_removed_card() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = swap_cluster(&state, "Different Mod").await;
+
+    versioned_jar(&mods.join("polydium.jar"), "polydium", "a").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    std::fs::remove_file(mods.join("polydium.jar")).unwrap();
+    versioned_jar(&mods.join("sodium.jar"), "sodium", "a").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium.jar", false), card("sodium.jar", true)]
+    );
+}
+
+#[tokio::test]
+async fn a_bundle_build_removed_by_hand_survives_a_new_build_added_by_hand() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = library_cluster(&state, "Bundle Swap", &[("polydium", false, &[])]).await;
+    let mods = cluster.dir().unwrap().join("mods");
+
+    std::fs::remove_file(mods.join("polydium.jar")).unwrap();
+    versioned_jar(&mods.join("polydium-fse.jar"), "polydium", "1.4.30-fse").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium-fse.jar", true), card("polydium.jar", false)]
+    );
+}
+
 #[tokio::test]
 async fn only_mods_that_could_be_switched_on_alone_are_parked() {
     let _shared_dir = SHARED_DIR.lock().await;

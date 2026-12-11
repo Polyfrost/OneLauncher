@@ -380,6 +380,10 @@ impl InstallState {
         }
     }
 
+    pub(crate) fn has_package_request(&self, request: &PackageInstallKey) -> bool {
+        self.package_requests.contains(request)
+    }
+
     pub(crate) fn begin_package_request(&mut self, request: &PackageInstallKey) -> bool {
         if !self.package_requests.insert(request.clone()) {
             return false;

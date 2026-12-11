@@ -934,16 +934,28 @@ impl NotificationState {
         }
     }
 
-    /// An undo underway takes its toasts off screen but keeps its entry, which still offers Undo
-    /// if this attempt fails
-    pub fn hide_undo_toasts(&mut self, inbox: &[InboxEntry], undo: &crate::install::InstallUndo) {
-        let ids: HashSet<u64> = inbox
-            .iter()
-            .filter(|entry| entry.offers_undo(undo))
-            .map(|entry| entry.id)
-            .collect();
+    /// An undo underway takes its toasts off screen. Notification-center entries stay
+    /// so Undo remains available if this attempt fails, while transient `toast_only`
+    /// retry errors are dropped from the inbox instead of stranding hidden entries.
+    pub fn hide_undo_toasts(
+        &mut self,
+        inbox: &mut Vec<InboxEntry>,
+        undo: &crate::install::InstallUndo,
+    ) {
+        let mut toast_only_ids = Vec::new();
+        let mut center_ids = HashSet::new();
+        for entry in inbox.iter().filter(|entry| entry.offers_undo(undo)) {
+            if entry.toast_only {
+                toast_only_ids.push(entry.id);
+            } else {
+                center_ids.insert(entry.id);
+            }
+        }
         self.active_toasts
-            .retain(|toast| !ids.contains(&toast.entry_id));
+            .retain(|toast| !center_ids.contains(&toast.entry_id));
+        for id in toast_only_ids {
+            self.forget_entry(inbox, id);
+        }
     }
 
     /// An undo that ran is spent: every entry offering it goes, toast and center alike
@@ -1828,11 +1840,18 @@ mod package_update_tests {
 
         let id = state.push_custom(&mut inbox, undo_spec(&undo));
         let kept = state.push_custom(&mut inbox, undo_spec(&other));
-        state.hide_undo_toasts(&inbox, &undo);
+        let mut retry_spec = undo_spec(&undo);
+        retry_spec.toast_only = true;
+        let retry_id = state.push_custom(&mut inbox, retry_spec);
+        state.hide_undo_toasts(&mut inbox, &undo);
         assert_eq!(state.active_toast_entry_ids(), vec![kept]);
         assert!(
             inbox.iter().any(|e| e.id == id),
             "a failed attempt can still be retried from the center"
+        );
+        assert!(
+            inbox.iter().all(|e| e.id != retry_id),
+            "transient toast_only retry errors should not remain stranded in inbox"
         );
 
         state.consume_undo(&mut inbox, &undo);

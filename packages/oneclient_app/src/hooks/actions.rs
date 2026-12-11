@@ -1632,6 +1632,14 @@ impl Actions {
             version_id: version_id.clone(),
             world: world.clone(),
         };
+        if self
+            .station
+            .peek()
+            .installs
+            .has_package_request(&request)
+        {
+            return;
+        }
         if !self
             .station
             .clone()
@@ -1822,7 +1830,7 @@ impl Actions {
         }
         let actions = self.clone();
         // Off screen while it runs; the center entry stays until the undo succeeds
-        self.with_engine(|app| app.notifications.hide_undo_toasts(&app.inbox, &undo));
+        self.with_engine(|app| app.notifications.hide_undo_toasts(&mut app.inbox, &undo));
 
         {
             let mut channel = self.station.clone().write_channel(AppChannel::Installs);

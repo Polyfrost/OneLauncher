@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
+use futures_util::stream::{self, StreamExt};
 use oneclient_common::{domain::ContentType, paths};
 use oneclient_db::dao::artifact as artifacts;
 use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
@@ -10,6 +13,38 @@ use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
 use crate::packages::JarDependencies;
 use crate::packages::local_manifest::verified_jar_dependencies;
+
+const JAR_INSPECT_CONCURRENCY: usize = 8;
+const MAX_JAR_DEPS_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Hash, PartialEq, Eq)]
+struct JarDepsCacheKey {
+    path: PathBuf,
+    hash: String,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+fn jar_deps_cache() -> &'static Mutex<HashMap<JarDepsCacheKey, JarDependencies>> {
+    static CACHE: OnceLock<Mutex<HashMap<JarDepsCacheKey, JarDependencies>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn jar_cache_key(path: &Path, hash: &str) -> Option<JarDepsCacheKey> {
+    let meta = polyio::stat(path).await.ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(JarDepsCacheKey {
+        path: path.to_path_buf(),
+        hash: hash.to_owned(),
+        len: meta.len(),
+        mtime_nanos,
+    })
+}
 
 /// A mod's jar may declare requirements absent from its provider records.
 /// Check surviving mods and keep the candidates if their safety is unverified.
@@ -22,8 +57,16 @@ pub async fn local_mods_may_need(
         supplied: HashSet::new(),
         candidates_identified: true,
     };
-    for hash in candidate_mods {
-        let metadata = cached_jar_dependencies(hash, ctx).await?;
+    let candidate_hashes: Vec<String> = candidate_mods
+        .iter()
+        .map(|hash| (*hash).to_owned())
+        .collect();
+    let candidate_results = stream::iter(candidate_hashes.into_iter())
+        .map(|hash| async move { cached_jar_dependencies(&hash, ctx).await })
+        .buffer_unordered(JAR_INSPECT_CONCURRENCY);
+    futures_util::pin_mut!(candidate_results);
+    while let Some(result) = candidate_results.next().await {
+        let metadata = result?;
         if let Some(metadata) = metadata.filter(|metadata| !metadata.provides.is_empty()) {
             check
                 .supplied
@@ -36,14 +79,21 @@ pub async fn local_mods_may_need(
         .iter()
         .map(|hash| (*hash).to_owned())
         .collect();
+    let mut surviving_hashes = Vec::new();
     for link in artifacts::list_cluster_artifacts_detailed(&ctx.db, cluster_id).await? {
-        if link.content_type == ContentType::Mod as i64
-            && checked.insert(link.hash.clone())
-            && cached_jar_dependencies(&link.hash, ctx)
-                .await?
-                .is_none_or(|metadata| check.could_need(&metadata))
-        {
-            return Ok(true);
+        if link.content_type == ContentType::Mod as i64 && checked.insert(link.hash.clone()) {
+            surviving_hashes.push(link.hash);
+        }
+    }
+    {
+        let surviving_results = stream::iter(surviving_hashes.into_iter())
+            .map(|hash| async move { cached_jar_dependencies(&hash, ctx).await })
+            .buffer_unordered(JAR_INSPECT_CONCURRENCY);
+        futures_util::pin_mut!(surviving_results);
+        while let Some(result) = surviving_results.next().await {
+            if result?.is_none_or(|metadata| check.could_need(&metadata)) {
+                return Ok(true);
+            }
         }
     }
 
@@ -72,13 +122,30 @@ async fn cached_jar_dependencies(
         return Ok(None);
     };
     let path = artifact_absolute_path(&row.path)?;
+    let cache_key = jar_cache_key(&path, hash).await;
+    if let Some(key) = &cache_key
+        && let Ok(cache) = jar_deps_cache().lock()
+        && let Some(cached) = cache.get(key)
+    {
+        return Ok(Some(cached.clone()));
+    }
     if !polyio::sha1_file(&path)
         .await
         .is_ok_and(|actual| polyio::normalize_hash(&actual) == hash)
     {
         return Ok(None);
     }
-    Ok(verified_jar_dependencies(&path).await)
+    let deps = verified_jar_dependencies(&path).await;
+    if let (Some(deps), Some(key)) = (&deps, cache_key)
+        && jar_cache_key(&path, hash).await.as_ref() == Some(&key)
+        && let Ok(mut cache) = jar_deps_cache().lock()
+    {
+        if cache.len() >= MAX_JAR_DEPS_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, deps.clone());
+    }
+    Ok(deps)
 }
 
 struct LocalDependencyCheck {
@@ -481,16 +548,30 @@ impl StagedUndoFiles {
     /// The original package paths are already gone. This only clears stale
     /// manifest records and disposable copies, neither of which can reimport.
     pub(crate) async fn commit(self) {
+        let mut by_manifest: HashMap<(PathBuf, &'static str), Vec<(String, String)>> =
+            HashMap::new();
+        let mut staged_paths = Vec::with_capacity(self.files.len());
         for file in self.files {
-            let location = file.location;
-            if let Some(mut current) = manifest::load(&location.root, location.manifest).await {
+            staged_paths.push(file.staged);
+            by_manifest
+                .entry((file.location.root, file.location.manifest))
+                .or_default()
+                .push((file.location.relative, file.hash));
+        }
+
+        for ((root, manifest_name), removed) in by_manifest {
+            if let Some(mut current) = manifest::load(&root, manifest_name).await {
+                let removed_set: HashSet<(String, String)> = removed.into_iter().collect();
                 current
                     .entries
-                    .retain(|entry| entry.path != location.relative || entry.hash != file.hash);
-                manifest::save(&location.root, location.manifest, &current).await;
+                    .retain(|entry| !removed_set.contains(&(entry.path.clone(), entry.hash.clone())));
+                manifest::save(&root, manifest_name, &current).await;
             }
-            if let Err(err) = polyio::remove_file(&file.staged).await {
-                tracing::warn!(path = %file.staged.display(), %err, "could not clean up a staged Undo file");
+        }
+
+        for staged in staged_paths {
+            if let Err(err) = polyio::remove_file(&staged).await {
+                tracing::warn!(path = %staged.display(), %err, "could not clean up a staged Undo file");
             }
         }
     }

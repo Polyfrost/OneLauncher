@@ -11,14 +11,15 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use super::model::{
-    Anchor, Argb, BlockOutline, Crosshair, Features, Hud, HudKind, Placement, SettingsProfile,
-    TextStyle,
+    Anchor, Argb, BlockOutline, Crosshair, Features, Hud, HudKind, Placement, PotionLook,
+    SettingsProfile, SprintTexts, TabListLook, TextStyle,
 };
 
 /// Mods with nothing in OneClient yet, by Dawn's id, with the name players
 /// know them by. Only ones a player can notice are listed; Dawn's own
 /// performance, account and launcher toggles are left out
 const UNMATCHED: &[(&str, &str)] = &[
+    ("armorBar", "Armor Bar"),
     ("attackIndicator", "Attack Indicator"),
     ("autohidehud", "Auto Hide HUD"),
     ("autoperspective", "Auto Perspective"),
@@ -131,6 +132,16 @@ fn style(obj: &Map<String, Value>, prefix: &str) -> TextStyle {
         border_color: color(obj, &key("borderColor")).map(|(c, _)| c),
         border_size: number(obj, &key("borderThickness1")),
         brackets,
+        // A box of a set size rather than one fitted to the text
+        fixed_box: (get(obj, &key("backgroundType")) == Some("static"))
+            .then(|| {
+                Some((
+                    number(obj, &key("backgroundWidth"))?,
+                    number(obj, &key("backgroundHeight"))?,
+                ))
+            })
+            .flatten()
+            .filter(|(w, h)| *w > 0.0 && *h > 0.0),
     }
 }
 
@@ -152,6 +163,8 @@ fn hud_kind(id: &str, obj: &Map<String, Value>) -> Option<HudKind> {
             percent: get(obj, "durabilityDisplay").map(|d| d == "percent"),
             durability_left: None,
             durability: None,
+            spacing: number(obj, "spacing"),
+            offhand: flag(obj, "showOffhandItem").or_else(|| flag(obj, "offhand:hudEnabled1")),
         },
         "coordinates" => HudKind::Coordinates {
             biome: flag(obj, "showBiome"),
@@ -179,12 +192,36 @@ fn hud_kind(id: &str, obj: &Map<String, Value>) -> Option<HudKind> {
         },
         "potionEffects" => HudKind::PotionEffects {
             names: flag(obj, "enableEffectName"),
+            look: PotionLook {
+                hide_vanilla: flag(obj, "hideVanillaEffects"),
+                text_align: get(obj, "textAlignment").and_then(|a| match a {
+                    "left" => Some(1),
+                    "center" => Some(2),
+                    "right" => Some(3),
+                    _ => None,
+                }),
+                icon_blink: flag(obj, "enableIconBlink"),
+                // Dawn only has a switch for the icon; its names stay still
+                name_blink: flag(obj, "enableIconBlink").map(|_| false),
+                blink_seconds: number(obj, "durationBlinkSeconds"),
+            },
         },
         "scoreboard" => HudKind::Scoreboard {
             numbers: flag(obj, "showNumbers"),
+            header_color: color(obj, "titleBackgroundColor").map(|(c, _)| c),
         },
         "bossBar" => HudKind::BossBar,
-        "toggleSprint" => HudKind::SprintStatus,
+        "toggleSprint" => {
+            let text = |key: &str| get(obj, key).filter(|t| !t.is_empty()).map(str::to_string);
+            HudKind::SprintStatus(SprintTexts {
+                sprint_toggled: text("sprintingToggledText"),
+                sprint_held: text("sprintingKeyHeldText"),
+                sprint: text("sprintingVanillaText"),
+                sneak_toggled: text("sneakingToggledText"),
+                sneak_held: text("sneakingKeyHeldText"),
+                flying: text("flyingText"),
+            })
+        }
         _ => return None,
     })
 }
@@ -209,9 +246,40 @@ const FEATURE_MODS: &[&str] = &[
     "itemPhysic",
     "fovChanger",
     "customChat",
-    "tablist",
     "saturation",
 ];
+
+/// The player list: off, Dawn leaves the game's own. Dawn colours the
+/// header and footer like the rest of the list
+fn tab_list(obj: &Map<String, Value>) -> Hud {
+    let mut hud = Hud::vanilla_tab_list();
+    if flag(obj, "enabled") != Some(true) {
+        return hud;
+    }
+    let background = color(obj, "backgroundColor").map(|(c, _)| c);
+    let off = |key: &str| flag(obj, key).map(|on| !on);
+    let HudKind::TabList(vanilla) = &hud.kind else {
+        unreachable!()
+    };
+    let vanilla = vanilla.clone();
+    hud.kind = HudKind::TabList(TabListLook {
+        header_color: background.or(vanilla.header_color),
+        footer_color: background.or(vanilla.footer_color),
+        row_color: color(obj, "rowColor").map(|(c, _)| c).or(vanilla.row_color),
+        header: off("disableHeader").or(vanilla.header),
+        footer: off("disableFooter").or(vanilla.footer),
+        heads: off("disablePlayerHeads").or(vanilla.heads),
+        hat_layer: flag(obj, "renderHatLayer").or(vanilla.hat_layer),
+        number_ping: flag(obj, "displayPingAsNumber").or(vanilla.number_ping),
+        self_at_top: flag(obj, "hoistSelf1").or(vanilla.self_at_top),
+        toggle: flag(obj, "toggleTablist"),
+        ..vanilla
+    });
+    if background.is_some() {
+        hud.style.background_color = background;
+    }
+    hud
+}
 
 fn features(mods: &Map<String, Value>) -> Features {
     let m = |id: &str| mods.get(id).and_then(Value::as_object);
@@ -273,6 +341,8 @@ fn features(mods: &Map<String, Value>) -> Features {
     if on("nametags") == Some(false) {
         f.nametags_own = Some(false);
     }
+    // Dawn has no message stacking
+    f.chat_stacking = Some(false);
     if let Some(chat) = m("customChat") {
         let smooth = flag(chat, "enabled") == Some(true) && flag(chat, "smoothChat") == Some(true);
         f.chat_animations = Some(smooth);
@@ -319,7 +389,12 @@ pub(super) fn read_profile(
             shown,
             placement: placement(obj, ""),
             style: style(obj, ""),
+            fixed_scale: None,
         });
+    }
+    // VanillaHUD's list always exists; only its look comes from Dawn
+    if let Some(obj) = mods.get("tablist").and_then(Value::as_object) {
+        huds.push(tab_list(obj));
     }
     // The saturation readout is a sub-element of Dawn's hunger tweaks
     if let Some(obj) = mods.get("saturation").and_then(Value::as_object)
@@ -331,6 +406,7 @@ pub(super) fn read_profile(
                 && flag(obj, "saturation:hudEnabled1").unwrap_or(false),
             placement: Some(placement),
             style: style(obj, "saturation:"),
+            fixed_scale: None,
         });
     }
     huds.sort_by(|a, b| a.kind.slug().cmp(b.kind.slug()));
@@ -345,6 +421,39 @@ pub(super) fn read_profile(
         })
         .map(|(_, name)| (*name).to_string())
         .collect();
+    // Parts of matched mods that OneClient has nothing for
+    let on = |id: &str| {
+        mods.get(id)
+            .and_then(Value::as_object)
+            .filter(|o| flag(o, "enabled") == Some(true))
+    };
+    let parts = [
+        (
+            "Tooltip Animations",
+            on("tooltips").is_some_and(|o| {
+                get(o, "tooltipAnimationEasing").is_some_and(|e| e != "none")
+                    && number(o, "tooltipAnimationDuration").is_some_and(|d| d > 0.0)
+            }),
+        ),
+        (
+            "Subtitle Colours",
+            on("subtitles").is_some_and(|o| flag(o, "subtitleColorsEnabled") == Some(true)),
+        ),
+        (
+            "No Hit Direction Tilt",
+            on("animations").is_some_and(|o| flag(o, "disableHitDirection") == Some(true)),
+        ),
+        (
+            "Effects Hidden in Inventory",
+            on("potionEffects").is_some_and(|o| flag(o, "hideInventoryStatus") == Some(true)),
+        ),
+    ];
+    unmatched.extend(
+        parts
+            .into_iter()
+            .filter(|(_, used)| *used)
+            .map(|(name, _)| name.to_string()),
+    );
     unmatched.sort();
 
     SettingsProfile {
@@ -482,10 +591,120 @@ mod tests {
         assert_eq!(f.zoom_smooth, Some(false));
         assert_eq!(f.old_animations, Some(false));
         assert_eq!(f.nametags_own, Some(false));
-        assert_eq!((f.chat_animations, f.chat_animation_ms), (Some(true), Some(200.0)));
+        assert_eq!(
+            (f.chat_animations, f.chat_animation_ms),
+            (Some(true), Some(200.0))
+        );
         assert_eq!(
             (f.food_tooltip, f.food_tooltip_always, f.food_overlay),
             (Some(true), Some(false), Some(true))
+        );
+    }
+
+    #[test]
+    fn tab_list_armour_sprint_text_and_chat_come_across() {
+        let all = mods(
+            r#"{
+            "tablist":{"enabled":"true","backgroundColor":"7/7/7/146","rowColor":"255/255/255/64",
+                       "displayPingAsNumber":"true","disablePlayerHeads":"false","renderHatLayer":"true",
+                       "hoistSelf1":"false","disableHeader":"false","disableFooter":"false","toggleTablist":"false"},
+            "armorStatus":{"enabled":"true","spacing":"2","showOffhandItem":"false","hudAnchor":"bottom_right"},
+            "toggleSprint":{"enabled":"true","hudAnchor":"bottom_left","sprintingToggledText":"Sprinting (Toggled)",
+                            "flyingText":"Flying"},
+            "customChat":{"enabled":"true","smoothChat":"true","speed":"200"},
+            "scoreboard":{"enabled":"true","titleBackgroundColor":"0/0/0/96"}
+        }"#,
+        );
+        let profile = read_profile("Default", true, true, &all);
+        let find = |slug: &str| profile.huds.iter().find(|h| h.kind.slug() == slug).unwrap();
+        let tab = find("tab");
+        assert!(tab.shown);
+        let HudKind::TabList(look) = &tab.kind else {
+            panic!()
+        };
+        assert_eq!(look.header_color, Some(0x9207_0707));
+        assert_eq!(look.row_color, Some(0x40FF_FFFF));
+        assert_eq!(
+            (look.number_ping, look.hat_layer, look.toggle),
+            (Some(true), Some(true), Some(false))
+        );
+        assert_eq!(tab.style.background_color, Some(0x9207_0707));
+        assert!(matches!(
+            find("armor").kind,
+            HudKind::Armor {
+                spacing: Some(2.0),
+                offhand: Some(false),
+                ..
+            }
+        ));
+        let HudKind::SprintStatus(texts) = &find("togglesprint").kind else {
+            panic!()
+        };
+        assert_eq!(texts.sprint_toggled.as_deref(), Some("Sprinting (Toggled)"));
+        assert_eq!(texts.flying.as_deref(), Some("Flying"));
+        assert!(matches!(
+            find("scoreboard").kind,
+            HudKind::Scoreboard {
+                header_color: Some(0x6000_0000),
+                ..
+            }
+        ));
+        assert_eq!(profile.features.chat_stacking, Some(false));
+
+        // Dawn's list off: the game's own, still shown
+        let off = read_profile(
+            "Default",
+            true,
+            true,
+            &mods(r#"{"tablist":{"enabled":"false"}}"#),
+        );
+        let tab = off.huds.iter().find(|h| h.kind.slug() == "tab").unwrap();
+        assert_eq!(tab, &Hud::vanilla_tab_list());
+    }
+
+    #[test]
+    fn potions_fixed_boxes_and_unmatched_parts_come_across() {
+        let all = mods(
+            r#"{
+            "potionEffects":{"enabled":"true","hudAnchor":"center_left","enableIconBlink":"true",
+                             "durationBlinkSeconds":"10","hideVanillaEffects":"true","textAlignment":"right",
+                             "hideInventoryStatus":"true"},
+            "fps":{"enabled":"true","hudAnchor":"top_left","backgroundType":"static",
+                   "backgroundWidth":"60","backgroundHeight":"20"},
+            "ping":{"enabled":"true","hudAnchor":"top_left","backgroundType":"dynamic",
+                    "backgroundWidth":"60","backgroundHeight":"20"},
+            "armorBar":{"enabled":"true"},
+            "tooltips":{"enabled":"true","tooltipAnimationEasing":"outElastic","tooltipAnimationDuration":"1.0"},
+            "subtitles":{"enabled":"true","subtitleColorsEnabled":"true"},
+            "animations":{"enabled":"true","disableHitDirection":"true"}
+        }"#,
+        );
+        let profile = read_profile("Default", true, true, &all);
+        let find = |slug: &str| profile.huds.iter().find(|h| h.kind.slug() == slug).unwrap();
+        let HudKind::PotionEffects { look, .. } = &find("potions").kind else {
+            panic!()
+        };
+        assert_eq!(
+            look,
+            &PotionLook {
+                hide_vanilla: Some(true),
+                text_align: Some(3),
+                icon_blink: Some(true),
+                name_blink: Some(false),
+                blink_seconds: Some(10.0),
+            }
+        );
+        assert_eq!(find("fps").style.fixed_box, Some((60.0, 20.0)));
+        assert_eq!(find("ping").style.fixed_box, None);
+        assert_eq!(
+            profile.unmatched,
+            vec![
+                "Armor Bar",
+                "Effects Hidden in Inventory",
+                "No Hit Direction Tilt",
+                "Subtitle Colours",
+                "Tooltip Animations",
+            ]
         );
     }
 

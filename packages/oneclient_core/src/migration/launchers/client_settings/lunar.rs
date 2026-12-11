@@ -10,7 +10,11 @@
 //!
 //! A HUD element's matching edge (or middle) sits on one of Lunar's anchors,
 //! 2 scaled pixels in from the screen edge (30 beside the hotbar for the
-//! `bottomCenter*` ones), moved by `x`/`y` GUI pixels right and down
+//! `bottomCenter*` ones), moved by `x`/`y` right and down
+//!
+//! Lunar draws its HUD at its own scale, 2 screen pixels per unit (4 past
+//! GUI scale 4), whatever the game's GUI scale: an element's `scale` and
+//! its offsets are in those units, not GUI pixels
 
 use std::path::Path;
 
@@ -20,8 +24,8 @@ use serde_json::{Map, Value};
 use super::crosshair;
 use super::keys;
 use super::model::{
-    Anchor, Argb, AutoTextMacro, BlockOutline, Crosshair, Features, Hud, HudKind, Placement,
-    SettingsProfile, TextStyle,
+    Anchor, Argb, AutoTextMacro, BlockOutline, Crosshair, Features, FixedScale, Hud, HudKind,
+    Placement, PotionLook, SettingsProfile, SprintTexts, TabListLook, TextStyle,
 };
 
 /// Mods Lunar turns on in a new profile; every other one starts off
@@ -48,6 +52,9 @@ const ON_BY_DEFAULT: &[&str] = &[
     "ONE_SEVEN_VISUALS",
     "HYPIXEL_MOD",
     "HYPIXEL_BEDWARS",
+    "MARKERS",
+    "RADIO",
+    "REWIND",
 ];
 
 /// Child elements that show unless turned off
@@ -57,6 +64,22 @@ const CHILD_ON_BY_DEFAULT: &[&str] = &["PING_HUD", "TOGGLE_SNEAK_HUD_CHILD"];
 /// hotbar, in scaled pixels
 const PAD: f64 = 2.0;
 const HOTBAR_REACH: f64 = 30.0;
+
+/// Lunar's HUD unit at the effective GUI scale: how many screen pixels
+/// and how many GUI pixels one unit covers
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Unit {
+    base: f64,
+    factor: f64,
+}
+
+impl Unit {
+    fn at_gui_scale(gui_scale: u32) -> Self {
+        let base = if gui_scale > 4 { 4.0 } else { 2.0 };
+        let factor = base / f64::from(gui_scale);
+        Self { base, factor }
+    }
+}
 
 /// Mods OneClient has nothing for yet, by Lunar's id, with the name Lunar's
 /// menu shows them under
@@ -169,7 +192,7 @@ fn default_spot(id: &str) -> (&'static str, f64, f64) {
 
 /// Lunar's spot in OneConfig's terms: how far the element's anchored point
 /// is from the screen's, right and down
-fn placement(id: &str, holder: &Map<String, Value>, scale: f64) -> Placement {
+fn placement(id: &str, holder: &Map<String, Value>, scale: f64, unit: Unit) -> Placement {
     let (default_anchor, default_x, default_y) = default_spot(id);
     let name = holder
         .get("position")
@@ -195,8 +218,8 @@ fn placement(id: &str, holder: &Map<String, Value>, scale: f64) -> Placement {
     Placement {
         anchor,
         align,
-        x: x + inset_x,
-        y: y + inset_y,
+        x: (x + inset_x) * unit.factor,
+        y: (y + inset_y) * unit.factor,
         scale,
     }
 }
@@ -204,10 +227,16 @@ fn placement(id: &str, holder: &Map<String, Value>, scale: f64) -> Placement {
 /// Lunar's text elements default to a dark box with a shadowed white text
 fn style(id: &str, entry: &Map<String, Value>) -> TextStyle {
     let (background, shadow) = match id {
-        "ARMORSTATUS" => (false, true),
+        "ARMORSTATUS" | "BOSSBAR" | "TOGGLE_SNEAK" => (false, true),
         "KEYSTROKES" => (true, false),
         "SCOREBOARD" => (true, false),
         _ => (true, true),
+    };
+    // The scoreboard is lighter than the other boxes
+    let default_bg = if id == "SCOREBOARD" {
+        0x5000_0000
+    } else {
+        0x6F00_0000
     };
     let background = boolean(option(entry, "background")).unwrap_or(background);
     // Lunar only draws brackets around text without a box
@@ -221,11 +250,12 @@ fn style(id: &str, entry: &Map<String, Value>) -> TextStyle {
         ),
         shadow: Some(boolean(option(entry, "textShadow")).unwrap_or(shadow)),
         background: Some(background),
-        background_color: Some(color(option(entry, "backgroundColor")).unwrap_or(0x6F00_0000)),
+        background_color: Some(color(option(entry, "backgroundColor")).unwrap_or(default_bg)),
         border: Some(boolean(option(entry, "border")).unwrap_or(false)),
         border_color: Some(color(option(entry, "borderColor")).unwrap_or(0x9F00_0000)),
         border_size: Some(number(option(entry, "borderThickness")).unwrap_or(0.5)),
         brackets: Some(brackets),
+        fixed_box: None,
     }
 }
 
@@ -278,6 +308,9 @@ fn hud_for(id: &str, entry: &Map<String, Value>) -> Option<(HudKind, Option<&'st
                 boolean(opt("armorDamage")).unwrap_or(true)
                     || boolean(opt("itemDamage")).unwrap_or(true),
             ),
+            // Lunar stacks the pieces touching, with no off-hand slot
+            spacing: Some(0.0),
+            offhand: Some(false),
         },
         "COORDINATES" => HudKind::Coordinates {
             biome: Some(child_on(entry, "COORDINATES_BIOME_CHILD", true)),
@@ -314,18 +347,57 @@ fn hud_for(id: &str, entry: &Map<String, Value>) -> Option<(HudKind, Option<&'st
         "ITEM_TRACKER" => HudKind::ItemTracker,
         "POTION_EFFECTS" => HudKind::PotionEffects {
             names: Some(boolean(opt("effectName")).unwrap_or(true)),
+            look: PotionLook::default(),
         },
         "SCOREBOARD" => HudKind::Scoreboard {
             numbers: Some(boolean(opt("numbers")).unwrap_or(false)),
+            header_color: Some(color(opt("headerColor")).unwrap_or(0x5000_0000)),
         },
         "BOSSBAR" => HudKind::BossBar,
-        "TOGGLE_SNEAK" => return Some((HudKind::SprintStatus, Some("TOGGLE_SNEAK_HUD_CHILD"))),
+        "TOGGLE_SNEAK" => {
+            return Some((
+                HudKind::SprintStatus(SprintTexts::default()),
+                Some("TOGGLE_SNEAK_HUD_CHILD"),
+            ));
+        }
         _ => return None,
     };
     Some((kind, None))
 }
 
-fn hud(id: &str, entry: &Map<String, Value>) -> Option<Hud> {
+/// The player list. Off, Lunar's tab mod leaves the game's own list, which
+/// VanillaHUD then draws the vanilla way; neither ever slides open
+fn tab_list(entry: &Map<String, Value>) -> Hud {
+    let mut hud = Hud::vanilla_tab_list();
+    if !enabled("TAB", entry) {
+        return hud;
+    }
+    let flag = |key: &str, default: bool| Some(boolean(option(entry, key)).unwrap_or(default));
+    let paint = |key: &str, default: Argb| Some(color(option(entry, key)).unwrap_or(default));
+    hud.kind = HudKind::TabList(TabListLook {
+        header_color: paint("headerColor", 0x8000_0000),
+        footer_color: paint("footerColor", 0x8000_0000),
+        row_color: paint("rowsColor", 0x2000_0000),
+        header: flag("disableHeader", false).map(|off| !off),
+        footer: flag("disableFooter", false).map(|off| !off),
+        heads: flag("displayPlayerHead", true),
+        // Flat heads, as the game draws them
+        hat_layer: Some(false),
+        ping: flag("hidePing", false).map(|off| !off),
+        number_ping: flag("displayPingAsNumber", false),
+        hide_false_ping: None,
+        self_at_top: flag("moveSelfToTop", false),
+        toggle: None,
+    });
+    hud.style.shadow = flag("nameShadow", true);
+    hud.style.background_color = paint("backgroundColor", 0x8000_0000);
+    hud
+}
+
+fn hud(id: &str, entry: &Map<String, Value>, unit: Unit) -> Option<Hud> {
+    if id == "TAB" {
+        return Some(tab_list(entry));
+    }
     let (kind, child_key) = hud_for(id, entry)?;
     let holder = child_key.and_then(|key| child(entry, key));
     let scale = number(option(holder.unwrap_or(entry), "scale"))
@@ -347,12 +419,18 @@ fn hud(id: &str, entry: &Map<String, Value>) -> Option<Hud> {
     // The scoreboard and boss bar stay where the game draws them unless
     // the player moved them in Lunar
     let vanilla = matches!(kind, HudKind::Scoreboard { .. } | HudKind::BossBar);
-    let placement = (!vanilla || spot.contains_key("position")).then(|| placement(id, spot, scale));
+    let placement =
+        (!vanilla || spot.contains_key("position")).then(|| placement(id, spot, scale, unit));
     Some(Hud {
         kind,
         shown,
         placement,
         style: style(id, styled),
+        fixed_scale: Some(FixedScale {
+            scale,
+            gui_scale: unit.base,
+            factor: unit.factor,
+        }),
     })
 }
 
@@ -451,6 +529,9 @@ fn features(mods: &Map<String, Value>) -> Features {
     f.weather_changer = Some(on("WEATHER_CHANGER"));
     f.hitboxes = Some(on("HITBOX"));
     f.item_physics = Some(on("ITEM_PHYSICS"));
+    f.custom_skies = Some(on("CUSTOM_SKIES"));
+    // Lunar's pause menu just appears
+    f.menu_animations = Some(false);
     f.fov_changer = Some(on("FOV"));
     f.chat_stacking = Some(on("CHAT") && boolean(opt("CHAT", "stackMessages")).unwrap_or(false));
     f.auto_text = on("AUTO_TEXT_HOTKEY").then(|| auto_text(entry("AUTO_TEXT_HOTKEY")));
@@ -480,8 +561,23 @@ fn features(mods: &Map<String, Value>) -> Features {
         .then(|| number(opt("CHAT", "chatBackgroundOpacity")))
         .flatten()
         .map(|n| n.clamp(0.0, 1.0));
-    // Lunar's chat doesn't slide messages in
-    f.chat_animations = Some(false);
+    // Lunar's chat only slides messages in with Smooth Chat on. Its speed
+    // is in a unit not known here, so OneClient's own stays
+    f.chat_animations = Some(on("CHAT") && boolean(opt("CHAT", "smoothChat")).unwrap_or(false));
+    f.shield_color_fade = on("SHIELDS")
+        .then(|| boolean(opt("SHIELDS", "animateColorTransition")))
+        .flatten();
+    // Lunar's densities scale its fog, 0 being none; Sodium Extra can only
+    // clear the terrain fog
+    f.terrain_fog = on("FOG")
+        .then(|| number(opt("FOG", "atmosphericFogDensity")))
+        .flatten()
+        .map(|density| density > 0.0);
+    f.skin_layers_3d = Some(on("3D_SKINS"));
+    f.hide_own_particles = Some(
+        on("PARTICLE_CHANGER")
+            && boolean(opt("PARTICLE_CHANGER", "hideFirstPersonParticles")).unwrap_or(false),
+    );
     let food = on("SATURATION");
     let tooltip = food && boolean(opt("SATURATION", "showAppleskinTooltip")).unwrap_or(true);
     f.food_tooltip = Some(tooltip);
@@ -535,18 +631,32 @@ fn auto_text(entry: &Map<String, Value>) -> Vec<AutoTextMacro> {
         .collect()
 }
 
+/// The profile's `general.json`: the title screen and cosmetics
+fn general(f: &mut Features, general: &Map<String, Value>) {
+    f.vanilla_main_menu = general
+        .get("mainMenuStyle")
+        .and_then(Value::as_str)
+        .map(|style| style == "vanillaStyle");
+    f.auras = boolean(general.get("showAuras"));
+    f.cloth_capes = boolean(general.get("renderClothCloaks"));
+}
+
+/// `gui_scale` is the scale the game can actually use for its window
 pub(super) fn read_profile(
     name: &str,
     is_default: bool,
     active: bool,
     mods: &Map<String, Value>,
+    general_json: Option<&Map<String, Value>>,
+    gui_scale: u32,
 ) -> SettingsProfile {
     let empty = Map::new();
+    let unit = Unit::at_gui_scale(gui_scale);
     let mut huds: Vec<Hud> = HUD_MODS
         .iter()
         .filter_map(|id| {
             let entry = mods.get(*id).and_then(Value::as_object).unwrap_or(&empty);
-            hud(id, entry)
+            hud(id, entry, unit)
         })
         .collect();
     huds.sort_by(|a, b| a.kind.slug().cmp(b.kind.slug()));
@@ -563,12 +673,16 @@ pub(super) fn read_profile(
         .collect();
     unmatched.sort();
 
+    let mut features = features(mods);
+    if let Some(json) = general_json {
+        general(&mut features, json);
+    }
     SettingsProfile {
         name: name.to_string(),
         is_default,
         active,
         huds,
-        features: features(mods),
+        features,
         unmatched,
     }
 }
@@ -597,11 +711,12 @@ const HUD_MODS: &[&str] = &[
     "SCOREBOARD",
     "BOSSBAR",
     "TOGGLE_SNEAK",
+    "TAB",
 ];
 
 /// Every settings profile in Lunar's `settings/game`, as the profile
-/// manager lists them
-pub(super) fn read_all(dir: &Path) -> Vec<SettingsProfile> {
+/// manager lists them, with HUD positions in GUI pixels at `gui_scale`
+pub(super) fn read_all(dir: &Path, gui_scale: u32) -> Vec<SettingsProfile> {
     let Ok(text) = std::fs::read_to_string(dir.join("profile_manager.json")) else {
         return Vec::new();
     };
@@ -618,12 +733,23 @@ pub(super) fn read_all(dir: &Path) -> Vec<SettingsProfile> {
             }
             let text = std::fs::read_to_string(dir.join(&managed.name).join("mods.json")).ok()?;
             let mods: Map<String, Value> = serde_json::from_str(&text).ok()?;
+            let general: Option<Map<String, Value>> =
+                std::fs::read_to_string(dir.join(&managed.name).join("general.json"))
+                    .ok()
+                    .and_then(|text| serde_json::from_str(&text).ok());
             let display = managed
                 .display_name
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| managed.name.clone());
             let active = managed.active || (!any_active && managed.default);
-            Some(read_profile(display.trim(), managed.default, active, &mods))
+            Some(read_profile(
+                display.trim(),
+                managed.default,
+                active,
+                &mods,
+                general.as_ref(),
+                gui_scale,
+            ))
         })
         .collect()
 }
@@ -643,7 +769,7 @@ mod tests {
 
     #[test]
     fn missing_switches_take_lunars_defaults() {
-        let profile = read_profile("Default", true, true, &Map::new());
+        let profile = read_profile("Default", true, true, &Map::new(), None, 2);
         // Lunar starts with keystrokes and FPS off, armour and potions on
         assert!(!hud_of(&profile, "keystrokes").shown);
         assert!(!hud_of(&profile, "fps").shown);
@@ -664,8 +790,11 @@ mod tests {
         assert_eq!(profile.features.chat_animations, Some(false));
         assert_eq!(profile.features.food_tooltip, Some(true));
         assert_eq!(profile.features.food_overlay, Some(true));
-        // Cooldowns is on by default and OneClient has nothing for it
-        assert_eq!(profile.unmatched, vec!["Cooldowns".to_string()]);
+        // On by default, with nothing in OneClient for them
+        assert_eq!(
+            profile.unmatched,
+            vec!["Cooldowns", "Markers", "Radio", "Rewind"]
+        );
     }
 
     #[test]
@@ -679,7 +808,7 @@ mod tests {
             "LIGHTING": {"options": {"fullBright": true}},
             "ARMORSTATUS": {"options": {"armorDamage": false, "itemDamage": false}}
         }));
-        let f = read_profile("Main", true, true, &all).features;
+        let f = read_profile("Main", true, true, &all, None, 2).features;
         assert_eq!(f.nametags_own, Some(false));
         assert_eq!(f.old_animations, Some(true));
         assert_eq!(f.menu_blur, Some(false));
@@ -687,10 +816,13 @@ mod tests {
         assert_eq!(f.food_tooltip, Some(false));
         assert_eq!(f.food_overlay, Some(true));
         assert_eq!(f.fullbright, Some(true));
-        let armor = read_profile("Main", true, true, &all);
+        let armor = read_profile("Main", true, true, &all, None, 2);
         assert!(matches!(
             hud_of(&armor, "armor").kind,
-            HudKind::Armor { durability: Some(false), .. }
+            HudKind::Armor {
+                durability: Some(false),
+                ..
+            }
         ));
     }
 
@@ -700,9 +832,12 @@ mod tests {
             "FPS": {"enabled": true, "options": {"scale": "1.5"}, "x": 0.72, "y": -0.03, "position": "topRight"},
             "CPS": {"enabled": true, "x": 10.0, "y": 46.0, "position": "topLeft"},
             "COOLDOWNS": {"enabled": false, "x": -124.0, "position": "bottomCenterLeft"},
+            "MARKERS": {"enabled": false},
+            "RADIO": {"enabled": false},
+            "REWIND": {"enabled": false},
             "CLOCK": {"enabled": true, "x": -568.0, "y": -156.6, "position": "middleRight"}
         }));
-        let profile = read_profile("1.8", false, true, &all);
+        let profile = read_profile("1.8", false, true, &all, None, 2);
 
         let fps = hud_of(&profile, "fps");
         assert!(fps.shown);
@@ -724,12 +859,200 @@ mod tests {
     }
 
     #[test]
+    fn lunar_units_become_gui_pixels_at_the_players_gui_scale() {
+        let all = mods(json!({
+            "SCOREBOARD": {"options": {"scale": 1.15}, "x": 1.05, "y": -7.5, "position": "middleRight"},
+            "POTION_EFFECTS": {"options": {"scale": 1.2}, "x": -0.88, "y": -18.0, "position": "middleLeft"},
+            "BOSSBAR": {"options": {"scale": 0.92}}
+        }));
+        let profile = read_profile("Main", false, true, &all, None, 3);
+        let board = hud_of(&profile, "scoreboard");
+        let size = board.fixed_scale.unwrap();
+        assert_eq!((size.scale, size.gui_scale), (1.15, 2.0));
+        assert!((size.factor - 2.0 / 3.0).abs() < 1e-9);
+        let potions = hud_of(&profile, "potions").placement.unwrap();
+        assert!((potions.y - -12.0).abs() < 1e-9);
+        // An unmoved boss bar still takes Lunar's size
+        let bar = hud_of(&profile, "bossbar");
+        assert!(bar.placement.is_none());
+        assert_eq!(bar.fixed_scale.unwrap().scale, 0.92);
+
+        // Auto on a 1440p window fits scale 6 and Lunar's unit doubles.
+        let auto =
+            super::super::effective_gui_scale("overrideWidth:2560\noverrideHeight:1440", false);
+        let profile = read_profile("Main", false, true, &all, None, auto);
+        let potions = hud_of(&profile, "potions");
+        let size = potions.fixed_scale.unwrap();
+        assert_eq!((size.gui_scale, size.factor), (4.0, 4.0 / 6.0));
+        assert_eq!(potions.placement.unwrap().y, -12.0);
+    }
+
+    #[test]
+    fn the_tab_list_never_slides_and_stays_shown_when_lunars_mod_is_off() {
+        let off = read_profile(
+            "Main",
+            false,
+            true,
+            &mods(json!({"TAB": {"enabled": false}})),
+            None,
+            3,
+        );
+        let tab = hud_of(&off, "tab");
+        assert!(tab.shown, "Lunar shows the game's own list");
+        assert!(tab.placement.is_none() && tab.fixed_scale.is_none());
+        let HudKind::TabList(look) = &tab.kind else {
+            panic!()
+        };
+        assert_eq!(
+            (look.number_ping, look.hat_layer, look.row_color),
+            (Some(false), Some(false), Some(0x20FF_FFFF))
+        );
+        assert_eq!(look.toggle, Some(false));
+        assert_eq!(tab.style.background_color, Some(0x8000_0000));
+        assert_eq!(tab.style.text_color, None, "no text styling for the list");
+
+        let on = mods(json!({"TAB": {"enabled": true, "options": {
+            "displayPingAsNumber": true, "disableHeader": true, "rowsColor": {"value": 1073741824},
+            "hidePingIfOver500": true
+        }}}));
+        let on = read_profile("Main", false, true, &on, None, 3);
+        let HudKind::TabList(look) = &hud_of(&on, "tab").kind else {
+            panic!()
+        };
+        assert_eq!(
+            (look.number_ping, look.header, look.row_color),
+            (Some(true), Some(false), Some(0x4000_0000))
+        );
+        assert_eq!(look.hide_false_ping, None);
+    }
+
+    #[test]
+    fn sprint_text_scoreboard_and_armour_take_lunars_look() {
+        let profile = read_profile("Default", true, true, &Map::new(), None, 3);
+        let sprint = &hud_of(&profile, "togglesprint").style;
+        assert_eq!(
+            (sprint.background, sprint.brackets),
+            (Some(false), Some(true))
+        );
+        let board = hud_of(&profile, "scoreboard");
+        assert_eq!(board.style.background_color, Some(0x5000_0000));
+        assert!(matches!(
+            board.kind,
+            HudKind::Scoreboard {
+                header_color: Some(0x5000_0000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            hud_of(&profile, "armor").kind,
+            HudKind::Armor {
+                spacing: Some(0.0),
+                offhand: Some(false),
+                ..
+            }
+        ));
+        assert_eq!(hud_of(&profile, "bossbar").style.background, Some(false));
+    }
+
+    /// The written files, not only the model: the tab list, the sprint line
+    /// and a scaled element as OneConfig reads them
+    #[test]
+    fn tab_sprint_and_scale_reach_the_hud_files() {
+        let all = mods(json!({
+            "TAB": {"enabled": false},
+            "POTION_EFFECTS": {"options": {"scale": 1.2}, "x": -0.88, "y": -18.0, "position": "middleLeft"}
+        }));
+        let files =
+            super::super::mods::render(&read_profile("Main", false, true, &all, None, 3), false);
+        let file = |name: &str| &files.huds.iter().find(|(n, _)| n == name).unwrap().1;
+
+        let tab = file("vanillahud-tab.json");
+        assert_eq!(
+            (&tab["hidden"], &tab["animation"]),
+            (&json!(false), &json!(false))
+        );
+
+        let sprint = file("togglesprint.json");
+        assert_eq!(
+            (&sprint["showBackground"], &sprint["brackets"]),
+            (&json!(false), &json!(true))
+        );
+        assert_eq!(sprint["padLeft"], json!(0.0));
+
+        // Lunar's scale at its own unit: 2 screen pixels whatever the GUI scale
+        let potions = file("potions.json");
+        assert_eq!(
+            (
+                &potions["useGuiScale"],
+                &potions["fixedGuiScale"],
+                &potions["customScale"]
+            ),
+            (&json!(false), &json!(2.0), &json!(1.2))
+        );
+        assert_eq!(potions["relativeY"], json!(-12.0));
+        assert!(
+            !potions.contains_key("brackets"),
+            "no brackets around icons"
+        );
+    }
+
+    #[test]
+    fn shields_fog_skins_and_particles_follow_the_profile() {
+        let all = mods(json!({
+            "SHIELDS": {"enabled": true, "options": {"animateColorTransition": true}},
+            "FOG": {"enabled": true, "options": {"waterFogDensity": 0.0, "atmosphericFogDensity": 0.0}},
+            "PARTICLE_CHANGER": {"enabled": true, "options": {"hideFirstPersonParticles": true}}
+        }));
+        let f = read_profile("Main", false, true, &all, None, 3).features;
+        assert_eq!(f.shield_color_fade, Some(true));
+        assert_eq!(f.terrain_fog, Some(false));
+        assert_eq!(
+            f.skin_layers_3d,
+            Some(false),
+            "Lunar starts without 3D skins"
+        );
+        assert_eq!(f.hide_own_particles, Some(true));
+
+        // Mods left off, or fog left alone, change nothing
+        let quiet = mods(json!({
+            "SHIELDS": {"options": {"animateColorTransition": true}},
+            "FOG": {"enabled": true, "options": {"waterFogDensity": 0.0}},
+            "3D_SKINS": {"enabled": true}
+        }));
+        let f = read_profile("Main", false, true, &quiet, None, 3).features;
+        assert_eq!((f.shield_color_fade, f.terrain_fog), (None, None));
+        assert_eq!(f.skin_layers_3d, Some(true));
+        assert_eq!(f.hide_own_particles, Some(false));
+    }
+
+    #[test]
+    fn general_and_chat_settings_come_over() {
+        let all = mods(json!({
+            "CHAT": {"options": {"smoothChat": true}},
+            "CUSTOM_SKIES": {"seen": true}
+        }));
+        let general = mods(json!({
+            "mainMenuStyle": "vanillaStyle", "showAuras": false, "renderClothCloaks": false
+        }));
+        let f = read_profile("Main", false, true, &all, Some(&general), 3).features;
+        assert_eq!(f.chat_animations, Some(true));
+        assert_eq!(f.custom_skies, Some(false));
+        assert_eq!(f.menu_animations, Some(false));
+        assert_eq!(
+            (f.vanilla_main_menu, f.auras, f.cloth_capes),
+            (Some(true), Some(false), Some(false))
+        );
+        let bare = read_profile("Main", false, true, &all, None, 3).features;
+        assert_eq!(bare.vanilla_main_menu, None);
+    }
+
+    #[test]
     fn text_elements_keep_lunars_look() {
         let all = mods(json!({
             "FPS": {"enabled": true, "options": {"background": false, "textColor": {"value": -65536}}},
             "CPS": {"enabled": true}
         }));
-        let profile = read_profile("Default", true, true, &all);
+        let profile = read_profile("Default", true, true, &all, None, 2);
         let fps = &hud_of(&profile, "fps").style;
         assert_eq!(fps.background, Some(false));
         assert_eq!(
@@ -761,7 +1084,7 @@ mod tests {
             "FREELOOK": {"enabled": false, "options": {"freelook": "KEY_NONE"}},
             "SNAPLOOK": {"enabled": true}
         }));
-        let p = read_profile("1.8", false, true, &all);
+        let p = read_profile("1.8", false, true, &all, None, 2);
         let f = &p.features;
         assert_eq!(f.zoom_key.as_deref(), Some("key.keyboard.v"));
         assert_eq!((f.zoom_smooth, f.zoom_scroll), (Some(false), Some(true)));
@@ -784,7 +1107,7 @@ mod tests {
             "options": {"crosshairScale": "small"},
             "customCrosshair": "LCCH-15-eNr7/x83YAQAsHsb5g==#"
         }}}));
-        let simple = read_profile("1.8", false, true, &simple)
+        let simple = read_profile("1.8", false, true, &simple, None, 2)
             .features
             .crosshair
             .unwrap();
@@ -858,7 +1181,7 @@ mod tests {
                 {"name":"Missing","displayName":"Gone","default":false,"active":false}]"#,
         )
         .unwrap();
-        let profiles = read_all(&dir);
+        let profiles = read_all(&dir, 2);
         let _ = std::fs::remove_dir_all(&dir);
         let names: Vec<(&str, bool, bool)> = profiles
             .iter()

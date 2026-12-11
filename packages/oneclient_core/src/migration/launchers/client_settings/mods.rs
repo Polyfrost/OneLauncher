@@ -13,7 +13,8 @@ use serde_json::{Map, Value, json};
 
 use super::crosshair::polycrosshair_image;
 use super::model::{
-    Anchor, Argb, Features, Hud, HudKind, KeyName, Placement, SettingsProfile, TextStyle,
+    Anchor, Argb, Features, FixedScale, Hud, HudKind, KeyName, Placement, PotionLook,
+    SettingsProfile, SprintTexts, TabListLook, TextStyle,
 };
 use super::oneconfig::{Global, ProfileFiles};
 
@@ -56,11 +57,27 @@ fn hud_class(kind: &HudKind) -> (String, Option<&'static str>) {
         HudKind::PotionEffects { .. } => evergreen("potion.PotionEffectsHud"),
         HudKind::Scoreboard { .. } => vanilla("ScoreboardHud", "vanillahud-scoreboard.json"),
         HudKind::BossBar => vanilla("BossBarHud", "vanillahud-bossbar.json"),
-        HudKind::TabList => vanilla("TabListHud", "vanillahud-tab.json"),
+        HudKind::TabList(_) => vanilla("TabListHud", "vanillahud-tab.json"),
         HudKind::ActionBar => vanilla("ActionBarHud", "vanillahud-actionbar.json"),
         HudKind::Title => vanilla("TitleHud", "vanillahud-title.json"),
-        HudKind::SprintStatus => (SPRINT_HUD.to_string(), None),
+        HudKind::SprintStatus(_) => (SPRINT_HUD.to_string(), None),
     }
+}
+
+/// Elements drawn as one line of text, the only ones brackets go around
+fn draws_text(kind: &HudKind) -> bool {
+    !matches!(
+        kind,
+        HudKind::Keystrokes { .. }
+            | HudKind::Armor { .. }
+            | HudKind::Direction
+            | HudKind::ItemCounter
+            | HudKind::ItemTracker
+            | HudKind::PotionEffects { .. }
+            | HudKind::Scoreboard { .. }
+            | HudKind::BossBar
+            | HudKind::TabList(_)
+    )
 }
 
 /// VanillaHUD's elements live under fixed names and are merged into rather
@@ -109,6 +126,8 @@ const MANAGED: &[HudKind] = &[
         percent: None,
         durability_left: None,
         durability: None,
+        spacing: None,
+        offhand: None,
     },
     HudKind::Coordinates {
         biome: None,
@@ -128,13 +147,19 @@ const MANAGED: &[HudKind] = &[
     HudKind::DayCounter,
     HudKind::ItemCounter,
     HudKind::ItemTracker,
-    HudKind::PotionEffects { names: None },
-    HudKind::Scoreboard { numbers: None },
+    HudKind::PotionEffects {
+        names: None,
+        look: PotionLook::UNSET,
+    },
+    HudKind::Scoreboard {
+        numbers: None,
+        header_color: None,
+    },
     HudKind::BossBar,
-    HudKind::TabList,
+    HudKind::TabList(TabListLook::UNSET),
     HudKind::ActionBar,
     HudKind::Title,
-    HudKind::SprintStatus,
+    HudKind::SprintStatus(SprintTexts::UNSET),
 ];
 
 /// OneConfig saves colours as signed 32-bit ARGB
@@ -222,6 +247,20 @@ pub(super) fn position(placement: &Placement) -> Map<String, Value> {
     out
 }
 
+/// OneConfig draws an element that stopped following the GUI scale at
+/// `customScale × fixedGuiScale / guiScale`, the way Lunar sizes its HUD
+pub(super) fn fixed_scale(size: &FixedScale) -> Map<String, Value> {
+    let round = |n: f64| (n * 100.0).round() / 100.0;
+    let mut out = Map::new();
+    out.insert(
+        "customScale".into(),
+        json!(round(size.scale.clamp(0.2, 5.0))),
+    );
+    out.insert("useGuiScale".into(), json!(false));
+    out.insert("fixedGuiScale".into(), json!(size.gui_scale));
+    out
+}
+
 /// Lunar and Dawn draw their boxes square and tight; OneClient's own style
 /// is rounded with more room
 fn style(style: &TextStyle, out: &mut Map<String, Value>) {
@@ -251,6 +290,13 @@ fn style(style: &TextStyle, out: &mut Map<String, Value>) {
     }
     if let Some(brackets) = style.brackets {
         out.insert("brackets".into(), json!(brackets));
+    }
+    if let Some((width, height)) = style.fixed_box {
+        out.insert("staticWidth".into(), json!(true));
+        out.insert("staticW".into(), json!(width.max(1.0)));
+        out.insert("staticH".into(), json!(height.max(1.0)));
+        // Centred in the box
+        out.insert("textAlign".into(), json!(1));
     }
 }
 
@@ -317,12 +363,20 @@ fn options(hud: &Hud, out: &mut Map<String, Value>) {
             percent,
             durability_left,
             durability,
+            spacing,
+            offhand,
         } => {
             // Lunar lists the pieces top to bottom with their durability
             put("direction", json!(1));
             put("style", json!(0));
             if let Some(held) = held_item {
                 put("showMainHand", json!(held));
+            }
+            if let Some(offhand) = offhand {
+                put("showOffhand", json!(offhand));
+            }
+            if let Some(spacing) = spacing {
+                put("padding", json!(spacing.clamp(0.0, 20.0)));
             }
             // 0 nothing, 1 points left, 2 percent
             let info = match (durability.unwrap_or(true), percent.unwrap_or(false)) {
@@ -349,8 +403,33 @@ fn options(hud: &Hud, out: &mut Map<String, Value>) {
                 put("trailingZeros", json!(*decimals > 0));
             }
         }
-        HudKind::PotionEffects { names: Some(names) } => {
-            put("global", json!({ "nameEnabled": names }));
+        HudKind::PotionEffects { names, look } => {
+            // Settings shared by every effect live under `global`
+            let mut global = Map::new();
+            let shared = [
+                ("nameEnabled", names.map(Value::from)),
+                ("iconBlink", look.icon_blink.map(Value::from)),
+                ("nameBlink", look.name_blink.map(Value::from)),
+                (
+                    "blinkThreshold",
+                    look.blink_seconds.map(|s| json!(s.clamp(0.0, 60.0))),
+                ),
+            ];
+            for (key, value) in shared {
+                if let Some(value) = value {
+                    global.insert(key.into(), value);
+                }
+            }
+            if !global.is_empty() {
+                put("global", Value::Object(global));
+            }
+            if let Some(hide) = look.hide_vanilla {
+                put("hideVanillaEffects", json!(hide));
+            }
+            if let Some(align) = look.text_align {
+                // 0 follows the side, 1 left, 2 centre, 3 right
+                put("textAlignment", json!(align.min(3)));
+            }
         }
         HudKind::Clock { twenty_four } => {
             label_after(&mut put, "");
@@ -366,14 +445,66 @@ fn options(hud: &Hud, out: &mut Map<String, Value>) {
             }
         }
         HudKind::Scoreboard {
-            numbers: Some(numbers),
+            numbers,
+            header_color,
         } => {
-            // 0 hide, 2 always show
-            put("scoreboardPoints", json!(if *numbers { 2 } else { 0 }));
+            if let Some(numbers) = numbers {
+                // 0 hide, 2 always show
+                put("scoreboardPoints", json!(if *numbers { 2 } else { 0 }));
+            }
+            if let Some(color) = header_color {
+                put("titleColor", poly_color(*color));
+            }
         }
-        HudKind::SprintStatus => {
+        HudKind::TabList(look) => {
+            // Neither Lunar's nor Dawn's player list slides open
+            put("animation", json!(false));
+            let colors = [
+                ("headerBgColor", look.header_color),
+                ("footerBgColor", look.footer_color),
+                ("tabWidgetColor", look.row_color),
+            ];
+            for (key, color) in colors {
+                if let Some(color) = color {
+                    put(key, poly_color(color));
+                }
+            }
+            let flags = [
+                ("showHeader", look.header),
+                ("showFooter", look.footer),
+                ("showHead", look.heads),
+                ("betterHatLayer", look.hat_layer),
+                ("showPing", look.ping),
+                ("numberPing", look.number_ping),
+                ("hideFalsePing", look.hide_false_ping),
+                ("selfAtTop", look.self_at_top),
+            ];
+            for (key, flag) in flags {
+                if let Some(flag) = flag {
+                    put(key, json!(flag));
+                }
+            }
+            if let Some(toggle) = look.toggle {
+                // 0 while the key is held, 1 toggled by it
+                put("displayMode", json!(if toggle { 1 } else { 0 }));
+            }
+        }
+        HudKind::SprintStatus(texts) => {
             // PolySprint shows the element unless this says it was set up
             put("hiddenMigrated", json!(true));
+            let texts = [
+                ("sprintToggle", &texts.sprint_toggled),
+                ("sprintHeld", &texts.sprint_held),
+                ("sprint", &texts.sprint),
+                ("sneakToggle", &texts.sneak_toggled),
+                ("sneakHeld", &texts.sneak_held),
+                ("flying", &texts.flying),
+            ];
+            for (key, text) in texts {
+                if let Some(text) = text {
+                    put(key, json!(text));
+                }
+            }
         }
         _ => {}
     }
@@ -389,8 +520,20 @@ fn hud_file(hud: &Hud) -> Option<(String, Map<String, Value>)> {
         // A new element with no spot of its own would land in the corner
         return None;
     }
+    if let Some(size) = &hud.fixed_scale {
+        out.extend(fixed_scale(size));
+    }
     out.insert("hidden".into(), json!(!hud.shown));
     style(&hud.style, &mut out);
+    if !draws_text(&hud.kind) {
+        out.remove("brackets");
+    }
+    // Without a box the content sits right at its spot, as in Lunar and Dawn
+    if hud.style.background == Some(false) {
+        for pad in ["padTop", "padBottom", "padLeft", "padRight"] {
+            out.insert(pad.into(), json!(0.0));
+        }
+    }
     // Lunar and Dawn draw square boxes
     out.insert("bgRadius".into(), json!(0.0));
     options(hud, &mut out);
@@ -402,7 +545,7 @@ fn hud_file(hud: &Hud) -> Option<(String, Map<String, Value>)> {
 }
 
 /// Every file `profile` needs, relative to its OneConfig profile folder
-pub(super) fn render(profile: &SettingsProfile) -> ProfileFiles {
+pub(super) fn render(profile: &SettingsProfile, legacy: bool) -> ProfileFiles {
     let mut files = ProfileFiles::default();
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
     for hud in &profile.huds {
@@ -419,7 +562,7 @@ pub(super) fn render(profile: &SettingsProfile) -> ProfileFiles {
         }
         if let Some(file) = hud_file(hud) {
             if fixed.is_some() && hud.placement.is_some() {
-                files.global.vanilla_moved.push(file.0.clone());
+                files.vanilla_moved.push(file.0.clone());
             }
             files.huds.push(file);
         }
@@ -430,7 +573,7 @@ pub(super) fn render(profile: &SettingsProfile) -> ProfileFiles {
     files
         .known_huds
         .extend(UNASKED_DEFAULTS.iter().map(|class| (*class).to_string()));
-    features(&profile.features, &mut files);
+    features(&profile.features, &mut files, legacy);
     files
 }
 
@@ -468,7 +611,7 @@ pub(super) fn ticks_to_hours(ticks: i64) -> f64 {
 
 /// Each feature writes every key it manages, OneClient's default where the
 /// other client said nothing, so all profiles hold the same keys
-fn features(f: &Features, files: &mut ProfileFiles) {
+fn features(f: &Features, files: &mut ProfileFiles, legacy: bool) {
     if let Some(macros) = &f.auto_text {
         files.auto_text = macros.clone();
     }
@@ -521,7 +664,9 @@ fn features(f: &Features, files: &mut ProfileFiles) {
         ("cinematicCamera", json!(cinematic)),
     ] {
         set(files, "zoomify.json", key, value.clone());
-        set_global(&mut files.global, "zoomify.json", key, value);
+        if !legacy {
+            set_global(&mut files.global, "zoomify.json", key, value);
+        }
     }
     let zoom_key = f
         .zoom_key
@@ -661,7 +806,7 @@ fn features(f: &Features, files: &mut ProfileFiles) {
     );
 
     // Mods that only need switching on or off: (file, key, value, default)
-    let toggles: [(&str, &str, Option<bool>, bool); 9] = [
+    let toggles = [
         ("damagetint.json", "enabled", f.hit_color, false),
         ("glintcolorizer.json", "enabled", f.glint_colorizer, false),
         (
@@ -680,6 +825,29 @@ fn features(f: &Features, files: &mut ProfileFiles) {
     for (file, key, value, default) in toggles {
         set(files, file, key, json!(value.unwrap_or(default)));
     }
+    let item_physics = f.item_physics.unwrap_or(false);
+    if legacy {
+        // O-ItemPhysicLite uses the OSL JSON serializer and a global config.
+        files.global.json.insert(
+            "oitemphysic.json".into(),
+            Map::from_iter([
+                ("config".into(), json!("ItemPhysicLite")),
+                ("version".into(), json!(0)),
+                (
+                    "options".into(),
+                    json!({"ItemPhysicConfig": {"Toggle mod": item_physics}}),
+                ),
+            ]),
+        );
+    } else {
+        // ItemPhysicLiteConfig is a OneConfig mod on modern versions.
+        set(
+            files,
+            "itemphysicliteconfig.mixins.json",
+            "enabled",
+            json!(item_physics),
+        );
+    }
 
     // Old animations: OverflowAnimations as a whole; off, items and the
     // tab list move the way the game's own do
@@ -694,7 +862,12 @@ fn features(f: &Features, files: &mut ProfileFiles) {
     set(files, "chatting.json", "smoothChat", json!(chat_moves));
     set(files, "chatting.json", "smoothScrolling", json!(chat_moves));
     if let Some(ms) = f.chat_animation_ms.filter(|_| chat_moves) {
-        set(files, "chatting.json", "smoothChatMs", json!(ms.clamp(50.0, 1000.0)));
+        set(
+            files,
+            "chatting.json",
+            "smoothChatMs",
+            json!(ms.clamp(50.0, 1000.0)),
+        );
     }
     set(
         files,
@@ -711,14 +884,136 @@ fn features(f: &Features, files: &mut ProfileFiles) {
             .push(("textBackgroundOpacity".into(), format!("{opacity:?}")));
     }
     // Menu blur: Blur+ behind inventories, the game's own behind menus
+    // (`menuBackgroundBlurriness`, which Blur+ also reads for its strength)
     if f.menu_blur == Some(false) {
-        set_global(&mut files.global, "blur.json", "blurContainers", json!(false));
-        // Blur+ keeps the game's menu blur too, and puts its own back over options.txt
-        set_global(&mut files.global, "blur.json", "radius", json!(0));
+        let blur = &mut files.global;
+        for key in [
+            "blurContainers",
+            "blurBooks",
+            "blurSigns",
+            "blurCommandBlocks",
+        ] {
+            set_global(blur, "blur.json", key, json!(false));
+        }
+        // No darkening fading in behind screens either; 1 ms is Blur+'s least
+        set_global(blur, "blur.json", "useGradient", json!(false));
+        set_global(blur, "blur.json", "fadeTimeMillis", json!(1));
+        set_global(blur, "blur.json", "fadeOutTimeMillis", json!(1));
         files
             .global
             .options
             .push(("menuBackgroundBlurriness".into(), "0".into()));
+    }
+    if let Some(animate) = f.menu_animations {
+        set(
+            files,
+            "polyplus-pause.json",
+            "classicOpenAnimation",
+            json!(animate),
+        );
+    }
+    if let Some(skies) = f.custom_skies {
+        set_global(&mut files.global, "skyboxify.json", "enabled", json!(skies));
+    }
+    if let Some(vanilla) = f.vanilla_main_menu {
+        set(
+            files,
+            "polyplus-mainmenu.json",
+            "mainMenu",
+            json!({
+                "class": "org.polyfrost.polyplus.client.MainMenuChoice",
+                "value": if vanilla { "VANILLA" } else { "LOBBY" },
+            }),
+        );
+        if vanilla {
+            // The Screens card substitutes Lobby for an unconfirmed Vanilla choice.
+            set(
+                files,
+                "polyplus-screens.json",
+                "onboardingAsked",
+                json!(true),
+            );
+        }
+    }
+    if let Some(auras) = f.auras {
+        set(
+            files,
+            "polyplus-cosmetics.json",
+            "aurasVisibility",
+            json!({
+                "class": "org.polyfrost.polyplus.client.CosmeticVisibility",
+                "value": if auras { "EVERYONE" } else { "NOBODY" },
+            }),
+        );
+    }
+    if let Some(cloth) = f.cloth_capes {
+        // PolyPlus also keeps a per-profile mod toggle for WaveyCapes.
+        let id = if legacy {
+            "legacy-waveycapes"
+        } else {
+            "waveycapes"
+        };
+        files.disabled_mods.insert(id.into(), !cloth);
+        files
+            .global
+            .polyplus
+            .insert("onboardingWaveyCapes".into(), json!(cloth));
+        let capes = &mut files.global;
+        let movement = if cloth {
+            "BASIC_SIMULATION_3D"
+        } else {
+            "VANILLA"
+        };
+        let style = if cloth { "SMOOTH" } else { "BLOCKY" };
+        set_global(capes, "waveycapes.json", "capeMovement", json!(movement));
+        set_global(capes, "waveycapes.json", "capeStyle", json!(style));
+    }
+    // Shield colours: ShieldStatus keeps its options under the menu's
+    // category, group and option titles
+    if let Some(fade) = f.shield_color_fade {
+        set_global(
+            &mut files.global,
+            "shieldstatus.json",
+            "categories",
+            json!({"General": {"groups": {"Appearance": {"options": {
+                "Interpolate Shield Color": fade
+            }}}}}),
+        );
+    }
+    // Terrain fog: Sodium Extra's distance, -1 turning it off (0 is the
+    // game's own)
+    if f.terrain_fog == Some(false) {
+        set_global(
+            &mut files.global,
+            "sodium-extra-options.json",
+            "render_settings",
+            json!({"fog_settings": {"atmospheric": {"distance_chunks": -1}}}),
+        );
+    }
+    if let Some(layers) = f.skin_layers_3d {
+        let id = if legacy {
+            "legacy-skin-layers"
+        } else {
+            "skinlayers3d"
+        };
+        files.disabled_mods.insert(id.into(), !layers);
+        files
+            .global
+            .polyplus
+            .insert("onboardingSkinLayers".into(), json!(layers));
+        for key in [
+            "enableHat",
+            "enableJacket",
+            "enableLeftSleeve",
+            "enableRightSleeve",
+            "enableLeftPants",
+            "enableRightPants",
+        ] {
+            set_global(&mut files.global, "skinlayers.json", key, json!(layers));
+        }
+    }
+    if let Some(hide) = f.hide_own_particles {
+        set(files, "overflowparticles.json", "isCleanView", json!(hide));
     }
     // Food values: AppleSkin's tooltips and hunger bar preview
     let food = [
@@ -736,6 +1031,10 @@ fn features(f: &Features, files: &mut ProfileFiles) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render(profile: &SettingsProfile) -> ProfileFiles {
+        super::render(profile, false)
+    }
 
     #[test]
     fn positions_measure_inward_from_the_section_edge() {
@@ -767,6 +1066,7 @@ mod tests {
                 background_color: Some(0x6F00_0000),
                 ..TextStyle::default()
             },
+            fixed_scale: None,
         };
         let (name, keys) = hud_file(&hud(
             HudKind::Keystrokes {
@@ -790,6 +1090,8 @@ mod tests {
                 percent: None,
                 durability_left: None,
                 durability: None,
+                spacing: Some(0.0),
+                offhand: Some(false),
             },
             Anchor::BottomRight,
         ))
@@ -812,6 +1114,243 @@ mod tests {
             fps["hudClass"],
             json!("org.polyfrost.evergreenhud.client.hud.FpsHud")
         );
+    }
+
+    #[test]
+    fn lunar_sizes_unboxed_text_and_the_tab_list_land_as_oneconfig_keys() {
+        let mut sprint = Hud {
+            kind: HudKind::SprintStatus(SprintTexts::default()),
+            shown: true,
+            placement: Some(Placement::at(Anchor::BottomLeft, 1.33, -1.33)),
+            style: TextStyle {
+                background: Some(false),
+                brackets: Some(true),
+                ..TextStyle::default()
+            },
+            fixed_scale: Some(FixedScale {
+                scale: 1.0,
+                gui_scale: 2.0,
+                factor: 2.0 / 3.0,
+            }),
+        };
+        let (_, keys) = hud_file(&sprint).unwrap();
+        assert_eq!(
+            (
+                &keys["customScale"],
+                &keys["useGuiScale"],
+                &keys["fixedGuiScale"]
+            ),
+            (&json!(1.0), &json!(false), &json!(2.0))
+        );
+        assert_eq!(
+            (&keys["padLeft"], &keys["brackets"]),
+            (&json!(0.0), &json!(true))
+        );
+
+        // Brackets only go around text
+        sprint.kind = HudKind::PotionEffects {
+            names: Some(false),
+            look: PotionLook::default(),
+        };
+        assert!(!hud_file(&sprint).unwrap().1.contains_key("brackets"));
+
+        let (name, tab) = hud_file(&Hud::vanilla_tab_list()).unwrap();
+        assert_eq!(name, "vanillahud-tab.json");
+        assert_eq!(tab["animation"], json!(false));
+        assert_eq!(tab["numberPing"], json!(false));
+        assert_eq!(tab["betterHatLayer"], json!(false));
+        assert_eq!(tab["tabWidgetColor"]["value"], json!([255, 255, 255, 32]));
+        assert_eq!(tab["bgColor"], json!(-2_147_483_648_i64));
+        assert!(!tab.contains_key("textColor") && !tab.contains_key("customScale"));
+
+        let board = Hud {
+            kind: HudKind::Scoreboard {
+                numbers: None,
+                header_color: Some(0x5000_0000),
+            },
+            shown: true,
+            placement: None,
+            style: TextStyle::default(),
+            fixed_scale: None,
+        };
+        let (_, board) = hud_file(&board).unwrap();
+        assert_eq!(board["titleColor"]["value"], json!([0, 0, 0, 80]));
+    }
+
+    #[test]
+    fn lunar_menus_and_extras_switch_off() {
+        let files = render(&profile(Features {
+            menu_blur: Some(false),
+            menu_animations: Some(false),
+            item_physics: Some(false),
+            custom_skies: Some(false),
+            vanilla_main_menu: Some(true),
+            auras: Some(false),
+            cloth_capes: Some(false),
+            ..Features::default()
+        }));
+        let blur = &files.global.json["blur.json"];
+        assert_eq!(blur["fadeTimeMillis"], json!(1));
+        assert_eq!(blur["fadeOutTimeMillis"], json!(1));
+        assert_eq!(blur["useGradient"], json!(false));
+        assert_eq!(blur["blurSigns"], json!(false));
+        assert!(!blur.contains_key("radius"));
+        assert_eq!(
+            files.configs["polyplus-pause.json"]["classicOpenAnimation"],
+            json!(false)
+        );
+        assert_eq!(
+            files.configs["itemphysicliteconfig.mixins.json"]["enabled"],
+            json!(false)
+        );
+        assert_eq!(files.global.json["skyboxify.json"]["enabled"], json!(false));
+        assert_eq!(
+            files.configs["polyplus-mainmenu.json"]["mainMenu"]["value"],
+            json!("VANILLA")
+        );
+        assert_eq!(
+            files.configs["polyplus-screens.json"]["onboardingAsked"],
+            json!(true)
+        );
+        assert_eq!(
+            files.configs["polyplus-cosmetics.json"]["aurasVisibility"]["value"],
+            json!("NOBODY")
+        );
+        assert_eq!(
+            files.global.json["waveycapes.json"]["capeMovement"],
+            json!("VANILLA")
+        );
+        assert_eq!(files.global.polyplus["onboardingWaveyCapes"], json!(false));
+    }
+
+    #[test]
+    fn cosmetic_preferences_write_both_mod_configs() {
+        for enabled in [false, true] {
+            let profile = profile(Features {
+                cloth_capes: Some(enabled),
+                skin_layers_3d: Some(enabled),
+                ..Features::default()
+            });
+            let files = render(&profile);
+            let capes = &files.global.json["waveycapes.json"];
+            assert_eq!(
+                capes["capeMovement"],
+                if enabled {
+                    "BASIC_SIMULATION_3D"
+                } else {
+                    "VANILLA"
+                }
+            );
+            let layers = &files.global.json["skinlayers.json"];
+            assert_eq!(
+                layers,
+                json!({
+                    "enableHat": enabled,
+                    "enableJacket": enabled,
+                    "enableLeftSleeve": enabled,
+                    "enableRightSleeve": enabled,
+                    "enableLeftPants": enabled,
+                    "enableRightPants": enabled,
+                })
+                .as_object()
+                .unwrap()
+            );
+            assert_eq!(files.global.polyplus["onboardingSkinLayers"], enabled);
+            assert_eq!(files.disabled_mods["waveycapes"], !enabled);
+            assert_eq!(files.disabled_mods["skinlayers3d"], !enabled);
+            let legacy = super::render(&profile, true);
+            assert_eq!(legacy.disabled_mods["legacy-waveycapes"], !enabled);
+            assert_eq!(legacy.disabled_mods["legacy-skin-layers"], !enabled);
+        }
+    }
+
+    #[test]
+    fn shields_fog_skins_and_particles_land_in_their_mods() {
+        let files = render(&profile(Features {
+            shield_color_fade: Some(true),
+            terrain_fog: Some(false),
+            skin_layers_3d: Some(false),
+            hide_own_particles: Some(false),
+            ..Features::default()
+        }));
+        let shield = &files.global.json["shieldstatus.json"];
+        assert_eq!(
+            shield["categories"]["General"]["groups"]["Appearance"]["options"]["Interpolate Shield Color"],
+            json!(true)
+        );
+        let sodium = &files.global.json["sodium-extra-options.json"];
+        assert_eq!(
+            sodium["render_settings"]["fog_settings"]["atmospheric"]["distance_chunks"],
+            json!(-1)
+        );
+        assert_eq!(files.global.polyplus["onboardingSkinLayers"], json!(false));
+        assert_eq!(
+            files.configs["overflowparticles.json"]["isCleanView"],
+            json!(false)
+        );
+
+        // Fog left on keeps whatever Sodium Extra has
+        let foggy = render(&profile(Features {
+            terrain_fog: Some(true),
+            ..Features::default()
+        }));
+        assert!(!foggy.global.json.contains_key("sodium-extra-options.json"));
+        assert!(!foggy.global.json.contains_key("shieldstatus.json"));
+    }
+
+    #[test]
+    fn potion_look_and_fixed_boxes_become_oneconfig_keys() {
+        let potions = Hud {
+            kind: HudKind::PotionEffects {
+                names: Some(true),
+                look: PotionLook {
+                    hide_vanilla: Some(true),
+                    text_align: Some(3),
+                    icon_blink: Some(true),
+                    name_blink: Some(false),
+                    blink_seconds: Some(10.0),
+                },
+            },
+            shown: true,
+            placement: Some(Placement::at(Anchor::CenterLeft, 0.0, -1.0)),
+            style: TextStyle::default(),
+            fixed_scale: None,
+        };
+        let (_, keys) = hud_file(&potions).unwrap();
+        assert_eq!(keys["hideVanillaEffects"], json!(true));
+        assert_eq!(keys["textAlignment"], json!(3));
+        assert_eq!(
+            keys["global"],
+            json!({"nameEnabled": true, "iconBlink": true, "nameBlink": false, "blinkThreshold": 10.0})
+        );
+
+        let fps = Hud {
+            kind: HudKind::Fps,
+            shown: true,
+            placement: Some(Placement::at(Anchor::TopLeft, 0.0, 0.0)),
+            style: TextStyle {
+                background: Some(true),
+                fixed_box: Some((60.0, 20.0)),
+                ..TextStyle::default()
+            },
+            fixed_scale: None,
+        };
+        let (_, keys) = hud_file(&fps).unwrap();
+        assert_eq!(
+            (
+                &keys["staticWidth"],
+                &keys["staticW"],
+                &keys["staticH"],
+                &keys["textAlign"]
+            ),
+            (&json!(true), &json!(60.0), &json!(20.0), &json!(1))
+        );
+        let (_, plain) = hud_file(&Hud {
+            style: TextStyle::default(),
+            ..fps
+        })
+        .unwrap();
+        assert!(!plain.contains_key("staticWidth"));
     }
 
     #[test]

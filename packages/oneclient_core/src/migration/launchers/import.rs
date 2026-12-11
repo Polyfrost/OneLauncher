@@ -1526,20 +1526,29 @@ async fn merge_into(
     {
         status.stage("Getting the HUD and mod settings ready for the game");
         let launcher = instance.launcher;
-        let mut profiles =
-            tokio::task::spawn_blocking(move || super::client_settings::read(launcher, &dir))
-                .await
-                .unwrap_or_default();
+        // Read after options.txt is copied: Lunar's HUD is sized against
+        // the GUI scale there
+        let target = game_dir.clone();
+        let version = cluster.mc_version.clone();
+        let mut profiles = tokio::task::spawn_blocking(move || {
+            super::client_settings::read_for_game(launcher, &dir, &target, &version)
+        })
+        .await
+        .unwrap_or_default();
         if let Some(wanted) = &choices.settings_profiles {
             super::client_settings::keep_profiles(&mut profiles, wanted);
         }
         // The game's setup brings them in, where the player sees their HUD
         // arrive and can say no
-        match super::client_settings::hand_over(launcher, &profiles, &game_dir).await {
+        match super::client_settings::hand_over(launcher, &profiles, &game_dir, &cluster.mc_version)
+            .await
+        {
             Ok(handed) => report.settings = Some(handed),
             // The worlds and options are in; a handoff that could not be
             // written only means the in-game setup starts from defaults
-            Err(err) => tracing::warn!(error = %err, "could not hand the client's settings to the game"),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not hand the client's settings to the game")
+            }
         }
     }
     for (source, relative) in &scanned.loose {

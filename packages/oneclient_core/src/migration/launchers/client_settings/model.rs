@@ -77,6 +77,10 @@ pub struct TextStyle {
     pub border_color: Option<Argb>,
     pub border_size: Option<f64>,
     pub brackets: Option<bool>,
+    /// A box of this size (width, height, in unscaled GUI pixels) with the
+    /// text centred in it, instead of one sized to the text
+    #[serde(default)]
+    pub fixed_box: Option<(f64, f64)>,
 }
 
 /// The HUD elements that have a OneClient counterpart
@@ -100,6 +104,9 @@ pub enum HudKind {
         durability_left: Option<bool>,
         /// Durability written next to the pieces at all
         durability: Option<bool>,
+        /// The gap between pieces, in GUI pixels
+        spacing: Option<f64>,
+        offhand: Option<bool>,
     },
     Coordinates {
         biome: Option<bool>,
@@ -125,16 +132,102 @@ pub enum HudKind {
     ItemTracker,
     PotionEffects {
         names: Option<bool>,
+        #[serde(default)]
+        look: PotionLook,
     },
     Scoreboard {
         numbers: Option<bool>,
+        /// The title row's background
+        header_color: Option<Argb>,
     },
     BossBar,
-    TabList,
+    TabList(TabListLook),
     ActionBar,
     Title,
     /// The toggle sprint/sneak status line
-    SprintStatus,
+    SprintStatus(SprintTexts),
+}
+
+/// How the player list looks. `None` keeps OneClient's own default
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TabListLook {
+    pub header_color: Option<Argb>,
+    pub footer_color: Option<Argb>,
+    /// Drawn behind each player's row
+    pub row_color: Option<Argb>,
+    pub header: Option<bool>,
+    pub footer: Option<bool>,
+    pub heads: Option<bool>,
+    /// Heads with their hat layer raised off the face
+    pub hat_layer: Option<bool>,
+    pub ping: Option<bool>,
+    pub number_ping: Option<bool>,
+    pub hide_false_ping: Option<bool>,
+    pub self_at_top: Option<bool>,
+    /// Opened and closed by its key rather than shown while held
+    pub toggle: Option<bool>,
+}
+
+impl TabListLook {
+    pub const UNSET: Self = Self {
+        header_color: None,
+        footer_color: None,
+        row_color: None,
+        header: None,
+        footer: None,
+        heads: None,
+        hat_layer: None,
+        ping: None,
+        number_ping: None,
+        hide_false_ping: None,
+        self_at_top: None,
+        toggle: None,
+    };
+}
+
+/// How the potion effect list looks. `None` keeps OneClient's own default
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PotionLook {
+    /// The game's own effect icons in the top right hidden
+    pub hide_vanilla: Option<bool>,
+    /// 1 left, 2 centred, 3 right; `None` follows the element's side
+    pub text_align: Option<u8>,
+    pub icon_blink: Option<bool>,
+    pub name_blink: Option<bool>,
+    /// Seconds left when an effect starts blinking
+    pub blink_seconds: Option<f64>,
+}
+
+impl PotionLook {
+    pub const UNSET: Self = Self {
+        hide_vanilla: None,
+        text_align: None,
+        icon_blink: None,
+        name_blink: None,
+        blink_seconds: None,
+    };
+}
+
+/// What the sprint status line says in each state. `None` keeps OneClient's
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SprintTexts {
+    pub sprint_toggled: Option<String>,
+    pub sprint_held: Option<String>,
+    pub sprint: Option<String>,
+    pub sneak_toggled: Option<String>,
+    pub sneak_held: Option<String>,
+    pub flying: Option<String>,
+}
+
+impl SprintTexts {
+    pub const UNSET: Self = Self {
+        sprint_toggled: None,
+        sprint_held: None,
+        sprint: None,
+        sneak_toggled: None,
+        sneak_held: None,
+        flying: None,
+    };
 }
 
 impl HudKind {
@@ -162,10 +255,10 @@ impl HudKind {
             Self::PotionEffects { .. } => "potions",
             Self::Scoreboard { .. } => "scoreboard",
             Self::BossBar => "bossbar",
-            Self::TabList => "tab",
+            Self::TabList(_) => "tab",
             Self::ActionBar => "actionbar",
             Self::Title => "title",
-            Self::SprintStatus => "togglesprint",
+            Self::SprintStatus(_) => "togglesprint",
         }
     }
 }
@@ -178,6 +271,52 @@ pub struct Hud {
     /// restyled)
     pub placement: Option<Placement>,
     pub style: TextStyle,
+    /// Sized against a set GUI scale instead of following the game's; `None`
+    /// takes the placement's scale at the game's GUI scale
+    #[serde(default)]
+    pub fixed_scale: Option<FixedScale>,
+}
+
+impl Hud {
+    /// The game's own player list, which VanillaHUD draws the same way once
+    /// told to: no slide, flat heads, ping as bars
+    pub fn vanilla_tab_list() -> Self {
+        Self {
+            kind: HudKind::TabList(TabListLook {
+                header_color: Some(0x8000_0000),
+                footer_color: Some(0x8000_0000),
+                row_color: Some(0x20FF_FFFF),
+                header: Some(true),
+                footer: Some(true),
+                heads: Some(true),
+                hat_layer: Some(false),
+                ping: Some(true),
+                number_ping: Some(false),
+                self_at_top: Some(false),
+                toggle: Some(false),
+                ..TabListLook::default()
+            }),
+            shown: true,
+            placement: None,
+            style: TextStyle {
+                shadow: Some(true),
+                background: Some(true),
+                background_color: Some(0x8000_0000),
+                ..TextStyle::default()
+            },
+            fixed_scale: None,
+        }
+    }
+}
+
+/// An element drawn at `scale` times `gui_scale` screen pixels per unit,
+/// whatever the game's GUI scale (Lunar draws its HUD this way)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FixedScale {
+    pub scale: f64,
+    pub gui_scale: f64,
+    /// `gui_scale` divided by Minecraft's effective GUI scale
+    pub factor: f64,
 }
 
 /// A key as `key.keyboard.<name>` / `key.mouse.<n>`, the way OneConfig
@@ -217,6 +356,16 @@ pub struct Features {
     pub item_physics: Option<bool>,
     pub chat_stacking: Option<bool>,
     pub fov_changer: Option<bool>,
+    /// Resource-pack skies
+    pub custom_skies: Option<bool>,
+    /// The pause menu fading and rising in as it opens
+    pub menu_animations: Option<bool>,
+    /// The game's own title screen rather than OneClient's
+    pub vanilla_main_menu: Option<bool>,
+    /// Other players' aura cosmetics
+    pub auras: Option<bool>,
+    /// Capes that move like cloth
+    pub cloth_capes: Option<bool>,
     /// Old (1.7-style) animations; `false` keeps the game's own
     pub old_animations: Option<bool>,
     /// Blur behind menus and inventories
@@ -235,6 +384,14 @@ pub struct Features {
     pub food_overlay: Option<bool>,
     /// Chat messages sent with a key, in the order the other client lists them
     pub auto_text: Option<Vec<AutoTextMacro>>,
+    /// A shield's colour fading between its states rather than switching
+    pub shield_color_fade: Option<bool>,
+    /// Fog over distant terrain; `false` clears it
+    pub terrain_fog: Option<bool>,
+    /// Skin layers drawn in 3D
+    pub skin_layers_3d: Option<bool>,
+    /// Your own potion particles hidden in first person
+    pub hide_own_particles: Option<bool>,
 }
 
 /// One message the other client sends when a key is pressed

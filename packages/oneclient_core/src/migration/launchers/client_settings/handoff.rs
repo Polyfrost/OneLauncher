@@ -6,9 +6,9 @@
 //! holds every change as a [`FileOp`], one entry per settings profile, and
 //! a picture of each profile's HUD. OneClient's in-game setup (PolyPlus)
 //! finds the file, shows the HUD coming in, carries the changes out, turns
-//! each profile into a OneConfig profile of the same name and opens the one
-//! that was active. It then renames the file to `<source>.applied.json`, or
-//! `<source>.skipped.json` when the player says no, so it is asked once
+//! each selected profile into a OneConfig profile of the same name and uses
+//! the opening profile's game-wide settings. It then renames the file to
+//! `<source>.applied.json`, or `<source>.skipped.json` when the player says no
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ use crate::LauncherResult;
 use crate::migration::launchers::ExternalLauncher;
 
 /// The handoff's layout; the game ignores a file of a newer one
-pub const HANDOFF_FORMAT: u32 = 1;
+pub const HANDOFF_FORMAT: u32 = 2;
 
 /// Where handoffs wait, relative to the game folder
 pub const HANDOFF_DIR: &str = "oneclient/client-import";
@@ -80,7 +80,7 @@ pub struct Handoff {
     /// The OneConfig profile that opens first
     pub active: String,
     pub profiles: Vec<HandoffProfile>,
-    /// Changes made once, with the active profile
+    /// Game options shared by all the profiles
     pub global: Vec<FileOp>,
     /// Mods turned on in the client that OneClient has nothing for
     pub unmatched: Vec<String>,
@@ -115,10 +115,10 @@ fn element(kind: &HudKind) -> (f64, f64, &'static str) {
         HudKind::PotionEffects { .. } => (90., 48., "Potions"),
         HudKind::Scoreboard { .. } => (92., 110., "Scoreboard"),
         HudKind::BossBar => (182., 16., "Boss bar"),
-        HudKind::TabList => (200., 80., "Tab list"),
+        HudKind::TabList(_) => (200., 80., "Tab list"),
         HudKind::ActionBar => (120., 11., "Action bar"),
         HudKind::Title => (200., 40., "Title"),
-        HudKind::SprintStatus => (110., 11., "Sprint"),
+        HudKind::SprintStatus(_) => (110., 11., "Sprint"),
     }
 }
 
@@ -132,6 +132,8 @@ pub fn hud_box(hud: &Hud) -> Option<HudBox> {
     } else {
         1.
     };
+    // In GUI pixels at the player's GUI scale, like its position
+    let scale = scale * hud.fixed_scale.map_or(1., |fixed| fixed.factor);
     let (w, h) = (w * scale, h * scale);
     let left = placement.anchor.fx() * SCREEN_W + placement.x - placement.align.fx() * w;
     let top = placement.anchor.fy() * SCREEN_H + placement.y - placement.align.fy() * h;
@@ -153,8 +155,12 @@ pub fn hud_box(hud: &Hud) -> Option<HudBox> {
 }
 
 /// The handoff bringing `profiles` from `launcher` over would leave
-pub fn handoff(launcher: ExternalLauncher, profiles: &[SettingsProfile]) -> Handoff {
-    let plan = oneconfig::plan(profiles);
+pub fn handoff(
+    launcher: ExternalLauncher,
+    profiles: &[SettingsProfile],
+    mc_version: &str,
+) -> Handoff {
+    let plan = oneconfig::plan(profiles, mc_version);
     let profiles = plan
         .profiles
         .iter()
@@ -196,20 +202,10 @@ const KEPT_OPTIONS: &[&str] = &[
 /// values for [`KEPT_OPTIONS`] are named in the handoff so the game keeps
 /// them rather than putting its own first-start defaults on
 fn keep_copied_options(handoff: &mut Handoff, options: &str) {
-    let already: Vec<&str> = handoff
-        .global
-        .iter()
-        .filter_map(|op| match op {
-            FileOp::SetLines { path, pairs, .. } if path == "options.txt" => Some(pairs),
-            _ => None,
-        })
-        .flatten()
-        .map(|(key, _)| key.as_str())
-        .collect();
     let kept: Vec<(String, String)> = options
         .lines()
         .filter_map(|line| line.split_once(':'))
-        .filter(|(key, _)| KEPT_OPTIONS.contains(key) && !already.contains(key))
+        .filter(|(key, _)| KEPT_OPTIONS.contains(key))
         .map(|(key, value)| (key.to_string(), value.trim().to_string()))
         .collect();
     if !kept.is_empty() {
@@ -227,11 +223,12 @@ pub async fn hand_over(
     launcher: ExternalLauncher,
     profiles: &[SettingsProfile],
     game_dir: &Path,
+    mc_version: &str,
 ) -> LauncherResult<AppliedSettings> {
     if profiles.is_empty() {
         return Ok(AppliedSettings::default());
     }
-    let mut handoff = handoff(launcher, profiles);
+    let mut handoff = handoff(launcher, profiles, mc_version);
     if let Ok(options) = polyio::read_to_string(game_dir.join("options.txt")).await {
         keep_copied_options(&mut handoff, &options);
     }
@@ -267,6 +264,7 @@ mod tests {
             shown: true,
             placement,
             style: TextStyle::default(),
+            fixed_scale: None,
         }
     }
 
@@ -300,6 +298,8 @@ mod tests {
                 percent: None,
                 durability_left: None,
                 durability: None,
+                spacing: None,
+                offhand: None,
             },
             Some(corner),
         ))
@@ -330,12 +330,14 @@ mod tests {
     async fn the_game_gets_one_file_per_client_naming_every_profile() {
         let dir = polyio::tempdir().await.unwrap();
         let game = dir.dir_path();
+        polyio::write(game.join("options.txt"), b"maxFps:120\n".to_vec())
+            .await
+            .unwrap();
         let fps = hud(HudKind::Fps, Some(Placement::at(Anchor::TopLeft, 4., 4.)));
-        let profiles = vec![
-            profile("Default", true, false, vec![fps.clone()]),
-            profile("Hypixel", false, true, vec![fps]),
-        ];
-        let summary = hand_over(ExternalLauncher::Lunar, &profiles, game)
+        let mut hypixel = profile("Hypixel", false, true, vec![fps.clone()]);
+        hypixel.features.toggle_sprint = Some(true);
+        let profiles = vec![profile("Default", true, false, vec![fps]), hypixel];
+        let summary = hand_over(ExternalLauncher::Lunar, &profiles, game, "26.2")
             .await
             .unwrap();
         assert_eq!(summary.active, "Hypixel");
@@ -369,13 +371,25 @@ mod tests {
                     .as_str()
                     .is_some_and(|p| p.starts_with("profiles/Hypixel/huds/"))
         }));
-        assert!(
-            raw["global"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|op| op["op"] == "setLines" && op["path"] == "options.txt")
+        assert_eq!(
+            raw["global"][0]["pairs"],
+            serde_json::json!([["maxFps", "120"]])
         );
+        for (profile, sprint) in raw["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(["false", "true"])
+        {
+            assert!(profile["openingOps"].as_array().unwrap().iter().any(|op| {
+                op["op"] == "setLines"
+                    && op["path"] == "options.txt"
+                    && op["pairs"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&serde_json::json!(["toggleSprint", sprint]))
+            }));
+        }
     }
 
     #[tokio::test]
@@ -404,11 +418,14 @@ mod tests {
             .unwrap();
 
         let fps = hud(HudKind::Fps, Some(Placement::at(Anchor::TopLeft, 4., 4.)));
+        let mut bed_wars = profile("Bed Wars", false, true, vec![fps.clone()]);
+        bed_wars.features.zoom_scroll = Some(false);
         let profiles = vec![
             profile("Default", true, false, vec![fps.clone()]),
-            profile("Bed Wars", false, true, vec![fps]),
+            bed_wars,
+            profile("Hypixel", false, false, vec![fps]),
         ];
-        let handed = handoff(ExternalLauncher::Lunar, &profiles);
+        let handed = handoff(ExternalLauncher::Lunar, &profiles, "26.2");
         let plan = oneconfig::SettingsPlan {
             profiles: handed.profiles.iter().map(|p| p.plan.clone()).collect(),
             global: handed.global,
@@ -425,6 +442,15 @@ mod tests {
             .unwrap();
         assert!(sprint.contains("keepMe") && sprint.contains("toggleSprint"));
         assert!(game.join("profiles/Bed Wars/hud-registry.json").is_file());
+        assert!(game.join("profiles/Hypixel/hud-registry.json").is_file());
+        assert!(!game.join("profiles/Hypixel/polyplus.json").exists());
+        let zoom = polyio::read_to_string(game.join("config/zoomify.json"))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&zoom).unwrap()["scrollZoom"],
+            false
+        );
         let options = polyio::read_to_string(game.join("options.txt"))
             .await
             .unwrap();

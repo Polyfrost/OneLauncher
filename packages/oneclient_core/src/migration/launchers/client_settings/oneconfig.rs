@@ -56,6 +56,9 @@ pub(super) struct ProfileFiles {
     pub disabled_mods: BTreeMap<String, bool>,
     /// AutoText's macros, added to the ones there
     pub auto_text: Vec<AutoTextMacro>,
+    /// VanillaHUD files moved off their vanilla spot; VanillaHUD puts any
+    /// element not listed in the profile's `vanillahud-customized` back
+    pub vanilla_moved: Vec<String>,
     /// Files outside OneConfig, read from `config/` whatever profile is
     /// active; only the active profile's are written
     pub global: Global,
@@ -75,13 +78,11 @@ pub(super) struct Global {
     /// Keys merged into the active profile's PolyPlus config, so its
     /// in-game setup starts from what the player had
     pub polyplus: Map<String, Value>,
-    /// VanillaHUD files moved off their vanilla spot; VanillaHUD puts any
-    /// element not listed in `config/vanillahud-customized` back each tick
-    pub vanilla_moved: Vec<String>,
 }
 
-/// VanillaHUD's last migration; below it, a start rewrites its HUD files
-const VANILLAHUD_MIGRATION: &str = "17";
+/// VanillaHUD's last migration (its `SCHEMA_VERSION`); below it, a start
+/// rewrites the profile's HUD files and takes their positions away
+const VANILLAHUD_MIGRATION: &str = "18";
 
 /// A OneConfig-safe folder name for a profile: no separators, no `$`, not
 /// hidden, not empty
@@ -217,6 +218,9 @@ pub struct PlannedProfile {
     /// HUD elements shown
     pub huds: usize,
     pub ops: Vec<FileOp>,
+    /// Game-wide settings and PolyPlus choices used when this profile opens first
+    #[serde(default)]
+    pub opening_ops: Vec<FileOp>,
 }
 
 /// Every change an import makes, before any is made
@@ -224,8 +228,7 @@ pub struct PlannedProfile {
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPlan {
     pub profiles: Vec<PlannedProfile>,
-    /// Files outside OneConfig and PolyPlus's first-run choices, written
-    /// with the active profile
+    /// Settings shared by all profiles, such as copied game options
     pub global: Vec<FileOp>,
     /// The profile that opens first
     pub active: String,
@@ -303,16 +306,27 @@ fn profile_ops(dir: &str, files: &ProfileFiles) -> Vec<FileOp> {
             value: patch.clone(),
         });
     }
-    // Without its migration mark VanillaHUD treats the files above as old
-    // ones and takes their positions away
-    if files
+    // VanillaHUD keeps both per profile folder. Without its migration mark
+    // it treats the files above as old ones and takes their positions away
+    let vanilla_written = files
         .huds
         .iter()
         .any(|(name, _)| mods::is_fixed_hud_file(name))
-    {
+        || files
+            .configs
+            .keys()
+            .any(|file| file.starts_with("huds/vanillahud-"));
+    if vanilla_written {
         ops.push(FileOp::CreateFile {
-            path: "config/vanillahud-migration".into(),
+            path: format!("{dir}/vanillahud-migration"),
             text: VANILLAHUD_MIGRATION.into(),
+        });
+    }
+    if !files.vanilla_moved.is_empty() {
+        ops.push(FileOp::EditLineSet {
+            path: format!("{dir}/vanillahud-customized"),
+            add: files.vanilla_moved.clone(),
+            remove: Vec::new(),
         });
     }
     if !files.auto_text.is_empty() {
@@ -342,7 +356,7 @@ fn profile_ops(dir: &str, files: &ProfileFiles) -> Vec<FileOp> {
 
 /// What only one profile can say: files outside OneConfig, and PolyPlus's
 /// first-run choices in the profile that opens first
-fn global_ops(active_dir: &str, global: &Global) -> Vec<FileOp> {
+fn opening_ops(dir: &str, global: &Global) -> Vec<FileOp> {
     let mut ops = Vec::new();
     for (file, patch) in &global.json {
         ops.push(FileOp::MergeJson {
@@ -370,16 +384,9 @@ fn global_ops(active_dir: &str, global: &Global) -> Vec<FileOp> {
             text: String::new(),
         });
     }
-    if !global.vanilla_moved.is_empty() {
-        ops.push(FileOp::EditLineSet {
-            path: "config/vanillahud-customized".into(),
-            add: global.vanilla_moved.clone(),
-            remove: Vec::new(),
-        });
-    }
     if !global.polyplus.is_empty() {
         ops.push(FileOp::MergeJson {
-            path: format!("{active_dir}/polyplus.json"),
+            path: format!("{dir}/polyplus.json"),
             value: global.polyplus.clone(),
         });
     }
@@ -388,7 +395,7 @@ fn global_ops(active_dir: &str, global: &Global) -> Vec<FileOp> {
 
 /// Every change bringing `profiles` over makes; the source's active profile
 /// becomes the one that opens first
-pub(super) fn plan(profiles: &[SettingsProfile]) -> SettingsPlan {
+pub(super) fn plan(profiles: &[SettingsProfile], mc_version: &str) -> SettingsPlan {
     if profiles.is_empty() {
         return SettingsPlan::default();
     }
@@ -398,11 +405,14 @@ pub(super) fn plan(profiles: &[SettingsProfile]) -> SettingsPlan {
         active: names[active_index].clone(),
         ..SettingsPlan::default()
     };
+    let legacy = mc_version == super::LEGACY_VERSION;
     for (i, (profile, name)) in profiles.iter().zip(&names).enumerate() {
-        let files = mods::render(profile);
         let dir = profile_dir(name);
-        if i == active_index {
-            plan.global = global_ops(&dir, &files.global);
+        let mut files = mods::render(profile, legacy);
+        if dir == "config" && !legacy {
+            // Modern Zoomify owns this path globally. On 1.8.9 it belongs
+            // to the Default profile's PolyZoom settings.
+            files.configs.remove("zoomify.json");
         }
         plan.profiles.push(PlannedProfile {
             name: name.clone(),
@@ -415,6 +425,7 @@ pub(super) fn plan(profiles: &[SettingsProfile]) -> SettingsPlan {
                 .filter(|(_, hud)| hud.get("hidden") != Some(&Value::Bool(true)))
                 .count(),
             ops: profile_ops(&dir, &files),
+            opening_ops: opening_ops(&dir, &files.global),
             dir,
         });
     }
@@ -716,6 +727,13 @@ pub(super) async fn execute(
         .global
         .iter()
         .chain(plan.profiles.iter().flat_map(|p| &p.ops))
+        .chain(
+            plan.profiles
+                .iter()
+                .find(|p| p.name == plan.active)
+                .into_iter()
+                .flat_map(|p| &p.opening_ops),
+        )
     {
         executor.run(op).await?;
     }
@@ -755,8 +773,9 @@ pub(super) async fn execute(
 pub(super) async fn write(
     profiles: &[SettingsProfile],
     game_dir: &Path,
+    mc_version: &str,
 ) -> LauncherResult<AppliedSettings> {
-    execute(&plan(profiles), game_dir).await
+    execute(&plan(profiles, mc_version), game_dir).await
 }
 
 #[cfg(test)]
@@ -855,6 +874,110 @@ mod tests {
         assert_eq!(list[1]["binding"]["keys"], json!([46]));
         assert_eq!(list[1]["binding"]["modifiers"], 1);
         assert_eq!(list[2]["binding"]["keys"], json!([]));
+    }
+
+    #[test]
+    fn vanillahud_marks_go_in_each_profile_and_default_leaves_global_files_alone() {
+        use crate::migration::launchers::client_settings::model::{
+            Anchor, Hud, HudKind, Placement, TextStyle,
+        };
+        let board = Hud {
+            kind: HudKind::Scoreboard {
+                numbers: None,
+                header_color: None,
+            },
+            shown: true,
+            placement: Some(Placement::at(Anchor::CenterRight, 1.0, -5.0)),
+            style: TextStyle::default(),
+            fixed_scale: None,
+        };
+        let default = profile("Default", true, false);
+        let mut main = profile("Main Latest", false, true);
+        main.huds.push(board);
+        let plan = plan(&[default, main], "26.2");
+        let ops = &plan.profiles[1].ops;
+        assert!(ops.contains(&FileOp::CreateFile {
+            path: "profiles/Main Latest/vanillahud-migration".into(),
+            text: "18".into(),
+        }));
+        assert!(ops.contains(&FileOp::EditLineSet {
+            path: "profiles/Main Latest/vanillahud-customized".into(),
+            add: vec!["vanillahud-scoreboard.json".into()],
+            remove: Vec::new(),
+        }));
+        let paths = |ops: &[FileOp]| -> Vec<String> {
+            ops.iter()
+                .filter_map(|op| match op {
+                    FileOp::MergeJson { path, .. } | FileOp::CreateFile { path, .. } => {
+                        Some(path.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(!paths(&plan.global).iter().any(|p| p.contains("vanillahud")));
+        let default_paths = paths(&plan.profiles[0].ops);
+        assert!(!default_paths.contains(&"config/zoomify.json".to_string()));
+        assert!(default_paths.contains(&"config/polysprint.json".to_string()));
+        assert!(paths(&plan.profiles[1].opening_ops).contains(&"config/zoomify.json".to_string()));
+    }
+
+    #[test]
+    fn legacy_default_keeps_its_own_polyzoom_settings() {
+        let mut default = profile("Default", true, false);
+        default.features.zoom = Some(false);
+        default.features.zoom_scroll = Some(false);
+        default.features.zoom_smooth = Some(true);
+        let named = profile("Main", false, true);
+        let plan = plan(&[default, named], "1.8.9");
+
+        let zoom = FileOp::MergeJson {
+            path: "config/zoomify.json".into(),
+            value: json!({"modEnabled": false, "scrollZoom": false, "cinematicCamera": 100})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        assert!(plan.profiles[0].ops.contains(&zoom));
+        assert!(
+            !plan.profiles.iter().flat_map(|p| &p.opening_ops).any(|op| {
+                matches!(op, FileOp::MergeJson { path, .. } if path.ends_with("/zoomify.json"))
+            })
+        );
+    }
+
+    #[test]
+    fn every_profile_carries_its_own_shared_mod_writes() {
+        let mut default = profile("Default", true, false);
+        default.features.item_physics = Some(false);
+        let mut named = profile("Main", false, true);
+        named.features.item_physics = Some(true);
+        named.features.terrain_fog = Some(false);
+        let plan = plan(&[default, named], "1.8.9");
+
+        let shared = [
+            "config/oitemphysic.json",
+            "config/sodium-extra-options.json",
+        ];
+        assert!(!plan.global.iter().chain(plan.profiles.iter().flat_map(|p| &p.ops)).any(
+            |op| matches!(op, FileOp::MergeJson { path, .. } if shared.contains(&path.as_str()))
+        ));
+        for (profile, enabled) in plan.profiles.iter().zip([false, true]) {
+            assert!(profile.opening_ops.iter().any(|op| {
+                matches!(
+                    op,
+                    FileOp::MergeJson { path, value }
+                        if path == shared[0]
+                            && value["options"]["ItemPhysicConfig"]["Toggle mod"] == enabled
+                )
+            }));
+        }
+        assert!(
+            plan.profiles[1]
+                .opening_ops
+                .iter()
+                .any(|op| { matches!(op, FileOp::MergeJson { path, .. } if path == shared[1]) })
+        );
     }
 
     #[test]

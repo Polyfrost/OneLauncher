@@ -56,8 +56,15 @@ pub async fn looks_empty(dir: &Path, ignored: &[OsString]) -> bool {
     true
 }
 
+#[must_use]
+pub fn holds_game_data(dir: &Path) -> bool {
+    dir.join(paths::DATABASE_FILE).is_file()
+}
+
 pub async fn resolve(picked: &Path) -> PathBuf {
-    if picked.file_name().is_some_and(|name| name == FOLDER_NAME) || looks_empty(picked, &[]).await
+    if picked.file_name().is_some_and(|name| name == FOLDER_NAME)
+        || holds_game_data(picked)
+        || looks_empty(picked, &[]).await
     {
         picked.to_path_buf()
     } else {
@@ -234,6 +241,25 @@ mod tests {
         assert_eq!(resolve(dir).await, dir.join(FOLDER_NAME));
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_data_folder_under_another_name_is_used_as_it_stands() {
+        let root = polyio::testing::ScratchDir::new("data_dir_renamed");
+        let dir = root.join("Games");
+        polyio::create_dir_all(dir.join("clusters")).await.unwrap();
+        polyio::write(dir.join(paths::DATABASE_FILE), b"db".as_slice())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resolve(&dir).await,
+            dir,
+            "game data from another install must not get a folder nested inside it"
+        );
+        assert_eq!(check(&dir).await.unwrap().path, dir);
+
+        std::fs::remove_dir_all(root.path()).ok();
     }
 
     #[tokio::test]

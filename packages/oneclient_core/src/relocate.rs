@@ -48,6 +48,7 @@ pub struct RelocationPlan {
     pub bytes: u64,
     pub available: Option<u64>,
     pub warning: Option<String>,
+    pub switch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +56,7 @@ pub struct RelocationOutcome {
     pub to: PathBuf,
     pub bytes: u64,
     pub skipped_links: usize,
+    pub switched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +69,7 @@ pub async fn plan(state: &LauncherState, picked: &Path) -> Result<RelocationPlan
     let from = ready_to_move(state)?;
     let checked = data_dir::check(picked).await?;
 
-    weigh(state, from, checked, &[]).await
+    weigh(state, from, checked, &[], true).await
 }
 
 pub async fn plan_default(state: &LauncherState) -> Result<RelocationPlan, String> {
@@ -81,7 +83,7 @@ pub async fn plan_default(state: &LauncherState) -> Result<RelocationPlan, Strin
     let keep = config_owned_names(&home);
     let checked = data_dir::check_exact(&home).await?;
 
-    weigh(state, from, checked, &keep).await
+    weigh(state, from, checked, &keep, false).await
 }
 
 fn ready_to_move(state: &LauncherState) -> Result<PathBuf, String> {
@@ -103,6 +105,7 @@ async fn weigh(
     from: PathBuf,
     checked: data_dir::DataDirCheck,
     settled: &[OsString],
+    adopt: bool,
 ) -> Result<RelocationPlan, String> {
     let to = checked.path;
 
@@ -132,6 +135,24 @@ async fn weigh(
         ));
     }
 
+    if adopt && data_dir::holds_game_data(&to) {
+        if holds_folder(&to, &from) || holds_folder(&from, &to) {
+            return Err(format!(
+                "{} is the folder you are using now, or holds it.",
+                to.display()
+            ));
+        }
+
+        return Ok(RelocationPlan {
+            from,
+            to,
+            bytes: 0,
+            available: None,
+            warning: checked.warning,
+            switch: true,
+        });
+    }
+
     if !data_dir::looks_empty(&to, settled).await {
         return Err(format!(
             "{} is not empty. Pick an empty folder.",
@@ -159,7 +180,32 @@ async fn weigh(
         bytes,
         available,
         warning: checked.warning,
+        switch: false,
     })
+}
+
+fn holds_folder(outer: &Path, inner: &Path) -> bool {
+    let real = |path: &Path| polyio::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let outer = real(outer);
+
+    real(inner)
+        .ancestors()
+        .any(|ancestor| same_folder(ancestor, &outer))
+}
+
+#[cfg(unix)]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => a == b,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 /// `on_copied` is handed the bytes written and the total to write, throttled to
@@ -180,6 +226,10 @@ pub async fn relocate(
 
     if let Some(reason) = restart_pending(state, &plan.from) {
         return Err(reason);
+    }
+
+    if plan.switch {
+        return switch(state, plan).await;
     }
 
     let _in_progress = InProgress::begin();
@@ -225,6 +275,35 @@ pub async fn relocate(
         to: plan.to.clone(),
         bytes: copied,
         skipped_links: found.links.len(),
+        switched: false,
+    })
+}
+
+async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<RelocationOutcome, String> {
+    if !data_dir::holds_game_data(&plan.to) || incomplete(&plan.to) {
+        return Err(format!(
+            "{} no longer holds OneClient game data.",
+            plan.to.display()
+        ));
+    }
+
+    let settled = state.settings.write().data_dir.replace(plan.to.clone());
+
+    if let Err(err) = save_current_settings(&state.settings).await {
+        state.settings.write().data_dir = settled;
+        return Err(format!("Couldn't save your settings: {err}"));
+    }
+
+    tracing::info!(
+        path = %plan.to.display(),
+        "switched to an existing data folder; a restart picks it up"
+    );
+
+    Ok(RelocationOutcome {
+        to: plan.to.clone(),
+        bytes: 0,
+        skipped_links: 0,
+        switched: true,
     })
 }
 
@@ -890,6 +969,68 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_folder_already_holding_game_data_is_switched_to_rather_than_filled() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_switch");
+
+        let shared = root.join("Shared Games");
+        polyio::create_dir_all(shared.join("clusters"))
+            .await
+            .unwrap();
+        polyio::write(shared.join(paths::DATABASE_FILE), b"db".as_slice())
+            .await
+            .unwrap();
+
+        let planned = plan(&state, &shared).await.unwrap();
+        assert!(
+            planned.switch,
+            "another install's data folder is used as it stands"
+        );
+        assert_eq!(planned.to, shared);
+        assert_eq!(planned.bytes, 0, "nothing is copied over its database");
+
+        let unrelated = root.join(data_dir::FOLDER_NAME);
+        polyio::create_dir_all(&unrelated).await.unwrap();
+        polyio::write(unrelated.join("holiday.jpg"), b"mine".as_slice())
+            .await
+            .unwrap();
+
+        assert!(
+            plan(&state, &unrelated).await.is_err(),
+            "a folder with someone else's files in it is still refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_folder_under_another_spelling_is_caught() {
+        let root = polyio::testing::ScratchDir::new("relocate_same_folder");
+        let data = root.join("Games");
+        let inner = data.join("clusters");
+        polyio::create_dir_all(&inner).await.unwrap();
+
+        assert!(holds_folder(&data, &data));
+        assert!(holds_folder(&data, &inner));
+        assert!(!holds_folder(&inner, &data));
+        assert!(!holds_folder(&root.join("Other"), &data));
+
+        let recased = root.join("GAMES");
+        if recased.exists() {
+            assert!(
+                holds_folder(&recased, &inner),
+                "a case-insensitive drive opens the same folder under either case"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&data, &link).unwrap();
+            assert!(holds_folder(&link, &inner));
+            assert!(holds_folder(&data, &link.join("clusters")));
+        }
     }
 
     #[test]

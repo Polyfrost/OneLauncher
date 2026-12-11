@@ -79,6 +79,7 @@ struct InstallContext<'a> {
     bundle_name: &'a str,
     cluster: &'a ClusterRow,
     present: &'a PresentContent,
+    meta: &'a store::DownloadMeta,
     ctx: &'a ContentCtx,
 }
 
@@ -159,6 +160,7 @@ pub async fn install_modpack(
         bundle_name,
         cluster: &cluster,
         present: &present,
+        meta,
         ctx,
     };
 
@@ -495,7 +497,7 @@ async fn install_direct(
     direct: &ExternalFile,
 ) -> ContentResult<String> {
     let ctx = install.ctx;
-    let hash = install_external(direct, install.cluster, true, None, ctx).await?;
+    let hash = install_external(direct, install.cluster, true, install.meta, None, ctx).await?;
     bundle_dao::track_bundle_artifact(
         &ctx.db,
         install.cluster.id,

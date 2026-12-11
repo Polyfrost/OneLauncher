@@ -771,6 +771,7 @@ pub async fn apply_bundle_updates_with(
             update.cluster_id,
             &update.bundle_name,
             true,
+            Some(meta),
             None,
             ctx,
         )
@@ -803,6 +804,7 @@ pub async fn apply_bundle_updates_with(
             addition.cluster_id,
             &addition.bundle_name,
             true,
+            Some(meta),
             None,
             ctx,
         )

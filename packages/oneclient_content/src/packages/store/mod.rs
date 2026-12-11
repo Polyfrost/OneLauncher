@@ -123,7 +123,15 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync)> {
         Self::install_to_cluster_recording_link(
-            provider_id, project, version, cluster_id, skip_compatibility, force_download, child, ctx,
+            provider_id,
+            project,
+            version,
+            cluster_id,
+            skip_compatibility,
+            force_download,
+            None,
+            child,
+            ctx,
         )
         .await
         .map(|(artifact, live, _)| (artifact, live))
@@ -132,7 +140,7 @@ impl PackageStore {
     /// Returns the new link's timestamp when this install created it. Upserts of
     /// existing links return no timestamp, so an Undo cannot claim them.
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(skip(project, version, child, ctx), fields(project_id = %project.id, version_id = %version.version_id))]
+    #[tracing::instrument(skip(project, version, meta, child, ctx), fields(project_id = %project.id, version_id = %version.version_id))]
     pub async fn install_to_cluster_recording_link(
         provider_id: ProviderId,
         project: &ProjectDetail,
@@ -140,6 +148,7 @@ impl PackageStore {
         cluster_id: i64,
         skip_compatibility: bool,
         force_download: bool,
+        meta: Option<&DownloadMeta>,
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync, Option<String>)> {
@@ -155,7 +164,11 @@ impl PackageStore {
             project,
             version,
             force_download,
-            Some(&DownloadMeta::for_cluster(&cluster)),
+            Some(
+                &meta
+                    .cloned()
+                    .unwrap_or_else(|| DownloadMeta::for_cluster(&cluster)),
+            ),
             child,
             ctx,
         )

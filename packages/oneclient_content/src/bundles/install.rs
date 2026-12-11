@@ -337,16 +337,20 @@ async fn restore_opt_ins(cluster_id: i64, package_id: &str, ctx: &ContentCtx) ->
     Ok(())
 }
 
-#[tracing::instrument(level = "debug", skip(file, child, ctx), fields(package = %file.display_name()))]
+#[tracing::instrument(level = "debug", skip(file, meta, child, ctx), fields(package = %file.display_name()))]
 pub async fn install_package_from_bundle(
     file: &BundleFile,
     cluster_id: i64,
     bundle_name: &str,
     skip_compatibility: bool,
+    meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let meta = meta
+        .cloned()
+        .unwrap_or_else(|| DownloadMeta::for_cluster(&cluster));
     let hash = match &file.kind {
         BundleFileKind::Managed {
             provider,
@@ -364,13 +368,14 @@ pub async fn install_package_from_bundle(
             let version =
                 resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
 
-            let (artifact, _) = PackageStore::install_to_cluster(
+            let (artifact, _, _) = PackageStore::install_to_cluster_recording_link(
                 *provider,
                 &project,
                 &version,
                 cluster_id,
                 skip_compatibility,
                 false,
+                Some(&meta),
                 child,
                 ctx,
             )
@@ -378,7 +383,7 @@ pub async fn install_package_from_bundle(
             artifact.hash
         }
         BundleFileKind::External { file: ext, .. } => {
-            install_external(ext, &cluster, skip_compatibility, child, ctx).await?
+            install_external(ext, &cluster, skip_compatibility, &meta, child, ctx).await?
         }
     };
 
@@ -472,17 +477,17 @@ pub(crate) async fn prefetch_bundle_file(
     Ok(())
 }
 
-#[tracing::instrument(level = "debug", skip(ext, cluster, child, ctx), fields(file = %ext.name))]
+#[tracing::instrument(level = "debug", skip(ext, cluster, meta, child, ctx), fields(file = %ext.name))]
 pub(crate) async fn install_external(
     ext: &ExternalFile,
     cluster: &ClusterRow,
     skip_compatibility: bool,
+    meta: &DownloadMeta,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
-    let meta = DownloadMeta::for_cluster(cluster);
     let artifact =
-        crate::packages::store::download_external(ext, false, Some(&meta), child, ctx).await?;
+        crate::packages::store::download_external(ext, false, Some(meta), child, ctx).await?;
     PackageStore::link_artifact(&artifact, cluster, Some(&ext.name), ctx).await?;
 
     let _ = skip_compatibility;
@@ -1163,6 +1168,7 @@ pub(crate) async fn install_bundle_files(
                 cluster_id,
                 bundle_name,
                 skip_compatibility,
+                meta,
                 child,
                 ctx,
             )
@@ -1206,7 +1212,7 @@ pub(crate) async fn install_bundle_files(
     }))
     .map(|(file, child)| async move {
         let result =
-            link_file(&file, cluster_id, bundle_name, skip_compatibility, child, ctx).await;
+            link_file(&file, cluster_id, bundle_name, skip_compatibility, meta, child, ctx).await;
         (file, result)
     })
     .buffer_unordered(BUNDLE_INSTALL_CONCURRENCY)
@@ -1234,6 +1240,7 @@ async fn link_file(
     cluster_id: i64,
     bundle_name: &str,
     skip_compatibility: bool,
+    meta: Option<&DownloadMeta>,
     child: Option<GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
@@ -1242,6 +1249,7 @@ async fn link_file(
         cluster_id,
         bundle_name,
         skip_compatibility,
+        meta,
         child.as_ref(),
         ctx,
     )

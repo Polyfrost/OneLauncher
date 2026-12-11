@@ -90,6 +90,13 @@ pub async fn check(picked: &Path) -> Result<DataDirCheck, String> {
 pub async fn check_exact(path: &Path) -> Result<DataDirCheck, String> {
     let path = path.to_path_buf();
 
+    if crate::relocate::incomplete(&path) {
+        return Err(format!(
+            "{} holds a move that was interrupted. Delete that folder and try again.",
+            path.display()
+        ));
+    }
+
     let existed = polyio::try_exists(&path).await.unwrap_or(false);
     polyio::create_dir_all(&path)
         .await
@@ -258,6 +265,14 @@ mod tests {
             "game data from another install must not get a folder nested inside it"
         );
         assert_eq!(check(&dir).await.unwrap().path, dir);
+
+        polyio::write(
+            dir.join(crate::relocate::IN_PROGRESS_MARKER),
+            b"".as_slice(),
+        )
+        .await
+        .unwrap();
+        assert!(check(&dir).await.is_err());
 
         std::fs::remove_dir_all(root.path()).ok();
     }

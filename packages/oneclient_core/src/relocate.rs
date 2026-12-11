@@ -69,7 +69,7 @@ pub async fn plan(state: &LauncherState, picked: &Path) -> Result<RelocationPlan
     let from = ready_to_move(state)?;
     let checked = data_dir::check(picked).await?;
 
-    weigh(state, from, checked, &[], true).await
+    weigh(state, from, checked, &[]).await
 }
 
 pub async fn plan_default(state: &LauncherState) -> Result<RelocationPlan, String> {
@@ -83,7 +83,7 @@ pub async fn plan_default(state: &LauncherState) -> Result<RelocationPlan, Strin
     let keep = config_owned_names(&home);
     let checked = data_dir::check_exact(&home).await?;
 
-    weigh(state, from, checked, &keep, false).await
+    weigh(state, from, checked, &keep).await
 }
 
 fn ready_to_move(state: &LauncherState) -> Result<PathBuf, String> {
@@ -105,7 +105,6 @@ async fn weigh(
     from: PathBuf,
     checked: data_dir::DataDirCheck,
     settled: &[OsString],
-    adopt: bool,
 ) -> Result<RelocationPlan, String> {
     let to = checked.path;
 
@@ -120,13 +119,6 @@ async fn weigh(
         ));
     }
 
-    if incomplete(&to) {
-        return Err(format!(
-            "{} holds a move that was interrupted. Delete that folder and try again.",
-            to.display()
-        ));
-    }
-
     if let Some(old) = leftovers(state).await {
         return Err(format!(
             "Clear the {} still sitting in {} first. OneClient keeps track of one old folder at a time.",
@@ -135,7 +127,7 @@ async fn weigh(
         ));
     }
 
-    if adopt && data_dir::holds_game_data(&to) {
+    if data_dir::holds_game_data(&to) {
         if holds_folder(&to, &from) || holds_folder(&from, &to) {
             return Err(format!(
                 "{} is the folder you are using now, or holds it.",

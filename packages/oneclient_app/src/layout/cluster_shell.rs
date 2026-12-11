@@ -153,17 +153,6 @@ impl Component for ClusterShell {
         let layout = WorkspaceLayout::current();
         let (cluster_id, active_tab) =
             route_cluster(&route).unwrap_or((0, ClusterViewShellTab::Overview));
-        let motion = crate::motion::use_sidebar_transition(
-            &(cluster_id, active_tab),
-            300,
-            |&(from_instance, from)| {
-                if from_instance == cluster_id {
-                    44. * f32::from(active_tab as i8 - from as i8).signum()
-                } else {
-                    0.
-                }
-            },
-        );
         let pane_left = workspace_rail::pane_slide_space(layout);
         // Settings and Overview put their scrollbar in this inset from inside their viewport.
         let pane_right = if matches!(
@@ -270,12 +259,12 @@ impl Component for ClusterShell {
                                 .into_element()
                             }))
                             .child(rect().width(Size::fill()).height(Size::flex(1.)).child(
-                                crate::ui::sidebar_motion_layer(
-                                    motion,
+                                ClusterTabPane {
+                                    cluster_id,
+                                    active_tab,
                                     pane_left,
                                     pane_right,
-                                    Outlet::<Route>::new(),
-                                ),
+                                },
                             )),
                     ),
             )
@@ -286,6 +275,41 @@ impl Component for ClusterShell {
                 }
                 .into_element()
             }))
+    }
+}
+
+#[derive(PartialEq)]
+struct ClusterTabPane {
+    cluster_id: i64,
+    active_tab: ClusterViewShellTab,
+    pane_left: f32,
+    pane_right: f32,
+}
+
+impl Component for ClusterTabPane {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let active_tab = self.active_tab;
+        let motion = crate::motion::use_sidebar_transition(
+            &(cluster_id, active_tab),
+            300,
+            |&(from_instance, from)| {
+                if from_instance != cluster_id {
+                    0.
+                } else if self.pane_right == 0. {
+                    // Slide from the rail side when the scrollbar owns the right inset.
+                    -44.
+                } else {
+                    44. * f32::from(active_tab as i8 - from as i8).signum()
+                }
+            },
+        );
+        crate::ui::sidebar_motion_layer(
+            motion,
+            self.pane_left,
+            self.pane_right,
+            Outlet::<Route>::new(),
+        )
     }
 }
 

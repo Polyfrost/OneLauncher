@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use bytes::Bytes;
 use freya::prelude::*;
@@ -183,7 +184,8 @@ fn counterpart_in<'a>(themes: impl Iterator<Item = &'a Theme> + Clone, id: &str)
         };
         if let Some(j) = family.iter().position(|original| {
             original.id == source && original.colors.light != derived.colors.light
-        }) && pairs[i].is_none() && pairs[j].is_none()
+        }) && pairs[i].is_none()
+            && pairs[j].is_none()
         {
             pairs[i] = Some(j);
             pairs[j] = Some(i);
@@ -664,15 +666,14 @@ pub fn wordmark(width: f32, height: f32, color: Color) -> Element {
             .color(color)
             .into_element();
     }
-    SvgViewer::new((
-        "logo.svg",
-        AppAssets::get_bytes("logo.svg").unwrap_or_default(),
-    ))
-    .show_loader(false)
-    .width(Size::px(width))
-    .height(Size::px(height))
-    .color(color)
-    .into_element()
+    static LOGO: OnceLock<Bytes> = OnceLock::new();
+    let bytes = LOGO.get_or_init(|| AppAssets::get_bytes("logo.svg").unwrap_or_default());
+    SvgViewer::new(("logo.svg", bytes.clone()))
+        .show_loader(false)
+        .width(Size::px(width))
+        .height(Size::px(height))
+        .color(color)
+        .into_element()
 }
 
 pub fn rounded_px(radius: f32) -> f32 {

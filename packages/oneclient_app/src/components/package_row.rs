@@ -406,20 +406,19 @@ impl KeyExt for PackageRow {
 
 impl Component for PackageRow {
     fn render(&self) -> impl IntoElement {
-        let item = self.item.clone();
+        let item = &self.item;
         let cluster_id = self.cluster_id;
         let package_type = self.package_type;
         let layout = self.layout;
         let cluster = use_cluster_mutation();
         let guard = use_essential_guard();
         let warnings_query = use_disable_warnings();
-        let hovered = use_state(|| false);
 
         let icon_query = use_cached_image(item.icon_url.clone(), 256);
-        let icon = package_icon(&item, &icon_query, ROW_ICON);
+        let icon = package_icon(item, &icon_query, ROW_ICON);
 
         let on_toggle: EventHandler<()> = {
-            let action = toggle_action(&item, cluster_id, self.content_type, !item.enabled)
+            let action = toggle_action(item, cluster_id, self.content_type, !item.enabled)
                 .filter(|_| !item.locked);
             let item = item.clone();
             let warnings = disable_warnings(&warnings_query);
@@ -463,18 +462,17 @@ impl Component for PackageRow {
         let radius = ROW_RADIUS;
         let card = match layout {
             CardLayout::List => list_card(
-                &item,
+                item,
                 package_type,
                 cluster_id,
                 icon,
                 on_toggle,
                 on_context.clone(),
                 on_copies,
-                hovered,
                 hidden_badges,
             ),
             CardLayout::Grid => render_grid_card(
-                &item,
+                item,
                 package_type,
                 cluster_id,
                 icon,
@@ -483,8 +481,8 @@ impl Component for PackageRow {
                 true,
                 on_context.clone(),
                 on_copies,
-                hovered,
-            ),
+            )
+            .into_element(),
         };
 
         let on_select = self.on_select.clone();
@@ -847,27 +845,28 @@ fn list_card(
     on_toggle: EventHandler<()>,
     on_context: Option<EventHandler<(f32, f32)>>,
     on_copies: Option<EventHandler<()>>,
-    hovered: State<bool>,
     hidden_badges: State<Vec<String>>,
 ) -> Element {
     let copies = item.copies.len();
-    row_surface(hovered)
-        .maybe(item.copy_status == Some(CopyStatus::Skipped), |el| {
-            el.opacity(0.5)
-        })
-        .on_secondary_down(on_secondary(on_context.clone()))
-        .child(package_info(
-            item,
-            package_type,
-            cluster_id,
-            icon,
-            hidden_badges,
-        ))
-        .maybe_child(on_copies.map(|on_press| copies_button(copies, on_press)))
-        .maybe_child((item.size > 0).then(|| meta_size(item.size)))
-        .child(toggle_controlled(item.enabled, on_toggle).disabled(item.locked))
-        .maybe_child(on_context.map(kebab_button))
-        .into_element()
+    PackageSurface {
+        style: PackageSurfaceStyle::List {
+            skipped: item.copy_status == Some(CopyStatus::Skipped),
+        },
+        on_context: on_context.clone(),
+        children: Vec::new(),
+    }
+    .child(package_info(
+        item,
+        package_type,
+        cluster_id,
+        icon,
+        hidden_badges,
+    ))
+    .maybe_child(on_copies.map(|on_press| copies_button(copies, on_press)))
+    .maybe_child((item.size > 0).then(|| meta_size(item.size)))
+    .child(toggle_controlled(item.enabled, on_toggle).disabled(item.locked))
+    .maybe_child(on_context.map(kebab_button))
+    .into_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -892,8 +891,9 @@ pub(crate) fn grid_card(
         navigable,
         on_context,
         on_copies,
-        hovered,
     )
+    .surface(hovered)
+    .into_element()
 }
 
 /// Instance grid cards give long names a second line before they trail off
@@ -910,8 +910,7 @@ fn render_grid_card(
     navigable: bool,
     on_context: Option<EventHandler<(f32, f32)>>,
     on_copies: Option<EventHandler<()>>,
-    hovered: State<bool>,
-) -> Element {
+) -> PackageSurface {
     let enabled = item.enabled;
 
     let alpha = if enabled && item.copy_status != Some(CopyStatus::Skipped) {
@@ -986,14 +985,63 @@ fn render_grid_card(
             .into_element()
     });
 
-    card_surface(hovered, tone)
-        .cursor(CursorIcon::Pointer)
-        .on_secondary_down(on_secondary(on_context))
-        .on_press(move |_| on_toggle.call(()))
-        .child(header)
-        .maybe_child(description)
-        .maybe_child(floating)
-        .into_element()
+    PackageSurface {
+        style: PackageSurfaceStyle::Grid { tone, on_toggle },
+        on_context,
+        children: Vec::new(),
+    }
+    .child(header)
+    .maybe_child(description)
+    .maybe_child(floating)
+}
+
+#[derive(PartialEq)]
+enum PackageSurfaceStyle {
+    List {
+        skipped: bool,
+    },
+    Grid {
+        tone: CardTone,
+        on_toggle: EventHandler<()>,
+    },
+}
+
+#[derive(PartialEq)]
+struct PackageSurface {
+    style: PackageSurfaceStyle,
+    on_context: Option<EventHandler<(f32, f32)>>,
+    children: Vec<Element>,
+}
+
+impl ChildrenExt for PackageSurface {
+    fn children_mut(&mut self) -> &mut Vec<Element> {
+        &mut self.children
+    }
+}
+
+impl PackageSurface {
+    fn surface(&self, hovered: State<bool>) -> Rect {
+        let surface = match &self.style {
+            PackageSurfaceStyle::List { skipped } => {
+                row_surface(hovered).maybe(*skipped, |row| row.opacity(0.5))
+            }
+            PackageSurfaceStyle::Grid { tone, on_toggle } => {
+                let on_toggle = on_toggle.clone();
+                card_surface(hovered, *tone)
+                    .cursor(CursorIcon::Pointer)
+                    .on_press(move |_| on_toggle.call(()))
+            }
+        };
+        surface
+            .on_secondary_down(on_secondary(self.on_context.clone()))
+            .children(self.children.iter().cloned())
+    }
+}
+
+impl Component for PackageSurface {
+    fn render(&self) -> impl IntoElement {
+        self.surface(use_state(|| false))
+    }
 }
 
 #[derive(PartialEq)]

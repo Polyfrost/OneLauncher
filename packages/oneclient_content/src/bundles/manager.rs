@@ -41,7 +41,7 @@ impl Bundle {
             .ok_or(BundleError::InvalidLoader(row.mc_loader))?;
 
         let launcher_dir = paths::data_dir()?;
-        let path = launcher_dir.join(&row.disk_path);
+        let path = resolve_disk_path(launcher_dir, &row.disk_path);
 
         Ok(Self {
             remote_path: row.remote_path,
@@ -332,10 +332,7 @@ impl BundlesManager {
             polyio::rename(download, disk_path).await?;
         }
 
-        let relative_disk_path = disk_path
-            .strip_prefix(paths::data_dir()?)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| disk_path.to_string_lossy().into_owned());
+        let relative_disk_path = stored_disk_path(disk_path, paths::data_dir()?);
 
         let synced_at = Utc::now().to_rfc3339();
 
@@ -505,6 +502,23 @@ fn map_request_error(err: RequestError) -> ContentError {
     }
 }
 
+fn stored_disk_path(disk_path: &Path, data_dir: &Path) -> String {
+    disk_path.strip_prefix(data_dir).map_or_else(
+        |_| disk_path.to_string_lossy().into_owned(),
+        |relative| {
+            relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        },
+    )
+}
+
+fn resolve_disk_path(data_dir: &Path, stored: &str) -> PathBuf {
+    data_dir.join(stored.replace('\\', "/"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -535,6 +549,20 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.ends_with("-hud.mrpack"));
         assert_eq!(archive_file_name(&entries[2], &entries), "qol.mrpack");
+    }
+
+    #[test]
+    fn bundle_paths_are_stored_portably_and_old_windows_rows_still_resolve() {
+        let data_dir = Path::new("data");
+        let archive = data_dir.join("bundles").join("hud.mrpack");
+
+        assert_eq!(stored_disk_path(&archive, data_dir), "bundles/hud.mrpack");
+        assert_eq!(
+            resolve_disk_path(data_dir, r"bundles\hud.mrpack"),
+            archive,
+            "a row written on Windows has to open on the other OS sharing the folder"
+        );
+        assert_eq!(resolve_disk_path(data_dir, "bundles/hud.mrpack"), archive);
     }
 
     #[tokio::test]

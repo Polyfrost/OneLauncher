@@ -126,6 +126,7 @@ pub async fn download_verified(
     let notify = notify.map(ResponseNotifyOptions::pinned);
 
     let mut attempt = 1;
+    let mut ranges_suspect = false;
     loop {
         match download_attempt(
             client,
@@ -135,12 +136,16 @@ pub async fn download_verified(
             expected,
             expected_size,
             notify.as_ref(),
-            attempt < MAX_DOWNLOAD_ATTEMPTS,
+            attempt < MAX_DOWNLOAD_ATTEMPTS || !ranges_suspect,
         )
         .await
         {
             Ok(()) => break,
             Err(err) if attempt < MAX_DOWNLOAD_ATTEMPTS && worth_retrying(&err) => {
+                ranges_suspect |= matches!(
+                    err,
+                    RequestError::HashMismatch { .. } | RequestError::IncompleteBody { .. }
+                );
                 tracing::warn!(
                     attempt,
                     %url,
@@ -714,6 +719,99 @@ mod tests {
             }
         });
         format!("http://{addr}/big.jar")
+    }
+
+    #[tokio::test]
+    async fn a_last_attempt_after_dropped_probes_still_resumes() {
+        const DROP_AFTER: usize = 2 * 1024 * 1024;
+        const FAILED_PROBES: usize = 4;
+        let body: Arc<Vec<u8>> = Arc::new(
+            (0..RANGED_MIN_SIZE as usize + 12345)
+                .map(|i| (i % 251) as u8)
+                .collect(),
+        );
+        let probes = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        {
+            let body = body.clone();
+            let probes = probes.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let body = body.clone();
+                    let probes = probes.clone();
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(socket);
+                        let mut range = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap() == 0 {
+                                return;
+                            }
+                            let line = line.trim_end();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some(spec) =
+                                line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                            {
+                                let (a, b) = spec.split_once('-').unwrap();
+                                range = Some((
+                                    a.parse::<usize>().unwrap(),
+                                    b.parse::<usize>().unwrap(),
+                                ));
+                            }
+                        }
+                        if range.is_none()
+                            && probes.fetch_add(1, Ordering::Relaxed) < FAILED_PROBES
+                        {
+                            return;
+                        }
+                        let (status, slice, content_range) = match range {
+                            Some((a, b)) => (
+                                "206 Partial Content",
+                                &body[a..=b],
+                                format!("Content-Range: bytes {a}-{b}/{}\r\n", body.len()),
+                            ),
+                            None => ("200 OK", &body[..], String::new()),
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{content_range}Accept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let mut socket = reader.into_inner();
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&slice[..slice.len().min(DROP_AFTER)]).await;
+                    });
+                }
+            });
+        }
+
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let dest = std::env::temp_dir().join(format!(
+            "oneclient-dropped-probes-{}.jar",
+            std::process::id()
+        ));
+        let expected = Checksum::sha1(polyio::sha1_bytes(&body));
+
+        let result = download_verified(
+            &client,
+            &events,
+            &format!("http://{addr}/big.jar"),
+            &dest,
+            Some(&expected),
+            0,
+            None,
+        )
+        .await;
+
+        let written = tokio::fs::read(&dest).await;
+        let _ = tokio::fs::remove_file(&dest).await;
+        result.unwrap();
+        assert!(written.unwrap() == *body);
     }
 
     #[tokio::test]

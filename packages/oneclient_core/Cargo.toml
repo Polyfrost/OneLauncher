@@ -87,6 +87,7 @@ image.workspace = true
 indicatif.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
+same-file.workspace = true
 sanitize-filename.workspace = true
 serde.workspace = true
 serde_json.workspace = true

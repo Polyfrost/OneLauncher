@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use sqlx::SqlitePool;
 
 use crate::DbError;
@@ -121,6 +123,32 @@ pub async fn list_all(pool: &SqlitePool) -> Result<Vec<JavaVersionRow>, DbError>
     Ok(rows)
 }
 
+pub async fn set_host(pool: &SqlitePool, absolute_path: &str, host: &str) -> Result<(), DbError> {
+    sqlx::query("UPDATE java_versions SET host = ? WHERE absolute_path = ?")
+        .bind(host)
+        .bind(absolute_path)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn host_of(pool: &SqlitePool, absolute_path: &str) -> Result<String, DbError> {
+    let host: Option<String> =
+        sqlx::query_scalar("SELECT host FROM java_versions WHERE absolute_path = ?")
+            .bind(absolute_path)
+            .fetch_optional(pool)
+            .await?;
+    Ok(host.unwrap_or_default())
+}
+
+pub async fn hosts(pool: &SqlitePool) -> Result<HashMap<String, String>, DbError> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT absolute_path, host FROM java_versions")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +179,33 @@ mod tests {
                 .expect("profile kept");
         assert_eq!(java_path, None);
         assert!(get_by_path(&pool, "/jdk/bin/java").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn host_is_kept_across_upserts() {
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!().run(&pool).await.expect("migrations run");
+
+        insert(&pool, "/jdk/bin/java", 21, "21.0.1", "Zulu", "x64", true, 1)
+            .await
+            .unwrap();
+        assert_eq!(host_of(&pool, "/jdk/bin/java").await.unwrap(), "");
+
+        set_host(&pool, "/jdk/bin/java", "install-a").await.unwrap();
+        insert(&pool, "/jdk/bin/java", 21, "21.0.2", "Zulu", "x64", true, 2)
+            .await
+            .unwrap();
+
+        assert_eq!(host_of(&pool, "/jdk/bin/java").await.unwrap(), "install-a");
+        assert_eq!(
+            hosts(&pool)
+                .await
+                .unwrap()
+                .get("/jdk/bin/java")
+                .map(String::as_str),
+            Some("install-a")
+        );
     }
 }

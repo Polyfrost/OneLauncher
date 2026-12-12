@@ -14,6 +14,7 @@ pub struct JavaRuntime {
     pub os_arch: String,
     pub is_jdk: bool,
     pub probe_version: u32,
+    pub host: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,11 +4,11 @@ use std::time::Duration;
 use oneclient_db::DbPool;
 use tokio::sync::Mutex;
 
-use crate::LauncherResult;
 use crate::clusters::ClusterManager;
 use crate::images::ImageCacheStore;
 use crate::settings::{LauncherSettings, store};
 use crate::versions::VersionsManager;
+use crate::{LauncherError, LauncherResult};
 use oneclient_auth::AuthService;
 use oneclient_common::paths;
 use oneclient_content::bundles::{BundlesManager, Prefetches};
@@ -66,6 +66,13 @@ impl LauncherState {
     /// background startup work is [`run_startup_tasks`] which the caller runs
     #[tracing::instrument(skip(events))]
     pub async fn new(events: EventBus) -> LauncherResult<Arc<Self>> {
+        let saved = store::load_settings(None).await;
+        if let Some(dir) = &saved.data_dir
+            && crate::settings::data_dir::unavailable(dir, saved.expects_game_data())
+        {
+            return Err(LauncherError::DataDirUnavailable(dir.clone()));
+        }
+
         let services = LauncherServices {
             events,
             db: oneclient_db::connect(paths::database_file()?).await?,
@@ -76,7 +83,13 @@ impl LauncherState {
             prefetches: Arc::default(),
         };
 
-        let settings = store::load_settings(Some(&services.events)).await;
+        let mut settings = store::load_settings(Some(&services.events)).await;
+        if settings.data_dir.is_some() && !settings.data_dir_seen {
+            settings.data_dir_seen = true;
+            if let Err(err) = store::save_settings(&settings).await {
+                tracing::warn!("could not note that the data folder holds game data: {err}");
+            }
+        }
 
         oneclient_common::consent::init(settings.declined_tos);
         let net_config = crate::settings::net_config(&settings);
@@ -87,11 +100,19 @@ impl LauncherState {
         for account in auth.list_accounts().await {
             oneclient_cluster::logs::censor_username(&account.username);
         }
+        let host = crate::relocate::install_id().await.unwrap_or_else(|err| {
+            tracing::warn!("Java runtimes are not tagged with this install: {err}");
+            String::new()
+        });
+        oneclient_content::packages::store::use_hard_links(
+            crate::relocate::current_dir_shared(settings.data_dir_adopted, &host).await,
+        );
         let java = JavaService::new(
             std::sync::Arc::new(crate::java_store::SqlJavaStore::new(services.db.clone())),
             services.requester.clone(),
             services.events.clone(),
-        );
+        )
+        .with_host(host);
         let discord = DiscordRpc::spawn(settings.discord_enabled);
 
         let clusters = ClusterManager::new(services.db.clone());
@@ -138,6 +159,17 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
 
     let background = Arc::clone(state);
     tokio::spawn(async move {
+        if let Some(warning) = crate::relocate::claim_current_dir().await {
+            tracing::warn!("{warning}");
+            background
+                .services
+                .events
+                .notify("Your game data moved")
+                .body(warning)
+                .error()
+                .send();
+        }
+
         sweep_java_scratch_files().await;
         crate::migration::launchers::sweep_instance_archives().await;
         background.clusters.sweep_trash().await;

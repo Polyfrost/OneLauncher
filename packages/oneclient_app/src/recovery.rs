@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use freya::prelude::spawn_global;
 
@@ -77,4 +77,38 @@ fn set_error(actions: &Actions, message: String) {
         .write_channel(crate::state::AppChannel::Launcher);
     guard.launcher.error = Some(message);
     guard.launcher.snapshots = snapshots().len();
+}
+
+pub enum DataDirWait {
+    Available,
+    Quit,
+    Unanswered,
+}
+
+pub fn wait_for_data_dir(dir: &Path, expects_game_data: bool) -> DataDirWait {
+    let settings = oneclient_common::paths::settings_file()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+
+    while oneclient_core::settings::data_dir::unavailable(dir, expects_game_data) {
+        let message = tf(
+            "oneclient.recovery.data_dir_missing.body",
+            &[&dir.display(), &settings],
+        );
+        eprintln!("{message}");
+
+        match rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(t("oneclient.recovery.data_dir_missing.title"))
+            .set_description(message)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+        {
+            rfd::MessageDialogResult::Yes => {}
+            rfd::MessageDialogResult::No => return DataDirWait::Quit,
+            _ => return DataDirWait::Unanswered,
+        }
+    }
+
+    DataDirWait::Available
 }

@@ -240,6 +240,11 @@ fn main() {
     if let Some(dir) = settings.data_dir.clone()
         && abandoned_move.is_none()
     {
+        if let oneclient_app::recovery::DataDirWait::Quit =
+            oneclient_app::recovery::wait_for_data_dir(&dir, settings.expects_game_data())
+        {
+            return;
+        }
         oneclient_common::paths::set_data_dir(dir);
     }
 

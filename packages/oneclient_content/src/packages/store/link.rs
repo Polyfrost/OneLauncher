@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use oneclient_db::DbPool;
 use oneclient_db::dao::game_session as session_dao;
@@ -14,6 +15,25 @@ use super::manifest;
 use super::paths::artifact_absolute_path;
 
 const STAGING_SUFFIX: &str = ".oneclient-tmp";
+
+static HARD_LINKS: AtomicBool = AtomicBool::new(false);
+
+/// For a data folder another OneClient install also opens, such as one OS
+/// sharing an NTFS partition with another. A symlink one OS writes there may
+/// not open on the other (ntfs-3g writes symlinks Windows cannot follow), while
+/// a hard link is an ordinary file to every OS.
+pub fn use_hard_links(on: bool) {
+    HARD_LINKS.store(on, Ordering::Relaxed);
+}
+
+async fn link_file(src: &Path, dest: &Path, hard: bool) -> bool {
+    let linked = if hard {
+        polyio::hard_link_file(src, dest).await
+    } else {
+        polyio::symlink_file_relative(src, dest).await
+    };
+    linked.is_ok()
+}
 
 pub(crate) fn shares_content(cluster: &ClusterRow, content_type: ContentType) -> bool {
     content_type.is_global() && crate::modpacks::shares_game_dir(cluster)
@@ -95,6 +115,10 @@ pub async fn link_or_copy(src: &Path, dest: &Path) -> ContentResult<()> {
 /// Same as [`link_or_copy`], except `copy` never makes a link
 #[tracing::instrument(level = "debug")]
 pub async fn materialize_file(src: &Path, dest: &Path, copy: bool) -> ContentResult<()> {
+    place(src, dest, copy, HARD_LINKS.load(Ordering::Relaxed)).await
+}
+
+async fn place(src: &Path, dest: &Path, copy: bool, hard: bool) -> ContentResult<()> {
     if let Some(parent) = dest.parent() {
         polyio::create_dir_all(parent).await?;
     }
@@ -102,7 +126,7 @@ pub async fn materialize_file(src: &Path, dest: &Path, copy: bool) -> ContentRes
     let staging = staging_path(dest);
     remove_entry(&staging).await?;
 
-    if (copy || polyio::symlink_file(src, &staging).await.is_err())
+    if (copy || !link_file(src, &staging, hard).await)
         && let Err(err) = polyio::copy(src, &staging).await
     {
         remove_entry(&staging).await.ok();
@@ -112,6 +136,9 @@ pub async fn materialize_file(src: &Path, dest: &Path, copy: bool) -> ContentRes
     if let Err(err) = polyio::rename(&staging, dest).await {
         remove_entry(&staging).await.ok();
         return Err(err.into());
+    }
+    if hard {
+        remove_entry(&staging).await.ok();
     }
 
     Ok(())
@@ -464,6 +491,60 @@ mod tests {
 
         remove_entry(&link).await.unwrap();
         assert!(polyio::symlink_metadata(&link).await.is_err());
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_linked_file_keeps_resolving_from_another_mount_point() {
+        let root = polyio::testing::ScratchDir::new("relative_link");
+        let data = root.path().join("linux-mount");
+        let src = data.join("metadata").join("mod.jar");
+        let dest = data.join("clusters").join("c").join("mods").join("mod.jar");
+        polyio::create_dir_all(src.parent().unwrap()).await.unwrap();
+        polyio::write(&src, b"jar".as_slice()).await.unwrap();
+
+        link_or_copy(&src, &dest).await.unwrap();
+        assert!(std::fs::read_link(&dest).unwrap().is_relative());
+
+        let other = root.path().join("other-mount");
+        std::fs::rename(&data, &other).unwrap();
+        let seen = other
+            .join("clusters")
+            .join("c")
+            .join("mods")
+            .join("mod.jar");
+        assert_eq!(polyio::read_to_string(&seen).await.unwrap(), "jar");
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shared_folder_gets_hard_links_every_os_can_open() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = polyio::testing::ScratchDir::new("shared_hard_link");
+        let data = root.path().join("linux-mount");
+        let src = data.join("metadata").join("mod.jar");
+        let dest = data.join("clusters").join("c").join("mods").join("mod.jar");
+        polyio::create_dir_all(src.parent().unwrap()).await.unwrap();
+        polyio::write(&src, b"jar".as_slice()).await.unwrap();
+
+        place(&src, &dest, false, true).await.unwrap();
+        let placed = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(placed.file_type().is_file());
+        assert_eq!(placed.ino(), std::fs::metadata(&src).unwrap().ino());
+
+        place(&src, &dest, false, true).await.unwrap();
+        assert!(std::fs::symlink_metadata(staging_path(&dest)).is_err());
+        remove_entry(&dest).await.unwrap();
+        assert_eq!(
+            polyio::read_to_string(&src).await.unwrap(),
+            "jar",
+            "removing the link leaves the cached file"
+        );
 
         std::fs::remove_dir_all(root.path()).ok();
     }

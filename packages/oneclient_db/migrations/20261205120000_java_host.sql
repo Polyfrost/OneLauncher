@@ -1,0 +1,1 @@
+ALTER TABLE `java_versions` ADD COLUMN `host` TEXT NOT NULL DEFAULT '';

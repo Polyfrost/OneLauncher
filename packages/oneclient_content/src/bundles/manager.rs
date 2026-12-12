@@ -16,6 +16,7 @@ use crate::bundles::polymrpack::{self, PolyMrpackMeta};
 use crate::bundles::types::{BundleArchive, BundleFileKind};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use crate::packages::store::relative_cache_path;
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_net::RequestError;
@@ -41,7 +42,7 @@ impl Bundle {
             .ok_or(BundleError::InvalidLoader(row.mc_loader))?;
 
         let launcher_dir = paths::data_dir()?;
-        let path = launcher_dir.join(&row.disk_path);
+        let path = launcher_dir.join(row.disk_path.replace('\\', "/"));
 
         Ok(Self {
             remote_path: row.remote_path,
@@ -332,10 +333,7 @@ impl BundlesManager {
             polyio::rename(download, disk_path).await?;
         }
 
-        let relative_disk_path = disk_path
-            .strip_prefix(paths::data_dir()?)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| disk_path.to_string_lossy().into_owned());
+        let relative_disk_path = relative_cache_path(disk_path)?;
 
         let synced_at = Utc::now().to_rfc3339();
 

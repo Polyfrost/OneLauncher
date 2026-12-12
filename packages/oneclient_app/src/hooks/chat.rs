@@ -111,7 +111,17 @@ fn owner_of(station: Station) -> Option<Uuid> {
 }
 
 fn report(station: Station, error: &PlusError) {
-    tracing::error!("chat request failed: {error:#}");
+    if matches!(
+        error,
+        PlusError::NoAccount
+            | PlusError::OfflineAccount
+            | PlusError::ConsentRequired
+            | PlusError::NotConnected
+    ) {
+        tracing::warn!("chat request failed: {error:#}");
+    } else {
+        tracing::error!("chat request failed: {error:#}");
+    }
     fail(station, error.to_string());
 }
 
@@ -1006,6 +1016,10 @@ pub enum ChatJob {
 
 impl ChatJob {
     pub async fn run(self, station: Station) {
+        if !matches!(self, Self::SwitchOwner { .. }) && owner_of(station).is_none() {
+            return;
+        }
+
         match self {
             Self::Resync { floored } => {
                 resync(station, floored.then_some(RESYNC_FLOOR)).await;

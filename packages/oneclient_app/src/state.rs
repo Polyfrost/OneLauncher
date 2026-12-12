@@ -611,6 +611,11 @@ impl GameState {
     }
 
     #[must_use]
+    pub fn any_launching(&self) -> bool {
+        self.stages.values().any(|stage| stage.is_busy())
+    }
+
+    #[must_use]
     pub fn is_running(&self, cluster_id: i64) -> bool {
         self.stage(cluster_id) == Some(LaunchStage::Running)
     }
@@ -673,6 +678,21 @@ mod tests {
         assert!(game.begin_launch(1));
         assert!(!game.begin_launch(1));
         assert!(game.begin_launch(2));
+    }
+
+    #[test]
+    fn a_running_game_does_not_end_another_launch() {
+        let mut game = GameState::default();
+        game.stages.insert(1, LaunchStage::Running);
+        game.stages.insert(2, LaunchStage::Waiting);
+        assert!(game.any_launching());
+
+        game.stages.insert(2, LaunchStage::Running);
+        assert!(!game.any_launching());
+
+        game.stages.insert(3, LaunchStage::Checking);
+        game.stages.insert(3, LaunchStage::Exited);
+        assert!(!game.any_launching());
     }
 
     #[test]

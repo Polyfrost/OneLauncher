@@ -8,10 +8,12 @@ use oneclient_db::dao::bundle as bundle_catalog_dao;
 use oneclient_db::dao::cluster as cluster_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
+use oneclient_db::dao::cluster_flag::{self as flag_dao, ClusterFlag};
 use oneclient_db::dao::cluster_optional_mod as optional_dao;
 use oneclient_db::models::ClusterPatch;
 use oneclient_db::models::{
-    BundleTrackedArtifactRow, ClusterBundleOverrideRow, OptionalModStatus, OverrideType, SeenStatus,
+    BundleTrackedArtifactRow, ClusterBundleOverrideRow, ClusterRow, OptionalModStatus,
+    OverrideType, SeenStatus,
 };
 use oneclient_events::GroupedProgressChild;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -1007,6 +1009,9 @@ async fn sync_cluster_loader_version_from_bundles(
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    if keeps_chosen_loader(&cluster, ctx).await? {
+        return Ok(());
+    }
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
     let bundle_packages = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
     let all_linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
@@ -1055,6 +1060,11 @@ async fn sync_cluster_loader_version_from_bundles(
     .await?;
 
     Ok(())
+}
+
+async fn keeps_chosen_loader(cluster: &ClusterRow, ctx: &ContentCtx) -> ContentResult<bool> {
+    let pick = flag_dao::get(&ctx.db, cluster.id, ClusterFlag::LoaderPick).await?;
+    Ok(pick.is_some() && pick == cluster.mc_loader_version)
 }
 
 #[tracing::instrument(level = "debug", skip(bundles, ctx))]

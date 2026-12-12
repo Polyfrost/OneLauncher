@@ -102,6 +102,26 @@ pub async fn set_loader_version(
     Ok(cluster)
 }
 
+pub(crate) async fn loader_version_offered(
+    state: &Arc<LauncherState>,
+    mc_version: &str,
+    loader: GameLoader,
+    version: &str,
+) -> bool {
+    let mc_version = oneclient_common::version::normalize_mc_version_input(mc_version);
+    let offered = {
+        let mut metadata = state.metadata.lock().await;
+        get_loader_versions(&mut metadata, &state.services.mc(), &mc_version, loader).await
+    };
+    match offered {
+        Ok(offered) if !offered.is_empty() && !offered.iter().any(|v| v == version) => {
+            tracing::info!(%loader, version, "the loader version is not offered, leaving it unpinned");
+            false
+        }
+        _ => true,
+    }
+}
+
 pub async fn apply_loader_update(
     state: &Arc<LauncherState>,
     cluster_id: i64,

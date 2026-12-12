@@ -20,6 +20,7 @@ pub use java_override::{JavaInUse, apply_bundle_java_override, java_runtime_in_u
 pub use last_account::{
     account_prompt_skipped, last_account, set_account_prompt_skipped, set_last_account,
 };
+pub(crate) use loader_update::loader_version_offered;
 pub use loader_update::{
     LoaderCheck, LoaderUpdateText, answer_loader_update, apply_loader_update, auto_update_loader,
     available_loader_update, loader_update_check, loader_update_policy, loader_update_prompt,

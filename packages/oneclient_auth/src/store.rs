@@ -7,7 +7,7 @@ use uuid::Uuid;
 use oneclient_common::paths;
 
 use crate::data::{AccountKind, MinecraftAccount};
-use crate::error::{AuthError, AuthResult};
+use crate::error::{AuthError, AuthResult, MinecraftAuthError};
 use crate::offline::{offline_account, validate_offline_username};
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Default)]
@@ -249,10 +249,10 @@ impl CredentialsStore {
 
 /// A transient failure must keep the existing token discarding it because
 /// Wi-Fi dropped would sign the user out of a working account
-pub(crate) fn is_transient_auth_error(err: &AuthError) -> bool {
+pub(crate) fn is_transient_auth_error(err: &MinecraftAuthError) -> bool {
     matches!(
         err,
-        AuthError::Minecraft(crate::error::MinecraftAuthError::RequestError { source, .. })
+        MinecraftAuthError::RequestError { source, .. }
             if source.is_connect() || source.is_timeout()
     )
 }

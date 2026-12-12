@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset, Local};
+use chrono::{DateTime, Datelike, FixedOffset, Local, Timelike};
 use freya::prelude::*;
 use uuid::Uuid;
 
@@ -6,7 +6,7 @@ use crate::components::{
     Avatar, Icon, IconType, TooltipPlacement, overlay_is_topmost, use_open_level,
     use_tooltip_anchor,
 };
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 
 pub(super) use crate::components::{inset_border, use_player_name};
@@ -59,7 +59,22 @@ pub(super) fn area_contains(area: &Area, x: f32, y: f32) -> bool {
 }
 
 pub(super) fn clock(at: DateTime<FixedOffset>) -> String {
-    at.with_timezone(&Local).format("%H:%M").to_string()
+    let local = at.with_timezone(&Local);
+    let hour = format!("{:02}", local.hour());
+    let minute = format!("{:02}", local.minute());
+    tf("oneclient.chat.time.clock", &[&hour, &minute])
+}
+
+fn weekday_name(weekday: chrono::Weekday) -> &'static str {
+    match weekday {
+        chrono::Weekday::Mon => t("oneclient.chat.time.weekday.mon"),
+        chrono::Weekday::Tue => t("oneclient.chat.time.weekday.tue"),
+        chrono::Weekday::Wed => t("oneclient.chat.time.weekday.wed"),
+        chrono::Weekday::Thu => t("oneclient.chat.time.weekday.thu"),
+        chrono::Weekday::Fri => t("oneclient.chat.time.weekday.fri"),
+        chrono::Weekday::Sat => t("oneclient.chat.time.weekday.sat"),
+        chrono::Weekday::Sun => t("oneclient.chat.time.weekday.sun"),
+    }
 }
 
 pub(super) fn row_time(at: DateTime<FixedOffset>) -> String {
@@ -67,10 +82,14 @@ pub(super) fn row_time(at: DateTime<FixedOffset>) -> String {
     let days = (Local::now().date_naive() - local.date_naive()).num_days();
 
     match days {
-        ..=0 => local.format("%H:%M").to_string(),
+        ..=0 => clock(at),
         1 => t("oneclient.chat.time.yesterday").to_string(),
-        2..=6 => local.format("%a").to_string(),
-        _ => local.format("%d/%m").to_string(),
+        2..=6 => weekday_name(local.weekday()).to_string(),
+        _ => {
+            let day = format!("{:02}", local.day());
+            let month = format!("{:02}", local.month());
+            tf("oneclient.chat.time.day_month", &[&day, &month])
+        }
     }
 }
 
@@ -82,10 +101,30 @@ pub(super) fn day_label(at: DateTime<FixedOffset>) -> String {
     let local = at.with_timezone(&Local);
     let days = (Local::now().date_naive() - local.date_naive()).num_days();
 
+    let month = match local.month() {
+        1 => t("oneclient.utils.month.jan"),
+        2 => t("oneclient.utils.month.feb"),
+        3 => t("oneclient.utils.month.mar"),
+        4 => t("oneclient.utils.month.apr"),
+        5 => t("oneclient.utils.month.may"),
+        6 => t("oneclient.utils.month.jun"),
+        7 => t("oneclient.utils.month.jul"),
+        8 => t("oneclient.utils.month.aug"),
+        9 => t("oneclient.utils.month.sep"),
+        10 => t("oneclient.utils.month.oct"),
+        11 => t("oneclient.utils.month.nov"),
+        _ => t("oneclient.utils.month.dec"),
+    };
+
     match days {
         ..=0 => t("oneclient.chat.time.today").to_string(),
         1 => t("oneclient.chat.time.yesterday").to_string(),
-        _ => local.format("%B %-d").to_string(),
+        // A date from another year reads as ambiguous without one
+        _ if local.year() != Local::now().year() => tf(
+            "oneclient.chat.time.month_day_year",
+            &[&month, &local.day(), &local.year()],
+        ),
+        _ => tf("oneclient.chat.time.month_day", &[&month, &local.day()]),
     }
 }
 
@@ -211,7 +250,11 @@ impl Component for HeaderButton {
             .height(Size::px(30.))
             .center()
             .corner_radius(rounded(ROW_RADIUS_PX))
-            .background(if hot { colors::ghost_overlay() } else { Color::TRANSPARENT })
+            .background(if hot {
+                colors::ghost_overlay()
+            } else {
+                Color::TRANSPARENT
+            })
             .cursor(CursorIcon::Pointer)
             .on_pointer_over(move |_| hovered.set(true))
             .on_pointer_out(move |_| hovered.set(false))
@@ -250,4 +293,62 @@ pub(super) fn chip_button(
                 .font_weight(FontWeight::MEDIUM)
                 .color(colors::fg_primary()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    fn at(offset: i32, minutes_ago: i64) -> DateTime<FixedOffset> {
+        let zone = FixedOffset::east_opt(offset).unwrap();
+        let now = Local::now();
+        zone.from_local_datetime(&now.naive_local()).unwrap() - Duration::minutes(minutes_ago)
+    }
+
+    #[test]
+    fn the_clock_is_padded_and_keeps_the_minutes() {
+        let stamp = at(0, 0);
+        let local = stamp.with_timezone(&Local);
+        assert_eq!(
+            clock(stamp),
+            format!("{:02}:{:02}", local.hour(), local.minute())
+        );
+    }
+
+    #[test]
+    fn a_time_from_this_week_falls_back_to_its_weekday() {
+        let stamp = at(0, 60 * 24 * 3);
+        assert_eq!(
+            row_time(stamp),
+            weekday_name(stamp.with_timezone(&Local).weekday())
+        );
+    }
+
+    #[test]
+    fn an_old_message_shows_a_padded_day_and_month() {
+        let stamp = at(0, 60 * 24 * 30);
+        let local = stamp.with_timezone(&Local);
+        assert_eq!(
+            row_time(stamp),
+            format!("{:02}/{:02}", local.day(), local.month())
+        );
+    }
+
+    #[test]
+    fn a_day_from_another_year_carries_the_year() {
+        let stamp = at(0, 60 * 24 * 400);
+        let local = stamp.with_timezone(&Local);
+        assert_ne!(local.year(), Local::now().year());
+        assert!(day_label(stamp).ends_with(&local.year().to_string()));
+    }
+
+    #[test]
+    fn today_and_yesterday_are_named_not_numeric() {
+        assert_eq!(day_label(at(0, 0)), t("oneclient.chat.time.today"));
+        assert_eq!(
+            day_label(at(0, 60 * 24)),
+            t("oneclient.chat.time.yesterday")
+        );
+    }
 }

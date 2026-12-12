@@ -14,14 +14,17 @@ use oneclient_common::domain::{ContentType, ProviderId};
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::browser_package_update as update_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
-use oneclient_db::models::{BrowserPackageUpdateRow, ClusterRow, SeenStatus};
+use oneclient_db::models::{ArtifactRow, BrowserPackageUpdateRow, ClusterRow, SeenStatus};
 use oneclient_events::GroupedProgressChild;
 
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::dependencies::{pick_version, resolve_required, resolves_dependencies};
+use crate::packages::bundle_pins::BundlePins;
+use crate::packages::dependencies::{
+    ResolvedDependency, pick_version, resolve_required, resolves_dependencies,
+};
 use crate::packages::store::PackageStore;
-use crate::packages::types::LinkedArtifactInfo;
+use crate::packages::types::{LinkedArtifactInfo, ProjectDetail, VersionDetail};
 
 /// Matches the bundle installer's fan-out
 /// the providers are the bottleneck
@@ -443,7 +446,31 @@ pub async fn apply_browser_package_update(
             .await?
             .map(|link| link.enabled != 0);
 
-    install_new_dependencies(update.provider, update.cluster_id, &project, &version, ctx).await;
+    let dependencies =
+        download_new_dependencies(update.provider, update.cluster_id, &project, &version, ctx)
+            .await;
+    let artifact =
+        PackageStore::download_and_cache(update.provider, &project, &version, false, child, ctx)
+            .await?;
+
+    let pins = BundlePins::load(update.cluster_id, ctx).await?;
+    for (dependency, artifact) in &dependencies {
+        pins.check_artifact(
+            &format!(
+                "{} {}",
+                dependency.project.name, dependency.version.version_number
+            ),
+            artifact,
+        )
+        .await?;
+    }
+    pins.check_artifact(
+        &format!("{} {}", project.name, version.version_number),
+        &artifact,
+    )
+    .await?;
+
+    link_new_dependencies(update.provider, update.cluster_id, &dependencies, ctx).await;
 
     // Compatibility is not re-checked
     // a provider disagreeing at install time would strand the user on a build
@@ -487,22 +514,22 @@ pub async fn apply_browser_package_update(
 }
 
 #[tracing::instrument(level = "debug", skip(project, version, ctx))]
-pub(crate) async fn install_new_dependencies(
+async fn download_new_dependencies(
     provider: ProviderId,
     cluster_id: i64,
-    project: &crate::packages::types::ProjectDetail,
-    version: &crate::packages::types::VersionDetail,
+    project: &ProjectDetail,
+    version: &VersionDetail,
     ctx: &ContentCtx,
-) {
+) -> Vec<(ResolvedDependency, ArtifactRow)> {
     if !resolves_dependencies(project.content_type) {
-        return;
+        return Vec::new();
     }
 
     let resolution = match resolve_required(provider, version, cluster_id, ctx).await {
         Ok(resolution) => resolution,
         Err(err) => {
             tracing::warn!(%err, "dependency resolution failed, updating the package alone");
-            return;
+            return Vec::new();
         }
     };
 
@@ -510,7 +537,37 @@ pub(crate) async fn install_new_dependencies(
         tracing::warn!(dependency = %missing, "no compatible version for a new dependency");
     }
 
-    for dependency in &resolution.install {
+    let mut downloaded = Vec::with_capacity(resolution.install.len());
+    for dependency in resolution.install {
+        match PackageStore::download_and_cache(
+            provider,
+            &dependency.project,
+            &dependency.version,
+            false,
+            None,
+            ctx,
+        )
+        .await
+        {
+            Ok(artifact) => downloaded.push((dependency, artifact)),
+            Err(err) => tracing::warn!(
+                dependency = %dependency.project.name,
+                %err,
+                "failed to download a dependency the newer version needs"
+            ),
+        }
+    }
+    downloaded
+}
+
+#[tracing::instrument(level = "debug", skip(dependencies, ctx))]
+async fn link_new_dependencies(
+    provider: ProviderId,
+    cluster_id: i64,
+    dependencies: &[(ResolvedDependency, ArtifactRow)],
+    ctx: &ContentCtx,
+) {
+    for (dependency, _) in dependencies {
         match PackageStore::install_to_cluster(
             provider,
             &dependency.project,

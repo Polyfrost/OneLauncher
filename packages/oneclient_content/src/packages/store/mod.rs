@@ -31,6 +31,7 @@ use super::file_identity::FileIdentity;
 use super::types::{
     CachedArtifact, LinkedArtifactInfo, ProjectDetail, ProviderReleaseInfo, VersionDetail,
 };
+use super::bundle_pins::BundlePins;
 use super::{local_manifest, metadata_cache};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
@@ -556,10 +557,23 @@ impl PackageStore {
     ) -> ContentResult<LocalImportReport> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
+        let pins = BundlePins::load(cluster_id, ctx).await?;
         let mut report = LocalImportReport::default();
         let mut stored = Vec::with_capacity(files.len());
 
         for (path, content_type) in files {
+            if *content_type == ContentType::Mod
+                && let Err(err) = pins
+                    .check(
+                        &path.file_name().unwrap_or_default().to_string_lossy(),
+                        path,
+                    )
+                    .await
+            {
+                tracing::warn!("refusing {}: {err}", path.display());
+                report.failed.push((path.clone(), err));
+                continue;
+            }
             match store_local_file(path, None, *content_type, &cluster, ctx).await {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));

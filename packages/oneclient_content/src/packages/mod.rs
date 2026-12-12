@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod bad_modpacks;
 pub mod bad_mods;
+pub mod bundle_pins;
 pub mod dependencies;
 pub mod dependents;
 pub mod error;
@@ -25,6 +26,7 @@ pub use bad_mods::{
     BadMod, BadModAlternative, BadModList, ProjectIds, ResolvedAlternative, fetch_bad_mods,
     fetch_explanation, fetch_improvements, load_bad_mods, refresh_bad_mods, resolve_alternatives,
 };
+pub use bundle_pins::BundlePins;
 pub use dependencies::{
     DependencyResolution, ModInstallTarget, ResolvedDependency, artifact_mod_id,
     find_mod_for_cluster, pick_version, resolve_required, resolves_dependencies,

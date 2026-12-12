@@ -115,6 +115,38 @@ pub async fn read_jar_mod_id(jar: &Path) -> Option<JarModId> {
     })
 }
 
+#[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
+pub async fn read_fabric_depends(jar: &Path) -> BTreeMap<String, Vec<String>> {
+    let Ok(entries) = polyio::read_zip_file_entries(jar, |name| name == FABRIC).await else {
+        return BTreeMap::new();
+    };
+    entries
+        .iter()
+        .find_map(|(_, bytes)| parse_fabric_depends(std::str::from_utf8(bytes).ok()?))
+        .unwrap_or_default()
+}
+
+fn parse_fabric_depends(text: &str) -> Option<BTreeMap<String, Vec<String>>> {
+    let json: serde_json::Value = serde_json::from_str(text).ok()?;
+    let depends = json.get("depends")?.as_object()?;
+    Some(
+        depends
+            .iter()
+            .filter_map(|(id, value)| {
+                let predicates = match value {
+                    serde_json::Value::String(predicate) => vec![predicate.clone()],
+                    serde_json::Value::Array(list) => list
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect(),
+                    _ => return None,
+                };
+                Some((id.clone(), predicates))
+            })
+            .collect(),
+    )
+}
+
 const MAX_BUNDLED_JARS: usize = 64;
 
 #[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
@@ -774,6 +806,18 @@ fn normalize_ids(ids: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fabric_depends_keep_every_alternative() {
+        let depends = parse_fabric_depends(
+            r#"{"id":"x","depends":{"sodium":"=0.8.15+mc1.21.11","minecraft":["1.21.10","1.21.11"],"odd":3}}"#,
+        )
+        .expect("depends is an object");
+        assert_eq!(depends["sodium"], vec!["=0.8.15+mc1.21.11".to_string()]);
+        assert_eq!(depends["minecraft"].len(), 2);
+        assert!(!depends.contains_key("odd"));
+        assert!(parse_fabric_depends(r#"{"id":"x"}"#).is_none());
+    }
 
     fn parse_mod_id(manifest: &str, text: &str) -> Option<String> {
         parse_mod(manifest, text).map(|parsed| parsed.id)

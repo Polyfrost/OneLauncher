@@ -124,9 +124,91 @@ pub fn compare(left: &str, right: &str) -> Ordering {
     }
 }
 
+#[must_use]
+pub fn satisfies(version: &str, predicate: &str) -> bool {
+    predicate
+        .split_whitespace()
+        .all(|term| term_satisfies(version, term))
+}
+
+fn term_satisfies(version: &str, term: &str) -> bool {
+    if term == "*" {
+        return true;
+    }
+    let (op, target) = [">=", "<=", ">", "<", "=", "~", "^"]
+        .into_iter()
+        .find_map(|op| term.strip_prefix(op).map(|rest| (op, rest)))
+        .unwrap_or(("=", term));
+    if target.is_empty() {
+        return true;
+    }
+
+    let core = target.split(['-', '+']).next().unwrap_or(target);
+    if let Some(prefix) = core.strip_suffix(".x").or_else(|| core.strip_suffix(".X")) {
+        if op != "=" {
+            return true;
+        }
+        return within(version, prefix, prefix.split('.').count() - 1);
+    }
+
+    let ordering = compare(version, target);
+    match op {
+        ">=" => ordering.is_ge(),
+        "<=" => ordering.is_le(),
+        ">" => ordering.is_gt(),
+        "<" => ordering.is_lt(),
+        "~" => ordering.is_ge() && within(version, core, 1),
+        "^" => ordering.is_ge() && within(version, core, 0),
+        _ => ordering.is_eq(),
+    }
+}
+
+fn within(version: &str, base: &str, depth: usize) -> bool {
+    let components = |raw: &str| -> Vec<u64> {
+        raw.split(['-', '+'])
+            .next()
+            .unwrap_or(raw)
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    let (version, base) = (components(version), components(base));
+    (0..=depth).all(|index| {
+        version.get(index).copied().unwrap_or(0) == base.get(index).copied().unwrap_or(0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn predicates_follow_fabric_rules() {
+        for (version, predicate, expected) in [
+            ("0.8.15+mc1.21.11", "0.8.15+mc1.21.11", true),
+            ("0.8.14+mc1.21.11", "=0.8.15+mc1.21.11", false),
+            ("0.8.15+mc1.21.11", "0.8.15-beta.2+mc1.21.11", false),
+            ("0.8.15-beta.2+mc1.21.11", "0.8.15-beta.2+mc1.21.11", true),
+            ("1.21.11", "=1.21.11", true),
+            ("0.20.1", ">=0.20.1", true),
+            ("0.19.0", ">=0.20.1", false),
+            ("1.5.0", ">=1.0 <2.0", true),
+            ("2.0.0", ">=1.0 <2.0", false),
+            ("1.2.9", "~1.2.3", true),
+            ("1.3.0", "~1.2.3", false),
+            ("1.9.0", "^1.2.3", true),
+            ("2.0.0", "^1.2.3", false),
+            ("1.21.4", "1.21.x", true),
+            ("1.20.4", "1.21.x", false),
+            ("anything", "*", true),
+        ] {
+            assert_eq!(
+                satisfies(version, predicate),
+                expected,
+                "{version} against {predicate}"
+            );
+        }
+    }
 
     #[test]
     fn versions_order_as_fabric_loader_orders_them() {

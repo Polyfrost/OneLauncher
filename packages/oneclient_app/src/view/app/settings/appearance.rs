@@ -5,14 +5,14 @@ use freya::router::RouterContext;
 use oneclient_core::settings::LauncherSettings;
 
 use super::settings_page;
-use crate::components::{Button, ColorPicker, ContextMenu, Icon, IconType, toggle};
+use crate::components::{Button, ColorPicker, ContextMenu, Icon, IconType, link_button, toggle};
 use crate::hooks::{Actions, use_debounced, use_dispatch, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::layout::SearchItem;
 use crate::routes::Route;
 use crate::theme::{
     colors, copy_family, delete_theme, duplicate_theme, export_theme, family_variants,
-    import_theme, is_known, system_theme_id, text_size,
+    import_theme, is_known, system_theme_id,
 };
 use crate::view::app::settings::appearance_picker::{
     compose_theme, section, section_with_action, split_theme, style_picker, theme_mode_picker,
@@ -102,15 +102,8 @@ impl Component for SettingsAppearance {
                         dynamic_bg,
                         defaults.dynamic_background_enabled,
                     ))
-                    .child(animations_row(animations_on, defaults.animations_enabled)),
-            )
-            .child(
-                rect().padding(Gaps::new(8., 0., 0., 0.)).child(
-                    label()
-                        .text(t("oneclient.settings.appearance.language_hint"))
-                        .font_size(text_size(12.))
-                        .color(colors::fg_primary()),
-                ),
+                    .child(animations_row(animations_on, defaults.animations_enabled))
+                    .child(language_row()),
             )
             .into_element()
     }
@@ -411,6 +404,17 @@ fn animations_row(animations_on: State<bool>, default: bool) -> impl IntoElement
         t("oneclient.settings.appearance.animations.title"),
         t("oneclient.settings.appearance.animations.description"),
         resettable(toggle(animations_on), animations_on, default),
+    )
+}
+
+fn language_row() -> impl IntoElement {
+    settings_row(
+        IconType::Globe01,
+        t("oneclient.layout.settings.tab.language"),
+        t("oneclient.settings.appearance.language_hint"),
+        link_button().on_press(move |_| {
+            let _ = RouterContext::get().replace(Route::SettingsLanguage {});
+        }),
     )
 }
 

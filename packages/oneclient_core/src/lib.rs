@@ -3,13 +3,16 @@
 #[cfg(debug_assertions)]
 pub mod dev;
 
+pub mod accounts;
 pub mod bisect;
+pub mod busy;
 pub mod changelog;
 pub mod clusters;
 pub mod disable_warnings;
 mod error;
 pub mod game;
 pub mod images;
+pub mod install;
 mod java_store;
 pub mod logger;
 pub mod migration;
@@ -30,9 +33,10 @@ pub use bisect::{
     BisectAnswer, BisectChoice, BisectError, BisectExit, BisectHistoryEntry, BisectMod,
     BisectPlanKind, BisectRole, BisectStage, BisectStatus, BisectSuggestion, CascadeMod,
     ConflictReport, HiddenDependency, UnresolvableMod, accept_bisect_suggestion, answer_bisect,
-    bisect_report, bisect_status, continue_bisect, decline_bisect_suggestion, find_hidden_dependencies,
-    finish_bisect, keep_bisect_mods_on, reset_bisect, set_bisect_mod_choice, settle_unresolvable_mod,
-    skip_bisect_answer, start_bisect, undo_bisect_answer, use_hidden_dependencies,
+    bisect_report, bisect_status, continue_bisect, decline_bisect_suggestion,
+    find_hidden_dependencies, finish_bisect, keep_bisect_mods_on, reset_bisect,
+    set_bisect_mod_choice, settle_unresolvable_mod, skip_bisect_answer, start_bisect,
+    undo_bisect_answer, use_hidden_dependencies,
 };
 pub use changelog::{ChangelogEntry, fetch_changelog};
 pub use clusters::{
@@ -43,9 +47,9 @@ pub use clusters::{
 pub use disable_warnings::{DisableWarnings, fetch_disable_warnings};
 pub use error::{LauncherError, LauncherResult, SentryExclusion};
 pub use game::{
-    GameError, GameVersionInfo, GameVersionKind, LaunchedGame, get_loader_versions,
+    GameError, GameVersionInfo, GameVersionKind, LaunchedGame, RepairText, get_loader_versions,
     get_loaders_for_version, get_version_ids, get_versions_for_loader, launch_cluster,
-    launch_cluster_with,
+    launch_cluster_or_repair, launch_cluster_with,
 };
 pub use images::ImageCacheStore;
 pub use migration::launchers::{
@@ -59,11 +63,14 @@ pub use migration::launchers::{
 };
 pub use migration::{
     ImportTarget, MigrationDetection, MigrationSource, SourceInstance, detect as detect_migration,
-    import_game_dir as import_migration_game_dir,
+    import_game_dir as import_migration_game_dir, vanilla::pack_files as vanilla_pack_files,
 };
 pub use oneclient_cluster::logs::{
     LogFileInfo, LogKind, LogLevel, LogLine, LogTrim, LogsError, MclogsUploadResponse, ReadOptions,
     delete_log_at, list_cluster_logs, log_exceeds_upload_limit, read_log_at, upload_log_at,
+};
+pub use oneclient_cluster::schematics::{
+    SchematicInfo, add_schematics, delete_schematic, list_cluster_schematics, schematics_dir,
 };
 pub use oneclient_cluster::screenshots::{
     ScreenshotInfo, ScreenshotsError, delete_screenshot, list_cluster_screenshots,
@@ -84,12 +91,12 @@ pub use oneclient_content::bundles::{
     on_user_remove_artifact, pending_optional_mods, remove_artifact_from_cluster,
     resolve_optional_mods, set_artifact_enabled_to, set_bundle_package_enabled,
     set_bundle_package_opt_in, set_bundle_package_override, set_bundle_package_overrides,
-    set_bundle_package_removed,
-    skip_optional_mods,
+    set_bundle_package_removed, skip_optional_mods,
 };
 pub use oneclient_content::packages::LinkedArtifactInfo;
 pub use oneclient_content::packages::dependents::{
-    DependentPackage, DisableImpact, DisableRoot, disable_impact, ensure_cluster_dependencies,
+    DependentPackage, DisableImpact, DisablePlan, DisableRoot, apply_disable, disable_impact,
+    ensure_cluster_dependencies, plan_disable,
 };
 pub use oneclient_content::packages::updates::{
     BrowserPackageUpdate, BrowserUpdateCheck, apply_browser_package_update,

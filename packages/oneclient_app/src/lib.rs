@@ -3,20 +3,18 @@
 // Instrumented oneclient_core async call chains exceed the default limit
 #![recursion_limit = "256"]
 
+mod account_prompt;
 pub mod ads;
 mod assets;
 pub mod chat;
-pub mod cli;
 mod components;
 pub mod disable;
 pub mod essential;
 pub mod invite_join;
 pub mod events;
-pub(crate) mod file_content;
 pub mod hooks;
 pub(crate) mod i18n;
 mod install;
-pub mod ipc;
 mod keyboard_shortcuts;
 mod launcher;
 mod layout;
@@ -25,10 +23,8 @@ pub mod microsoft_java;
 mod motion;
 mod notifications;
 pub mod platform;
-pub mod protocol;
 pub mod recovery;
 mod routes;
-pub mod shortcut;
 pub mod state;
 pub mod theme;
 mod transfer;

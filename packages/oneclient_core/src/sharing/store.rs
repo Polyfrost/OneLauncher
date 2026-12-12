@@ -36,6 +36,8 @@ pub enum SharingError {
     SecretFound(String),
     #[error("The server is busy. Try again in {0} seconds.")]
     Busy(u64),
+    #[error("The update adds mods that are not on Modrinth or CurseForge, nobody has checked them: {}", .0.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))]
+    Unlisted(Vec<oneclient_content::modpacks::UnlistedMod>),
     #[error("Some files couldn't be downloaded: {}. They'll be tried again next time.", .0.join(", "))]
     Incomplete(Vec<String>),
     #[error(transparent)]

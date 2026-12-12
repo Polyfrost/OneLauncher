@@ -214,7 +214,13 @@ fn settle_window() {
     if OWED_WIDTH.get() == 0. {
         return;
     }
-    Platform::get().with_window(Platform::window_id(), |win| {
+    let platform = Platform::get();
+    let Some(CurrentWindowId(id)) = try_consume_root_context::<CurrentWindowId>()
+        .filter(|id| platform.try_window(id.0).is_some())
+    else {
+        return;
+    };
+    platform.with_window(id.into(), |win| {
         if win.is_maximized() || win.fullscreen().is_some() {
             return;
         }

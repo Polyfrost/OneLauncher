@@ -49,11 +49,11 @@ use crate::i18n::t;
 use crate::theme;
 
 const AD_URL: &str = if option_env!("ONECLIENT_LIVE_ADS").is_some() && !cfg!(debug_assertions) {
-    "https://polyfrost.org/ads/app"
+    "http://127.0.0.1:8787/ads/app"
 } else {
-    "https://polyfrost.org/ads/app?ad_dev=true"
+    "http://127.0.0.1:8787/ads/app?ad_dev=true"
 };
-const CONSENT_URL: &str = "https://polyfrost.org/ads/consent";
+const CONSENT_URL: &str = "http://127.0.0.1:8787/ads/consent";
 const BOOT_SCHEME: &str = "oneclient-ads";
 const BOOT_URL: &str = "https://oneclient-ads.localhost/";
 const TICK: Duration = Duration::from_millis(250);

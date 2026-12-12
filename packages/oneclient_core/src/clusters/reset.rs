@@ -142,6 +142,9 @@ pub async fn reset_cluster(
             (None, true) => Some(None),
             (None, false) => None,
         };
+        if cluster.kind == ClusterKind::OneClient && !cluster.user_created {
+            flag_dao::clear(&state.services.db, cluster_id, ClusterFlag::LoaderUpdate).await?;
+        }
         if let Some(version) = loader_version {
             let update = ClusterUpdate {
                 mc_loader_version: version.map_or(Patch::Clear, Patch::Set),
@@ -224,6 +227,7 @@ async fn move_cluster_files(cluster: &Cluster, report: &mut ResetReport) -> Laun
 
     {
         let _manifest = manifest::lock().await;
+        crate::game::unlink_shared_packs(&cluster_dir).await;
         manifest::clear(&cluster_dir, manifest::MANIFEST_NAME).await;
         if manifest::mods_live_in_cluster(&cluster_dir).await {
             manifest::save(

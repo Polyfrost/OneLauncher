@@ -112,6 +112,16 @@ pub fn themes_dir() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("themes"))
 }
 
+pub fn ipc_socket() -> PathsResult<PathBuf> {
+    Ok(config_dir()?.join("ipc.sock"))
+}
+
+pub const IPC_LOCK: &str = "ipc.lock";
+
+pub fn ipc_lock() -> PathsResult<PathBuf> {
+    Ok(config_dir()?.join(IPC_LOCK))
+}
+
 pub fn logs_dir() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("logs"))
 }
@@ -155,6 +165,8 @@ pub const DEDICATED_MARKER: &str = ".dedicated_directory";
 
 pub const SHARED_GROUP_MARKER: &str = ".shared_group";
 
+pub const SHARED_PACKS_MARKER: &str = ".shared_packs";
+
 pub const INSTANCE_FILE: &str = ".instance.json";
 
 pub fn cluster_dir(folder_name: &str) -> PathsResult<PathBuf> {
@@ -163,6 +175,10 @@ pub fn cluster_dir(folder_name: &str) -> PathsResult<PathBuf> {
 
 pub fn cluster_uses_dedicated_dir(folder_name: &str) -> bool {
     cluster_dir(folder_name).is_ok_and(|dir| dir.join(DEDICATED_MARKER).exists())
+}
+
+pub fn cluster_uses_shared_packs(folder_name: &str) -> bool {
+    cluster_dir(folder_name).is_ok_and(|dir| dir.join(SHARED_PACKS_MARKER).exists())
 }
 
 pub fn shared_groups_dir() -> PathsResult<PathBuf> {

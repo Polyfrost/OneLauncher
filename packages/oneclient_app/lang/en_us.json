@@ -48,7 +48,7 @@
   "oneclient.actions.external_import.summary.blocked": "Some modpack files still need a manual download from CurseForge.",
   "oneclient.actions.external_import.summary.content_failed": "Could not bring over %s.",
   "oneclient.actions.external_import.summary.java_pinned": "%s uses Java %s, as it did before.",
-  "oneclient.actions.external_import.summary.jvm_args_dropped": "%s's Java arguments were left out: they were written for Java %s, which is not set up.",
+  "oneclient.actions.external_import.summary.jvm_args_dropped": "%s's Java arguments were left out: they were written for Java %s, which it no longer uses.",
   "oneclient.actions.external_import.summary.left_out.one": "%s mod was left out.",
   "oneclient.actions.external_import.summary.left_out.other": "%s mods were left out.",
   "oneclient.actions.external_import.summary.parts_skipped": "%s was imported without %s: jar mods and custom components aren't supported.",

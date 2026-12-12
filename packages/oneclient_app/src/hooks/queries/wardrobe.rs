@@ -151,6 +151,7 @@ fn mojang_reason(err: &oneclient_mc::McError) -> Option<String> {
 }
 
 fn mojang_message(err: oneclient_mc::McError) -> String {
+    tracing::warn!("[wardrobe] minecraft services request failed: {err}");
     match err.http_status() {
         Some(429) => t("oneclient.wardrobe.mojang.rate_limited").into(),
         Some(401 | 403) => t("oneclient.wardrobe.mojang.sign_in_rejected").into(),

@@ -77,6 +77,9 @@ impl JavaService {
     pub async fn list_runtimes(&self) -> JavaResult<Vec<JavaRuntime>> {
         let mut runtimes = Vec::new();
         for runtime in self.store.list().await? {
+            if recorded_by_other_os(&runtime) {
+                continue;
+            }
             if runtime.probe_version == PROBE_VERSION && Path::new(&runtime.absolute_path).is_file()
             {
                 runtimes.push(runtime);
@@ -110,13 +113,48 @@ impl JavaService {
             return Ok(None);
         };
         let Some(runtime) = self.store.get_by_path(path).await? else {
-            return Ok(None);
+            return Ok(self.adopt_unrecorded(Path::new(path)).await);
         };
         self.revalidate(runtime).await
     }
 
+    async fn adopt_unrecorded(&self, executable: &Path) -> Option<JavaRuntime> {
+        if !executable.is_absolute() || !executable.is_file() {
+            return None;
+        }
+        match self.register_checked(executable, None).await {
+            Ok(runtime) => {
+                self.events.signal(Signal::JavaChanged);
+                Some(runtime)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %executable.display(),
+                    "pinned Java runtime is not recorded and failed to probe: {err}"
+                );
+                None
+            }
+        }
+    }
+
+    #[tracing::instrument(level = "debug", skip(self))]
+    pub async fn pinned_major(&self, java_path: Option<&str>) -> JavaResult<Option<u32>> {
+        let Some(path) = java_path else {
+            return Ok(None);
+        };
+        Ok(self
+            .store
+            .get_by_path(path)
+            .await?
+            .map(|runtime| runtime.major))
+    }
+
     #[tracing::instrument(level = "debug", skip(self))]
     async fn revalidate(&self, runtime: JavaRuntime) -> JavaResult<Option<JavaRuntime>> {
+        if recorded_by_other_os(&runtime) {
+            return Ok(None);
+        }
+
         #[cfg(unix)]
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
@@ -840,6 +878,10 @@ fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
     }
 }
 
+fn recorded_by_other_os(runtime: &JavaRuntime) -> bool {
+    !Path::new(&runtime.absolute_path).is_absolute()
+}
+
 /// A located runtime displaces a recorded one by being a fixed build
 /// first, a native one second and a JDK third
 fn displaces(info: &JavaCheckInfo, runtime: &JavaRuntime) -> bool {
@@ -938,6 +980,83 @@ mod tests {
 
         assert!(service.revalidate(runtime).await.unwrap().is_none());
         assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_runtime_recorded_by_the_other_os_is_skipped_but_kept() {
+        let foreign = if cfg!(windows) {
+            "/mnt/shared/OneClient/metadata/java/zulu21-linux_x64/bin/java"
+        } else {
+            r"D:\OneClient\metadata\java\zulu21-win_x64\bin\javaw.exe"
+        };
+        let store = crate::store::MemoryJavaStore::new();
+        for probe_version in [PROBE_VERSION, PROBE_VERSION - 1] {
+            store
+                .upsert(&JavaRuntime {
+                    absolute_path: foreign.into(),
+                    major: 21,
+                    version: "21.0.5".into(),
+                    vendor: JavaVendor::Zulu,
+                    os_arch: "amd64".into(),
+                    is_jdk: true,
+                    probe_version,
+                })
+                .await
+                .unwrap();
+
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let events = EventBus::new(tx);
+            let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+            let service = JavaService::new(store.clone(), net, events);
+
+            assert!(service.list_runtimes().await.unwrap().is_empty());
+            assert!(
+                service
+                    .runtime_for_profile(Some(foreign))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(service.pinned_major(Some(foreign)).await.unwrap(), Some(21));
+            assert_eq!(
+                store.list().await.unwrap().len(),
+                1,
+                "the other OS still launches with it"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unrecorded_pin_on_disk_is_probed_and_kept() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = async_tempfile::TempDir::new().await.unwrap();
+        let java = dir.dir_path().join("java");
+        std::fs::write(
+            &java,
+            "#!/bin/sh\nprintf 'java.version=17.0.9\\njava.vendor=Azul Systems, Inc.\\nos.arch=aarch64\\njava.awt=true\\njava.awt.natives=true\\njava.awt.link=true\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = java.to_string_lossy().into_owned();
+
+        let store = crate::store::MemoryJavaStore::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, events);
+
+        let runtime = service
+            .runtime_for_profile(Some(&path))
+            .await
+            .unwrap()
+            .expect("the pin is probed");
+        assert_eq!(runtime.major, 17);
+        assert_eq!(
+            store.get_by_path(&path).await.unwrap().map(|r| r.major),
+            Some(17)
+        );
     }
 
     #[tokio::test]

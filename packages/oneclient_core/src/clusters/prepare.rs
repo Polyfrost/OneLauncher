@@ -325,10 +325,6 @@ async fn install_cluster(
     )
     .await?;
 
-    let java_major = super::java_override::effective_java_major(state, cluster, &version_info)
-        .await
-        .ok_or(ClusterError::MissingJavaVersion)?;
-
     let java = if let Some(runtime) = state
         .java
         .runtime_for_profile(profile.java_path.as_deref())
@@ -336,6 +332,16 @@ async fn install_cluster(
     {
         runtime
     } else {
+        let java_major = match state
+            .java
+            .pinned_major(profile.java_path.as_deref())
+            .await?
+        {
+            Some(major) => major,
+            None => super::java_override::effective_java_major(state, cluster, &version_info)
+                .await
+                .ok_or(ClusterError::MissingJavaVersion)?,
+        };
         state
             .java
             .prepare(

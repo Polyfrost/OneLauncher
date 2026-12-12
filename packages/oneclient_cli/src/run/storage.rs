@@ -158,12 +158,20 @@ pub(super) async fn run(
             }
             .map_err(|reason| anyhow!(reason))?;
 
-            out.line(format!(
-                "Moving {} from {} to {}",
-                bytes(plan.bytes),
-                plan.from.display(),
-                accent(plan.to.display())
-            ));
+            if plan.switch {
+                out.line(format!(
+                    "Switching from {} to the OneClient data in {}",
+                    plan.from.display(),
+                    accent(plan.to.display())
+                ));
+            } else {
+                out.line(format!(
+                    "Moving {} from {} to {}",
+                    bytes(plan.bytes),
+                    plan.from.display(),
+                    accent(plan.to.display())
+                ));
+            }
             if let Some(warning) = &plan.warning {
                 out.line(warn(warning));
             }
@@ -175,6 +183,15 @@ pub(super) async fn run(
             })
             .await
             .map_err(|reason| anyhow!(reason))?;
+
+            if outcome.switched {
+                out.line(format!(
+                    "{} Using {}, nothing was copied",
+                    good("✓"),
+                    outcome.to.display()
+                ));
+                return Ok(());
+            }
 
             out.line(format!(
                 "{} Moved {} to {}",

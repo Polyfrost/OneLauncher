@@ -161,6 +161,17 @@ impl CrashDiagnosis {
     }
 }
 
+const BROKEN_CLASS_EXCEPTION: &str = "java.lang.ArrayIndexOutOfBoundsException";
+const CLASS_READER: &str = "org.objectweb.asm.ClassReader.";
+const CLASS_READER_INIT: &str = "org.objectweb.asm.ClassReader.<init>";
+
+const RAW_CLASS_TRANSFORMS: [&str; 4] = [
+    "net.fabricmc.loader.impl.transformer.FabricTransformer.transform",
+    "org.quiltmc.loader.impl.transformer.QuiltTransformer.transform",
+    "cpw.mods.modlauncher.ClassTransformer.transform",
+    "net.neoforged.fml.classloading.transformation.ClassTransformer.transform",
+];
+
 const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
     "java.util.zip.ZipException",
     "java.util.zip.ZipError",
@@ -523,6 +534,11 @@ fn frame_class(line: &str) -> Option<String> {
     ours.then(|| class.replace('.', "/"))
 }
 
+fn frame_call(line: &str) -> Option<&str> {
+    let frame = line.trim_start().strip_prefix("at ")?;
+    frame.split('(').next()?.trim().rsplit('/').next()
+}
+
 fn continues_trace(line: &str) -> bool {
     let line = line.trim_start();
     line.starts_with("at ")
@@ -769,6 +785,7 @@ struct Watched {
     crash_report: bool,
     report_cause: bool,
     pending_frame: bool,
+    class_read: Option<bool>,
     suspects: Vec<String>,
     culprits: Vec<(String, Option<String>)>,
     problems: Vec<ModProblem>,
@@ -948,13 +965,31 @@ impl Watched {
         })
     }
 
+    fn read_broken_class(&mut self, line: &str) -> bool {
+        let Some(call) = frame_call(line) else {
+            self.class_read = line.contains(BROKEN_CLASS_EXCEPTION).then_some(false);
+            return false;
+        };
+        if self.class_read.is_none() {
+            return false;
+        }
+        if call.starts_with(CLASS_READER) {
+            self.class_read = Some(call == CLASS_READER_INIT);
+            return false;
+        }
+
+        self.class_read.take() == Some(true) && RAW_CLASS_TRANSFORMS.contains(&call)
+    }
+
     fn capture_diagnosis(&mut self, raw: &str, line: &str) {
+        let broken_class = self.read_broken_class(line);
         let Some(diagnosis) = unknown_jvm_option(raw)
             .map(|(option, experimental)| CrashDiagnosis::UnknownJvmOption {
                 option: oneclient_cluster::logs::censor(&option).into_owned(),
                 experimental,
             })
             .or_else(|| diagnose(line))
+            .or_else(|| broken_class.then_some(CrashDiagnosis::CorruptArchive { file: None }))
         else {
             return;
         };
@@ -1331,6 +1366,94 @@ mod tests {
             watch.take(),
             Some(CrashDiagnosis::ModLoadFailure { .. })
         ));
+    }
+
+    fn watch_trace(lines: &[&str]) -> CrashWatch {
+        let watch = CrashWatch::new();
+        watch.observe("---- Minecraft Crash Report ----");
+        for line in lines {
+            watch.observe(line);
+        }
+        watch
+    }
+
+    const ASM_READING_GARBAGE: [&str; 4] = [
+        "Caused by: java.lang.ArrayIndexOutOfBoundsException: Index 151066888 out of bounds for length 10301",
+        "\tat org.objectweb.asm.ClassReader.readInt(ClassReader.java:3650)",
+        "\tat org.objectweb.asm.ClassReader.readBootstrapMethodsAttribute(ClassReader.java:3489)",
+        "\tat org.objectweb.asm.ClassReader.<init>(ClassReader.java:276)",
+    ];
+
+    #[test]
+    fn class_bytes_asm_cannot_parse_off_disk_are_a_damaged_file() {
+        let loaders = [
+            "\tat net.fabricmc.loader.impl.transformer.FabricTransformer.transform(FabricTransformer.java:44)",
+            "\tat org.quiltmc.loader.impl.transformer.QuiltTransformer.transform(QuiltTransformer.java:54)",
+            "\tat MC-BOOTSTRAP/cpw.mods.modlauncher@10.0.9/cpw.mods.modlauncher.ClassTransformer.transform(ClassTransformer.java:75)",
+            "\tat net.neoforged.fml.classloading.transformation.ClassTransformer.transform(ClassTransformer.java:71)",
+        ];
+
+        for loader in loaders {
+            let watch = watch_trace(&[&ASM_READING_GARBAGE[..], &[loader]].concat());
+            assert_eq!(
+                watch.take(),
+                Some(CrashDiagnosis::CorruptArchive { file: None }),
+                "{loader}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_class_keeps_the_mods_the_crash_report_suspects() {
+        let watch = watch_trace(
+            &[
+                &ASM_READING_GARBAGE[..],
+                &[
+                    "\tat net.fabricmc.loader.impl.transformer.FabricTransformer.transform(FabricTransformer.java:44)",
+                    "\tSuspected Mods: Minecraft (minecraft), Polydium (polydium), Fabric Loader (fabricloader)",
+                ],
+            ]
+            .concat(),
+        );
+
+        assert_eq!(watch.suspects(), vec!["Polydium (polydium)".to_string()]);
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { file: None })
+        );
+    }
+
+    #[test]
+    fn bad_bytecode_from_a_mod_is_not_a_damaged_file() {
+        let in_mixin = watch_trace(&[
+            "Caused by: java.lang.ArrayIndexOutOfBoundsException: Index 7 out of bounds for length 3",
+            "\tat org.objectweb.asm.ClassReader.readCode(ClassReader.java:1600)",
+            "\tat org.objectweb.asm.ClassReader.accept(ClassReader.java:745)",
+            "\tat org.spongepowered.asm.mixin.transformer.MixinProcessor.applyMixins(MixinProcessor.java:392)",
+        ]);
+        let in_a_visitor = watch_trace(&[
+            "Caused by: java.lang.ArrayIndexOutOfBoundsException: Index 2 out of bounds for length 2",
+            "\tat org.objectweb.asm.ClassReader.readMethod(ClassReader.java:1350)",
+            "\tat org.objectweb.asm.ClassReader.accept(ClassReader.java:745)",
+            "\tat net.fabricmc.loader.impl.transformer.FabricTransformer.transform(FabricTransformer.java:57)",
+        ]);
+        let newer_java = watch_trace(&[
+            "Caused by: java.lang.IllegalArgumentException: Unsupported class file major version 70",
+            "\tat org.objectweb.asm.ClassReader.<init>(ClassReader.java:200)",
+            "\tat net.fabricmc.loader.impl.transformer.FabricTransformer.transform(FabricTransformer.java:44)",
+        ]);
+        let in_a_mod = watch_trace(
+            &[
+                &ASM_READING_GARBAGE[..],
+                &["\tat com.example.Scanner.scan(Scanner.java:12)"],
+            ]
+            .concat(),
+        );
+
+        assert_eq!(in_mixin.take(), None);
+        assert_eq!(in_a_visitor.take(), None);
+        assert_eq!(newer_java.take(), None);
+        assert_eq!(in_a_mod.take(), None);
     }
 
     #[test]

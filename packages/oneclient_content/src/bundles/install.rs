@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Instant;
 
 use chrono::DateTime;
@@ -6,14 +7,18 @@ use oneclient_db::dao::applied_migration as migration_dao;
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
-use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 use oneclient_db::models::OverrideType;
+use oneclient_db::models::{
+    BundleTrackedArtifactRow, ClusterArtifactRow, ClusterBundleOverrideRow, ClusterRow,
+};
 
 use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
-use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
-use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
+use crate::bundles::types::{
+    BundleArchive, BundleFile, BundleFileKind, BundleManifest, BundlePackageUpdate,
+};
+use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until, reconcile_update};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
@@ -1095,15 +1100,37 @@ pub async fn install_enabled_bundle_files(
         .cloned()
         .collect();
 
+    let updates = if to_install.is_empty() {
+        Vec::new()
+    } else {
+        let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+        pending_bundle_updates(cluster_id, archive, &tracked, &overrides, &suppressors)
+    };
+    let on_before: HashSet<String> = if updates.is_empty() {
+        HashSet::new()
+    } else {
+        PackageStore::list_linked_artifacts(cluster_id, ctx)
+            .await?
+            .into_iter()
+            .filter(|artifact| artifact.enabled)
+            .map(|artifact| artifact.hash)
+            .collect()
+    };
+
     tracing::info!(
         cluster_id,
         bundle = %bundle_name,
         to_install = to_install.len(),
+        updates = updates.len(),
         "installing enabled bundle files"
     );
 
+    let batch = to_install
+        .into_iter()
+        .chain(updates.iter().map(|update| update.new_file.clone()))
+        .collect();
     let results = install_bundle_files(
-        to_install,
+        batch,
         cluster_id,
         &bundle_name,
         skip_compatibility,
@@ -1114,6 +1141,17 @@ pub async fn install_enabled_bundle_files(
     .await;
 
     for (file, result) in results {
+        let update = updates
+            .iter()
+            .find(|update| update.new_file.kind.package_id() == file.kind.package_id());
+        let result = match (result, update) {
+            (Ok(hash), Some(update)) => {
+                reconcile_update(update, &hash, &suppressors, &on_before, ctx)
+                    .await
+                    .map(|()| hash)
+            }
+            (result, _) => result,
+        };
         match result {
             Ok(hash) => installed.push(hash),
             Err(err) => {
@@ -1123,6 +1161,45 @@ pub async fn install_enabled_bundle_files(
     }
 
     Ok(installed)
+}
+
+fn pending_bundle_updates(
+    cluster_id: i64,
+    archive: &BundleArchive,
+    tracked: &[BundleTrackedArtifactRow],
+    overrides: &[ClusterBundleOverrideRow],
+    suppressors: &[ClusterBundleOverrideRow],
+) -> Vec<BundlePackageUpdate> {
+    let bundle_name = archive.manifest.name.as_str();
+    tracked
+        .iter()
+        .filter(|row| row.bundle_name.as_deref() == Some(bundle_name))
+        .filter_map(|row| {
+            let package_id = row.package_id.as_deref()?;
+            let installed_version_id = row.bundle_version_id.as_deref()?;
+            let file = archive
+                .manifest
+                .files
+                .iter()
+                .find(|file| file.kind.package_id() == package_id)?;
+            let user_override = find_override(overrides, bundle_name, package_id);
+            let shipped = effective_enabled(file, user_override)
+                || user_override == Some(OverrideType::Disabled);
+            let removed = user_override == Some(OverrideType::Removed)
+                || find_user_suppression(suppressors, package_id) == Some(OverrideType::Removed);
+            let new_version_id = file.kind.bundle_version_id();
+            (shipped && !removed && new_version_id != installed_version_id).then(|| {
+                BundlePackageUpdate {
+                    cluster_id,
+                    installed_hash: row.hash.clone(),
+                    installed_version_id: installed_version_id.to_string(),
+                    bundle_name: bundle_name.to_string(),
+                    new_version_id,
+                    new_file: file.clone(),
+                }
+            })
+        })
+        .collect()
 }
 
 pub(crate) async fn install_bundle_files(

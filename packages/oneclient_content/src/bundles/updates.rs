@@ -955,7 +955,7 @@ async fn settle_bundle_file(
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(cluster_id = update.cluster_id, bundle = %update.bundle_name, new_version = %update.new_version_id))]
-async fn reconcile_update(
+pub(crate) async fn reconcile_update(
     update: &BundlePackageUpdate,
     hash: &str,
     overrides: &[ClusterBundleOverrideRow],

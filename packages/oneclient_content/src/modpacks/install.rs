@@ -79,12 +79,16 @@ struct InstallContext<'a> {
     bundle_name: &'a str,
     cluster: &'a ClusterRow,
     present: &'a PresentContent,
+    meta: &'a store::DownloadMeta,
     ctx: &'a ContentCtx,
 }
 
+/// `pack_hash` is the archive's hash, which names the pack on Modrinth when it
+/// was downloaded from there
 #[tracing::instrument(skip(manifest, progress, ctx), fields(pack = %manifest.name))]
 pub async fn install_modpack(
     archive_path: &Path,
+    pack_hash: Option<&str>,
     manifest: &ModpackManifest,
     cluster_id: i64,
     bundle_name: &str,
@@ -95,6 +99,7 @@ pub async fn install_modpack(
     let contents = &manifest.contents;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let root = paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated())?;
+    let meta = &modpack_download_meta(&cluster, pack_hash, ctx).await;
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let present = PresentContent::load(cluster_id, ctx).await?;
@@ -155,6 +160,7 @@ pub async fn install_modpack(
         bundle_name,
         cluster: &cluster,
         present: &present,
+        meta,
         ctx,
     };
 
@@ -164,6 +170,7 @@ pub async fn install_modpack(
         bundle_name,
         true,
         progress,
+        Some(meta),
         ctx,
         None,
     )
@@ -229,7 +236,7 @@ pub async fn install_modpack(
 
     let game_dir = root.as_path();
     let loose = futures_util::stream::iter(to_write.into_iter().map(|file| async move {
-        let result = install_loose_file(&file, game_dir, progress, ctx).await;
+        let result = install_loose_file(&file, game_dir, Some(meta), progress, ctx).await;
         (file, result)
     }))
     .buffer_unordered(LOOSE_CONCURRENCY)
@@ -490,7 +497,7 @@ async fn install_direct(
     direct: &ExternalFile,
 ) -> ContentResult<String> {
     let ctx = install.ctx;
-    let hash = install_external(direct, install.cluster, true, None, ctx).await?;
+    let hash = install_external(direct, install.cluster, true, install.meta, None, ctx).await?;
     bundle_dao::track_bundle_artifact(
         &ctx.db,
         install.cluster.id,
@@ -600,9 +607,31 @@ async fn import_override_content(
     Ok(hashes)
 }
 
+async fn modpack_download_meta(
+    cluster: &ClusterRow,
+    pack_hash: Option<&str>,
+    ctx: &ContentCtx,
+) -> store::DownloadMeta {
+    let release = match pack_hash {
+        Some(hash) => artifact_dao::get_release_by_hash(&ctx.db, hash)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    store::DownloadMeta {
+        reason: Some(store::DownloadReason::Modpack),
+        dependent_on: release
+            .filter(|release| release.provider == ProviderId::Modrinth as i64)
+            .map(|release| release.version_id),
+        ..store::DownloadMeta::for_cluster(cluster)
+    }
+}
+
 pub(super) async fn install_loose_file(
     file: &LooseFile,
     root: &Path,
+    meta: Option<&store::DownloadMeta>,
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
@@ -613,9 +642,10 @@ pub(super) async fn install_loose_file(
         child
     });
 
-    let result = store::ensure_artifact_file(&file.sha1, &file.url, &dest, child.as_ref(), ctx)
-        .await
-        .map(|_| ());
+    let result =
+        store::ensure_artifact_file(&file.sha1, &file.url, &dest, meta, child.as_ref(), ctx)
+            .await
+            .map(|_| ());
 
     if let Some(child) = child {
         child.finish();

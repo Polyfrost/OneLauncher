@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use oneclient_content::packages::PackageStore;
+use oneclient_content::packages::store::DownloadMeta;
 
 use crate::LauncherState;
 
@@ -374,17 +375,18 @@ async fn install_datapack(
     );
 
     let result = async {
+        let cluster = state.clusters.get(cluster_id).await?;
         let artifact = PackageStore::download_and_cache(
             provider,
             project,
             version,
             false,
+            Some(&DownloadMeta::new(&cluster.mc_version, cluster.mc_loader)),
             Some(&child),
             &state.services.content(),
         )
         .await?;
         let path = oneclient_content::packages::store::artifact_absolute_path(&artifact.path)?;
-        let cluster = state.clusters.get(cluster_id).await?;
         crate::add_world_datapacks(&cluster, &world, &[path]).await?;
         anyhow::Ok(())
     }

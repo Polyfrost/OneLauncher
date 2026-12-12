@@ -7,7 +7,7 @@ use oneclient_cluster::{Cluster, ClusterKind, ClusterUpdate, CreateClusterOption
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_common::patch::Patch;
 use oneclient_content::modpacks::{self, ModpackInstallReport, ModpackManifest, ModpackRelease};
-use oneclient_content::packages::store::artifact_absolute_path;
+use oneclient_content::packages::store::{DownloadMeta, artifact_absolute_path};
 use oneclient_content::packages::{
     PackageStore, ProjectDetail, ResolvedAlternative, fetch_modpack_explanation, load_bad_modpacks,
 };
@@ -104,8 +104,10 @@ pub async fn prepare_modpack(
             project_id,
             version_id,
         } => {
-            PackageStore::resolve_or_download(*provider, project_id, version_id, progress, &content)
-                .await?
+            PackageStore::resolve_or_download(
+                *provider, project_id, version_id, None, progress, &content,
+            )
+            .await?
         }
     };
     let archive_path = artifact_absolute_path(&artifact.path)?;
@@ -382,6 +384,7 @@ pub async fn install_modpack_instance(
     }
     let report = modpacks::install_modpack(
         &prepared.archive_path,
+        Some(&prepared.artifact_hash),
         &prepared.manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,
@@ -435,6 +438,7 @@ pub async fn update_modpack_cluster(
         current.provider,
         &current.project_id,
         version_id,
+        Some(&DownloadMeta::new(&cluster.mc_version, cluster.mc_loader)),
         progress,
         &content,
     )
@@ -456,6 +460,7 @@ pub async fn update_modpack_cluster(
 
     let report = modpacks::install_modpack(
         &archive_path,
+        Some(&artifact.hash),
         &manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,
@@ -516,6 +521,7 @@ pub async fn repair_modpack_cluster(
 
     let report = modpacks::install_modpack(
         &archive_path,
+        cluster.linked_modpack_hash.as_deref(),
         &manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,

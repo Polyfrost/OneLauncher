@@ -2445,6 +2445,7 @@ async fn restored_file(services: &LauncherServices, hash: &str) -> Option<PathBu
         &release.project_id,
         &release.version_id,
         None,
+        None,
         &services.content(),
     )
     .await

@@ -72,6 +72,7 @@ impl Component for Toasts {
         let hovering = use_state(|| 0usize);
         let social_open = use_social_open();
         let chat_allowed = use_chat_allowed();
+        let inset = crate::ads::sidebar_inset();
 
         let entries: Vec<InboxEntry> = snapshot
             .active_toast_entry_ids
@@ -91,7 +92,7 @@ impl Component for Toasts {
         let mut stack = rect()
             .vertical()
             .spacing(12.)
-            .position(Position::new_global().top(TOP_PX).right(right))
+            .position(Position::new_global().top(TOP_PX).right(right + inset))
             .layer(Layer::OverlayLevel(LAYER_LEVEL));
 
         for entry in entries {

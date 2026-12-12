@@ -211,6 +211,9 @@ jobs:
 
       - name: Build release binary
         shell: bash
+        env:
+          # has to be uncommented when we will want to release the live ads
+          # ONECLIENT_LIVE_ADS: '1'
         run: |
           if [ "${{ matrix.platform }}" = windows-11-arm ]; then
             subst T: "$(cygpath -w "$GITHUB_WORKSPACE")"

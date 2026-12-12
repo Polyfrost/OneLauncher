@@ -59,6 +59,7 @@ impl Component for AppShell {
         use_provide_datapack_world(DataPackWorldState(datapack_world));
 
         use_mclogs_feedback(use_upload_log());
+        crate::ads::use_ads(use_launcher().ready && !*use_splash().active.read());
 
         let dispatch = use_dispatch();
         if let Some(account) = settled_or_loading(&use_current_account()) {
@@ -91,9 +92,9 @@ impl Component for AppShell {
             }
         });
 
-        rect()
+        let app = rect()
             .vertical()
-            .width(Size::fill())
+            .width(Size::flex(1.0))
             .height(Size::fill())
             .color(colors::fg_primary())
             .overflow(Overflow::Clip)
@@ -125,7 +126,15 @@ impl Component for AppShell {
                 game.current_crash()
                     .filter(|_| game.error.is_none())
                     .map(|crash| CrashDialog { crash }.into_element()),
-            )
+            );
+
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .child(app)
+            .child(crate::ads::AdSidebar)
     }
 }
 
@@ -148,7 +157,7 @@ impl Component for LaunchErrorDialog {
             .on_close(move |_| close.dismiss_game_error())
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .on_press(move |_| outside_close.dismiss_game_error())

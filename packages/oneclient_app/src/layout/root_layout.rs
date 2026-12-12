@@ -28,6 +28,7 @@ impl Component for RootLayout {
         use_provide_overlay_claims();
         use_provide_search_targets();
         use_provide_tooltips();
+        crate::ads::use_provide_sidebar();
         use_ipc_commands();
 
         rect()
@@ -66,6 +67,7 @@ impl Component for RootLayout {
             .child(StatusBar)
             .child(TooltipHost)
             .child(SplashCurtain)
+            .child(crate::ads::ConsentBar)
             .child(AnimationClockDriver)
             .child(HomeArtPrefetch)
             .child(PendingLaunchDriver)

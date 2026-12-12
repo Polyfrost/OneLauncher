@@ -253,7 +253,7 @@ impl Component for StatusBanner {
             .maybe_child(close);
 
         rect()
-            .width(Size::window_percent(100.))
+            .width(crate::ui::app_width())
             .height(Size::px(BAR_HEIGHT))
             .position(Position::new_global().bottom(0.).left(0.))
             .layer(Layer::OverlayLevel(BAR_LAYER))

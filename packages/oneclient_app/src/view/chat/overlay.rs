@@ -49,12 +49,13 @@ impl Component for DockedPanel {
     fn render(&self) -> impl IntoElement {
         let height = docked_panel_height();
         let dispatch = use_dispatch();
+        let inset = crate::ads::sidebar_inset();
 
         OverlayPopup::new()
             .position(
                 Position::new_global()
                     .top(theme::NAVBAR_HEIGHT_PX)
-                    .right(DOCKED_EDGE_PX),
+                    .right(DOCKED_EDGE_PX + inset),
             )
             .on_close(move |()| dispatch.close_social())
             .child(
@@ -76,12 +77,13 @@ struct PoppedNotice;
 impl Component for PoppedNotice {
     fn render(&self) -> impl IntoElement {
         let dispatch = use_dispatch();
+        let inset = crate::ads::sidebar_inset();
 
         rect()
             .position(
                 Position::new_global()
                     .top(theme::NAVBAR_HEIGHT_PX + 8.)
-                    .right(DOCKED_EDGE_PX),
+                    .right(DOCKED_EDGE_PX + inset),
             )
             .layer(Layer::OverlayLevel(OVERLAY_BASE_LEVEL))
             .horizontal()

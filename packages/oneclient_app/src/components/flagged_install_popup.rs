@@ -39,7 +39,7 @@ impl Component for FlaggedInstallPopup {
             .on_close(move |_| close.dismiss_flagged_install())
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(dialog(prompt, dispatch)),
@@ -65,7 +65,7 @@ fn dialog(prompt: FlaggedInstallPrompt, dispatch: crate::Actions) -> impl IntoEl
         .vertical()
         .width(Size::px(DIALOG_W))
         .height(Size::Inner)
-        .max_width(Size::window_percent(90.))
+        .max_width(crate::ui::app_width_percent(90.))
         .max_height(Size::window_percent(85.))
         .overflow(Overflow::Clip)
         .spacing(SECTION_GAP)

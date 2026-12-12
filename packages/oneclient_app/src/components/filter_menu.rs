@@ -165,7 +165,7 @@ impl Component for FilterPanel {
                 rect()
                     .layer(Layer::OverlayLevel(OVERLAY_BASE_LEVEL + 3))
                     .position(Position::new_global().top(0.).left(0.))
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .on_press(move |_| backdrop_close.call(())),
             )

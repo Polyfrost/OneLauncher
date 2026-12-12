@@ -593,7 +593,7 @@ impl Component for LogPicker {
                     .child(
                         rect()
                             .position(Position::new_global().top(0.).left(0.))
-                            .width(Size::window_percent(100.))
+                            .width(crate::ui::app_width())
                             .height(Size::window_percent(100.))
                             .layer(Layer::OverlayLevel(10))
                             .on_press(move |_| open.set(false)),
@@ -814,14 +814,14 @@ pub fn confirm_overlay(
         .on_close(move |_| confirm.set(None))
         .child(
             rect()
-                .width(Size::window_percent(100.))
+                .width(crate::ui::app_width())
                 .height(Size::window_percent(100.))
                 .center()
                 .child(
                     rect()
                         .vertical()
                         .width(Size::px(440.))
-                        .max_width(Size::window_percent(90.))
+                        .max_width(crate::ui::app_width_percent(90.))
                         .spacing(14.)
                         .padding(Gaps::new_all(20.))
                         .corner_radius(rounded(14.))

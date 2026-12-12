@@ -203,7 +203,7 @@ impl Component for DropVeil {
         rect()
             .layer(Layer::Overlay)
             .position(Position::new_global().top(0.).left(0.))
-            .width(Size::window_percent(100.))
+            .width(crate::ui::app_width())
             .height(Size::window_percent(100.))
             // Purely decorative the drop must reach the shell handler beneath
             .interactive(false)
@@ -314,14 +314,14 @@ impl Component for DropPrompt {
             .on_close(move |_| pending.set(Vec::new()))
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
                         rect()
                             .vertical()
                             .width(Size::px(DIALOG_W))
-                            .max_width(Size::window_percent(94.))
+                            .max_width(crate::ui::app_width_percent(94.))
                             .padding(Gaps::new_all(22.))
                             .spacing(16.)
                             .corner_radius(rounded(16.))

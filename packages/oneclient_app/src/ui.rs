@@ -283,5 +283,18 @@ impl ImageFallbackExt for ImageViewer {
 }
 
 pub fn window_logical_size() -> Size2D {
-    *Platform::get().current_window().root_size.peek()
+    let size = *Platform::get().current_window().root_size.peek();
+    Size2D::new(size.width - crate::ads::sidebar_inset_now(), size.height)
+}
+
+fn app_area_width() -> f32 {
+    Platform::get().current_window().root_size.read().width - crate::ads::sidebar_inset()
+}
+
+pub fn app_width() -> Size {
+    Size::px(app_area_width())
+}
+
+pub fn app_width_percent(percent: f32) -> Size {
+    Size::px(app_area_width() * percent / 100.)
 }

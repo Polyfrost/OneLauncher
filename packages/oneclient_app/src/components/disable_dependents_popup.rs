@@ -77,14 +77,14 @@ impl Component for DisableDependentsOverlay {
             .on_close(move |_| pending.set(None))
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
                         rect()
                             .vertical()
                             .width(Size::px(DIALOG_W))
-                            .max_width(Size::window_percent(92.))
+                            .max_width(crate::ui::app_width_percent(92.))
                             .spacing(14.)
                             .padding(Gaps::new_all(20.))
                             .corner_radius(rounded(14.))

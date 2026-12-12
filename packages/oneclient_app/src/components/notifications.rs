@@ -25,13 +25,14 @@ impl Component for NotificationCenter {
     fn render(&self) -> impl IntoElement {
         let open = use_notifications_snapshot().center_open;
         let dispatch = use_dispatch();
+        let inset = crate::ads::sidebar_inset();
 
         if !open {
             return rect().into_element();
         }
 
         OverlayPopup::new()
-            .position(Position::new_global().top(72.).right(40.))
+            .position(Position::new_global().top(72.).right(40. + inset))
             .on_close(move |()| dispatch.close_notification_center())
             .child(NotificationPanel)
             .into_element()

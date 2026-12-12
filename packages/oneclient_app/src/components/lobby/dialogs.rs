@@ -174,13 +174,13 @@ pub(crate) fn modal(width: f32, on_close: EventHandler<()>, card: Rect) -> Eleme
         .on_close(move |()| on_close.call(()))
         .child(
             rect()
-                .width(Size::window_percent(100.))
+                .width(crate::ui::app_width())
                 .height(Size::window_percent(100.))
                 .center()
                 .child(
                     card.vertical()
                         .width(Size::px(width))
-                        .max_width(Size::window_percent(90.))
+                        .max_width(crate::ui::app_width_percent(90.))
                         .spacing(14.)
                         .padding(Gaps::new_all(20.))
                         .corner_radius(rounded(14.))

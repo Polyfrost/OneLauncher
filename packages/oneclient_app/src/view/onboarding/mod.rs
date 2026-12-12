@@ -1,4 +1,5 @@
 mod account;
+mod ads;
 mod bundle_picker;
 mod bundles;
 mod language;
@@ -14,11 +15,12 @@ pub(crate) mod test_support;
 mod welcome;
 
 pub(crate) use selection::{
-    UNCREATED_CLUSTER, bundle_plan, bundle_taken, default_selection,
-    is_default_bundle, is_default_file, pkg_key, set_archive_selected,
+    UNCREATED_CLUSTER, bundle_plan, bundle_taken, default_selection, is_default_bundle,
+    is_default_file, pkg_key, set_archive_selected,
 };
 
 pub use account::OnboardingAccount;
+pub use ads::OnboardingAds;
 pub use bundle_picker::OnboardingBundlePicker;
 pub use bundles::OnboardingBundles;
 pub use language::OnboardingLanguage;
@@ -43,19 +45,26 @@ use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, entrance_motion_layer};
 
+const ADS_STEP: usize = asks_ad_consent() as usize;
+
+pub(crate) const fn asks_ad_consent() -> bool {
+    cfg!(windows)
+}
+
 pub fn onboarding_total(has_migration: bool, picks_location: bool) -> usize {
-    8 + usize::from(has_migration) + usize::from(picks_location)
+    8 + ADS_STEP + usize::from(has_migration) + usize::from(picks_location)
 }
 
 pub fn onboarding_step_index(route: &Route, has_migration: bool, picks_location: bool) -> usize {
     let location = usize::from(picks_location);
-    let shift = location + usize::from(has_migration);
+    let shift = location + ADS_STEP + usize::from(has_migration);
 
     match route {
         Route::OnboardingWelcome {} => 0,
         Route::OnboardingLocation {} => 1,
         Route::OnboardingTerms {} => 1 + location,
-        Route::OnboardingMigration {} => 2 + location,
+        Route::OnboardingAds {} => 2 + location,
+        Route::OnboardingMigration {} => 2 + location + ADS_STEP,
         Route::OnboardingLanguage {} => 2 + shift,
         Route::OnboardingAccount {} => 3 + shift,
         Route::OnboardingBundlePicker {} => 4 + shift,
@@ -419,6 +428,10 @@ mod tests {
         }
 
         routes.push(Route::OnboardingTerms {});
+
+        if asks_ad_consent() {
+            routes.push(Route::OnboardingAds {});
+        }
 
         if has_migration {
             routes.push(Route::OnboardingMigration {});

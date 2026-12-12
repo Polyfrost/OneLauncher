@@ -154,7 +154,7 @@ fn screen() -> Rect {
     rect()
         .vertical()
         .width(Size::px(460.))
-        .max_width(Size::window_percent(90.))
+        .max_width(crate::ui::app_width_percent(90.))
         .spacing(14.)
 }
 

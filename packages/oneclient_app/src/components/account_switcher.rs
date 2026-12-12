@@ -24,13 +24,14 @@ impl Component for AccountSwitcher {
     fn render(&self) -> impl IntoElement {
         let open = use_account_switcher_open();
         let dispatch = use_dispatch();
+        let inset = crate::ads::sidebar_inset();
 
         if !open {
             return rect().into_element();
         }
 
         OverlayPopup::new()
-            .position(Position::new_global().top(72.).right(40.))
+            .position(Position::new_global().top(72.).right(40. + inset))
             .on_close(move |()| dispatch.close_account_switcher())
             .child(AccountPanel)
             .into_element()

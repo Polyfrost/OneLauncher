@@ -30,9 +30,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GW_HWNDNEXT, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetTopWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    WM_DPICHANGED, WM_LBUTTONDOWN, WM_MOVE, WM_PARENTNOTIFY, WM_POINTERDOWN, WM_SHOWWINDOW,
-    WM_SIZE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    GetWindow, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, WM_DPICHANGED,
+    WM_LBUTTONDOWN, WM_MOVE, WM_PARENTNOTIFY, WM_POINTERDOWN, WM_SHOWWINDOW, WM_SIZE,
+    WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, HSTRING, Interface, PWSTR};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -44,7 +44,7 @@ use wry::{
 
 use super::gate::Gate;
 use super::occlusion::{Area, Occlusion, half_covered, mostly_off};
-use super::{AdStatus, HOLDS, Regulation, SLOT, SLOT_HEIGHT, SLOT_WIDTH, STATUS};
+use super::{AdStatus, HOLDS, Regulation, SLOT, SLOT_HEIGHT, SLOT_WIDTH, SLOTS, STATUS};
 use crate::i18n::t;
 use crate::theme;
 
@@ -60,6 +60,7 @@ const TICK: Duration = Duration::from_millis(250);
 const RESYNC_AFTER: Duration = Duration::from_millis(100);
 const SUBCLASS_ID: usize = 2;
 const RELOAD_AFTER: Duration = Duration::from_secs(600);
+const DESTROY_AFTER: Duration = Duration::from_secs(5);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 const PRESS_TTL: Duration = Duration::from_secs(2);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -69,14 +70,14 @@ const READ_BRANDS: &str = r#"navigator.userAgentData.getHighEntropyValues(["arch
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    Ad,
+    Ad(usize),
     Consent,
 }
 
 impl Kind {
     fn url(self) -> &'static str {
         match self {
-            Self::Ad => AD_URL,
+            Self::Ad(_) => AD_URL,
             Self::Consent => CONSENT_URL,
         }
     }
@@ -124,6 +125,9 @@ struct View {
     area: Area,
     shown: bool,
     ready: bool,
+    loaded_at: Option<Instant>,
+    occlusion: Occlusion,
+    unmounted_since: Option<Instant>,
 }
 
 impl View {
@@ -168,9 +172,7 @@ struct Controller {
     press: Option<(Instant, POINT)>,
     failures: u32,
     retry_at: Option<Instant>,
-    ad: Option<View>,
-    loaded_at: Option<Instant>,
-    occlusion: Occlusion,
+    ads: [Option<View>; SLOTS],
     origin: Option<(i32, i32)>,
     helper: Option<WebView>,
     brands: Value,
@@ -273,9 +275,7 @@ fn launch(window: WindowId) {
                     press: None,
                     failures: 0,
                     retry_at: None,
-                    ad: None,
-                    loaded_at: None,
-                    occlusion: Occlusion::default(),
+                    ads: Default::default(),
                     origin: None,
                     helper: None,
                     brands: Value::Null,
@@ -301,7 +301,7 @@ fn launch(window: WindowId) {
                     None => std::future::pending().await,
                 }
             };
-            let mut next = None;
+            let mut next = Vec::new();
             let event = tokio::select! {
                 biased;
                 _ = ticks.tick() => {
@@ -323,11 +323,13 @@ fn launch(window: WindowId) {
             if let Some(event) = event {
                 next = handle(event);
             }
-            if let Some(kind) = next {
+            if !next.is_empty() {
                 let _ = platform
                     .post_callback(move |ctx| {
                         if let Some(app) = ctx.windows().get(&window) {
-                            create(app.window(), kind);
+                            for kind in next {
+                                create(app.window(), kind);
+                            }
                         }
                     })
                     .await;
@@ -359,7 +361,7 @@ fn tell(message: &'static str) {
     }
 }
 
-fn handle(event: Event) -> Option<Kind> {
+fn handle(event: Event) -> Vec<Kind> {
     let mut give_up = false;
     let mut helper = None;
     let mut unavailable = false;
@@ -369,7 +371,7 @@ fn handle(event: Event) -> Option<Kind> {
             Event::Brands(brands) => {
                 helper = c.helper.take();
                 c.brands = brands;
-                return Some(Kind::Consent);
+                return vec![Kind::Consent];
             }
             Event::Message(kind, Message::Debug { state }) => {
                 let state: String = state.chars().take(200).collect();
@@ -380,15 +382,15 @@ fn handle(event: Event) -> Option<Kind> {
                     view.ready = true;
                     match kind {
                         Kind::Consent => load(view, kind),
-                        Kind::Ad => STATUS.send_modify(|status| status.slot = true),
+                        Kind::Ad(_) => c.publish_slot(),
                     }
                 }
             }
-            Event::Failed(Kind::Ad) => {
-                tracing::warn!("the ad page did not load, trying again later");
-                c.retry_ad_later();
+            Event::Failed(Kind::Ad(slot)) => {
+                tracing::warn!(slot, "the ad page did not load, trying again later");
+                c.retry_ad_later(slot);
             }
-            Event::Loaded(Kind::Ad) => c.failures = 0,
+            Event::Loaded(Kind::Ad(_)) => c.failures = 0,
             Event::Loaded(Kind::Consent) => {}
             Event::Lost => {
                 tracing::warn!("the browser process stopped, starting over later");
@@ -424,11 +426,11 @@ fn handle(event: Event) -> Option<Kind> {
                 }
                 c.open_pending(kind);
             }
-            Event::Message(Kind::Ad, Message::Consent { .. }) => {}
+            Event::Message(Kind::Ad(_), Message::Consent { .. }) => {}
             Event::Message(Kind::Consent, Message::Consent { state, regulation }) => {
                 if matches!(state, ConsentState::Unavailable) {
                     unavailable = true;
-                    return None;
+                    return Vec::new();
                 }
                 STATUS.send_if_modified(|status| {
                     let changed = status.regulation != regulation;
@@ -448,7 +450,9 @@ fn handle(event: Event) -> Option<Kind> {
                     ConsentState::Done => {
                         if std::mem::take(&mut c.consent_open) || c.dismissed {
                             c.dismissed = false;
-                            c.loaded_at = None;
+                            for view in c.ads.iter_mut().flatten() {
+                                view.loaded_at = None;
+                            }
                             STATUS.send_modify(|status| status.consent = false);
                         }
                         RESTARTS.set(0);
@@ -456,12 +460,12 @@ fn handle(event: Event) -> Option<Kind> {
                             !std::mem::replace(&mut status.decided, true)
                         });
                         let first = !std::mem::replace(&mut c.consent_done, true);
-                        return first.then_some(Kind::Ad);
+                        return if first { vec![Kind::Ad(0)] } else { Vec::new() };
                     }
                 }
             }
         }
-        None
+        Vec::new()
     });
     drop(helper);
     if give_up {
@@ -470,25 +474,48 @@ fn handle(event: Event) -> Option<Kind> {
     if unavailable {
         tell(t("oneclient.settings.launcher.privacy_choices.failed"));
     }
-    next.flatten()
+    next.unwrap_or_default()
 }
 
-fn tick() -> Option<Kind> {
+fn tick() -> Vec<Kind> {
     if oneclient_common::consent::blocks_url(AD_URL) {
         stop();
-        return None;
+        return Vec::new();
     }
     let mut failed = None;
+    let mut unused = Vec::new();
     let next = with(|c| {
-        c.open_pending(Kind::Ad);
-        c.open_pending(Kind::Consent);
-        match c.wanted() {
-            Some(area) => c.occlusion.update(covered(c.host, area), Instant::now()),
-            None => c.occlusion.pause(),
+        let now = Instant::now();
+        let mounted = SLOT.get();
+        for slot in 1..SLOTS {
+            let Some(view) = &mut c.ads[slot] else {
+                continue;
+            };
+            if mounted[slot].is_some() {
+                view.unmounted_since = None;
+            } else if now.duration_since(*view.unmounted_since.get_or_insert(now)) >= DESTROY_AFTER
+            {
+                unused.extend(c.ads[slot].take());
+            }
         }
+        if !unused.is_empty() {
+            c.publish_slot();
+        }
+        for slot in 0..SLOTS {
+            c.open_pending(Kind::Ad(slot));
+            let wanted = c.wanted(slot);
+            let host = c.host;
+            if let Some(view) = &mut c.ads[slot] {
+                match wanted {
+                    Some(area) => view.occlusion.update(covered(host, area), Instant::now()),
+                    None => view.occlusion.pause(),
+                }
+            }
+        }
+        c.open_pending(Kind::Consent);
         if c.consent.as_ref().is_some_and(View::destroyed) {
             failed = Some("the consent webview was closed");
-            return None;
+            return Vec::new();
         }
         if !c.consent_done
             && !c.consent_open
@@ -496,26 +523,34 @@ fn tick() -> Option<Kind> {
             && c.started.elapsed() > CONSENT_TIMEOUT
         {
             failed = Some("no answer from the consent page");
-            return None;
+            return Vec::new();
         }
-        if c.ad.as_ref().is_some_and(View::destroyed) {
-            tracing::warn!("the ad webview was closed, trying again later");
-            c.retry_ad_later();
-            return None;
+        for slot in 0..SLOTS {
+            if c.ads[slot].as_ref().is_some_and(View::destroyed) {
+                tracing::warn!(slot, "the ad webview was closed, trying again later");
+                c.retry_ad_later(slot);
+            }
         }
-        if c.retry_at.is_none_or(|at| at > Instant::now()) {
-            return None;
+        if c.retry_at.is_some_and(|at| at > Instant::now()) {
+            return Vec::new();
         }
-        c.retry_at = None;
-        let Some(view) = &mut c.ad else {
-            return Some(Kind::Ad);
-        };
-        view.ready = true;
-        c.loaded_at = None;
-        STATUS.send_modify(|status| status.slot = true);
-        None
+        if c.retry_at.take().is_some() {
+            for view in c.ads.iter_mut().flatten() {
+                view.ready = true;
+                view.loaded_at = None;
+            }
+            c.publish_slot();
+        }
+        if !c.consent_done {
+            return Vec::new();
+        }
+        (0..SLOTS)
+            .filter(|&slot| c.ads[slot].is_none() && (slot == 0 || mounted[slot].is_some()))
+            .map(Kind::Ad)
+            .collect()
     })
-    .flatten();
+    .unwrap_or_default();
+    drop(unused);
 
     if let Some(reason) = failed {
         tracing::warn!("{reason}, trying again later");
@@ -531,7 +566,7 @@ pub fn sync() {
 impl Controller {
     fn view(&mut self, kind: Kind) -> Option<&mut View> {
         match kind {
-            Kind::Ad => self.ad.as_mut(),
+            Kind::Ad(slot) => self.ads[slot].as_mut(),
             Kind::Consent => self.consent.as_mut(),
         }
     }
@@ -554,48 +589,54 @@ impl Controller {
         let origin = screen_point(host, 0, 0);
         if origin != self.origin {
             self.origin = origin;
-            for view in [&self.consent, &self.ad].into_iter().flatten() {
+            for view in std::iter::once(&self.consent).chain(&self.ads).flatten() {
                 let _ = unsafe { view.web.controller().NotifyParentWindowPositionChanged() };
             }
         }
 
-        let wanted = self.wanted().filter(|_| !self.occlusion.hidden);
-        let Some(view) = &mut self.ad else { return };
-        match wanted {
-            Some(area) => {
-                if self.loaded_at.is_none_or(|at| at.elapsed() >= RELOAD_AFTER) {
-                    self.loaded_at = Some(Instant::now());
-                    load(view, Kind::Ad);
+        let wanted: [Option<Area>; SLOTS] = std::array::from_fn(|slot| self.wanted(slot));
+        for (slot, (view, wanted)) in self.ads.iter_mut().zip(wanted).enumerate() {
+            let Some(view) = view else { continue };
+            match wanted.filter(|_| !view.occlusion.hidden) {
+                Some(area) => {
+                    if view.loaded_at.is_none_or(|at| at.elapsed() >= RELOAD_AFTER) {
+                        view.loaded_at = Some(Instant::now());
+                        load(view, Kind::Ad(slot));
+                    }
+                    view.place(area);
+                    view.show(true, host);
                 }
-                view.place(area);
-                view.show(true, host);
-            }
-            None => {
-                view.show(false, host);
-                view.place(off_screen(host));
+                None => {
+                    view.show(false, host);
+                    view.place(off_screen(host));
+                }
             }
         }
     }
 
-    fn retry_ad_later(&mut self) {
-        if self.retry_at.is_some() {
-            return;
+    fn publish_slot(&self) {
+        let any = self.ads.iter().flatten().any(|view| view.ready);
+        STATUS.send_if_modified(|status| std::mem::replace(&mut status.slot, any) != any);
+    }
+
+    fn retry_ad_later(&mut self, slot: usize) {
+        if self.ads[slot].as_ref().is_some_and(View::destroyed) {
+            self.ads[slot] = None;
         }
-        if self.ad.as_ref().is_some_and(View::destroyed) {
-            self.ad = None;
-        }
-        if let Some(view) = &mut self.ad {
+        if let Some(view) = &mut self.ads[slot] {
             view.ready = false;
+            view.loaded_at = None;
         }
-        self.loaded_at = None;
-        self.retry_at = Some(Instant::now() + backoff(self.failures));
-        self.failures = self.failures.saturating_add(1);
-        STATUS.send_modify(|status| status.slot = false);
+        self.publish_slot();
+        if self.retry_at.is_none() {
+            self.retry_at = Some(Instant::now() + backoff(self.failures));
+            self.failures = self.failures.saturating_add(1);
+        }
     }
 
-    fn wanted(&self) -> Option<Area> {
-        let ready = self.ad.as_ref().is_some_and(|view| view.ready);
-        SLOT.get()
+    fn wanted(&self, slot: usize) -> Option<Area> {
+        let ready = self.ads[slot].as_ref().is_some_and(|view| view.ready);
+        SLOT.get()[slot]
             .filter(|_| ready && on_screen(self.host) && HOLDS.get() == 0 && !self.consent_open)
             .map(|(area, scale)| physical(area, scale))
             .filter(|area| {
@@ -756,12 +797,7 @@ fn cloaked(window: HWND) -> bool {
 
 fn covering_area(window: HWND) -> Option<Area> {
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        if pid == std::process::id()
-            || !IsWindowVisible(window).as_bool()
-            || IsIconic(window).as_bool()
-        {
+        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
             return None;
         }
         let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
@@ -935,9 +971,12 @@ fn create(window: &Window, kind: Kind) {
                 area,
                 shown: false,
                 ready: false,
+                loaded_at: None,
+                occlusion: Occlusion::default(),
+                unmounted_since: None,
             };
             with(|c| match kind {
-                Kind::Ad => c.ad = Some(view),
+                Kind::Ad(slot) => c.ads[slot] = Some(view),
                 Kind::Consent => c.consent = Some(view),
             });
         }
@@ -957,7 +996,7 @@ fn build(
     brands: Value,
 ) -> Result<(WebView, Area), wry::Error> {
     let area = match kind {
-        Kind::Ad => off_screen(host),
+        Kind::Ad(_) => off_screen(host),
         Kind::Consent => content_area(host).unwrap_or(Area {
             left: 0,
             top: 0,

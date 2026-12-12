@@ -72,6 +72,7 @@ impl Component for Toasts {
         let hovering = use_state(|| 0usize);
         let social_open = use_social_open();
         let chat_allowed = use_chat_allowed();
+        let inset = crate::ads::sidebar_inset();
 
         let entries: Vec<InboxEntry> = snapshot
             .active_toast_entry_ids
@@ -79,7 +80,6 @@ impl Component for Toasts {
             .filter_map(|id| snapshot.inbox.iter().find(|e| e.id == *id).cloned())
             .collect();
 
-        crate::ads::use_ad_hold_when(!entries.is_empty());
         if entries.is_empty() {
             return rect().into_element();
         }
@@ -92,7 +92,7 @@ impl Component for Toasts {
         let mut stack = rect()
             .vertical()
             .spacing(12.)
-            .position(Position::new_global().top(TOP_PX).right(right))
+            .position(Position::new_global().top(TOP_PX).right(right + inset))
             .layer(Layer::OverlayLevel(LAYER_LEVEL));
 
         for entry in entries {

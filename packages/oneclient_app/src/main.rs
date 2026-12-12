@@ -335,7 +335,7 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
     .with_icon(LaunchConfig::window_icon(include_bytes!(
         "../icons/128x128.png"
     )))
-    .with_size(1200., 800.)
+    .with_size(1200., 840.)
     .with_min_size(800., 600.)
     .with_transparency(false)
     .with_background(Color::BLACK)

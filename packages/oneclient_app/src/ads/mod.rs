@@ -27,6 +27,8 @@ const WINDOW_CONTROLS_PX: f32 = 170.;
 
 pub const SLOT_WIDTH: f32 = 336.;
 pub const SLOT_HEIGHT: f32 = 280.;
+pub const SLOTS: usize = 5;
+pub const SIDEBAR_WIDTH: f32 = 336.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -50,7 +52,32 @@ static STATUS: LazyLock<watch::Sender<AdStatus>> =
 
 thread_local! {
     static HOLDS: Cell<usize> = const { Cell::new(0) };
-    static SLOT: Cell<Option<(Area, f32)>> = const { Cell::new(None) };
+    static SLOT: Cell<[Option<(Area, f32)>; SLOTS]> = const { Cell::new([None; SLOTS]) };
+    static OWED_WIDTH: Cell<f32> = const { Cell::new(0.) };
+}
+
+#[derive(Clone, Copy)]
+struct SidebarShown(State<bool>);
+
+pub fn use_provide_sidebar() {
+    let shown = use_state(|| false);
+    use_provide_root_context(move || SidebarShown(shown));
+}
+
+pub fn sidebar_inset() -> f32 {
+    inset(|shown| *shown.read())
+}
+
+pub fn sidebar_inset_now() -> f32 {
+    inset(|shown| *shown.peek())
+}
+
+fn inset(shown: impl FnOnce(State<bool>) -> bool) -> f32 {
+    if try_consume_root_context::<SidebarShown>().is_some_and(|sidebar| shown(sidebar.0)) {
+        SIDEBAR_WIDTH
+    } else {
+        0.
+    }
 }
 
 struct Hold;
@@ -82,27 +109,22 @@ pub fn use_ad_hold_when(active: bool) {
     use_drop(move || drop(held.take()));
 }
 
-pub fn near_slot(x: f32, y: f32, reach: f32) -> bool {
-    SLOT.get().is_some_and(|(area, _)| {
-        x + reach >= area.min_x()
-            && x - reach <= area.max_x()
-            && y + reach >= area.min_y()
-            && y - reach <= area.max_y()
-    })
+pub fn use_ad_status() -> AdStatus {
+    use_watched(&STATUS)
 }
 
-pub fn use_ad_status() -> AdStatus {
-    let mut status = use_state(|| *STATUS.borrow());
+fn use_watched<T: Copy + PartialEq + 'static>(sender: &'static watch::Sender<T>) -> T {
+    let mut value = use_state(|| *sender.borrow());
     use_hook(move || {
-        let mut changes = STATUS.subscribe();
+        let mut changes = sender.subscribe();
         spawn(async move {
             while changes.changed().await.is_ok() {
                 let next = *changes.borrow_and_update();
-                status.set_if_modified(next);
+                value.set_if_modified(next);
             }
         });
     });
-    *status.read()
+    *value.read()
 }
 
 pub fn regulation() -> Regulation {
@@ -151,21 +173,28 @@ fn sync() {}
 #[cfg(not(windows))]
 pub fn open_privacy_choices() {}
 
+fn set_slot(index: usize, slot: Option<(Area, f32)>) {
+    let mut slots = SLOT.get();
+    slots[index] = slot;
+    SLOT.set(slots);
+}
+
 #[derive(PartialEq)]
-pub struct AdSlot;
+struct AdSlot(usize);
 
 impl Component for AdSlot {
     fn render(&self) -> impl IntoElement {
+        let index = self.0;
         let paint = use_hook(|| {
-            RenderCallback::new(|ctx: &mut FillRenderContext| {
-                SLOT.set(Some((
-                    Area::new(ctx.origin, ctx.size),
-                    ctx.scale_factor as f32,
-                )));
+            RenderCallback::new(move |ctx: &mut FillRenderContext| {
+                set_slot(
+                    index,
+                    Some((Area::new(ctx.origin, ctx.size), ctx.scale_factor as f32)),
+                );
             })
         });
-        use_drop(|| {
-            SLOT.set(None);
+        use_drop(move || {
+            set_slot(index, None);
             sync();
         });
 
@@ -173,6 +202,72 @@ impl Component for AdSlot {
             .width(Size::px(SLOT_WIDTH))
             .height(Size::px(SLOT_HEIGHT))
             .background(paint)
+    }
+}
+
+fn grow_window(by: f32) {
+    OWED_WIDTH.set(OWED_WIDTH.get() + by);
+    settle_window();
+}
+
+fn settle_window() {
+    if OWED_WIDTH.get() == 0. {
+        return;
+    }
+    Platform::get().with_window(Platform::window_id(), |win| {
+        if win.is_maximized() || win.fullscreen().is_some() {
+            return;
+        }
+        let by = OWED_WIDTH.replace(0.);
+        let size = win.inner_size().to_logical::<f64>(win.scale_factor());
+        let _ = win.request_inner_size(freya::winit::dpi::LogicalSize::new(
+            size.width + f64::from(by),
+            size.height,
+        ));
+    });
+}
+
+#[derive(PartialEq)]
+pub struct AdSidebar;
+
+impl Component for AdSidebar {
+    fn render(&self) -> impl IntoElement {
+        let status = use_ad_status();
+        let mut room = use_state(|| 0f32);
+        let shown = use_hook(consume_root_context::<SidebarShown>).0;
+        use_side_effect_with_deps(&status.slot, move |&slot| {
+            let mut shown = shown;
+            if *shown.peek() != slot {
+                shown.set(slot);
+                grow_window(if slot { SIDEBAR_WIDTH } else { -SIDEBAR_WIDTH });
+            }
+        });
+        use_drop(move || {
+            let mut shown = shown;
+            if *shown.peek() {
+                shown.set(false);
+                grow_window(-SIDEBAR_WIDTH);
+            }
+        });
+        let _ = Platform::get().current_window().root_size.read();
+        settle_window();
+        if !status.slot {
+            return rect().into_element();
+        }
+
+        let fits = ((*room.read() / SLOT_HEIGHT) as usize).min(SLOTS);
+
+        rect()
+            .vertical()
+            .width(Size::px(SIDEBAR_WIDTH))
+            .height(Size::fill())
+            .cross_align(Alignment::Center)
+            .background(colors::page())
+            .on_sized(move |e: Event<SizedEventData>| {
+                room.set_if_modified(e.area.height());
+            })
+            .children((0..fits).map(|index| AdSlot(index).into_element()))
+            .into_element()
     }
 }
 

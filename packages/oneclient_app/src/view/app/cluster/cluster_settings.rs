@@ -2033,14 +2033,14 @@ impl Component for GameOptionsModal {
             .on_close(move |()| close.call(()))
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
                         rect()
                             .vertical()
                             .width(Size::px(GAME_OPTIONS_WIDTH))
-                            .max_width(Size::window_percent(92.))
+                            .max_width(crate::ui::app_width_percent(92.))
                             .spacing(16.)
                             .padding(Gaps::new_all(20.))
                             .corner_radius(rounded(16.))
@@ -2183,14 +2183,14 @@ impl Component for SyncFilesModal {
             .on_close(move |()| close.call(()))
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
                         rect()
                             .vertical()
                             .width(Size::px(SYNC_FILES_WIDTH))
-                            .max_width(Size::window_percent(92.))
+                            .max_width(crate::ui::app_width_percent(92.))
                             .spacing(16.)
                             .padding(Gaps::new_all(20.))
                             .corner_radius(rounded(16.))

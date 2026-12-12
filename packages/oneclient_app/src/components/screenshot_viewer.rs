@@ -102,7 +102,7 @@ impl Component for ScreenshotViewer {
             .on_close(move |_| scrim_close.call(()))
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .on_press(move |_| backdrop_close.call(()))
@@ -119,7 +119,7 @@ impl Component for ScreenshotViewer {
                     .child(
                         rect()
                             .vertical()
-                            .width(Size::window_percent(88.))
+                            .width(crate::ui::app_width_percent(88.))
                             .height(Size::window_percent(90.))
                             .spacing(12.)
                             .padding(Gaps::new_all(16.))

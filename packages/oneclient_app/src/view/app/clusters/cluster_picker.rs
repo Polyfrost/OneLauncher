@@ -260,7 +260,7 @@ impl Component for ClusterPickerModal {
             .on_close(self.on_close.clone())
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .on_press(move |e: Event<PressEventData>| {
@@ -272,7 +272,7 @@ impl Component for ClusterPickerModal {
                             .vertical()
                             .width(Size::px(DIALOG_W))
                             .height(Size::Inner)
-                            .max_width(Size::window_percent(95.))
+                            .max_width(crate::ui::app_width_percent(95.))
                             .max_height(Size::window_percent(85.))
                             .padding(Gaps::new(8., DIALOG_PADDING_X, 22., DIALOG_PADDING_X))
                             .spacing(14.)

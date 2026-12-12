@@ -73,7 +73,6 @@ pub fn use_overlay_claim() {
     let claims = use_hook(use_overlay_claims);
     let released = claims.clone();
 
-    crate::ads::use_ad_hold_when(true);
     use_hook(move || claims.acquire(owner));
     use_drop(move || released.release(owner));
 }
@@ -83,7 +82,6 @@ pub fn use_overlay_claim_when(active: bool) {
     let claims = use_hook(use_overlay_claims);
     let held = use_hook(|| Rc::new(Cell::new(false)));
 
-    crate::ads::use_ad_hold_when(active);
     if held.get() != active {
         held.set(active);
         if active {

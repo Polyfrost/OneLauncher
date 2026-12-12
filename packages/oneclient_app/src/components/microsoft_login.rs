@@ -191,14 +191,14 @@ pub(crate) fn login_dialog(
         .on_close(move |()| close_scrim())
         .child(
             rect()
-                .width(Size::window_percent(100.))
+                .width(crate::ui::app_width())
                 .height(Size::window_percent(100.))
                 .center()
                 .child(
                     rect()
                         .vertical()
                         .width(Size::px(420.))
-                        .max_width(Size::window_percent(90.))
+                        .max_width(crate::ui::app_width_percent(90.))
                         .max_height(Size::window_percent(90.))
                         .cross_align(Alignment::Center)
                         .spacing(18.)

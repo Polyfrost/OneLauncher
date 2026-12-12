@@ -1139,7 +1139,7 @@ impl Component for ContentBox {
                 .on_close(move |_| copies_of.set(None))
                 .child(
                     rect()
-                        .width(Size::window_percent(100.))
+                        .width(crate::ui::app_width())
                         .height(Size::window_percent(100.))
                         .on_global_file_hover(move |_| copies_of.set(None))
                         .on_pointer_press(move |_| copies_of.set(None))
@@ -1148,7 +1148,7 @@ impl Component for ContentBox {
                             rect()
                                 .vertical()
                                 .width(Size::px(720.))
-                                .max_width(Size::window_percent(90.))
+                                .max_width(crate::ui::app_width_percent(90.))
                                 .spacing(CARD_SPACING)
                                 .padding(Gaps::new_all(20.))
                                 .corner_radius(rounded(14.))

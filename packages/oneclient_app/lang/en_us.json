@@ -1834,7 +1834,7 @@
   "oneclient.components.release_migration.checking": "Checking which packages have a compatible version…",
   "oneclient.components.release_migration.clear_all": "Clear all",
   "oneclient.components.release_migration.close_target": "Close %s before migrating",
-  "oneclient.components.release_migration.copy_configs": "Copy configs",
+  "oneclient.components.release_migration.copy_configs": "Copy settings and configs",
   "oneclient.components.release_migration.copy_into": "Copy into %s",
   "oneclient.components.release_migration.dependencies.subtitle": "Installed with the packages that need them",
   "oneclient.components.release_migration.dependencies.title": "Dependencies · %s",

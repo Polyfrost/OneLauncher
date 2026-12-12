@@ -932,7 +932,7 @@ async fn ensure_content_dirs(cluster_path: &std::path::Path) -> ClusterResult<()
     Ok(())
 }
 
-const SYNCED_SETTINGS: [&str; 6] = [
+pub const SYNCED_SETTINGS: [&str; 6] = [
     "options.txt",
     "optionsof.txt",
     "optionsshaders.txt",

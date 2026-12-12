@@ -158,8 +158,8 @@ pub fn follow_game(
 
     tray::set_game_running(any);
 
-    if behaviour == LaunchBehaviour::CloseLauncher && current.is_some() && !launching {
-        quit();
+    if behaviour == LaunchBehaviour::CloseLauncher && current.is_some() && launching {
+        return previous;
     }
 
     if current == previous {
@@ -169,6 +169,7 @@ pub fn follow_game(
     match (behaviour, current.is_some()) {
         (LaunchBehaviour::HideWhilePlaying, true) => hide_window(),
         (LaunchBehaviour::HideWhilePlaying, false) => focus_window(),
+        (LaunchBehaviour::CloseLauncher, true) => quit(),
         _ => {}
     }
 

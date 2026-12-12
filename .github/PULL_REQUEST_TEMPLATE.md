@@ -1,3 +1,8 @@
+<!--
+We don't accept fully AI-generated ("vibecoded") pull requests. See
+https://github.com/Polyfrost/OneLauncher/blob/main/CONTRIBUTING.md#ai-generated-contributions
+-->
+
 ## Description
 
 <!-- Describe your changes in detail along with its rationale -->
@@ -22,3 +27,7 @@ Does this PR require updates to the documentation at docs.polyfrost.org?
 * No
   * Are you sure? If so, nothing to do here.
 -->
+
+## Checklist
+
+- [ ] I wrote this change myself, or I understand every part of it and can explain it without an AI tool

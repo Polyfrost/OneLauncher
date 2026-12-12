@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -8,13 +9,15 @@ use oneclient_core::{LogKind, LogLevel};
 
 use crate::components::LogViewer;
 use crate::hooks::{
-    try_cluster_logs, use_cluster, use_cluster_logs, use_game_snapshot, use_log_action,
-    use_upload_log,
+    invalidate_logs_queries, try_cluster_logs, use_cluster, use_cluster_logs, use_game_snapshot,
+    use_log_action, use_upload_log,
 };
 use crate::i18n::t;
 use crate::layout::cluster_content;
 use crate::theme::{colors, text_size};
-use crate::view::app::cluster::logs::{Confirm, LevelFilter, confirm_overlay, viewer_controls};
+use crate::view::app::cluster::logs::{
+    Confirm, LevelFilter, ThreadDumpButton, confirm_overlay, viewer_controls,
+};
 
 use super::cluster_not_found;
 
@@ -31,7 +34,8 @@ impl Component for ProcessLogs {
 
         let mut search = use_state(String::new);
         let mut level = use_state(|| LevelFilter::All);
-        let confirm = use_state(|| None::<Confirm>);
+        let mut confirm = use_state(|| None::<Confirm>);
+        let mut dump_path = use_state(|| None::<PathBuf>);
         let search_id = use_a11y();
         let filter = use_hook(|| Rc::new(RefCell::new(LiveLogFilter::new())));
 
@@ -41,6 +45,7 @@ impl Component for ProcessLogs {
         };
 
         let active = game.stage(self.cluster_id).is_some();
+        let running = game.is_running(self.cluster_id);
 
         let output_path = try_cluster_logs(&logs_query)
             .unwrap_or_default()
@@ -61,18 +66,42 @@ impl Component for ProcessLogs {
                 })
             });
 
+            let dump_button = running.then(|| {
+                ThreadDumpButton::button(
+                    self.cluster_id,
+                    EventHandler::new(move |(path, too_long)| {
+                        spawn(async move {
+                            invalidate_logs_queries().await;
+                        });
+                        dump_path.set(Some(path));
+                        confirm.set(Some(if too_long {
+                            Confirm::UploadTooLong
+                        } else {
+                            Confirm::Upload
+                        }));
+                    }),
+                )
+            });
+
             LogViewer::new(t("oneclient.cluster.process_logs.title"), visible)
                 .numbers(numbers)
                 .on_jump(on_jump)
                 .streaming(true)
-                .actions(viewer_controls(
-                    search,
-                    level,
-                    confirm,
-                    has_log,
-                    output_path.clone().filter(|_| has_log),
-                    search_id,
-                ))
+                .actions(
+                    rect()
+                        .horizontal()
+                        .spacing(10.)
+                        .cross_align(Alignment::Center)
+                        .maybe_child(dump_button)
+                        .child(viewer_controls(
+                            search,
+                            level,
+                            confirm,
+                            has_log,
+                            output_path.clone().filter(|_| has_log),
+                            search_id,
+                        )),
+                )
                 .into_element()
         } else {
             *filter.borrow_mut() = LiveLogFilter::new();
@@ -83,11 +112,20 @@ impl Component for ProcessLogs {
             .child(body)
             .maybe_child(
                 (*confirm.read())
-                    .zip(output_path)
+                    .zip(confirm_target(&dump_path.read(), output_path))
                     .map(|(kind, path)| confirm_overlay(kind, confirm, action, upload, path)),
             )
             .into_element()
     }
+}
+
+/// A dump just written is the file being uploaded or cleared, the selected log is
+/// only the fallback while no dump has been taken this session
+fn confirm_target(
+    dump_path: &Option<PathBuf>,
+    output_path: Option<PathBuf>,
+) -> Option<PathBuf> {
+    dump_path.clone().or(output_path)
 }
 
 /// Original line numbers of the visible lines, `None` when unfiltered
@@ -187,6 +225,22 @@ impl LiveLogFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_requested_dump_is_the_file_that_gets_confirmed() {
+        assert_eq!(
+            confirm_target(
+                &Some(PathBuf::from("thread-dump.log")),
+                Some(PathBuf::from("latest.log"))
+            ),
+            Some(PathBuf::from("thread-dump.log"))
+        );
+        assert_eq!(
+            confirm_target(&None, Some(PathBuf::from("latest.log"))),
+            Some(PathBuf::from("latest.log"))
+        );
+        assert_eq!(confirm_target(&None, None), None);
+    }
 
     #[test]
     fn appended_lines_inherit_the_previous_log_level() {

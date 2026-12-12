@@ -185,7 +185,7 @@ pub fn clusters_pinned_to_java(
                 })
             })
         })
-        .map(|cluster| cluster.name.clone())
+        .map(Cluster::display_name)
         .collect()
 }
 

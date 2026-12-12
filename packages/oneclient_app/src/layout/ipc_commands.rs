@@ -6,6 +6,7 @@ use freya::router::*;
 use crate::hooks::use_dispatch;
 use crate::platform;
 use crate::routes::Route;
+use crate::theme;
 use oneclient_cli::ipc::{self, Incoming, IpcCommand};
 
 thread_local! {
@@ -85,6 +86,11 @@ pub fn use_ipc_commands() {
                     IpcCommand::ImportShare(code) => {
                         platform::focus_window();
                         dispatch.request_share_import(code);
+                    }
+                    IpcCommand::Theme(id) => {
+                        if theme::is_known(&id) {
+                            dispatch.edit_settings(|settings| settings.theme = id);
+                        }
                     }
                     IpcCommand::Logs => {
                         platform::focus_window();

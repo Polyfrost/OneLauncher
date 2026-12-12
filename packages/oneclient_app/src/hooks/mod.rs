@@ -27,7 +27,7 @@ pub use search_targets::{
     SearchTargets, use_provide_search_targets, use_search_target, use_search_targets,
 };
 pub use selection::{Selection, use_selection};
-pub use view_state::{PersistedView, use_view_state};
+pub use view_state::{PersistedView, use_view_state, use_view_state_with_default};
 
 pub use active_cluster::{
     ActiveClusterState, BROWSER_COMPAT_DEFAULT, BrowserCompatState, BrowserStateStore,
@@ -183,6 +183,14 @@ pub fn use_relocation() -> RelocationState {
 
 pub fn use_settings_snapshot() -> SettingsState {
     use_radio(AppChannel::Settings).read().settings.clone()
+}
+
+pub(crate) fn use_fullscreen_workspaces() -> bool {
+    use_radio(AppChannel::Settings)
+        .read()
+        .settings
+        .settings
+        .fullscreen_workspaces
 }
 
 /// Built on read not published on write cloning the inbox on every one of a

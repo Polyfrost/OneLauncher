@@ -5,7 +5,7 @@ use crate::hooks::use_search_target;
 use crate::i18n::t;
 use crate::keyboard_shortcuts::app_shortcut;
 use crate::platform::type_line_break;
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, glass, rounded, text_size};
 use crate::ui::clamp_to_window;
 
 const GAP_VERT: f32 = 8.0;
@@ -24,6 +24,16 @@ fn text_input(value: impl Into<WritableSetter<String>>) -> Input {
         .focus_border_fill(colors::component_border_pressed())
         .color(colors::fg_primary())
         .placeholder_color(colors::fg_secondary())
+}
+
+/// Freya draws the caret over the start of the placeholder, so without a leading space it covers
+/// part of the first letter
+fn clear_of_caret(placeholder: &str) -> String {
+    if placeholder.is_empty() {
+        String::new()
+    } else {
+        format!(" {placeholder}")
+    }
 }
 
 pub fn validate_number(validator: InputValidator) {
@@ -110,7 +120,7 @@ impl TextInput {
     pub fn placeholder(mut self, placeholder: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         let placeholder = placeholder.into();
         self.placeholder = placeholder.to_string();
-        self.input = self.input.placeholder(placeholder);
+        self.input = self.input.placeholder(clear_of_caret(&placeholder));
         self
     }
 
@@ -322,9 +332,7 @@ impl Component for TextInput {
         card.style_mut().clone_from(&self.style);
 
         let sizer = self.max_grow.map(|max| {
-            card = card
-                .clone()
-                .height(Size::px(text_height().ceil().min(max)));
+            card = card.clone().height(Size::px(text_height().ceil().min(max)));
 
             let text = self.value.read().clone();
             rect()
@@ -349,6 +357,10 @@ impl Component for TextInput {
         });
 
         let mut input = self.input.clone();
+        // Single-line fields join the PolyGlass capsule; a text area keeps its soft rectangle
+        if !self.multiline {
+            input = input.corner_radius(glass::control_radius(8.));
+        }
         if self.search || self.clearable {
             input = input.a11y_id(field_id);
         }
@@ -525,9 +537,7 @@ mod tests {
     }
 
     fn paragraphs(test: &TestingRunner) -> Vec<Area> {
-        test.find_many(|node, element| {
-            Paragraph::try_downcast(element).map(|_| node.layout().area)
-        })
+        test.find_many(|node, element| Paragraph::try_downcast(element).map(|_| node.layout().area))
     }
 
     fn input_height(test: &TestingRunner) -> f32 {
@@ -605,11 +615,7 @@ mod tests {
         assert!((paragraphs(&test)[1].max_y() - 114.).abs() <= 1.);
 
         for _ in 0..25 {
-            press(
-                &mut test,
-                Key::Named(NamedKey::ArrowUp),
-                Modifiers::empty(),
-            );
+            press(&mut test, Key::Named(NamedKey::ArrowUp), Modifiers::empty());
         }
         assert_eq!(paragraphs(&test)[1].min_y(), 0.);
         enter(&mut test, Modifiers::SHIFT);

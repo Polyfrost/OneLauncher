@@ -1,4 +1,6 @@
-use oneclient_content::packages::PackageStore;
+use std::collections::HashSet;
+
+use oneclient_core::LauncherState;
 use oneclient_events::Level;
 
 use crate::components::IconType;
@@ -13,9 +15,10 @@ pub async fn cluster_display_name(
     cluster_id: i64,
     services: &oneclient_core::LauncherServices,
 ) -> String {
-    PackageStore::get_cluster(cluster_id, &services.content())
+    oneclient_core::clusters::ClusterManager::new(services.db.clone())
+        .get(cluster_id)
         .await
-        .map(|cluster| cluster.name)
+        .map(|cluster| crate::utils::instance_display_name(&cluster))
         .unwrap_or_else(|_| t("oneclient.install.cluster_fallback").to_string())
 }
 
@@ -206,7 +209,173 @@ pub async fn pending_optional_group(
     })
 }
 
-pub use oneclient_core::install::{IncompatibleMode, InstallBlocked, InstallText, PackageInstall};
+
+#[derive(Debug, Default)]
+pub struct UndoReport {
+    pub target: String,
+    pub target_removed: bool,
+    /// Names, in the order they were taken out
+    pub removed: Vec<String>,
+    /// Dependencies something else now needs or that changed since the install
+    pub kept: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Keep a target and its dependencies together if the target is no longer safe to remove.
+pub async fn undo_install(state: &LauncherState, undo: &InstallUndo) -> UndoReport {
+    let content = state.services.content();
+    let mut report = UndoReport {
+        target: undo.target_name().to_string(),
+        ..UndoReport::default()
+    };
+    let result = remove_install_group(undo, &content, &mut report).await;
+    if let Err(err) = &result {
+        tracing::warn!(cluster_id = undo.cluster_id, %err, "failed to undo a package install");
+    }
+    if !report.target_removed
+        && let Some(target) = undo.packages.first()
+    {
+        let link = oneclient_db::dao::artifact::matches_manual_artifact_link(
+            &content.db,
+            undo.cluster_id,
+            &target.hash,
+            &target.added_at,
+        )
+        .await
+        .map_err(Into::into);
+        report.error = undo_failure_message(result, link);
+    }
+    report
+}
+
+fn undo_failure_message(result: anyhow::Result<()>, link: anyhow::Result<bool>) -> Option<String> {
+    use oneclient_content::{ContentError, packages::PackageError};
+    if matches!(link, Ok(false))
+        || matches!(
+            result.as_ref().err().and_then(|err| err.downcast_ref()),
+            Some(ContentError::Package(PackageError::ClusterNotFound(_)))
+        )
+    {
+        return None;
+    }
+    Some(result.err().or_else(|| link.err()).map_or_else(
+        || t("oneclient.actions.undo.link_kept").to_string(),
+        |err| err.to_string(),
+    ))
+}
+
+async fn remove_install_group(
+    undo: &InstallUndo,
+    content: &oneclient_content::ContentCtx,
+    report: &mut UndoReport,
+) -> anyhow::Result<()> {
+    use oneclient_content::{bundles, packages};
+    use oneclient_db::dao::artifact as artifacts;
+
+    let Some(target) = undo.packages.first() else {
+        return Ok(());
+    };
+    let cluster_id = undo.cluster_id;
+    if !bundles::can_undo_artifact(cluster_id, &target.hash, &target.added_at, content).await? {
+        return Ok(());
+    }
+
+    // Don't undo a dependency between resolution and linking in this instance.
+    let _instance = oneclient_content::packages::instance_package_guard(cluster_id).await;
+    // Provider requests can be slow. Backfill before taking the global guard, then
+    // verify that every currently linked remote package can be checked.
+    packages::ensure_cluster_dependencies(cluster_id, content).await?;
+    let _exclusive = packages::exclusive_package_mutation_guard().await;
+
+    let mut candidates = HashSet::new();
+    for package in &undo.packages {
+        if bundles::can_undo_artifact(cluster_id, &package.hash, &package.added_at, content).await?
+        {
+            candidates.insert(package.hash.as_str());
+        }
+    }
+    if !candidates.contains(target.hash.as_str()) {
+        return Ok(());
+    }
+
+    let missing = artifacts::list_releases_missing_dependencies(&content.db, cluster_id).await?;
+    if missing
+        .iter()
+        .any(|release| release.provider != packages::ProviderId::Local as i64)
+    {
+        anyhow::bail!(t("oneclient.actions.undo.dependencies_unverified"));
+    }
+
+    let mut blocked =
+        packages::dependents::removal_blockers(cluster_id, &candidates, content).await?;
+    let candidate_mods: HashSet<_> = undo
+        .packages
+        .iter()
+        .filter(|package| {
+            package.content_type == packages::ContentType::Mod
+                && candidates.contains(package.hash.as_str())
+                && !blocked.contains_key(&package.hash)
+        })
+        .map(|package| package.hash.as_str())
+        .collect();
+    if !candidate_mods.is_empty()
+        && packages::store::undo::local_mods_may_need(cluster_id, &candidate_mods, content).await?
+    {
+        if candidate_mods.contains(target.hash.as_str()) {
+            anyhow::bail!(t("oneclient.actions.undo.local_dependencies_unverified"));
+        }
+        candidates.retain(|hash| !candidate_mods.contains(hash));
+        blocked = packages::dependents::removal_blockers(cluster_id, &candidates, content).await?;
+    }
+
+    if let Some(dependents) = blocked.get(&target.hash) {
+        let names = dependents
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::bail!(tf(
+            "oneclient.actions.undo.required",
+            &[&target.name, &names]
+        ));
+    }
+
+    let (remove, keep): (Vec<_>, Vec<_>) = undo.packages.iter().partition(|package| {
+        candidates.contains(package.hash.as_str()) && !blocked.contains_key(&package.hash)
+    });
+    let links: Vec<_> = remove
+        .iter()
+        .map(|p| (p.hash.as_str(), p.added_at.as_str()))
+        .collect();
+    if bundles::detach_undo_artifacts(cluster_id, &links, content).await? {
+        report.target_removed = true;
+        report.removed = remove
+            .into_iter()
+            .map(|package| package.name.clone())
+            .collect();
+        report.kept = keep
+            .into_iter()
+            .map(|package| package.name.clone())
+            .collect();
+    }
+    Ok(())
+}
+
+fn installed_label(name: &str, version_number: &str) -> String {
+    let version = version_number.trim();
+    if version.is_empty() {
+        name.to_string()
+    } else if version.to_lowercase().contains(&name.to_lowercase()) {
+        version.to_string()
+    } else {
+        format!("{name} {version}")
+    }
+}
+
+pub use oneclient_core::install::{
+    IncompatibleMode, InstallBlocked, InstallText, InstallUndo, PackageInstall,
+    install_package_with,
+};
 
 pub const TEXT: InstallText = InstallText {
     installing: |name| tf("oneclient.install.installing", &[&name]),
@@ -216,6 +385,8 @@ pub const TEXT: InstallText = InstallText {
     datapack_target: |name, world| tf("oneclient.install.datapack.target", &[&name, &world]),
     datapack_no_file: || t("oneclient.install.datapack.no_file").to_string(),
     datapack_not_zip: || t("oneclient.install.datapack.not_zip").to_string(),
+    datapack_incompatible: |name| tf("oneclient.components.incompatible_install.body", &[&name]),
+    installed_label,
     added: |name| tf("oneclient.install.added", &[&name]),
     added_with_dependencies: |name, count| {
         if count == 1 {
@@ -233,3 +404,52 @@ pub const TEXT: InstallText = InstallText {
     could_not_add: |missing| tf("oneclient.install.could_not_add", &[&missing]),
     live_deferred: || t("oneclient.install.live_deferred").to_string(),
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_retries_a_missing_jar_when_the_exact_install_link_still_exists() {
+        use oneclient_content::{ContentError, packages::PackageError};
+        use std::io::{Error, ErrorKind};
+
+        for error in [
+            ContentError::from(PackageError::ArtifactMissing("hash".into())),
+            ContentError::from(polyio::IOError::PathIOError {
+                source: Error::from(ErrorKind::NotFound),
+                path: "unrelated.jar".into(),
+            }),
+            ContentError::from(Error::from(ErrorKind::PermissionDenied)),
+        ] {
+            assert!(undo_failure_message(Err(error.into()), Ok(true)).is_some());
+        }
+        let error = ContentError::from(Error::from(ErrorKind::NotFound));
+        assert!(undo_failure_message(Err(error.into()), Ok(false)).is_none());
+        let error = ContentError::from(PackageError::ClusterNotFound(1));
+        assert!(undo_failure_message(Err(error.into()), Ok(true)).is_none());
+        assert!(undo_failure_message(Ok(()), Ok(true)).is_some());
+        assert!(
+            undo_failure_message(Ok(()), Err(anyhow::anyhow!("database unavailable"))).is_some()
+        );
+        assert!(undo_failure_message(Ok(()), Ok(false)).is_none());
+    }
+
+    #[test]
+    fn the_install_notice_names_the_resolved_version() {
+        assert_eq!(installed_label("Sodium", "0.6.0"), "Sodium 0.6.0");
+        assert_eq!(installed_label("Sodium", "sodium-0.6.0"), "sodium-0.6.0");
+        assert_eq!(installed_label("Sodium", " "), "Sodium");
+    }
+    #[tokio::test]
+    async fn undo_waits_for_in_flight_package_mutations() {
+        let install = oneclient_content::packages::package_mutation_guard().await;
+        let mut undo =
+            std::pin::pin!(oneclient_content::packages::exclusive_package_mutation_guard());
+        assert!(futures_util::poll!(&mut undo).is_pending());
+
+        drop(install);
+        let _undo = undo.await;
+    }
+
+}

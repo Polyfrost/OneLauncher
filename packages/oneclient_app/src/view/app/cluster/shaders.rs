@@ -14,7 +14,7 @@ use super::package_manager::{
     PackageManager, bundle_categories, bundle_packages, folder_pack_rows, use_content_meta,
 };
 use super::textures::PacksFolderWatch;
-use crate::hooks::use_cluster;
+use crate::hooks::{query_is_loading, use_cluster};
 
 #[derive(PartialEq)]
 pub struct ClusterShaders {
@@ -30,6 +30,7 @@ impl Component for ClusterShaders {
         let folder_packs = use_folder_packs(self.cluster_id, ContentType::Shader);
         let bundle_items = bundles_with_status_items(&bundles);
         let content_items = cluster_content_items(&content);
+        let loading = query_is_loading(&content);
         let meta = use_content_meta(&content_items, &bundle_items, ContentType::Shader);
 
         let Some(cluster) = use_cluster(self.cluster_id) else {
@@ -59,6 +60,7 @@ impl Component for ClusterShaders {
                     items,
                     all_categories,
                 )
+                .loading(loading)
                 .into_element(),
             )
             .into_element()

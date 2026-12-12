@@ -128,6 +128,15 @@ impl Cluster {
         self.user_created || self.name != self.default_name()
     }
 
+    /// The launcher's display name for a built-in OneClient instance.
+    pub fn display_name(&self) -> String {
+        if self.kind == ClusterKind::OneClient && !self.has_own_name() {
+            format!("{} OneClient {}", self.mc_version, self.mc_loader)
+        } else {
+            self.name.clone()
+        }
+    }
+
     pub fn try_from_row(row: ClusterRow) -> Result<Self, ClusterError> {
         let mc_loader = GameLoader::from_repr(row.mc_loader as u8)
             .ok_or(ClusterError::InvalidLoader(row.mc_loader))?;

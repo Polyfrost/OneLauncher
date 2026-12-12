@@ -4,6 +4,11 @@ use oneclient_content::packages::PackageStore;
 
 use crate::LauncherState;
 
+mod undo_plan;
+
+use undo_plan::{ClusterSnapshot, plan_undo};
+pub use undo_plan::{InstallUndo, UndoPackage};
+
 /// What an install says to the user, so each frontend can word it in its own language
 pub struct InstallText {
     pub installing: fn(&str) -> String,
@@ -11,6 +16,8 @@ pub struct InstallText {
     pub datapack_target: fn(&str, &str) -> String,
     pub datapack_no_file: fn() -> String,
     pub datapack_not_zip: fn() -> String,
+    pub datapack_incompatible: fn(&str) -> String,
+    pub installed_label: fn(&str, &str) -> String,
     pub added: fn(&str) -> String,
     pub added_with_dependencies: fn(&str, usize) -> String,
     pub could_not_add: fn(&str) -> String,
@@ -26,6 +33,8 @@ impl InstallText {
         datapack_not_zip: || {
             "This version is a mod, not a data pack. Pick a .zip version instead".to_string()
         },
+        datapack_incompatible: |name| format!("{name} is incompatible with this instance"),
+        installed_label: |name, _| name.to_string(),
         added: |name| format!("Added {name}."),
         added_with_dependencies: |name, count| {
             format!(
@@ -48,6 +57,8 @@ pub struct PackageInstall {
     /// The game is open but could not take the package, so the toast must not
     /// claim it is there now
     pub live_deferred: bool,
+    /// Exact new links from an install whose frontend requested Undo.
+    pub undo: Option<InstallUndo>,
 }
 
 pub struct FlaggedInstall {
@@ -90,6 +101,7 @@ impl PackageInstall {
             dependencies: Vec::new(),
             missing_dependencies: Vec::new(),
             live_deferred: false,
+            undo: None,
         }
     }
 }
@@ -150,7 +162,39 @@ pub async fn install_package(
     incompatible: IncompatibleMode,
     text: &InstallText,
 ) -> Result<PackageInstall, InstallBlocked> {
+    install_package_with(
+        state,
+        provider,
+        project_id,
+        version_id,
+        cluster_id,
+        world,
+        allow_flagged,
+        incompatible,
+        false,
+        text,
+    )
+    .await
+}
+
+/// `offer_undo` is for installs the user chose by hand in the browser. Worlds
+/// are never undoable because a data pack is copied into the world's own
+/// folder, which has no record to take back
+#[allow(clippy::too_many_arguments)]
+pub async fn install_package_with(
+    state: &Arc<LauncherState>,
+    provider: oneclient_content::packages::ProviderId,
+    project_id: &str,
+    version_id: &str,
+    cluster_id: i64,
+    world: Option<String>,
+    allow_flagged: bool,
+    incompatible: IncompatibleMode,
+    offer_undo: bool,
+    text: &InstallText,
+) -> Result<PackageInstall, InstallBlocked> {
     let _write = crate::busy::ClusterWrite::take(cluster_id);
+    let _instance = oneclient_content::packages::instance_package_guard(cluster_id).await;
     let lookup = async {
         let provider_impl = state.services.packages.get(provider)?;
         let project = provider_impl
@@ -173,6 +217,28 @@ pub async fn install_package(
             content_type: oneclient_content::packages::ContentType::DataPack,
             ..project
         };
+        if incompatible != IncompatibleMode::Allow {
+            match PackageStore::check_compatible(
+                &project,
+                &version,
+                cluster_id,
+                &state.services.content(),
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) if incompatible == IncompatibleMode::Ask => {
+                    return Err(InstallBlocked::Incompatible { name: project.name });
+                }
+                Ok(false) => {
+                    return Ok(PackageInstall::failed(anyhow::anyhow!((text
+                        .datapack_incompatible)(
+                        &project.name
+                    ))));
+                }
+                Err(err) => return Ok(PackageInstall::failed(err.into())),
+            }
+        }
         return Ok(
             install_datapack(state, provider, &project, &version, cluster_id, world, text).await,
         );
@@ -234,6 +300,14 @@ pub async fn install_package(
         ));
     }
 
+    let baseline = if offer_undo
+        && project.content_type != oneclient_content::packages::ContentType::Modpack
+    {
+        ClusterSnapshot::take(cluster_id, state).await
+    } else {
+        None
+    };
+
     let session = oneclient_events::GroupedProgressSession::start(
         &state.services.events,
         (text.installing)(&project.name),
@@ -252,6 +326,7 @@ pub async fn install_package(
     );
 
     let mut installed_dependencies = Vec::new();
+    let mut undo_dependencies = Vec::new();
     let mut missing_dependencies = resolution.unresolved;
 
     // Dependencies first so the package is never in a cluster without them however the run ends
@@ -266,7 +341,7 @@ pub async fn install_package(
             oneclient_events::TaskCategory::Packages,
         );
 
-        let result = PackageStore::install_to_cluster(
+        let result = PackageStore::install_to_cluster_recording_undo(
             provider,
             &dependency.project,
             &dependency.version,
@@ -281,9 +356,21 @@ pub async fn install_package(
         child.finish();
 
         match result {
-            Ok((artifact, _)) => {
+            Ok((artifact, _, added_at)) => {
                 mark_new(cluster_id, &artifact.hash, state).await;
                 installed_dependencies.push(dependency.project.name.clone());
+                if baseline.is_some()
+                    && let Some(added_at) = added_at
+                {
+                    undo_dependencies.push(UndoPackage {
+                        provider,
+                        project_id: dependency.project.id.clone(),
+                        hash: artifact.hash,
+                        name: dependency.project.name.clone(),
+                        content_type: dependency.project.content_type,
+                        added_at,
+                    });
+                }
             }
             Err(err) => {
                 tracing::warn!(
@@ -304,7 +391,7 @@ pub async fn install_package(
 
     // An explicit install switches a link the user had turned off back on
     let result = async {
-        let (artifact, _) = PackageStore::install_to_cluster(
+        let (artifact, _, added_at) = PackageStore::install_to_cluster_recording_undo(
             provider,
             &project,
             &version,
@@ -315,6 +402,7 @@ pub async fn install_package(
             &content,
         )
         .await?;
+        let _mutation = oneclient_content::packages::package_mutation_guard().await;
         let live = oneclient_content::bundles::set_artifact_enabled_to(
             cluster_id,
             &artifact.hash,
@@ -322,7 +410,7 @@ pub async fn install_package(
             &content,
         )
         .await?;
-        Ok::<_, oneclient_content::ContentError>((artifact, live))
+        Ok::<_, oneclient_content::ContentError>((artifact, live, added_at))
     }
     .await;
 
@@ -330,19 +418,35 @@ pub async fn install_package(
 
     let live_deferred = matches!(
         result,
-        Ok((_, oneclient_content::packages::LiveSync::Deferred))
+        Ok((_, oneclient_content::packages::LiveSync::Deferred, _))
     ) && state.games.is_active(cluster_id);
 
-    if let Ok((artifact, _)) = &result {
+    let mut undo = None;
+    if let Ok((artifact, _, added_at)) = &result {
         mark_new(cluster_id, &artifact.hash, state).await;
+        if let Some(added_at) = added_at {
+            let target = UndoPackage {
+                provider,
+                project_id: project.id.clone(),
+                hash: artifact.hash.clone(),
+                name: project.name.clone(),
+                content_type: project.content_type,
+                added_at: added_at.clone(),
+            };
+            undo = plan_undo(baseline.as_ref(), cluster_id, target, undo_dependencies);
+        }
     }
 
     Ok(PackageInstall {
         session_id: Some(session.detach()),
-        result: result.map(|_| project.name).map_err(anyhow::Error::from),
+        // Names the version that was picked, so an install resolved for the chosen instance says which
+        result: result
+            .map(|_| (text.installed_label)(&project.name, &version.version_number))
+            .map_err(anyhow::Error::from),
         dependencies: installed_dependencies,
         missing_dependencies,
         live_deferred,
+        undo,
     })
 }
 
@@ -394,10 +498,14 @@ async fn install_datapack(
 
     PackageInstall {
         session_id: Some(session.detach()),
-        result: result.map(|()| (text.datapack_target)(&project.name, &world)),
+        result: result.map(|()| {
+            let label = (text.installed_label)(&project.name, &version.version_number);
+            (text.datapack_target)(&label, &world)
+        }),
         dependencies: Vec::new(),
         missing_dependencies: Vec::new(),
         live_deferred: false,
+        undo: None,
     }
 }
 
@@ -497,6 +605,7 @@ pub async fn enable_optional_mods(
     let mut installed = 0usize;
     let mut applied: Vec<i64> = Vec::new();
     for cluster_id in &clusters {
+        let _mutation = oneclient_content::packages::package_mutation_guard().await;
         match crate::apply_bundle_updates_with(
             *cluster_id,
             state.bundles.as_ref(),

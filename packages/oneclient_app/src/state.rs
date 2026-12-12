@@ -286,7 +286,8 @@ pub struct RelocationState {
 /// In-flight installs so the button that started one stays disabled until it lands
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InstallState {
-    pending: HashSet<(i64, ProviderId, String)>,
+    pending: HashMap<(i64, ProviderId, String), usize>,
+    package_requests: HashSet<PackageInstallKey>,
     missing_lookups: HashSet<(i64, String)>,
     missing_found: HashMap<(i64, String), String>,
     pub flagged: Option<FlaggedInstallPrompt>,
@@ -294,6 +295,15 @@ pub struct InstallState {
     pub modpack_busy: bool,
     pub modpack_project: Option<(ProviderId, String)>,
     pub modpack_cluster: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PackageInstallKey {
+    pub cluster_id: i64,
+    pub provider: ProviderId,
+    pub project_id: String,
+    pub version_id: String,
+    pub world: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -304,6 +314,7 @@ pub struct IncompatibleInstallPrompt {
     pub version_id: String,
     pub name: String,
     pub allow_flagged: bool,
+    pub world: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -369,13 +380,44 @@ impl InstallState {
         }
     }
 
+    pub(crate) fn has_package_request(&self, request: &PackageInstallKey) -> bool {
+        self.package_requests.contains(request)
+    }
+
+    pub(crate) fn begin_package_request(&mut self, request: &PackageInstallKey) -> bool {
+        if !self.package_requests.insert(request.clone()) {
+            return false;
+        }
+        self.begin(
+            request.cluster_id,
+            request.provider,
+            request.project_id.clone(),
+        );
+        true
+    }
+
+    pub(crate) fn finish_package_request(&mut self, request: &PackageInstallKey) {
+        if self.package_requests.remove(request) {
+            self.finish(request.cluster_id, request.provider, &request.project_id);
+        }
+    }
+
     pub fn begin(&mut self, cluster_id: i64, provider: ProviderId, project_id: String) {
-        self.pending.insert((cluster_id, provider, project_id));
+        *self
+            .pending
+            .entry((cluster_id, provider, project_id))
+            .or_default() += 1;
     }
 
     pub fn finish(&mut self, cluster_id: i64, provider: ProviderId, project_id: &str) {
-        self.pending
-            .remove(&(cluster_id, provider, project_id.to_string()));
+        let key = (cluster_id, provider, project_id.to_string());
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.pending.entry(key) {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
     }
 
     #[must_use]
@@ -405,13 +447,13 @@ impl InstallState {
 
     #[must_use]
     pub fn cluster_installing(&self, cluster_id: i64) -> bool {
-        self.pending.iter().any(|(id, _, _)| *id == cluster_id)
+        self.pending.keys().any(|(id, _, _)| *id == cluster_id)
     }
 
     #[must_use]
     pub fn is_installing(&self, cluster_id: i64, provider: ProviderId, project_id: &str) -> bool {
         self.pending
-            .contains(&(cluster_id, provider, project_id.to_string()))
+            .contains_key(&(cluster_id, provider, project_id.to_string()))
     }
 }
 
@@ -852,7 +894,7 @@ mod tests {
     fn crash(cluster_id: i64, title: &str) -> oneclient_events::GameCrash {
         oneclient_events::GameCrash {
             cluster_id,
-            cluster_name: format!("Cluster {cluster_id}"),
+            cluster_name: format!("Instance {cluster_id}"),
             title: title.to_string(),
             exit: String::new(),
             played_secs: 0,
@@ -895,6 +937,30 @@ mod tests {
 
         game.clear_crash(1);
         assert!(game.current_crash().is_none());
+    }
+
+    #[test]
+    fn an_identical_package_request_is_only_started_once_until_it_finishes() {
+        let mut installs = InstallState::default();
+        let request = PackageInstallKey {
+            cluster_id: 1,
+            provider: ProviderId::Modrinth,
+            project_id: "pack".into(),
+            version_id: "one".into(),
+            world: Some("first".into()),
+        };
+        let other_world = PackageInstallKey {
+            world: Some("second".into()),
+            ..request.clone()
+        };
+        assert!(installs.begin_package_request(&request));
+        assert!(!installs.begin_package_request(&request));
+        assert!(installs.begin_package_request(&other_world));
+        installs.finish_package_request(&request);
+        assert!(installs.is_installing(1, ProviderId::Modrinth, "pack"));
+        installs.finish_package_request(&other_world);
+        assert!(!installs.is_installing(1, ProviderId::Modrinth, "pack"));
+        assert!(installs.begin_package_request(&request));
     }
 
     #[test]

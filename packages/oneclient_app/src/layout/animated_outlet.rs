@@ -3,8 +3,12 @@ use freya::prelude::*;
 use freya::router::*;
 
 use super::app_shell::{appshell_overlay, back_button, hides_overlay, navigate_back};
+use super::workspace_dialog::{
+    PAGE_BACK_HEIGHT, RoutedPage, WorkspaceDialog, WorkspacePage, WorkspacePopup, dismiss,
+    full_page_frame, page_gutter, render_full_page, use_workspace_presentation_motion,
+};
 use crate::Route;
-use crate::hooks::{use_overlay_claims, use_search_targets};
+use crate::hooks::{use_fullscreen_workspaces, use_overlay_claims, use_search_targets};
 use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
 use crate::theme;
 use crate::ui::entrance_motion_layer;
@@ -14,91 +18,63 @@ enum Enter {
     None,
     Up,
     Fade,
-}
-
-/// This outlet must stay still for these the shell runs its own content-only
-/// transition else the sidebar animates along with the page
-fn is_sidebar_route(route: &Route) -> bool {
-    matches!(
-        route,
-        Route::SettingsAppearance {}
-            | Route::SettingsThemeEditor { .. }
-            | Route::SettingsMinecraft {}
-            | Route::SettingsAccounts {}
-            | Route::SettingsLauncher {}
-            | Route::SettingsJava {}
-            | Route::SettingsStorage {}
-            | Route::SettingsApis {}
-            | Route::SettingsLanguage {}
-            | Route::SettingsDeveloper {}
-            | Route::SettingsChangelog {}
-    )
-}
-
-fn is_cluster_route(route: &Route) -> bool {
-    matches!(
-        route,
-        Route::ClusterOverview { .. }
-            | Route::ClusterLogs { .. }
-            | Route::ProcessLogs { .. }
-            | Route::ClusterScreenshots { .. }
-            | Route::ClusterMods { .. }
-            | Route::ClusterShaders { .. }
-            | Route::ClusterTextures { .. }
-            | Route::ClusterWorlds { .. }
-            | Route::ClusterDataPacks { .. }
-            | Route::ClusterLitematica { .. }
-            | Route::ClusterSettings { .. }
-    )
-}
-
-/// Checks if it should go back to home or somewhere else
-fn escape_exits_section(route: &Route) -> bool {
-    is_cluster_route(route) || is_sidebar_route(route)
+    Slide,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EscapeAction {
     /// The root screen has nothing above it so Escape must not walk history
     Ignore,
-    ExitSection,
+    HomeStack,
     Back,
+    CloseWorkspace,
 }
 
-fn escape_action(route: &Route) -> EscapeAction {
+fn escape_action(route: &Route, fullscreen: bool) -> EscapeAction {
     if matches!(route, Route::Home {}) {
-        EscapeAction::Ignore
-    } else if escape_exits_section(route) {
-        EscapeAction::ExitSection
+        EscapeAction::HomeStack
+    } else if WorkspaceDialog::for_route(route).is_some() {
+        if fullscreen {
+            EscapeAction::CloseWorkspace
+        } else {
+            EscapeAction::Ignore
+        }
     } else {
         EscapeAction::Back
     }
 }
 
-/// Escape belongs to whatever the user is typing in before it belongs to the
-/// router so a search field does not throw the page away mid-word
-fn is_text_entry(role: AccessibilityRole) -> bool {
-    matches!(
-        role,
-        AccessibilityRole::TextInput
-            | AccessibilityRole::MultilineTextInput
-            | AccessibilityRole::SearchInput
-            | AccessibilityRole::PasswordInput
-    )
+fn mouse_history_allowed(
+    modal_workspace: bool,
+    has_claim: bool,
+    workspace_is_topmost: bool,
+    mounted_dialog_count: usize,
+) -> bool {
+    if !modal_workspace {
+        return !has_claim;
+    }
+    workspace_is_topmost && mounted_dialog_count == 1
 }
 
 /// Where Ctrl/Cmd+, goes: nowhere while a popup is open or Settings is already showing.
-fn settings_shortcut(route: &Route, overlay_open: bool) -> Option<Route> {
-    (!overlay_open && !is_sidebar_route(route)).then_some(Route::SettingsLauncher {})
+fn settings_shortcut(dialog: Option<WorkspaceDialog>, overlay_open: bool) -> Option<Route> {
+    (!overlay_open && dialog != Some(WorkspaceDialog::Settings))
+        .then_some(Route::SettingsLauncher {})
 }
 
-fn enter_kind(from: &Route, to: &Route) -> Enter {
-    if (is_sidebar_route(from) && is_sidebar_route(to))
-        || (is_cluster_route(from) && is_cluster_route(to))
-        || (matches!(from, Route::Browser { .. }) && matches!(to, Route::Browser { .. }))
-    {
-        Enter::None
-    } else if hides_overlay(from) {
+fn enter_kind(from: &Route, to: &Route, fullscreen: bool) -> Enter {
+    let workspace = WorkspaceDialog::for_route(to);
+    if let Some(workspace) = workspace {
+        if !fullscreen || WorkspaceDialog::for_route(from) == Some(workspace) {
+            return Enter::None;
+        }
+    } else if matches!(from, Route::Browser { .. }) && matches!(to, Route::Browser { .. }) {
+        return Enter::None;
+    } else if matches!(to, Route::Browser { .. }) {
+        // Slide once on entry. Keeping the results opaque avoids compositing the whole grid.
+        return Enter::Slide;
+    }
+    if hides_overlay(from) {
         Enter::Up
     } else {
         Enter::Fade
@@ -114,19 +90,37 @@ impl Component for AnimatedAppOutlet {
         let home_stack = crate::components::use_home_stack();
 
         let route = use_route::<Route>();
+        crate::view::app::settings::retain_pending_setting_focus_for(&route);
+        let page = super::use_app_page();
+        let workspace = WorkspaceDialog::for_route(&route);
+        let prefer_fullscreen = use_fullscreen_workspaces();
+        let preferred = prefer_fullscreen && workspace.is_some();
+        let animations = crate::motion::use_animations_enabled();
+        let presentation = use_workspace_presentation_motion(&route, preferred, animations);
+        let fullscreen = render_full_page(preferred, presentation);
+        let mut rendered = use_state(|| (route.clone(), fullscreen));
+        let layout_changed = {
+            let previous = rendered.peek();
+            previous.0 == route && previous.1 != fullscreen
+        };
+        if layout_changed && matches!(route, Route::SettingsAppearance {}) {
+            crate::view::app::settings::preserve_settings_scroll_for_presentation();
+        }
+        rendered.set_if_modified((route.clone(), fullscreen));
+        let modal_workspace = workspace.is_some() && !fullscreen;
         let at_home = matches!(&route, Route::Home {});
-        let escape = escape_action(&route);
+        let escape = escape_action(&route, fullscreen);
         let search_targets = use_search_targets();
 
-        let mut origin_route = use_state(|| route.clone());
-        let mut last_route = use_state(|| route.clone());
+        let mut origin_route = use_state(|| page.clone());
+        let mut last_route = use_state(|| page.clone());
 
-        use_side_effect_with_deps(&route, move |current| {
+        use_side_effect_with_deps(&page, move |current| {
             let prev = last_route.peek().clone();
-            if !(is_sidebar_route(&prev) && is_sidebar_route(current)) {
+            if prev != *current {
                 origin_route.set(prev);
+                last_route.set(current.clone());
             }
-            last_route.set(current.clone());
         });
 
         let back_title = origin_route.read().title();
@@ -137,10 +131,12 @@ impl Component for AnimatedAppOutlet {
 
         let key_claims = use_overlay_claims();
         let pointer_claims = key_claims.clone();
+        let workspace_origin = page.clone();
 
         let on_global_key = move |e: Event<KeyboardEventData>| {
             if e.code == Code::KeyO
-                && e.modifiers.contains(Modifiers::ctrl_or_meta() | Modifiers::SHIFT)
+                && e.modifiers
+                    .contains(Modifiers::ctrl_or_meta() | Modifiers::SHIFT)
             {
                 if let Ok(dir) = oneclient_common::paths::logs_dir() {
                     crate::platform::open_path(&dir.to_string_lossy());
@@ -150,7 +146,7 @@ impl Component for AnimatedAppOutlet {
 
             match app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta()) {
                 Some(AppShortcut::OpenSettings) => {
-                    if let Some(settings) = settings_shortcut(&route, key_claims.any()) {
+                    if let Some(settings) = settings_shortcut(workspace, key_claims.any()) {
                         let _ = RouterContext::get().push(settings);
                     }
                     return;
@@ -168,26 +164,47 @@ impl Component for AnimatedAppOutlet {
                 return;
             }
 
-            if is_text_entry(focused_node.peek().role()) {
+            if crate::ui::is_text_entry(focused_node.peek().role()) {
                 focused_id.peek().request_unfocus();
                 return;
             }
 
             match escape {
                 EscapeAction::Ignore => {}
-                EscapeAction::ExitSection => {
-                    let _ = RouterContext::get().push(Route::Home {});
+                EscapeAction::HomeStack => {
+                    if let Some(stack) = home_stack {
+                        stack.back_to_home();
+                    }
                 }
                 EscapeAction::Back => navigate_back(at_home),
+                EscapeAction::CloseWorkspace => dismiss(&workspace_origin),
             }
         };
 
         let on_global_pointer = move |e: Event<PointerEventData>| {
-            if pointer_claims.any() {
+            if !matches!(e.button(), Some(MouseButton::Back | MouseButton::Forward)) {
+                return;
+            }
+            if !mouse_history_allowed(
+                modal_workspace,
+                pointer_claims.any(),
+                modal_workspace && crate::components::overlay_is_topmost(7),
+                if modal_workspace {
+                    crate::components::mounted_dialogs(window.id).len()
+                } else {
+                    0
+                },
+            ) {
                 return;
             }
             match e.button() {
-                Some(MouseButton::Back) => navigate_back(at_home),
+                Some(MouseButton::Back) => {
+                    if at_home && home_stack.is_some_and(|stack| stack.back_to_home()) {
+                        e.stop_propagation();
+                    } else {
+                        navigate_back(at_home);
+                    }
+                }
                 Some(MouseButton::Forward) => {
                     let router = RouterContext::get();
                     if router.can_go_forward() {
@@ -206,15 +223,32 @@ impl Component for AnimatedAppOutlet {
         });
         let mut last_to = use_state(|| None::<Route>);
 
-        let (_, to, is_transition) = match &*router.read() {
-            AnimatedRouterContext::FromTo(from, to) => (enter_kind(from, to), to.clone(), true),
+        let transition_kind = |from: &Route, to: &Route| {
+            if !animations
+                || (!prefer_fullscreen
+                    && WorkspaceDialog::for_route(from).is_some()
+                    && last_route.peek().eq(to))
+            {
+                Enter::None
+            } else {
+                enter_kind(from, to, fullscreen)
+            }
+        };
+        let (entrance, to, is_transition) = match &*router.read() {
+            AnimatedRouterContext::FromTo(from, to) => {
+                (transition_kind(from, to), to.clone(), true)
+            }
             AnimatedRouterContext::In(to) => (Enter::None, to.clone(), false),
         };
 
         if last_to.peek().as_ref() != Some(&to) {
             last_to.set(Some(to.clone()));
             if is_transition {
-                anim.run(AnimDirection::Forward);
+                if entrance == Enter::None {
+                    router.write().settle();
+                } else {
+                    anim.run(AnimDirection::Forward);
+                }
             }
         }
 
@@ -231,12 +265,12 @@ impl Component for AnimatedAppOutlet {
         }
 
         let kind = match &*router.read() {
-            AnimatedRouterContext::FromTo(from, to) => enter_kind(from, to),
+            AnimatedRouterContext::FromTo(from, to) => transition_kind(from, to),
             AnimatedRouterContext::In(_) => Enter::None,
         };
 
-        let is_home = matches!(to, Route::Home {});
-        let show_overlay = !hides_overlay(&to);
+        let is_home = matches!(&page, Route::Home {});
+        let show_overlay = !hides_overlay(&page);
 
         let p = if anim_finished {
             1.0
@@ -245,29 +279,42 @@ impl Component for AnimatedAppOutlet {
         };
 
         let chrome_opacity = if kind == Enter::Up { p } else { 1.0 };
+        let liquid_glass = theme::colors::active_theme().liquid_glass;
 
         let (content_dy, content_opacity) = if anim_finished || matches!(kind, Enter::None) {
             (0., 1.)
         } else {
+            let alpha = if liquid_glass { 1. } else { p };
             match kind {
                 Enter::None => (0., 1.),
-                Enter::Up => ((1. - p) * 48., p),
-                Enter::Fade => ((1. - p) * 22., p),
+                Enter::Up => ((1. - p) * 48., alpha),
+                Enter::Fade => ((1. - p) * 22., alpha),
+                Enter::Slide => ((1. - p) * 32., 1.),
             }
         };
 
         // Home's scroll stack fades the regular page backdrop in as the versions page rises
         let overlay = if is_home {
             let stacked = home_stack.map_or(0., |stack| *stack.progress.read());
-            (stacked > 0.001).then(|| appshell_overlay(stacked))
+            (stacked > 0.001).then(|| appshell_overlay(stacked, true))
         } else {
-            show_overlay.then(|| appshell_overlay(chrome_opacity))
+            show_overlay.then(|| {
+                appshell_overlay(
+                    if fullscreen { 1. } else { chrome_opacity },
+                    matches!(page, Route::Clusters {}),
+                )
+            })
         };
 
         let back = (!is_home).then(|| {
             rect()
-                .opacity(chrome_opacity)
-                .child(back_button(&back_title))
+                .maybe(!fullscreen && !liquid_glass, |el| {
+                    el.opacity(chrome_opacity)
+                })
+                .child(
+                    back_button(&back_title, || navigate_back(false))
+                        .margin(Gaps::new(0., 0., 0., 32.)),
+                )
         });
 
         let column = rect()
@@ -277,6 +324,9 @@ impl Component for AnimatedAppOutlet {
             .margin(Gaps::new(theme::NAVBAR_HEIGHT_PX, 0., 0., 0.))
             .overflow(Overflow::Clip)
             .layer(Layer::Relative(3))
+            .maybe(workspace.is_some(), |el| {
+                el.interactive(false).a11y_builder(|node| node.set_hidden())
+            })
             .maybe_child(back)
             .child(
                 rect()
@@ -285,11 +335,49 @@ impl Component for AnimatedAppOutlet {
                     .overflow(Overflow::Clip)
                     .child(entrance_motion_layer(
                         0.,
-                        content_dy,
-                        content_opacity,
-                        Outlet::<Route>::new(),
+                        if fullscreen { 0. } else { content_dy },
+                        if fullscreen { 1. } else { content_opacity },
+                        RoutedPage {
+                            route: page.clone(),
+                            covered: workspace.is_some(),
+                        },
                     )),
             );
+
+        let full_page = fullscreen.then(|| {
+            let size = *window.root_size.read();
+            let origin = page.clone();
+            let body = rect()
+                .vertical()
+                .content(Content::Flex)
+                .width(Size::fill())
+                .height(Size::fill())
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::px(PAGE_BACK_HEIGHT))
+                        .horizontal()
+                        .cross_align(Alignment::Center)
+                        .padding(Gaps::new_symmetric(0., page_gutter(size.width)))
+                        .child(back_button(&page.title(), move || dismiss(&origin))),
+                )
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::flex(1.))
+                        .overflow(Overflow::Clip)
+                        .child(entrance_motion_layer(
+                            0.,
+                            content_dy,
+                            content_opacity,
+                            WorkspacePage {
+                                route: route.clone(),
+                                fullscreen: true,
+                            },
+                        )),
+                );
+            full_page_frame(size.width, size.height, presentation.unwrap_or(1.), body)
+        });
 
         rect()
             .width(Size::fill())
@@ -301,6 +389,12 @@ impl Component for AnimatedAppOutlet {
             // index and remounts the page, which resets Home's scroll stack mid-scroll
             .child(overlay.map_or_else(|| rect().into_element(), IntoElement::into_element))
             .child(column)
+            .maybe_child(full_page)
+            .maybe_child(modal_workspace.then_some(WorkspacePopup {
+                route,
+                origin: page,
+                presentation,
+            }))
     }
 }
 
@@ -309,16 +403,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browse_animates_on_entry_and_stays_still_for_in_place_changes() {
+        let browse = |cluster_id, package_type: &str| Route::Browser {
+            cluster_id,
+            package_type: package_type.into(),
+            pick_cluster: true,
+            in_instance: false,
+        };
+        let mods = browse(1, "mod");
+        for from in [
+            Route::Home {},
+            Route::SettingsAppearance {},
+            Route::Clusters {},
+        ] {
+            assert!(enter_kind(&from, &mods, false) == Enter::Slide);
+        }
+        for to in [mods.clone(), browse(2, "mod"), browse(1, "shader")] {
+            assert!(enter_kind(&mods, &to, false) == Enter::None);
+        }
+    }
+
+    #[test]
+    fn workspace_navigation_uses_page_motion_only_on_full_page_entry() {
+        let home = Route::Home {};
+        let settings = Route::SettingsAppearance {};
+        let instance = Route::ClusterOverview { cluster_id: 7 };
+        assert!(enter_kind(&home, &settings, false) == Enter::None);
+        assert!(enter_kind(&home, &settings, true) == Enter::Up);
+        assert!(enter_kind(&settings, &home, false) == Enter::Fade);
+        assert!(enter_kind(&Route::Clusters {}, &instance, true) == Enter::Fade);
+        assert!(enter_kind(&settings, &Route::SettingsStorage {}, true) == Enter::None);
+        assert!(enter_kind(&instance, &Route::ClusterMods { cluster_id: 7 }, true) == Enter::None);
+    }
+
+    #[test]
     fn escape_action_per_route() {
-        assert_eq!(escape_action(&Route::Home {}), EscapeAction::Ignore);
         assert_eq!(
-            escape_action(&Route::ClusterSettings { cluster_id: 1 }),
-            EscapeAction::ExitSection
+            escape_action(&Route::Home {}, false),
+            EscapeAction::HomeStack
         );
         assert_eq!(
-            escape_action(&Route::SettingsJava {}),
-            EscapeAction::ExitSection
+            escape_action(&Route::ClusterSettings { cluster_id: 1 }, false),
+            EscapeAction::Ignore
         );
-        assert_eq!(escape_action(&Route::Clusters {}), EscapeAction::Back);
+        assert_eq!(
+            escape_action(&Route::SettingsJava {}, false),
+            EscapeAction::Ignore
+        );
+        assert_eq!(
+            escape_action(&Route::SettingsJava {}, true),
+            EscapeAction::CloseWorkspace
+        );
+        assert_eq!(
+            escape_action(&Route::Clusters {}, false),
+            EscapeAction::Back
+        );
+    }
+
+    #[test]
+    fn mouse_history_is_limited_to_the_uncovered_workspace() {
+        assert!(mouse_history_allowed(true, true, true, 1));
+        assert!(!mouse_history_allowed(true, true, false, 1));
+        assert!(!mouse_history_allowed(true, true, true, 2));
+        assert!(!mouse_history_allowed(false, true, true, 0));
+        assert!(mouse_history_allowed(false, false, true, 0));
+        assert!(mouse_history_allowed(false, false, false, 0));
     }
 }

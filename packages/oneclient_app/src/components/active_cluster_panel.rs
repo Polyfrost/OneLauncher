@@ -13,8 +13,13 @@ use crate::hooks::{
 use crate::i18n::t;
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
-use crate::utils::sort_clusters_for_home;
+use crate::utils::{builtin_oneclient_title, sort_clusters_for_home};
 use crate::view::app::{launch_button_state, launch_syncing, shared_dir_taken};
+
+const HOME_LAUNCH_WIDTH: f32 = 120.;
+const HOME_LAUNCH_INSET: f32 = 10.;
+const HOME_LAUNCH_ICON: f32 = 16.;
+const HOME_LAUNCH_GAP: f32 = 4.;
 
 #[derive(PartialEq)]
 pub struct ActiveClusterPanel;
@@ -63,6 +68,8 @@ impl Component for ActiveClusterPanel {
             active.as_ref().map(|c| c.mc_loader),
         );
 
+        let theme = colors::active_theme();
+        let subtitle_ink = Color::WHITE.with_a(192);
         let Some(cluster) = active else {
             return rect()
                 .vertical()
@@ -72,13 +79,17 @@ impl Component for ActiveClusterPanel {
                     label()
                         .text(t("oneclient.components.active_cluster_panel.empty"))
                         .font_size(text_size(24.))
-                        .color(colors::on_art_secondary()),
+                        .color(subtitle_ink),
                 )
                 .child(LobbyHeroChip);
         };
 
         let version = cluster.default_name();
-        let (title, subtitle) = if cluster.user_created && cluster.kind != ClusterKind::OneClient {
+        let (title, subtitle) = if let Some(title) = builtin_oneclient_title(&cluster) {
+            let mut details = vec![cluster.mc_loader.to_string()];
+            details.extend(metadata.map(|m| m.name.clone()));
+            (title, details.join(" \u{b7} "))
+        } else if cluster.user_created && cluster.kind != ClusterKind::OneClient {
             (cluster.name.clone(), version)
         } else {
             let mut parts = vec!["OneClient".to_string()];
@@ -89,7 +100,7 @@ impl Component for ActiveClusterPanel {
                 version
             };
             parts.extend(metadata.map(|m| m.name.clone()));
-            (title, parts.join(" · "))
+            (title, parts.join(" \u{b7} "))
         };
         let cluster_id = cluster.id;
         let syncing = launch_syncing(&launcher, cluster.uses_bundles());
@@ -102,24 +113,12 @@ impl Component for ActiveClusterPanel {
             .cross_align(Alignment::Start)
             .offset_x(slide_x)
             .opacity(p)
-            .child(
-                label()
-                    .text(title)
-                    .width(Size::fill())
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis)
-                    .font_size(text_size(56.))
-                    .line_height(1.1)
-                    .font_weight(FontWeight::BOLD)
-                    .color(colors::on_art()),
-            )
-            .child(
-                label()
-                    .text(subtitle)
-                    .font_size(text_size(16.))
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .color(colors::on_art_secondary()),
-            )
+            .child(home_heading(
+                title,
+                subtitle,
+                subtitle_ink,
+                theme.pixel_icons && theme.colors.light,
+            ))
             .child(
                 rect()
                     .horizontal()
@@ -137,25 +136,89 @@ impl Component for ActiveClusterPanel {
     }
 }
 
+pub(super) fn home_heading(
+    title: String,
+    subtitle: String,
+    subtitle_ink: Color,
+    space_subtitle: bool,
+) -> Rect {
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .child(
+            label()
+                .text(title)
+                .width(Size::fill())
+                .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis)
+                .font_size(text_size(56.))
+                .line_height(1.1)
+                .font_weight(FontWeight::BOLD)
+                .color(if colors::is_light() {
+                    Color::WHITE
+                } else {
+                    colors::on_art()
+                }),
+        )
+        .child(
+            label()
+                .text(subtitle)
+                .maybe(space_subtitle, |el| {
+                    el.letter_spacing(0.5).margin(Gaps::new(3., 0., 0., 0.))
+                })
+                .font_size(text_size(16.))
+                .font_weight(FontWeight::SEMI_BOLD)
+                .color(subtitle_ink),
+        )
+}
+
 fn launch_button(
     cluster_id: i64,
     dispatch: crate::Actions,
     state: (&'static str, bool),
 ) -> impl IntoElement {
     let (label, enabled) = state;
+    home_launch_control(label, enabled).on_press(move |_| {
+        if enabled {
+            dispatch.launch_cluster(cluster_id);
+        }
+    })
+}
+
+fn home_launch_control(text: &'static str, enabled: bool) -> Button {
+    let show_icon = text == t("oneclient.app.launch.launch");
+    let icon_space = if show_icon {
+        HOME_LAUNCH_ICON + HOME_LAUNCH_GAP
+    } else {
+        0.
+    };
     Button::new()
         .primary()
         .medium()
         .font_size(text_size(16.))
         .font_weight(FontWeight::from(450))
         .enabled(enabled)
-        .padding(Gaps::new_symmetric(8., 24.))
-        .on_press(move |_| {
-            if enabled {
-                dispatch.launch_cluster(cluster_id);
-            }
-        })
-        .text(label)
+        .alt(text)
+        .tooltip(text)
+        .padding(Gaps::new_symmetric(6., HOME_LAUNCH_INSET))
+        // Reserve the same space for every stage so the adjacent settings button stays put.
+        .width(Size::px(HOME_LAUNCH_WIDTH))
+        .child(
+            rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(HOME_LAUNCH_GAP)
+                .maybe_child(show_icon.then(|| Icon::new(IconType::Play).size(HOME_LAUNCH_ICON)))
+                .child(
+                    label()
+                        .text(text)
+                        .max_width(Size::px(
+                            HOME_LAUNCH_WIDTH - 2. * HOME_LAUNCH_INSET - icon_space,
+                        ))
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis),
+                ),
+        )
 }
 
 fn cluster_settings_button(cluster_id: i64) -> impl IntoElement {
@@ -163,9 +226,60 @@ fn cluster_settings_button(cluster_id: i64) -> impl IntoElement {
         .ghost()
         .icon()
         .foreground(colors::on_art())
-        .tooltip(t("oneclient.components.active_cluster_panel.settings"))
+        .tooltip(t("oneclient.clusters.page.instance_settings"))
         .on_press(move |_| {
-            let _ = RouterContext::get().push(Route::ClusterOverview { cluster_id });
+            let _ = RouterContext::get().push(Route::ClusterSettings { cluster_id });
         })
-        .child(Icon::new(IconType::Settings04).size(20.))
+        .child(
+            Icon::new(IconType::Settings04)
+                .size(20.)
+                .color(colors::on_art()),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freya_testing::TestingRunner;
+    use std::time::Duration;
+
+    #[test]
+    fn home_launch_keeps_settings_in_place_when_the_label_changes() {
+        let (mut runner, ()) = TestingRunner::new(
+            || {
+                rect().vertical().children(
+                    [
+                        t("oneclient.app.launch.launch"),
+                        t("oneclient.app.launch.downloading"),
+                        "An intentionally long translated launch status",
+                    ]
+                    .into_iter()
+                    .map(|stage| {
+                        rect()
+                            .horizontal()
+                            .spacing(8.)
+                            .child(home_launch_control(
+                                stage,
+                                stage == t("oneclient.app.launch.launch"),
+                            ))
+                            .child(rect().width(Size::px(32.)).a11y_alt("Settings"))
+                    }),
+                )
+            },
+            (350., 200.).into(),
+            |_| (),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 4);
+
+        let leading_edges = runner.find_many(|node, element| {
+            let mut access = element.accessibility().builder.clone();
+            element.finish_accessibility(&mut access);
+            (access.label() == Some("Settings")).then(|| node.layout().area.min_x())
+        });
+        assert_eq!(leading_edges.len(), 3);
+        for edge in leading_edges {
+            assert!((edge - (HOME_LAUNCH_WIDTH + 8.)).abs() < 0.5, "{edge}");
+        }
+    }
 }

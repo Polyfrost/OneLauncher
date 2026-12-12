@@ -202,6 +202,7 @@ pub async fn apply_bundle_updates_for_launch(
 ) -> BundleLaunchApply {
     let mut outcome = BundleLaunchApply::default();
     for attempt in 1..=2 {
+        let _mutation = oneclient_content::packages::package_mutation_guard().await;
         let deadline = (!manual).then(|| Instant::now() + BUNDLE_APPLY_BUDGET);
         outcome.failures = match crate::apply_bundle_updates(
             cluster_id,

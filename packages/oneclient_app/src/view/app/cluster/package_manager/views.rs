@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::PoisonError;
 
 use super::*;
@@ -10,17 +11,23 @@ use oneclient_core::settings::ViewLayout;
 
 use crate::components::{
     Button, CardLayout, ChevronToggle, ContextMenu, CopyStatus, FilterMenu, FilterOption, Icon,
-    IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, PackageEntry, PackageRow, ScrollArea,
-    Segment, SegmentedControl, TextInput, bundled_delete_action, package_context_menu,
-    parse_folder_pack_id, run_guarded, use_shared_delete,
+    IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, PackageEntry, PackageRow, ROW_GAP,
+    ROW_RADIUS, bundled_delete_action, package_context_menu, parse_folder_pack_id, run_guarded,
+    use_shared_delete,
 };
 use crate::hooks::{ClusterAction, PackageCheck, Selection, use_cluster_mutation, use_dispatch};
 use crate::i18n::{t, tf};
 use crate::launcher::off_ui;
 use crate::routes::Route;
-use crate::theme::{colors, rounded, rounded_px, text_size};
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::{Actions, utils};
+
+use super::super::folder_list::{
+    CONTROL_H, SELECTION_COUNT_W, content_area, content_empty, content_grid, content_loading,
+    content_scroll, content_toolbar, layout_toggle, open_folder_action, open_folder_button,
+    scope_chip, selection_action, toolbar_action, toolbar_secondary,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum SortMode {
@@ -212,48 +219,44 @@ impl Bulk {
         let disable = self.set_enabled.clone();
         let delete = self.delete.clone();
         let (toggle_icon, toggle_label) = self.toggle_all_label();
-        let button = |icon: IconType, text: String| {
-            Button::new()
-                .secondary()
-                .height(Size::px(34.))
-                .font_size(text_size(12.))
-                .child(Icon::new(icon).size(15.))
-                .text(text)
-        };
-
         vec![
             label()
                 .text(tf(
                     "oneclient.cluster.package_manager.select.count",
                     &[&self.count],
                 ))
+                .width(Size::px(SELECTION_COUNT_W))
                 .font_size(text_size(12.))
                 .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis)
                 .color(colors::fg_secondary())
                 .into_element(),
-            button(toggle_icon, toggle_label.to_string())
+            selection_action(toggle_icon, toggle_label.to_string(), Some(122.))
                 .on_press(move |_| selection.toggle_all(&order))
                 .into_element(),
-            button(
+            selection_action(
                 IconType::CheckCircle,
                 t("oneclient.cluster.package_manager.select.enable").to_string(),
+                None,
             )
             .enabled(self.count > 0)
             .on_press(move |_| enable.call(true))
             .into_element(),
-            button(
+            selection_action(
                 IconType::Minus,
                 t("oneclient.cluster.package_manager.select.disable").to_string(),
+                None,
             )
             .enabled(self.count > 0)
             .on_press(move |_| disable.call(false))
             .into_element(),
-            button(
+            selection_action(
                 IconType::Trash01,
                 tf(
                     "oneclient.cluster.package_manager.select.delete",
                     &[&self.deletable],
                 ),
+                Some(114.),
             )
             .danger()
             .enabled(self.deletable > 0)
@@ -262,7 +265,7 @@ impl Bulk {
             Button::new()
                 .ghost()
                 .icon()
-                .height(Size::px(34.))
+                .height(Size::px(CONTROL_H))
                 .tooltip(t("oneclient.cluster.package_manager.select.exit"))
                 .on_press(move |_| selection.exit())
                 .child(Icon::new(IconType::XClose).size(15.))
@@ -347,47 +350,30 @@ impl Bulk {
     }
 }
 
-const TOOLBAR_STACK_W: f32 = 640.;
-const TABS_ROW_H: f32 = 34.;
-
-#[derive(PartialEq)]
-struct FilterTabs {
-    width: Size,
-    chips: Vec<Element>,
+fn folder_tip(content_type: ContentType, shared: bool) -> String {
+    let scope = t(match content_type {
+        ContentType::Shader => "oneclient.cluster.folder.tip.shaders",
+        ContentType::ResourcePack => "oneclient.cluster.folder.tip.textures",
+        _ => "oneclient.cluster.folder.tip.mods",
+    });
+    if shared {
+        format!("{scope} {}", t("oneclient.cluster.folder.tip.shared"))
+    } else {
+        scope.to_string()
+    }
 }
 
-impl Component for FilterTabs {
-    fn render(&self) -> impl IntoElement {
-        let mut chips_w = use_state(|| 0f32);
-
-        ScrollArea::new()
-            .horizontal(*chips_w.read())
-            .show_scrollbar(false)
-            .width(self.width.clone())
-            .height(Size::px(TABS_ROW_H))
-            .child(
-                rect()
-                    .horizontal()
-                    .width(Size::auto())
-                    .height(Size::px(TABS_ROW_H))
-                    .cross_align(Alignment::Center)
-                    .spacing(6.)
-                    .on_sized(move |e: Event<SizedEventData>| {
-                        let w = e.area.width();
-                        if (*chips_w.peek() - w).abs() > 0.5 {
-                            chips_w.set(w);
-                        }
-                    })
-                    .children(self.chips.clone()),
-            )
-    }
+/// Whether the page's content is shared with other instances, with the sentence that explains it
+pub(super) struct Scope {
+    pub(super) shared: bool,
+    pub(super) tip: String,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn toolbar_bar(
     tabs: &[Tab],
-    active_idx: usize,
-    active: State<usize>,
+    selected: &Tab,
+    active: State<Tab>,
     search: State<String>,
     sort: State<Option<String>>,
     current_sort: SortMode,
@@ -399,66 +385,32 @@ pub(super) fn toolbar_bar(
     package_type: &'static str,
     content_type: ContentType,
     dispatch: Actions,
-    mut toolbar_width: State<f32>,
     bulk: &Bulk,
     noun_plural: &'static str,
     export: Vec<PackageEntry>,
     header: Option<String>,
-) -> impl IntoElement {
-    let local_tab = matches!(tabs.get(active_idx), Some(Tab::Local));
+    folder: Option<PathBuf>,
+    scope: Option<Scope>,
+) -> Element {
+    let local_tab = matches!(selected, Tab::Local);
 
-    let chips = tabs.iter().enumerate().map(|(i, tab)| {
-        let mut active = active;
-        CategoryChip {
-            label: tab.label(),
-            selected: i == active_idx,
-            on_press: (move |_| *active.write() = i).into(),
+    let view_controls = if bulk.active() {
+        Vec::new()
+    } else {
+        vec![
+            filter_button(sort, current_sort, filters, show, hidden).into_element(),
+            layout_toggle(layout),
+        ]
+    };
+
+    let actions = if bulk.active() {
+        bulk.controls()
+    } else {
+        let shared = scope.as_ref().is_some_and(|scope| scope.shared);
+        let mut controls = Vec::new();
+        if let Some(scope) = scope {
+            controls.push(scope_chip(cluster_id, scope.shared, scope.tip));
         }
-        .into_element()
-    });
-
-    let mut top_corners = CornerRadius::new_all(0.);
-    top_corners.fill_top(rounded_px(12.));
-
-    let measured = *toolbar_width.read();
-    let stacked = measured > 0. && measured < TOOLBAR_STACK_W;
-
-    let filter_tabs = FilterTabs {
-        width: if stacked {
-            Size::fill()
-        } else {
-            Size::flex(1.0)
-        },
-        chips: chips.collect(),
-    }
-    .into_element();
-
-    let mut controls: Vec<Element> = vec![
-        TextInput::new(search)
-            .search()
-            .clearable()
-            .placeholder(t("oneclient.cluster.package_manager.search"))
-            .width(Size::px(180.))
-            .leading(
-                Icon::new(IconType::SearchMd)
-                    .size(14.)
-                    .color(colors::fg_secondary())
-                    .into_element(),
-            )
-            .into_element(),
-        filter_button(sort, current_sort, filters, show, hidden).into_element(),
-    ];
-
-    controls.push(
-        SegmentedControl::new(layout)
-            .height(34.)
-            .icon_size(15.)
-            .equal_width(34.)
-            .segment(Segment::new(ViewLayout::List).icon(IconType::ParagraphWrap))
-            .segment(Segment::new(ViewLayout::Grid).icon(IconType::DotsGrid))
-            .into_element(),
-    );
-    if !export.is_empty() {
         controls.push(copy_list_button(
             dispatch.clone(),
             export.len(),
@@ -466,98 +418,83 @@ pub(super) fn toolbar_bar(
             noun_plural,
             move || package_list_text(&export, content_type, header.as_deref()),
         ));
-    }
-    if local_tab && imports_from_minecraft(content_type) {
-        controls.push(
-            minecraft_import_button(cluster_id, content_type, noun_plural, dispatch.clone())
-                .height(Size::px(34.))
-                .font_size(text_size(12.))
-                .into_element(),
-        );
-    }
-    controls.push(
-        Button::new()
-            .primary()
-            .height(Size::px(34.))
-            .font_size(text_size(12.))
-            .on_press(move |_| {
-                if local_tab {
-                    import_from_file(cluster_id, content_type, dispatch.clone());
-                } else {
-                    open_browser(cluster_id, package_type);
-                }
-            })
-            .child(
-                Icon::new(if local_tab {
-                    IconType::FilePlus02
-                } else {
-                    IconType::Plus
-                })
-                .size(15.),
-            )
-            .text(if local_tab {
-                t("oneclient.cluster.package_manager.add_from_file")
-            } else {
-                t("oneclient.cluster.package_manager.add_content")
-            })
-            .into_element(),
-    );
-    let controls = if bulk.active() {
-        bulk.controls()
-    } else {
+        controls.push(open_folder_action(folder, folder_tip(content_type, shared)));
+        if local_tab && imports_from_minecraft(content_type) {
+            controls.push(
+                minecraft_import_button(cluster_id, content_type, noun_plural, dispatch.clone())
+                    .into_element(),
+            );
+        }
+        controls.push(add_button(
+            local_tab,
+            cluster_id,
+            package_type,
+            content_type,
+            dispatch,
+        ));
         controls
-    };
-
-    let inner = if stacked {
-        rect()
-            .vertical()
-            .width(Size::fill())
-            .spacing(8.)
-            .child(
-                rect()
-                    .horizontal()
-                    .width(Size::fill())
-                    .height(Size::px(TABS_ROW_H))
-                    .cross_align(Alignment::Center)
-                    .child(filter_tabs),
-            )
-            .child(
-                rect()
-                    .horizontal()
-                    .width(Size::fill())
-                    .cross_align(Alignment::Center)
-                    .spacing(8.)
-                    .content(Content::Flex)
-                    .children(controls),
-            )
-            .into_element()
-    } else {
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .cross_align(Alignment::Center)
-            .spacing(8.)
-            .content(Content::Flex)
-            .child(filter_tabs)
-            .children(controls)
-            .into_element()
     };
 
     rect()
         .vertical()
         .width(Size::fill())
-        .overflow(Overflow::Clip)
-        .padding(Gaps::new_symmetric(8., 12.))
-        .corner_radius(top_corners)
-        .background(colors::page_elevated())
-        .on_sized(move |event: Event<SizedEventData>| {
-            let next = event.data().area.width();
-            if (*toolbar_width.peek() - next).abs() > 0.5 {
-                toolbar_width.set(next);
-            }
-        })
-        .child(inner)
+        .spacing(8.)
+        .child(content_toolbar(Some(search), view_controls, actions))
+        .maybe_child((tabs.len() > 1).then(|| {
+            rect()
+                .horizontal()
+                .content(Content::Wrap {
+                    wrap_spacing: Some(4.),
+                })
+                .width(Size::fill())
+                .spacing(4.)
+                .children(tabs.iter().map(|tab| {
+                    PackageCategoryTab {
+                        label: tab.label(),
+                        selected: tab == selected,
+                        tab: tab.clone(),
+                        active,
+                    }
+                    .into_element()
+                }))
+        }))
         .into_element()
+}
+
+/// The page's primary action: browse providers, or pick files on the Local tab
+fn add_button(
+    local_tab: bool,
+    cluster_id: i64,
+    package_type: &'static str,
+    content_type: ContentType,
+    dispatch: Actions,
+) -> Element {
+    if local_tab {
+        import_button(cluster_id, content_type, dispatch, true).into_element()
+    } else {
+        toolbar_action(
+            IconType::Plus,
+            t("oneclient.cluster.package_manager.add_content"),
+        )
+        .on_press(move |_| open_browser(cluster_id, package_type))
+        .into_element()
+    }
+}
+
+fn import_button(
+    cluster_id: i64,
+    content_type: ContentType,
+    dispatch: Actions,
+    primary: bool,
+) -> Button {
+    let icon = IconType::FilePlus02;
+    let text = t("oneclient.cluster.package_manager.add_from_file");
+    let button = if primary {
+        toolbar_action(icon, text)
+    } else {
+        toolbar_secondary(icon, text)
+    };
+    button.on_press(move |_| import_from_file(cluster_id, content_type, dispatch.clone()))
 }
 
 pub(crate) fn copy_list_button(
@@ -571,8 +508,9 @@ pub(crate) fn copy_list_button(
     Button::new()
         .secondary()
         .icon()
-        .width(Size::px(34.))
-        .height(Size::px(34.))
+        .width(Size::px(CONTROL_H))
+        .height(Size::px(CONTROL_H))
+        .enabled(count > 0)
         .on_press(move |_| {
             if let Err(err) = Clipboard::set(text()) {
                 tracing::warn!("clipboard copy failed: {err:?}");
@@ -602,67 +540,6 @@ pub(crate) fn copy_list_button(
                 .color(colors::fg_secondary()),
         )
         .into_element()
-}
-
-#[derive(PartialEq)]
-struct CategoryChip {
-    label: String,
-    selected: bool,
-    on_press: EventHandler<Event<PressEventData>>,
-}
-
-impl Component for CategoryChip {
-    fn render(&self) -> impl IntoElement {
-        let mut hovered = use_state(|| false);
-        let selected = self.selected;
-
-        let a11y_id = use_a11y();
-        let focus = use_focus(a11y_id);
-        let focused = focus().is_focused();
-
-        let background = if selected {
-            colors::brand()
-        } else if *hovered.read() {
-            colors::component_bg_hover()
-        } else {
-            colors::component_bg()
-        };
-
-        rect()
-            .horizontal()
-            .height(Size::px(32.))
-            .center()
-            .padding(Gaps::new_symmetric(0., 12.))
-            .corner_radius(rounded(8.))
-            .background(background)
-            .border(crate::ui::border_all_color(
-                1.,
-                if selected || focused {
-                    colors::brand()
-                } else {
-                    colors::component_border()
-                },
-            ))
-            .cursor(CursorIcon::Pointer)
-            .a11y_id(a11y_id)
-            .a11y_focusable(true)
-            .a11y_role(AccessibilityRole::Tab)
-            .on_pointer_enter(move |_| hovered.set(true))
-            .on_pointer_leave(move |_| hovered.set(false))
-            .on_press(self.on_press.clone())
-            .child(
-                label()
-                    .text(self.label.clone())
-                    .font_size(text_size(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .max_lines(1)
-                    .color(if selected {
-                        colors::on_brand()
-                    } else {
-                        colors::fg_primary()
-                    }),
-            )
-    }
 }
 
 pub(super) fn running_notice(noun_plural: &'static str, content_type: ContentType) -> String {
@@ -696,7 +573,7 @@ pub(super) fn global_notice(noun_plural: &'static str) -> String {
     )
 }
 
-pub(super) fn instance_only_notice(noun_plural: &'static str) -> String {
+pub(in crate::view::app::cluster) fn instance_only_notice(noun_plural: &str) -> String {
     tf(
         "oneclient.cluster.package_manager.notice.instance_only",
         &[&noun_plural],
@@ -723,9 +600,8 @@ pub(crate) fn notice_bar(text: String) -> Element {
         .cross_align(Alignment::Center)
         .content(Content::Flex)
         .spacing(10.)
-        .margin(Gaps::new(0., 0., 8., 0.))
         .padding(Gaps::new_symmetric(9., 12.))
-        .corner_radius(rounded(10.))
+        .corner_radius(rounded(ROW_RADIUS))
         .background(colors::brand().with_a(30))
         .border(crate::ui::border_all_color(1., colors::brand().with_a(90)))
         .child(
@@ -738,7 +614,7 @@ pub(crate) fn notice_bar(text: String) -> Element {
                 .text(text)
                 .font_size(text_size(12.))
                 .width(Size::flex(1.0))
-                .color(colors::fg_secondary()),
+                .color(colors::fg_primary()),
         )
         .into_element()
 }
@@ -804,18 +680,6 @@ fn import_from_file(cluster_id: i64, content_type: ContentType, dispatch: Action
     });
 }
 
-fn add_from_file_button(
-    cluster_id: i64,
-    content_type: ContentType,
-    dispatch: Actions,
-) -> impl IntoElement {
-    Button::new()
-        .primary()
-        .on_press(move |_| import_from_file(cluster_id, content_type, dispatch.clone()))
-        .child(Icon::new(IconType::FilePlus02).size(14.))
-        .text(t("oneclient.cluster.package_manager.add_from_file"))
-}
-
 fn imports_from_minecraft(content_type: ContentType) -> bool {
     matches!(
         content_type,
@@ -873,13 +737,13 @@ fn minecraft_import_button(
     noun_plural: &'static str,
     dispatch: Actions,
 ) -> Button {
-    Button::new()
-        .secondary()
-        .on_press(move |_| {
-            import_from_minecraft(cluster_id, content_type, noun_plural, dispatch.clone());
-        })
-        .child(Icon::new(IconType::FolderDownload).size(14.))
-        .text(t("oneclient.cluster.package_manager.import_minecraft"))
+    toolbar_secondary(
+        IconType::FolderDownload,
+        t("oneclient.cluster.package_manager.import_minecraft"),
+    )
+    .on_press(move |_| {
+        import_from_minecraft(cluster_id, content_type, noun_plural, dispatch.clone())
+    })
 }
 
 fn open_browser(cluster_id: i64, package_type: &'static str) {
@@ -887,15 +751,17 @@ fn open_browser(cluster_id: i64, package_type: &'static str) {
         cluster_id,
         package_type: package_type.to_string(),
         pick_cluster: false,
+        in_instance: true,
     });
 }
 
-fn browse_button(cluster_id: i64, package_type: &'static str) -> impl IntoElement {
-    Button::new()
-        .primary()
-        .on_press(move |_| open_browser(cluster_id, package_type))
-        .child(Icon::new(IconType::SearchMd).size(14.))
-        .text(t("oneclient.cluster.package_manager.browse_content"))
+fn browse_button(cluster_id: i64, package_type: &'static str) -> Element {
+    toolbar_action(
+        IconType::SearchMd,
+        t("oneclient.cluster.package_manager.browse_ellipsis"),
+    )
+    .on_press(move |_| open_browser(cluster_id, package_type))
+    .into_element()
 }
 
 #[derive(Clone, PartialEq)]
@@ -903,6 +769,7 @@ pub(super) enum ContentKind {
     Browser,
     Local,
     Other,
+    Filtered(State<BTreeMap<String, String>>),
     /// `scope` names the tab that was searched when it is narrower than "All"
     NoMatches {
         scope: Option<String>,
@@ -945,7 +812,7 @@ impl Component for SectionHeader {
             .cross_align(Alignment::Center)
             .spacing(8.)
             .padding(Gaps::new_symmetric(0., 12.))
-            .corner_radius(rounded(10.))
+            .corner_radius(rounded(ROW_RADIUS))
             .background(if interactive && *hovered.read() {
                 colors::ghost_overlay_hover()
             } else {
@@ -987,6 +854,8 @@ pub(super) struct ContentBox {
     layout: CardLayout,
     bulk: Bulk,
     notices: Vec<String>,
+    loading: bool,
+    folder: Option<PathBuf>,
 }
 
 impl ContentBox {
@@ -1015,11 +884,25 @@ impl ContentBox {
             layout,
             bulk,
             notices: Vec::new(),
+            loading: false,
+            folder: None,
         }
     }
 
     pub(super) fn notices(mut self, notices: Vec<String>) -> Self {
         self.notices = notices;
+        self
+    }
+
+    /// The content query has not answered yet, so an empty list is not "nothing installed"
+    pub(super) fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+
+    /// The folder the empty state's "Open folder" opens
+    pub(super) fn folder(mut self, folder: Option<PathBuf>) -> Self {
+        self.folder = folder;
         self
     }
 }
@@ -1045,7 +928,7 @@ impl Component for ContentBox {
         let cluster = use_cluster_mutation();
         let guard = use_essential_guard();
         let warnings_query = use_disable_warnings();
-        let mut menu = use_state(|| None::<(f32, f32, PackageEntry)>);
+        let mut menu = use_state(|| None::<(f32, f32, PackageEntry, Vec<String>)>);
         let mut copies_of = use_state(|| None::<String>);
         // Copy groups an import asked to show, waiting for the open one to close
         let mut queued_copies = use_state(Vec::<String>::new);
@@ -1069,7 +952,9 @@ impl Component for ContentBox {
             let mut request = crate::hooks::COPIES_REQUEST
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let Some((_, wanted)) = request.as_ref().filter(|(cluster, _)| *cluster == cluster_id)
+            let Some((_, wanted)) = request
+                .as_ref()
+                .filter(|(cluster, _)| *cluster == cluster_id)
             else {
                 return;
             };
@@ -1131,7 +1016,9 @@ impl Component for ContentBox {
                     .selection(is_selected, selecting, move |()| {
                         selection.click(click_key.clone(), &order)
                     })
-                    .on_context(move |(x, y)| menu.set(Some((x, y, for_menu.clone()))))
+                    .on_context(move |(x, y, hidden)| {
+                        menu.set(Some((x, y, for_menu.clone(), hidden)))
+                    })
                     .on_copies(move |()| copies_of.set(Some(copies_key.clone())))
                     .key(key)
                     .into_element()
@@ -1139,6 +1026,7 @@ impl Component for ContentBox {
         };
 
         let count = normal_count + advanced_count;
+        let initial_viewport = crate::layout::ClusterShell::workspace_pane_size();
         let scroll = (count > 0).then(|| {
             let mut sections = vec![LazySection {
                 header: false,
@@ -1150,32 +1038,38 @@ impl Component for ContentBox {
                     count: if expanded { advanced_count } else { 0 },
                 });
             }
-            let (item_height, gap, min_width, max_cols) = match layout {
-                CardLayout::List => (CARD_H, CARD_SPACING, 0., 1),
-                CardLayout::Grid => (CARD_GRID_H, GRID_GAP, GRID_MIN_W, GRID_MAX_COLS),
+            let header = move |_| {
+                SectionHeader {
+                    label: t("oneclient.cluster.package_manager.advanced"),
+                    count: advanced_count,
+                    section,
+                }
+                .into_element()
             };
-            ScrollArea::new()
-                .width(Size::fill())
-                .height(Size::flex(1.0))
-                .scrollbar_gutter(true)
-                .lazy_sections(
+            match layout {
+                CardLayout::List => content_scroll().lazy_sections(
                     sections,
-                    item_height,
-                    gap,
-                    min_width,
-                    max_cols,
+                    CARD_H,
+                    ROW_GAP,
+                    0.,
+                    1,
                     SECTION_HEADER_H,
                     row,
-                    move |_| {
-                        SectionHeader {
-                            label: t("oneclient.cluster.package_manager.advanced"),
-                            count: advanced_count,
-                            section,
-                        }
-                        .into_element()
-                    },
-                )
-                .into_element()
+                    header,
+                ),
+                CardLayout::Grid => content_grid(
+                    sections,
+                    items
+                        .iter()
+                        .map(|item| !item.description.trim().is_empty())
+                        .collect(),
+                    SECTION_HEADER_H,
+                    row,
+                    header,
+                ),
+            }
+            .initial_viewport(initial_viewport)
+            .into_element()
         });
 
         let copies_target = copies_of
@@ -1205,7 +1099,7 @@ impl Component for ContentBox {
                         .height(Size::px(CARD_H))
                         .child(
                             PackageRow::new(entry, cluster_id, package_type, content_type)
-                                .on_context(move |(x, y)| menu.set(Some((x, y, for_menu.clone()))))
+                                .on_context(move |(x, y, hidden)| menu.set(Some((x, y, for_menu.clone(), hidden))))
                                 .key(key),
                         )
                         .into_element()
@@ -1226,7 +1120,7 @@ impl Component for ContentBox {
                                 .max_width(Size::window_percent(90.))
                                 .spacing(CARD_SPACING)
                                 .padding(Gaps::new_all(20.))
-                                .corner_radius(rounded(14.))
+                                .corner_radius(rounded(ROW_RADIUS))
                                 .background(colors::page_elevated())
                                 .border(border_all_color(1., colors::component_border()))
                                 .on_pointer_press(|e: Event<PointerEventData>| e.stop_propagation())
@@ -1269,7 +1163,7 @@ impl Component for ContentBox {
                 .into_element()
         });
 
-        let menu_overlay = menu.read().clone().map(|(x, y, item)| {
+        let menu_overlay = menu.read().clone().map(|(x, y, item, hidden_badges)| {
             let menu_for = if bulk.active() {
                 bulk.menu(x, y, item.package_id.clone())
             } else {
@@ -1320,6 +1214,7 @@ impl Component for ContentBox {
                             })
                             .into()
                         }),
+                    hidden_badges,
                 )
             };
             menu_for
@@ -1328,38 +1223,41 @@ impl Component for ContentBox {
                 .into_element()
         });
 
+        let folder = self.folder.clone();
         let empty = (count == 0).then(|| match kind {
-            ContentKind::Browser => browser_empty(cluster_id, package_type).into_element(),
-            ContentKind::Local => {
-                local_empty(cluster_id, content_type, dispatch.clone(), noun_plural).into_element()
+            _ if self.loading => content_loading(),
+            ContentKind::Browser => browser_empty(cluster_id, package_type, folder),
+            ContentKind::Local => local_empty(
+                cluster_id,
+                content_type,
+                dispatch.clone(),
+                noun_plural,
+                folder,
+            ),
+            ContentKind::Other => {
+                empty_state(cluster_id, package_type, content_type, noun_plural, folder)
             }
-            ContentKind::Other => empty_state(noun_plural).into_element(),
-            ContentKind::NoMatches { scope } => {
-                search_empty(noun_plural, scope.as_deref()).into_element()
-            }
+            ContentKind::Filtered(filters) => filtered_empty(noun_plural, *filters),
+            ContentKind::NoMatches { scope } => search_empty(noun_plural, scope.as_deref()),
         });
 
-        let mut bottom_corners = CornerRadius::new_all(0.);
-        bottom_corners.fill_bottom(rounded_px(12.));
-
         // File drops are handled window-wide by the app shell so this box does not claim them
+        // Overlays sit beside the list area, so opening one never takes a gap out of the list
         rect()
             .vertical()
             .width(Size::fill())
             .height(Size::flex(1.0))
-            .padding(Gaps::new(0., 12., 12., 12.))
-            .corner_radius(bottom_corners)
-            .background(colors::page_elevated())
-            .overflow(Overflow::Clip)
             .content(Content::Flex)
-            .children(self.notices.iter().map(|text| notice_bar(text.clone())))
-            .maybe_child(scroll)
-            .maybe_child(empty.map(|empty| {
-                rect()
-                    .width(Size::fill())
-                    .height(Size::flex(1.0))
-                    .child(empty)
-            }))
+            .child(
+                content_area(self.notices.clone())
+                    .maybe_child(scroll)
+                    .maybe_child(empty.map(|empty| {
+                        rect()
+                            .width(Size::fill())
+                            .height(Size::flex(1.0))
+                            .child(empty)
+                    })),
+            )
             .maybe_child(copies_popup)
             .maybe_child(menu_overlay)
             .maybe_child(delete_dialog)
@@ -1391,20 +1289,67 @@ pub(crate) fn empty_hint(text: impl Into<String>) -> impl IntoElement {
         .color(colors::fg_secondary())
 }
 
-fn empty_state(noun_plural: &'static str) -> impl IntoElement {
-    empty_shell(IconType::DotsGrid)
-        .child(empty_title(tf(
+/// The page's own icon, the one its rail entry uses
+fn content_icon(content_type: ContentType) -> IconType {
+    match content_type {
+        ContentType::Shader => IconType::PaintPour,
+        ContentType::ResourcePack => IconType::LayersThree01,
+        _ => IconType::Cube01,
+    }
+}
+
+fn empty_state(
+    cluster_id: i64,
+    package_type: &'static str,
+    content_type: ContentType,
+    noun_plural: &'static str,
+    folder: Option<PathBuf>,
+) -> Element {
+    content_empty(
+        content_icon(content_type),
+        tf(
             "oneclient.cluster.package_manager.empty.title",
             &[&noun_plural],
-        )))
-        .child(empty_hint(t(
-            "oneclient.cluster.package_manager.empty.hint",
-        )))
-        .into_element()
+        ),
+        Some(t("oneclient.cluster.package_manager.empty.hint").to_string()),
+        vec![
+            toolbar_action(
+                IconType::Plus,
+                t("oneclient.cluster.package_manager.add_content"),
+            )
+            .on_press(move |_| open_browser(cluster_id, package_type))
+            .into_element(),
+            open_folder_button(folder),
+        ],
+    )
+}
+
+fn filtered_empty(
+    noun_plural: &'static str,
+    mut filters: State<BTreeMap<String, String>>,
+) -> Element {
+    content_empty(
+        IconType::SearchMd,
+        tf(
+            "oneclient.cluster.package_manager.filtered_empty.title",
+            &[&noun_plural],
+        ),
+        None,
+        vec![
+            toolbar_secondary(
+                IconType::XClose,
+                t("oneclient.cluster.package_manager.filtered_empty.clear"),
+            )
+            .on_press(move |_| {
+                filters.write().remove(EnabledFilter::STORAGE_KEY);
+            })
+            .into_element(),
+        ],
+    )
 }
 
 /// The search only looks inside the active tab so name it and point at the tab that covers everything
-fn search_empty(noun_plural: &'static str, scope: Option<&str>) -> impl IntoElement {
+fn search_empty(noun_plural: &'static str, scope: Option<&str>) -> Element {
     let (title, hint) = match scope {
         Some(tab) => (
             tf(
@@ -1422,23 +1367,24 @@ fn search_empty(noun_plural: &'static str, scope: Option<&str>) -> impl IntoElem
         ),
     };
 
-    empty_shell(IconType::SearchMd)
-        .child(empty_title(title))
-        .child(empty_hint(hint))
-        .into_element()
+    content_empty(
+        IconType::SearchMd,
+        title,
+        Some(hint.to_string()),
+        Vec::new(),
+    )
 }
 
-fn browser_empty(cluster_id: i64, package_type: &'static str) -> impl IntoElement {
-    empty_shell(IconType::SearchMd)
-        .child(empty_title(t(
-            "oneclient.cluster.package_manager.browser_empty.title",
-        )))
-        .child(empty_hint(t(
-            "oneclient.cluster.package_manager.browser_empty.hint",
-        )))
-        .child(rect().height(Size::px(6.)))
-        .child(browse_button(cluster_id, package_type))
-        .into_element()
+fn browser_empty(cluster_id: i64, package_type: &'static str, folder: Option<PathBuf>) -> Element {
+    content_empty(
+        IconType::SearchMd,
+        t("oneclient.cluster.package_manager.browser_empty.title"),
+        Some(t("oneclient.cluster.package_manager.browser_empty.hint").to_string()),
+        vec![
+            browse_button(cluster_id, package_type),
+            open_folder_button(folder),
+        ],
+    )
 }
 
 fn local_empty(
@@ -1446,33 +1392,91 @@ fn local_empty(
     content_type: ContentType,
     dispatch: Actions,
     noun_plural: &'static str,
-) -> impl IntoElement {
-    let is_wayland = utils::is_wayland();
+    folder: Option<PathBuf>,
+) -> Element {
+    let hint = (!utils::is_wayland())
+        .then(|| t("oneclient.cluster.package_manager.local_empty.hint").to_string());
+    let mut actions = Vec::new();
+    if imports_from_minecraft(content_type) {
+        actions.push(
+            minecraft_import_button(cluster_id, content_type, noun_plural, dispatch.clone())
+                .into_element(),
+        );
+    }
+    actions.push(import_button(cluster_id, content_type, dispatch, true).into_element());
+    actions.push(open_folder_button(folder));
 
-    empty_shell(IconType::FilePlus02)
-        .child(empty_title(tf(
+    content_empty(
+        IconType::FilePlus02,
+        tf(
             "oneclient.cluster.package_manager.local_empty.title",
             &[&noun_plural],
-        )))
-        .maybe(!is_wayland, |e| {
-            e.child(empty_hint(t(
-                "oneclient.cluster.package_manager.local_empty.hint",
-            )))
-        })
-        .child(rect().height(Size::px(6.)))
-        .child(
-            rect()
-                .horizontal()
-                .spacing(8.)
-                .maybe(imports_from_minecraft(content_type), |row| {
-                    row.child(minecraft_import_button(
-                        cluster_id,
-                        content_type,
-                        noun_plural,
-                        dispatch.clone(),
-                    ))
-                })
-                .child(add_from_file_button(cluster_id, content_type, dispatch)),
-        )
-        .into_element()
+        ),
+        hint,
+        actions,
+    )
+}
+
+#[derive(PartialEq)]
+struct PackageCategoryTab {
+    label: String,
+    selected: bool,
+    tab: Tab,
+    active: State<Tab>,
+}
+
+impl Component for PackageCategoryTab {
+    fn render(&self) -> impl IntoElement {
+        let id = use_a11y();
+        let focus = use_focus(id);
+        let mut hovered = use_state(|| false);
+        let tab = self.tab.clone();
+        let mut active = self.active;
+        let selected = self.selected;
+        rect()
+            .height(Size::px(30.))
+            .center()
+            .padding(Gaps::new_symmetric(0., 12.))
+            .corner_radius(rounded(8.))
+            .background(if selected {
+                colors::brand().with_a(38)
+            } else if hovered() {
+                colors::component_bg_hover()
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                border_all_color(
+                    1.,
+                    if focus().is_focused() {
+                        colors::brand()
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .alignment(BorderAlignment::Inner),
+            )
+            .a11y_id(id)
+            .a11y_focusable(true)
+            .a11y_role(AccessibilityRole::Tab)
+            .a11y_alt(self.label.clone())
+            .a11y_builder(move |node| node.set_selected(selected))
+            .on_pointer_enter(move |_| hovered.set(true))
+            .on_pointer_leave(move |_| hovered.set(false))
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| active.set_if_modified(tab.clone()))
+            .child(
+                label()
+                    .text(self.label.clone())
+                    .max_width(Size::px(180.))
+                    .font_size(text_size(12.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .color(if selected {
+                        colors::fg_primary()
+                    } else {
+                        colors::fg_secondary()
+                    }),
+            )
+    }
 }

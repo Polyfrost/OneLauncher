@@ -2,10 +2,7 @@ use freya::{prelude::*, router::RouterContext};
 
 use crate::{
     Route,
-    components::{
-        Avatar, Button, Icon, IconType, OVERLAY_MAX_LEVEL, OverlayPopup, popup_surface,
-        use_popup_intro,
-    },
+    components::{Avatar, Button, Icon, IconType, OVERLAY_MAX_LEVEL, OverlayPopup, popup_surface},
     hooks::{
         RemoveAccountKeys, query_error, query_is_loading, try_accounts, try_default_account,
         use_accounts, use_control_center_open, use_current_account, use_dispatch,
@@ -43,7 +40,7 @@ struct ControlPanel;
 
 impl Component for ControlPanel {
     fn render(&self) -> impl IntoElement {
-        popup_surface(use_popup_intro())
+        popup_surface()
             .width(Size::px(PANEL_WIDTH))
             .padding(Gaps::new_all(12.))
             .spacing(10.)

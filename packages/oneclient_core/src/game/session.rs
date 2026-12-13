@@ -175,8 +175,12 @@ impl SessionRecorder {
     pub(crate) async fn observe(&self, line: &str) {
         if let Some(join) = parse_server_join(line) {
             self.open(join).await;
-        } else if super::log_replay::is_leave_marker(line) {
-            self.close_open().await;
+            return;
+        }
+        let close_span = super::log_replay::is_leave_marker(line);
+        let clear_presence = super::log_replay::is_presence_leave_marker(line);
+        if close_span || clear_presence {
+            self.leave(close_span, clear_presence).await;
         }
     }
 
@@ -205,13 +209,18 @@ impl SessionRecorder {
         }
     }
 
-    async fn close_open(&self) {
-        let Some(prev) = self.open_server.lock().await.take() else {
+    async fn leave(&self, close_span: bool, clear_presence: bool) {
+        let mut open = self.open_server.lock().await;
+        if open.is_none() {
             return;
-        };
-        self.show(None);
-
-        if let Err(err) = session_dao::finish_server(&self.db, &prev).await {
+        }
+        if clear_presence {
+            self.show(None);
+        }
+        if close_span
+            && let Some(prev) = open.take()
+            && let Err(err) = session_dao::finish_server(&self.db, &prev).await
+        {
             tracing::warn!(error = %err, "failed to close server row");
         }
     }

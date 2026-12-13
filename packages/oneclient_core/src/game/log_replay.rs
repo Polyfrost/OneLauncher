@@ -14,12 +14,20 @@ const ROLLOVER_SLACK_SECS: i64 = 12 * 60 * 60;
 /// so a missing marker costs accuracy never correctness
 const LEAVE_MARKERS: &[&str] = &[
     "Stopping!",
+    "Stopping worker threads",
     "Connection lost",
     "Lost connection to server",
     "Client disconnected with reason",
     "Disconnected from server",
-    "Starting integrated minecraft server",
+];
+
+const PRESENCE_LEAVE_MARKERS: &[&str] = &[
+    "Connection lost",
+    "Lost connection to server",
+    "Client disconnected with reason",
+    "Disconnected from server",
     "Couldn't connect to server",
+    "Starting integrated minecraft server",
 ];
 
 /// Clean-shutdown marker its timestamp is the truest exit time available
@@ -53,11 +61,15 @@ pub(crate) fn log_message(line: &str) -> Option<&str> {
 }
 
 pub(crate) fn is_leave_marker(line: &str) -> bool {
-    log_message(line).is_some_and(|message| {
-        LEAVE_MARKERS
-            .iter()
-            .any(|marker| message.starts_with(marker))
-    })
+    starts_with_any(line, LEAVE_MARKERS)
+}
+
+pub(crate) fn is_presence_leave_marker(line: &str) -> bool {
+    starts_with_any(line, PRESENCE_LEAVE_MARKERS)
+}
+
+fn starts_with_any(line: &str, markers: &[&str]) -> bool {
+    log_message(line).is_some_and(|message| markers.iter().any(|m| message.starts_with(m)))
 }
 
 fn is_stop_marker(line: &str) -> bool {
@@ -320,7 +332,7 @@ mod tests {
             "[12:00:00] [Render thread/INFO]: Stopping!"
         ));
         assert!(is_leave_marker(
-            "[12:00:00] [Server Connector #1/ERROR]: Couldn't connect to server"
+            "[12:00:00] [Render thread/INFO]: Stopping worker threads"
         ));
         assert!(!is_leave_marker(
             "[12:00:00] [Render thread/INFO]: [CHAT] Client disconnected with reason: x"
@@ -332,13 +344,31 @@ mod tests {
     }
 
     #[test]
-    fn singleplayer_start_closes_server_left_without_a_marker() {
+    fn presence_only_markers_keep_the_span_open() {
         let log = "\
 [12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
+[12:35:00] [Server Connector #1/ERROR]: Couldn't connect to server
 [12:40:00] [Server thread/INFO]: Starting integrated minecraft server version 1.21.11
 ";
         let out = replay(log, anchor());
-        assert_eq!(out.servers[0].disconnected_at, Some(local_at(12, 40, 0)));
+        assert_eq!(out.servers[0].disconnected_at, None);
+    }
+
+    #[test]
+    fn presence_leave_markers_skip_renderer_reloads() {
+        for line in [
+            "[12:00:00] [Server Connector #1/ERROR]: Couldn't connect to server",
+            "[12:00:00] [Server thread/INFO]: Starting integrated minecraft server version 1.21.11",
+            "[12:00:00] [Render thread/INFO]: Disconnected from server",
+        ] {
+            assert!(is_presence_leave_marker(line), "{line}");
+        }
+        assert!(!is_presence_leave_marker(
+            "[12:00:00] [Render thread/INFO]: Stopping worker threads"
+        ));
+        assert!(!is_presence_leave_marker(
+            "[12:00:00] [Render thread/INFO]: [CHAT] Disconnected from server"
+        ));
     }
 
     #[test]

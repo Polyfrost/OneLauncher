@@ -144,11 +144,15 @@ fn term_satisfies(version: &str, term: &str) -> bool {
     }
 
     let core = target.split(['-', '+']).next().unwrap_or(target);
-    if let Some(prefix) = core.strip_suffix(".x").or_else(|| core.strip_suffix(".X")) {
-        if op != "=" {
+    let parts: Vec<&str> = core.split('.').collect();
+    if let Some(wildcard) = parts
+        .iter()
+        .position(|part| matches!(*part, "x" | "X" | "*"))
+    {
+        if op != "=" || wildcard == 0 {
             return true;
         }
-        return within(version, prefix, prefix.split('.').count() - 1);
+        return within(version, &parts[..wildcard].join("."), wildcard - 1);
     }
 
     let ordering = compare(version, target);
@@ -200,6 +204,11 @@ mod tests {
             ("2.0.0", "^1.2.3", false),
             ("1.21.4", "1.21.x", true),
             ("1.20.4", "1.21.x", false),
+            ("0.8.15+mc1.21.11", "0.8.*", true),
+            ("0.9.0", "0.8.*", false),
+            ("1.4.0", "1.x.x", true),
+            ("2.0.0", "1.*", false),
+            ("anything", "x", true),
             ("anything", "*", true),
         ] {
             assert_eq!(

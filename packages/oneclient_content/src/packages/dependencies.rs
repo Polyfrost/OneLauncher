@@ -7,6 +7,7 @@ use oneclient_events::VersionRange;
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::bundle_pins::BundlePins;
 use crate::packages::local_manifest::read_jar_mod_id;
 use crate::packages::provider::PackageProvider;
 use crate::packages::store::{PackageStore, artifact_absolute_path};
@@ -19,6 +20,8 @@ use crate::packages::types::{
 const MAX_DEPTH: usize = 4;
 
 const VERSION_WINDOW: usize = 50;
+
+const PIN_CHECKS: usize = 3;
 
 const PRERELEASE_TAGS: [&str; 6] = ["alpha", "beta", "rc", "pre", "snapshot", "dev"];
 
@@ -56,6 +59,7 @@ pub async fn resolve_required(
 
     let provider = ctx.providers.get(provider_id)?;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let pins = BundlePins::load(cluster_id, ctx).await?;
 
     // Seeded with installed projects and the root against refetches and self-referencing graphs
     let mut seen = installed_project_ids(provider_id, cluster_id, ctx).await?;
@@ -78,7 +82,7 @@ pub async fn resolve_required(
             continue;
         }
 
-        let resolved = match resolve_one(provider, &dep, &cluster, ctx).await {
+        let resolved = match resolve_one(provider, &dep, &cluster, Some(&pins), ctx).await {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
                 if !installed_under_mod_id(provider, &dep, cluster_id, &mut installed_mod_ids, ctx)
@@ -137,6 +141,7 @@ pub(crate) async fn resolve_one(
     provider: &dyn PackageProvider,
     dep: &VersionDependency,
     cluster: &ClusterRow,
+    pins: Option<&BundlePins<'_>>,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<ResolvedDependency>> {
     // A pinned version wins even when newer exists
@@ -155,7 +160,8 @@ pub(crate) async fn resolve_one(
             let Some(project_id) = dep.project_id.as_deref() else {
                 return Ok(None);
             };
-            let Some(pick) = pick_version(provider, project_id, cluster, None, ctx).await? else {
+            let Some(pick) = pick_version(provider, project_id, cluster, None, pins, ctx).await?
+            else {
                 return Ok(None);
             };
             provider
@@ -443,6 +449,7 @@ pub async fn pick_version(
     project_id: &str,
     cluster: &ClusterRow,
     installed: Option<&str>,
+    pins: Option<&BundlePins<'_>>,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<VersionSummary>> {
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
@@ -475,27 +482,49 @@ pub async fn pick_version(
             .items;
     }
 
-    Ok(choose_version(candidates, cluster, loader, installed))
+    let ranked = rank_versions(candidates, cluster, loader, installed);
+    let Some(pins) = pins else {
+        return Ok(ranked.into_iter().next());
+    };
+    for (checked, version) in ranked.into_iter().enumerate() {
+        if installed == Some(version.version_id.as_str()) {
+            return Ok(Some(version));
+        }
+        if checked == PIN_CHECKS {
+            break;
+        }
+        if pins.fits(provider, project_id, &version.version_id).await? {
+            return Ok(Some(version));
+        }
+    }
+    Ok(None)
 }
 
 fn choose_version(
-    mut candidates: Vec<VersionSummary>,
+    candidates: Vec<VersionSummary>,
     cluster: &ClusterRow,
     loader: GameLoader,
     installed: Option<&str>,
 ) -> Option<VersionSummary> {
+    rank_versions(candidates, cluster, loader, installed)
+        .into_iter()
+        .next()
+}
+
+fn rank_versions(
+    mut candidates: Vec<VersionSummary>,
+    cluster: &ClusterRow,
+    loader: GameLoader,
+    installed: Option<&str>,
+) -> Vec<VersionSummary> {
     candidates.retain(|version| {
         (!version.blocked || installed == Some(version.version_id.as_str()))
             && fits_cluster(version, cluster, loader)
     });
     // Neither provider promises an order so sort rather than trust the page
     candidates.sort_by_key(|version| std::cmp::Reverse(version.published));
-
+    candidates.sort_by_key(|version| !matches!(version.release_type, ReleaseType::Release));
     candidates
-        .iter()
-        .find(|version| matches!(version.release_type, ReleaseType::Release))
-        .or_else(|| candidates.first())
-        .cloned()
 }
 
 #[must_use]

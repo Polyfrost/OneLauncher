@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# Refuse mod installs and updates that need a different build of a bundled mod than the bundle ships
+# Skip mod versions that need a different build of a bundled mod when picking updates and dependencies

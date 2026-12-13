@@ -766,6 +766,7 @@ impl Actions {
             let Some(MigrationOutcome {
                 migrated,
                 total,
+                refused,
                 session_id,
             }) = migrate_release_packages(
                 &state,
@@ -798,10 +799,13 @@ impl Actions {
                         &[&migrated, &target.name],
                     )
                 } else {
-                    tf(
+                    std::iter::once(tf(
                         "oneclient.actions.release_migration.migrated.partial",
                         &[&migrated, &total, &failed],
-                    )
+                    ))
+                    .chain(refused)
+                    .collect::<Vec<_>>()
+                    .join("\n")
                 },
                 level: if failed == 0 {
                     Level::Info

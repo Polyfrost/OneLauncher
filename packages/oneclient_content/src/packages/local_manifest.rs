@@ -115,36 +115,43 @@ pub async fn read_jar_mod_id(jar: &Path) -> Option<JarModId> {
     })
 }
 
+pub type FabricDepends = BTreeMap<String, Vec<String>>;
+
 #[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
-pub async fn read_fabric_depends(jar: &Path) -> BTreeMap<String, Vec<String>> {
-    let Ok(entries) = polyio::read_zip_file_entries(jar, |name| name == FABRIC).await else {
-        return BTreeMap::new();
-    };
+pub async fn read_fabric_depends(jar: &Path) -> Option<(String, FabricDepends)> {
+    let entries = polyio::read_zip_file_entries(jar, |name| name == FABRIC)
+        .await
+        .ok()?;
     entries
         .iter()
         .find_map(|(_, bytes)| parse_fabric_depends(std::str::from_utf8(bytes).ok()?))
-        .unwrap_or_default()
 }
 
-fn parse_fabric_depends(text: &str) -> Option<BTreeMap<String, Vec<String>>> {
+fn parse_fabric_depends(text: &str) -> Option<(String, FabricDepends)> {
     let json: serde_json::Value = serde_json::from_str(text).ok()?;
-    let depends = json.get("depends")?.as_object()?;
-    Some(
-        depends
-            .iter()
-            .filter_map(|(id, value)| {
-                let predicates = match value {
-                    serde_json::Value::String(predicate) => vec![predicate.clone()],
-                    serde_json::Value::Array(list) => list
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect(),
-                    _ => return None,
-                };
-                Some((id.clone(), predicates))
-            })
-            .collect(),
-    )
+    let id = json.get("id")?.as_str()?.to_owned();
+    let depends = json
+        .get("depends")
+        .and_then(serde_json::Value::as_object)
+        .map(dependency_map)
+        .unwrap_or_default();
+    Some((id, depends))
+}
+
+pub(crate) fn dependency_map(deps: &serde_json::Map<String, serde_json::Value>) -> FabricDepends {
+    deps.iter()
+        .filter_map(|(id, value)| {
+            let predicates = match value {
+                serde_json::Value::String(predicate) => vec![predicate.clone()],
+                serde_json::Value::Array(list) => list
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect(),
+                _ => return None,
+            };
+            Some((id.clone(), predicates))
+        })
+        .collect()
 }
 
 const MAX_BUNDLED_JARS: usize = 64;
@@ -809,14 +816,15 @@ mod tests {
 
     #[test]
     fn fabric_depends_keep_every_alternative() {
-        let depends = parse_fabric_depends(
+        let (id, depends) = parse_fabric_depends(
             r#"{"id":"x","depends":{"sodium":"=0.8.15+mc1.21.11","minecraft":["1.21.10","1.21.11"],"odd":3}}"#,
         )
-        .expect("depends is an object");
+        .expect("has an id");
+        assert_eq!(id, "x");
         assert_eq!(depends["sodium"], vec!["=0.8.15+mc1.21.11".to_string()]);
         assert_eq!(depends["minecraft"].len(), 2);
         assert!(!depends.contains_key("odd"));
-        assert!(parse_fabric_depends(r#"{"id":"x"}"#).is_none());
+        assert!(parse_fabric_depends(r#"{"id":"x"}"#).is_some_and(|(_, d)| d.is_empty()));
     }
 
     fn parse_mod_id(manifest: &str, text: &str) -> Option<String> {

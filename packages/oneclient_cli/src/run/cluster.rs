@@ -1352,6 +1352,9 @@ async fn migrate(
                 outcome.total,
                 target.name
             ));
+            for reason in &outcome.refused {
+                out.error(reason.clone());
+            }
             if outcome.migrated < outcome.total {
                 bail!(
                     "{} packages could not be copied, see the log for what failed",

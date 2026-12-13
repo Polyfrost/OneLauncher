@@ -7,12 +7,14 @@ use oneclient_common::domain::GameLoader;
 
 use oneclient_cluster::Cluster;
 use oneclient_common::version::parse_mc_version;
+use oneclient_content::ContentError;
 use oneclient_content::bundles::bundle_override_paths;
 use oneclient_content::packages::release_migration::{
     ReleaseMigrationPackage, ReleaseMigrationPlan, SkipReason, add_to_waitlist,
     apply_release_migration_dependency, apply_release_migration_package, has_migratable_packages,
     has_packages_to_migrate,
 };
+use oneclient_content::packages::{BundlePins, PackageError};
 
 use crate::LauncherResult;
 use crate::state::LauncherState;
@@ -510,10 +512,11 @@ mod tests {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MigrationOutcome {
     pub migrated: usize,
     pub total: usize,
+    pub refused: Vec<String>,
     pub session_id: uuid::Uuid,
 }
 
@@ -569,7 +572,20 @@ pub async fn migrate_release_packages(
         total as u64,
     );
 
+    let pins = match BundlePins::load(target.id, &content).await {
+        Ok(pins) => pins,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the target's bundle mods");
+            return Some(MigrationOutcome {
+                migrated: 0,
+                total,
+                refused: Vec::new(),
+                session_id: session.detach(),
+            });
+        }
+    };
     let mut migrated = 0usize;
+    let mut refused = Vec::new();
     let mut blocked: HashSet<String> = HashSet::new();
     for (dependency, enabled) in &dependencies {
         let child = session.child(
@@ -581,6 +597,7 @@ pub async fn migrate_release_packages(
             target.id,
             dependency,
             *enabled,
+            &pins,
             Some(&child),
             &content,
         )
@@ -593,6 +610,7 @@ pub async fn migrate_release_packages(
                     error = %err,
                     "release migration failed for dependency"
                 );
+                note_pin_refusal(&err, &mut refused);
                 blocked.extend(dependency.required_by.iter().cloned());
             }
         }
@@ -613,13 +631,18 @@ pub async fn migrate_release_packages(
             child.finish();
             continue;
         }
-        match apply_release_migration_package(target.id, package, Some(&child), &content).await {
+        match apply_release_migration_package(target.id, package, &pins, Some(&child), &content)
+            .await
+        {
             Ok(_) => migrated += 1,
-            Err(err) => tracing::warn!(
-                package = %package.display_name,
-                error = %err,
-                "release migration failed for package"
-            ),
+            Err(err) => {
+                tracing::warn!(
+                    package = %package.display_name,
+                    error = %err,
+                    "release migration failed for package"
+                );
+                note_pin_refusal(&err, &mut refused);
+            }
         }
         child.finish();
     }
@@ -644,6 +667,16 @@ pub async fn migrate_release_packages(
     Some(MigrationOutcome {
         migrated,
         total,
+        refused,
         session_id: session.detach(),
     })
+}
+
+fn note_pin_refusal(err: &ContentError, refused: &mut Vec<String>) {
+    if matches!(
+        err,
+        ContentError::Package(PackageError::BundlePinMismatch { .. })
+    ) {
+        refused.push(err.to_string());
+    }
 }

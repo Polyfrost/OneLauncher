@@ -1,23 +1,37 @@
-mod common;
-
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_zip::base::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
+use chrono::{TimeDelta, Utc};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
-use oneclient_content::ContentError;
+use oneclient_common::paths::cluster_dir;
+use oneclient_content::packages::provider::PackageProvider;
+use oneclient_content::packages::release_migration::{
+    ReleaseMigrationDependency, apply_release_migration_dependency,
+};
 use oneclient_content::packages::store::{cache_file_path, relative_cache_path};
-use oneclient_content::packages::{BundlePins, PackageError, PackageStore};
+use oneclient_content::packages::types::{
+    InstalledPackage, PackageBody, Page, ProjectDetail, ProjectSummary, ReleaseType, SearchFilters,
+    VersionDetail, VersionFile, VersionLookup, VersionSummary,
+};
+use oneclient_content::packages::{BundlePins, FileIdentity, PackageError, PackageStore};
+use oneclient_content::{ContentCtx, ContentError, ContentResult};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{ClusterKind, CreateClusterOptions};
 use oneclient_core::dev::ephemeral_state;
+use oneclient_core::{apply_browser_package_update, refresh_browser_package_updates};
 use oneclient_db::dao::{artifact as artifact_dao, cluster_bundle as bundle_dao};
 use oneclient_db::models::ArtifactRow;
 use polyio::sha1_bytes;
 
 const SODIUM: &str = r#"{"id":"sodium","version":"0.8.14+mc1.21.11"}"#;
+const SODIUM_NEW: &str = r#"{"id":"sodium","version":"0.8.15+mc1.21.11"}"#;
+const REESES: &str = "reeses";
 const PINS_NEW: &str = r#"{"id":"reeses-sodium-options","depends":{"sodium":"=0.8.15+mc1.21.11"}}"#;
 const PINS_OLD: &str = r#"{"id":"reeses-sodium-options","depends":{"sodium":"=0.8.14+mc1.21.11"}}"#;
+const PINS_OLD_226: &str =
+    r#"{"id":"reeses-sodium-options","version":"2.2.6","depends":{"sodium":"=0.8.14+mc1.21.11"}}"#;
 
 async fn jar_bytes(fabric_mod_json: &str) -> Vec<u8> {
     let mut writer = ZipFileWriter::new(Vec::new());
@@ -49,7 +63,9 @@ async fn cache_jar(
     .unwrap();
     std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
     let bytes = jar_bytes(fabric_mod_json).await;
-    std::fs::write(&cached, &bytes).unwrap();
+    let staged = cached.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
+    std::fs::write(&staged, &bytes).unwrap();
+    std::fs::rename(&staged, &cached).unwrap();
     artifact_dao::insert_artifact(
         &state.services.db,
         &sha1_bytes(&bytes),
@@ -64,8 +80,9 @@ async fn cache_jar(
 
 async fn cluster_with_bundle_sodium(state: &Arc<LauncherState>, package_id: Option<&str>) -> i64 {
     let global = state.settings.read().global_game_settings.clone();
+    let name = format!("Pins {}", uuid::Uuid::new_v4().simple());
     let options =
-        CreateClusterOptions::new("Pins", "1.21.11", GameLoader::Fabric).kind(ClusterKind::Modded);
+        CreateClusterOptions::new(&name, "1.21.11", GameLoader::Fabric).kind(ClusterKind::Modded);
     let cluster = state.clusters.create(&global, options).await.unwrap();
     let db = &state.services.db;
 
@@ -136,38 +153,352 @@ async fn an_external_bundle_row_is_matched_by_mod_id() {
     );
 }
 
-#[tokio::test]
-async fn a_local_jar_with_no_provider_metadata_is_refused_on_import() {
-    let state = ephemeral_state().await.unwrap();
-    let ctx = state.services.content();
-    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+fn project(id: &str) -> ProjectDetail {
+    ProjectDetail {
+        id: id.into(),
+        slug: id.into(),
+        provider: ProviderId::Modrinth,
+        content_type: ContentType::Mod,
+        name: "Reese's Sodium Options".into(),
+        summary: String::new(),
+        author: String::new(),
+        members: Vec::new(),
+        gallery: Vec::new(),
+        body: PackageBody::Raw(String::new()),
+        license: None,
+        links: Vec::new(),
+        version_ids: Vec::new(),
+        game_versions: vec!["1.21.11".into()],
+        loaders: vec![GameLoader::Fabric],
+        icon_url: None,
+        created: Utc::now(),
+        updated: Utc::now(),
+        downloads: 0,
+    }
+}
 
-    let scratch = polyio::tempdir().await.unwrap();
-    let pinned_new = scratch.dir_path().join("reeses-2.2.7.jar");
-    std::fs::write(&pinned_new, jar_bytes(PINS_NEW).await).unwrap();
-    let pinned_old = scratch.dir_path().join("reeses-2.2.4.jar");
-    std::fs::write(&pinned_old, jar_bytes(PINS_OLD).await).unwrap();
+fn summary(version: &VersionDetail) -> VersionSummary {
+    VersionSummary {
+        version_id: version.version_id.clone(),
+        project_id: version.project_id.clone(),
+        name: version.name.clone(),
+        version_number: version.version_number.clone(),
+        published: version.published,
+        release_type: ReleaseType::Release,
+        game_versions: version.game_versions.clone(),
+        loaders: version.loaders.clone(),
+        downloads: 0,
+        file_size: 0,
+        dependencies: Vec::new(),
+        blocked: false,
+    }
+}
 
-    let report = PackageStore::import_local_files(
-        &[
-            (pinned_new.clone(), ContentType::Mod),
-            (pinned_old, ContentType::Mod),
-        ],
-        cluster_id,
-        &ctx,
+fn version(project_id: &str, version_id: &str, jar: &ArtifactRow) -> VersionDetail {
+    VersionDetail {
+        version_id: version_id.into(),
+        project_id: project_id.into(),
+        name: version_id.into(),
+        version_number: version_id.into(),
+        changelog: None,
+        game_versions: vec!["1.21.11".into()],
+        loaders: vec![GameLoader::Fabric],
+        published: Utc::now(),
+        downloads: 0,
+        files: vec![VersionFile {
+            sha1: jar.hash.clone(),
+            url: "https://invalid.example/never-fetched.jar".into(),
+            file_name: jar.file_name.clone(),
+            primary: true,
+            size: jar.size_bytes.unwrap_or(0) as u64,
+            fingerprint: None,
+        }],
+        dependencies: Vec::new(),
+    }
+}
+
+struct CachedProvider {
+    versions: HashMap<String, VersionDetail>,
+}
+
+fn unsupported<T>() -> ContentResult<T> {
+    Err(ContentError::InvalidData {
+        reason: "not served by the test provider".into(),
+    })
+}
+
+#[async_trait::async_trait]
+impl PackageProvider for CachedProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::Modrinth
+    }
+
+    async fn search(
+        &self,
+        _: &SearchFilters,
+        _: &ContentCtx,
+    ) -> ContentResult<Page<ProjectSummary>> {
+        unsupported()
+    }
+
+    async fn get_project(&self, project_id: &str, _: &ContentCtx) -> ContentResult<ProjectDetail> {
+        Ok(project(project_id))
+    }
+
+    async fn get_projects(
+        &self,
+        _: &[String],
+        _: &ContentCtx,
+    ) -> ContentResult<Vec<ProjectDetail>> {
+        unsupported()
+    }
+
+    async fn list_versions(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<GameLoader>,
+        _: usize,
+        _: usize,
+        _: &ContentCtx,
+    ) -> ContentResult<Page<VersionSummary>> {
+        let items: Vec<VersionSummary> = self.versions.values().map(summary).collect();
+        Ok(Page {
+            offset: 0,
+            limit: items.len(),
+            total: items.len(),
+            items,
+        })
+    }
+
+    async fn get_version(
+        &self,
+        _: &str,
+        version_id: &str,
+        _: &ContentCtx,
+    ) -> ContentResult<VersionDetail> {
+        self.versions
+            .get(version_id)
+            .cloned()
+            .map_or_else(unsupported, Ok)
+    }
+
+    async fn get_versions(
+        &self,
+        _: &[String],
+        _: &ContentCtx,
+    ) -> ContentResult<Vec<VersionDetail>> {
+        unsupported()
+    }
+
+    async fn lookup_versions(
+        &self,
+        _: &[FileIdentity],
+        _: &ContentCtx,
+    ) -> ContentResult<VersionLookup> {
+        unsupported()
+    }
+
+    async fn latest_for_game_version(
+        &self,
+        _: &[InstalledPackage],
+        _: &str,
+        _: GameLoader,
+        _: &ContentCtx,
+    ) -> ContentResult<HashMap<String, VersionDetail>> {
+        unsupported()
+    }
+}
+
+async fn linked(state: &Arc<LauncherState>, cluster_id: i64) -> BTreeSet<String> {
+    artifact_dao::list_cluster_artifacts_detailed(&state.services.db, cluster_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.hash)
+        .collect()
+}
+
+async fn install_reeses_224(state: &Arc<LauncherState>, cluster_id: i64) -> ArtifactRow {
+    let db = &state.services.db;
+    let installed = cache_jar(state, ProviderId::Modrinth, REESES, "2.2.4", PINS_OLD).await;
+    artifact_dao::link_cluster_artifact(db, cluster_id, &installed.hash, &installed.file_name)
+        .await
+        .unwrap();
+    artifact_dao::upsert_provider_release(
+        db,
+        ProviderId::Modrinth as i64,
+        REESES,
+        "2.2.4",
+        &installed.hash,
+        "2.2.4",
+        "2.2.4",
+        None,
+        "[]",
+        "[]",
     )
     .await
     .unwrap();
+    installed
+}
 
-    assert_eq!(report.imported.len(), 1, "the matching jar is imported");
-    let [(path, err)] = report.failed.as_slice() else {
-        panic!("one refusal expected: {:?}", report.failed);
-    };
-    assert_eq!(path, &pinned_new);
-    assert!(is_sodium_mismatch(err), "{err:?}");
+async fn released(
+    state: &Arc<LauncherState>,
+    version_id: &str,
+    json: &str,
+    age: i64,
+) -> VersionDetail {
+    let jar = cache_jar(state, ProviderId::Modrinth, REESES, version_id, json).await;
+    let mut version = version(REESES, version_id, &jar);
+    version.published = Utc::now() - TimeDelta::days(age);
+    version
+}
 
-    let links = artifact_dao::list_cluster_artifacts_detailed(&state.services.db, cluster_id)
+#[tokio::test]
+async fn an_update_check_offers_the_newest_version_the_bundle_meets() {
+    let state = ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+    install_reeses_224(&state, cluster_id).await;
+
+    let newest = released(&state, "2.2.7", PINS_NEW, 0).await;
+    let fitting = released(&state, "2.2.6", PINS_OLD_226, 1).await;
+    let mut ctx = state.services.content();
+    ctx.providers.register(Arc::new(CachedProvider {
+        versions: HashMap::from([("2.2.7".into(), newest.clone()), ("2.2.6".into(), fitting)]),
+    }));
+
+    let check = refresh_browser_package_updates(cluster_id, &ctx)
         .await
         .unwrap();
-    assert_eq!(links.len(), 2, "bundle sodium and the matching jar only");
+    let [update] = check.updates.as_slice() else {
+        panic!("one update expected: {:?}", check.updates);
+    };
+    assert_eq!(update.latest_version_id, "2.2.6");
+
+    let sodium = cache_jar(
+        &state,
+        ProviderId::Modrinth,
+        "AANobbMI",
+        "sodium-0.8.15",
+        SODIUM_NEW,
+    )
+    .await;
+    let old_sodium = bundle_dao::list_bundle_tracked(db, cluster_id)
+        .await
+        .unwrap()[0]
+        .hash
+        .clone();
+    artifact_dao::link_cluster_artifact(db, cluster_id, &sodium.hash, &sodium.file_name)
+        .await
+        .unwrap();
+    bundle_dao::track_bundle_artifact(
+        db,
+        cluster_id,
+        &sodium.hash,
+        "Performance",
+        "sodium-0.8.15",
+        "AANobbMI",
+    )
+    .await
+    .unwrap();
+    artifact_dao::unlink_cluster_artifact(db, cluster_id, &old_sodium)
+        .await
+        .unwrap();
+
+    let check = refresh_browser_package_updates(cluster_id, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(check.updates[0].latest_version_id, "2.2.7");
+    apply_browser_package_update(&check.updates[0], None, &ctx)
+        .await
+        .unwrap();
+    let newest_hash = newest.files[0].sha1.clone();
+    assert_eq!(
+        linked(&state, cluster_id).await,
+        BTreeSet::from([sodium.hash.clone(), newest_hash])
+    );
+}
+
+#[tokio::test]
+async fn no_update_is_offered_when_no_newer_version_fits() {
+    let state = ephemeral_state().await.unwrap();
+    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+    install_reeses_224(&state, cluster_id).await;
+
+    let newest = released(&state, "2.2.7", PINS_NEW, 0).await;
+    let mut ctx = state.services.content();
+    ctx.providers.register(Arc::new(CachedProvider {
+        versions: HashMap::from([("2.2.7".into(), newest)]),
+    }));
+
+    let check = refresh_browser_package_updates(cluster_id, &ctx)
+        .await
+        .unwrap();
+    assert!(check.updates.is_empty(), "{:?}", check.updates);
+    assert!(check.unchecked.is_empty(), "{:?}", check.unchecked);
+}
+
+#[tokio::test]
+async fn a_cluster_without_bundle_mods_fetches_nothing() {
+    let state = ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let global = state.settings.read().global_game_settings.clone();
+    let options =
+        CreateClusterOptions::new("Plain", "1.21.11", GameLoader::Fabric).kind(ClusterKind::Modded);
+    let cluster = state.clusters.create(&global, options).await.unwrap();
+
+    let pins = BundlePins::load(cluster.id, &ctx).await.unwrap();
+    let provider = CachedProvider {
+        versions: HashMap::new(),
+    };
+    assert!(pins.fits(&provider, REESES, "unknown").await.unwrap());
+}
+
+#[tokio::test]
+async fn the_clusters_dependency_overrides_are_applied_before_judging_a_pin() {
+    let state = ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+    let cluster = PackageStore::get_cluster(cluster_id, &ctx).await.unwrap();
+    let config = cluster_dir(&cluster.folder_name).unwrap().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("fabric_loader_dependencies.json"),
+        r#"{"version":1,"overrides":{"reeses-sodium-options":{"-depends":{"sodium":"*"}}}}"#,
+    )
+    .unwrap();
+
+    let pinned_new = cache_jar(&state, ProviderId::Modrinth, REESES, "2.2.7", PINS_NEW).await;
+    BundlePins::load(cluster_id, &ctx)
+        .await
+        .unwrap()
+        .check_artifact("Reese's 2.2.7", &pinned_new)
+        .await
+        .expect("the override drops the pin");
+}
+
+#[tokio::test]
+async fn a_release_migration_refuses_a_pinned_dependency() {
+    let state = ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+    let newer = cache_jar(&state, ProviderId::Modrinth, REESES, "2.2.7", PINS_NEW).await;
+    let before = linked(&state, cluster_id).await;
+
+    let pins = BundlePins::load(cluster_id, &ctx).await.unwrap();
+    let dependency = ReleaseMigrationDependency {
+        provider: ProviderId::Modrinth,
+        project: project(REESES),
+        version: version(REESES, "2.2.7", &newer),
+        required_by: Vec::new(),
+    };
+    let refused =
+        apply_release_migration_dependency(cluster_id, &dependency, true, &pins, None, &ctx).await;
+
+    assert!(
+        refused.as_ref().is_err_and(is_sodium_mismatch),
+        "{refused:?}"
+    );
+    assert_eq!(linked(&state, cluster_id).await, before);
 }

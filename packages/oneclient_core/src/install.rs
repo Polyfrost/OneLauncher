@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use oneclient_content::packages::{BundlePins, PackageStore};
+use oneclient_content::packages::PackageStore;
 
 use crate::LauncherState;
 
@@ -254,8 +254,8 @@ pub async fn install_package(
     let mut installed_dependencies = Vec::new();
     let mut missing_dependencies = resolution.unresolved;
 
-    let mut dependencies = Vec::with_capacity(resolution.install.len());
-    for dependency in resolution.install {
+    // Dependencies first so the package is never in a cluster without them however the run ends
+    for dependency in &resolution.install {
         let child = session.child(
             dependency.project.name.clone(),
             dependency
@@ -265,80 +265,7 @@ pub async fn install_package(
                 .unwrap_or(0),
             oneclient_events::TaskCategory::Packages,
         );
-        match PackageStore::download_and_cache(
-            provider,
-            &dependency.project,
-            &dependency.version,
-            false,
-            Some(&child),
-            &content,
-        )
-        .await
-        {
-            Ok(artifact) => dependencies.push((dependency, artifact, child)),
-            Err(err) => {
-                child.finish();
-                tracing::warn!(
-                    dependency = %dependency.project.name,
-                    %err,
-                    "failed to install dependency"
-                );
-                missing_dependencies.push(dependency.project.name.clone());
-            }
-        }
-    }
 
-    let child = session.child(
-        project.name.clone(),
-        size,
-        oneclient_events::TaskCategory::Packages,
-    );
-
-    let checked = async {
-        let artifact = PackageStore::download_and_cache(
-            provider,
-            &project,
-            &version,
-            false,
-            Some(&child),
-            &content,
-        )
-        .await?;
-        let pins = BundlePins::load(cluster_id, &content).await?;
-        for (dependency, artifact, _) in &dependencies {
-            pins.check_artifact(
-                &format!(
-                    "{} {}",
-                    dependency.project.name, dependency.version.version_number
-                ),
-                artifact,
-            )
-            .await?;
-        }
-        pins.check_artifact(
-            &format!("{} {}", project.name, version.version_number),
-            &artifact,
-        )
-        .await
-    }
-    .await;
-
-    if let Err(err) = checked {
-        for (_, _, child) in dependencies {
-            child.finish();
-        }
-        child.finish();
-        return Ok(PackageInstall {
-            session_id: Some(session.detach()),
-            result: Err(err.into()),
-            dependencies: Vec::new(),
-            missing_dependencies,
-            live_deferred: false,
-        });
-    }
-
-    // Dependencies first so the package is never in a cluster without them however the run ends
-    for (dependency, _, dependency_child) in dependencies {
         let result = PackageStore::install_to_cluster(
             provider,
             &dependency.project,
@@ -346,12 +273,12 @@ pub async fn install_package(
             cluster_id,
             false,
             false,
-            Some(&dependency_child),
-            &content,
+            Some(&child),
+            &state.services.content(),
         )
         .await;
 
-        dependency_child.finish();
+        child.finish();
 
         match result {
             Ok((artifact, _)) => {
@@ -368,6 +295,12 @@ pub async fn install_package(
             }
         }
     }
+
+    let child = session.child(
+        project.name.clone(),
+        size,
+        oneclient_events::TaskCategory::Packages,
+    );
 
     // An explicit install switches a link the user had turned off back on
     let result = async {

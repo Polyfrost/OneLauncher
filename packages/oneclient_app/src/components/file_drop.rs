@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use freya::animation::{AnimNum, Ease, Function, OnCreation, use_animation};
 use freya::prelude::*;
+use freya::query::QueriesStorage;
 use freya::router::use_route;
 use oneclient_content::modpacks::detect_format;
 use oneclient_content::packages::ContentType;
@@ -16,9 +17,9 @@ use oneclient_db::models::ClusterId;
 use crate::Route;
 use crate::components::{Button, Dropdown, Icon, IconType, OverlayPopup, ScrollArea};
 use crate::hooks::{
-    add_world_datapacks, settled_or_loading, spawn_world_task, try_cluster_worlds,
-    use_active_cluster_id, use_cluster_worlds, use_clusters, use_datapack_world, use_debounced,
-    use_dispatch,
+    ClusterSchematicsQuery, add_world_datapacks, settled_or_loading, spawn_world_task,
+    try_cluster_worlds, use_active_cluster_id, use_cluster_worlds, use_clusters,
+    use_datapack_world, use_debounced, use_dispatch,
 };
 use crate::i18n::{t, tf};
 use crate::launcher::{off_ui, off_ui_blocking};
@@ -482,6 +483,7 @@ fn prompt_body(
                 async move {
                     off_ui_blocking(move || oneclient_core::add_schematics(&cluster, &files))
                         .await?;
+                    QueriesStorage::<ClusterSchematicsQuery>::invalidate_all().await;
                     Ok(())
                 },
             );

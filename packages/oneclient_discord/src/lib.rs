@@ -263,9 +263,12 @@ impl Worker {
     }
 
     fn set_location(&mut self, presence: Presence) {
+        if !self.presence.same_session(&presence) {
+            return;
+        }
         if self.show_server {
             self.set_presence(presence);
-        } else if self.presence.same_session(&presence) {
+        } else {
             self.presence = presence;
         }
     }
@@ -468,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn locations_never_change_the_shown_game_with_server_sharing_off() {
+    fn locations_only_update_the_shown_game() {
         let playing = |cluster: &str, location| Presence::Playing {
             cluster: cluster.into(),
             mc_version: "1.21.11".into(),
@@ -484,12 +487,15 @@ mod tests {
 
         let hypixel = Some(Location::Server("mc.hypixel.net".into()));
         worker.set_location(playing("A", hypixel.clone()));
-        assert_eq!(worker.presence, playing("A", hypixel));
+        assert_eq!(worker.presence, playing("A", hypixel.clone()));
         assert_eq!(worker.presence_since, 0);
 
         worker.set_show_server(true);
-        worker.set_location(playing("B", None));
-        assert_eq!(worker.presence, playing("B", None));
-        assert_ne!(worker.presence_since, 0);
+        worker.set_location(playing("B", Some(Location::Multiplayer)));
+        assert_eq!(worker.presence, playing("A", hypixel.clone()));
+
+        worker.set_location(playing("A", None));
+        assert_eq!(worker.presence, playing("A", None));
+        assert_eq!(worker.presence_since, 0);
     }
 }

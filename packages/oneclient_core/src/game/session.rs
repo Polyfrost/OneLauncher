@@ -71,6 +71,7 @@ fn parse_presence_join(line: &str) -> Option<ServerJoin> {
     log_message(line)
         .filter(|message| message.starts_with("Connecting to "))
         .and_then(parse_server_join)
+        .filter(|join| join.port.is_some())
 }
 
 fn is_presence_leave_marker(line: &str) -> bool {
@@ -326,10 +327,11 @@ mod tests {
     #[test]
     fn presence_join_needs_a_logger_line() {
         let join = parse_presence_join(
-            "[12:00:00] [Client thread/INFO] [minecraft/GuiConnecting]: Connecting to play.example.com",
+            "[12:00:00] [Client thread/INFO] [minecraft/GuiConnecting]: Connecting to play.example.com, 25565",
         )
         .expect("should parse");
         assert_eq!(join.host, "play.example.com");
+        assert_eq!(join.port, Some(25565));
 
         for line in [
             "[12:00:00] [Render thread/INFO]: [CHAT] Connecting to evil.example.com, 25565",
@@ -338,6 +340,8 @@ mod tests {
             "[12:00:00] [Render thread/INFO]: [System] [CHAT] Connecting to evil.example.com",
             "Connecting to evil.example.com, 25565",
             "\tConnecting to evil.example.com, 25565",
+            "[12:00:00] [Worker-Main-1/INFO]: Connecting to api.foo.com",
+            "[12:00:00] [Worker-Main-1/INFO]: Connecting to api.foo.com, v2",
         ] {
             assert!(parse_presence_join(line).is_none(), "{line}");
         }

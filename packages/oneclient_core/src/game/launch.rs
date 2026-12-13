@@ -16,7 +16,7 @@ use crate::game::diagnosis::{CrashDiagnosis, CrashWatch};
 use crate::game::mod_problems::{
     InstalledJar, attach_bundled, attach_jar, has_unmatched, has_unmatched_missing,
 };
-use crate::game::session::SessionRecorder;
+use crate::game::session::{GamePresence, SessionRecorder};
 use crate::game::shared_dir::{cluster_mods, jar_bundled_mod_ids, jar_mod_id};
 use crate::game::tail::spawn_log_tail;
 use crate::game::{DirBusy, GameError};
@@ -758,10 +758,12 @@ async fn start(
     if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
         tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
     }
-    state.discord.set_presence(Presence::Playing {
-        cluster: cluster.name.clone(),
-        mc_version: cluster.mc_version.clone(),
-    });
+    let presence = GamePresence::new(
+        state.discord.clone(),
+        cluster.name.clone(),
+        cluster.mc_version.clone(),
+    );
+    presence.show(None);
 
     let recorder = SessionRecorder::start(
         state,
@@ -770,6 +772,7 @@ async fn start(
             .mem_max
             .unwrap_or_else(oneclient_common::default_mem_max),
         &java,
+        presence,
     )
     .await;
 

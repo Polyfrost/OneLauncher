@@ -215,6 +215,7 @@ impl Actions {
         };
         if let Ok(state) = launcher::state() {
             state.discord.set_enabled(updated.discord_enabled);
+            state.discord.set_show_server(updated.discord_show_server);
         }
         self.persist();
     }

@@ -453,6 +453,7 @@ async fn change(
     })
     .await?;
     state.discord.set_enabled(updated.discord_enabled);
+    state.discord.set_show_server(updated.discord_show_server);
     Ok(())
 }
 

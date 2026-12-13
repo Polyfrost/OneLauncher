@@ -34,6 +34,11 @@ impl Component for SettingsLauncher {
             move || v
         });
 
+        let discord_server = use_state({
+            let v = settings.discord_show_server;
+            move || v
+        });
+
         let crash_reporting = use_state({
             let v = settings.crash_reporting;
             move || v
@@ -67,6 +72,7 @@ impl Component for SettingsLauncher {
         let mut first = use_state(|| true);
         use_side_effect(move || {
             let discord = *discord_rpc.read();
+            let show_server = *discord_server.read();
             let crash = *crash_reporting.read();
             let maximized = *start_maximized.read();
             let background = *run_in_background.read();
@@ -79,6 +85,7 @@ impl Component for SettingsLauncher {
             }
             dispatch.edit_settings(|next| {
                 next.discord_enabled = discord;
+                next.discord_show_server = show_server;
                 next.crash_reporting = crash;
                 next.start_maximized = maximized;
                 next.run_in_background = background;
@@ -111,6 +118,16 @@ impl Component for SettingsLauncher {
                 t("oneclient.settings.launcher.discord_rpc.title"),
                 t("oneclient.settings.launcher.discord_rpc.description"),
                 resettable(toggle(discord_rpc), discord_rpc, defaults.discord_enabled),
+            ))
+            .child(settings_row(
+                IconType::Globe01,
+                t("oneclient.settings.launcher.discord_server.title"),
+                t("oneclient.settings.launcher.discord_server.description"),
+                resettable(
+                    toggle(discord_server),
+                    discord_server,
+                    defaults.discord_show_server,
+                ),
             ))
             .child(settings_row(
                 IconType::AlertTriangle,
@@ -524,6 +541,17 @@ inventory::submit! {
         title: "oneclient.settings.launcher.discord_rpc.title",
         description: "oneclient.settings.launcher.discord_rpc.description",
         keywords: &["discord", "rpc", "rich presence"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.discord_server",
+        icon: IconType::Globe01,
+        title: "oneclient.settings.launcher.discord_server.title",
+        description: "oneclient.settings.launcher.discord_server.description",
+        keywords: &["discord", "rpc", "rich presence", "server", "privacy"],
         route: Route::SettingsLauncher {},
     }
 }

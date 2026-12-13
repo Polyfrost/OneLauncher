@@ -13,10 +13,9 @@ use crate::clusters::Cluster;
 use crate::game::launch::{Exit, SessionEnd, finalize_session};
 use crate::game::log_replay::{self, ServerSpan};
 use crate::game::process::{is_process_alive, kill_process};
-use crate::game::session::SessionRecorder;
+use crate::game::session::{GamePresence, SessionRecorder};
 use crate::game::tail::spawn_log_tail;
 use crate::state::LauncherState;
-use oneclient_discord::Presence;
 use oneclient_events::LaunchStage;
 
 /// Only a fallback for a process we don't own so a slow poll is plenty
@@ -146,10 +145,16 @@ async fn readopt(
     tracing::info!(cluster_id, pid, "re-adopting running game");
 
     let open_server = open_server_of(state, &session.started_at).await;
+    let presence = GamePresence::new(
+        state.discord.clone(),
+        cluster.name.clone(),
+        cluster.mc_version.clone(),
+    );
     let recorder = SessionRecorder::resume(
         state.services.db.clone(),
         session.started_at.clone(),
         open_server,
+        Some(presence.clone()),
     );
 
     state.games.set_stage(cluster_id, LaunchStage::Running);
@@ -174,10 +179,7 @@ async fn readopt(
         .services
         .events
         .game_stage(cluster_id, LaunchStage::Running);
-    state.discord.set_presence(Presence::Playing {
-        cluster: cluster.name.clone(),
-        mc_version: cluster.mc_version.clone(),
-    });
+    presence.show(None);
 
     let Ok(log_path) = oneclient_cluster::logs::cluster_output_log(&cluster) else {
         return;
@@ -293,6 +295,7 @@ async fn reconcile(
         state.services.db.clone(),
         session.started_at.clone(),
         open_server,
+        None,
     );
 
     let Ok(cwd) = cluster.game_dir() else {

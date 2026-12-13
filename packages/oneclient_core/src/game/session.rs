@@ -3,6 +3,7 @@ use std::sync::Arc;
 use oneclient_db::DbPool;
 use oneclient_db::dao::game_session as session_dao;
 use oneclient_db::models::NewGameSession;
+use oneclient_discord::{DiscordRpc, Location, Presence};
 use tokio::sync::Mutex;
 
 use crate::state::LauncherState;
@@ -49,15 +50,41 @@ pub(crate) fn parse_server_join(line: &str) -> Option<ServerJoin> {
 }
 
 #[derive(Clone)]
+pub(crate) struct GamePresence {
+    discord: DiscordRpc,
+    cluster: String,
+    mc_version: String,
+}
+
+impl GamePresence {
+    pub(crate) fn new(discord: DiscordRpc, cluster: String, mc_version: String) -> Self {
+        Self {
+            discord,
+            cluster,
+            mc_version,
+        }
+    }
+
+    pub(crate) fn show(&self, location: Option<Location>) {
+        self.discord.set_presence(Presence::Playing {
+            cluster: self.cluster.clone(),
+            mc_version: self.mc_version.clone(),
+            location,
+        });
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct SessionRecorder {
     session_started_at: String,
     db: DbPool,
     open_server: Arc<Mutex<Option<String>>>,
+    presence: Option<GamePresence>,
 }
 
 impl SessionRecorder {
     #[tracing::instrument(
-        skip(state, java),
+        skip(state, java, presence),
         fields(cluster_id, ram_allocated_mb),
         level = "debug"
     )]
@@ -66,6 +93,7 @@ impl SessionRecorder {
         cluster_id: i64,
         ram_allocated_mb: u32,
         java: &JavaRuntime,
+        presence: GamePresence,
     ) -> Option<Self> {
         let mods_enabled = count_enabled_mods(state, cluster_id).await;
 
@@ -92,6 +120,7 @@ impl SessionRecorder {
             session_started_at: session.started_at,
             db: state.services.db.clone(),
             open_server: Arc::new(Mutex::new(None)),
+            presence: Some(presence),
         })
     }
 
@@ -101,11 +130,13 @@ impl SessionRecorder {
         db: DbPool,
         session_started_at: SessionId,
         open_server: Option<String>,
+        presence: Option<GamePresence>,
     ) -> Self {
         Self {
             session_started_at,
             db,
             open_server: Arc::new(Mutex::new(open_server)),
+            presence,
         }
     }
 
@@ -142,6 +173,8 @@ impl SessionRecorder {
     }
 
     async fn open(&self, join: ServerJoin) {
+        self.show(Some(Location::server(&join.host)));
+
         let mut open = self.open_server.lock().await;
         if let Some(prev) = open.take()
             && let Err(err) = session_dao::finish_server(&self.db, &prev).await
@@ -158,7 +191,15 @@ impl SessionRecorder {
         }
     }
 
+    fn show(&self, location: Option<Location>) {
+        if let Some(presence) = &self.presence {
+            presence.show(location);
+        }
+    }
+
     async fn close_open(&self) {
+        self.show(None);
+
         if let Some(prev) = self.open_server.lock().await.take()
             && let Err(err) = session_dao::finish_server(&self.db, &prev).await
         {

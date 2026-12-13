@@ -338,6 +338,17 @@ async fn install(
     jar: &ArtifactRow,
     version_id: &str,
 ) -> ContentResult<ArtifactRow> {
+    install_allowing(state, provider, cluster_id, jar, version_id, false).await
+}
+
+async fn install_allowing(
+    state: &Arc<LauncherState>,
+    provider: ProviderId,
+    cluster_id: i64,
+    jar: &ArtifactRow,
+    version_id: &str,
+    skip_compatibility: bool,
+) -> ContentResult<ArtifactRow> {
     let mut project = project(REESES);
     project.provider = provider;
     PackageStore::install_to_cluster(
@@ -345,7 +356,7 @@ async fn install(
         &project,
         &version(REESES, version_id, jar),
         cluster_id,
-        true,
+        skip_compatibility,
         false,
         None,
         &state.services.content(),
@@ -725,4 +736,81 @@ async fn a_release_migration_refuses_a_pinned_dependency() {
         "{refused:?}"
     );
     assert_eq!(linked(&state, cluster_id).await, before);
+}
+
+#[tokio::test]
+async fn installing_anyway_skips_the_pin_check() {
+    let state = ephemeral_state().await.unwrap();
+    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+    let pinned_new = cache_jar(&state, ProviderId::Modrinth, REESES, "2.2.7", PINS_NEW).await;
+
+    let refused = install(&state, ProviderId::Modrinth, cluster_id, &pinned_new, "2.2.7").await;
+    assert!(refused.as_ref().is_err_and(is_sodium_mismatch), "{refused:?}");
+
+    install_allowing(&state, ProviderId::Modrinth, cluster_id, &pinned_new, "2.2.7", true)
+        .await
+        .unwrap();
+    assert_eq!(enabled(&state, cluster_id, &pinned_new.hash).await, Some(true));
+}
+
+#[tokio::test]
+async fn a_pinned_jar_found_in_the_mods_folder_is_kept_but_switched_off() {
+    let state = ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let dropped = scratch.dir_path().join("reeses-2.2.7.jar");
+    std::fs::write(&dropped, jar_bytes(PINS_NEW).await).unwrap();
+    let row = PackageStore::import_local_file(&dropped, None, ContentType::Mod, cluster_id, &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(enabled(&state, cluster_id, &row.hash).await, Some(false));
+    assert!(dropped.exists(), "the user's file stays where it was");
+}
+
+#[tokio::test]
+async fn a_pin_is_judged_against_the_sodium_copy_the_loader_keeps() {
+    let state = ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+    let own_sodium = cache_jar(&state, ProviderId::Modrinth, "own", "sodium-0.8.15", SODIUM_NEW).await;
+    artifact_dao::link_cluster_artifact(
+        &state.services.db,
+        cluster_id,
+        &own_sodium.hash,
+        &own_sodium.file_name,
+    )
+    .await
+    .unwrap();
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let pinned_new = scratch.dir_path().join("reeses-2.2.7.jar");
+    std::fs::write(&pinned_new, jar_bytes(PINS_NEW).await).unwrap();
+    let pinned_old = scratch.dir_path().join("reeses-2.2.4.jar");
+    std::fs::write(&pinned_old, jar_bytes(PINS_OLD).await).unwrap();
+
+    let report =
+        PackageStore::import_local_files(&[(pinned_new, ContentType::Mod)], cluster_id, &ctx)
+            .await
+            .unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+    let report =
+        PackageStore::import_local_files(&[(pinned_old.clone(), ContentType::Mod)], cluster_id, &ctx)
+            .await
+            .unwrap();
+    let [(path, err)] = report.failed.as_slice() else {
+        panic!("one refused file expected: {:?}", report.failed);
+    };
+    assert_eq!(path, &pinned_old);
+    assert!(
+        matches!(
+            err,
+            ContentError::Package(PackageError::BundlePinMismatch { present, .. })
+                if present == "0.8.15+mc1.21.11"
+        ),
+        "{err:?}"
+    );
 }

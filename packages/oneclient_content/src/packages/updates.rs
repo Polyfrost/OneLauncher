@@ -463,13 +463,11 @@ pub async fn apply_browser_package_update(
     // Compatibility is not re-checked
     // a provider disagreeing at install time would strand the user on a build
     // they cannot move off
-    let (installed, _) = PackageStore::install_to_cluster(
+    let installed = PackageStore::install_picked_version(
         update.provider,
         &project,
         &version,
         update.cluster_id,
-        true,
-        false,
         child,
         ctx,
     )
@@ -546,19 +544,17 @@ pub(crate) async fn install_new_dependencies(
     }
 
     for dependency in &resolution.install {
-        match PackageStore::install_to_cluster(
+        match PackageStore::install_picked_version(
             provider,
             &dependency.project,
             &dependency.version,
             cluster_id,
-            true,
-            false,
             None,
             ctx,
         )
         .await
         {
-            Ok((artifact, _)) => {
+            Ok(artifact) => {
                 tracing::info!(
                     dependency = %dependency.project.name,
                     "installed a dependency the newer version needs"

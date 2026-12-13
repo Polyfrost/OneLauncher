@@ -1,11 +1,12 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
-use oneclient_common::domain::ContentType;
+use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_common::paths;
 use oneclient_db::dao::{artifact as artifact_dao, cluster_bundle as bundle_dao};
 use oneclient_db::models::{ArtifactRow, BundleTrackedArtifactRow, ClusterRow};
@@ -14,22 +15,53 @@ use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::PackageError;
 use crate::packages::dependencies::artifact_path;
-use crate::packages::fabric_version;
-use crate::packages::local_manifest::{
-    FabricDepends, JarModId, cached_fabric_depends, cached_jar_mod_id, dependency_map,
-    known_fabric_depends, known_jar_mod_id,
-};
+use crate::packages::duplicate_mods::{ModCopy, shadowed_bundle_copies};
+use crate::packages::local_manifest::{JarModId, cached_jar_mod_id, known_jar_mod_id};
+use crate::packages::mod_meta::version::Version;
+use crate::packages::mod_meta::{Ranges, fabric_ranges, read_mod_without_nested};
 use crate::packages::store::{PackageStore, artifact_absolute_path};
 
 const DEPENDENCY_OVERRIDES: &str = "config/fabric_loader_dependencies.json";
 
 const PLATFORM_IDS: [&str; 3] = ["minecraft", "fabricloader", "java"];
 
+type Depends = Option<(String, Ranges)>;
+
+static DEPENDS: Mutex<BTreeMap<String, Depends>> = Mutex::new(BTreeMap::new());
+
+fn known_depends(hash: &str) -> Option<Depends> {
+    DEPENDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(hash)
+        .cloned()
+}
+
+async fn cached_depends(hash: &str, jar: &Path) -> Depends {
+    if let Some(known) = known_depends(hash) {
+        return known;
+    }
+    let read = read_mod_without_nested(jar, "")
+        .await
+        .filter(|meta| !meta.id.starts_with("library-"))
+        .map(|meta| (meta.id, meta.depends));
+    if read.is_some() || polyio::try_exists(jar).await.unwrap_or(false) {
+        DEPENDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(hash.to_owned(), read.clone());
+    }
+    read
+}
+
 pub(crate) struct BundlePins<'a> {
+    cluster_id: i64,
     folder_name: String,
+    loader_picks_newer: bool,
     hashes: Vec<String>,
     owned: HashSet<String>,
-    mods: OnceCell<Vec<JarModId>>,
+    bundled: OnceCell<Vec<ModCopy>>,
+    users: OnceCell<Vec<ModCopy>>,
     overrides: OnceCell<Option<Value>>,
     ctx: &'a ContentCtx,
 }
@@ -42,10 +74,14 @@ impl<'a> BundlePins<'a> {
         ctx: &'a ContentCtx,
     ) -> Self {
         Self {
+            cluster_id: cluster.id,
             folder_name: cluster.folder_name.clone(),
+            loader_picks_newer: GameLoader::from_repr(cluster.mc_loader as u8)
+                .is_some_and(|loader| matches!(loader, GameLoader::Fabric | GameLoader::Ornithe)),
             hashes: enabled_hashes(tracked).into_iter().collect(),
             owned: tracked.iter().map(|row| row.hash.clone()).collect(),
-            mods: OnceCell::new(),
+            bundled: OnceCell::new(),
+            users: OnceCell::new(),
             overrides: OnceCell::new(),
             ctx,
         }
@@ -72,18 +108,28 @@ impl<'a> BundlePins<'a> {
         let Some(depends) = self.pinned_depends(&artifact.hash, &jar).await else {
             return Ok(());
         };
-        mismatch(name, &depends, self.bundled_mods().await)
+        let ids: HashSet<&str> = self
+            .bundled()
+            .await
+            .iter()
+            .filter_map(|copy| Some(copy.mod_id.as_ref()?.id.as_str()))
+            .filter(|id| depends.contains_key(*id))
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        mismatch(name, &depends, &self.used_at_launch(&ids, &artifact.hash).await)
     }
 
-    async fn pinned_depends(&self, hash: &str, jar: &Path) -> Option<FabricDepends> {
-        let (mod_id, mut depends) = cached_fabric_depends(hash, jar).await?;
+    async fn pinned_depends(&self, hash: &str, jar: &Path) -> Option<Ranges> {
+        let (mod_id, mut depends) = cached_depends(hash, jar).await?;
         if let Some(overrides) = self.overrides().await {
             apply_overrides(overrides, &mod_id, &mut depends);
         }
         depends.retain(|id, predicates| {
             !PLATFORM_IDS.contains(&id.as_str())
                 && !predicates.is_empty()
-                && !predicates.iter().any(|predicate| predicate.trim() == "*")
+                && !predicates.iter().any(|predicate| predicate.is_any())
         });
         (!depends.is_empty()).then_some(depends)
     }
@@ -101,18 +147,72 @@ impl<'a> BundlePins<'a> {
             .as_ref()
     }
 
-    async fn bundled_mods(&self) -> &[JarModId] {
-        self.mods
+    async fn bundled(&self) -> &[ModCopy] {
+        self.bundled
             .get_or_init(|| async {
-                let mut mods = Vec::with_capacity(self.hashes.len());
+                let mut copies = Vec::with_capacity(self.hashes.len());
                 for hash in &self.hashes {
-                    if let Some(id) = bundled_mod_id(hash, self.ctx).await {
-                        mods.push(id);
-                    }
+                    copies.push(ModCopy {
+                        hash: hash.clone(),
+                        bundled: true,
+                        mod_id: mod_id_of(hash, self.ctx).await,
+                    });
                 }
-                mods
+                copies
             })
             .await
+    }
+
+    async fn users(&self) -> &[ModCopy] {
+        self.users
+            .get_or_init(|| async {
+                let Ok(linked) = PackageStore::list_linked_artifacts(self.cluster_id, self.ctx).await
+                else {
+                    return Vec::new();
+                };
+                let mut copies = Vec::new();
+                for link in linked.into_iter().filter(|link| {
+                    link.enabled
+                        && link.content_type == ContentType::Mod
+                        && !self.owned.contains(&link.hash)
+                }) {
+                    let mod_id = mod_id_of(&link.hash, self.ctx).await;
+                    copies.push(ModCopy { hash: link.hash, bundled: false, mod_id });
+                }
+                copies
+            })
+            .await
+    }
+
+    async fn used_at_launch(&self, ids: &HashSet<&str>, checking: &str) -> Vec<JarModId> {
+        let of_ids = |copy: &&ModCopy| {
+            copy.mod_id
+                .as_ref()
+                .is_some_and(|id| ids.contains(id.id.as_str()))
+        };
+        let copies: Vec<ModCopy> = self
+            .bundled()
+            .await
+            .iter()
+            .chain(self.users().await.iter().filter(|copy| copy.hash != checking))
+            .filter(of_ids)
+            .map(|copy| ModCopy {
+                hash: copy.hash.clone(),
+                bundled: copy.bundled,
+                mod_id: copy.mod_id.clone(),
+            })
+            .collect();
+        let duplicates = shadowed_bundle_copies(&copies, self.loader_picks_newer);
+        let mut seen = HashSet::new();
+        copies
+            .into_iter()
+            .filter(|copy| {
+                !duplicates.shadowed.contains(&copy.hash)
+                    && !duplicates.outranked.contains(&copy.hash)
+            })
+            .filter_map(|copy| copy.mod_id)
+            .filter(|id| seen.insert(id.id.clone()))
+            .collect()
     }
 }
 
@@ -129,27 +229,29 @@ pub(crate) fn tracked_set_key(tracked: &[BundleTrackedArtifactRow]) -> String {
     polyio::sha1_bytes(hashes.join("\n").as_bytes())
 }
 
-async fn bundled_mod_id(hash: &str, ctx: &ContentCtx) -> Option<JarModId> {
-    if let Some(known) = known_jar_mod_id(hash) {
-        return known;
-    }
-    let jar = artifact_path(hash, ctx).await?;
-    cached_jar_mod_id(hash, &jar).await
+async fn mod_id_of(hash: &str, ctx: &ContentCtx) -> Option<JarModId> {
+    let id = match known_jar_mod_id(hash) {
+        Some(known) => known,
+        None => cached_jar_mod_id(hash, &artifact_path(hash, ctx).await?).await,
+    };
+    id.map(|id| JarModId { id: id.id.to_ascii_lowercase(), version: id.version })
 }
 
-fn mismatch(name: &str, depends: &FabricDepends, bundled: &[JarModId]) -> ContentResult<()> {
-    for bundled in bundled {
-        let (Some(present), Some(predicates)) = (&bundled.version, depends.get(&bundled.id)) else {
+fn mismatch(name: &str, depends: &Ranges, used: &[JarModId]) -> ContentResult<()> {
+    for used in used {
+        let (Some(present), Some(predicates)) = (&used.version, depends.get(&used.id)) else {
             continue;
         };
-        if !predicates
-            .iter()
-            .any(|predicate| fabric_version::satisfies(present, predicate))
-        {
+        let version = Version::parse(present);
+        if !predicates.iter().any(|predicate| predicate.test(&version)) {
             return Err(PackageError::BundlePinMismatch {
                 name: name.to_owned(),
-                mod_id: bundled.id.clone(),
-                wanted: predicates.join(" or "),
+                mod_id: used.id.clone(),
+                wanted: predicates
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" or "),
                 present: present.clone(),
             }
             .into());
@@ -190,10 +292,10 @@ pub(crate) async fn disable_mods_broken_by_bundle_files(
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
     let pins = BundlePins::new(&cluster, &tracked, ctx);
 
-    let mut changed = Vec::new();
+    let mut changed = HashSet::new();
     for hash in added.iter().filter(|hash| pins.hashes.contains(hash)) {
-        if let Some(id) = bundled_mod_id(hash, ctx).await {
-            changed.push(id);
+        if let Some(id) = mod_id_of(hash, ctx).await {
+            changed.insert(id.id);
         }
     }
     if changed.is_empty() {
@@ -210,7 +312,7 @@ pub(crate) async fn disable_mods_broken_by_bundle_files(
             continue;
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            && known_fabric_depends(&artifact.hash).is_none()
+            && known_depends(&artifact.hash).is_none()
         {
             unchecked += 1;
             continue;
@@ -225,7 +327,16 @@ pub(crate) async fn disable_mods_broken_by_bundle_files(
             .display_name
             .as_deref()
             .unwrap_or(&artifact.file_name);
-        let Err(err) = mismatch(name, &depends, &changed) else {
+        let ids: HashSet<&str> = changed
+            .iter()
+            .map(String::as_str)
+            .filter(|id| depends.contains_key(*id))
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let used = pins.used_at_launch(&ids, &artifact.hash).await;
+        let Err(err) = mismatch(name, &depends, &used) else {
             continue;
         };
         match PackageStore::set_artifact_enabled_to(cluster_id, &artifact.hash, false, ctx).await {
@@ -248,7 +359,7 @@ pub(crate) async fn disable_mods_broken_by_bundle_files(
     Ok(broken)
 }
 
-fn apply_overrides(overrides: &Value, mod_id: &str, depends: &mut FabricDepends) {
+fn apply_overrides(overrides: &Value, mod_id: &str, depends: &mut Ranges) {
     let Some(entry) = overrides
         .get("overrides")
         .and_then(|mods| mods.get(mod_id))
@@ -256,16 +367,16 @@ fn apply_overrides(overrides: &Value, mod_id: &str, depends: &mut FabricDepends)
     else {
         return;
     };
-    if let Some(replace) = entry.get("depends").and_then(Value::as_object) {
-        *depends = dependency_map(replace);
+    if let Some(replace) = entry.get("depends") {
+        *depends = fabric_ranges(Some(replace));
     }
     if let Some(remove) = entry.get("-depends").and_then(Value::as_object) {
         for id in remove.keys() {
-            depends.remove(id);
+            depends.remove(&id.to_ascii_lowercase());
         }
     }
-    if let Some(add) = entry.get("+depends").and_then(Value::as_object) {
-        depends.extend(dependency_map(add));
+    if let Some(add) = entry.get("+depends") {
+        depends.extend(fabric_ranges(Some(add)));
     }
 }
 
@@ -283,7 +394,7 @@ mod tests {
             }}"#,
         )
         .unwrap();
-        let pinned = || FabricDepends::from([("sodium".into(), vec!["=0.8.15".into()])]);
+        let pinned = || fabric_ranges(Some(&serde_json::json!({"sodium": "=0.8.15"})));
 
         let mut reeses = pinned();
         apply_overrides(&overrides, "reeses", &mut reeses);
@@ -291,7 +402,7 @@ mod tests {
 
         let mut extra = pinned();
         apply_overrides(&overrides, "extra", &mut extra);
-        assert_eq!(extra["sodium"], vec![">=0.8.14".to_string()]);
+        assert_eq!(extra["sodium"][0].to_string(), fabric_ranges(Some(&serde_json::json!({"sodium": ">=0.8.14"})))["sodium"][0].to_string());
 
         let mut whole = pinned();
         apply_overrides(&overrides, "whole", &mut whole);

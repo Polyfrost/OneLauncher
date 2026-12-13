@@ -1,6 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -13,13 +12,17 @@ use oneclient_db::models::{ArtifactRow, BundleTrackedArtifactRow, ClusterRow};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::PackageError;
+use crate::packages::dependencies::artifact_path;
 use crate::packages::fabric_version;
 use crate::packages::local_manifest::{
-    FabricDepends, JarModId, dependency_map, read_fabric_depends, read_jar_mod_id,
+    FabricDepends, JarModId, cached_jar_mod_id, dependency_map, known_jar_mod_id,
+    read_fabric_depends,
 };
 use crate::packages::store::{PackageStore, artifact_absolute_path};
 
 const DEPENDENCY_OVERRIDES: &str = "config/fabric_loader_dependencies.json";
+
+const PLATFORM_IDS: [&str; 3] = ["minecraft", "fabricloader", "java"];
 
 pub(crate) struct BundlePins<'a> {
     folder_name: String,
@@ -38,11 +41,7 @@ impl<'a> BundlePins<'a> {
     ) -> Self {
         Self {
             folder_name: cluster.folder_name.clone(),
-            hashes: tracked
-                .iter()
-                .filter(|row| row.enabled != 0)
-                .map(|row| row.hash.clone())
-                .collect(),
+            hashes: enabled_hashes(tracked).into_iter().collect(),
             mods: OnceCell::new(),
             overrides: OnceCell::new(),
             ctx,
@@ -72,36 +71,23 @@ impl<'a> BundlePins<'a> {
         if self.hashes.is_empty() {
             return Ok(());
         }
-        let Some((mod_id, mut depends)) = read_fabric_depends(jar).await else {
+        let Some(depends) = self.pinned_depends(jar).await else {
             return Ok(());
         };
+        mismatch(name, &depends, self.bundled_mods().await)
+    }
+
+    async fn pinned_depends(&self, jar: &Path) -> Option<FabricDepends> {
+        let (mod_id, mut depends) = read_fabric_depends(jar).await?;
         if let Some(overrides) = self.overrides().await {
             apply_overrides(overrides, &mod_id, &mut depends);
         }
-        if depends.is_empty() {
-            return Ok(());
-        }
-
-        for bundled in self.bundled_mods().await {
-            let (Some(present), Some(predicates)) = (&bundled.version, depends.get(&bundled.id))
-            else {
-                continue;
-            };
-            if !predicates.is_empty()
-                && !predicates
-                    .iter()
-                    .any(|predicate| fabric_version::satisfies(present, predicate))
-            {
-                return Err(PackageError::BundlePinMismatch {
-                    name: name.to_owned(),
-                    mod_id: bundled.id.clone(),
-                    wanted: predicates.join(" or "),
-                    present: present.clone(),
-                }
-                .into());
-            }
-        }
-        Ok(())
+        depends.retain(|id, predicates| {
+            !PLATFORM_IDS.contains(&id.as_str())
+                && !predicates.is_empty()
+                && !predicates.iter().any(|predicate| predicate.trim() == "*")
+        });
+        (!depends.is_empty()).then_some(depends)
     }
 
     async fn overrides(&self) -> Option<&Value> {
@@ -122,8 +108,8 @@ impl<'a> BundlePins<'a> {
             .get_or_init(|| async {
                 let mut mods = Vec::with_capacity(self.hashes.len());
                 for hash in &self.hashes {
-                    if let Some(jar) = bundled_mod_id(hash, self.ctx).await {
-                        mods.push(jar);
+                    if let Some(id) = bundled_mod_id(hash, self.ctx).await {
+                        mods.push(id);
                     }
                 }
                 mods
@@ -132,30 +118,92 @@ impl<'a> BundlePins<'a> {
     }
 }
 
-static MOD_IDS: LazyLock<Mutex<HashMap<String, Option<JarModId>>>> = LazyLock::new(Mutex::default);
+fn enabled_hashes(tracked: &[BundleTrackedArtifactRow]) -> BTreeSet<String> {
+    tracked
+        .iter()
+        .filter(|row| row.enabled != 0)
+        .map(|row| row.hash.clone())
+        .collect()
+}
+
+pub(crate) fn tracked_set_key(tracked: &[BundleTrackedArtifactRow]) -> String {
+    let hashes: Vec<String> = enabled_hashes(tracked).into_iter().collect();
+    polyio::sha1_bytes(hashes.join("\n").as_bytes())
+}
 
 async fn bundled_mod_id(hash: &str, ctx: &ContentCtx) -> Option<JarModId> {
-    if let Some(known) = MOD_IDS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(hash)
-    {
-        return known.clone();
+    if let Some(known) = known_jar_mod_id(hash) {
+        return known;
     }
-    let cached = match PackageStore::cached_artifact(hash, ctx).await {
-        Ok(Some(cached)) => cached,
-        Ok(None) => return None,
-        Err(err) => {
-            tracing::debug!(%err, hash, "bundle artifact unreadable for pin check");
-            return None;
+    let jar = artifact_path(hash, ctx).await?;
+    cached_jar_mod_id(hash, &jar).await
+}
+
+fn mismatch(name: &str, depends: &FabricDepends, bundled: &[JarModId]) -> ContentResult<()> {
+    for bundled in bundled {
+        let (Some(present), Some(predicates)) = (&bundled.version, depends.get(&bundled.id)) else {
+            continue;
+        };
+        if !predicates
+            .iter()
+            .any(|predicate| fabric_version::satisfies(present, predicate))
+        {
+            return Err(PackageError::BundlePinMismatch {
+                name: name.to_owned(),
+                mod_id: bundled.id.clone(),
+                wanted: predicates.join(" or "),
+                present: present.clone(),
+            }
+            .into());
         }
-    };
-    let jar = read_jar_mod_id(&cached.path).await;
-    MOD_IDS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(hash.to_owned(), jar.clone());
-    jar
+    }
+    Ok(())
+}
+
+#[tracing::instrument(level = "debug", skip(added, ctx), fields(added = added.len()))]
+pub(crate) async fn pins_broken_by_bundle_files(
+    cluster_id: i64,
+    added: &[String],
+    ctx: &ContentCtx,
+) -> ContentResult<Vec<String>> {
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let pins = BundlePins::new(&cluster, &tracked, ctx);
+
+    let mut changed = Vec::new();
+    for hash in added.iter().filter(|hash| pins.hashes.contains(hash)) {
+        if let Some(id) = bundled_mod_id(hash, ctx).await {
+            changed.push(id);
+        }
+    }
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let bundle_hashes: HashSet<&str> = tracked.iter().map(|row| row.hash.as_str()).collect();
+    let mut broken = Vec::new();
+    for artifact in PackageStore::list_linked_artifacts(cluster_id, ctx).await? {
+        if !artifact.enabled
+            || artifact.content_type != ContentType::Mod
+            || bundle_hashes.contains(artifact.hash.as_str())
+        {
+            continue;
+        }
+        let Some(jar) = artifact_path(&artifact.hash, ctx).await else {
+            continue;
+        };
+        let Some(depends) = pins.pinned_depends(&jar).await else {
+            continue;
+        };
+        let name = artifact
+            .display_name
+            .as_deref()
+            .unwrap_or(&artifact.file_name);
+        if let Err(err) = mismatch(name, &depends, &changed) {
+            broken.push(err.to_string());
+        }
+    }
+    Ok(broken)
 }
 
 fn apply_overrides(overrides: &Value, mod_id: &str, depends: &mut FabricDepends) {

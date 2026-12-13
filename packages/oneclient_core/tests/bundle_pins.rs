@@ -6,11 +6,15 @@ use async_zip::{Compression, ZipEntryBuilder};
 use chrono::{TimeDelta, Utc};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths::cluster_dir;
+use oneclient_content::bundles::{
+    BundleFile, BundleFileKind, BundleFileType, BundleManifest, apply_bundle_updates,
+};
 use oneclient_content::packages::provider::PackageProvider;
 use oneclient_content::packages::release_migration::{
     ReleaseMigrationDependency, apply_release_migration_dependency,
 };
 use oneclient_content::packages::store::{cache_file_path, relative_cache_path};
+use oneclient_content::packages::types::ExternalFile;
 use oneclient_content::packages::types::{
     InstalledPackage, PackageBody, Page, ProjectDetail, ProjectSummary, ReleaseType, SearchFilters,
     VersionDetail, VersionFile, VersionLookup, VersionSummary,
@@ -19,9 +23,9 @@ use oneclient_content::packages::{FileIdentity, PackageError, PackageStore};
 use oneclient_content::{ContentCtx, ContentError, ContentResult};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{ClusterKind, CreateClusterOptions};
-use oneclient_core::dev::ephemeral_state;
+use oneclient_core::dev::{ephemeral_state, seed_bundle_archive};
 use oneclient_core::{
-    apply_automatic_package_update, apply_browser_package_update, refresh_browser_package_updates,
+    apply_automatic_package_update, cached_browser_package_updates, refresh_browser_package_updates,
 };
 use oneclient_db::dao::{artifact as artifact_dao, cluster_bundle as bundle_dao};
 use oneclient_db::models::ArtifactRow;
@@ -79,10 +83,17 @@ async fn cache_jar(
 }
 
 async fn cluster_with_bundle_sodium(state: &Arc<LauncherState>, package_id: Option<&str>) -> i64 {
+    cluster_of_kind_with_bundle_sodium(state, package_id, ClusterKind::Modded).await
+}
+
+async fn cluster_of_kind_with_bundle_sodium(
+    state: &Arc<LauncherState>,
+    package_id: Option<&str>,
+    kind: ClusterKind,
+) -> i64 {
     let global = state.settings.read().global_game_settings.clone();
     let name = format!("Pins {}", uuid::Uuid::new_v4().simple());
-    let options =
-        CreateClusterOptions::new(&name, "1.21.11", GameLoader::Fabric).kind(ClusterKind::Modded);
+    let options = CreateClusterOptions::new(&name, "1.21.11", GameLoader::Fabric).kind(kind);
     let cluster = state.clusters.create(&global, options).await.unwrap();
     let db = &state.services.db;
 
@@ -477,7 +488,7 @@ async fn a_cluster_without_bundle_mods_installs_a_pinned_mod() {
 }
 
 #[tokio::test]
-async fn a_refused_automatic_update_is_skipped_and_applies_once_the_bundle_moves() {
+async fn a_refused_automatic_update_is_held_until_the_bundle_moves() {
     let state = ephemeral_state().await.unwrap();
     let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
     install_reeses_224(&state, cluster_id).await;
@@ -508,16 +519,116 @@ async fn a_refused_automatic_update_is_skipped_and_applies_once_the_bundle_moves
         .await
         .unwrap();
     assert!(check.pending().is_empty(), "held, not retried each launch");
-    assert_eq!(check.updates.len(), 1, "still listed as out of date");
+    assert!(check.updates[0].held && !check.updates[0].skipped);
+    assert!(
+        cached_browser_package_updates(cluster_id, &ctx)
+            .await
+            .unwrap()[0]
+            .held
+    );
 
     let sodium = move_bundle_sodium_to_0815(&state, cluster_id).await;
-    apply_browser_package_update(&check.updates[0], None, &ctx)
+    assert!(
+        !cached_browser_package_updates(cluster_id, &ctx)
+            .await
+            .unwrap()[0]
+            .held,
+        "the bundle moved, so the hold is gone"
+    );
+    let check = refresh_browser_package_updates(cluster_id, &ctx)
+        .await
+        .unwrap();
+    let [update] = check.pending().try_into().unwrap();
+    apply_automatic_package_update(&update, None, &ctx)
         .await
         .unwrap();
     assert_eq!(
         linked(&state, cluster_id).await,
         BTreeSet::from([sodium.hash.clone(), newest.files[0].sha1.clone()])
     );
+}
+
+async fn serve(body: Vec<u8>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+    format!("http://{addr}/sodium.jar")
+}
+
+fn bundle_sodium(url: String, body: &[u8]) -> BundleFile {
+    let size = body.len() as u64;
+    BundleFile {
+        enabled: true,
+        hidden: false,
+        file_type: BundleFileType::Normal,
+        path: "mods/sodium.jar".to_string(),
+        size,
+        kind: BundleFileKind::External {
+            file: ExternalFile {
+                name: "sodium.jar".to_string(),
+                url,
+                sha1: sha1_bytes(body),
+                size,
+                content_type: ContentType::Mod,
+            },
+            id: Some("AANobbMI".to_string()),
+            meta: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_bundle_update_that_breaks_an_installed_pin_is_reported() {
+    let state = ephemeral_state().await.unwrap();
+    let cluster_id =
+        cluster_of_kind_with_bundle_sodium(&state, Some("AANobbMI"), ClusterKind::OneClient).await;
+    let reeses = install_reeses_224(&state, cluster_id).await;
+    let ctx = state.services.content();
+
+    let body = jar_bytes(SODIUM_NEW).await;
+    let url = serve(body.clone()).await;
+    seed_bundle_archive(
+        &state,
+        BundleManifest {
+            name: "Performance".to_string(),
+            version_id: "2".to_string(),
+            category: "test".to_string(),
+            mc_version: "1.21.11".to_string(),
+            loader: GameLoader::Fabric,
+            loader_version: "0.16.0".to_string(),
+            enabled: true,
+            java_version_override: None,
+            files: vec![bundle_sodium(url, &body)],
+        },
+    )
+    .await
+    .unwrap();
+
+    let result = apply_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx, None)
+        .await
+        .unwrap();
+    assert!(
+        !result.updates_applied.is_empty() || !result.additions_applied.is_empty(),
+        "{result:?}"
+    );
+    let [broken] = result.pins_broken.as_slice() else {
+        panic!("one broken pin expected: {:?}", result.pins_broken);
+    };
+    assert!(broken.contains("sodium"), "{broken}");
+    assert!(linked(&state, cluster_id).await.contains(&reeses.hash));
 }
 
 #[tokio::test]

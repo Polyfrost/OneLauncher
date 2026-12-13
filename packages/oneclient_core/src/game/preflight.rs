@@ -273,6 +273,7 @@ mod tests {
             latest_version_name: "2.0".into(),
             display_name: "Sodium".into(),
             skipped: false,
+            held: false,
         }
     }
 

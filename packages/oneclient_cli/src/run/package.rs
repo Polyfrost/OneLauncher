@@ -826,7 +826,9 @@ pub(super) async fn run(
                         bold(&update.display_name),
                         update.installed_version_name.clone(),
                         good(&update.latest_version_name),
-                        if update.skipped {
+                        if update.held {
+                            dim("held")
+                        } else if update.skipped {
                             dim("skipped")
                         } else {
                             String::new()
@@ -852,7 +854,10 @@ pub(super) async fn run(
                     .updates;
             }
             let chosen: Vec<BrowserPackageUpdate> = if packages.is_empty() {
-                updates.into_iter().filter(|u| all || !u.skipped).collect()
+                updates
+                    .into_iter()
+                    .filter(|u| !u.held && (all || !u.skipped))
+                    .collect()
             } else {
                 let list = installed(state, &cluster).await?;
                 let mut chosen = Vec::new();

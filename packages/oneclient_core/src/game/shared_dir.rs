@@ -18,7 +18,7 @@ use oneclient_common::paths;
 use oneclient_content::bundles::{BundlesManager, hidden_bundle_hashes};
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::fabric_version;
-use oneclient_content::packages::local_manifest::JarModId;
+use oneclient_content::packages::local_manifest::{JarModId, cached_jar_mod_id};
 use oneclient_content::packages::store::manifest::{
     self, FileStamp, ManifestEntry, MaterializedManifest,
 };
@@ -2039,7 +2039,7 @@ async fn parked_mods(
         .filter(|item| item.content_type == ContentType::Mod);
     let mut names: HashSet<String> = live.clone().map(|item| item.file_name.clone()).collect();
     let mut ids: HashSet<String> =
-        futures_util::future::join_all(live.map(|item| cached_mod_id(&item.hash, &item.src)))
+        futures_util::future::join_all(live.map(|item| cached_jar_mod_id(&item.hash, &item.src)))
             .await
             .into_iter()
             .flatten()
@@ -2070,7 +2070,7 @@ async fn parked_mods(
         {
             continue;
         }
-        let id = cached_mod_id(&link.hash, &src).await.map(|id| id.id);
+        let id = cached_jar_mod_id(&link.hash, &src).await.map(|id| id.id);
         if id.as_ref().is_some_and(|id| ids.contains(id)) {
             continue;
         }
@@ -2218,7 +2218,7 @@ async fn mod_jar_path(services: &LauncherServices, hash: &str) -> Option<PathBuf
 }
 
 pub(crate) async fn jar_mod_id(services: &LauncherServices, hash: &str) -> Option<JarModId> {
-    cached_mod_id(hash, &mod_jar_path(services, hash).await?).await
+    cached_jar_mod_id(hash, &mod_jar_path(services, hash).await?).await
 }
 
 pub(crate) async fn jar_bundled_mod_ids(services: &LauncherServices, hash: &str) -> Vec<JarModId> {
@@ -2305,7 +2305,7 @@ async fn shadowed_bundle_hashes(
             futures_util::future::join_all(pass.map(async |(hash, jar)| ModCopy {
                 hash: hash.clone(),
                 bundled: bundle_pass,
-                mod_id: cached_mod_id(hash, jar).await,
+                mod_id: cached_jar_mod_id(hash, jar).await,
             }))
             .await,
         );
@@ -2316,31 +2316,6 @@ async fn shadowed_bundle_hashes(
     }
 
     shadowed_bundle_copies(&copies, loader_picks_newer)
-}
-
-async fn cached_mod_id(hash: &str, jar: &Path) -> Option<JarModId> {
-    static IDS: std::sync::Mutex<std::collections::BTreeMap<String, Option<JarModId>>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-    if let Some(id) = IDS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(hash)
-    {
-        return id.clone();
-    }
-
-    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-    let id = {
-        let _permit = READS.acquire().await;
-        oneclient_content::packages::local_manifest::read_jar_mod_id(jar).await
-    };
-    if id.is_some() || polyio::try_exists(jar).await.unwrap_or(false) {
-        IDS.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(hash.to_owned(), id.clone());
-    }
-    id
 }
 
 struct ModCopy {

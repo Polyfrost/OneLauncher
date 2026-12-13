@@ -1,7 +1,8 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -1058,6 +1059,28 @@ pub(crate) async fn finalize_session(
     if crashed {
         report_crash(state, cluster, cwd, &display, played, &end).await;
     }
+
+    if end
+        .watch
+        .as_ref()
+        .is_some_and(CrashWatch::main_class_missing)
+        && first_start_class_repair(cluster_id)
+    {
+        tracing::warn!(
+            cluster_id,
+            "java could not load the game's start class; repairing the cluster's files"
+        );
+        repair_cluster(state, cluster_id).await;
+    }
+}
+
+static START_CLASS_REPAIRS: Mutex<BTreeSet<i64>> = Mutex::new(BTreeSet::new());
+
+fn first_start_class_repair(cluster_id: i64) -> bool {
+    START_CLASS_REPAIRS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(cluster_id)
 }
 
 async fn report_crash(
@@ -1499,6 +1522,13 @@ fn stderr_detail(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_start_class_is_repaired_once_per_cluster() {
+        assert!(first_start_class_repair(-41));
+        assert!(!first_start_class_repair(-41));
+        assert!(first_start_class_repair(-42));
+    }
 
     fn clean() -> Exit {
         Exit::Observed {

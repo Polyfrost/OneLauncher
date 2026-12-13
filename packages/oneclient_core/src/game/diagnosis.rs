@@ -171,6 +171,12 @@ const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
     "Incompatible magic value",
 ];
 
+const MISSING_MAIN_CLASS: &str = "Error: Could not find or load main class ";
+
+fn is_missing_main_class(line: &str) -> bool {
+    line.trim_start().starts_with(MISSING_MAIN_CLASS)
+}
+
 const OUT_OF_MEMORY_MARKERS: [&str; 3] = [
     "java.lang.OutOfMemoryError",
     "Could not reserve enough space for",
@@ -215,6 +221,10 @@ pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
 
     if hit(&CORRUPT_ARCHIVE_MARKERS) {
         return Some(CrashDiagnosis::CorruptArchive { file: jar_in(line) });
+    }
+
+    if is_missing_main_class(line) {
+        return Some(CrashDiagnosis::CorruptArchive { file: None });
     }
 
     // After damage: a watchdog report carries a full thread dump, and a damaged
@@ -774,6 +784,7 @@ struct Watched {
     problems: Vec<ModProblem>,
     diagnosis: Option<CrashDiagnosis>,
     load_failed: bool,
+    main_class_missing: bool,
     excerpt: Option<Vec<String>>,
     pending_after: usize,
     lines: VecDeque<String>,
@@ -949,6 +960,7 @@ impl Watched {
     }
 
     fn capture_diagnosis(&mut self, raw: &str, line: &str) {
+        self.main_class_missing |= is_missing_main_class(line);
         let Some(diagnosis) = unknown_jvm_option(raw)
             .map(|(option, experimental)| CrashDiagnosis::UnknownJvmOption {
                 option: oneclient_cluster::logs::censor(&option).into_owned(),
@@ -1065,6 +1077,11 @@ impl CrashWatch {
         self.with(|watched| watched.load_failed).unwrap_or(false)
     }
 
+    pub(crate) fn main_class_missing(&self) -> bool {
+        self.with(|watched| watched.main_class_missing)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn suspects(&self) -> Vec<String> {
         self.with(Watched::suspects).unwrap_or_default()
     }
@@ -1095,6 +1112,35 @@ impl CrashWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_class_java_cannot_load_is_a_damaged_library() {
+        let watch = CrashWatch::new();
+        watch.observe("WARNING: Using incubator modules: jdk.incubator.vector");
+        watch.observe(
+            "Error: Could not find or load main class net.fabricmc.loader.impl.launch.knot.KnotClient",
+        );
+        watch.observe(
+            "Caused by: java.lang.ClassNotFoundException: net.fabricmc.loader.impl.launch.knot.KnotClient",
+        );
+
+        assert!(watch.main_class_missing());
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { file: None })
+        );
+    }
+
+    #[test]
+    fn a_class_a_mod_cannot_find_is_not_a_missing_start_class() {
+        let watch = CrashWatch::new();
+        watch.observe(
+            "Caused by: java.lang.ClassNotFoundException: net.fabricmc.loader.impl.launch.knot.KnotClient",
+        );
+
+        assert!(!watch.main_class_missing());
+        assert_eq!(watch.take(), None);
+    }
 
     #[test]
     fn the_shutdown_watchdog_is_recognised() {

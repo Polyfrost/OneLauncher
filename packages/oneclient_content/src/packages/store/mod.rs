@@ -678,10 +678,19 @@ async fn cache_hashed_file(
         .ok_or_else(|| PackageError::InvalidLocalFile(path.display().to_string()))?
         .to_string();
 
-    if let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await?
-        && artifact_absolute_path(&row.path)?.exists()
-    {
-        return Ok(row);
+    let mut damaged = None;
+    if let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await? {
+        let cached = artifact_absolute_path(&row.path)?;
+        if cached.exists() {
+            if cached_file_matches(&cached, hash).await {
+                return Ok(row);
+            }
+            tracing::warn!(
+                "cached copy of {hash} at {} does not match its hash, replacing it",
+                cached.display()
+            );
+            damaged = Some(cached);
+        }
     }
 
     let dest = cache_file_path(
@@ -694,7 +703,10 @@ async fn cache_hashed_file(
     if let Some(parent) = dest.parent() {
         polyio::create_dir_all(parent).await?;
     }
-    polyio::copy(path, &dest).await?;
+    polyio::copy_replacing(path, &dest).await?;
+    if let Some(damaged) = damaged.filter(|damaged| *damaged != dest) {
+        polyio::remove_file(&damaged).await.ok();
+    }
 
     let size = polyio::stat(&dest).await?.len();
     let stored_path = relative_cache_path(&dest)?;
@@ -709,6 +721,12 @@ async fn cache_hashed_file(
     )
     .await
     .map_err(Into::into)
+}
+
+async fn cached_file_matches(path: &Path, hash: &str) -> bool {
+    sha1_file(path)
+        .await
+        .is_ok_and(|found| normalize_hash(&found) == normalize_hash(hash))
 }
 
 /// A dropped file arrives as a file name and nothing else so it is worth

@@ -2,6 +2,7 @@ mod common;
 use oneclient_cluster::Cluster;
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::store::manifest::{self, ManifestEntry, MaterializedManifest};
+use oneclient_content::packages::store::{artifact_absolute_path, cache_local_file};
 use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::CreateClusterOptions;
@@ -932,4 +933,29 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
         "nothing enabled needs it, so the disable may have been the user's"
     );
     assert_eq!(override_ids(&state, cluster.id).await, vec!["orphan"]);
+}
+
+#[tokio::test]
+async fn importing_a_file_again_replaces_a_damaged_cached_copy() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let source = scratch.dir_path().join("pack.zip");
+    std::fs::write(&source, jar("modpack")).unwrap();
+
+    let row = cache_local_file(&source, ContentType::Modpack, &ctx)
+        .await
+        .unwrap();
+    let cached = artifact_absolute_path(&row.path).unwrap();
+    std::fs::write(&cached, b"PK").unwrap();
+
+    let again = cache_local_file(&source, ContentType::Modpack, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(again.hash, row.hash);
+    assert_eq!(
+        std::fs::read(artifact_absolute_path(&again.path).unwrap()).unwrap(),
+        jar("modpack")
+    );
 }

@@ -179,7 +179,7 @@ async fn readopt(
         .services
         .events
         .game_stage(cluster_id, LaunchStage::Running);
-    presence.show(None);
+    presence.start();
 
     let Ok(log_path) = oneclient_cluster::logs::cluster_output_log(&cluster) else {
         return;

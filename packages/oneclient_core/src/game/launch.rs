@@ -763,7 +763,7 @@ async fn start(
         cluster.name.clone(),
         cluster.mc_version.clone(),
     );
-    presence.show(None);
+    presence.start();
 
     let recorder = SessionRecorder::start(
         state,

@@ -136,6 +136,7 @@ fn server_details(strings: &RpcStrings, host: &str) -> String {
 
 enum Command {
     SetPresence(Presence),
+    SetLocation(Presence),
     SetStrings(RpcStrings),
     SetEnabled(bool),
     SetShowServer(bool),
@@ -161,6 +162,10 @@ impl DiscordRpc {
 
     pub fn set_presence(&self, presence: Presence) {
         self.send(Command::SetPresence(presence));
+    }
+
+    pub fn set_location(&self, presence: Presence) {
+        self.send(Command::SetLocation(presence));
     }
 
     pub fn set_strings(&self, strings: RpcStrings) {
@@ -219,6 +224,7 @@ impl Worker {
         loop {
             match rx.recv_timeout(self.poll_interval()) {
                 Ok(Command::SetPresence(presence)) => self.set_presence(presence),
+                Ok(Command::SetLocation(presence)) => self.set_location(presence),
                 Ok(Command::SetStrings(strings)) => self.set_strings(strings),
                 Ok(Command::SetEnabled(enabled)) => self.set_enabled(enabled),
                 Ok(Command::SetShowServer(show)) => self.set_show_server(show),
@@ -254,6 +260,14 @@ impl Worker {
             return;
         }
         self.publish();
+    }
+
+    fn set_location(&mut self, presence: Presence) {
+        if self.show_server {
+            self.set_presence(presence);
+        } else if self.presence.same_session(&presence) {
+            self.presence = presence;
+        }
     }
 
     fn set_strings(&mut self, strings: RpcStrings) {
@@ -451,5 +465,31 @@ mod tests {
         };
         assert!(playing(None).same_session(&playing(Some(Location::Multiplayer))));
         assert!(!playing(None).same_session(&Presence::Idle));
+    }
+
+    #[test]
+    fn locations_never_change_the_shown_game_with_server_sharing_off() {
+        let playing = |cluster: &str, location| Presence::Playing {
+            cluster: cluster.into(),
+            mc_version: "1.21.11".into(),
+            location,
+        };
+        let mut worker = Worker::new(false);
+        worker.set_presence(playing("A", None));
+        worker.presence_since = 0;
+
+        worker.set_location(playing("B", Some(Location::Multiplayer)));
+        worker.set_location(playing("B", None));
+        assert_eq!(worker.presence, playing("A", None));
+
+        let hypixel = Some(Location::Server("mc.hypixel.net".into()));
+        worker.set_location(playing("A", hypixel.clone()));
+        assert_eq!(worker.presence, playing("A", hypixel));
+        assert_eq!(worker.presence_since, 0);
+
+        worker.set_show_server(true);
+        worker.set_location(playing("B", None));
+        assert_eq!(worker.presence, playing("B", None));
+        assert_ne!(worker.presence_since, 0);
     }
 }

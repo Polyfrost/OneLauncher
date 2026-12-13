@@ -65,12 +65,20 @@ impl GamePresence {
         }
     }
 
-    pub(crate) fn show(&self, location: Option<Location>) {
-        self.discord.set_presence(Presence::Playing {
+    pub(crate) fn start(&self) {
+        self.discord.set_presence(self.playing(None));
+    }
+
+    fn show(&self, location: Option<Location>) {
+        self.discord.set_location(self.playing(location));
+    }
+
+    fn playing(&self, location: Option<Location>) -> Presence {
+        Presence::Playing {
             cluster: self.cluster.clone(),
             mc_version: self.mc_version.clone(),
             location,
-        });
+        }
     }
 }
 
@@ -198,11 +206,12 @@ impl SessionRecorder {
     }
 
     async fn close_open(&self) {
+        let Some(prev) = self.open_server.lock().await.take() else {
+            return;
+        };
         self.show(None);
 
-        if let Some(prev) = self.open_server.lock().await.take()
-            && let Err(err) = session_dao::finish_server(&self.db, &prev).await
-        {
+        if let Err(err) = session_dao::finish_server(&self.db, &prev).await {
             tracing::warn!(error = %err, "failed to close server row");
         }
     }

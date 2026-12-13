@@ -38,6 +38,7 @@ use oneclient_cluster::pack_meta;
 use oneclient_common::paths as common_paths;
 use oneclient_common::strip_formatting;
 use oneclient_events::GroupedProgressChild;
+use oneclient_net::matches_on_disk;
 use polyio::{normalize_hash, sha1_file};
 use std::path::{Path, PathBuf};
 
@@ -682,7 +683,7 @@ async fn cache_hashed_file(
     if let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await? {
         let cached = artifact_absolute_path(&row.path)?;
         if cached.exists() {
-            if cached_file_matches(&cached, hash).await {
+            if matches_on_disk(&cached, hash).await {
                 return Ok(row);
             }
             tracing::warn!(
@@ -721,12 +722,6 @@ async fn cache_hashed_file(
     )
     .await
     .map_err(Into::into)
-}
-
-async fn cached_file_matches(path: &Path, hash: &str) -> bool {
-    sha1_file(path)
-        .await
-        .is_ok_and(|found| normalize_hash(&found) == normalize_hash(hash))
 }
 
 /// A dropped file arrives as a file name and nothing else so it is worth

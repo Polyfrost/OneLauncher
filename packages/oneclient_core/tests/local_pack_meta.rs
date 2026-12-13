@@ -7,6 +7,7 @@ use oneclient_content::packages::{PackageStore, ProviderId, fetch_package_meta};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{Cluster, CreateClusterOptions};
 use oneclient_core::game::list_folder_packs;
+use oneclient_db::dao::artifact as artifact_dao;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot really pixels but bytes the icon cache must keep";
 const META: &str = r#"{"pack":{"pack_format":75,"description":"§bWater §7by §eptil"}}"#;
@@ -155,4 +156,72 @@ async fn folder_packs_show_their_own_icon_and_follow_changes() {
         describe("§b§lWater_ 50k Special .ZIP"),
         (Some("Lava".into()), false)
     );
+}
+
+#[tokio::test]
+async fn a_different_pack_with_a_taken_name_gets_a_free_name() {
+    let (state, cluster) = setup("same name packs").await;
+    let ctx = state.services.content();
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let mut sources = Vec::new();
+    for (dir, description) in [("first", "Water"), ("second", "Lava"), ("third", "Sand")] {
+        let folder = scratch.dir_path().join(dir);
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("Pack.zip");
+        let meta = format!(r#"{{"pack":{{"pack_format":75,"description":"{description}"}}}}"#);
+        write_zip(&source, &[("pack.mcmeta", meta.as_bytes())]).await;
+        sources.push(source);
+    }
+
+    let import = |paths: Vec<&Path>| {
+        let files: Vec<_> = paths
+            .into_iter()
+            .map(|path| (path.to_path_buf(), ContentType::ResourcePack))
+            .collect();
+        let ctx = ctx.clone();
+        let cluster_id = cluster.id;
+        async move {
+            let report = PackageStore::import_local_files(&files, cluster_id, &ctx)
+                .await
+                .unwrap();
+            assert!(report.failed.is_empty());
+            report.imported
+        }
+    };
+    let linked_names = || async {
+        let mut names: Vec<_> =
+            artifact_dao::list_cluster_artifacts_detailed(&state.services.db, cluster.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|link| (link.cluster_file_name, link.hash))
+                .collect();
+        names.sort();
+        names
+    };
+
+    let first = import(vec![&sources[0]]).await.remove(0);
+    let rest = import(vec![&sources[1], &sources[2]]).await;
+    let expected = vec![
+        ("Pack (2).zip".to_string(), rest[0].hash.clone()),
+        ("Pack (3).zip".to_string(), rest[1].hash.clone()),
+        ("Pack.zip".to_string(), first.hash.clone()),
+    ];
+    assert_eq!(linked_names().await, expected);
+
+    import(vec![&sources[1], &sources[0]]).await;
+    assert_eq!(linked_names().await, expected);
+
+    let adopted = scratch.dir_path().join("adopted").join("Pack.zip");
+    std::fs::create_dir_all(adopted.parent().unwrap()).unwrap();
+    write_zip(&adopted, &[("pack.mcmeta", META.as_bytes())]).await;
+    let row = PackageStore::import_local_file(&adopted, None, ContentType::ResourcePack, cluster.id, &ctx)
+        .await
+        .unwrap();
+    let link = artifact_dao::get_cluster_artifact(&state.services.db, cluster.id, &row.hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.cluster_file_name, "Pack.zip", "a file adopted from disk keeps its own name");
 }

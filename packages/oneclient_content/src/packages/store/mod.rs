@@ -22,7 +22,7 @@ use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bundle as bundle_dao,
     package_metadata as meta_dao,
 };
-use oneclient_db::models::{ArtifactRow, ClusterRow, SeenStatus};
+use oneclient_db::models::{ArtifactRow, ClusterArtifactRow, ClusterRow, SeenStatus};
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 // `paths` alone is this module's own cache-path helpers
@@ -150,13 +150,15 @@ impl PackageStore {
             Self::download_and_cache(provider_id, project, version, force_download, child, ctx)
                 .await?;
 
-        let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
+        let replacing = LinkName::Free { replacing_project: Some((provider_id, &project.id)) };
+        let (link, added_at) =
+            Self::link_artifact_recording_addition(&artifact, &cluster, None, replacing, ctx).await?;
 
         Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
             .await?;
 
-        let live = if enabled {
-            link::try_link_materialized(&cluster, &artifact, &artifact.file_name).await
+        let live = if link.enabled != 0 {
+            link::try_link_materialized(&cluster, &artifact, &link.cluster_file_name).await
         } else {
             LiveSync::Skipped
         };
@@ -252,26 +254,48 @@ impl PackageStore {
         cluster_file_name: Option<&str>,
         ctx: &ContentCtx,
     ) -> ContentResult<bool> {
-        Self::link_artifact_recording_addition(artifact, cluster, cluster_file_name, ctx)
+        Self::link_artifact_recording_addition(artifact, cluster, cluster_file_name, LinkName::Exact, ctx)
             .await
-            .map(|(enabled, _)| enabled)
+            .map(|(link, _)| link.enabled != 0)
+    }
+
+    #[tracing::instrument(level = "debug", skip(artifact, cluster, ctx))]
+    pub async fn link_artifact_under_free_name(
+        artifact: &ArtifactRow,
+        cluster: &ClusterRow,
+        cluster_file_name: Option<&str>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<ClusterArtifactRow> {
+        let free = LinkName::Free { replacing_project: None };
+        Self::link_artifact_recording_addition(artifact, cluster, cluster_file_name, free, ctx)
+            .await
+            .map(|(link, _)| link)
     }
 
     async fn link_artifact_recording_addition(
         artifact: &ArtifactRow,
         cluster: &ClusterRow,
         cluster_file_name: Option<&str>,
+        name: LinkName<'_>,
         ctx: &ContentCtx,
-    ) -> ContentResult<(bool, Option<String>)> {
+    ) -> ContentResult<(ClusterArtifactRow, Option<String>)> {
         let content_type = ContentType::from_repr(artifact.content_type as u8);
         ensure_mods_unlocked(cluster.id, content_type, ctx).await?;
 
-        let name = cluster_file_name.unwrap_or(&artifact.file_name);
+        let wanted = cluster_file_name.unwrap_or(&artifact.file_name);
+        let hash = &artifact.hash;
 
-        let (link, added_at) =
-            artifact_dao::link_cluster_artifact_recording_addition(&ctx.db, cluster.id, &artifact.hash, name).await?;
-
-        Ok((link.enabled != 0, added_at))
+        Ok(match name {
+            LinkName::Exact => {
+                artifact_dao::link_cluster_artifact_recording_addition(&ctx.db, cluster.id, hash, wanted)
+                    .await?
+            }
+            LinkName::Free { replacing_project } => {
+                let replacing = replacing_project.map(|(provider, project)| (provider as i64, project));
+                artifact_dao::link_cluster_artifact_under_free_name(&ctx.db, cluster.id, hash, wanted, replacing)
+                    .await?
+            }
+        })
     }
 
     #[tracing::instrument(level = "debug", skip(artifact, ctx), fields(hash = %artifact.hash))]
@@ -537,7 +561,7 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
-        let row = store_local_file(path, hash, content_type, &cluster, ctx).await?;
+        let row = store_local_file(path, hash, content_type, &cluster, LinkName::Exact, ctx).await?;
 
         describe_imports(&[(row.clone(), content_type)], ctx).await;
         Ok(row)
@@ -560,7 +584,8 @@ impl PackageStore {
         let mut stored = Vec::with_capacity(files.len());
 
         for (path, content_type) in files {
-            match store_local_file(path, None, *content_type, &cluster, ctx).await {
+            let name = LinkName::Free { replacing_project: None };
+            match store_local_file(path, None, *content_type, &cluster, name, ctx).await {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));
                     report.imported.push(row);
@@ -645,6 +670,7 @@ async fn store_local_file(
     hash: Option<&str>,
     content_type: ContentType,
     cluster: &ClusterRow,
+    name: LinkName<'_>,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
     ensure_takes_mods(content_type, cluster)?;
@@ -653,8 +679,13 @@ async fn store_local_file(
         Some(hash) => cache_hashed_file(path, hash, content_type, ctx).await?,
         None => cache_local_file(path, content_type, ctx).await?,
     };
-    PackageStore::link_artifact(&row, cluster, None, ctx).await?;
+    PackageStore::link_artifact_recording_addition(&row, cluster, None, name, ctx).await?;
     Ok(row)
+}
+
+enum LinkName<'a> {
+    Exact,
+    Free { replacing_project: Option<(ProviderId, &'a str)> },
 }
 
 pub async fn cache_local_file(

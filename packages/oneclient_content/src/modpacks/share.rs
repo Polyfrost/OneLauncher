@@ -1086,7 +1086,7 @@ async fn download_and_link(
     });
     let result = async {
         let row = store::download_external(file, false, child.as_ref(), ctx).await?;
-        PackageStore::link_artifact(&row, cluster, Some(&file.name), ctx).await?;
+        PackageStore::link_artifact_under_free_name(&row, cluster, Some(&file.name), ctx).await?;
         Ok(row)
     }
     .await;

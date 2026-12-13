@@ -21,7 +21,7 @@ use crate::hooks::{
     use_dispatch,
 };
 use crate::i18n::{t, tf};
-use crate::launcher::off_ui;
+use crate::launcher::{off_ui, off_ui_blocking};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::view::app::ClusterPickerButton;
@@ -37,6 +37,14 @@ const IMPORTABLE: [ContentType; 4] = [
     ContentType::ResourcePack,
     ContentType::Shader,
     ContentType::DataPack,
+];
+
+const CONTENT_FOLDERS: [(&str, ContentType); 5] = [
+    ("mods", ContentType::Mod),
+    ("resourcepacks", ContentType::ResourcePack),
+    ("texturepacks", ContentType::ResourcePack),
+    ("shaderpacks", ContentType::Shader),
+    ("datapacks", ContentType::DataPack),
 ];
 
 const SHADER_HINTS: [&str; 5] = ["shader", "bsl", "seus", "complementary", "sildur"];
@@ -68,7 +76,42 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Precedence `.jar` is always a mod then the current route then a name sniff
+fn folder_content_type(dir: &Path) -> Option<ContentType> {
+    let name = dir.file_name()?.to_str()?.to_ascii_lowercase();
+    CONTENT_FOLDERS
+        .iter()
+        .find(|(folder, _)| *folder == name)
+        .map(|(_, content_type)| *content_type)
+}
+
+fn dir_entries(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default()
+}
+
+/// A dropped game folder (a Lunar Client profile, a `.minecraft`) stands for
+/// the jars and zips in its content folders; a content folder for its own
+fn expand_dropped_folder(dir: &Path) -> Vec<PathBuf> {
+    let folders = if folder_content_type(dir).is_some() {
+        vec![dir.to_path_buf()]
+    } else {
+        dir_entries(dir)
+            .into_iter()
+            .filter(|path| folder_content_type(path).is_some() && path.is_dir())
+            .collect()
+    };
+    let mut files: Vec<PathBuf> = folders
+        .iter()
+        .flat_map(|folder| dir_entries(folder))
+        .filter(|path| matches!(extension(path).as_deref(), Some("jar" | "zip")) && path.is_file())
+        .collect();
+    files.sort();
+    files
+}
+
+/// Precedence `.jar` is always a mod then the folder it sits in then the
+/// current route then a name sniff
 fn infer_content_type(
     path: &Path,
     route_type: Option<ContentType>,
@@ -76,6 +119,11 @@ fn infer_content_type(
 ) -> Option<ContentType> {
     if extension(path).as_deref() == Some("jar") {
         return mod_loader.then_some(ContentType::Mod);
+    }
+    if let Some(folder_type) = path.parent().and_then(folder_content_type)
+        && (mod_loader || !folder_type.needs_mod_loader())
+    {
+        return Some(folder_type);
     }
     if let Some(route_type) = route_type {
         if mod_loader || !route_type.needs_mod_loader() {
@@ -118,6 +166,18 @@ pub fn accept_drop(
                         modpacks.write().push(path);
                     } else {
                         pending.write().push(path);
+                    }
+                });
+            }
+            _ if path.is_dir() => {
+                let dir = path.clone();
+                spawn(async move {
+                    let probe = dir.clone();
+                    let files = off_ui_blocking(move || expand_dropped_folder(&probe)).await;
+                    if files.is_empty() {
+                        pending.write().push(dir);
+                    } else {
+                        pending.write().extend(files);
                     }
                 });
             }
@@ -698,4 +758,82 @@ fn file_row(
                 .color(colors::fg_primary()),
         )
         .child(control)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("oneclient-file-drop-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn game_folder_expands_to_its_content() {
+        let profile = scratch("profile");
+        for dir in [
+            "mods",
+            "ResourcePacks",
+            "shaderpacks",
+            "config",
+            "mods/nested.jar",
+        ] {
+            fs::create_dir_all(profile.join(dir)).unwrap();
+        }
+        for file in [
+            "mods/sodium.jar",
+            "mods/notes.txt",
+            "ResourcePacks/faithful.zip",
+            "shaderpacks/complementary.ZIP",
+            "config/sodium.jar",
+            "options.txt",
+        ] {
+            fs::write(profile.join(file), b"x").unwrap();
+        }
+
+        let files = expand_dropped_folder(&profile);
+        let names: Vec<_> = files
+            .iter()
+            .map(|path| path.strip_prefix(&profile).unwrap().to_path_buf())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                Path::new("ResourcePacks/faithful.zip"),
+                Path::new("mods/sodium.jar"),
+                Path::new("shaderpacks/complementary.ZIP"),
+            ]
+        );
+
+        assert_eq!(
+            expand_dropped_folder(&profile.join("mods")),
+            [profile.join("mods/sodium.jar")]
+        );
+        assert!(expand_dropped_folder(&profile.join("config")).is_empty());
+        fs::remove_dir_all(&profile).unwrap();
+    }
+
+    #[test]
+    fn folder_picks_content_type_over_route() {
+        let shader = Path::new("profile").join("shaderpacks").join("pack.zip");
+        assert_eq!(
+            infer_content_type(&shader, Some(ContentType::Mod), true),
+            Some(ContentType::Shader)
+        );
+        assert_eq!(
+            infer_content_type(&shader, Some(ContentType::ResourcePack), false),
+            Some(ContentType::ResourcePack)
+        );
+        let pack = Path::new("profile").join("TexturePacks").join("pack.zip");
+        assert_eq!(
+            infer_content_type(&pack, Some(ContentType::Mod), true),
+            Some(ContentType::ResourcePack)
+        );
+    }
 }

@@ -662,8 +662,18 @@ pub async fn cache_local_file(
     content_type: ContentType,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
+    ensure_not_folder(path).await?;
     let hash = normalize_hash(&sha1_file(path).await?);
     cache_hashed_file(path, &hash, content_type, ctx).await
+}
+
+/// Windows refuses to open a folder as a file with "access denied", which
+/// reads like a permissions problem
+async fn ensure_not_folder(path: &Path) -> ContentResult<()> {
+    if polyio::stat(path).await?.is_dir() {
+        return Err(PackageError::LocalFolder(path.display().to_string()).into());
+    }
+    Ok(())
 }
 
 async fn cache_hashed_file(
@@ -1077,5 +1087,19 @@ mod tests {
             result,
             Err(ContentError::Package(PackageError::IncompatibleMcVersion))
         ));
+    }
+
+    #[tokio::test]
+    async fn folder_is_refused_before_hashing() {
+        let dir =
+            std::env::temp_dir().join(format!("oneclient-store-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mod.jar");
+        std::fs::write(&file, b"x").unwrap();
+
+        let err = ensure_not_folder(&dir).await.unwrap_err();
+        assert!(err.to_string().contains("is a folder"), "{err}");
+        assert!(ensure_not_folder(&file).await.is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

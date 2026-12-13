@@ -905,6 +905,7 @@ impl Actions {
                     None,
                     false,
                     crate::install::IncompatibleMode::Refuse,
+                    None,
                 );
             }
             actions.release_modpack_job();

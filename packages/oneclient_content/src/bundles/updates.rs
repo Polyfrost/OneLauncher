@@ -35,7 +35,6 @@ use crate::bundles::types::{
 };
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::bundle_pins::disable_mods_broken_by_bundle_files;
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -761,7 +760,6 @@ pub async fn apply_bundle_updates_with(
         }
     }
 
-    let mut linked_new: Vec<String> = Vec::new();
     for update in check.updates_available {
         let applied = match install_package_from_bundle(
             &update.new_file,
@@ -773,14 +771,7 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(hash) => {
-                let reconciled =
-                    reconcile_update(&update, &hash, &suppressing, &on_before, ctx).await;
-                if reconciled.is_ok() && hash != update.installed_hash {
-                    linked_new.push(hash);
-                }
-                reconciled
-            }
+            Ok(hash) => reconcile_update(&update, &hash, &suppressing, &on_before, ctx).await,
             Err(err) => Err(err),
         };
         match applied {
@@ -812,14 +803,7 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(hash) => {
-                let reconciled =
-                    reconcile_addition(&addition, &hash, &suppressing, &on_before, ctx).await;
-                if reconciled.is_ok() && !on_before.contains(&hash) {
-                    linked_new.push(hash);
-                }
-                reconciled
-            }
+            Ok(hash) => reconcile_addition(&addition, &hash, &suppressing, &on_before, ctx).await,
             Err(err) => Err(err),
         };
         match applied {
@@ -833,28 +817,6 @@ pub async fn apply_bundle_updates_with(
                     "bundle addition failed"
                 );
                 result.additions_failed.push(format!("{file_id}: {err:#}"));
-            }
-        }
-    }
-
-    if !linked_new.is_empty() {
-        match disable_mods_broken_by_bundle_files(cluster_id, &linked_new, deadline, ctx).await {
-            Ok(broken) if !broken.is_empty() => {
-                tracing::warn!(
-                    cluster_id,
-                    ?broken,
-                    "switched off mods whose pinned dependency the bundle update broke"
-                );
-                ctx.events
-                    .notify("Turned off mods that need a different build of a bundled mod")
-                    .body(broken.join("\n"))
-                    .error()
-                    .send();
-                result.pins_broken = broken;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(cluster_id, error = %err, "could not check mods against the updated bundle");
             }
         }
     }

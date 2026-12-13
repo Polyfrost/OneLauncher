@@ -234,6 +234,9 @@ fn crash_report(crash: &GameCrash) -> String {
                 CrashModAction::Install { mod_id, .. } => {
                     format!("oneclient cluster {id} package add {mod_id} --mod-id")
                 }
+                CrashModAction::Replace { hash, mod_id } => format!(
+                    "oneclient cluster {id} package add {mod_id} --mod-id, then oneclient cluster {id} package disable {hash} if the added file is a different one"
+                ),
             }));
         }
     }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::FileType;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -17,9 +17,8 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_content::bundles::{BundlesManager, hidden_bundle_hashes};
 use oneclient_content::packages::PackageStore;
-use oneclient_content::packages::duplicate_mods::{ModCopy, shadowed_bundle_copies};
-pub use oneclient_content::packages::duplicate_mods::DuplicateMods;
-use oneclient_content::packages::local_manifest::{JarModId, cached_jar_mod_id};
+use oneclient_content::packages::fabric_version;
+use oneclient_content::packages::local_manifest::JarModId;
 use oneclient_content::packages::store::manifest::{
     self, FileStamp, ManifestEntry, MaterializedManifest,
 };
@@ -2040,7 +2039,7 @@ async fn parked_mods(
         .filter(|item| item.content_type == ContentType::Mod);
     let mut names: HashSet<String> = live.clone().map(|item| item.file_name.clone()).collect();
     let mut ids: HashSet<String> =
-        futures_util::future::join_all(live.map(|item| cached_jar_mod_id(&item.hash, &item.src)))
+        futures_util::future::join_all(live.map(|item| cached_mod_id(&item.hash, &item.src)))
             .await
             .into_iter()
             .flatten()
@@ -2071,7 +2070,7 @@ async fn parked_mods(
         {
             continue;
         }
-        let id = cached_jar_mod_id(&link.hash, &src).await.map(|id| id.id);
+        let id = cached_mod_id(&link.hash, &src).await.map(|id| id.id);
         if id.as_ref().is_some_and(|id| ids.contains(id)) {
             continue;
         }
@@ -2189,6 +2188,7 @@ pub(crate) struct LinkedMod {
     pub enabled: bool,
     pub name: Option<String>,
     pub version: Option<String>,
+    pub hand_added: bool,
 }
 
 pub(crate) async fn cluster_mods(services: &LauncherServices, cluster_id: i64) -> Vec<LinkedMod> {
@@ -2196,11 +2196,20 @@ pub(crate) async fn cluster_mods(services: &LauncherServices, cluster_id: i64) -
     else {
         return Vec::new();
     };
+    let bundled: Option<HashSet<String>> =
+        bundle_dao::list_bundle_tracked(&services.db, cluster_id)
+            .await
+            .ok()
+            .map(|rows| rows.into_iter().map(|row| row.hash).collect());
 
     linked
         .into_iter()
         .filter(|link| link.content_type == ContentType::Mod)
         .map(|link| LinkedMod {
+            hand_added: link.project_id.is_none()
+                && bundled
+                    .as_ref()
+                    .is_some_and(|bundled| !bundled.contains(&link.hash)),
             hash: link.hash,
             enabled: link.enabled,
             name: link.display_name,
@@ -2219,7 +2228,7 @@ async fn mod_jar_path(services: &LauncherServices, hash: &str) -> Option<PathBuf
 }
 
 pub(crate) async fn jar_mod_id(services: &LauncherServices, hash: &str) -> Option<JarModId> {
-    cached_jar_mod_id(hash, &mod_jar_path(services, hash).await?).await
+    cached_mod_id(hash, &mod_jar_path(services, hash).await?).await
 }
 
 pub(crate) async fn jar_bundled_mod_ids(services: &LauncherServices, hash: &str) -> Vec<JarModId> {
@@ -2306,7 +2315,7 @@ async fn shadowed_bundle_hashes(
             futures_util::future::join_all(pass.map(async |(hash, jar)| ModCopy {
                 hash: hash.clone(),
                 bundled: bundle_pass,
-                mod_id: cached_jar_mod_id(hash, jar).await,
+                mod_id: cached_mod_id(hash, jar).await,
             }))
             .await,
         );
@@ -2317,6 +2326,90 @@ async fn shadowed_bundle_hashes(
     }
 
     shadowed_bundle_copies(&copies, loader_picks_newer)
+}
+
+async fn cached_mod_id(hash: &str, jar: &Path) -> Option<JarModId> {
+    static IDS: std::sync::Mutex<std::collections::BTreeMap<String, Option<JarModId>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    if let Some(id) = IDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(hash)
+    {
+        return id.clone();
+    }
+
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let id = {
+        let _permit = READS.acquire().await;
+        oneclient_content::packages::local_manifest::read_jar_mod_id(jar).await
+    };
+    if id.is_some() || polyio::try_exists(jar).await.unwrap_or(false) {
+        IDS.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(hash.to_owned(), id.clone());
+    }
+    id
+}
+
+struct ModCopy {
+    hash: String,
+    bundled: bool,
+    mod_id: Option<JarModId>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DuplicateMods {
+    pub shadowed: HashSet<String>,
+    pub outranked: HashSet<String>,
+    /// Hash of the copy the loader uses, to the copies it ignores
+    pub copies: HashMap<String, Vec<String>>,
+}
+
+fn shadowed_bundle_copies(mods: &[ModCopy], loader_picks_newer: bool) -> DuplicateMods {
+    let mut duplicates = DuplicateMods::default();
+
+    for copy in mods.iter().filter(|copy| copy.bundled) {
+        let Some(bundle) = &copy.mod_id else {
+            continue;
+        };
+        let users: Vec<(&str, &JarModId)> = mods
+            .iter()
+            .filter(|copy| !copy.bundled)
+            .filter_map(|copy| Some((copy.hash.as_str(), copy.mod_id.as_ref()?)))
+            .filter(|(_, user)| user.id == bundle.id)
+            .collect();
+        if users.is_empty() {
+            continue;
+        }
+
+        let user_hashes = users.iter().map(|(hash, _)| (*hash).to_owned());
+        if loader_picks_newer && users.iter().all(|(_, user)| is_older(user, bundle)) {
+            duplicates.outranked.extend(user_hashes.clone());
+            duplicates
+                .copies
+                .entry(copy.hash.clone())
+                .or_default()
+                .extend(user_hashes);
+        } else {
+            duplicates.shadowed.insert(copy.hash.clone());
+            let mut user_hashes = user_hashes;
+            let used = user_hashes.next().unwrap_or_default();
+            let ignored = duplicates.copies.entry(used).or_default();
+            ignored.push(copy.hash.clone());
+            ignored.extend(user_hashes);
+        }
+    }
+
+    duplicates
+}
+
+fn is_older(user: &JarModId, bundle: &JarModId) -> bool {
+    match (&user.version, &bundle.version) {
+        (Some(user), Some(bundle)) => fabric_version::compare(user, bundle).is_lt(),
+        _ => false,
+    }
 }
 
 async fn cached_file(

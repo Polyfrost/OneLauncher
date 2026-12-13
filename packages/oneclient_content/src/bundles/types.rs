@@ -253,7 +253,6 @@ pub struct ApplyBundleUpdatesResult {
     pub removals_failed: Vec<String>,
     pub additions_failed: Vec<String>,
     pub downloads_failed: Vec<String>,
-    pub pins_broken: Vec<String>,
     pub stopped_early: bool,
 }
 

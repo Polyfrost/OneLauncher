@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 
 use oneclient_common::domain::GameLoader;
 use serde::Deserialize;
@@ -114,35 +113,6 @@ pub async fn read_jar_mod_id(jar: &Path) -> Option<JarModId> {
         let (_, bytes) = entries.iter().find(|(name, _)| name == wanted)?;
         parse_mod(wanted, std::str::from_utf8(bytes).ok()?)
     })
-}
-
-static MOD_IDS: Mutex<BTreeMap<String, Option<JarModId>>> = Mutex::new(BTreeMap::new());
-
-pub(crate) fn known_jar_mod_id(hash: &str) -> Option<Option<JarModId>> {
-    MOD_IDS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(hash)
-        .cloned()
-}
-
-pub async fn cached_jar_mod_id(hash: &str, jar: &Path) -> Option<JarModId> {
-    if let Some(id) = known_jar_mod_id(hash) {
-        return id;
-    }
-
-    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-    let id = {
-        let _permit = READS.acquire().await;
-        read_jar_mod_id(jar).await
-    };
-    if id.is_some() || polyio::try_exists(jar).await.unwrap_or(false) {
-        MOD_IDS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(hash.to_owned(), id.clone());
-    }
-    id
 }
 
 const MAX_BUNDLED_JARS: usize = 64;

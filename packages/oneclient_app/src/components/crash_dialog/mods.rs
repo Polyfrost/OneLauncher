@@ -208,9 +208,9 @@ impl Component for CrashModRow {
 
         let cluster_id = self.cluster_id;
         let install = match &self.action {
-            Some(CrashModAction::Install { mod_id, .. }) => {
-                installs.missing_mod_install(cluster_id, mod_id)
-            }
+            Some(
+                CrashModAction::Install { mod_id, .. } | CrashModAction::Replace { mod_id, .. },
+            ) => installs.missing_mod_install(cluster_id, mod_id),
             _ => MissingModInstall::Idle,
         };
         let installed_now = matches!(
@@ -256,22 +256,34 @@ impl Component for CrashModRow {
                 })
                 .text(t("oneclient.components.crash_dialog.mods.enable"))
                 .into_element(),
-            CrashModAction::Install { mod_id, range } => {
+            action @ (CrashModAction::Install { .. } | CrashModAction::Replace { .. }) => {
                 let name = self.name.clone();
+                let replace = matches!(action, CrashModAction::Replace { .. });
                 Button::new()
                     .secondary()
                     .small()
                     .disabled(installing)
-                    .on_press(move |_| {
-                        dispatch.install_missing_mod(
+                    .on_press(move |_| match &action {
+                        CrashModAction::Install { mod_id, range } => dispatch.install_missing_mod(
                             cluster_id,
                             mod_id.clone(),
                             name.clone(),
                             range.clone(),
-                        );
+                            None,
+                        ),
+                        CrashModAction::Replace { hash, mod_id } => dispatch.install_missing_mod(
+                            cluster_id,
+                            mod_id.clone(),
+                            name.clone(),
+                            None,
+                            Some(hash.clone()),
+                        ),
+                        CrashModAction::Enable { .. } => {}
                     })
                     .text(if installing {
                         t("oneclient.components.crash_dialog.mods.installing")
+                    } else if replace {
+                        t("oneclient.components.crash_dialog.mods.replace")
                     } else {
                         t("oneclient.common.install")
                     })

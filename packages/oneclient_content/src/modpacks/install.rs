@@ -565,7 +565,7 @@ async fn import_override_content(
     }
 
     let ctx = install.ctx;
-    let imported = PackageStore::import_pack_files(&files, install.cluster.id, ctx).await?;
+    let imported = PackageStore::import_local_files(&files, install.cluster.id, ctx).await?;
 
     for row in &imported.imported {
         bundle_dao::track_bundle_artifact(

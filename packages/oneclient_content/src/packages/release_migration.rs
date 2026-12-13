@@ -920,11 +920,13 @@ pub async fn apply_release_migration_dependency(
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
-    let installed = PackageStore::install_picked_version(
+    let (installed, _) = PackageStore::install_to_cluster(
         dependency.provider,
         &dependency.project,
         &dependency.version,
         target_cluster_id,
+        true,
+        false,
         child,
         ctx,
     )
@@ -954,11 +956,13 @@ pub async fn apply_release_migration_package(
         .get_project(&package.project_id, ctx)
         .await?;
 
-    let installed = PackageStore::install_picked_version(
+    let (installed, _) = PackageStore::install_to_cluster(
         package.provider,
         &project,
         &package.version,
         target_cluster_id,
+        true,
+        false,
         child,
         ctx,
     )

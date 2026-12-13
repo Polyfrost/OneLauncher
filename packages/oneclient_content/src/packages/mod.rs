@@ -1,15 +1,12 @@
 pub mod activity;
 pub mod bad_modpacks;
 pub mod bad_mods;
-pub mod bundle_pins;
 pub mod dependencies;
 pub mod dependents;
-pub mod duplicate_mods;
 pub mod error;
 pub mod fabric_version;
 pub mod local_manifest;
 pub mod metadata_cache;
-pub mod mod_meta;
 pub mod provider;
 pub mod release_migration;
 pub mod store;
@@ -51,8 +48,7 @@ pub use provider::{PackageProvider, PackageProviderRegistry};
 pub use store::{LiveSync, LocalImportReport, PackageStore};
 pub use types::*;
 pub use updates::{
-    BrowserPackageUpdate, BrowserUpdateCheck, apply_automatic_package_update,
-    apply_browser_package_update,
+    BrowserPackageUpdate, BrowserUpdateCheck, apply_browser_package_update,
     cached_browser_package_updates, check_browser_package_updates, refresh_browser_package_updates,
     refresh_browser_package_updates_for, skip_browser_package_update,
 };

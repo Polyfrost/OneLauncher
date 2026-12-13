@@ -37,13 +37,6 @@ pub enum PackageError {
     AmbiguousSlug(String, String),
     #[error("Stop mod diagnostics before adding, removing or updating mods in this cluster")]
     DiagnosticsRunning,
-    #[error("{name} needs {mod_id} {wanted}, but the bundle ships {present}")]
-    BundlePinMismatch {
-        name: String,
-        mod_id: String,
-        wanted: String,
-        present: String,
-    },
 }
 
 pub type PackageResult<T> = Result<T, PackageError>;

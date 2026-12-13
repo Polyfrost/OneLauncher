@@ -19,8 +19,6 @@ use oneclient_events::GroupedProgressChild;
 
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::PackageError;
-use crate::packages::bundle_pins::tracked_set_key;
 use crate::packages::dependencies::{pick_version, resolve_required, resolves_dependencies};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
@@ -44,11 +42,10 @@ pub struct BrowserPackageUpdate {
     pub display_name: String,
     /// The user has already declined this exact newer version
     pub skipped: bool,
-    pub held: bool,
 }
 
 impl BrowserPackageUpdate {
-    fn from_row(row: BrowserPackageUpdateRow, bundle_key: &str) -> Self {
+    fn from_row(row: BrowserPackageUpdateRow) -> Self {
         Self {
             cluster_id: row.cluster_id,
             hash: row.hash,
@@ -60,7 +57,6 @@ impl BrowserPackageUpdate {
             latest_version_name: row.latest_version_name,
             display_name: row.display_name,
             skipped: row.skipped != 0,
-            held: row.held_for.as_deref() == Some(bundle_key),
         }
     }
 }
@@ -80,7 +76,7 @@ impl BrowserUpdateCheck {
     pub fn pending(&self) -> Vec<BrowserPackageUpdate> {
         self.updates
             .iter()
-            .filter(|u| !u.skipped && !u.held)
+            .filter(|u| !u.skipped)
             .cloned()
             .collect()
     }
@@ -150,9 +146,7 @@ pub async fn check_browser_package_updates(
     ctx: &ContentCtx,
 ) -> ContentResult<BrowserUpdateCheck> {
     let cached = update_dao::list_for_cluster(&ctx.db, cluster_id).await?;
-    check_updates(cluster_id, None, &cached, ctx)
-        .await
-        .map(|(check, _)| check)
+    check_updates(cluster_id, None, &cached, ctx).await
 }
 
 async fn check_updates(
@@ -160,12 +154,11 @@ async fn check_updates(
     only: Option<&HashSet<String>>,
     cached: &[BrowserPackageUpdateRow],
     ctx: &ContentCtx,
-) -> ContentResult<(BrowserUpdateCheck, String)> {
+) -> ContentResult<BrowserUpdateCheck> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
 
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
-    let bundle_key = tracked_set_key(&tracked);
     let bundle_projects: HashSet<String> = tracked
         .iter()
         .filter_map(|row| row.package_id.clone())
@@ -187,17 +180,12 @@ async fn check_updates(
     }
     let candidates = pick_candidates(installed, only, &check.managed, &mut check.unchecked);
     if candidates.is_empty() {
-        return Ok((check, bundle_key));
+        return Ok(check);
     }
 
     let skipped: HashSet<String> = cached
         .iter()
         .filter(|row| row.skipped != 0)
-        .map(|row| format!("{}:{}", row.hash, row.latest_version_id))
-        .collect();
-    let held: HashSet<String> = cached
-        .iter()
-        .filter(|row| row.held_for.as_deref() == Some(bundle_key.as_str()))
         .map(|row| format!("{}:{}", row.hash, row.latest_version_id))
         .collect();
 
@@ -227,7 +215,6 @@ async fn check_updates(
                     latest_version_name,
                     display_name: candidate.display_name,
                     skipped: skipped.contains(&key),
-                    held: held.contains(&key),
                 });
             }
             Ok(None) => {}
@@ -251,7 +238,7 @@ async fn check_updates(
         }
     }
 
-    Ok((check, bundle_key))
+    Ok(check)
 }
 
 fn outside(hashes: impl Iterator<Item = String>, only: &HashSet<String>) -> Vec<String> {
@@ -361,7 +348,7 @@ async fn refresh(
     ctx: &ContentCtx,
 ) -> ContentResult<BrowserUpdateCheck> {
     let cached = update_dao::list_for_cluster(&ctx.db, cluster_id).await?;
-    let (check, bundle_key) = check_updates(cluster_id, only, &cached, ctx).await?;
+    let check = check_updates(cluster_id, only, &cached, ctx).await?;
 
     let mut keep: Vec<String> = check.unchecked.clone();
     if let Some(only) = only {
@@ -385,7 +372,7 @@ async fn refresh(
         .await?;
         keep.push(row.hash.clone());
         // The row is the authority on `skipped` for this exact version
-        stored.push(BrowserPackageUpdate::from_row(row, &bundle_key));
+        stored.push(BrowserPackageUpdate::from_row(row));
     }
 
     update_dao::retain_hashes(&ctx.db, cluster_id, &keep).await?;
@@ -404,12 +391,10 @@ pub async fn cached_browser_package_updates(
     cluster_id: i64,
     ctx: &ContentCtx,
 ) -> ContentResult<Vec<BrowserPackageUpdate>> {
-    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
-    let bundle_key = tracked_set_key(&tracked);
     Ok(update_dao::list_for_cluster(&ctx.db, cluster_id)
         .await?
         .into_iter()
-        .map(|row| BrowserPackageUpdate::from_row(row, &bundle_key))
+        .map(BrowserPackageUpdate::from_row)
         .collect())
 }
 
@@ -463,11 +448,13 @@ pub async fn apply_browser_package_update(
     // Compatibility is not re-checked
     // a provider disagreeing at install time would strand the user on a build
     // they cannot move off
-    let installed = PackageStore::install_picked_version(
+    let (installed, _) = PackageStore::install_to_cluster(
         update.provider,
         &project,
         &version,
         update.cluster_id,
+        true,
+        false,
         child,
         ctx,
     )
@@ -499,26 +486,6 @@ pub async fn apply_browser_package_update(
     Ok(installed.hash)
 }
 
-#[tracing::instrument(level = "debug", skip(update, child, ctx), fields(cluster_id = update.cluster_id, project_id = %update.project_id))]
-pub async fn apply_automatic_package_update(
-    update: &BrowserPackageUpdate,
-    child: Option<&GroupedProgressChild>,
-    ctx: &ContentCtx,
-) -> ContentResult<String> {
-    let result = apply_browser_package_update(update, child, ctx).await;
-    if let Err(ContentError::Package(PackageError::BundlePinMismatch { .. })) = &result {
-        let tracked = bundle_dao::list_bundle_tracked(&ctx.db, update.cluster_id).await?;
-        update_dao::set_held_for(
-            &ctx.db,
-            update.cluster_id,
-            &update.hash,
-            Some(&tracked_set_key(&tracked)),
-        )
-        .await?;
-    }
-    result
-}
-
 #[tracing::instrument(level = "debug", skip(project, version, ctx))]
 pub(crate) async fn install_new_dependencies(
     provider: ProviderId,
@@ -544,17 +511,19 @@ pub(crate) async fn install_new_dependencies(
     }
 
     for dependency in &resolution.install {
-        match PackageStore::install_picked_version(
+        match PackageStore::install_to_cluster(
             provider,
             &dependency.project,
             &dependency.version,
             cluster_id,
+            true,
+            false,
             None,
             ctx,
         )
         .await
         {
-            Ok(artifact) => {
+            Ok((artifact, _)) => {
                 tracing::info!(
                     dependency = %dependency.project.name,
                     "installed a dependency the newer version needs"
@@ -753,7 +722,6 @@ mod tests {
             latest_version_name: "2.0".into(),
             display_name: "Sodium".into(),
             skipped,
-            held: false,
         };
 
         let check = BrowserUpdateCheck {

@@ -317,6 +317,7 @@ pub struct FlaggedInstallPrompt {
     pub explanation: Option<String>,
     pub alternatives: Vec<oneclient_content::packages::ResolvedAlternative>,
     pub incompatible: crate::install::IncompatibleMode,
+    pub replaces: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

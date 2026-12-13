@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use oneclient_content::ContentError;
-use oneclient_content::packages::{PackageError, PackageStore};
+use oneclient_content::packages::PackageStore;
 
 use crate::LauncherState;
 
@@ -44,6 +43,7 @@ impl InstallText {
 pub struct PackageInstall {
     pub session_id: Option<uuid::Uuid>,
     pub result: anyhow::Result<String>,
+    pub hash: Option<String>,
     pub dependencies: Vec<String>,
     pub missing_dependencies: Vec<String>,
     /// The game is open but could not take the package, so the toast must not
@@ -88,6 +88,7 @@ impl PackageInstall {
         Self {
             session_id: None,
             result: Err(err),
+            hash: None,
             dependencies: Vec::new(),
             missing_dependencies: Vec::new(),
             live_deferred: false,
@@ -340,6 +341,10 @@ pub async fn install_package(
 
     Ok(PackageInstall {
         session_id: Some(session.detach()),
+        hash: result
+            .as_ref()
+            .ok()
+            .map(|(artifact, _)| artifact.hash.clone()),
         result: result.map(|_| project.name).map_err(anyhow::Error::from),
         dependencies: installed_dependencies,
         missing_dependencies,
@@ -396,6 +401,7 @@ async fn install_datapack(
     PackageInstall {
         session_id: Some(session.detach()),
         result: result.map(|()| (text.datapack_target)(&project.name, &world)),
+        hash: None,
         dependencies: Vec::new(),
         missing_dependencies: Vec::new(),
         live_deferred: false,
@@ -531,17 +537,11 @@ pub async fn enable_optional_mods(
     OptionalModsOutcome { installed, failed }
 }
 
-pub struct PackageUpdatesOutcome {
-    pub applied: usize,
-    pub held: Vec<String>,
-    pub session_id: uuid::Uuid,
-}
-
 pub async fn apply_package_updates(
     state: &LauncherState,
     updates: &[crate::BrowserPackageUpdate],
     title: &str,
-) -> PackageUpdatesOutcome {
+) -> (usize, uuid::Uuid) {
     let content = state.services.content();
     let session = oneclient_events::GroupedProgressSession::start(&state.services.events, title);
     session.expect(
@@ -551,7 +551,6 @@ pub async fn apply_package_updates(
     );
 
     let mut applied = 0usize;
-    let mut held = Vec::new();
     for update in updates {
         let _write = crate::busy::ClusterWrite::take(update.cluster_id);
         let child = session.child(
@@ -559,16 +558,8 @@ pub async fn apply_package_updates(
             1,
             oneclient_events::TaskCategory::Packages,
         );
-        match crate::apply_automatic_package_update(update, Some(&child), &content).await {
+        match crate::apply_browser_package_update(update, Some(&child), &content).await {
             Ok(_) => applied += 1,
-            Err(err @ ContentError::Package(PackageError::BundlePinMismatch { .. })) => {
-                tracing::warn!(
-                    package = %update.display_name,
-                    error = %err,
-                    "automatic package update held back"
-                );
-                held.push(err.to_string());
-            }
             // Not a reason to hold the game back the cache row survives
             // so the next launch offers it again
             Err(err) => tracing::warn!(
@@ -580,11 +571,7 @@ pub async fn apply_package_updates(
         child.finish();
     }
 
-    PackageUpdatesOutcome {
-        applied,
-        held,
-        session_id: session.detach(),
-    }
+    (applied, session.detach())
 }
 
 #[cfg(test)]

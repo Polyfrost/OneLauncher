@@ -510,6 +510,26 @@ pub(crate) fn attach_bundled(
     }
 }
 
+pub(crate) fn offer_replacements(issues: &mut [CrashModIssue], hand_added: &[String]) {
+    for issue in issues
+        .iter_mut()
+        .filter(|issue| issue.kind == CrashModIssueKind::WrongVersion)
+    {
+        for row in std::iter::once(&mut issue.target).chain(&mut issue.sources) {
+            let (Some(hash), Some(mod_id)) = (&row.hash, &row.id) else {
+                continue;
+            };
+
+            if row.action.is_none() && !is_platform_row(row) && hand_added.contains(hash) {
+                row.action = Some(CrashModAction::Replace {
+                    hash: hash.clone(),
+                    mod_id: mod_id.clone(),
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn attach_installed(issues: &mut [CrashModIssue], installed: &[InstalledJar]) {
     for jar in installed {
@@ -1369,6 +1389,32 @@ mod tests {
             id: Some(id.to_string()),
             version: Some(version.to_string()),
         }
+    }
+
+    #[test]
+    fn a_hand_added_mod_that_needs_another_build_is_offered_a_replacement() {
+        let line = " - Mod 'Sodium Extra' (sodium-extra) 0.6.0 requires version 0.6.x of 'Sodium' \
+                    (sodium), but only the wrong version is present: 0.7.1!";
+        let mut issues = problem_issues(&problems_in(line));
+        assert_eq!(issues.len(), 1);
+
+        attach_installed(
+            &mut issues,
+            &[
+                jar("extra-hash", true, "Sodium Extra", "sodium-extra", "0.6.0"),
+                jar("sodium-hash", true, "Sodium", "sodium", "0.7.1"),
+            ],
+        );
+        offer_replacements(&mut issues, &["extra-hash".to_string()]);
+
+        assert_eq!(
+            issues[0].sources[0].action,
+            Some(CrashModAction::Replace {
+                hash: "extra-hash".to_string(),
+                mod_id: "sodium-extra".to_string(),
+            })
+        );
+        assert_eq!(issues[0].target.action, None);
     }
 
     #[test]

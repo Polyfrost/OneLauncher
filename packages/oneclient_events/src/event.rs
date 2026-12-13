@@ -181,6 +181,10 @@ pub enum CrashModAction {
         mod_id: String,
         range: Option<VersionRange>,
     },
+    Replace {
+        hash: String,
+        mod_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

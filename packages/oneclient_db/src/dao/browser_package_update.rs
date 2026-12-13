@@ -14,7 +14,7 @@ pub async fn list_for_cluster(
 			cluster_id, hash, provider as "provider!: i64", project_id,
 			installed_version_id, installed_version_name,
 			latest_version_id, latest_version_name,
-			display_name, checked_at, skipped, held_for
+			display_name, checked_at, skipped
 		FROM browser_package_updates
 		WHERE cluster_id = ?
 		"#,
@@ -32,7 +32,7 @@ pub async fn list_all(pool: &SqlitePool) -> Result<Vec<BrowserPackageUpdateRow>,
 			cluster_id, hash, provider as "provider!: i64", project_id,
 			installed_version_id, installed_version_name,
 			latest_version_id, latest_version_name,
-			display_name, checked_at, skipped, held_for
+			display_name, checked_at, skipped
 		FROM browser_package_updates
 		"#,
     )
@@ -80,17 +80,12 @@ pub async fn upsert(
 				THEN browser_package_updates.skipped
 				ELSE 0
 			END,
-			held_for = CASE
-				WHEN browser_package_updates.latest_version_id = excluded.latest_version_id
-				THEN browser_package_updates.held_for
-				ELSE NULL
-			END,
 			latest_version_id = excluded.latest_version_id
 		RETURNING
 			cluster_id, hash, provider as "provider!: i64", project_id,
 			installed_version_id, installed_version_name,
 			latest_version_id, latest_version_name,
-			display_name, checked_at, skipped, held_for
+			display_name, checked_at, skipped
 		"#,
         cluster_id,
         hash,
@@ -121,28 +116,6 @@ pub async fn set_skipped(
 		WHERE cluster_id = ? AND hash = ?
 		"#,
         skipped,
-        cluster_id,
-        hash
-    )
-    .execute(pool)
-    .await?;
-
-    Ok(())
-}
-
-pub async fn set_held_for(
-    pool: &SqlitePool,
-    cluster_id: i64,
-    hash: &str,
-    held_for: Option<&str>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query!(
-        r#"
-		UPDATE browser_package_updates
-		SET held_for = ?
-		WHERE cluster_id = ? AND hash = ?
-		"#,
-        held_for,
         cluster_id,
         hash
     )
@@ -244,21 +217,6 @@ mod tests {
 
         let row = record(&pool, "abc", "v3").await;
         assert_eq!(row.skipped, 0, "a different version is a new question");
-    }
-
-    #[tokio::test]
-    async fn a_hold_lasts_only_for_the_version_it_was_set_on() {
-        let pool = pool().await;
-        record(&pool, "abc", "v2").await;
-        set_held_for(&pool, 1, "abc", Some("bundle"))
-            .await
-            .expect("hold");
-
-        let row = record(&pool, "abc", "v2").await;
-        assert_eq!(row.held_for.as_deref(), Some("bundle"));
-
-        let row = record(&pool, "abc", "v3").await;
-        assert_eq!(row.held_for, None);
     }
 
     #[tokio::test]

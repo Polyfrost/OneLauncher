@@ -26,7 +26,6 @@ use oneclient_db::models::{ArtifactRow, ClusterRow, SeenStatus};
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 // `paths` alone is this module's own cache-path helpers
-use super::bundle_pins::BundlePins;
 use super::error::PackageError;
 use super::file_identity::FileIdentity;
 use super::types::{
@@ -126,24 +125,6 @@ impl PackageStore {
         .map(|(artifact, live, _)| (artifact, live))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(skip(project, version, child, ctx), fields(project_id = %project.id, version_id = %version.version_id))]
-    pub(crate) async fn install_bundle_file(
-        provider_id: ProviderId,
-        project: &ProjectDetail,
-        version: &VersionDetail,
-        cluster_id: i64,
-        skip_compatibility: bool,
-        child: Option<&GroupedProgressChild>,
-        ctx: &ContentCtx,
-    ) -> ContentResult<ArtifactRow> {
-        Self::install(
-            provider_id, project, version, cluster_id, skip_compatibility, false, false, child, ctx,
-        )
-        .await
-        .map(|(artifact, _, _)| artifact)
-    }
-
     /// Returns the new link's timestamp when this install created it. Upserts of
     /// existing links return no timestamp, so an Undo cannot claim them.
     #[allow(clippy::too_many_arguments)]
@@ -158,38 +139,6 @@ impl PackageStore {
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync, Option<String>)> {
-        let check_pins = !skip_compatibility;
-        Self::install(
-            provider_id, project, version, cluster_id, skip_compatibility, force_download, check_pins, child, ctx,
-        )
-        .await
-    }
-
-    pub(crate) async fn install_picked_version(
-        provider_id: ProviderId,
-        project: &ProjectDetail,
-        version: &VersionDetail,
-        cluster_id: i64,
-        child: Option<&GroupedProgressChild>,
-        ctx: &ContentCtx,
-    ) -> ContentResult<ArtifactRow> {
-        Self::install(provider_id, project, version, cluster_id, true, false, true, child, ctx)
-            .await
-            .map(|(artifact, _, _)| artifact)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn install(
-        provider_id: ProviderId,
-        project: &ProjectDetail,
-        version: &VersionDetail,
-        cluster_id: i64,
-        skip_compatibility: bool,
-        force_download: bool,
-        check_pins: bool,
-        child: Option<&GroupedProgressChild>,
-        ctx: &ContentCtx,
-    ) -> ContentResult<(ArtifactRow, LiveSync, Option<String>)> {
         tracing::info!("installing package to cluster");
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
@@ -200,13 +149,6 @@ impl PackageStore {
         let artifact =
             Self::download_and_cache(provider_id, project, version, force_download, child, ctx)
                 .await?;
-
-        if check_pins {
-            BundlePins::load(&cluster, ctx)
-                .await?
-                .check_artifact(&project.name, &artifact)
-                .await?;
-        }
 
         let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
@@ -595,10 +537,7 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
-        let pins = BundlePins::load(&cluster, ctx).await?;
-        let row =
-            store_local_file(path, hash, content_type, &cluster, PinCheck::SwitchOff(&pins), ctx)
-                .await?;
+        let row = store_local_file(path, hash, content_type, &cluster, ctx).await?;
 
         describe_imports(&[(row.clone(), content_type)], ctx).await;
         Ok(row)
@@ -617,30 +556,11 @@ impl PackageStore {
     ) -> ContentResult<LocalImportReport> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
-        let pins = BundlePins::load(&cluster, ctx).await?;
-        Self::import_files(files, &cluster, PinCheck::Refuse(&pins), ctx).await
-    }
-
-    pub(crate) async fn import_pack_files(
-        files: &[(PathBuf, ContentType)],
-        cluster_id: i64,
-        ctx: &ContentCtx,
-    ) -> ContentResult<LocalImportReport> {
-        let cluster = Self::get_cluster(cluster_id, ctx).await?;
-        Self::import_files(files, &cluster, PinCheck::Exempt, ctx).await
-    }
-
-    async fn import_files(
-        files: &[(PathBuf, ContentType)],
-        cluster: &ClusterRow,
-        pins: PinCheck<'_, '_>,
-        ctx: &ContentCtx,
-    ) -> ContentResult<LocalImportReport> {
         let mut report = LocalImportReport::default();
         let mut stored = Vec::with_capacity(files.len());
 
         for (path, content_type) in files {
-            match store_local_file(path, None, *content_type, cluster, pins, ctx).await {
+            match store_local_file(path, None, *content_type, &cluster, ctx).await {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));
                     report.imported.push(row);
@@ -725,7 +645,6 @@ async fn store_local_file(
     hash: Option<&str>,
     content_type: ContentType,
     cluster: &ClusterRow,
-    pins: PinCheck<'_, '_>,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
     ensure_takes_mods(content_type, cluster)?;
@@ -734,32 +653,8 @@ async fn store_local_file(
         Some(hash) => cache_hashed_file(path, hash, content_type, ctx).await?,
         None => cache_local_file(path, content_type, ctx).await?,
     };
-    let broken = match pins {
-        PinCheck::Refuse(pins) => {
-            pins.check_artifact(&row.file_name, &row).await?;
-            None
-        }
-        PinCheck::SwitchOff(pins) => pins.check_artifact(&row.file_name, &row).await.err(),
-        PinCheck::Exempt => None,
-    };
     PackageStore::link_artifact(&row, cluster, None, ctx).await?;
-    if let Some(broken) = broken {
-        PackageStore::set_artifact_enabled_to(cluster.id, &row.hash, false, ctx).await?;
-        tracing::warn!(cluster_id = cluster.id, hash = %row.hash, %broken, "switched off a mod added by hand");
-        ctx.events
-            .notify("Turned off a mod that needs a different build of a bundled mod")
-            .body(broken.to_string())
-            .error()
-            .send();
-    }
     Ok(row)
-}
-
-#[derive(Clone, Copy)]
-enum PinCheck<'p, 'c> {
-    Refuse(&'p BundlePins<'c>),
-    SwitchOff(&'p BundlePins<'c>),
-    Exempt,
 }
 
 pub async fn cache_local_file(

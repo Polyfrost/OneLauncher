@@ -1,7 +1,7 @@
 mod imcs;
 mod meta;
 mod resolve;
-use oneclient_content::packages::mod_meta::version;
+mod version;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};

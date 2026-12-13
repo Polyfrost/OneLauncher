@@ -482,13 +482,9 @@ async fn package_updates(
         }
     };
 
-    let outcome =
+    let (applied, session_id) =
         oneclient_core::install::apply_package_updates(state, &pending, "Updating packages").await;
-    super::end_progress(state, outcome.session_id);
-    for reason in &outcome.held {
-        out.error(format!("Update held back: {reason}"));
-    }
-    let applied = outcome.applied;
+    super::end_progress(state, session_id);
     if applied > 0 {
         out.line(format!(
             "Updated {applied} package{}",

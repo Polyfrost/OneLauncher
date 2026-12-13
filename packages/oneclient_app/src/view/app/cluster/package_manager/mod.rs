@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use freya::prelude::*;
 use oneclient_common::search::{MatchScore, SearchQuery};
+use oneclient_common::strip_formatting;
 use oneclient_content::packages::{CachedPackageMeta, ContentType, ProviderId};
 use oneclient_core::clusters::Cluster;
 use oneclient_core::{
@@ -332,6 +333,7 @@ pub fn folder_pack_rows(
         row.installed = true;
         row.version = Some(t("oneclient.cluster.package_manager.folder_pack").to_string());
         row.description = pack.description.unwrap_or_default();
+        row.icon_url = pack.icon;
         row
     })
 }
@@ -354,9 +356,9 @@ pub(crate) fn make_row(
     opted_in: bool,
 ) -> PackageEntry {
     let name = m
-        .map(|p| p.name.clone())
+        .map(|p| p.name.as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback_name.clone());
+        .map_or_else(|| strip_formatting(&fallback_name), strip_formatting);
     let cluster_file_name = installed_info
         .map(|i| i.cluster_file_name.clone())
         .unwrap_or_else(|| fallback_name.clone());

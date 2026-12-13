@@ -12,6 +12,18 @@ pub struct BundleArchive {
     pub manifest: BundleManifest,
 }
 
+impl BundleArchive {
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        let category = self.manifest.category.trim();
+        if category.is_empty() {
+            self.manifest.name.clone()
+        } else {
+            category.to_string()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleManifest {
     pub name: String,

@@ -22,6 +22,7 @@ use oneclient_events::GroupedProgressSession;
 use super::modpack::{
     ModpackCluster, ModpackSource, PreparedModpack, fetch_project, prepare_modpack,
 };
+use super::{can_migrate_manually, loader_version_offered};
 use crate::LauncherResult;
 use crate::state::LauncherState;
 
@@ -139,7 +140,9 @@ pub async fn prepare_modpack_import(
         }
     };
 
-    if manifest.mc_version != cluster.mc_version || manifest.loader != cluster.mc_loader {
+    if manifest.mc_version != cluster.mc_version
+        || !can_migrate_manually(manifest.loader, cluster.mc_loader)
+    {
         return Err(invalid(format!(
             "{} needs Minecraft {} with {}, but {} uses Minecraft {} with {}.",
             pack_name(&prepared, release.as_ref()),
@@ -188,7 +191,16 @@ pub async fn prepare_modpack_import(
     };
     let taken: HashSet<&str> = packs.iter().map(|pack| pack.bundle_name.as_str()).collect();
     let separate_bundle_name = modpacks::separate_bundle_name(&bundle_name, &taken);
-    let loader = loader_plan(&cluster, manifest.loader_version.as_deref());
+    let needed = match manifest.loader_version.as_deref() {
+        Some(version)
+            if loader_version_offered(state, &cluster.mc_version, cluster.mc_loader, version)
+                .await =>
+        {
+            Some(version)
+        }
+        _ => None,
+    };
+    let loader = loader_plan(&cluster, needed);
     let shared_game_dir = !cluster.uses_dedicated_dir();
     let flagged = screen(&prepared, cluster_id, &content).await;
 

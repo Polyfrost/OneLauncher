@@ -246,6 +246,15 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_k_focuses_the_search_too() {
+        let (mut test, _scene) = launch();
+        test.run_in(|| OTHER.request_focus());
+        settle(&mut test);
+        chord(&mut test, "k", Code::KeyK);
+        assert_eq!(focused(&test), PAGE);
+    }
+
+    #[test]
     fn a_popup_search_wins_then_hands_back_when_it_closes() {
         let (mut test, scene) = launch();
         set(&mut test, scene.popup, Popup::WithSearch);

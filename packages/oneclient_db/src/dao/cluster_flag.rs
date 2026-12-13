@@ -8,6 +8,7 @@ pub enum ClusterFlag {
     BundleJavaOverride,
     LoaderUpdate,
     LastAccount,
+    SkipAccountPrompt,
 }
 
 impl ClusterFlag {
@@ -18,6 +19,7 @@ impl ClusterFlag {
             Self::BundleJavaOverride => "bundle-java-override",
             Self::LoaderUpdate => "loader-update",
             Self::LastAccount => "last-account",
+            Self::SkipAccountPrompt => "skip-account-prompt",
         }
     }
 }

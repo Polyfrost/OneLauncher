@@ -21,7 +21,7 @@ use crate::hooks::{
     use_dispatch,
 };
 use crate::i18n::{t, tf};
-use crate::launcher::off_ui;
+use crate::launcher::{off_ui, off_ui_blocking};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::view::app::ClusterPickerButton;
@@ -273,7 +273,11 @@ impl Component for DropPrompt {
         let mut pending = self.pending;
 
         let target = route_target(&route);
-        let initial_cluster = target.map(|(id, _)| id).or(*active_cluster.peek());
+        let route_cluster = match &route {
+            Route::ClusterLitematica { cluster_id } => Some(*cluster_id),
+            _ => target.map(|(id, _)| id),
+        };
+        let initial_cluster = route_cluster.or(*active_cluster.peek());
         let selected_cluster = use_state(move || initial_cluster);
         let remembered_world = use_datapack_world();
         // Absent entries fall back to the inferred type covering drops landing mid-prompt
@@ -418,8 +422,13 @@ fn prompt_body(
     let destination = clusters.get(cluster_idx);
     let mod_loader = destination.is_none_or(|c| !c.lacks_mod_loader());
 
+    let (schematics, packages): (Vec<PathBuf>, Vec<PathBuf>) = files
+        .iter()
+        .cloned()
+        .partition(|path| oneclient_core::is_schematic(path));
+
     let mut rejected: Vec<PathBuf> = Vec::new();
-    let resolved: Vec<(PathBuf, ContentType)> = files
+    let resolved: Vec<(PathBuf, ContentType)> = packages
         .iter()
         .filter_map(|path| {
             let content_type = overrides
@@ -445,12 +454,15 @@ fn prompt_body(
         .filter(|name| worlds.contains(name))
         .cloned()
         .or_else(|| worlds.first().cloned());
-    let can_import = !resolved.is_empty() && (!has_datapacks || world.is_some());
+    let can_import =
+        (!resolved.is_empty() || !schematics.is_empty()) && (!has_datapacks || world.is_some());
     let skipped = rejected.len();
     let destination_name = destination.map(|c| c.name.clone()).unwrap_or_default();
 
     let import_list = resolved.clone();
     let import_world = world.clone();
+    let import_schematics = schematics.clone();
+    let schematic_cluster = destination.cloned();
     let import = move |_| {
         if !can_import {
             return;
@@ -460,6 +472,20 @@ fn prompt_body(
             .cloned()
             .partition(|(_, ct)| *ct == ContentType::DataPack);
         dispatch.import_local_files(cluster_id, packages);
+        if let Some(cluster) = schematic_cluster.clone()
+            && !import_schematics.is_empty()
+        {
+            let files = import_schematics.clone();
+            spawn_world_task(
+                dispatch.clone(),
+                t("oneclient.components.file_drop.schematics_failed"),
+                async move {
+                    off_ui_blocking(move || oneclient_core::add_schematics(&cluster, &files))
+                        .await?;
+                    Ok(())
+                },
+            );
+        }
         if let Some(world) = import_world.clone()
             && !datapacks.is_empty()
         {
@@ -512,7 +538,13 @@ fn prompt_body(
             has_datapacks
                 .then(|| world_field(worlds, world.as_deref(), cluster_id, remembered_world)),
         )
-        .child(file_field(&resolved, &rejected, mod_loader, overrides))
+        .child(file_field(
+            &resolved,
+            &schematics,
+            &rejected,
+            mod_loader,
+            overrides,
+        ))
         .child(
             rect()
                 .horizontal()
@@ -611,21 +643,31 @@ fn world_field(
 
 fn file_field(
     resolved: &[(PathBuf, ContentType)],
+    schematics: &[PathBuf],
     rejected: &[PathBuf],
     mod_loader: bool,
     overrides: State<HashMap<PathBuf, ContentType>>,
 ) -> impl IntoElement {
-    let visible = (resolved.len() + rejected.len()).clamp(1, FILE_LIST_MAX_ROWS);
+    let visible = (resolved.len() + schematics.len() + rejected.len()).clamp(1, FILE_LIST_MAX_ROWS);
     let rows = resolved
         .iter()
         .map(|(path, content_type)| {
-            file_row(path, Some(*content_type), mod_loader, overrides).into_element()
+            file_row(
+                path,
+                type_control(path, Some(*content_type), mod_loader, overrides),
+            )
+            .into_element()
         })
-        .chain(
-            rejected
-                .iter()
-                .map(|path| file_row(path, None, mod_loader, overrides).into_element()),
-        )
+        .chain(schematics.iter().map(|path| {
+            file_row(
+                path,
+                row_note(t("oneclient.components.file_drop.content.schematics")),
+            )
+            .into_element()
+        }))
+        .chain(rejected.iter().map(|path| {
+            file_row(path, type_control(path, None, mod_loader, overrides)).into_element()
+        }))
         .collect::<Vec<_>>();
 
     field(
@@ -645,19 +687,28 @@ fn file_field(
     )
 }
 
-fn file_row(
+fn row_note(text: &'static str) -> Element {
+    label()
+        .text(text)
+        .font_size(text_size(12.))
+        .max_lines(1)
+        .color(colors::fg_secondary())
+        .into_element()
+}
+
+fn type_control(
     path: &Path,
     content_type: Option<ContentType>,
     mod_loader: bool,
     mut overrides: State<HashMap<PathBuf, ContentType>>,
-) -> impl IntoElement {
+) -> Element {
     let key = path.to_path_buf();
     let types = importable(mod_loader);
     let options: Vec<String> = types
         .iter()
         .map(|ct| content_label(*ct).to_string())
         .collect();
-    let control = match content_type {
+    match content_type {
         Some(content_type) => Dropdown::new(content_label(content_type), options)
             .width(Size::px(TYPE_DROPDOWN_W))
             .height(Size::px(24.))
@@ -667,14 +718,11 @@ fn file_row(
                 }
             })
             .into_element(),
-        None => label()
-            .text(t("oneclient.components.file_drop.needs_loader"))
-            .font_size(text_size(12.))
-            .max_lines(1)
-            .color(colors::fg_secondary())
-            .into_element(),
-    };
+        None => row_note(t("oneclient.components.file_drop.needs_loader")),
+    }
+}
 
+fn file_row(path: &Path, control: Element) -> impl IntoElement {
     rect()
         .horizontal()
         .width(Size::fill())

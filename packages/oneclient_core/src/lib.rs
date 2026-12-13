@@ -70,7 +70,8 @@ pub use oneclient_cluster::logs::{
     delete_log_at, list_cluster_logs, log_exceeds_upload_limit, read_log_at, upload_log_at,
 };
 pub use oneclient_cluster::schematics::{
-    SchematicInfo, add_schematics, delete_schematic, list_cluster_schematics, schematics_dir,
+    SCHEMATIC_EXTENSIONS, SchematicInfo, add_schematics, delete_schematic, is_schematic,
+    list_cluster_schematics, schematics_dir,
 };
 pub use oneclient_cluster::screenshots::{
     ScreenshotInfo, ScreenshotsError, delete_screenshot, list_cluster_screenshots,

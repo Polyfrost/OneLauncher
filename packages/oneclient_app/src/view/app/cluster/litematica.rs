@@ -37,7 +37,7 @@ fn pick_and_add(
             .set_title(t("oneclient.cluster.litematica.picker.title"))
             .add_filter(
                 t("oneclient.cluster.litematica.picker.filter"),
-                &["litematic", "schematic", "nbt"],
+                &oneclient_core::SCHEMATIC_EXTENSIONS,
             )
             .pick_files()
             .await

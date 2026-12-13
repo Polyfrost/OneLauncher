@@ -8,6 +8,7 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths::cluster_dir;
 use oneclient_content::bundles::{
     BundleFile, BundleFileKind, BundleFileType, BundleManifest, apply_bundle_updates,
+    set_artifact_enabled_to,
 };
 use oneclient_content::packages::provider::PackageProvider;
 use oneclient_content::packages::release_migration::{
@@ -591,7 +592,7 @@ fn bundle_sodium(url: String, body: &[u8]) -> BundleFile {
 }
 
 #[tokio::test]
-async fn a_bundle_update_that_breaks_an_installed_pin_is_reported() {
+async fn a_bundle_update_that_breaks_an_installed_pin_turns_the_mod_off() {
     let state = ephemeral_state().await.unwrap();
     let cluster_id =
         cluster_of_kind_with_bundle_sodium(&state, Some("AANobbMI"), ClusterKind::OneClient).await;
@@ -628,7 +629,78 @@ async fn a_bundle_update_that_breaks_an_installed_pin_is_reported() {
         panic!("one broken pin expected: {:?}", result.pins_broken);
     };
     assert!(broken.contains("sodium"), "{broken}");
-    assert!(linked(&state, cluster_id).await.contains(&reeses.hash));
+    assert_eq!(enabled(&state, cluster_id, &reeses.hash).await, Some(false));
+}
+
+async fn enabled(state: &Arc<LauncherState>, cluster_id: i64, hash: &str) -> Option<bool> {
+    artifact_dao::get_cluster_artifact(&state.services.db, cluster_id, hash)
+        .await
+        .unwrap()
+        .map(|link| link.enabled != 0)
+}
+
+#[tokio::test]
+async fn an_added_jar_pinned_to_another_bundle_sodium_is_refused() {
+    let state = ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+    let before = linked(&state, cluster_id).await;
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let pinned_new = scratch.dir_path().join("reeses-2.2.7.jar");
+    std::fs::write(&pinned_new, jar_bytes(PINS_NEW).await).unwrap();
+    let pinned_old = scratch.dir_path().join("reeses-2.2.4.jar");
+    std::fs::write(&pinned_old, jar_bytes(PINS_OLD).await).unwrap();
+
+    let report = PackageStore::import_local_files(
+        &[(pinned_new.clone(), ContentType::Mod)],
+        cluster_id,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let [(path, err)] = report.failed.as_slice() else {
+        panic!("one refused file expected: {:?}", report.failed);
+    };
+    assert_eq!(path, &pinned_new);
+    assert!(is_sodium_mismatch(err), "{err:?}");
+    assert_eq!(linked(&state, cluster_id).await, before);
+
+    let report =
+        PackageStore::import_local_files(&[(pinned_old, ContentType::Mod)], cluster_id, &ctx)
+            .await
+            .unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.imported.len(), 1);
+}
+
+#[tokio::test]
+async fn a_mod_pinned_to_another_bundle_sodium_stays_off() {
+    let state = ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+    let pinned_new = cache_jar(&state, ProviderId::Modrinth, REESES, "2.2.7", PINS_NEW).await;
+    artifact_dao::link_cluster_artifact(
+        &state.services.db,
+        cluster_id,
+        &pinned_new.hash,
+        &pinned_new.file_name,
+    )
+    .await
+    .unwrap();
+    PackageStore::set_artifact_enabled_to(cluster_id, &pinned_new.hash, false, &ctx)
+        .await
+        .unwrap();
+
+    let refused = set_artifact_enabled_to(cluster_id, &pinned_new.hash, true, &ctx).await;
+    assert!(
+        refused.as_ref().is_err_and(is_sodium_mismatch),
+        "{refused:?}"
+    );
+    assert_eq!(
+        enabled(&state, cluster_id, &pinned_new.hash).await,
+        Some(false)
+    );
 }
 
 #[tokio::test]

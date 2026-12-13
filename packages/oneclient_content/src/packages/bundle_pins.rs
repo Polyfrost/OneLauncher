@@ -1,12 +1,13 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
+use std::time::Instant;
 
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use oneclient_common::domain::ContentType;
 use oneclient_common::paths;
-use oneclient_db::dao::cluster_bundle as bundle_dao;
+use oneclient_db::dao::{artifact as artifact_dao, cluster_bundle as bundle_dao};
 use oneclient_db::models::{ArtifactRow, BundleTrackedArtifactRow, ClusterRow};
 
 use crate::ctx::ContentCtx;
@@ -15,8 +16,8 @@ use crate::packages::PackageError;
 use crate::packages::dependencies::artifact_path;
 use crate::packages::fabric_version;
 use crate::packages::local_manifest::{
-    FabricDepends, JarModId, cached_jar_mod_id, dependency_map, known_jar_mod_id,
-    read_fabric_depends,
+    FabricDepends, JarModId, cached_fabric_depends, cached_jar_mod_id, dependency_map,
+    known_fabric_depends, known_jar_mod_id,
 };
 use crate::packages::store::{PackageStore, artifact_absolute_path};
 
@@ -27,6 +28,7 @@ const PLATFORM_IDS: [&str; 3] = ["minecraft", "fabricloader", "java"];
 pub(crate) struct BundlePins<'a> {
     folder_name: String,
     hashes: Vec<String>,
+    owned: HashSet<String>,
     mods: OnceCell<Vec<JarModId>>,
     overrides: OnceCell<Option<Value>>,
     ctx: &'a ContentCtx,
@@ -42,6 +44,7 @@ impl<'a> BundlePins<'a> {
         Self {
             folder_name: cluster.folder_name.clone(),
             hashes: enabled_hashes(tracked).into_iter().collect(),
+            owned: tracked.iter().map(|row| row.hash.clone()).collect(),
             mods: OnceCell::new(),
             overrides: OnceCell::new(),
             ctx,
@@ -53,32 +56,27 @@ impl<'a> BundlePins<'a> {
         Ok(Self::new(cluster, &tracked, ctx))
     }
 
+    #[tracing::instrument(level = "debug", skip(self, artifact), fields(hash = %artifact.hash))]
     pub(crate) async fn check_artifact(
         &self,
         name: &str,
         artifact: &ArtifactRow,
     ) -> ContentResult<()> {
-        if artifact.content_type != ContentType::Mod as i64 || self.hashes.contains(&artifact.hash)
+        if self.hashes.is_empty()
+            || artifact.content_type != ContentType::Mod as i64
+            || self.owned.contains(&artifact.hash)
         {
             return Ok(());
         }
-        self.check(name, &artifact_absolute_path(&artifact.path)?)
-            .await
-    }
-
-    #[tracing::instrument(level = "debug", skip(self), fields(jar = %jar.display()))]
-    pub(crate) async fn check(&self, name: &str, jar: &Path) -> ContentResult<()> {
-        if self.hashes.is_empty() {
-            return Ok(());
-        }
-        let Some(depends) = self.pinned_depends(jar).await else {
+        let jar = artifact_absolute_path(&artifact.path)?;
+        let Some(depends) = self.pinned_depends(&artifact.hash, &jar).await else {
             return Ok(());
         };
         mismatch(name, &depends, self.bundled_mods().await)
     }
 
-    async fn pinned_depends(&self, jar: &Path) -> Option<FabricDepends> {
-        let (mod_id, mut depends) = read_fabric_depends(jar).await?;
+    async fn pinned_depends(&self, hash: &str, jar: &Path) -> Option<FabricDepends> {
+        let (mod_id, mut depends) = cached_fabric_depends(hash, jar).await?;
         if let Some(overrides) = self.overrides().await {
             apply_overrides(overrides, &mod_id, &mut depends);
         }
@@ -160,10 +158,32 @@ fn mismatch(name: &str, depends: &FabricDepends, bundled: &[JarModId]) -> Conten
     Ok(())
 }
 
+pub(crate) async fn check_enabling(
+    cluster_id: i64,
+    hash: &str,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    let Some(artifact) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await? else {
+        return Ok(());
+    };
+    if artifact.content_type != ContentType::Mod as i64 {
+        return Ok(());
+    }
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let name = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, hash)
+        .await?
+        .map_or_else(|| artifact.file_name.clone(), |link| link.cluster_file_name);
+    BundlePins::load(&cluster, ctx)
+        .await?
+        .check_artifact(&name, &artifact)
+        .await
+}
+
 #[tracing::instrument(level = "debug", skip(added, ctx), fields(added = added.len()))]
-pub(crate) async fn pins_broken_by_bundle_files(
+pub(crate) async fn disable_mods_broken_by_bundle_files(
     cluster_id: i64,
     added: &[String],
+    deadline: Option<Instant>,
     ctx: &ContentCtx,
 ) -> ContentResult<Vec<String>> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
@@ -180,28 +200,50 @@ pub(crate) async fn pins_broken_by_bundle_files(
         return Ok(Vec::new());
     }
 
-    let bundle_hashes: HashSet<&str> = tracked.iter().map(|row| row.hash.as_str()).collect();
     let mut broken = Vec::new();
+    let mut unchecked = 0usize;
     for artifact in PackageStore::list_linked_artifacts(cluster_id, ctx).await? {
         if !artifact.enabled
             || artifact.content_type != ContentType::Mod
-            || bundle_hashes.contains(artifact.hash.as_str())
+            || pins.owned.contains(&artifact.hash)
         {
+            continue;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            && known_fabric_depends(&artifact.hash).is_none()
+        {
+            unchecked += 1;
             continue;
         }
         let Some(jar) = artifact_path(&artifact.hash, ctx).await else {
             continue;
         };
-        let Some(depends) = pins.pinned_depends(&jar).await else {
+        let Some(depends) = pins.pinned_depends(&artifact.hash, &jar).await else {
             continue;
         };
         let name = artifact
             .display_name
             .as_deref()
             .unwrap_or(&artifact.file_name);
-        if let Err(err) = mismatch(name, &depends, &changed) {
-            broken.push(err.to_string());
+        let Err(err) = mismatch(name, &depends, &changed) else {
+            continue;
+        };
+        match PackageStore::set_artifact_enabled_to(cluster_id, &artifact.hash, false, ctx).await {
+            Ok(_) => broken.push(err.to_string()),
+            Err(disable_err) => tracing::warn!(
+                cluster_id,
+                hash = %artifact.hash,
+                error = %disable_err,
+                "could not switch off a mod the bundle update broke"
+            ),
         }
+    }
+    if unchecked > 0 {
+        tracing::warn!(
+            cluster_id,
+            unchecked,
+            "ran out of time checking mods against the updated bundle"
+        );
     }
     Ok(broken)
 }

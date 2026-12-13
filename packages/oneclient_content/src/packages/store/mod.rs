@@ -581,7 +581,7 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
-        let row = store_local_file(path, hash, content_type, &cluster, ctx).await?;
+        let row = store_local_file(path, hash, content_type, &cluster, None, ctx).await?;
 
         describe_imports(&[(row.clone(), content_type)], ctx).await;
         Ok(row)
@@ -600,11 +600,30 @@ impl PackageStore {
     ) -> ContentResult<LocalImportReport> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
+        let pins = BundlePins::load(&cluster, ctx).await?;
+        Self::import_files(files, &cluster, Some(&pins), ctx).await
+    }
+
+    pub(crate) async fn import_pack_files(
+        files: &[(PathBuf, ContentType)],
+        cluster_id: i64,
+        ctx: &ContentCtx,
+    ) -> ContentResult<LocalImportReport> {
+        let cluster = Self::get_cluster(cluster_id, ctx).await?;
+        Self::import_files(files, &cluster, None, ctx).await
+    }
+
+    async fn import_files(
+        files: &[(PathBuf, ContentType)],
+        cluster: &ClusterRow,
+        pins: Option<&BundlePins<'_>>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<LocalImportReport> {
         let mut report = LocalImportReport::default();
         let mut stored = Vec::with_capacity(files.len());
 
         for (path, content_type) in files {
-            match store_local_file(path, None, *content_type, &cluster, ctx).await {
+            match store_local_file(path, None, *content_type, cluster, pins, ctx).await {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));
                     report.imported.push(row);
@@ -689,6 +708,7 @@ async fn store_local_file(
     hash: Option<&str>,
     content_type: ContentType,
     cluster: &ClusterRow,
+    pins: Option<&BundlePins<'_>>,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
     ensure_takes_mods(content_type, cluster)?;
@@ -697,6 +717,9 @@ async fn store_local_file(
         Some(hash) => cache_hashed_file(path, hash, content_type, ctx).await?,
         None => cache_local_file(path, content_type, ctx).await?,
     };
+    if let Some(pins) = pins {
+        pins.check_artifact(&row.file_name, &row).await?;
+    }
     PackageStore::link_artifact(&row, cluster, None, ctx).await?;
     Ok(row)
 }

@@ -35,7 +35,7 @@ use crate::bundles::types::{
 };
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::bundle_pins::pins_broken_by_bundle_files;
+use crate::packages::bundle_pins::disable_mods_broken_by_bundle_files;
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -838,15 +838,15 @@ pub async fn apply_bundle_updates_with(
     }
 
     if !linked_new.is_empty() {
-        match pins_broken_by_bundle_files(cluster_id, &linked_new, ctx).await {
+        match disable_mods_broken_by_bundle_files(cluster_id, &linked_new, deadline, ctx).await {
             Ok(broken) if !broken.is_empty() => {
                 tracing::warn!(
                     cluster_id,
                     ?broken,
-                    "bundle update breaks a mod's pinned dependency"
+                    "switched off mods whose pinned dependency the bundle update broke"
                 );
                 ctx.events
-                    .notify("A mod needs a different build of a bundled mod")
+                    .notify("Turned off mods that need a different build of a bundled mod")
                     .body(broken.join("\n"))
                     .error()
                     .send();

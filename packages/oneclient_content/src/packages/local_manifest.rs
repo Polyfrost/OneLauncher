@@ -147,6 +147,32 @@ pub async fn cached_jar_mod_id(hash: &str, jar: &Path) -> Option<JarModId> {
 
 pub type FabricDepends = BTreeMap<String, Vec<String>>;
 
+type FabricManifest = Option<(String, FabricDepends)>;
+
+static FABRIC_DEPENDS: Mutex<BTreeMap<String, FabricManifest>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn known_fabric_depends(hash: &str) -> Option<FabricManifest> {
+    FABRIC_DEPENDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(hash)
+        .cloned()
+}
+
+pub(crate) async fn cached_fabric_depends(hash: &str, jar: &Path) -> FabricManifest {
+    if let Some(known) = known_fabric_depends(hash) {
+        return known;
+    }
+    let read = read_fabric_depends(jar).await;
+    if read.is_some() || polyio::try_exists(jar).await.unwrap_or(false) {
+        FABRIC_DEPENDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(hash.to_owned(), read.clone());
+    }
+    read
+}
+
 #[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
 pub async fn read_fabric_depends(jar: &Path) -> Option<(String, FabricDepends)> {
     let entries = polyio::read_zip_file_entries(jar, |name| name == FABRIC)

@@ -1161,7 +1161,7 @@ async fn import_embedded(
         files.push((path, content_type));
     }
 
-    let imported = PackageStore::import_local_files(&files, cluster_id, ctx).await?;
+    let imported = PackageStore::import_pack_files(&files, cluster_id, ctx).await?;
     report.installed += imported.imported.len();
     for (path, err) in imported.failed {
         let name = path

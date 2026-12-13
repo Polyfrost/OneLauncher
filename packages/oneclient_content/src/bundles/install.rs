@@ -17,6 +17,7 @@ use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
+use crate::packages::bundle_pins::check_enabling;
 use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
@@ -1648,6 +1649,9 @@ pub async fn set_artifact_enabled_to(
     enabled: bool,
     ctx: &ContentCtx,
 ) -> ContentResult<LiveSync> {
+    if enabled {
+        check_enabling(cluster_id, hash, ctx).await?;
+    }
     let (_, live) = PackageStore::set_artifact_enabled_to(cluster_id, hash, enabled, ctx).await?;
 
     if enabled {

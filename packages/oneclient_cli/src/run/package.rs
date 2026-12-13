@@ -872,10 +872,14 @@ pub(super) async fn run(
                 out.line("Nothing to update");
                 return Ok(());
             }
-            let (applied, session_id) =
+            let outcome =
                 oneclient_core::install::apply_package_updates(state, &chosen, "Updating packages")
                     .await;
-            super::end_progress(state, session_id);
+            super::end_progress(state, outcome.session_id);
+            for reason in &outcome.held {
+                out.error(format!("Update held back: {reason}"));
+            }
+            let applied = outcome.applied;
             clusters_changed(state);
             if applied < chosen.len() {
                 bail!(

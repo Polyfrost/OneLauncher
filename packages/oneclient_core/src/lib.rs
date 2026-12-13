@@ -99,7 +99,8 @@ pub use oneclient_content::packages::dependents::{
     ensure_cluster_dependencies, plan_disable,
 };
 pub use oneclient_content::packages::updates::{
-    BrowserPackageUpdate, BrowserUpdateCheck, apply_browser_package_update,
+    BrowserPackageUpdate, BrowserUpdateCheck, apply_automatic_package_update,
+    apply_browser_package_update,
     cached_browser_package_updates, check_browser_package_updates, refresh_browser_package_updates,
     refresh_browser_package_updates_for, skip_browser_package_update,
 };

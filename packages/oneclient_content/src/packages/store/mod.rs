@@ -26,6 +26,7 @@ use oneclient_db::models::{ArtifactRow, ClusterRow, SeenStatus};
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 // `paths` alone is this module's own cache-path helpers
+use super::bundle_pins::BundlePins;
 use super::error::PackageError;
 use super::file_identity::FileIdentity;
 use super::types::{
@@ -125,6 +126,24 @@ impl PackageStore {
         .map(|(artifact, live, _)| (artifact, live))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip(project, version, child, ctx), fields(project_id = %project.id, version_id = %version.version_id))]
+    pub(crate) async fn install_bundle_file(
+        provider_id: ProviderId,
+        project: &ProjectDetail,
+        version: &VersionDetail,
+        cluster_id: i64,
+        skip_compatibility: bool,
+        child: Option<&GroupedProgressChild>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<ArtifactRow> {
+        Self::install(
+            provider_id, project, version, cluster_id, skip_compatibility, false, false, child, ctx,
+        )
+        .await
+        .map(|(artifact, _, _)| artifact)
+    }
+
     /// Returns the new link's timestamp when this install created it. Upserts of
     /// existing links return no timestamp, so an Undo cannot claim them.
     #[allow(clippy::too_many_arguments)]
@@ -139,6 +158,24 @@ impl PackageStore {
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync, Option<String>)> {
+        Self::install(
+            provider_id, project, version, cluster_id, skip_compatibility, force_download, true, child, ctx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn install(
+        provider_id: ProviderId,
+        project: &ProjectDetail,
+        version: &VersionDetail,
+        cluster_id: i64,
+        skip_compatibility: bool,
+        force_download: bool,
+        check_pins: bool,
+        child: Option<&GroupedProgressChild>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<(ArtifactRow, LiveSync, Option<String>)> {
         tracing::info!("installing package to cluster");
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
@@ -150,33 +187,25 @@ impl PackageStore {
             Self::download_and_cache(provider_id, project, version, force_download, child, ctx)
                 .await?;
 
-        let (live, added_at) =
-            Self::link_downloaded(provider_id, &project.id, &artifact, &cluster, ctx).await?;
+        if check_pins {
+            BundlePins::load(&cluster, ctx)
+                .await?
+                .check_artifact(&project.name, &artifact)
+                .await?;
+        }
 
-        Ok((artifact, live, added_at))
-    }
+        let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
-    #[tracing::instrument(level = "debug", skip(artifact, cluster, ctx), fields(hash = %artifact.hash))]
-    pub async fn link_downloaded(
-        provider_id: ProviderId,
-        project_id: &str,
-        artifact: &ArtifactRow,
-        cluster: &ClusterRow,
-        ctx: &ContentCtx,
-    ) -> ContentResult<(LiveSync, Option<String>)> {
-        let (enabled, added_at) =
-            Self::link_artifact_recording_addition(artifact, cluster, None, ctx).await?;
-
-        Self::replace_other_versions(cluster.id, provider_id, project_id, &artifact.hash, ctx)
+        Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
             .await?;
 
         let live = if enabled {
-            link::try_link_materialized(cluster, artifact, &artifact.file_name).await
+            link::try_link_materialized(&cluster, &artifact, &artifact.file_name).await
         } else {
             LiveSync::Skipped
         };
 
-        Ok((live, added_at))
+        Ok((artifact, live, added_at))
     }
 
     /// Bundle-owned copies are stepped over

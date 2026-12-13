@@ -364,13 +364,12 @@ pub async fn install_package_from_bundle(
             let version =
                 resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
 
-            let (artifact, _) = PackageStore::install_to_cluster(
+            let artifact = PackageStore::install_bundle_file(
                 *provider,
                 &project,
                 &version,
                 cluster_id,
                 skip_compatibility,
-                false,
                 child,
                 ctx,
             )

@@ -9,13 +9,12 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
 use oneclient_db::dao::release_migration_waitlist as waitlist_dao;
-use oneclient_db::models::{ArtifactRow, ClusterRow, ReleaseMigrationWaitlistRow, SeenStatus};
+use oneclient_db::models::{ClusterRow, ReleaseMigrationWaitlistRow, SeenStatus};
 use oneclient_events::GroupedProgressChild;
 
 use crate::bundles::{BundlesManager, enabled_bundle_projects};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::bundle_pins::BundlePins;
 use crate::packages::dependencies::{
     ResolvedDependency, resolve_one, resolves_dependencies, supports_game_version,
 };
@@ -333,7 +332,7 @@ impl DependencyCache {
 				Ok(provider) => provider,
 				Err(_) => return Ok(None),
 			};
-			match resolve_one(provider, dep, target, None, ctx).await {
+			match resolve_one(provider, dep, target, ctx).await {
 				Ok(resolved) => Ok(resolved),
 				Err(err) if err.is_transient() => Err(Unreachable),
 				Err(err) => {
@@ -845,16 +844,13 @@ pub async fn process_waitlist(
             target.mc_version
         );
 
-        let pins = BundlePins::load(cluster_id, ctx).await?;
         let mut names = Vec::new();
         let mut blocked: HashSet<String> = HashSet::new();
 
         for dependency in &evaluation.dependencies {
             let enabled = dependency.enabled_for(&evaluation.packages);
-            match apply_release_migration_dependency(
-                cluster_id, dependency, enabled, &pins, None, ctx,
-            )
-            .await
+            match apply_release_migration_dependency(cluster_id, dependency, enabled, None, ctx)
+                .await
             {
                 Ok(_) => {
                     if waitlisted.contains(&(dependency.provider, dependency.project.id.clone())) {
@@ -879,7 +875,7 @@ pub async fn process_waitlist(
             if blocked.contains(&package.source_hash) {
                 continue;
             }
-            match apply_release_migration_package(cluster_id, package, &pins, None, ctx).await {
+            match apply_release_migration_package(cluster_id, package, None, ctx).await {
                 Ok(_) => {
                     waitlist_dao::delete(
                         &ctx.db,
@@ -916,21 +912,21 @@ pub async fn process_waitlist(
     Ok(installs)
 }
 
-#[tracing::instrument(level = "debug", skip(dependency, pins, child, ctx), fields(project_id = %dependency.project.id))]
+#[tracing::instrument(level = "debug", skip(dependency, child, ctx), fields(project_id = %dependency.project.id))]
 pub async fn apply_release_migration_dependency(
     target_cluster_id: i64,
     dependency: &ReleaseMigrationDependency,
     enabled: bool,
-    pins: &BundlePins<'_>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
-    let installed = install_checked(
+    let (installed, _) = PackageStore::install_to_cluster(
         dependency.provider,
         &dependency.project,
         &dependency.version,
         target_cluster_id,
-        pins,
+        true,
+        false,
         child,
         ctx,
     )
@@ -947,11 +943,10 @@ pub async fn apply_release_migration_dependency(
     Ok(installed.hash)
 }
 
-#[tracing::instrument(level = "debug", skip(package, pins, child, ctx), fields(project_id = %package.project_id))]
+#[tracing::instrument(level = "debug", skip(package, child, ctx), fields(project_id = %package.project_id))]
 pub async fn apply_release_migration_package(
     target_cluster_id: i64,
     package: &ReleaseMigrationPackage,
-    pins: &BundlePins<'_>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
@@ -961,12 +956,13 @@ pub async fn apply_release_migration_package(
         .get_project(&package.project_id, ctx)
         .await?;
 
-    let installed = install_checked(
+    let (installed, _) = PackageStore::install_to_cluster(
         package.provider,
         &project,
         &package.version,
         target_cluster_id,
-        pins,
+        true,
+        false,
         child,
         ctx,
     )
@@ -981,27 +977,6 @@ pub async fn apply_release_migration_package(
     }
 
     Ok(installed.hash)
-}
-
-async fn install_checked(
-    provider: ProviderId,
-    project: &ProjectDetail,
-    version: &VersionDetail,
-    target_cluster_id: i64,
-    pins: &BundlePins<'_>,
-    child: Option<&GroupedProgressChild>,
-    ctx: &ContentCtx,
-) -> ContentResult<ArtifactRow> {
-    let artifact =
-        PackageStore::download_and_cache(provider, project, version, false, child, ctx).await?;
-    pins.check_artifact(
-        &format!("{} {}", project.name, version.version_number),
-        &artifact,
-    )
-    .await?;
-    let cluster = PackageStore::get_cluster(target_cluster_id, ctx).await?;
-    PackageStore::link_downloaded(provider, &project.id, &artifact, &cluster, ctx).await?;
-    Ok(artifact)
 }
 
 #[cfg(test)]

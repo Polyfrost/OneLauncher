@@ -26,7 +26,6 @@ pub use bad_mods::{
     BadMod, BadModAlternative, BadModList, ProjectIds, ResolvedAlternative, fetch_bad_mods,
     fetch_explanation, fetch_improvements, load_bad_mods, refresh_bad_mods, resolve_alternatives,
 };
-pub use bundle_pins::BundlePins;
 pub use dependencies::{
     DependencyResolution, ModInstallTarget, ResolvedDependency, artifact_mod_id,
     find_mod_for_cluster, pick_version, resolve_required, resolves_dependencies,
@@ -50,7 +49,8 @@ pub use provider::{PackageProvider, PackageProviderRegistry};
 pub use store::{LiveSync, LocalImportReport, PackageStore};
 pub use types::*;
 pub use updates::{
-    BrowserPackageUpdate, BrowserUpdateCheck, apply_browser_package_update,
+    BrowserPackageUpdate, BrowserUpdateCheck, apply_automatic_package_update,
+    apply_browser_package_update,
     cached_browser_package_updates, check_browser_package_updates, refresh_browser_package_updates,
     refresh_browser_package_updates_for, skip_browser_package_update,
 };

@@ -186,6 +186,7 @@
   "oneclient.actions.package_update.updated.body": "%s is now on %s",
   "oneclient.actions.package_update.updated.title": "Updated",
   "oneclient.actions.package_update.updating": "Updating %s",
+  "oneclient.actions.package_updates.held.title": "Update held back until the bundle catches up",
   "oneclient.actions.package_updates.updated.body.one": "%s package updated",
   "oneclient.actions.package_updates.updated.body.other": "%s packages updated",
   "oneclient.actions.package_updates.updated.title": "Packages updated",

@@ -2243,7 +2243,11 @@ impl Actions {
         let state = state.clone();
         let updates = updates.to_vec();
         let total = updates.len();
-        let (applied, session_id) = off_ui(async move {
+        let oneclient_core::install::PackageUpdatesOutcome {
+            applied,
+            held,
+            session_id,
+        } = off_ui(async move {
             oneclient_core::install::apply_package_updates(
                 &state,
                 &updates,
@@ -2252,6 +2256,12 @@ impl Actions {
             .await
         })
         .await;
+        if !held.is_empty() {
+            self.notify(t("oneclient.actions.package_updates.held.title"))
+                .body(held.join("\n"))
+                .error()
+                .send();
+        }
         let spec = (applied > 0).then(|| NotificationSpec {
             title: t("oneclient.actions.package_updates.updated.title").to_string(),
             body: if applied == 1 {

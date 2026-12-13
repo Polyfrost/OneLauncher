@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use oneclient_content::packages::PackageStore;
+use oneclient_content::ContentError;
+use oneclient_content::packages::{PackageError, PackageStore};
 
 use crate::LauncherState;
 
@@ -530,11 +531,17 @@ pub async fn enable_optional_mods(
     OptionalModsOutcome { installed, failed }
 }
 
+pub struct PackageUpdatesOutcome {
+    pub applied: usize,
+    pub held: Vec<String>,
+    pub session_id: uuid::Uuid,
+}
+
 pub async fn apply_package_updates(
     state: &LauncherState,
     updates: &[crate::BrowserPackageUpdate],
     title: &str,
-) -> (usize, uuid::Uuid) {
+) -> PackageUpdatesOutcome {
     let content = state.services.content();
     let session = oneclient_events::GroupedProgressSession::start(&state.services.events, title);
     session.expect(
@@ -544,6 +551,7 @@ pub async fn apply_package_updates(
     );
 
     let mut applied = 0usize;
+    let mut held = Vec::new();
     for update in updates {
         let _write = crate::busy::ClusterWrite::take(update.cluster_id);
         let child = session.child(
@@ -551,8 +559,16 @@ pub async fn apply_package_updates(
             1,
             oneclient_events::TaskCategory::Packages,
         );
-        match crate::apply_browser_package_update(update, Some(&child), &content).await {
+        match crate::apply_automatic_package_update(update, Some(&child), &content).await {
             Ok(_) => applied += 1,
+            Err(err @ ContentError::Package(PackageError::BundlePinMismatch { .. })) => {
+                tracing::warn!(
+                    package = %update.display_name,
+                    error = %err,
+                    "automatic package update held back"
+                );
+                held.push(err.to_string());
+            }
             // Not a reason to hold the game back the cache row survives
             // so the next launch offers it again
             Err(err) => tracing::warn!(
@@ -564,7 +580,11 @@ pub async fn apply_package_updates(
         child.finish();
     }
 
-    (applied, session.detach())
+    PackageUpdatesOutcome {
+        applied,
+        held,
+        session_id: session.detach(),
+    }
 }
 
 #[cfg(test)]

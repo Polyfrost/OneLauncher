@@ -14,7 +14,7 @@ use oneclient_content::packages::release_migration::{
     apply_release_migration_dependency, apply_release_migration_package, has_migratable_packages,
     has_packages_to_migrate,
 };
-use oneclient_content::packages::{BundlePins, PackageError};
+use oneclient_content::packages::PackageError;
 
 use crate::LauncherResult;
 use crate::state::LauncherState;
@@ -572,18 +572,6 @@ pub async fn migrate_release_packages(
         total as u64,
     );
 
-    let pins = match BundlePins::load(target.id, &content).await {
-        Ok(pins) => pins,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not read the target's bundle mods");
-            return Some(MigrationOutcome {
-                migrated: 0,
-                total,
-                refused: Vec::new(),
-                session_id: session.detach(),
-            });
-        }
-    };
     let mut migrated = 0usize;
     let mut refused = Vec::new();
     let mut blocked: HashSet<String> = HashSet::new();
@@ -597,7 +585,6 @@ pub async fn migrate_release_packages(
             target.id,
             dependency,
             *enabled,
-            &pins,
             Some(&child),
             &content,
         )
@@ -631,9 +618,7 @@ pub async fn migrate_release_packages(
             child.finish();
             continue;
         }
-        match apply_release_migration_package(target.id, package, &pins, Some(&child), &content)
-            .await
-        {
+        match apply_release_migration_package(target.id, package, Some(&child), &content).await {
             Ok(_) => migrated += 1,
             Err(err) => {
                 tracing::warn!(

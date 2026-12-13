@@ -1,28 +1,27 @@
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
-use polyio::normalize_hash;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use oneclient_common::domain::ContentType;
 use oneclient_common::paths;
-use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
 use oneclient_db::models::{ArtifactRow, BundleTrackedArtifactRow, ClusterRow};
 
 use crate::ctx::ContentCtx;
-use crate::error::{ContentError, ContentResult};
+use crate::error::ContentResult;
 use crate::packages::PackageError;
 use crate::packages::fabric_version;
 use crate::packages::local_manifest::{
     FabricDepends, JarModId, dependency_map, read_fabric_depends, read_jar_mod_id,
 };
-use crate::packages::provider::PackageProvider;
 use crate::packages::store::{PackageStore, artifact_absolute_path};
 
 const DEPENDENCY_OVERRIDES: &str = "config/fabric_loader_dependencies.json";
 
-pub struct BundlePins<'a> {
+pub(crate) struct BundlePins<'a> {
     folder_name: String,
     hashes: Vec<String>,
     mods: OnceCell<Vec<JarModId>>,
@@ -32,7 +31,7 @@ pub struct BundlePins<'a> {
 
 impl<'a> BundlePins<'a> {
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         cluster: &ClusterRow,
         tracked: &[BundleTrackedArtifactRow],
         ctx: &'a ContentCtx,
@@ -50,62 +49,18 @@ impl<'a> BundlePins<'a> {
         }
     }
 
-    pub async fn load(cluster_id: i64, ctx: &'a ContentCtx) -> ContentResult<Self> {
-        let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-        let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
-        Ok(Self::new(&cluster, &tracked, ctx))
+    pub(crate) async fn load(cluster: &ClusterRow, ctx: &'a ContentCtx) -> ContentResult<Self> {
+        let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster.id).await?;
+        Ok(Self::new(cluster, &tracked, ctx))
     }
 
-    pub async fn fits(
+    pub(crate) async fn check_artifact(
         &self,
-        provider: &dyn PackageProvider,
-        project_id: &str,
-        version_id: &str,
-    ) -> ContentResult<bool> {
-        if self.hashes.is_empty() {
-            return Ok(true);
-        }
-        let project = provider.get_project(project_id, self.ctx).await?;
-        if project.content_type != ContentType::Mod {
-            return Ok(true);
-        }
-        let version = provider
-            .get_version(project_id, version_id, self.ctx)
-            .await?;
-        let file = version.primary_file().ok_or(PackageError::NoPrimaryFile)?;
-        let cached = artifact_dao::get_artifact_by_hash(&self.ctx.db, &normalize_hash(&file.sha1))
-            .await?
-            .filter(|row| artifact_absolute_path(&row.path).is_ok_and(|path| path.exists()));
-        let artifact = match cached {
-            Some(row) => row,
-            None => {
-                PackageStore::download_and_cache(
-                    provider.id(),
-                    &project,
-                    &version,
-                    false,
-                    None,
-                    self.ctx,
-                )
-                .await?
-            }
-        };
-        match self.check_artifact(&project.name, &artifact).await {
-            Ok(()) => Ok(true),
-            Err(ContentError::Package(PackageError::BundlePinMismatch { .. })) => {
-                tracing::debug!(
-                    project_id,
-                    version_id,
-                    "version pins another build of a bundled mod"
-                );
-                Ok(false)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    pub async fn check_artifact(&self, name: &str, artifact: &ArtifactRow) -> ContentResult<()> {
-        if artifact.content_type != ContentType::Mod as i64 || self.hashes.is_empty() {
+        name: &str,
+        artifact: &ArtifactRow,
+    ) -> ContentResult<()> {
+        if artifact.content_type != ContentType::Mod as i64 || self.hashes.contains(&artifact.hash)
+        {
             return Ok(());
         }
         self.check(name, &artifact_absolute_path(&artifact.path)?)
@@ -113,7 +68,7 @@ impl<'a> BundlePins<'a> {
     }
 
     #[tracing::instrument(level = "debug", skip(self), fields(jar = %jar.display()))]
-    pub async fn check(&self, name: &str, jar: &Path) -> ContentResult<()> {
+    pub(crate) async fn check(&self, name: &str, jar: &Path) -> ContentResult<()> {
         if self.hashes.is_empty() {
             return Ok(());
         }
@@ -167,15 +122,7 @@ impl<'a> BundlePins<'a> {
             .get_or_init(|| async {
                 let mut mods = Vec::with_capacity(self.hashes.len());
                 for hash in &self.hashes {
-                    let cached = match PackageStore::cached_artifact(hash, self.ctx).await {
-                        Ok(Some(cached)) => cached,
-                        Ok(None) => continue,
-                        Err(err) => {
-                            tracing::debug!(%err, hash, "bundle artifact unreadable for pin check");
-                            continue;
-                        }
-                    };
-                    if let Some(jar) = read_jar_mod_id(&cached.path).await {
+                    if let Some(jar) = bundled_mod_id(hash, self.ctx).await {
                         mods.push(jar);
                     }
                 }
@@ -183,6 +130,32 @@ impl<'a> BundlePins<'a> {
             })
             .await
     }
+}
+
+static MOD_IDS: LazyLock<Mutex<HashMap<String, Option<JarModId>>>> = LazyLock::new(Mutex::default);
+
+async fn bundled_mod_id(hash: &str, ctx: &ContentCtx) -> Option<JarModId> {
+    if let Some(known) = MOD_IDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(hash)
+    {
+        return known.clone();
+    }
+    let cached = match PackageStore::cached_artifact(hash, ctx).await {
+        Ok(Some(cached)) => cached,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::debug!(%err, hash, "bundle artifact unreadable for pin check");
+            return None;
+        }
+    };
+    let jar = read_jar_mod_id(&cached.path).await;
+    MOD_IDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(hash.to_owned(), jar.clone());
+    jar
 }
 
 fn apply_overrides(overrides: &Value, mod_id: &str, depends: &mut FabricDepends) {

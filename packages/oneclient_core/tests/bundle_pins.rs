@@ -15,12 +15,14 @@ use oneclient_content::packages::types::{
     InstalledPackage, PackageBody, Page, ProjectDetail, ProjectSummary, ReleaseType, SearchFilters,
     VersionDetail, VersionFile, VersionLookup, VersionSummary,
 };
-use oneclient_content::packages::{BundlePins, FileIdentity, PackageError, PackageStore};
+use oneclient_content::packages::{FileIdentity, PackageError, PackageStore};
 use oneclient_content::{ContentCtx, ContentError, ContentResult};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{ClusterKind, CreateClusterOptions};
 use oneclient_core::dev::ephemeral_state;
-use oneclient_core::{apply_browser_package_update, refresh_browser_package_updates};
+use oneclient_core::{
+    apply_automatic_package_update, apply_browser_package_update, refresh_browser_package_updates,
+};
 use oneclient_db::dao::{artifact as artifact_dao, cluster_bundle as bundle_dao};
 use oneclient_db::models::ArtifactRow;
 use polyio::sha1_bytes;
@@ -30,8 +32,6 @@ const SODIUM_NEW: &str = r#"{"id":"sodium","version":"0.8.15+mc1.21.11"}"#;
 const REESES: &str = "reeses";
 const PINS_NEW: &str = r#"{"id":"reeses-sodium-options","depends":{"sodium":"=0.8.15+mc1.21.11"}}"#;
 const PINS_OLD: &str = r#"{"id":"reeses-sodium-options","depends":{"sodium":"=0.8.14+mc1.21.11"}}"#;
-const PINS_OLD_226: &str =
-    r#"{"id":"reeses-sodium-options","version":"2.2.6","depends":{"sodium":"=0.8.14+mc1.21.11"}}"#;
 
 async fn jar_bytes(fabric_mod_json: &str) -> Vec<u8> {
     let mut writer = ZipFileWriter::new(Vec::new());
@@ -116,41 +116,6 @@ fn is_sodium_mismatch(err: &ContentError) -> bool {
         ContentError::Package(PackageError::BundlePinMismatch { mod_id, present, .. })
             if mod_id == "sodium" && present == "0.8.14+mc1.21.11"
     )
-}
-
-#[tokio::test]
-async fn a_curseforge_mod_pinned_to_another_modrinth_bundle_sodium_is_refused() {
-    let state = ephemeral_state().await.unwrap();
-    let ctx = state.services.content();
-    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
-    let pins = BundlePins::load(cluster_id, &ctx).await.unwrap();
-
-    let pinned_new = cache_jar(&state, ProviderId::CurseForge, "448465", "2.2.7", PINS_NEW).await;
-    let refused = pins.check_artifact("Reese's 2.2.7", &pinned_new).await;
-    assert!(
-        refused.as_ref().is_err_and(is_sodium_mismatch),
-        "{refused:?}"
-    );
-
-    let pinned_old = cache_jar(&state, ProviderId::CurseForge, "448465", "2.2.4", PINS_OLD).await;
-    pins.check_artifact("Reese's 2.2.4", &pinned_old)
-        .await
-        .expect("a pin the bundle meets passes");
-}
-
-#[tokio::test]
-async fn an_external_bundle_row_is_matched_by_mod_id() {
-    let state = ephemeral_state().await.unwrap();
-    let ctx = state.services.content();
-    let cluster_id = cluster_with_bundle_sodium(&state, None).await;
-    let pins = BundlePins::load(cluster_id, &ctx).await.unwrap();
-
-    let pinned_new = cache_jar(&state, ProviderId::Modrinth, "reeses", "2.2.7", PINS_NEW).await;
-    let refused = pins.check_artifact("Reese's 2.2.7", &pinned_new).await;
-    assert!(
-        refused.as_ref().is_err_and(is_sodium_mismatch),
-        "{refused:?}"
-    );
 }
 
 fn project(id: &str) -> ProjectDetail {
@@ -354,30 +319,33 @@ async fn released(
     version
 }
 
-#[tokio::test]
-async fn an_update_check_offers_the_newest_version_the_bundle_meets() {
-    let state = ephemeral_state().await.unwrap();
+async fn install(
+    state: &Arc<LauncherState>,
+    provider: ProviderId,
+    cluster_id: i64,
+    jar: &ArtifactRow,
+    version_id: &str,
+) -> ContentResult<ArtifactRow> {
+    let mut project = project(REESES);
+    project.provider = provider;
+    PackageStore::install_to_cluster(
+        provider,
+        &project,
+        &version(REESES, version_id, jar),
+        cluster_id,
+        true,
+        false,
+        None,
+        &state.services.content(),
+    )
+    .await
+    .map(|(artifact, _)| artifact)
+}
+
+async fn move_bundle_sodium_to_0815(state: &Arc<LauncherState>, cluster_id: i64) -> ArtifactRow {
     let db = &state.services.db;
-    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
-    install_reeses_224(&state, cluster_id).await;
-
-    let newest = released(&state, "2.2.7", PINS_NEW, 0).await;
-    let fitting = released(&state, "2.2.6", PINS_OLD_226, 1).await;
-    let mut ctx = state.services.content();
-    ctx.providers.register(Arc::new(CachedProvider {
-        versions: HashMap::from([("2.2.7".into(), newest.clone()), ("2.2.6".into(), fitting)]),
-    }));
-
-    let check = refresh_browser_package_updates(cluster_id, &ctx)
-        .await
-        .unwrap();
-    let [update] = check.updates.as_slice() else {
-        panic!("one update expected: {:?}", check.updates);
-    };
-    assert_eq!(update.latest_version_id, "2.2.6");
-
     let sodium = cache_jar(
-        &state,
+        state,
         ProviderId::Modrinth,
         "AANobbMI",
         "sodium-0.8.15",
@@ -405,54 +373,60 @@ async fn an_update_check_offers_the_newest_version_the_bundle_meets() {
     artifact_dao::unlink_cluster_artifact(db, cluster_id, &old_sodium)
         .await
         .unwrap();
-
-    let check = refresh_browser_package_updates(cluster_id, &ctx)
-        .await
-        .unwrap();
-    assert_eq!(check.updates[0].latest_version_id, "2.2.7");
-    apply_browser_package_update(&check.updates[0], None, &ctx)
-        .await
-        .unwrap();
-    let newest_hash = newest.files[0].sha1.clone();
-    assert_eq!(
-        linked(&state, cluster_id).await,
-        BTreeSet::from([sodium.hash.clone(), newest_hash])
-    );
+    sodium
 }
 
 #[tokio::test]
-async fn no_update_is_offered_when_no_newer_version_fits() {
+async fn a_curseforge_mod_pinned_to_another_modrinth_bundle_sodium_is_refused() {
     let state = ephemeral_state().await.unwrap();
     let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
-    install_reeses_224(&state, cluster_id).await;
+    let before = linked(&state, cluster_id).await;
 
-    let newest = released(&state, "2.2.7", PINS_NEW, 0).await;
-    let mut ctx = state.services.content();
-    ctx.providers.register(Arc::new(CachedProvider {
-        versions: HashMap::from([("2.2.7".into(), newest)]),
-    }));
+    let pinned_new = cache_jar(&state, ProviderId::CurseForge, "448465", "2.2.7", PINS_NEW).await;
+    let refused = install(
+        &state,
+        ProviderId::CurseForge,
+        cluster_id,
+        &pinned_new,
+        "2.2.7",
+    )
+    .await;
+    assert!(
+        refused.as_ref().is_err_and(is_sodium_mismatch),
+        "{refused:?}"
+    );
+    assert_eq!(linked(&state, cluster_id).await, before);
 
-    let check = refresh_browser_package_updates(cluster_id, &ctx)
-        .await
-        .unwrap();
-    assert!(check.updates.is_empty(), "{:?}", check.updates);
-    assert!(check.unchecked.is_empty(), "{:?}", check.unchecked);
+    let pinned_old = cache_jar(&state, ProviderId::CurseForge, "448465", "2.2.4", PINS_OLD).await;
+    install(
+        &state,
+        ProviderId::CurseForge,
+        cluster_id,
+        &pinned_old,
+        "2.2.4",
+    )
+    .await
+    .expect("a pin the bundle meets passes");
 }
 
 #[tokio::test]
-async fn a_cluster_without_bundle_mods_fetches_nothing() {
+async fn an_external_bundle_row_is_matched_by_mod_id() {
     let state = ephemeral_state().await.unwrap();
-    let ctx = state.services.content();
-    let global = state.settings.read().global_game_settings.clone();
-    let options =
-        CreateClusterOptions::new("Plain", "1.21.11", GameLoader::Fabric).kind(ClusterKind::Modded);
-    let cluster = state.clusters.create(&global, options).await.unwrap();
+    let cluster_id = cluster_with_bundle_sodium(&state, None).await;
 
-    let pins = BundlePins::load(cluster.id, &ctx).await.unwrap();
-    let provider = CachedProvider {
-        versions: HashMap::new(),
-    };
-    assert!(pins.fits(&provider, REESES, "unknown").await.unwrap());
+    let pinned_new = cache_jar(&state, ProviderId::Modrinth, REESES, "2.2.7", PINS_NEW).await;
+    let refused = install(
+        &state,
+        ProviderId::Modrinth,
+        cluster_id,
+        &pinned_new,
+        "2.2.7",
+    )
+    .await;
+    assert!(
+        refused.as_ref().is_err_and(is_sodium_mismatch),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
@@ -470,12 +444,80 @@ async fn the_clusters_dependency_overrides_are_applied_before_judging_a_pin() {
     .unwrap();
 
     let pinned_new = cache_jar(&state, ProviderId::Modrinth, REESES, "2.2.7", PINS_NEW).await;
-    BundlePins::load(cluster_id, &ctx)
+    install(
+        &state,
+        ProviderId::Modrinth,
+        cluster_id,
+        &pinned_new,
+        "2.2.7",
+    )
+    .await
+    .expect("the override drops the pin");
+}
+
+#[tokio::test]
+async fn a_cluster_without_bundle_mods_installs_a_pinned_mod() {
+    let state = ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let name = format!("Plain {}", uuid::Uuid::new_v4().simple());
+    let options =
+        CreateClusterOptions::new(&name, "1.21.11", GameLoader::Fabric).kind(ClusterKind::Modded);
+    let cluster = state.clusters.create(&global, options).await.unwrap();
+
+    let pinned_new = cache_jar(&state, ProviderId::Modrinth, REESES, "2.2.7", PINS_NEW).await;
+    install(
+        &state,
+        ProviderId::Modrinth,
+        cluster.id,
+        &pinned_new,
+        "2.2.7",
+    )
+    .await
+    .expect("no bundle, nothing to hold it to");
+}
+
+#[tokio::test]
+async fn a_refused_automatic_update_is_skipped_and_applies_once_the_bundle_moves() {
+    let state = ephemeral_state().await.unwrap();
+    let cluster_id = cluster_with_bundle_sodium(&state, Some("AANobbMI")).await;
+    install_reeses_224(&state, cluster_id).await;
+
+    let newest = released(&state, "2.2.7", PINS_NEW, 0).await;
+    let mut ctx = state.services.content();
+    ctx.providers.register(Arc::new(CachedProvider {
+        versions: HashMap::from([("2.2.7".into(), newest.clone())]),
+    }));
+
+    let check = refresh_browser_package_updates(cluster_id, &ctx)
         .await
-        .unwrap()
-        .check_artifact("Reese's 2.2.7", &pinned_new)
+        .unwrap();
+    let [update] = check.updates.as_slice() else {
+        panic!("one update expected: {:?}", check.updates);
+    };
+    assert_eq!(update.latest_version_id, "2.2.7");
+    let before = linked(&state, cluster_id).await;
+
+    let refused = apply_automatic_package_update(update, None, &ctx).await;
+    assert!(
+        refused.as_ref().is_err_and(is_sodium_mismatch),
+        "{refused:?}"
+    );
+    assert_eq!(linked(&state, cluster_id).await, before);
+
+    let check = refresh_browser_package_updates(cluster_id, &ctx)
         .await
-        .expect("the override drops the pin");
+        .unwrap();
+    assert!(check.pending().is_empty(), "held, not retried each launch");
+    assert_eq!(check.updates.len(), 1, "still listed as out of date");
+
+    let sodium = move_bundle_sodium_to_0815(&state, cluster_id).await;
+    apply_browser_package_update(&check.updates[0], None, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked(&state, cluster_id).await,
+        BTreeSet::from([sodium.hash.clone(), newest.files[0].sha1.clone()])
+    );
 }
 
 #[tokio::test]
@@ -486,7 +528,6 @@ async fn a_release_migration_refuses_a_pinned_dependency() {
     let newer = cache_jar(&state, ProviderId::Modrinth, REESES, "2.2.7", PINS_NEW).await;
     let before = linked(&state, cluster_id).await;
 
-    let pins = BundlePins::load(cluster_id, &ctx).await.unwrap();
     let dependency = ReleaseMigrationDependency {
         provider: ProviderId::Modrinth,
         project: project(REESES),
@@ -494,7 +535,7 @@ async fn a_release_migration_refuses_a_pinned_dependency() {
         required_by: Vec::new(),
     };
     let refused =
-        apply_release_migration_dependency(cluster_id, &dependency, true, &pins, None, &ctx).await;
+        apply_release_migration_dependency(cluster_id, &dependency, true, None, &ctx).await;
 
     assert!(
         refused.as_ref().is_err_and(is_sodium_mismatch),

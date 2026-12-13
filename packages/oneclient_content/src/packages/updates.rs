@@ -19,7 +19,7 @@ use oneclient_events::GroupedProgressChild;
 
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::bundle_pins::BundlePins;
+use crate::packages::PackageError;
 use crate::packages::dependencies::{pick_version, resolve_required, resolves_dependencies};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
@@ -160,7 +160,6 @@ async fn check_updates(
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
 
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
-    let pins = BundlePins::new(&cluster, &tracked, ctx);
     let bundle_projects: HashSet<String> = tracked
         .iter()
         .filter_map(|row| row.package_id.clone())
@@ -193,9 +192,8 @@ async fn check_updates(
 
     let results = futures_util::stream::iter(candidates.into_iter().map(|candidate| {
         let cluster = &cluster;
-        let pins = &pins;
         async move {
-            let outcome = latest_for(&candidate, cluster, pins, ctx).await;
+            let outcome = latest_for(&candidate, cluster, ctx).await;
             (candidate, outcome)
         }
     }))
@@ -287,7 +285,6 @@ fn is_upgrade(installed_published: Option<DateTime<Utc>>, latest_published: Date
 async fn latest_for(
     candidate: &Candidate,
     cluster: &ClusterRow,
-    pins: &BundlePins<'_>,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<(String, String)>> {
     let provider = ctx.providers.get(candidate.provider)?;
@@ -296,7 +293,6 @@ async fn latest_for(
         &candidate.project_id,
         cluster,
         Some(&candidate.version_id),
-        Some(pins),
         ctx,
     )
     .await?
@@ -489,6 +485,19 @@ pub async fn apply_browser_package_update(
     update_dao::delete(&ctx.db, update.cluster_id, &update.hash).await?;
 
     Ok(installed.hash)
+}
+
+#[tracing::instrument(level = "debug", skip(update, child, ctx), fields(cluster_id = update.cluster_id, project_id = %update.project_id))]
+pub async fn apply_automatic_package_update(
+    update: &BrowserPackageUpdate,
+    child: Option<&GroupedProgressChild>,
+    ctx: &ContentCtx,
+) -> ContentResult<String> {
+    let result = apply_browser_package_update(update, child, ctx).await;
+    if let Err(ContentError::Package(PackageError::BundlePinMismatch { .. })) = &result {
+        update_dao::set_skipped(&ctx.db, update.cluster_id, &update.hash, true).await?;
+    }
+    result
 }
 
 #[tracing::instrument(level = "debug", skip(project, version, ctx))]

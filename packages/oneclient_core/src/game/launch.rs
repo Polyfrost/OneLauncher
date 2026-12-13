@@ -15,6 +15,7 @@ use crate::clusters::Cluster;
 use crate::game::diagnosis::{CrashDiagnosis, CrashWatch};
 use crate::game::mod_problems::{
     InstalledJar, attach_bundled, attach_jar, has_unmatched, has_unmatched_missing,
+    offer_replacements,
 };
 use crate::game::session::SessionRecorder;
 use crate::game::shared_dir::{cluster_mods, jar_bundled_mod_ids, jar_mod_id};
@@ -1129,8 +1130,14 @@ pub async fn crash_mod_issues(
         return mod_issues;
     }
 
-    let jars: Vec<InstalledJar> = cluster_mods(services, cluster_id)
-        .await
+    let mut linked = cluster_mods(services, cluster_id).await;
+    linked.sort_by_key(|jar| !jar.enabled);
+    let hand_added: Vec<String> = linked
+        .iter()
+        .filter(|jar| jar.hand_added)
+        .map(|jar| jar.hash.clone())
+        .collect();
+    let jars: Vec<InstalledJar> = linked
         .into_iter()
         .map(|jar| InstalledJar {
             hash: jar.hash,
@@ -1147,7 +1154,7 @@ pub async fn crash_mod_issues(
 
     for jar in &jars {
         if !has_unmatched(&mod_issues) {
-            return mod_issues;
+            break;
         }
 
         if let Some(found) = jar_mod_id(services, &jar.hash).await {
@@ -1182,6 +1189,7 @@ pub async fn crash_mod_issues(
         }
     }
 
+    offer_replacements(&mut mod_issues, &hand_added);
     mod_issues
 }
 

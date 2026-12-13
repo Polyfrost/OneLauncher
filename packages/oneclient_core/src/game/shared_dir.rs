@@ -2188,6 +2188,7 @@ pub(crate) struct LinkedMod {
     pub enabled: bool,
     pub name: Option<String>,
     pub version: Option<String>,
+    pub hand_added: bool,
 }
 
 pub(crate) async fn cluster_mods(services: &LauncherServices, cluster_id: i64) -> Vec<LinkedMod> {
@@ -2195,11 +2196,20 @@ pub(crate) async fn cluster_mods(services: &LauncherServices, cluster_id: i64) -
     else {
         return Vec::new();
     };
+    let bundled: Option<HashSet<String>> =
+        bundle_dao::list_bundle_tracked(&services.db, cluster_id)
+            .await
+            .ok()
+            .map(|rows| rows.into_iter().map(|row| row.hash).collect());
 
     linked
         .into_iter()
         .filter(|link| link.content_type == ContentType::Mod)
         .map(|link| LinkedMod {
+            hand_added: link.project_id.is_none()
+                && bundled
+                    .as_ref()
+                    .is_some_and(|bundled| !bundled.contains(&link.hash)),
             hash: link.hash,
             enabled: link.enabled,
             name: link.display_name,

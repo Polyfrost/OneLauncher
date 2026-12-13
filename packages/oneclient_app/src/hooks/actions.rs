@@ -1332,6 +1332,7 @@ impl Actions {
         mod_id: String,
         name: String,
         range: Option<oneclient_events::VersionRange>,
+        replaces: Option<String>,
     ) {
         if self.refuse_during_update_check(cluster_id) {
             return;
@@ -1387,13 +1388,15 @@ impl Actions {
                 .map(|target| target.project_id.clone());
 
             match found {
-                Ok(Some(target)) => actions.install_package(
+                Ok(Some(target)) => actions.start_install(
                     cluster_id,
                     ProviderId::Modrinth,
                     target.project_id,
                     target.version_id,
                     None,
+                    false,
                     IncompatibleMode::Refuse,
+                    replaces,
                 ),
                 Ok(None) => state
                     .services
@@ -1535,6 +1538,7 @@ impl Actions {
             world,
             false,
             incompatible,
+            None,
         );
     }
 
@@ -1548,6 +1552,7 @@ impl Actions {
             None,
             true,
             prompt.incompatible,
+            prompt.replaces,
         );
     }
 
@@ -1561,6 +1566,7 @@ impl Actions {
             None,
             prompt.allow_flagged,
             IncompatibleMode::Allow,
+            None,
         );
     }
 
@@ -1590,6 +1596,7 @@ impl Actions {
         world: Option<String>,
         allow_flagged: bool,
         incompatible: IncompatibleMode,
+        replaces: Option<String>,
     ) {
         if self.refuse_during_update_check(cluster_id) {
             return;
@@ -1667,11 +1674,31 @@ impl Actions {
                         explanation: flagged.explanation,
                         alternatives: flagged.alternatives,
                         incompatible,
+                        replaces,
                     });
                     app.installs.finish(cluster_id, provider, &project_id);
                     return;
                 }
             };
+
+            if let Some(hash) = replaces
+                && install.hash.as_ref().is_some_and(|new| *new != hash)
+                && let Err(err) = oneclient_core::set_artifact_enabled_to(
+                    cluster_id,
+                    &hash,
+                    false,
+                    &state.services.content(),
+                )
+                .await
+            {
+                state
+                    .services
+                    .events
+                    .notify(t("oneclient.actions.replace_failed"))
+                    .body(err.to_string())
+                    .error()
+                    .send();
+            }
 
             actions
                 .settle_install(&state, cluster_id, install, world)

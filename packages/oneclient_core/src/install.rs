@@ -43,6 +43,7 @@ impl InstallText {
 pub struct PackageInstall {
     pub session_id: Option<uuid::Uuid>,
     pub result: anyhow::Result<String>,
+    pub hash: Option<String>,
     pub dependencies: Vec<String>,
     pub missing_dependencies: Vec<String>,
     /// The game is open but could not take the package, so the toast must not
@@ -87,6 +88,7 @@ impl PackageInstall {
         Self {
             session_id: None,
             result: Err(err),
+            hash: None,
             dependencies: Vec::new(),
             missing_dependencies: Vec::new(),
             live_deferred: false,
@@ -339,6 +341,10 @@ pub async fn install_package(
 
     Ok(PackageInstall {
         session_id: Some(session.detach()),
+        hash: result
+            .as_ref()
+            .ok()
+            .map(|(artifact, _)| artifact.hash.clone()),
         result: result.map(|_| project.name).map_err(anyhow::Error::from),
         dependencies: installed_dependencies,
         missing_dependencies,
@@ -395,6 +401,7 @@ async fn install_datapack(
     PackageInstall {
         session_id: Some(session.detach()),
         result: result.map(|()| (text.datapack_target)(&project.name, &world)),
+        hash: None,
         dependencies: Vec::new(),
         missing_dependencies: Vec::new(),
         live_deferred: false,

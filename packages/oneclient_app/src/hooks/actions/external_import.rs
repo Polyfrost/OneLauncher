@@ -624,6 +624,7 @@ impl Actions {
                         None,
                         true,
                         crate::install::IncompatibleMode::Refuse,
+                        None,
                     );
                 }
                 Ok(None) => unavailable.push(name),

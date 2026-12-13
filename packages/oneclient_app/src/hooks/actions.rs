@@ -146,9 +146,9 @@ impl Actions {
 
             let loaded =
                 oneclient_core::settings::store::load_settings(Some(&state.services.events)).await;
-            let discord_enabled = loaded.discord_enabled;
             *state.settings.write() = loaded.clone();
-            state.discord.set_enabled(discord_enabled);
+            state.discord.set_show_server(loaded.discord_show_server);
+            state.discord.set_enabled(loaded.discord_enabled);
 
             let mut guard = station.clone().write_channel(AppChannel::Settings);
             guard.settings.settings = loaded;
@@ -214,8 +214,8 @@ impl Actions {
             return;
         };
         if let Ok(state) = launcher::state() {
-            state.discord.set_enabled(updated.discord_enabled);
             state.discord.set_show_server(updated.discord_show_server);
+            state.discord.set_enabled(updated.discord_enabled);
         }
         self.persist();
     }

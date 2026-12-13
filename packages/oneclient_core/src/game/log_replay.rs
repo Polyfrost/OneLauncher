@@ -14,12 +14,12 @@ const ROLLOVER_SLACK_SECS: i64 = 12 * 60 * 60;
 /// so a missing marker costs accuracy never correctness
 const LEAVE_MARKERS: &[&str] = &[
     "Stopping!",
-    "Stopping worker threads",
     "Connection lost",
     "Lost connection to server",
     "Client disconnected with reason",
     "Disconnected from server",
     "Starting integrated minecraft server",
+    "Couldn't connect to server",
 ];
 
 /// Clean-shutdown marker its timestamp is the truest exit time available
@@ -318,6 +318,9 @@ mod tests {
         ));
         assert!(is_leave_marker(
             "[12:00:00] [Render thread/INFO]: Stopping!"
+        ));
+        assert!(is_leave_marker(
+            "[12:00:00] [Server Connector #1/ERROR]: Couldn't connect to server"
         ));
         assert!(!is_leave_marker(
             "[12:00:00] [Render thread/INFO]: [CHAT] Client disconnected with reason: x"

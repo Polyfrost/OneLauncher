@@ -2381,7 +2381,7 @@
   "oneclient.settings.launcher.data_folder.title": "Launcher Folder",
   "oneclient.settings.launcher.discord_rpc.description": "Enable Discord Rich Presence.",
   "oneclient.settings.launcher.discord_rpc.title": "Discord RPC",
-  "oneclient.settings.launcher.discord_server.description": "Show the server you're playing on in your Discord status. IP addresses and LAN servers show as Multiplayer.",
+  "oneclient.settings.launcher.discord_server.description": "Show the server you're playing on in your Discord status. IP addresses and local names like .local or .lan show as Multiplayer.",
   "oneclient.settings.launcher.discord_server.title": "Show Server in Discord",
   "oneclient.settings.launcher.launch_behaviour.description": "What the launcher window does once a game is running.",
   "oneclient.settings.launcher.launch_behaviour.title": "While Playing",

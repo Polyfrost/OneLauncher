@@ -123,6 +123,17 @@ fn public_host(address: &str) -> Option<String> {
     Some(host)
 }
 
+const MAX_DETAILS_CHARS: usize = 128;
+
+fn server_details(strings: &RpcStrings, host: &str) -> String {
+    let details = strings.server_details.replacen("%s", host, 1);
+    if details.chars().count() > MAX_DETAILS_CHARS {
+        strings.multiplayer_details.clone()
+    } else {
+        details
+    }
+}
+
 enum Command {
     SetPresence(Presence),
     SetStrings(RpcStrings),
@@ -298,7 +309,7 @@ impl Worker {
                     self.strings.multiplayer_details.clone()
                 }
                 Some(Location::Server(host)) if self.show_server => {
-                    self.strings.server_details.replacen("%s", host, 1)
+                    server_details(&self.strings, host)
                 }
                 _ => self.strings.playing_details.clone(),
             },
@@ -416,6 +427,19 @@ mod tests {
                 "{address}"
             );
         }
+    }
+
+    #[test]
+    fn overlong_server_details_fall_back_to_multiplayer() {
+        let strings = RpcStrings::default();
+        assert_eq!(
+            server_details(&strings, "mc.hypixel.net"),
+            "Playing on mc.hypixel.net"
+        );
+
+        let host = format!("{}.com", "a".repeat(120));
+        assert_eq!(Location::server(&host), Location::Server(host.clone()));
+        assert_eq!(server_details(&strings, &host), strings.multiplayer_details);
     }
 
     #[test]

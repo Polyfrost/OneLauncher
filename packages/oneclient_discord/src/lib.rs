@@ -17,7 +17,6 @@ const LARGE_IMAGE: &str = "oneclient";
 pub struct RpcStrings {
     pub idle_details: String,
     pub playing_details: String,
-    /// `%s` is replaced with the server host
     pub server_details: String,
     pub multiplayer_details: String,
     pub idle_state: String,
@@ -72,12 +71,10 @@ impl Presence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
-    /// A server whose host is not safe to show
     Multiplayer,
     Server(String),
 }
 
-/// Suffixes that only resolve on a private network
 const PRIVATE_SUFFIXES: &[&str] = &[
     "local",
     "lan",
@@ -100,7 +97,6 @@ impl Location {
     }
 }
 
-/// Host name without port, or `None` for IP literals and private or malformed names
 fn public_host(address: &str) -> Option<String> {
     let address = address.trim();
     let host = match address.rsplit_once(':') {
@@ -238,10 +234,14 @@ impl Worker {
             return;
         }
 
-        if !self.presence.same_session(&presence) {
+        let same_session = self.presence.same_session(&presence);
+        if !same_session {
             self.presence_since = chrono::Utc::now().timestamp();
         }
         self.presence = presence;
+        if same_session && !self.show_server {
+            return;
+        }
         self.publish();
     }
 

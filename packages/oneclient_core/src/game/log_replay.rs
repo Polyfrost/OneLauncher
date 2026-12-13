@@ -19,6 +19,7 @@ const LEAVE_MARKERS: &[&str] = &[
     "Lost connection to server",
     "Client disconnected with reason",
     "Disconnected from server",
+    "Starting integrated minecraft server",
 ];
 
 /// Clean-shutdown marker its timestamp is the truest exit time available
@@ -43,8 +44,24 @@ pub(crate) fn parse_log_time(line: &str) -> Option<NaiveTime> {
     None
 }
 
+pub(crate) fn log_message(line: &str) -> Option<&str> {
+    if !line.starts_with('[') {
+        return None;
+    }
+    let (_, message) = line.split_once("]: ")?;
+    (!message.starts_with("[CHAT]")).then_some(message)
+}
+
 pub(crate) fn is_leave_marker(line: &str) -> bool {
-    LEAVE_MARKERS.iter().any(|marker| line.contains(marker))
+    log_message(line).is_some_and(|message| {
+        LEAVE_MARKERS
+            .iter()
+            .any(|marker| message.starts_with(marker))
+    })
+}
+
+fn is_stop_marker(line: &str) -> bool {
+    log_message(line).is_some_and(|message| message.starts_with(STOP_MARKER))
 }
 
 fn local_to_utc(date: NaiveDate, time: NaiveTime) -> DateTime<Utc> {
@@ -136,7 +153,7 @@ pub(crate) fn replay(content: &str, started_at: DateTime<Utc>) -> LogReplay {
             close_open_span(&mut out, now);
         }
 
-        if line.contains(STOP_MARKER) {
+        if is_stop_marker(line) {
             out.stopped_at = Some(now);
         }
     }
@@ -276,6 +293,49 @@ mod tests {
         let out = replay(log, anchor());
         assert_eq!(out.stopped_at, None);
         assert_eq!(out.last_activity, Some(local_at(12, 31, 0)));
+    }
+
+    #[test]
+    fn chat_lines_neither_join_nor_leave() {
+        let log = "\
+[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
+[12:31:00] [Render thread/INFO]: [CHAT] <Bob> Connecting to evil.example.com, 25565
+[12:32:00] [Render thread/INFO]: [CHAT] Disconnected from server
+[12:33:00] [Render thread/INFO]: [CHAT] <Bob> Stopping!
+[12:34:00] [Render thread/INFO]: <Bob> Lost connection to server
+";
+        let out = replay(log, anchor());
+        assert_eq!(out.servers.len(), 1);
+        assert_eq!(out.servers[0].host, "a.example.com");
+        assert_eq!(out.servers[0].disconnected_at, None);
+        assert_eq!(out.stopped_at, None);
+    }
+
+    #[test]
+    fn leave_markers_must_start_the_message() {
+        assert!(is_leave_marker(
+            "[12:00:00] [Render thread/WARN]: Client disconnected with reason: Disconnected"
+        ));
+        assert!(is_leave_marker(
+            "[12:00:00] [Render thread/INFO]: Stopping!"
+        ));
+        assert!(!is_leave_marker(
+            "[12:00:00] [Render thread/INFO]: [CHAT] Client disconnected with reason: x"
+        ));
+        assert!(!is_leave_marker("Stopping!"));
+        assert!(!is_leave_marker(
+            "[12:00:00] [Server thread/INFO]: Bob lost connection: Disconnected"
+        ));
+    }
+
+    #[test]
+    fn singleplayer_start_closes_server_left_without_a_marker() {
+        let log = "\
+[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
+[12:40:00] [Server thread/INFO]: Starting integrated minecraft server version 1.21.11
+";
+        let out = replay(log, anchor());
+        assert_eq!(out.servers[0].disconnected_at, Some(local_at(12, 40, 0)));
     }
 
     #[test]

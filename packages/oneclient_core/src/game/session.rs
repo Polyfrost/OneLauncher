@@ -20,9 +20,9 @@ pub(crate) struct ServerJoin {
 pub(crate) type SessionId = String;
 
 pub(crate) fn parse_server_join(line: &str) -> Option<ServerJoin> {
-    const MARKER: &str = "Connecting to ";
-    let idx = line.find(MARKER)?;
-    let rest = line[idx + MARKER.len()..].trim();
+    let rest = super::log_replay::log_message(line)?
+        .strip_prefix("Connecting to ")?
+        .trim();
     if rest.is_empty() {
         return None;
     }
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn parses_host_without_port() {
-        let join = parse_server_join("Connecting to play.example.com").expect("should parse");
+        let join = parse_server_join("[12:00:00] [Client thread/INFO] [minecraft/GuiConnecting]: Connecting to play.example.com").expect("should parse");
         assert_eq!(join.host, "play.example.com");
         assert_eq!(join.port, None);
     }
@@ -273,6 +273,20 @@ mod tests {
     fn ignores_unrelated_lines() {
         assert!(parse_server_join("[Render thread/INFO]: Loading world").is_none());
         assert!(parse_server_join("Connecting to ").is_none());
+    }
+
+    #[test]
+    fn ignores_chat_and_unprefixed_lines() {
+        for line in [
+            "[12:00:00] [Render thread/INFO]: [CHAT] Connecting to evil.example.com, 25565",
+            "[12:00:00] [Render thread/INFO]: [CHAT] <Bob> Connecting to evil.example.com, 25565",
+            "[12:00:00] [Render thread/INFO]: <Bob> Connecting to evil.example.com, 25565",
+            "[12:00:00] [Render thread/INFO]: [System] [CHAT] Connecting to evil.example.com",
+            "Connecting to evil.example.com, 25565",
+            "\tConnecting to evil.example.com, 25565",
+        ] {
+            assert!(parse_server_join(line).is_none(), "{line}");
+        }
     }
 
     #[test]

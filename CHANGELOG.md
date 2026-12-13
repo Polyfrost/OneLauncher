@@ -1,3 +1,43 @@
+## 2.15.0 (2026-12-13)
+
+### Features
+
+- Added a CLI by [LynithDev](https://github.com/LynithDev)
+- Added an Environment Variables setting, globally and per instance by [MizoWNA](https://github.com/MizoWNA)
+- Versions can be sorted by Minecraft version, newest or oldest first by [MizoWNA](https://github.com/MizoWNA)
+
+### Fixes
+
+- Cap the live game log and make its size a setting by [r00tkrnl](https://github.com/r00tkrnl)
+- Browse says "1 result" instead of "1 results" for a single match by [simply-sunny](https://github.com/simply-sunny)
+- Fixed bundle updates switching off a mod you already run by [Wyvest](https://github.com/Wyvest)
+- Capes with a glow layer show it in the wardrobe preview by [Wyvest](https://github.com/Wyvest)
+- Clear foreign files from natives folders. by [Wyvest](https://github.com/Wyvest)
+- Client and server filters now only show 'required' instead of 'optional' by [Wyvest](https://github.com/Wyvest)
+- Turned off the Sync to Cloud toggle while cloud sync is not available yet by [Wyvest](https://github.com/Wyvest)
+- The folder button on the cluster page header opens the instance's own folder, matching the Versions page row button, instead of the shared group folder that shared-cluster instances used to land in by [Abasing](https://github.com/Abasing)
+- Ctrl+K and Cmd+K focus the search bar the same way Ctrl+F already did by [r00tkrnl](https://github.com/r00tkrnl)
+- The crash dialog no longer blames a pack the game skipped, or the mod loader, for a crash by [Wyvest](https://github.com/Wyvest)
+- Fixed the OneClient logo missing from the Discord status by [realvossis](https://github.com/realvossis)
+- Added setting to not ask for switching accounts on cluster when trying to launch on different account then before by [rozwader](https://github.com/rozwader)
+- Added GameMode and MangoHud toggles to the Minecraft settings on Linux by [MizoWNA](https://github.com/MizoWNA)
+- Import resource packs and shaders from your Minecraft folder with the "From Minecraft" button by [Wyvest](https://github.com/Wyvest)
+- Java downloads that publish a checksum resume after a dropped connection, and a failed Java download lets you pick another vendor or a folder instead of failing the launch by [Wyvest](https://github.com/Wyvest)
+- Deleted Java installs and deleted instances no longer linger in the Java list or block removing Java by [Wyvest](https://github.com/Wyvest)
+- Name the Java flag that stops the game starting. by [Wyvest](https://github.com/Wyvest)
+- Show Syncing on the launch button during the startup sync by [r00tkrnl](https://github.com/r00tkrnl)
+- Recent Minecraft versions now start on Linux Wayland sessions that have no X server (no DISPLAY set) by [Wyvest](https://github.com/Wyvest)
+- A loader version you pick in instance settings is kept when you launch by [Wyvest](https://github.com/Wyvest)
+- Show the pack.png and a plain name for local resource packs by [Wyvest](https://github.com/Wyvest)
+- Launching stops with a clear error when a mod can't be put in the mods folder, instead of starting without it by [Wyvest](https://github.com/Wyvest)
+- Name the file in content update notifications by [r00tkrnl](https://github.com/r00tkrnl)
+- Onboarding mod cards keep their description off the file size and long titles stay inside the card by [r00tkrnl](https://github.com/r00tkrnl)
+- Keep the shared logs links after the game closes by [Wyvest](https://github.com/Wyvest)
+- Scroll long prompt bodies by [Abasing](https://github.com/Abasing)
+- Copy and open-folder buttons on screenshot tiles. by [simply-sunny](https://github.com/simply-sunny)
+- Tags on the instance details page truncate with an ellipsis instead of clipping when a pill runs out of row width by [Abasing](https://github.com/Abasing)
+- The wardrobe preview faces front until you pick a cape, wings or a backpack by [Wyvest](https://github.com/Wyvest)
+
 ## 2.14.1 (2026-12-04)
 
 ### Fixes

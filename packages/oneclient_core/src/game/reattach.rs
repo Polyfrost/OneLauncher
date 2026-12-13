@@ -210,17 +210,20 @@ async fn readopt(
     let state = Arc::clone(state);
 
     tokio::spawn(async move {
-        tokio::select! {
-            () = wait_for_exit(pid, pid_started_at) => {}
+        let killed = tokio::select! {
+            () = wait_for_exit(pid, pid_started_at) => false,
             _ = kill_rx => {
                 kill_process(pid);
                 wait_for_exit(pid, pid_started_at).await;
+                true
             }
-        }
+        };
 
         tail.stop().await;
 
-        let missing_java = crash_watch.missing_java_file();
+        let missing_java = crash_watch
+            .missing_java_file()
+            .filter(|_| !killed && !crash_watch.stopped());
         finalize_session(
             &state,
             &cluster,

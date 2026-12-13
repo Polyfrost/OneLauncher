@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use oneclient_events::{CrashModIssue, CrashRemedy};
 use oneclient_java::MissingJavaFile;
 
+use super::log_replay::STOP_MARKER;
 use super::mod_problems::{
     MAX_PROBLEMS, ModProblem, is_mod_load_line, problem_issues, problems_body, problems_in,
     problems_title, without_rejected_builds,
@@ -837,6 +838,7 @@ struct Watched {
     lines: VecDeque<String>,
     bytes: usize,
     missing_java_file: Option<MissingJavaFile>,
+    stopped: bool,
 }
 
 impl Watched {
@@ -1113,11 +1115,16 @@ impl CrashWatch {
     }
 
     pub(crate) fn observe_uncensored(&self, line: &str) {
-        let Some(found) = missing_java_file(line) else {
+        let stopped = line.contains(STOP_MARKER);
+        let found = missing_java_file(line);
+        if !stopped && found.is_none() {
             return;
-        };
+        }
         if let Ok(mut watched) = self.inner.lock() {
-            watched.missing_java_file.get_or_insert(found);
+            watched.stopped |= stopped;
+            if let Some(found) = found {
+                watched.missing_java_file.get_or_insert(found);
+            }
         }
     }
 
@@ -1155,6 +1162,10 @@ impl CrashWatch {
     pub(crate) fn missing_java_file(&self) -> Option<MissingJavaFile> {
         self.with(|watched| watched.missing_java_file.clone())
             .flatten()
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.with(|watched| watched.stopped).unwrap_or(false)
     }
 
     pub(crate) fn take_missing(&self) -> LogFindings {
@@ -1254,6 +1265,9 @@ mod tests {
             watch.missing_java_file().map(|missing| missing.name()),
             Some("extnet".to_string())
         );
+        assert!(!watch.stopped());
+        watch.observe_uncensored("[Render thread/INFO]: Stopping!");
+        assert!(watch.stopped());
     }
 
     #[test]

@@ -110,18 +110,16 @@ fn owner_of(station: Station) -> Option<Uuid> {
     station.peek().chat.owner
 }
 
-fn report(station: Station, error: &PlusError) {
-    if matches!(
-        error,
-        PlusError::NoAccount
-            | PlusError::OfflineAccount
-            | PlusError::ConsentRequired
-            | PlusError::NotConnected
-    ) {
-        tracing::warn!("chat request failed: {error:#}");
+fn log_failure(context: &str, error: &PlusError) {
+    if error.is_expected() {
+        tracing::warn!("{context}: {error:#}");
     } else {
-        tracing::error!("chat request failed: {error:#}");
+        tracing::error!("{context}: {error:#}");
     }
+}
+
+fn report(station: Station, error: &PlusError) {
+    log_failure("chat request failed", error);
     fail(station, error.to_string());
 }
 
@@ -753,7 +751,7 @@ pub async fn load_messages(station: Station, group_id: i32) {
                 .forget_conversation(group_id);
         }
         Err(err) => {
-            tracing::error!("could not load conversation {group_id}: {err:#}");
+            log_failure(&format!("could not load conversation {group_id}"), &err);
             station
                 .clone()
                 .write_channel(AppChannel::Chat)
@@ -933,7 +931,7 @@ async fn deliver(station: Station, group_id: i32, key: Uuid, content: String) {
             guard.chat.note_activity(group_id, sender, content, false);
         }
         Err(err) => {
-            tracing::error!("could not send a chat message: {err:#}");
+            log_failure("could not send a chat message", &err);
             station
                 .clone()
                 .write_channel(AppChannel::Chat)
@@ -1016,7 +1014,14 @@ pub enum ChatJob {
 
 impl ChatJob {
     pub async fn run(self, station: Station) {
-        if !matches!(self, Self::SwitchOwner { .. }) && owner_of(station).is_none() {
+        let background = matches!(
+            self,
+            Self::Resync { .. }
+                | Self::Roster { .. }
+                | Self::MoreConversations
+                | Self::ResolveNames
+        );
+        if background && owner_of(station).is_none() {
             return;
         }
 
@@ -1131,7 +1136,7 @@ impl ChatJob {
                         load_roster(station).await;
                     }
                     Err(err) => {
-                        tracing::error!("could not send a friend request: {err:#}");
+                        log_failure("could not send a friend request", &err);
                         settle_friend_request(
                             station,
                             FriendRequestStatus::Failed(err.to_string()),

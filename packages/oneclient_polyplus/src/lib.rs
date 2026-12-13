@@ -84,6 +84,15 @@ pub enum PlusError {
 }
 
 impl PlusError {
+    pub fn is_expected(&self) -> bool {
+        matches!(
+            self,
+            Self::NoAccount | Self::OfflineAccount | Self::ConsentRequired | Self::NotConnected
+        )
+    }
+}
+
+impl PlusError {
     #[must_use]
     pub fn status(&self) -> Option<u16> {
         match self {

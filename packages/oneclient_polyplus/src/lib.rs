@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
+use oneclient_auth::AuthError;
 use oneclient_common::constants;
 use oneclient_events::EventBus;
 use oneclient_net::RequestError;
@@ -35,7 +36,7 @@ static CLIENT: std::sync::OnceLock<Arc<PlusClient>> = std::sync::OnceLock::new()
 #[derive(Debug, thiserror::Error)]
 pub enum PlusError {
     #[error(transparent)]
-    Auth(#[from] oneclient_auth::AuthError),
+    Auth(#[from] AuthError),
 
     #[error("no Microsoft account is signed in")]
     NoAccount,
@@ -87,7 +88,11 @@ impl PlusError {
     pub fn is_expected(&self) -> bool {
         matches!(
             self,
-            Self::NoAccount | Self::OfflineAccount | Self::ConsentRequired | Self::NotConnected
+            Self::NoAccount
+                | Self::OfflineAccount
+                | Self::ConsentRequired
+                | Self::NotConnected
+                | Self::Auth(AuthError::OfflineRequiresMicrosoft)
         )
     }
 }

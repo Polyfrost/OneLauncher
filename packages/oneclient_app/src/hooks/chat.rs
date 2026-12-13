@@ -1014,17 +1014,6 @@ pub enum ChatJob {
 
 impl ChatJob {
     pub async fn run(self, station: Station) {
-        let background = matches!(
-            self,
-            Self::Resync { .. }
-                | Self::Roster { .. }
-                | Self::MoreConversations
-                | Self::ResolveNames
-        );
-        if background && owner_of(station).is_none() {
-            return;
-        }
-
         match self {
             Self::Resync { floored } => {
                 resync(station, floored.then_some(RESYNC_FLOOR)).await;

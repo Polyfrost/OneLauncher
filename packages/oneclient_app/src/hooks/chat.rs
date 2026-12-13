@@ -8,6 +8,7 @@ use freya::radio::RadioStation;
 use oneclient_auth::MinecraftAccount;
 use oneclient_common::GameLoader;
 use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
+use oneclient_core::SentryExclusion;
 use uuid::Uuid;
 
 use oneclient_polyplus::{
@@ -111,7 +112,7 @@ fn owner_of(station: Station) -> Option<Uuid> {
 }
 
 fn log_failure(context: &str, error: &PlusError) {
-    if error.is_expected() {
+    if error.is_sentry_excluded() {
         tracing::warn!("{context}: {error:#}");
     } else {
         tracing::error!("{context}: {error:#}");
@@ -1014,6 +1015,13 @@ pub enum ChatJob {
 
 impl ChatJob {
     pub async fn run(self, station: Station) {
+        if !matches!(self, Self::SwitchOwner { .. }) && owner_of(station).is_none() {
+            if matches!(self, Self::SetStatus { .. }) {
+                STATUS_UNSAVED.fetch_sub(1, Ordering::SeqCst);
+            }
+            return;
+        }
+
         match self {
             Self::Resync { floored } => {
                 resync(station, floored.then_some(RESYNC_FLOOR)).await;

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use oneclient_db::DbPool;
 use oneclient_db::dao::game_session as session_dao;
@@ -20,9 +21,9 @@ pub(crate) struct ServerJoin {
 pub(crate) type SessionId = String;
 
 pub(crate) fn parse_server_join(line: &str) -> Option<ServerJoin> {
-    let rest = super::log_replay::log_message(line)?
-        .strip_prefix("Connecting to ")?
-        .trim();
+    const MARKER: &str = "Connecting to ";
+    let idx = line.find(MARKER)?;
+    let rest = line[idx + MARKER.len()..].trim();
     if rest.is_empty() {
         return None;
     }
@@ -49,11 +50,43 @@ pub(crate) fn parse_server_join(line: &str) -> Option<ServerJoin> {
     })
 }
 
+const PRESENCE_LEAVE_MARKERS: &[&str] = &[
+    "Connection lost",
+    "Lost connection to server",
+    "Client disconnected with reason",
+    "Disconnected from server",
+    "Couldn't connect to server",
+    "Starting integrated minecraft server",
+];
+
+fn log_message(line: &str) -> Option<&str> {
+    if !line.starts_with('[') {
+        return None;
+    }
+    let (_, message) = line.split_once("]: ")?;
+    (!message.starts_with("[CHAT]")).then_some(message)
+}
+
+fn parse_presence_join(line: &str) -> Option<ServerJoin> {
+    log_message(line)
+        .filter(|message| message.starts_with("Connecting to "))
+        .and_then(parse_server_join)
+}
+
+fn is_presence_leave_marker(line: &str) -> bool {
+    log_message(line).is_some_and(|message| {
+        PRESENCE_LEAVE_MARKERS
+            .iter()
+            .any(|marker| message.starts_with(marker))
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct GamePresence {
     discord: DiscordRpc,
     cluster: String,
     mc_version: String,
+    showing_server: Arc<AtomicBool>,
 }
 
 impl GamePresence {
@@ -62,11 +95,24 @@ impl GamePresence {
             discord,
             cluster,
             mc_version,
+            showing_server: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub(crate) fn start(&self) {
+        self.showing_server.store(false, Ordering::Relaxed);
         self.discord.set_presence(self.playing(None));
+    }
+
+    fn observe(&self, line: &str) {
+        if let Some(join) = parse_presence_join(line) {
+            self.showing_server.store(true, Ordering::Relaxed);
+            self.show(Some(Location::server(&join.host)));
+        } else if is_presence_leave_marker(line)
+            && self.showing_server.swap(false, Ordering::Relaxed)
+        {
+            self.show(None);
+        }
     }
 
     fn show(&self, location: Option<Location>) {
@@ -173,20 +219,18 @@ impl SessionRecorder {
     }
 
     pub(crate) async fn observe(&self, line: &str) {
+        if let Some(presence) = &self.presence {
+            presence.observe(line);
+        }
+
         if let Some(join) = parse_server_join(line) {
             self.open(join).await;
-            return;
-        }
-        let close_span = super::log_replay::is_leave_marker(line);
-        let clear_presence = super::log_replay::is_presence_leave_marker(line);
-        if close_span || clear_presence {
-            self.leave(close_span, clear_presence).await;
+        } else if super::log_replay::is_leave_marker(line) {
+            self.close_open().await;
         }
     }
 
     async fn open(&self, join: ServerJoin) {
-        self.show(Some(Location::server(&join.host)));
-
         let mut open = self.open_server.lock().await;
         if let Some(prev) = open.take()
             && let Err(err) = session_dao::finish_server(&self.db, &prev).await
@@ -203,22 +247,8 @@ impl SessionRecorder {
         }
     }
 
-    fn show(&self, location: Option<Location>) {
-        if let Some(presence) = &self.presence {
-            presence.show(location);
-        }
-    }
-
-    async fn leave(&self, close_span: bool, clear_presence: bool) {
-        let mut open = self.open_server.lock().await;
-        if open.is_none() {
-            return;
-        }
-        if clear_presence {
-            self.show(None);
-        }
-        if close_span
-            && let Some(prev) = open.take()
+    async fn close_open(&self) {
+        if let Some(prev) = self.open_server.lock().await.take()
             && let Err(err) = session_dao::finish_server(&self.db, &prev).await
         {
             tracing::warn!(error = %err, "failed to close server row");
@@ -282,7 +312,7 @@ mod tests {
 
     #[test]
     fn parses_host_without_port() {
-        let join = parse_server_join("[12:00:00] [Client thread/INFO] [minecraft/GuiConnecting]: Connecting to play.example.com").expect("should parse");
+        let join = parse_server_join("Connecting to play.example.com").expect("should parse");
         assert_eq!(join.host, "play.example.com");
         assert_eq!(join.port, None);
     }
@@ -294,7 +324,13 @@ mod tests {
     }
 
     #[test]
-    fn ignores_chat_and_unprefixed_lines() {
+    fn presence_join_needs_a_logger_line() {
+        let join = parse_presence_join(
+            "[12:00:00] [Client thread/INFO] [minecraft/GuiConnecting]: Connecting to play.example.com",
+        )
+        .expect("should parse");
+        assert_eq!(join.host, "play.example.com");
+
         for line in [
             "[12:00:00] [Render thread/INFO]: [CHAT] Connecting to evil.example.com, 25565",
             "[12:00:00] [Render thread/INFO]: [CHAT] <Bob> Connecting to evil.example.com, 25565",
@@ -303,8 +339,42 @@ mod tests {
             "Connecting to evil.example.com, 25565",
             "\tConnecting to evil.example.com, 25565",
         ] {
-            assert!(parse_server_join(line).is_none(), "{line}");
+            assert!(parse_presence_join(line).is_none(), "{line}");
         }
+    }
+
+    #[test]
+    fn presence_leave_markers_skip_chat_and_renderer_reloads() {
+        for line in [
+            "[12:00:00] [Server Connector #1/ERROR]: Couldn't connect to server",
+            "[12:00:00] [Server thread/INFO]: Starting integrated minecraft server version 1.21.11",
+            "[12:00:00] [Render thread/WARN]: Client disconnected with reason: Disconnected",
+        ] {
+            assert!(is_presence_leave_marker(line), "{line}");
+        }
+        for line in [
+            "[12:00:00] [Render thread/INFO]: Stopping worker threads",
+            "[12:00:00] [Render thread/INFO]: Stopping!",
+            "[12:00:00] [Render thread/INFO]: [CHAT] Disconnected from server",
+            "[12:00:00] [Render thread/INFO]: <Bob> Lost connection to server",
+            "Disconnected from server",
+        ] {
+            assert!(!is_presence_leave_marker(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn presence_tracks_its_own_server() {
+        let presence = GamePresence::new(DiscordRpc::spawn(false), "A".into(), "1.21.11".into());
+        let showing = || presence.showing_server.load(Ordering::Relaxed);
+
+        presence.observe("[12:00:00] [Render thread/INFO]: Connecting to mc.hypixel.net, 25565");
+        assert!(showing());
+        presence.observe("[12:01:00] [Render thread/INFO]: Stopping worker threads");
+        presence.observe("[12:02:00] [Render thread/INFO]: [CHAT] Disconnected from server");
+        assert!(showing());
+        presence.observe("[12:03:00] [Render thread/INFO]: Disconnected from server");
+        assert!(!showing());
     }
 
     #[test]

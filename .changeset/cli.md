@@ -1,5 +1,5 @@
 ---
-default: major
+default: minor
 ---
 
 # Added a CLI

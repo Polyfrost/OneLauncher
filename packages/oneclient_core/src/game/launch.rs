@@ -409,7 +409,8 @@ async fn start(
         state.games.set_natives(cluster_id, dir);
     }
 
-    let native_ok = crate::game::natives::native_java_ok(&version_info);
+    let native_ok = crate::game::natives::native_java_ok(&version_info)
+        && !crate::game::natives::mods_need_fallback_java(&cluster).await;
     let required_major =
         crate::clusters::java_override::effective_java_major(state, &cluster, &version_info).await;
     let pinned = state

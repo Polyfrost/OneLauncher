@@ -18,15 +18,12 @@ use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
 use crate::packages::dependencies::artifact_path;
+use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
     LiveSync, PackageStore, artifact_absolute_path, drop_unmanaged_mod, evict_if_unused,
     try_unlink_materialized,
 };
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
-use crate::packages::{
-    DisableRoot, JarDependencies, apply_loader_dependency_overrides, disable_impact,
-    read_jar_dependencies,
-};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
 
@@ -537,7 +534,6 @@ pub async fn install_bundle(
     )
     .await?;
     restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
-    disable_user_mods_bundles_break(cluster_id, &installed, ctx).await?;
     Ok(installed)
 }
 
@@ -870,143 +866,6 @@ async fn supersede_outdated_user_copies(
     }
 
     Ok(())
-}
-
-/// A bundle update can bring in a mod that refuses to load beside one the user
-/// added, and the game then fails to start, so the user's mod is switched off
-/// and they are told which one and why. Only the bundle files in `changed` are
-/// checked so a launch that brings nothing new reads no jars, except for one
-/// pass over every bundle file per cluster that catches clashes installed
-/// before this check existed
-pub async fn disable_user_mods_bundles_break(
-    cluster_id: i64,
-    changed: &[String],
-    ctx: &ContentCtx,
-) -> ContentResult<()> {
-    let first_pass = format!("{EXISTING_CLASH_CHECK}:{cluster_id}");
-    let check_all = !migration_dao::is_applied(&ctx.db, &first_pass).await?;
-    if (changed.is_empty() && !check_all) || bisect_dao::is_active(&ctx.db, cluster_id).await? {
-        return Ok(());
-    }
-    disable_clashing_user_mods(cluster_id, changed, check_all, ctx).await?;
-    if check_all {
-        migration_dao::mark_applied(&ctx.db, &first_pass).await?;
-    }
-    Ok(())
-}
-
-const EXISTING_CLASH_CHECK: &str = "disable-user-mods-bundles-break";
-
-async fn disable_clashing_user_mods(
-    cluster_id: i64,
-    changed: &[String],
-    check_all: bool,
-    ctx: &ContentCtx,
-) -> ContentResult<()> {
-    let tracked: std::collections::HashMap<String, Option<String>> =
-        bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
-            .await?
-            .into_iter()
-            .map(|row| (row.hash, row.bundle_name))
-            .collect();
-    let (bundled, mine): (Vec<LinkedArtifactInfo>, Vec<LinkedArtifactInfo>) =
-        PackageStore::list_linked_artifacts(cluster_id, ctx)
-            .await?
-            .into_iter()
-            .filter(|link| link.enabled && link.content_type == ContentType::Mod)
-            .partition(|link| tracked.contains_key(&link.hash));
-    let bundled: Vec<LinkedArtifactInfo> = bundled
-        .into_iter()
-        .filter(|link| check_all || changed.contains(&link.hash))
-        .collect();
-    if bundled.is_empty() || mine.is_empty() {
-        return Ok(());
-    }
-
-    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    let loader_overrides: Option<serde_json::Value> = match overrides::cluster_root(&cluster) {
-        Ok(root) => polyio::read(root.join("config/fabric_loader_dependencies.json"))
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
-        Err(_) => None,
-    };
-    let with_dependencies = async |links: Vec<LinkedArtifactInfo>| {
-        let mut out = Vec::with_capacity(links.len());
-        for link in links {
-            if let Some(jar) = artifact_path(&link.hash, ctx).await {
-                let mut deps = read_jar_dependencies(&jar).await;
-                if let Some(file) = &loader_overrides {
-                    apply_loader_dependency_overrides(&mut deps, file);
-                }
-                out.push((link, deps));
-            }
-        }
-        out
-    };
-    let bundled = with_dependencies(bundled).await;
-    let mine = with_dependencies(mine).await;
-
-    for (user, bundle) in clashing_user_mods(&bundled, &mine) {
-        let user_name = user.display_name.as_deref().unwrap_or(&user.file_name);
-        let bundle_mod = bundle.display_name.as_deref().unwrap_or(&bundle.file_name);
-        tracing::info!(
-            cluster_id,
-            hash = %user.hash,
-            user_mod = user_name,
-            bundle_mod,
-            "switching off the user's mod that cannot load beside a bundle mod"
-        );
-        let dependents =
-            disable_impact(cluster_id, &[DisableRoot::Artifact(user.hash.clone())], ctx)
-                .await
-                .map(|impact| impact.required)
-                .unwrap_or_default();
-        let hashes: Vec<String> = std::iter::once(user.hash.clone())
-            .chain(dependents.iter().map(|dep| dep.hash.clone()))
-            .collect();
-        if let Err(err) = PackageStore::disable_artifacts(cluster_id, &hashes, &[], ctx).await {
-            tracing::warn!(hash = %user.hash, error = %format!("{err:#}"), "failed to switch off a mod that clashes with a bundle mod");
-            continue;
-        }
-        let source = match tracked.get(&bundle.hash).cloned().flatten() {
-            Some(bundle_name) => format!("{bundle_mod} from the {bundle_name} bundle"),
-            None => bundle_mod.to_string(),
-        };
-        let also = if dependents.is_empty() {
-            String::new()
-        } else {
-            let names: Vec<&str> = dependents.iter().map(|dep| dep.name.as_str()).collect();
-            format!(" {} needed it and were turned off too.", names.join(", "))
-        };
-        ctx.events
-            .notify(format!("Turned off {user_name}"))
-            .body(format!(
-                "{user_name} cannot run together with {source}, so it was disabled to let the game start.{also} Turn {bundle_mod} off first if you want to use {user_name} instead."
-            ))
-            .send();
-    }
-
-    Ok(())
-}
-
-fn clashing_user_mods<'a, T>(
-    bundled: &'a [(T, JarDependencies)],
-    mine: &'a [(T, JarDependencies)],
-) -> Vec<(&'a T, &'a T)> {
-    let clash = |a: &JarDependencies, b: &JarDependencies| {
-        a.breaks.iter().any(|id| b.provides.contains(id))
-    };
-    mine.iter()
-        .filter_map(|(user, user_deps)| {
-            bundled
-                .iter()
-                .find(|(_, bundle_deps)| {
-                    clash(bundle_deps, user_deps) || clash(user_deps, bundle_deps)
-                })
-                .map(|(bundle, _)| (user, bundle))
-        })
-        .collect()
 }
 
 fn ships_newer(shipped: &VersionDetail, copy: &LinkedArtifactInfo) -> bool {
@@ -1747,7 +1606,6 @@ pub async fn install_cluster_bundles(
         deadline => deadline,
     };
     let accepted = accepted_bundles(cluster_id, ctx).await?;
-    let mut changed = Vec::new();
     for archive in &archives {
         let taken = takes_bundle(archive, &accepted);
         let installed = install_enabled_bundle_files(
@@ -1760,10 +1618,8 @@ pub async fn install_cluster_bundles(
             installed = installed.len(),
             "installed bundle files"
         );
-        changed.extend(installed);
     }
-    restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
-    disable_user_mods_bundles_break(cluster_id, &changed, ctx).await
+    restore_needed_hidden_libraries(cluster_id, &archives, ctx).await
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
@@ -2110,32 +1966,6 @@ pub async fn delete_artifact(cluster_id: i64, hash: &str, ctx: &ContentCtx) -> C
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn jar(provides: &[&str], breaks: &[&str]) -> JarDependencies {
-        JarDependencies {
-            provides: provides.iter().map(|id| id.to_string()).collect(),
-            breaks: breaks.iter().map(|id| id.to_string()).collect(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn user_mods_clash_whichever_side_declares_the_break() {
-        let bundled = [
-            ("cwb", jar(&["cwb"], &["fullscreenfix"])),
-            ("sodium", jar(&["sodium"], &[])),
-        ];
-        let mine = [
-            ("fullscreenfix", jar(&["fullscreenfix"], &[])),
-            ("chloride", jar(&["chloride"], &["cwb"])),
-            ("zoomify", jar(&["zoomify"], &["optifine"])),
-        ];
-        let clashes: Vec<_> = clashing_user_mods(&bundled, &mine)
-            .into_iter()
-            .map(|(user, bundle)| (*user, *bundle))
-            .collect();
-        assert_eq!(clashes, [("fullscreenfix", "cwb"), ("chloride", "cwb")]);
-    }
     use crate::bundles::types::BundleFileType;
     use oneclient_common::domain::ContentType;
     use oneclient_db::models::ClusterBundleOverrideRow;

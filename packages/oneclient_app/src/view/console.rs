@@ -13,7 +13,7 @@ use crate::components::{Button, Icon, IconType, LogViewer, Segment, SegmentedCon
 use crate::hooks::{OverlayClaims, use_provide_search_targets, use_search_targets};
 use crate::i18n::{t, tf};
 use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
-use crate::theme::{colors, text_size};
+use crate::theme::{colors, text_size, ui_scale};
 use crate::view::single_window::{Claim, SingleWindow};
 
 /// Old lines are dropped from the front this window can be left open for a whole session
@@ -52,6 +52,7 @@ fn window_config() -> WindowConfig {
         )))
         .with_size(1000., 640.)
         .with_min_size(520., 320.)
+        .with_custom_scale_factor(ui_scale())
         .with_background(colors::page())
         // Native decorations a developer tool is not worth a second bespoke titlebar
         .with_decorations(true)

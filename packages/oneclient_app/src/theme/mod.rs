@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use freya::prelude::*;
@@ -29,6 +30,8 @@ thread_local! {
         RefCell::new(load_themes().into_iter().map(Rc::new).collect());
     static SCALE_FACTOR: Cell<f32> = const { Cell::new(1.) };
 }
+
+static UI_SCALE: AtomicU64 = AtomicU64::new(1f64.to_bits());
 
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct Theme {
@@ -445,6 +448,27 @@ pub fn mono_font() -> String {
 
 pub fn set_scale_factor(scale: f32) {
     SCALE_FACTOR.set(scale);
+}
+
+/// The launcher's own UI scale, multiplied with the OS display scale by every window
+pub fn ui_scale() -> f64 {
+    f64::from_bits(UI_SCALE.load(Ordering::Relaxed))
+}
+
+pub fn set_ui_scale(scale: f64) {
+    UI_SCALE.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+/// Rescales every open window, windows opened later pick it up from [`ui_scale`]
+pub fn apply_ui_scale(scale: f64) {
+    set_ui_scale(scale);
+    drop(
+        Platform::get().post_callback(move |ctx: &mut RendererContext| {
+            for window in ctx.windows.values_mut() {
+                window.set_custom_scale_factor(scale);
+            }
+        }),
+    );
 }
 
 pub fn text_size(size: f32) -> f32 {

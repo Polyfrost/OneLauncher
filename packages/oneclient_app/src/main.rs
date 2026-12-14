@@ -5,7 +5,7 @@
 #![recursion_limit = "256"]
 
 use freya::prelude::*;
-use oneclient_app::state::{AppState, LauncherInit};
+use oneclient_app::state::{AppState, AsyncStatus, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,
     EssentialConfirmOverlay, EssentialGuardState, EventPump, LinkConfirmState, StartMaximizedState,
@@ -114,7 +114,9 @@ impl App for OneClientApp {
 
         let mut palette_revision = use_state(|| 0u32);
         theme::colors::bind_revision(palette_revision);
-        let appearance = use_settings_snapshot().settings;
+        let snapshot = use_settings_snapshot();
+        let settings_ready = snapshot.status == AsyncStatus::Ready;
+        let appearance = snapshot.settings;
         let platform = Platform::get().current_window();
         #[cfg(target_os = "linux")]
         use_hook(move || {
@@ -147,6 +149,14 @@ impl App for OneClientApp {
         let theme_id = theme::system_aware(&appearance.theme, system_dark);
         theme::colors::apply(&theme_id, appearance.accent_color.as_deref());
         theme::set_scale_factor(scale_factor);
+        let ui_scale = settings_ready.then(|| appearance.ui_scale_factor().to_bits());
+        use_side_effect_with_deps(&ui_scale, |scale| {
+            if let Some(scale) = *scale
+                && scale != theme::ui_scale().to_bits()
+            {
+                theme::apply_ui_scale(f64::from_bits(scale));
+            }
+        });
         let deps = (theme_id, appearance.accent_color, scale_factor.to_bits());
         use_side_effect_with_deps(&deps, move |_| {
             *palette_revision.write() += 1;
@@ -286,6 +296,7 @@ fn main() {
 
     theme::colors::apply(&settings.theme, settings.accent_color.as_deref());
     translations::init(settings.language.clone());
+    theme::set_ui_scale(settings.ui_scale_factor());
 
     let start_maximized = settings.start_maximized;
     let show_tray_icon = settings.show_tray_icon;
@@ -352,6 +363,7 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
             "../icons/128x128.png"
         )))
         .with_size(1200., 800.)
+        .with_custom_scale_factor(theme::ui_scale())
         .with_min_size(800., 600.)
         .with_transparency(false)
         .with_background(Color::BLACK)

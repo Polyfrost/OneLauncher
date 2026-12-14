@@ -2404,6 +2404,8 @@
   "oneclient.settings.launcher.terms.title": "Terms & Privacy",
   "oneclient.settings.launcher.tray_icon.description": "Show OneClient in the system tray or menu bar. Applies on restart.",
   "oneclient.settings.launcher.tray_icon.title": "Show Tray Icon",
+  "oneclient.settings.launcher.ui_scale.description": "Make text and controls in every launcher window smaller or larger.",
+  "oneclient.settings.launcher.ui_scale.title": "UI Scale",
   "oneclient.settings.minecraft.browser_updates.description": "What to do when content you installed from the browser has a newer version. Packs from bundles are not affected.",
   "oneclient.settings.minecraft.browser_updates.title": "Browser Package Updates",
   "oneclient.settings.minecraft.force_fullscreen.description": "Force Minecraft to start in fullscreen mode.",

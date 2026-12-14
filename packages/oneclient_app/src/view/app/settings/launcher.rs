@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_core::relocate::RelocationPlan;
-use oneclient_core::settings::{LaunchBehaviour, LauncherSettings, data_dir};
+use oneclient_core::settings::{LaunchBehaviour, LauncherSettings, data_dir, ui_scale_steps};
 use oneclient_core::storage::format_bytes;
 
 use super::{resettable, section_header, settings_page, settings_row};
@@ -54,6 +54,11 @@ impl Component for SettingsLauncher {
             move || v
         });
 
+        let ui_scale = use_state({
+            let v = settings.ui_scale_percent();
+            move || v
+        });
+
         let launch_behaviour = use_state({
             let v = settings.launch_behaviour;
             move || v
@@ -69,6 +74,7 @@ impl Component for SettingsLauncher {
             let discord = *discord_rpc.read();
             let crash = *crash_reporting.read();
             let maximized = *start_maximized.read();
+            let scale = *ui_scale.read();
             let background = *run_in_background.read();
             let tray = *show_tray_icon.read();
             let behaviour = *launch_behaviour.read();
@@ -81,6 +87,7 @@ impl Component for SettingsLauncher {
                 next.discord_enabled = discord;
                 next.crash_reporting = crash;
                 next.start_maximized = maximized;
+                next.ui_scale = scale;
                 next.run_in_background = background;
                 next.show_tray_icon = tray;
                 next.launch_behaviour = behaviour;
@@ -131,6 +138,12 @@ impl Component for SettingsLauncher {
                     start_maximized,
                     defaults.start_maximized,
                 ),
+            ))
+            .child(settings_row(
+                IconType::Maximize01,
+                t("oneclient.settings.launcher.ui_scale.title"),
+                t("oneclient.settings.launcher.ui_scale.description"),
+                resettable(ui_scale_field(ui_scale), ui_scale, defaults.ui_scale),
             ))
             .child(settings_row(
                 IconType::File02,
@@ -201,6 +214,20 @@ fn launch_behaviour_field(mut selected: State<LaunchBehaviour>) -> impl IntoElem
         .on_select(move |idx: usize| {
             if let Some(behaviour) = LaunchBehaviour::ALL.get(idx).copied() {
                 selected.set(behaviour);
+            }
+        })
+}
+
+fn ui_scale_field(mut selected: State<u32>) -> impl IntoElement {
+    let steps: Vec<u32> = ui_scale_steps().collect();
+    let options = steps.iter().map(|step| format!("{step}%")).collect();
+
+    Dropdown::new(format!("{}%", selected.read()), options)
+        .width(Size::px(220.))
+        .height(Size::px(34.))
+        .on_select(move |idx: usize| {
+            if let Some(step) = steps.get(idx).copied() {
+                selected.set(step);
             }
         })
 }
@@ -568,6 +595,17 @@ inventory::submit! {
         title: "oneclient.settings.launcher.start_maximized.title",
         description: "oneclient.settings.launcher.start_maximized.description",
         keywords: &["maximized", "window", "fullscreen", "startup"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.ui_scale",
+        icon: IconType::Maximize01,
+        title: "oneclient.settings.launcher.ui_scale.title",
+        description: "oneclient.settings.launcher.ui_scale.description",
+        keywords: &["scale", "zoom", "size", "dpi", "text", "bigger", "smaller"],
         route: Route::SettingsLauncher {},
     }
 }

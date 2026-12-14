@@ -23,7 +23,7 @@ use super::parts::{
 use super::preview::{HistoryList, RightColumn};
 use crate::components::{
     Button, Dropdown, Icon, IconType, ScrollArea, ScrollAreaCtx, Spinner, TextInput,
-    centered_spinner,
+    centered_spinner, dropped_skin,
 };
 use crate::hooks::wardrobe::{
     CosmeticBundleKeys as BundleKeys, MojangLookQuery, OutfitsQuery, PlusCosmeticsQuery,
@@ -1074,6 +1074,18 @@ impl Component for WardrobeBody {
             deleting: use_state(|| None::<(Selection, String, WardrobeAction)>),
             action,
         };
+
+        let skin_dropped = dropped_skin().read().is_some();
+        use_side_effect_with_deps(&skin_dropped, move |&skin_dropped| {
+            if skin_dropped {
+                let (mut section, mut show_cart, mut status, mut adding_skin) =
+                    (section, shared.show_cart, shared.status, shared.adding_skin);
+                section.set(Section::Skins);
+                show_cart.set(false);
+                status.set(None);
+                adding_skin.set(true);
+            }
+        });
 
         let look = settled_or_loading(&look_query);
         let plus = settled_or_loading(&plus_query);

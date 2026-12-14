@@ -893,6 +893,31 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
     )
     .await
     .unwrap();
+    oneclient_db::dao::applied_migration::mark_applied(
+        &state.services.db,
+        &format!("disable-user-mods-bundles-break:{}", cluster.id),
+    )
+    .await
+    .unwrap();
+    let hates_library = serde_json::json!({
+        "schemaVersion": 1,
+        "id": "hates_library",
+        "version": "1.0.0",
+        "breaks": { "library": "*" },
+    });
+    common::write_archive(
+        &cluster
+            .dir()
+            .unwrap()
+            .join("mods")
+            .join("hates_library.jar"),
+        vec![(
+            "fabric.mod.json",
+            serde_json::to_vec(&hates_library).unwrap(),
+        )],
+    )
+    .await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
     let ctx = state.services.content();
     for project in ["base", "library", "orphan"] {
         let link = linked(&state, cluster.id, &format!("{project}.jar")).await;
@@ -930,6 +955,12 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
     assert!(
         !linked(&state, cluster.id, "orphan.jar").await.enabled,
         "nothing enabled needs it, so the disable may have been the user's"
+    );
+    assert!(
+        !linked(&state, cluster.id, "hates_library.jar")
+            .await
+            .enabled,
+        "a restored library is checked against the user's mods"
     );
     assert_eq!(override_ids(&state, cluster.id).await, vec!["orphan"]);
 }
@@ -987,7 +1018,9 @@ async fn a_new_bundle_mod_switches_off_only_the_user_mod_it_breaks() {
         oneclient_content::bundles::disable_user_mods_bundles_break(cluster.id, changed, &ctx)
             .await
             .unwrap();
-        linked(&state, cluster.id, "fullscreenfix.jar").await.enabled
+        linked(&state, cluster.id, "fullscreenfix.jar")
+            .await
+            .enabled
     };
     let fullscreenfix = linked(&state, cluster.id, "fullscreenfix.jar").await.hash;
 
@@ -1023,4 +1056,49 @@ async fn a_new_bundle_mod_switches_off_only_the_user_mod_it_breaks() {
         on_disk,
         ["cwb.jar", "needs_ffix.jar", "sodium.jar", "zoomify.jar"]
     );
+}
+
+#[tokio::test]
+async fn a_healed_bundle_mod_switches_off_the_user_mod_it_breaks() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = library_cluster(&state, "Healed Bundle", &[("target", false, &[])]).await;
+    oneclient_db::dao::applied_migration::mark_applied(
+        &state.services.db,
+        &format!("disable-user-mods-bundles-break:{}", cluster.id),
+    )
+    .await
+    .unwrap();
+    let hates_target = serde_json::json!({
+        "schemaVersion": 1,
+        "id": "hates_target",
+        "version": "1.0.0",
+        "breaks": { "target": "*" },
+    });
+    common::write_archive(
+        &cluster.dir().unwrap().join("mods").join("hates_target.jar"),
+        vec![(
+            "fabric.mod.json",
+            serde_json::to_vec(&hates_target).unwrap(),
+        )],
+    )
+    .await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    let ctx = state.services.content();
+    let target = linked(&state, cluster.id, "target.jar").await.hash;
+    PackageStore::set_artifact_enabled_to(cluster.id, &target, false, &ctx)
+        .await
+        .unwrap();
+
+    let archives = state
+        .bundles
+        .archives_for(&ctx, "1.21.1", GameLoader::Fabric)
+        .await
+        .unwrap();
+    oneclient_content::bundles::heal_bundle_activity(cluster.id, &archives, &ctx)
+        .await
+        .unwrap();
+
+    assert!(linked(&state, cluster.id, "target.jar").await.enabled);
+    assert!(!linked(&state, cluster.id, "hates_target.jar").await.enabled);
 }

@@ -23,10 +23,7 @@ use crate::packages::store::{
     try_unlink_materialized,
 };
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
-use crate::packages::{
-    DisableRoot, JarDependencies, apply_loader_dependency_overrides, disable_impact,
-    read_jar_dependencies,
-};
+use crate::packages::{DisableRoot, JarDependencies, disable_impact, read_jar_dependencies};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
 
@@ -635,6 +632,7 @@ async fn restore_needed_hidden_libraries(
     }
 
     let mut pending = Vec::new();
+    let mut restored = Vec::new();
     for (hash, package_id) in candidates {
         if let Some(jar) = artifact_path(&hash, ctx).await {
             pending.push((hash, package_id, read_jar_dependencies(&jar).await));
@@ -664,6 +662,10 @@ async fn restore_needed_hidden_libraries(
             package_id,
             "switched a hidden library other mods need back on"
         );
+        restored.push(hash);
+    }
+    if !restored.is_empty() {
+        disable_user_mods_bundles_break_logged(cluster_id, &restored, ctx).await;
     }
 
     Ok(())
@@ -937,23 +939,11 @@ async fn disable_clashing_user_mods(
         return Ok(());
     }
 
-    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    let loader_overrides: Option<serde_json::Value> = match overrides::cluster_root(&cluster) {
-        Ok(root) => polyio::read(root.join("config/fabric_loader_dependencies.json"))
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
-        Err(_) => None,
-    };
     let with_dependencies = async |links: Vec<LinkedArtifactInfo>| {
         let mut out = Vec::with_capacity(links.len());
         for link in links {
             if let Some(jar) = artifact_path(&link.hash, ctx).await {
-                let mut deps = read_jar_dependencies(&jar).await;
-                if let Some(file) = &loader_overrides {
-                    apply_loader_dependency_overrides(&mut deps, file);
-                }
-                out.push((link, deps));
+                out.push((link, read_jar_dependencies(&jar).await));
             }
         }
         out
@@ -1075,6 +1065,7 @@ async fn heal_bundle_activity_among(
         .filter_map(|row| row.package_id.clone())
         .collect();
 
+    let mut healed = Vec::new();
     for row in &tracked {
         let Some((bundle_name, package_id, is_hidden)) =
             heal_restores(row, &hidden, &overrides, &live_packages)
@@ -1100,6 +1091,10 @@ async fn heal_bundle_activity_among(
         }
 
         live_packages.insert(package_id.to_string());
+        healed.push(row.hash.clone());
+    }
+    if !healed.is_empty() {
+        disable_user_mods_bundles_break_logged(cluster_id, &healed, ctx).await;
     }
 
     Ok(())

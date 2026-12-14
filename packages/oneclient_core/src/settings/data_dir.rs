@@ -132,7 +132,7 @@ pub fn unreachable(dir: &Path) -> Option<std::io::Error> {
     }
 
     match std::fs::metadata(dir) {
-        Ok(meta) if meta.is_dir() => None,
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(dir).err(),
         Ok(_) => Some(std::io::Error::new(
             std::io::ErrorKind::NotADirectory,
             "not a folder",
@@ -155,11 +155,35 @@ async fn prepare(picked: Option<&Path>) -> Result<Option<PathBuf>, String> {
     Ok(Some(checked.path))
 }
 
+async fn prepare_existing(picked: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let chosen = match picked {
+        Some(dir)
+            if polyio::try_exists(dir.join(paths::DATABASE_FILE))
+                .await
+                .unwrap_or(false) =>
+        {
+            Some(check_exact(dir).await?.path)
+        }
+        _ => prepare(picked).await?,
+    };
+
+    let target = chosen.clone().map_or_else(default_path, Ok)?;
+    if crate::relocate::incomplete(&target) {
+        return Err(format!(
+            "A move into {} never finished, so it doesn't hold all your data. Choose another folder.",
+            target.display()
+        ));
+    }
+
+    Ok(chosen)
+}
+
 pub async fn switch(picked: Option<&Path>) -> Result<Option<PathBuf>, String> {
-    let chosen = prepare(picked).await?;
+    let chosen = prepare_existing(picked).await?;
 
     let mut settings = load_settings(None).await;
     settings.data_dir.clone_from(&chosen);
+    settings.previous_data_dir = None;
 
     save_settings(&settings)
         .await
@@ -469,5 +493,57 @@ mod tests {
         assert_eq!(std::fs::read_dir(&old).unwrap().count(), 1);
 
         std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[tokio::test]
+    async fn an_existing_data_folder_is_used_whatever_its_name() {
+        let root = polyio::testing::ScratchDir::new("data_dir_named");
+        let data = root.join("MC Data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(paths::DATABASE_FILE), b"db").unwrap();
+
+        assert_eq!(
+            prepare_existing(Some(&data)).await.unwrap(),
+            Some(data.clone())
+        );
+        assert!(!data.join(FOLDER_NAME).exists());
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[tokio::test]
+    async fn a_half_moved_folder_is_not_used() {
+        let root = polyio::testing::ScratchDir::new("data_dir_half_moved");
+        let half = root.join(FOLDER_NAME);
+        std::fs::create_dir_all(&half).unwrap();
+        std::fs::write(half.join(crate::relocate::IN_PROGRESS_MARKER), b"").unwrap();
+
+        assert!(prepare_existing(Some(&half)).await.is_err());
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_folder_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = polyio::testing::ScratchDir::new("data_dir_locked_self");
+        let locked = root.join(FOLDER_NAME);
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let blocked = std::fs::read_dir(&locked).is_err();
+        let result = unreachable(&locked);
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(root.path()).ok();
+
+        if blocked {
+            assert_eq!(
+                result.map(|err| err.kind()),
+                Some(std::io::ErrorKind::PermissionDenied)
+            );
+        }
     }
 }

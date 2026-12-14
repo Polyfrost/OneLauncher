@@ -1518,6 +1518,42 @@ impl Actions {
         });
     }
 
+    pub fn import_game_settings(&self, cluster_id: ClusterId, folders: Vec<PathBuf>) {
+        if folders.is_empty() {
+            return;
+        }
+        spawn_global(async move {
+            let Ok(state) = launcher::state() else { return };
+            for folder in folders {
+                let imported = off_ui({
+                    let state = state.clone();
+                    let folder = folder.clone();
+                    async move {
+                        oneclient_core::game::import_game_settings(&state, cluster_id, &folder)
+                            .await
+                    }
+                })
+                .await;
+                match imported {
+                    Ok(report) => tracing::info!(
+                        cluster_id,
+                        folder = %folder.display(),
+                        copied = report.copied,
+                        kept = report.kept,
+                        "imported game settings"
+                    ),
+                    Err(err) => state
+                        .services
+                        .events
+                        .notify(t("oneclient.actions.settings_import_failed"))
+                        .body(err.to_string())
+                        .error()
+                        .send(),
+                }
+            }
+        });
+    }
+
     pub fn install_package(
         &self,
         cluster_id: ClusterId,

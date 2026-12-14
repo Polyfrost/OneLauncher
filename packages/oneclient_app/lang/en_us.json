@@ -213,6 +213,7 @@
   "oneclient.actions.repair.failed": "%s (repair also failed: %s)",
   "oneclient.actions.repair.started.body": "Some game files are missing. Checking and re-downloading them.",
   "oneclient.actions.repair.started.title": "Repairing installation",
+  "oneclient.actions.settings_import_failed": "Couldn't bring over the game settings",
   "oneclient.actions.share.blocked.exporting.body": "Wait for it to finish, then try again.",
   "oneclient.actions.share.blocked.exporting.title": "An export is already running",
   "oneclient.actions.share.blocked.importing.body": "Instances can't be exported while an import is running.",

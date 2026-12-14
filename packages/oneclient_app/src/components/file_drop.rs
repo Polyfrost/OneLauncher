@@ -172,8 +172,12 @@ pub fn accept_drop(
     paths: &[PathBuf],
     mut pending: State<Vec<PathBuf>>,
     mut modpacks: State<Vec<PathBuf>>,
+    mut settings: State<Vec<PathBuf>>,
     dispatch: &crate::Actions,
 ) {
+    if pending.peek().is_empty() {
+        settings.set(Vec::new());
+    }
     for path in paths {
         match extension(path).as_deref() {
             Some("mrpack") => modpacks.write().push(path.clone()),
@@ -208,6 +212,9 @@ pub fn accept_drop(
                             ))
                             .send();
                     } else {
+                        if folder_content_type(&dir).is_none() {
+                            settings.write().push(dir);
+                        }
                         pending.write().extend(files);
                     }
                 });
@@ -254,6 +261,7 @@ pub struct FileDropOverlay {
     pub hovering: State<bool>,
     pub pending: State<Vec<PathBuf>>,
     pub modpacks: State<Vec<PathBuf>>,
+    pub settings: State<Vec<PathBuf>>,
 }
 
 impl Component for FileDropOverlay {
@@ -265,6 +273,7 @@ impl Component for FileDropOverlay {
             return DropPrompt {
                 files,
                 pending: self.pending,
+                settings: self.settings,
             }
             .into_element();
         }
@@ -351,6 +360,7 @@ fn icon_badge(icon: IconType, size: f32, icon_size: f32) -> impl IntoElement {
 struct DropPrompt {
     files: Vec<PathBuf>,
     pending: State<Vec<PathBuf>>,
+    settings: State<Vec<PathBuf>>,
 }
 
 impl Component for DropPrompt {
@@ -398,6 +408,7 @@ impl Component for DropPrompt {
                 overrides,
                 dispatch,
                 pending,
+                self.settings,
             ),
         };
 
@@ -500,6 +511,7 @@ fn prompt_body(
     overrides: State<HashMap<PathBuf, ContentType>>,
     dispatch: crate::Actions,
     mut pending: State<Vec<PathBuf>>,
+    mut settings: State<Vec<PathBuf>>,
 ) -> Element {
     let cluster_idx = clusters
         .iter()
@@ -551,6 +563,7 @@ fn prompt_body(
             .cloned()
             .partition(|(_, ct)| *ct == ContentType::DataPack);
         dispatch.import_local_files(cluster_id, packages);
+        dispatch.import_game_settings(cluster_id, std::mem::take(&mut *settings.write()));
         if let Some(world) = import_world.clone()
             && !datapacks.is_empty()
         {

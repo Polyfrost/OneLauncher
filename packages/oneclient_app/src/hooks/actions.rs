@@ -42,7 +42,7 @@ use oneclient_events::{Answer, Level};
 use tokio::sync::mpsc;
 
 use crate::components::IconType;
-use crate::hooks::{GraphicsBackendQuery, PackageUpdatesQuery};
+use crate::hooks::{GraphicsBackendQuery, HasGameOptionsQuery, PackageUpdatesQuery};
 use crate::i18n::{t, tf};
 use crate::install::IncompatibleMode;
 use crate::launcher::off_ui;
@@ -1535,13 +1535,32 @@ impl Actions {
                 })
                 .await;
                 match imported {
-                    Ok(report) => tracing::info!(
-                        cluster_id,
-                        folder = %folder.display(),
-                        copied = report.copied,
-                        kept = report.kept,
-                        "imported game settings"
-                    ),
+                    Ok(report) => {
+                        tracing::info!(
+                            cluster_id,
+                            folder = %folder.display(),
+                            copied = report.copied,
+                            kept = report.kept,
+                            skipped = report.skipped,
+                            "imported game settings"
+                        );
+                        if report.skipped > 0 {
+                            state
+                                .services
+                                .events
+                                .notify(t("oneclient.actions.settings_import_skipped.title"))
+                                .body(if report.skipped == 1 {
+                                    t("oneclient.actions.settings_import_skipped.body.one")
+                                        .to_string()
+                                } else {
+                                    tf(
+                                        "oneclient.actions.settings_import_skipped.body.other",
+                                        &[&report.skipped],
+                                    )
+                                })
+                                .send();
+                        }
+                    }
                     Err(err) => state
                         .services
                         .events
@@ -1551,6 +1570,8 @@ impl Actions {
                         .send(),
                 }
             }
+            QueriesStorage::<GraphicsBackendQuery>::invalidate_all().await;
+            QueriesStorage::<HasGameOptionsQuery>::invalidate_all().await;
         });
     }
 

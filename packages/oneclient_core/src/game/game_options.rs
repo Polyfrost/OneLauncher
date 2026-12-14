@@ -89,6 +89,7 @@ pub async fn export_options(
 pub struct SettingsImport {
     pub copied: usize,
     pub kept: usize,
+    pub skipped: usize,
 }
 
 pub async fn import_game_settings(
@@ -104,13 +105,21 @@ pub async fn import_game_settings(
 }
 
 async fn copy_settings(src: &Path, game_dir: &Path) -> LauncherResult<SettingsImport> {
-    let mut report = SettingsImport::default();
-    for file in collect_settings(src).await?.files {
+    let scan = collect_settings(src).await?;
+    let mut report = SettingsImport {
+        skipped: scan.skipped.len(),
+        ..SettingsImport::default()
+    };
+    for file in scan.files {
         let dest = game_dir.join(polyio::sanitize_path(&file.path));
         if file.path == OPTIONS_NAME
             && let Ok(existing) = polyio::read_to_string(&dest).await
         {
             let incoming = polyio::read_to_string(&file.source).await?;
+            let backup = dest.with_extension("txt.bak");
+            if !polyio::try_exists(&backup).await? {
+                polyio::write_atomic(&backup, existing.as_bytes()).await?;
+            }
             polyio::write_atomic(&dest, merge_options(&existing, &incoming)).await?;
             report.copied += 1;
         } else if polyio::try_exists(&dest).await? {
@@ -129,7 +138,7 @@ async fn copy_settings(src: &Path, game_dir: &Path) -> LauncherResult<SettingsIm
 pub async fn has_game_settings(dir: &Path) -> bool {
     collect_settings(dir)
         .await
-        .is_ok_and(|scan| !scan.files.is_empty())
+        .is_ok_and(|scan| !scan.files.is_empty() || !scan.skipped.is_empty())
 }
 
 /// The game upgrades the whole file from its `version` line, and its key fixes
@@ -335,19 +344,37 @@ mod tests {
 
         let report = copy_settings(src, dst).await.unwrap();
 
-        assert_eq!(report, SettingsImport { copied: 3, kept: 1 });
+        assert_eq!(
+            report,
+            SettingsImport {
+                copied: 3,
+                kept: 1,
+                skipped: 0
+            }
+        );
         assert_eq!(
             files_under(dst),
             [
                 "config/shared.json",
                 "config/sodium-options.json",
                 "options.txt",
+                "options.txt.bak",
                 "optionsof.txt",
             ]
         );
         assert_eq!(
+            std::fs::read_to_string(dst.join("options.txt.bak")).unwrap(),
+            "version:4189\nfov:0.0\nlang:en_us\n"
+        );
+        assert_eq!(
             std::fs::read_to_string(dst.join("options.txt")).unwrap(),
             "version:4189\nfov:1.0\nlang:en_us\nguiScale:2\n"
+        );
+
+        copy_settings(src, dst).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst.join("options.txt.bak")).unwrap(),
+            "version:4189\nfov:0.0\nlang:en_us\n"
         );
         assert_eq!(
             std::fs::read_to_string(dst.join("config/shared.json")).unwrap(),
@@ -381,6 +408,17 @@ mod tests {
         std::fs::create_dir_all(dir.join("mods")).unwrap();
         std::fs::write(dir.join("mods/sodium.jar"), "x").unwrap();
         assert!(!has_game_settings(dir).await);
+
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(
+            dir.join("config/huge.json"),
+            vec![b' '; 2 * 1024 * 1024 + 1],
+        )
+        .unwrap();
+        assert!(has_game_settings(dir).await);
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let report = copy_settings(dir, dst.dir_path()).await.unwrap();
+        assert_eq!(report.skipped, 1);
 
         std::fs::write(dir.join("options.txt"), "fov:1.0\n").unwrap();
         assert!(has_game_settings(dir).await);

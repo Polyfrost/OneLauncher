@@ -227,16 +227,27 @@ pub fn accept_drop(
     }
 }
 
-fn use_dropped_modpack_driver(pending: State<Vec<PathBuf>>, modpacks: State<Vec<PathBuf>>) {
+fn use_dropped_modpack_driver(
+    pending: State<Vec<PathBuf>>,
+    settings: State<Vec<PathBuf>>,
+    modpacks: State<Vec<PathBuf>>,
+) {
     let dispatch = use_dispatch();
     let settled = use_debounced(
-        (pending.read().is_empty(), modpacks.read().len()),
+        (
+            pending.read().is_empty() && settings.read().is_empty(),
+            modpacks.read().len(),
+        ),
         DROP_SETTLE,
     );
     let settled = *settled.read();
 
     use_side_effect_with_deps(&settled, move |&(prompt_closed, queued)| {
-        if !prompt_closed || queued == 0 || !pending.peek().is_empty() {
+        if !prompt_closed
+            || queued == 0
+            || !pending.peek().is_empty()
+            || !settings.peek().is_empty()
+        {
             return;
         }
 
@@ -269,7 +280,7 @@ pub struct FileDropOverlay {
 
 impl Component for FileDropOverlay {
     fn render(&self) -> impl IntoElement {
-        use_dropped_modpack_driver(self.pending, self.modpacks);
+        use_dropped_modpack_driver(self.pending, self.settings, self.modpacks);
         let files = self.pending.read().clone();
 
         if !files.is_empty() || !self.settings.read().is_empty() {

@@ -131,6 +131,7 @@ async fn emit(
 ) {
     // Blank lines are kept so the console reads the way the log does
     let raw = line.trim_end_matches(['\n', '\r']);
+    crash_watch.observe_uncensored(raw);
     let text = oneclient_cluster::logs::censor(raw).into_owned();
     if let Some(recorder) = recorder {
         recorder.observe(&text).await;
@@ -183,6 +184,30 @@ mod tests {
 
     async fn settle() {
         tokio::time::sleep(POLL_INTERVAL * 4).await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_library_keeps_the_uncensored_folder() {
+        let mut h = Harness::new().await;
+        oneclient_cluster::logs::censor_username("TailPathOwner");
+        let bin = if cfg!(windows) {
+            r"C:\Users\TailPathOwner\jdk\bin"
+        } else {
+            "/home/TailPathOwner/jdk/bin"
+        };
+        let line = format!("java.lang.UnsatisfiedLinkError: no awt in system library path: {bin}");
+        let watch = CrashWatch::new();
+
+        emit(7, &line, &h.events, None, &watch).await;
+
+        assert!(!h.drain()[0].contains("TailPathOwner"));
+        assert_eq!(
+            watch.missing_java_file(),
+            Some(oneclient_java::MissingJavaFile::Library {
+                name: "awt".to_string(),
+                searched: vec![PathBuf::from(bin)]
+            })
+        );
     }
 
     #[tokio::test]

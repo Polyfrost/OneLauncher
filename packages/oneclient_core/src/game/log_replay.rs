@@ -22,7 +22,7 @@ const LEAVE_MARKERS: &[&str] = &[
 ];
 
 /// Clean-shutdown marker its timestamp is the truest exit time available
-const STOP_MARKER: &str = "Stopping!";
+pub(crate) const STOP_MARKER: &str = "Stopping!";
 
 pub(crate) fn parse_log_time(line: &str) -> Option<NaiveTime> {
     let stamp = line.strip_prefix('[')?.split(']').next()?.trim();

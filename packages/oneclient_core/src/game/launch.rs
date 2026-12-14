@@ -955,6 +955,19 @@ pub(crate) async fn finalize_session(
     let cluster_id = cluster.id;
     let played = (end.ended_at - end.started_at).to_std().unwrap_or_default();
 
+    let outcome = match &end.outcome {
+        Exit::Observed { display, .. } => display.as_str(),
+        Exit::Failed(err) => err.as_str(),
+        Exit::Inferred => "gone while the launcher was closed",
+        Exit::Killed => "stopped by the launcher",
+    };
+    tracing::info!(
+        cluster_id,
+        played_secs = played.as_secs(),
+        outcome,
+        "game exited"
+    );
+
     if end.owns_slot {
         state.games.remove(cluster_id);
         state

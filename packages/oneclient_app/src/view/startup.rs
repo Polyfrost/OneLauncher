@@ -61,6 +61,46 @@ impl Component for RecoveryActions {
 }
 
 #[derive(PartialEq)]
+struct DataDirActions {
+    dir: std::path::PathBuf,
+}
+
+impl Component for DataDirActions {
+    fn render(&self) -> impl IntoElement {
+        let actions = use_dispatch();
+        let dir = self.dir.clone();
+        let retry = actions.clone();
+        let choose = actions.clone();
+
+        rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(8.)
+            .child(
+                Button::new()
+                    .primary()
+                    .small()
+                    .on_press(move |_| crate::recovery::retry_data_dir(&retry, dir.clone()))
+                    .text(t("oneclient.startup.data_dir.retry")),
+            )
+            .child(
+                Button::new()
+                    .secondary()
+                    .small()
+                    .on_press(move |_| crate::recovery::choose_data_dir(&choose))
+                    .text(t("oneclient.startup.data_dir.choose")),
+            )
+            .child(
+                Button::new()
+                    .secondary()
+                    .small()
+                    .on_press(move |_| crate::recovery::default_data_dir(&actions))
+                    .text(t("oneclient.startup.data_dir.use_default")),
+            )
+    }
+}
+
+#[derive(PartialEq)]
 pub struct Startup;
 
 impl Component for Startup {
@@ -136,11 +176,12 @@ impl Component for Startup {
         let (message, detail, step): (String, Option<String>, u8) =
             if let Some(err) = launcher.error.as_deref() {
                 let step = if launcher.ready { 2 } else { 1 };
-                (
-                    t("oneclient.startup.error").to_string(),
-                    Some(err.to_string()),
-                    step,
-                )
+                let title = if launcher.unreachable_data_dir.is_some() {
+                    t("oneclient.startup.data_dir.title")
+                } else {
+                    t("oneclient.startup.error")
+                };
+                (title.to_string(), Some(err.to_string()), step)
             } else if let Some(entry) = active {
                 let detail = entry
                     .tasks
@@ -225,7 +266,11 @@ impl Component for Startup {
             );
         }
 
-        if is_error {
+        if let Some(dir) = launcher.unreachable_data_dir.clone() {
+            content = content
+                .child(rect().height(Size::px(6.)))
+                .child(DataDirActions { dir });
+        } else if is_error {
             content = content
                 .child(rect().height(Size::px(6.)))
                 .child(RecoveryActions {

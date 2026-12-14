@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use oneclient_common::paths;
 
 use super::launcher::LauncherSettings;
-use super::store::save_settings;
+use super::store::{load_settings, save_settings};
 
 pub const FOLDER_NAME: &str = "OneClient";
 const LOW_SPACE_BYTES: u64 = 5 * 1000 * 1000 * 1000;
@@ -111,18 +111,8 @@ pub async fn check_exact(path: &Path) -> Result<DataDirCheck, String> {
 
 pub async fn apply(picked: Option<PathBuf>) -> Result<(), String> {
     let mut settings = LauncherSettings::default();
-    let mut chosen = None;
-
-    if let Some(picked) = picked {
-        let checked = check(&picked).await?;
-
-        polyio::create_dir_all(&checked.path)
-            .await
-            .map_err(|err| format!("Couldn't create {}: {err}", checked.path.display()))?;
-
-        settings.data_dir = Some(checked.path.clone());
-        chosen = Some(checked.path);
-    }
+    let chosen = prepare(picked.as_deref()).await?;
+    settings.data_dir.clone_from(&chosen);
 
     save_settings(&settings)
         .await
@@ -133,6 +123,53 @@ pub async fn apply(picked: Option<PathBuf>) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[must_use]
+pub fn unreachable(dir: &Path) -> Option<std::io::Error> {
+    if is_default(dir) {
+        return None;
+    }
+
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => None,
+        Ok(_) => Some(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "not a folder",
+        )),
+        Err(err) => Some(err),
+    }
+}
+
+async fn prepare(picked: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+
+    let checked = check(picked).await?;
+
+    polyio::create_dir_all(&checked.path)
+        .await
+        .map_err(|err| format!("Couldn't create {}: {err}", checked.path.display()))?;
+
+    Ok(Some(checked.path))
+}
+
+pub async fn switch(picked: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let chosen = prepare(picked).await?;
+
+    let mut settings = load_settings(None).await;
+    settings.data_dir.clone_from(&chosen);
+
+    save_settings(&settings)
+        .await
+        .map_err(|err| format!("Couldn't save your settings: {err}"))?;
+
+    if let Some(chosen) = &chosen {
+        paths::set_data_dir(chosen.clone());
+    }
+
+    Ok(chosen)
 }
 
 /// Whether `path` sits inside a Windows OneDrive folder, where syncing thousands of
@@ -325,6 +362,111 @@ mod tests {
             !checked.path.exists(),
             "a folder the user has not confirmed yet is litter"
         );
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_reported_and_not_made_again() {
+        let root = polyio::testing::ScratchDir::new("data_dir_gone");
+        let gone = root
+            .join("run")
+            .join("media")
+            .join("old-name")
+            .join(FOLDER_NAME);
+
+        let err = unreachable(&gone).expect("a missing folder can't be used");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            !root.join("run").exists(),
+            "checking must not create the folder or any parent of it"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_is_there_is_usable() {
+        let root = polyio::testing::ScratchDir::new("data_dir_there");
+        std::fs::create_dir_all(root.path()).unwrap();
+
+        assert!(unreachable(root.path()).is_none());
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[test]
+    fn a_file_in_place_of_the_folder_is_reported_and_left_alone() {
+        let root = polyio::testing::ScratchDir::new("data_dir_file");
+        std::fs::create_dir_all(root.path()).unwrap();
+        let file = root.join(FOLDER_NAME);
+        std::fs::write(&file, b"mine").unwrap();
+
+        assert!(unreachable(&file).is_some());
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_behind_a_locked_parent_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = polyio::testing::ScratchDir::new("data_dir_locked");
+        let locked = root.join("media");
+        std::fs::create_dir_all(locked.join(FOLDER_NAME)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let blocked = std::fs::metadata(locked.join(FOLDER_NAME)).is_err();
+        let result = unreachable(&locked.join(FOLDER_NAME));
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(root.path()).ok();
+
+        if blocked {
+            assert_eq!(
+                result.map(|err| err.kind()),
+                Some(std::io::ErrorKind::PermissionDenied)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn going_back_to_the_default_touches_no_folder() {
+        assert_eq!(prepare(None).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn choosing_again_makes_only_the_chosen_folder_and_keeps_what_is_there() {
+        let root = polyio::testing::ScratchDir::new("data_dir_rechoose");
+        let drive = root.join("New Volume");
+        std::fs::create_dir_all(&drive).unwrap();
+        std::fs::write(drive.join("holiday.jpg"), b"mine").unwrap();
+
+        let chosen = prepare(Some(&drive)).await.unwrap();
+
+        assert_eq!(chosen, Some(drive.join(FOLDER_NAME)));
+        assert!(drive.join(FOLDER_NAME).is_dir());
+        assert_eq!(std::fs::read(drive.join("holiday.jpg")).unwrap(), b"mine");
+        let mut names: Vec<_> = std::fs::read_dir(&drive)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [FOLDER_NAME, "holiday.jpg"]);
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[tokio::test]
+    async fn choosing_the_old_folder_again_uses_it_as_it_is() {
+        let root = polyio::testing::ScratchDir::new("data_dir_reconnected");
+        let old = root.join(FOLDER_NAME);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("user_data.db"), b"db").unwrap();
+
+        assert_eq!(prepare(Some(&old)).await.unwrap(), Some(old.clone()));
+        assert_eq!(std::fs::read(old.join("user_data.db")).unwrap(), b"db");
+        assert_eq!(std::fs::read_dir(&old).unwrap().count(), 1);
 
         std::fs::remove_dir_all(root.path()).ok();
     }

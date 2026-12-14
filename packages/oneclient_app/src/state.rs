@@ -2,6 +2,7 @@
 //! consumer and deep-cloned the inbox on every event
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use freya::radio::RadioChannel;
@@ -424,6 +425,7 @@ pub struct LauncherInit {
     pub data_dir: String,
     pub snapshots: usize,
     pub needs_location: bool,
+    pub unreachable_data_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

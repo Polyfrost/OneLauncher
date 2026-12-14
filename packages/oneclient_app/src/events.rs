@@ -696,6 +696,7 @@ pub async fn start_launcher(
             snapshots: 0,
             data_dir,
             needs_location: false,
+            unreachable_data_dir: None,
         };
     }
     {

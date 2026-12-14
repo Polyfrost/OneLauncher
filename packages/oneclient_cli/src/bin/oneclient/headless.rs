@@ -78,6 +78,12 @@ async fn locate() -> anyhow::Result<()> {
         if oneclient_core::relocate::incomplete(&dir) {
             bail!("a move of the game data folder never finished, open OneClient to finish it");
         }
+        if let Some(err) = oneclient_core::settings::data_dir::unreachable(&dir) {
+            bail!(
+                "the data folder {} can't be opened ({err}), connect its drive or open OneClient to choose it again",
+                dir.display()
+            );
+        }
         paths::set_data_dir(dir);
     }
     Ok(())

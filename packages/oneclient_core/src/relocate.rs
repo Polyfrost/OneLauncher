@@ -112,7 +112,13 @@ async fn weigh(
         return Err("Your game data is already there.".to_string());
     }
 
-    if to.starts_with(&from) || from.starts_with(&to) {
+    let switch = data_dir::holds_game_data(&to);
+
+    if switch {
+        if is_same_folder(&to, &from) {
+            return Err(format!("{} is the folder you are using now.", to.display()));
+        }
+    } else if to.starts_with(&from) || from.starts_with(&to) {
         return Err(format!(
             "Pick a folder outside {} (one cannot hold the other).",
             from.display()
@@ -127,14 +133,7 @@ async fn weigh(
         ));
     }
 
-    if data_dir::holds_game_data(&to) {
-        if holds_folder(&to, &from) || holds_folder(&from, &to) {
-            return Err(format!(
-                "{} is the folder you are using now, or holds it.",
-                to.display()
-            ));
-        }
-
+    if switch {
         return Ok(RelocationPlan {
             from,
             to,
@@ -176,13 +175,12 @@ async fn weigh(
     })
 }
 
-fn holds_folder(outer: &Path, inner: &Path) -> bool {
-    let real = |path: &Path| polyio::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let outer = real(outer);
+fn real(path: &Path) -> PathBuf {
+    polyio::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
 
-    real(inner)
-        .ancestors()
-        .any(|ancestor| same_folder(ancestor, &outer))
+fn is_same_folder(a: &Path, b: &Path) -> bool {
+    same_folder(&real(a), &real(b))
 }
 
 #[cfg(unix)]
@@ -1003,15 +1001,15 @@ mod tests {
         let inner = data.join("clusters");
         polyio::create_dir_all(&inner).await.unwrap();
 
-        assert!(holds_folder(&data, &data));
-        assert!(holds_folder(&data, &inner));
-        assert!(!holds_folder(&inner, &data));
-        assert!(!holds_folder(&root.join("Other"), &data));
+        assert!(is_same_folder(&data, &data));
+        assert!(is_same_folder(&data, &inner.join("..")));
+        assert!(!is_same_folder(&data, &inner));
+        assert!(!is_same_folder(&root.join("Other"), &data));
 
         let recased = root.join("GAMES");
         if recased.exists() {
             assert!(
-                holds_folder(&recased, &inner),
+                is_same_folder(&recased, &data),
                 "a case-insensitive drive opens the same folder under either case"
             );
         }
@@ -1020,9 +1018,47 @@ mod tests {
         {
             let link = root.join("link");
             std::os::unix::fs::symlink(&data, &link).unwrap();
-            assert!(holds_folder(&link, &inner));
-            assert!(holds_folder(&data, &link.join("clusters")));
+            assert!(is_same_folder(&link, &data));
+            assert!(!is_same_folder(&link, &inner));
         }
+    }
+
+    #[tokio::test]
+    async fn a_game_data_folder_nested_with_the_current_one_is_switched_to() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_nested_switch");
+
+        let outer = root.join("OneClient");
+        let inner = outer.join("Client").join("OneClient");
+        polyio::create_dir_all(&inner).await.unwrap();
+        polyio::write(outer.join(paths::DATABASE_FILE), b"db".as_slice())
+            .await
+            .unwrap();
+        polyio::write(inner.join(paths::DATABASE_FILE), b"db".as_slice())
+            .await
+            .unwrap();
+
+        for (from, to) in [(&inner, &outer), (&outer, &inner)] {
+            let checked = data_dir::check(to).await.unwrap();
+            let planned = weigh(&state, from.clone(), checked, &[]).await.unwrap();
+            assert!(planned.switch, "{} from {}", to.display(), from.display());
+            assert_eq!(&planned.to, to);
+            assert_eq!(planned.bytes, 0);
+        }
+
+        let checked = data_dir::check(&outer).await.unwrap();
+        assert!(
+            weigh(&state, outer.join("."), checked, &[]).await.is_err(),
+            "the folder in use is still refused"
+        );
+
+        let empty = inner.join("New");
+        polyio::create_dir_all(&empty).await.unwrap();
+        let checked = data_dir::check(&empty).await.unwrap();
+        assert!(
+            weigh(&state, inner.clone(), checked, &[]).await.is_err(),
+            "a copy into a folder inside the current one is still refused"
+        );
     }
 
     #[test]

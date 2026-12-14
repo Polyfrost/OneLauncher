@@ -208,6 +208,7 @@ impl Component for ContextMenu {
         OverlayPopup::new()
             .backdrop(false)
             .overlay_level(self.overlay_level)
+            .dismiss_when_covered()
             .position(Position::new_global().top(y).left(x))
             .on_close(move |_| on_close.call(()))
             .child(panel.into_element())

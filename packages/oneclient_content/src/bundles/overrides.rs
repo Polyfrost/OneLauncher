@@ -20,7 +20,7 @@ const MERGED_BASE: &str = "base.json";
 const MERGED_TARGET: &str = "path.txt";
 const MERGED_PARTS: &str = "parts";
 
-fn cluster_root(cluster: &ClusterRow) -> ContentResult<PathBuf> {
+pub(crate) fn cluster_root(cluster: &ClusterRow) -> ContentResult<PathBuf> {
     Ok(oneclient_common::paths::clusters_dir()?.join(&cluster.folder_name))
 }
 

@@ -1011,6 +1011,27 @@ mod tests {
         assert_eq!(planned.to, shared);
         assert_eq!(planned.bytes, 0, "nothing is copied over its database");
 
+        let stale = root.join("Old Games");
+        state.settings.write().previous_data_dir = Some(stale.clone());
+        let outcome = switch(&state, &planned).await.unwrap();
+        assert!(outcome.switched);
+        assert_eq!(outcome.bytes, 0);
+        {
+            let settings = state.settings.read();
+            assert_eq!(settings.data_dir.as_deref(), Some(shared.as_path()));
+            assert_eq!(
+                settings.previous_data_dir, None,
+                "nothing is offered for deletion after a switch"
+            );
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(&shared)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["clusters", paths::DATABASE_FILE]);
+        assert!(!stale.exists());
+
         let unrelated = root.join(data_dir::FOLDER_NAME);
         polyio::create_dir_all(&unrelated).await.unwrap();
         polyio::write(unrelated.join("holiday.jpg"), b"mine".as_slice())

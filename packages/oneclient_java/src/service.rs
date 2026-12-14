@@ -159,10 +159,8 @@ impl JavaService {
         #[cfg(unix)]
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
-        let owned = recorded_here(&runtime.absolute_path);
-
         if !Path::new(&runtime.absolute_path).is_file() {
-            if !owned {
+            if !recorded_here(&runtime.absolute_path) {
                 return Ok(None);
             }
             tracing::warn!(
@@ -183,7 +181,7 @@ impl JavaService {
                 self.persist(Path::new(&runtime.absolute_path), &info)
                     .await?,
             )),
-            Err(err) if err.is_invalid_installation() && !owned => {
+            Err(err) if err.is_invalid_installation() && !recorded_here(&runtime.absolute_path) => {
                 tracing::warn!(
                     path = %runtime.absolute_path,
                     "skipping recorded Java runtime that fails here: {err}"

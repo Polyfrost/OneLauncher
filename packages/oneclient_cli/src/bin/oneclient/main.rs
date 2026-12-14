@@ -124,10 +124,10 @@ fn confirmation(command: &Command) -> Option<String> {
             dir, yes: false, ..
         }) => Some(match dir {
             Some(dir) => format!(
-                "Use {} for game data? Existing OneClient data there is used as it is.",
+                "Move the game data folder to {}? If it already holds OneClient data, that data is used instead.",
                 dir.display()
             ),
-            None => "Use the default place for game data? Existing OneClient data there is used as it is.".to_string(),
+            None => "Move the game data folder back to the default place?".to_string(),
         }),
         Command::Storage(StorageCommand::DiscardOld { yes: false }) => {
             Some("Delete everything left in the old data folder?".to_string())

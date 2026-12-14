@@ -4,7 +4,7 @@ mod overlay;
 mod panel;
 mod people;
 mod thread;
-mod window;
+pub(crate) mod window;
 
 pub use overlay::{DOCKED_INSET_PX, SocialOverlay};
 pub use window::{

@@ -58,6 +58,13 @@ impl SingleWindow {
         }
     }
 
+    pub fn id(&self) -> Option<WindowId> {
+        match *self.state() {
+            WindowState::Open(id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn is_open(&self) -> bool {
         matches!(*self.state(), WindowState::Open(_))
     }

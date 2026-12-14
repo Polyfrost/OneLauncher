@@ -57,6 +57,17 @@ const LEGACY_DEFAULT_MEM_MAX: u32 = 4096;
 /// whole session. The full log is always on disk either way
 pub const DEFAULT_LIVE_LOG_LINES: usize = 20_000;
 
+/// Launcher UI scale in percent, applied on top of the OS display scale
+pub const MIN_UI_SCALE: u32 = 75;
+pub const MAX_UI_SCALE: u32 = 150;
+pub const DEFAULT_UI_SCALE: u32 = 100;
+pub const UI_SCALE_STEP: u32 = 5;
+
+/// Every scale the settings page offers, from [`MIN_UI_SCALE`] to [`MAX_UI_SCALE`]
+pub fn ui_scale_steps() -> impl Iterator<Item = u32> {
+    (MIN_UI_SCALE..=MAX_UI_SCALE).step_by(UI_SCALE_STEP as usize)
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct LauncherSettings {
@@ -75,6 +86,7 @@ pub struct LauncherSettings {
     pub show_tray_icon: bool,
     pub dynamic_background_enabled: bool,
     pub start_maximized: bool,
+    pub ui_scale: u32,
     /// Windows only: `None` detects whether the GPU needs the frame-style workaround,
     /// `Some(true)`/`Some(false)` forces it on or off
     pub window_frame_fix: Option<bool>,
@@ -106,6 +118,18 @@ pub struct LauncherSettings {
 impl LauncherSettings {
     pub fn view_state(&self, key: &str) -> ViewState {
         self.view_states.get(key).cloned().unwrap_or_default()
+    }
+
+    /// The UI scale in percent on the [`ui_scale_steps`] grid, even if the file was edited by hand
+    #[must_use]
+    pub fn ui_scale_percent(&self) -> u32 {
+        let clamped = self.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        (clamped + UI_SCALE_STEP / 2) / UI_SCALE_STEP * UI_SCALE_STEP
+    }
+
+    #[must_use]
+    pub fn ui_scale_factor(&self) -> f64 {
+        f64::from(self.ui_scale_percent()) / 100.
     }
 
     pub fn set_view_state(&mut self, key: impl Into<String>, state: ViewState) {
@@ -154,6 +178,7 @@ impl Default for LauncherSettings {
             show_tray_icon: true,
             dynamic_background_enabled: true,
             start_maximized: false,
+            ui_scale: DEFAULT_UI_SCALE,
             window_frame_fix: None,
             animations_enabled: true,
             theme: "dark".to_string(),
@@ -198,5 +223,58 @@ mod tests {
         assert_eq!(migrated(Some(4096), 3072), None);
         assert_eq!(migrated(Some(3072), 3072), None);
         assert_eq!(migrated(Some(6144), 3072), Some(6144));
+    }
+
+    #[test]
+    fn ui_scale_defaults_to_100_percent() {
+        let settings = LauncherSettings::default();
+        assert_eq!(settings.ui_scale, 100);
+        assert!((settings.ui_scale_factor() - 1.).abs() < f64::EPSILON);
+
+        let old_file: LauncherSettings =
+            serde_json::from_str(r#"{"start_maximized":true}"#).unwrap();
+        assert_eq!(old_file.ui_scale, DEFAULT_UI_SCALE);
+    }
+
+    #[test]
+    fn ui_scale_factor_is_clamped() {
+        let scaled = |ui_scale| {
+            LauncherSettings {
+                ui_scale,
+                ..LauncherSettings::default()
+            }
+            .ui_scale_factor()
+        };
+        assert!((scaled(0) - 0.75).abs() < f64::EPSILON);
+        assert!((scaled(125) - 1.25).abs() < f64::EPSILON);
+        assert!((scaled(400) - 1.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn off_grid_ui_scale_snaps_to_a_step() {
+        let percent = |ui_scale| {
+            LauncherSettings {
+                ui_scale,
+                ..LauncherSettings::default()
+            }
+            .ui_scale_percent()
+        };
+        assert_eq!(percent(103), 105);
+        assert_eq!(percent(102), 100);
+        assert_eq!(percent(149), 150);
+        assert_eq!(percent(76), 75);
+        assert_eq!(percent(10), MIN_UI_SCALE);
+        assert_eq!(percent(1000), MAX_UI_SCALE);
+        let steps: Vec<u32> = ui_scale_steps().collect();
+        assert!((0..300).all(|value| steps.contains(&percent(value))));
+    }
+
+    #[test]
+    fn ui_scale_steps_cover_the_range() {
+        let steps: Vec<u32> = ui_scale_steps().collect();
+        assert_eq!(steps.first(), Some(&MIN_UI_SCALE));
+        assert_eq!(steps.last(), Some(&MAX_UI_SCALE));
+        assert!(steps.contains(&DEFAULT_UI_SCALE));
+        assert_eq!(steps.len(), 16);
     }
 }

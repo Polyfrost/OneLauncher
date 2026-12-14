@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use freya::prelude::*;
+use freya::winit::window::WindowId;
 use oneclient_core::logger;
 use oneclient_core::logger::console::{self, ConsoleLine};
 use tokio::sync::broadcast::error::RecvError;
@@ -13,11 +14,14 @@ use crate::components::{Button, Icon, IconType, LogViewer, Segment, SegmentedCon
 use crate::hooks::{OverlayClaims, use_provide_search_targets, use_search_targets};
 use crate::i18n::{t, tf};
 use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
-use crate::theme::{colors, text_size};
+use crate::theme::{colors, scaled_size, text_size, ui_scale};
 use crate::view::single_window::{Claim, SingleWindow};
 
 /// Old lines are dropped from the front this window can be left open for a whole session
 const MAX_LINES: usize = 5_000;
+
+const WINDOW_SIZE: (f64, f64) = (1000., 640.);
+pub(crate) const WINDOW_MIN_SIZE: (f64, f64) = (520., 320.);
 
 static CONSOLE_WINDOW: SingleWindow = SingleWindow::new();
 
@@ -42,7 +46,13 @@ pub fn open_log_console() {
     });
 }
 
+pub(crate) fn console_window_id() -> Option<WindowId> {
+    CONSOLE_WINDOW.id()
+}
+
 fn window_config() -> WindowConfig {
+    let size = scaled_size(WINDOW_SIZE);
+    let min_size = scaled_size(WINDOW_MIN_SIZE);
     WindowConfig::new_app(LogConsoleApp)
         .with_title(t("oneclient.console.window_title"))
         .with_renderer(crate::platform::renderer())
@@ -50,8 +60,9 @@ fn window_config() -> WindowConfig {
         .with_icon(LaunchConfig::window_icon(include_bytes!(
             "../../icons/128x128.png"
         )))
-        .with_size(1000., 640.)
-        .with_min_size(520., 320.)
+        .with_size(size.0, size.1)
+        .with_min_size(min_size.0, min_size.1)
+        .with_custom_scale_factor(ui_scale())
         .with_background(colors::page())
         // Native decorations a developer tool is not worth a second bespoke titlebar
         .with_decorations(true)

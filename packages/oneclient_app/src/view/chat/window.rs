@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use freya::prelude::*;
 use freya::winit::dpi::{PhysicalPosition, PhysicalSize};
+use freya::winit::window::WindowId;
 
 use crate::components::{TooltipHost, use_provide_tooltips};
 use crate::hooks::{use_dispatch, use_provide_station};
@@ -15,6 +16,7 @@ use super::panel::{PanelMode, SocialPanel};
 const WINDOW_WIDTH_PX: f64 = 940.;
 const WINDOW_HEIGHT_PX: f64 = 720.;
 const WINDOW_GAP_PX: f64 = 12.;
+pub(crate) const WINDOW_MIN_SIZE: (f64, f64) = (360., 400.);
 const EXPANDED_MIN_WIDTH_PX: f32 = 640.;
 
 static CHAT_WINDOW: SingleWindow = SingleWindow::new();
@@ -54,6 +56,10 @@ pub fn open_chat_window() {
     });
 }
 
+pub(crate) fn chat_window_id() -> Option<WindowId> {
+    CHAT_WINDOW.id()
+}
+
 pub fn is_chat_window_open() -> bool {
     CHAT_WINDOW.is_open()
 }
@@ -81,8 +87,9 @@ struct Anchor {
 fn beside_launcher(anchor: Anchor) -> PhysicalPosition<i32> {
     let scale = |value: f64| (value * anchor.scale_factor).round() as i32;
 
-    let width = scale(WINDOW_WIDTH_PX);
-    let height = scale(WINDOW_HEIGHT_PX);
+    let (width, height) = theme::scaled_size((WINDOW_WIDTH_PX, WINDOW_HEIGHT_PX));
+    let width = scale(width);
+    let height = scale(height);
     let gap = scale(WINDOW_GAP_PX);
 
     let launcher_right = anchor.position.x + anchor.size.width as i32;
@@ -116,6 +123,8 @@ pub fn close_chat_window() {
 }
 
 fn window_config(position: Option<PhysicalPosition<i32>>) -> WindowConfig {
+    let (width, height) = theme::scaled_size((WINDOW_WIDTH_PX, WINDOW_HEIGHT_PX));
+    let min_size = theme::scaled_size(WINDOW_MIN_SIZE);
     let config = WindowConfig::new_app(ChatApp)
         .with_title(t("oneclient.chat.window.title"))
         .with_renderer(crate::platform::renderer())
@@ -123,8 +132,9 @@ fn window_config(position: Option<PhysicalPosition<i32>>) -> WindowConfig {
         .with_icon(LaunchConfig::window_icon(include_bytes!(
             "../../../icons/128x128.png"
         )))
-        .with_size(WINDOW_WIDTH_PX, WINDOW_HEIGHT_PX)
-        .with_min_size(360., 400.)
+        .with_size(width, height)
+        .with_min_size(min_size.0, min_size.1)
+        .with_custom_scale_factor(theme::ui_scale())
         .with_background(colors::page())
         .with_window_handle(|window| CHAT_WINDOW.opened(window.id()))
         .with_on_close(|_, _| {

@@ -147,6 +147,11 @@ impl App for OneClientApp {
         let theme_id = theme::system_aware(&appearance.theme, system_dark);
         theme::colors::apply(&theme_id, appearance.accent_color.as_deref());
         theme::set_scale_factor(scale_factor);
+        use_side_effect_with_deps(&appearance.ui_scale_factor().to_bits(), |scale| {
+            if scale != &theme::ui_scale().to_bits() {
+                theme::apply_ui_scale(f64::from_bits(*scale));
+            }
+        });
         let deps = (theme_id, appearance.accent_color, scale_factor.to_bits());
         use_side_effect_with_deps(&deps, move |_| {
             *palette_revision.write() += 1;
@@ -286,6 +291,7 @@ fn main() {
 
     theme::colors::apply(&settings.theme, settings.accent_color.as_deref());
     translations::init(settings.language.clone());
+    theme::set_ui_scale(settings.ui_scale_factor());
 
     let start_maximized = settings.start_maximized;
     let show_tray_icon = settings.show_tray_icon;
@@ -344,6 +350,8 @@ fn main() {
 }
 
 fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig {
+    let size = theme::scaled_size(constants::MAIN_WINDOW_SIZE);
+    let min_size = theme::scaled_size(constants::MAIN_WINDOW_MIN_SIZE);
     let window_config = WindowConfig::new_app(app)
         .with_title(constants::WINDOW_TITLE)
         .with_renderer(platform::renderer())
@@ -351,8 +359,9 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
         .with_icon(LaunchConfig::window_icon(include_bytes!(
             "../icons/128x128.png"
         )))
-        .with_size(1200., 800.)
-        .with_min_size(800., 600.)
+        .with_size(size.0, size.1)
+        .with_min_size(min_size.0, min_size.1)
+        .with_custom_scale_factor(theme::ui_scale())
         .with_transparency(false)
         .with_background(Color::BLACK)
         // A half-copied data folder is unrecoverable, so the window refuses to

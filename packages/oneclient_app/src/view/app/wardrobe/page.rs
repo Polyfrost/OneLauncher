@@ -85,9 +85,10 @@ pub(super) enum Section {
     Cosmetics,
     Outfits,
     Skins,
+    Editor,
 }
 
-fn section_tabs() -> [(Section, &'static str, IconType); 3] {
+fn section_tabs() -> [(Section, &'static str, IconType); 4] {
     [
         (
             Section::Cosmetics,
@@ -103,6 +104,11 @@ fn section_tabs() -> [(Section, &'static str, IconType); 3] {
             Section::Skins,
             t("oneclient.wardrobe.section.skins"),
             IconType::Brush01,
+        ),
+        (
+            Section::Editor,
+            t("oneclient.wardrobe.section.editor"),
+            IconType::Pencil01,
         ),
     ]
 }
@@ -580,6 +586,7 @@ pub(super) fn pet_thumbnail(
     interactive: bool,
 ) -> Element {
     LookThumb {
+        editor: None,
         uuid: data.uuid.clone(),
         skin: None,
         cape: None,
@@ -612,6 +619,7 @@ pub(super) fn shop_thumbnail(
         && let Some(asset) = variant.asset_id.or(item.asset_id)
     {
         return LookThumb {
+            editor: None,
             solo: false,
             uuid: data.uuid.clone(),
             skin: None,
@@ -633,6 +641,7 @@ pub(super) fn shop_thumbnail(
             .default_slot()
             .map(|slot| (slot, BundleKeys::new(url.clone())));
         return LookThumb {
+            editor: None,
             solo: false,
             uuid: data.uuid.clone(),
             skin: None,
@@ -1147,7 +1156,7 @@ impl Component for WardrobeBody {
             return centered_spinner(t("oneclient.wardrobe.page.loading"));
         }
 
-        let current_section = if data.plus_available() {
+        let current_section = if data.plus_available() || *section.read() == Section::Editor {
             *section.read()
         } else {
             Section::Cosmetics
@@ -1157,6 +1166,7 @@ impl Component for WardrobeBody {
             data: &data,
             shared,
         };
+        let editing = !history && current_section == Section::Editor;
         let mut blocks = if history {
             Vec::new()
         } else {
@@ -1164,6 +1174,7 @@ impl Component for WardrobeBody {
                 Section::Cosmetics => cosmetics_content(&ctx),
                 Section::Outfits => outfits_content(&ctx),
                 Section::Skins => skins_content(&ctx),
+                Section::Editor => Vec::new(),
             }
         };
         if !history
@@ -1289,16 +1300,19 @@ impl Component for WardrobeBody {
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .color(colors::fg_primary()),
                             )
-                            .child(StoreSearch {
+                            .maybe_child((!editing).then(|| StoreSearch {
                                 data: data.clone(),
                                 query,
                                 shared,
                                 suggest: data.plus_available()
                                     && current_section == Section::Cosmetics,
-                            })
+                            }))
                             .maybe_child(
-                                data.plus_available()
-                                    .then(|| RedeemGiftCode { account, shared }),
+                                (data.plus_available() && !editing)
+                                    .then_some(RedeemGiftCode { account, shared }),
+                            )
+                            .maybe_child(
+                                editing.then_some(rect().height(Size::px(SEARCH_HEIGHT))),
                             ),
                     )
                     .child(
@@ -1316,9 +1330,18 @@ impl Component for WardrobeBody {
                                     .content(Content::Flex)
                                     .spacing(12.)
                                     .child(header.render())
-                                    .child(grid),
+                                    .child(if editing {
+                                        super::editor::Editor {
+                                            data: data.clone(),
+                                            shared,
+                                            selection: shared.selection.read().clone(),
+                                        }
+                                        .into_element()
+                                    } else {
+                                        grid.into_element()
+                                    }),
                             )
-                            .child(
+                            .maybe_child((!editing).then(|| {
                                 rect()
                                     .width(Size::percent(22.))
                                     .min_width(Size::px(RIGHT_COLUMN_MIN_WIDTH))
@@ -1326,8 +1349,8 @@ impl Component for WardrobeBody {
                                     .child(RightColumn {
                                         data: data.clone(),
                                         shared,
-                                    }),
-                            ),
+                                    })
+                            })),
                     ),
             )
             .maybe_child(confirm_overlay)
@@ -1689,6 +1712,7 @@ fn section_key(section: Section, history: bool) -> u64 {
         Section::Cosmetics => 1,
         Section::Outfits => 2,
         Section::Skins => 3,
+        Section::Editor => 4,
     };
     if history { base + 10 } else { base }
 }
@@ -1783,7 +1807,7 @@ impl Header {
         let sections: Vec<(Section, &str, IconType)> = if store_enabled {
             section_tabs().to_vec()
         } else {
-            vec![section_tabs()[0]]
+            vec![section_tabs()[0], section_tabs()[3]]
         };
 
         // Scrolls instead of squashing when the sort and cart controls crowd narrow windows
@@ -2462,6 +2486,7 @@ fn mojang_card(ctx: &GridCtx, cape: &MojangCape) -> Element {
         selected: ctx.selected() == Some(picked.clone()),
         badge: None,
         thumbnail: LookThumb {
+            editor: None,
             solo: false,
             uuid: data.uuid.clone(),
             skin: None,
@@ -2828,6 +2853,7 @@ fn emote_card(ctx: &GridCtx, emote: &EmoteInfo) -> Element {
     // Only the store knows an emote's cover, and it doesn't list every emote
     let thumbnail = match &emote.url {
         Some(url) if cover.is_none() => LookThumb {
+            editor: None,
             uuid: data.uuid.clone(),
             skin: None,
             cape: None,
@@ -2979,6 +3005,7 @@ fn outfit_card(ctx: &GridCtx, outfit: &OutfitInfo) -> Element {
         selected: ctx.selected() == Some(Selection::Outfit(id)),
         badge: outfit.favorite.then(Badge::favorite),
         thumbnail: LookThumb {
+            editor: None,
             solo: false,
             uuid: data.uuid.clone(),
             cosmetics: data.look_cosmetics(&outfit.equipped, Vec::new()),
@@ -3164,6 +3191,7 @@ fn skin_card(ctx: &GridCtx, skin: &SkinInfo) -> Element {
         selected: ctx.selected() == Some(Selection::Skin(id)),
         badge: skin.favorite.then(Badge::favorite),
         thumbnail: LookThumb {
+            editor: None,
             solo: false,
             uuid: data.uuid.clone(),
             skin: Some((skin.url.clone(), slim)),

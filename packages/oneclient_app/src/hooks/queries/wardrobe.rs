@@ -951,6 +951,7 @@ pub enum WardrobeAction {
         path: PathBuf,
         slim: bool,
         name: Option<String>,
+        restore: Option<(String, bool)>,
     },
     AddSkinUrl {
         account: Uuid,
@@ -1332,7 +1333,11 @@ async fn run_action(account: &MinecraftAccount, action: &WardrobeAction) -> Resu
             })
         }
         WardrobeAction::AddSkinFile {
-            path, slim, name, ..
+            path,
+            slim,
+            name,
+            restore,
+            ..
         } => {
             let png = tokio::fs::read(path)
                 .await
@@ -1353,7 +1358,24 @@ async fn run_action(account: &MinecraftAccount, action: &WardrobeAction) -> Resu
                     .map(|stem| stem.to_string_lossy().chars().take(64).collect::<String>())
                     .filter(|stem| !stem.trim().is_empty())
             });
-            save_worn_skin(account, profile, name.as_deref()).await
+            let saved = save_worn_skin(account, profile, name.as_deref()).await;
+            let Some((url, slim)) = restore else {
+                return saved;
+            };
+            let variant = if *slim {
+                SkinVariant::Slim
+            } else {
+                SkinVariant::Classic
+            };
+            let profile =
+                oneclient_mc::set_skin_from_url(requester, &account.access_token, url, variant)
+                    .await
+                    .map_err(mojang_write_failed(account.id))?;
+            remember_profile(account, profile.clone()).await;
+            if let Ok(Some(skin)) = record_current_skin(account, &profile, true).await {
+                sync_active_outfit(account, &profile, LookChange::Skin(skin)).await;
+            }
+            saved.map(|_| t("oneclient.editor.saved_skins").into())
         }
         WardrobeAction::AddSkinUrl {
             url, slim, name, ..

@@ -50,6 +50,7 @@ pub struct ColorPicker {
     value: Color,
     on_change: EventHandler<Color>,
     on_close: Option<EventHandler<Color>>,
+    width: Option<f32>,
 }
 
 impl ColorPicker {
@@ -58,7 +59,13 @@ impl ColorPicker {
             value,
             on_change: on_change.into(),
             on_close: None,
+            width: None,
         }
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
     }
 
     pub fn on_close(mut self, on_close: impl Into<EventHandler<Color>>) -> Self {
@@ -137,6 +144,11 @@ impl Component for ColorPicker {
             .cross_align(Alignment::Center)
             .spacing(12.)
             .padding(Gaps::new_symmetric(8., 16.))
+            .map(self.width, |trigger, width| {
+                trigger
+                    .width(Size::px(width))
+                    .main_align(Alignment::Center)
+            })
             .corner_radius(rounded(8.))
             .background(current)
             .border(border_all_color(1., colors::component_border()))
@@ -157,6 +169,7 @@ impl Component for ColorPicker {
             .child(
                 label()
                     .text(colors::format_hex(current))
+                    .max_lines(1)
                     .font_size(text_size(12.))
                     .color(on_current),
             );

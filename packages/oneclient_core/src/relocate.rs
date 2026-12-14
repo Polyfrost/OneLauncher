@@ -151,7 +151,9 @@ async fn weigh(
         ));
     }
 
-    let bytes = collect(&from, &skipped_names(&from)).await?.total;
+    let found = collect(&from, &skipped_names(&from)).await?;
+    refuse_nested(&from, &found)?;
+    let bytes = found.total;
     let available = data_dir::available_space(&to);
 
     if let Some(available) = available
@@ -228,6 +230,7 @@ pub async fn relocate(
 
     let skip = skipped_names(&plan.from);
     let found = collect(&plan.from, &skip).await?;
+    refuse_nested(&plan.from, &found)?;
 
     polyio::create_dir_all(&plan.to)
         .await
@@ -277,10 +280,18 @@ async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<Relocati
         ));
     }
 
-    let settled = state.settings.write().data_dir.replace(plan.to.clone());
+    let (settled, previous) = {
+        let mut settings = state.settings.write();
+        (
+            settings.data_dir.replace(plan.to.clone()),
+            settings.previous_data_dir.take(),
+        )
+    };
 
     if let Err(err) = save_current_settings(&state.settings).await {
-        state.settings.write().data_dir = settled;
+        let mut settings = state.settings.write();
+        settings.data_dir = settled;
+        settings.previous_data_dir = previous;
         return Err(format!("Couldn't save your settings: {err}"));
     }
 
@@ -325,8 +336,10 @@ pub async fn discard_leftovers(state: &LauncherState) -> Result<u64, String> {
         return Err("That is the folder you are using now.".to_string());
     }
 
-    let freed = dir_size(&old).await;
     let keep = config_owned_names(&old);
+    let found = collect(&old, &keep).await?;
+    refuse_nested(&old, &found)?;
+    let freed = dir_size(&old).await;
 
     if keep.is_empty() {
         polyio::remove_dir_all(&old)
@@ -612,7 +625,19 @@ struct Found {
     dirs: Vec<PathBuf>,
     files: Vec<(PathBuf, u64)>,
     links: Vec<PathBuf>,
+    nested: Vec<PathBuf>,
     total: u64,
+}
+
+fn refuse_nested(root: &Path, found: &Found) -> Result<(), String> {
+    match found.nested.first() {
+        Some(nested) => Err(format!(
+            "{} holds another OneClient data folder ({}). Move that folder out of it first.",
+            root.display(),
+            root.join(nested).display()
+        )),
+        None => Ok(()),
+    }
 }
 
 async fn collect(root: &Path, skip_top: &[OsString]) -> Result<Found, String> {
@@ -649,6 +674,10 @@ async fn collect(root: &Path, skip_top: &[OsString]) -> Result<Found, String> {
             }
 
             if file_type.is_dir() {
+                if data_dir::holds_game_data(&path) {
+                    found.nested.push(relative);
+                    continue;
+                }
                 found.dirs.push(relative);
                 stack.push((path, false));
             } else if file_type.is_file() {
@@ -1059,6 +1088,81 @@ mod tests {
             weigh(&state, inner.clone(), checked, &[]).await.is_err(),
             "a copy into a folder inside the current one is still refused"
         );
+    }
+
+    #[tokio::test]
+    async fn a_data_folder_nested_inside_is_never_copied_or_cleared() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_nested_keep");
+
+        let outer = root.join("OneClient");
+        let inner = outer.join("Client").join("OneClient");
+        for (dir, file) in [
+            (&outer, "clusters/a/mods/a.jar"),
+            (&inner, "clusters/b/saves/w/level.dat"),
+        ] {
+            let path = dir.join(file);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(&path, b"data".as_slice()).await.unwrap();
+            polyio::write(dir.join(paths::DATABASE_FILE), b"db".as_slice())
+                .await
+                .unwrap();
+        }
+
+        let found = collect(&outer, &[]).await.unwrap();
+        let mut files: Vec<_> = found.files.iter().map(|(path, _)| path.clone()).collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                PathBuf::from("clusters/a/mods/a.jar"),
+                PathBuf::from(paths::DATABASE_FILE)
+            ]
+        );
+        assert_eq!(found.nested, [PathBuf::from("Client/OneClient")]);
+        assert!(
+            found
+                .dirs
+                .iter()
+                .all(|dir| !dir.starts_with("Client/OneClient")),
+            "nothing inside the other install is recreated at the destination"
+        );
+
+        let to = root.join("Moved");
+        let checked = data_dir::check(&to).await.unwrap();
+        let refused = weigh(&state, outer.clone(), checked, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("another OneClient data folder"),
+            "{refused}"
+        );
+
+        state.settings.write().previous_data_dir = Some(outer.clone());
+        let refused = discard_leftovers(&state).await.unwrap_err();
+        assert!(
+            refused.contains("another OneClient data folder"),
+            "{refused}"
+        );
+        assert_eq!(
+            state.settings.read().previous_data_dir.as_deref(),
+            Some(outer.as_path())
+        );
+        for kept in [
+            outer.join("clusters/a/mods/a.jar"),
+            outer.join(paths::DATABASE_FILE),
+            inner.join("clusters/b/saves/w/level.dat"),
+            inner.join(paths::DATABASE_FILE),
+        ] {
+            assert!(kept.is_file(), "{} was removed", kept.display());
+        }
+
+        polyio::remove_file(inner.join(paths::DATABASE_FILE))
+            .await
+            .unwrap();
+        assert!(collect(&outer, &[]).await.unwrap().nested.is_empty());
     }
 
     #[test]

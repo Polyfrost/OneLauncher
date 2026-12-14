@@ -39,6 +39,11 @@ pub enum CrashDiagnosis {
         option: String,
         experimental: bool,
     },
+    /// Smart App Control or another Windows Application Control policy refused
+    /// to load an unsigned native library
+    BlockedByWindows {
+        file: Option<String>,
+    },
 }
 
 impl CrashDiagnosis {
@@ -58,6 +63,7 @@ impl CrashDiagnosis {
             Self::UnknownJvmOption { option, .. } => {
                 format!("Java does not accept the {option} flag")
             }
+            Self::BlockedByWindows { .. } => "Windows blocked a game file".to_string(),
         }
     }
 
@@ -130,6 +136,22 @@ impl CrashDiagnosis {
                  or fix it in JVM Arguments in the cluster's settings or the global Minecraft \
                  settings, or pick a newer Java version for this cluster."
             ),
+            Self::BlockedByWindows { file } => {
+                let name = file.as_deref().unwrap_or("a game library");
+                let fix = if name.starts_with("lwjgl") {
+                    "Minecraft 26.4 and newer ship signed game libraries, so playing a newer \
+                     version avoids it."
+                } else {
+                    "If a mod ships this file, removing that mod avoids it."
+                };
+                format!(
+                    "Windows (Smart App Control or an app control policy) did not let {name} \
+                     load. Nothing is damaged, so verifying or reinstalling will not help. \
+                     {fix} You can also turn Smart App Control off in Windows Security > App & \
+                     browser control, but on some Windows versions it cannot be turned back on \
+                     without resetting Windows. On a work or school PC, ask your administrator."
+                )
+            }
         }
     }
 
@@ -143,7 +165,10 @@ impl CrashDiagnosis {
                 Some(CrashRemedy::OpenMods)
             }
             // Verifying re-downloads the game and fixes nothing here
-            Self::GraphicsDriver | Self::ShutdownTimeout | Self::UnknownJvmOption { .. } => None,
+            Self::GraphicsDriver
+            | Self::ShutdownTimeout
+            | Self::UnknownJvmOption { .. }
+            | Self::BlockedByWindows { .. } => None,
         }
     }
 
@@ -164,6 +189,55 @@ impl CrashDiagnosis {
             _ => Vec::new(),
         }
     }
+}
+
+/// The English Windows message for ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION.
+/// Windows localizes it, so other languages are told apart by the policy state
+const APP_CONTROL_MARKER: &str = ": An Application Control policy has blocked this file";
+
+/// Smart App Control state: 0 off, 1 enforcing, 2 evaluating
+#[cfg(windows)]
+const SAC_STATE_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy";
+const SAC_STATE_VALUE: &str = "VerifiedAndReputablePolicyState";
+
+fn sac_state_active(reg_output: &str) -> bool {
+    reg_output
+        .lines()
+        .find(|line| line.contains(SAC_STATE_VALUE))
+        .and_then(|line| line.split_whitespace().last())
+        .and_then(|value| value.strip_prefix("0x"))
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .is_some_and(|state| state == 1)
+}
+
+#[cfg(windows)]
+fn smart_app_control_active() -> bool {
+    use std::os::windows::process::CommandExt;
+
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    std::process::Command::new(Path::new(&system_root).join("System32").join("reg.exe"))
+        .creation_flags(NO_WINDOW)
+        .args(["query", SAC_STATE_KEY, "/v", SAC_STATE_VALUE])
+        .output()
+        .is_ok_and(|out| sac_state_active(&String::from_utf8_lossy(&out.stdout)))
+}
+
+#[cfg(not(windows))]
+fn smart_app_control_active() -> bool {
+    false
+}
+
+/// The library named by `UnsatisfiedLinkError: <path>.dll: <reason>`. The
+/// reason is localized, so a non-English line counts only while Smart App
+/// Control is on
+fn blocked_library(line: &str, policy_active: impl FnOnce() -> bool) -> Option<String> {
+    let (_, rest) = line.split_once("UnsatisfiedLinkError: ")?;
+    let end = rest.to_ascii_lowercase().find(".dll: ")? + ".dll".len();
+    let reason = &rest[end..];
+    let blocked =
+        reason.contains(APP_CONTROL_MARKER) || (!reason.starts_with(": Can't ") && policy_active());
+    blocked.then(|| file_name_of(rest[..end].trim()))?
 }
 
 const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
@@ -219,6 +293,10 @@ const GRAPHICS_MARKERS: [&str; 3] = [
 #[must_use]
 pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
     let hit = |markers: &[&str]| markers.iter().any(|marker| line.contains(marker));
+
+    if let Some(file) = blocked_library(line, smart_app_control_active) {
+        return Some(CrashDiagnosis::BlockedByWindows { file: Some(file) });
+    }
 
     if hit(&CORRUPT_ARCHIVE_MARKERS) {
         return Some(CrashDiagnosis::CorruptArchive { file: jar_in(line) });
@@ -975,7 +1053,10 @@ impl Watched {
         self.load_failed |= diagnosis.is_fatal();
 
         let damage_behind_load_failure = self.problems.is_empty()
-            && matches!(diagnosis, CrashDiagnosis::CorruptArchive { .. })
+            && matches!(
+                diagnosis,
+                CrashDiagnosis::CorruptArchive { .. } | CrashDiagnosis::BlockedByWindows { .. }
+            )
             && matches!(self.diagnosis, Some(CrashDiagnosis::ModLoadFailure { .. }));
 
         if !damage_behind_load_failure
@@ -1110,6 +1191,61 @@ impl CrashWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_blocked_by_smart_app_control_is_named() {
+        let line = "java.lang.UnsatisfiedLinkError: C:\\Users\\x\\AppData\\Local\\Temp\\lwjgl_x\\26.3\\x64\\lwjgl_vma.dll: An Application Control policy has blocked this file";
+        let diagnosis = diagnose(line);
+        assert_eq!(
+            diagnosis,
+            Some(CrashDiagnosis::BlockedByWindows {
+                file: Some("lwjgl_vma.dll".to_string())
+            })
+        );
+        assert_eq!(diagnosis.unwrap().remedy(), None);
+    }
+
+    #[test]
+    fn a_localized_block_needs_smart_app_control_to_be_on() {
+        let line = "java.lang.UnsatisfiedLinkError: C:\\Temp\\lwjgl_vma.dll: Eine Richtlinie hat diese Datei blockiert";
+        assert_eq!(blocked_library(line, || false), None);
+        assert_eq!(
+            blocked_library(line, || true).as_deref(),
+            Some("lwjgl_vma.dll")
+        );
+        assert_eq!(blocked_library("no link error here", || true), None);
+
+        let on = "    VerifiedAndReputablePolicyState    REG_DWORD    0x1\r\n";
+        let off = "    VerifiedAndReputablePolicyState    REG_DWORD    0x0\r\n";
+        let evaluating = "    VerifiedAndReputablePolicyState    REG_DWORD    0x2\r\n";
+        assert!(sac_state_active(on));
+        assert!(!sac_state_active(off));
+        assert!(!sac_state_active(evaluating));
+        assert!(!sac_state_active(
+            "ERROR: The system was unable to find the specified registry key"
+        ));
+    }
+
+    #[test]
+    fn a_missing_dependency_is_not_a_block() {
+        let line =
+            "java.lang.UnsatisfiedLinkError: C:\\Temp\\lwjgl.dll: Can't find dependent libraries";
+        assert_eq!(blocked_library(line, || true), None);
+    }
+
+    #[test]
+    fn a_block_behind_a_fabric_wrapper_is_kept() {
+        let watch = CrashWatch::new();
+        watch.observe("net.fabricmc.loader.impl.FormattedException: java.lang.RuntimeException: Could not execute entrypoint stage 'client' due to errors, provided by 'somemod'!");
+        watch.observe("Caused by: java.lang.UnsatisfiedLinkError: C:\\mods\\native.dll: An Application Control policy has blocked this file");
+
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::BlockedByWindows {
+                file: Some("native.dll".to_string())
+            })
+        );
+    }
 
     #[test]
     fn the_shutdown_watchdog_is_recognised() {

@@ -17,6 +17,7 @@ use oneclient_db::dao::{cluster as cluster_dao, cluster_bundle as bundle_dao};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
 
 use crate::LauncherResult;
+use crate::clusters::loader_version_offered;
 use crate::clusters::modpack::{
     ModpackSource, PreparedModpack, create_modpack_instance, install_modpack_instance,
     instance_name, kind_for, prepare_modpack, unique_name,
@@ -340,27 +341,9 @@ async fn usable_loader_version(
     if !instance.loader.is_modded() {
         return None;
     }
-    let offered = {
-        let mut metadata = state.metadata.lock().await;
-        crate::game::get_loader_versions(
-            &mut metadata,
-            &state.services.mc(),
-            &instance.mc_version,
-            instance.loader,
-        )
+    loader_version_offered(state, &instance.mc_version, instance.loader, &pinned)
         .await
-    };
-    match offered {
-        Ok(offered) if !offered.is_empty() && !offered.contains(&pinned) => {
-            tracing::info!(
-                loader = %instance.loader,
-                version = %pinned,
-                "the instance's loader version is not offered, importing it unpinned"
-            );
-            None
-        }
-        _ => Some(pinned),
-    }
+        .then_some(pinned)
 }
 
 async fn create_plain(

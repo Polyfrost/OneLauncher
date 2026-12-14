@@ -317,7 +317,7 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     if start_maximized {
-        launch_config = launch_config.with_plugin(platform::MaximizeOnShowPlugin::default());
+        launch_config = launch_config.with_plugin(platform::MaximizeOnShowPlugin);
     }
 
     if show_tray_icon {

@@ -1030,10 +1030,10 @@ async fn copy_from_shared(
         } else if src.is_file() {
             polyio::copy_replacing(&src, dest.join(name)).await?;
         }
+        if name == "config" {
+            crate::rebase::rebase_config_paths(shared, dest).await;
+        }
         done += 1;
-    }
-    if parts.contains(&SyncPart::Config) {
-        crate::rebase::rebase_config_paths(shared, dest).await;
     }
 
     let mut skipped = Vec::new();
@@ -1329,6 +1329,40 @@ mod tests {
         assert_eq!(read("schematics/mine.litematic"), "mine");
         assert_eq!(read("schematics/only_here.litematic"), "mine");
         assert_eq!(read("screenshots/a.png"), "shared");
+    }
+
+    #[tokio::test]
+    async fn configs_are_rebased_even_when_a_later_folder_fails() {
+        let shared = polyio::tempdir().await.expect("shared dir");
+        let dest = polyio::tempdir().await.expect("dest dir");
+        let (shared, dest) = (shared.dir_path(), dest.dir_path());
+        let shared_root = dunce::canonicalize(shared).unwrap();
+        let litematica = "config/litematica/litematica_world.json";
+        let json = serde_json::json!({
+            "last_directories": {
+                "schematic_load": shared_root.join("schematics").to_string_lossy(),
+            }
+        })
+        .to_string();
+        write_all(
+            shared,
+            &[
+                (litematica, json.as_str()),
+                ("schematics/house.litematic", "x"),
+            ],
+        )
+        .await;
+        write_all(dest, &[("schematics", "not a folder")]).await;
+
+        let parts = &[SyncPart::Config, SyncPart::Schematics];
+        assert!(
+            copy_from_shared(shared, dest, parts, |_, _, _| {})
+                .await
+                .is_err()
+        );
+
+        let synced = std::fs::read_to_string(dest.join(litematica)).unwrap();
+        assert!(!synced.contains(&*shared_root.to_string_lossy()));
     }
 
     #[tokio::test]

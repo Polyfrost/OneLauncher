@@ -575,6 +575,7 @@ impl ToastTimer {
 #[must_use]
 pub fn prompt_view(state: &AppState) -> Option<PendingPromptView> {
     state.prompt.as_ref().map(|prompt| PendingPromptView {
+        seq: prompt.seq,
         title: prompt.title.clone(),
         question: prompt.question.clone(),
         choices: prompt.choices.clone(),

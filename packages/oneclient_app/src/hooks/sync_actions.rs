@@ -234,13 +234,13 @@ fn part_label(part: SyncPart) -> &'static str {
 fn sync_prompt(newer: &[String], neighbours: &[String]) -> Prompt<()> {
     let names = listed(neighbours.iter().cloned());
     let body = match neighbours {
-        [] => t("oneclient.sync_actions.prompt.body").to_string(),
+        [] => t("oneclient.sync_actions.prompt.choose_body").to_string(),
         [_] => tf(
-            "oneclient.sync_actions.prompt.body_neighbours.one",
+            "oneclient.sync_actions.prompt.choose_body_neighbours.one",
             &[&names],
         ),
         _ => tf(
-            "oneclient.sync_actions.prompt.body_neighbours.other",
+            "oneclient.sync_actions.prompt.choose_body_neighbours.other",
             &[&names],
         ),
     };

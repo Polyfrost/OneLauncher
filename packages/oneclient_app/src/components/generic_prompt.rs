@@ -30,6 +30,13 @@ fn ticked(checklist: &[CheckItem], toggled: &[&'static str]) -> Vec<&'static str
         .collect()
 }
 
+fn flips_for(toggled: &(u64, Vec<&'static str>), seq: u64) -> Vec<&'static str> {
+    match toggled {
+        (owner, flips) if *owner == seq => flips.clone(),
+        _ => Vec::new(),
+    }
+}
+
 #[derive(PartialEq)]
 pub struct GenericPromptOverlay;
 
@@ -38,8 +45,7 @@ impl Component for GenericPromptOverlay {
         // Hooks run unconditionally before any early return to keep the hook count stable
         let snapshot = use_notifications_snapshot();
         let dispatch = use_dispatch();
-        // Boxes flipped from their defaults; cleared on every answer so the next prompt starts fresh
-        let mut toggled = use_state(Vec::<&'static str>::new);
+        let mut toggled = use_state(|| (0u64, Vec::<&'static str>::new()));
 
         let Some(prompt) = snapshot.pending_prompt.clone() else {
             return rect().into_element();
@@ -50,7 +56,9 @@ impl Component for GenericPromptOverlay {
         }
 
         let close = dispatch.clone();
+        let seq = prompt.seq;
         let checklist = prompt.checklist.clone();
+        let checked = ticked(&checklist, &flips_for(&toggled.read(), seq));
         let stacked = prompt.has_choice(ACCOUNT_CHOICE_SWITCH);
         let mut stack = rect().vertical().width(Size::fill()).spacing(8.);
 
@@ -67,10 +75,10 @@ impl Component for GenericPromptOverlay {
         let mut trailing_button = None;
         if let Some(dismiss) = prompt.dismiss.clone() {
             let cancel = dispatch.clone();
-            let button = Button::new().secondary().text(dismiss).on_press(move |_| {
-                toggled.set(Vec::new());
-                cancel.dismiss_prompt();
-            });
+            let button = Button::new()
+                .secondary()
+                .text(dismiss)
+                .on_press(move |_| cancel.dismiss_prompt());
             if stacked {
                 dismiss_button = Some(button.width(Size::fill()));
             } else {
@@ -96,7 +104,8 @@ impl Component for GenericPromptOverlay {
             };
 
             let button = button.on_press(move |_| {
-                let answer = Answer::new(id).with_checked(ticked(&checklist, &toggled.read()));
+                let answer = Answer::new(id)
+                    .with_checked(ticked(&checklist, &flips_for(&toggled.read(), seq)));
                 match &input {
                     // Answered from the dialog callback not the press since no folder is picked yet
                     Some(ChoiceInput::Folder { title }) => {
@@ -108,7 +117,6 @@ impl Component for GenericPromptOverlay {
                                 .pick_folder()
                                 .await
                             {
-                                toggled.set(Vec::new());
                                 dispatch.answer_prompt(answer.with_folder(handle.path()));
                             }
                         });
@@ -120,13 +128,9 @@ impl Component for GenericPromptOverlay {
                             hint,
                             "a prompt asked for a selection with no overlay to collect it"
                         );
-                        toggled.set(Vec::new());
                         dispatch.answer_prompt(answer);
                     }
-                    None => {
-                        toggled.set(Vec::new());
-                        dispatch.answer_prompt(answer);
-                    }
+                    None => dispatch.answer_prompt(answer),
                 }
             });
             if trailing {
@@ -155,20 +159,19 @@ impl Component for GenericPromptOverlay {
             buttons
         };
 
-        let checked = ticked(&checklist, &toggled.read());
         let boxes = (!checklist.is_empty()).then(|| {
             checklist.iter().fold(
                 rect().vertical().width(Size::fill()).spacing(10.),
                 |boxes, item| {
                     let id = item.id;
                     let on_toggle: EventHandler<()> = (move |()| {
-                        let mut next = toggled.read().clone();
+                        let mut next = flips_for(&toggled.read(), seq);
                         if let Some(at) = next.iter().position(|flipped| *flipped == id) {
                             next.remove(at);
                         } else {
                             next.push(id);
                         }
-                        toggled.set(next);
+                        toggled.set((seq, next));
                     })
                     .into();
                     boxes.child(rect().key(id).child(checkbox_controlled(
@@ -182,10 +185,7 @@ impl Component for GenericPromptOverlay {
 
         OverlayPopup::new()
             .overlay_level(OVERLAY_BASE_LEVEL + 3)
-            .on_close(move |_| {
-                toggled.set(Vec::new());
-                close.dismiss_prompt();
-            })
+            .on_close(move |_| close.dismiss_prompt())
             .child(
                 rect()
                     .width(Size::window_percent(100.))
@@ -211,7 +211,7 @@ impl Component for GenericPromptOverlay {
                             .child(
                                 nick_paragraph(&prompt.question)
                                     .font_size(text_size(12.))
-                                    .max_lines(6)
+                                    .max_lines(12)
                                     .width(Size::fill())
                                     .color(colors::fg_secondary()),
                             )
@@ -230,6 +230,7 @@ mod tests {
 
     fn prompt(choices: Vec<Choice>) -> PendingPromptView {
         PendingPromptView {
+            seq: 1,
             title: "Title".to_string(),
             question: "Question".to_string(),
             choices,
@@ -267,6 +268,14 @@ mod tests {
 
         assert_eq!(ticked(&checklist, &[]), vec!["config"]);
         assert_eq!(ticked(&checklist, &["config", "worlds"]), vec!["worlds"]);
+    }
+
+    #[test]
+    fn flips_from_a_replaced_prompt_are_dropped() {
+        let toggled = (1, vec!["worlds"]);
+
+        assert_eq!(flips_for(&toggled, 1), vec!["worlds"]);
+        assert!(flips_for(&toggled, 2).is_empty());
     }
 
     #[test]

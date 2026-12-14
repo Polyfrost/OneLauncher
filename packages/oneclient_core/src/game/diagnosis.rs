@@ -140,11 +140,12 @@ impl CrashDiagnosis {
                     "If a mod ships this file, removing that mod avoids it."
                 };
                 format!(
-                    "Windows Smart App Control blocked {name} because it is not signed and \
-                     Windows does not recognise it. Nothing is damaged, so verifying or \
-                     reinstalling will not help. {fix} You can also turn Smart App Control off \
-                     in Windows Security > App & browser control, but on some Windows versions \
-                     it cannot be turned back on without resetting Windows."
+                    "Windows (Smart App Control or an app control policy) did not let {name} \
+                     load because it is not signed and Windows does not recognise it. Nothing \
+                     is damaged, so verifying or reinstalling will not help. {fix} You can \
+                     also turn Smart App Control off in Windows Security > App & browser \
+                     control, but on some Windows versions it cannot be turned back on without \
+                     resetting Windows."
                 )
             }
         }
@@ -186,9 +187,52 @@ impl CrashDiagnosis {
     }
 }
 
-/// The Windows message for ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION; Windows
-/// localizes it, so only English systems are caught
+/// The English Windows message for ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION.
+/// Windows localizes it, so other languages are told apart by the policy state
 const APP_CONTROL_MARKER: &str = ": An Application Control policy has blocked this file";
+
+/// Smart App Control state: 0 off, 1 enforcing, 2 evaluating
+#[cfg(windows)]
+const SAC_STATE_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy";
+const SAC_STATE_VALUE: &str = "VerifiedAndReputablePolicyState";
+
+fn sac_state_active(reg_output: &str) -> bool {
+    reg_output
+        .lines()
+        .find(|line| line.contains(SAC_STATE_VALUE))
+        .and_then(|line| line.split_whitespace().last())
+        .and_then(|value| value.strip_prefix("0x"))
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .is_some_and(|state| state != 0)
+}
+
+#[cfg(windows)]
+fn smart_app_control_active() -> bool {
+    use std::os::windows::process::CommandExt;
+
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    std::process::Command::new(Path::new(&system_root).join("System32").join("reg.exe"))
+        .creation_flags(NO_WINDOW)
+        .args(["query", SAC_STATE_KEY, "/v", SAC_STATE_VALUE])
+        .output()
+        .is_ok_and(|out| sac_state_active(&String::from_utf8_lossy(&out.stdout)))
+}
+
+#[cfg(not(windows))]
+fn smart_app_control_active() -> bool {
+    false
+}
+
+/// The library named by `UnsatisfiedLinkError: <path>.dll: <reason>`. The
+/// reason is localized, so a non-English line counts only while Smart App
+/// Control is on
+fn blocked_library(line: &str, policy_active: impl FnOnce() -> bool) -> Option<String> {
+    let (_, rest) = line.split_once("UnsatisfiedLinkError: ")?;
+    let end = rest.to_ascii_lowercase().find(".dll: ")? + ".dll".len();
+    (rest[end..].contains(APP_CONTROL_MARKER) || policy_active())
+        .then(|| file_name_of(rest[..end].trim()))?
+}
 
 const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
     "java.util.zip.ZipException",
@@ -242,11 +286,8 @@ const GRAPHICS_MARKERS: [&str; 3] = [
 pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
     let hit = |markers: &[&str]| markers.iter().any(|marker| line.contains(marker));
 
-    if let Some((path, _)) = line.split_once(APP_CONTROL_MARKER) {
-        let path = path.rsplit_once("UnsatisfiedLinkError: ").map_or(path, |(_, path)| path);
-        return Some(CrashDiagnosis::BlockedByWindows {
-            file: file_name_of(path.trim()),
-        });
+    if let Some(file) = blocked_library(line, smart_app_control_active) {
+        return Some(CrashDiagnosis::BlockedByWindows { file: Some(file) });
     }
 
     if hit(&CORRUPT_ARCHIVE_MARKERS) {
@@ -1143,6 +1184,23 @@ mod tests {
             })
         );
         assert_eq!(diagnosis.unwrap().remedy(), None);
+    }
+
+    #[test]
+    fn a_localized_block_needs_smart_app_control_to_be_on() {
+        let line = "java.lang.UnsatisfiedLinkError: C:\\Temp\\lwjgl_vma.dll: Eine Richtlinie hat diese Datei blockiert";
+        assert_eq!(blocked_library(line, || false), None);
+        assert_eq!(
+            blocked_library(line, || true).as_deref(),
+            Some("lwjgl_vma.dll")
+        );
+        assert_eq!(blocked_library("no link error here", || true), None);
+
+        let on = "    VerifiedAndReputablePolicyState    REG_DWORD    0x1\r\n";
+        let off = "    VerifiedAndReputablePolicyState    REG_DWORD    0x0\r\n";
+        assert!(sac_state_active(on));
+        assert!(!sac_state_active(off));
+        assert!(!sac_state_active("ERROR: The system was unable to find the specified registry key"));
     }
 
     #[test]

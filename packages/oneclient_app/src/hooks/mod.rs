@@ -109,7 +109,9 @@ pub use queries::{
 pub use queries::{
     BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation,
 };
-pub use queries::{GraphicsBackendQuery, use_graphics_backend, use_has_game_options};
+pub use queries::{
+    GraphicsBackendQuery, HasGameOptionsQuery, use_graphics_backend, use_has_game_options,
+};
 pub use queries::ClusterSchematicsQuery;
 pub(crate) use queries::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,

@@ -69,6 +69,7 @@ impl Component for AppShell {
         let mut drop_hovering = use_state(|| false);
         let drop_pending = use_state(Vec::<PathBuf>::new);
         let dropped_modpacks = use_state(Vec::<PathBuf>::new);
+        let dropped_settings = use_state(Vec::<PathBuf>::new);
 
         let game = use_game_snapshot();
 
@@ -101,7 +102,13 @@ impl Component for AppShell {
             .on_global_file_hover_cancelled(move |_| drop_hovering.set(false))
             .on_file_drop(move |e: Event<FileEventData>| {
                 drop_hovering.set(false);
-                accept_drop(&e.file_paths, drop_pending, dropped_modpacks, &dispatch);
+                accept_drop(
+                    &e.file_paths,
+                    drop_pending,
+                    dropped_modpacks,
+                    dropped_settings,
+                    &dispatch,
+                );
             })
             .child(AppNavbar)
             .child(AppHomeBackground)
@@ -115,6 +122,7 @@ impl Component for AppShell {
                 hovering: drop_hovering,
                 pending: drop_pending,
                 modpacks: dropped_modpacks,
+                settings: dropped_settings,
             })
             .maybe_child(
                 game.error

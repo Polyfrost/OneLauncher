@@ -8,8 +8,8 @@ use oneclient_core::UnpublishedFile;
 use oneclient_core::clusters::{FlaggedModpack, FlaggedPackMod};
 use oneclient_db::models::{ClusterId, OptionalModStatus};
 use oneclient_events::{
-    Answer, Choice, Event, GroupedProgressEvent, Level, Notification, ProgressEvent, PromptRequest,
-    TaskCategory, TaskPhase,
+    Answer, CheckItem, Choice, Event, GroupedProgressEvent, Level, Notification, ProgressEvent,
+    PromptRequest, TaskCategory, TaskPhase,
 };
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -287,6 +287,7 @@ pub struct PendingPrompt {
     pub title: String,
     pub question: String,
     pub choices: Vec<Choice>,
+    pub checklist: Vec<CheckItem>,
     pub dismiss: Option<String>,
     /// Taken when answered so a second answer cannot fire the oneshot twice
     pub reply_tx: Option<oneshot::Sender<Option<Answer>>>,
@@ -336,6 +337,7 @@ pub struct PendingPromptView {
     pub title: String,
     pub question: String,
     pub choices: Vec<Choice>,
+    pub checklist: Vec<CheckItem>,
     pub dismiss: Option<String>,
 }
 
@@ -795,6 +797,7 @@ impl NotificationState {
                     title: request.title,
                     question: request.body,
                     choices: request.choices,
+                    checklist: request.checklist,
                     dismiss: request.dismiss,
                     reply_tx: Some(request.reply),
                 });

@@ -2,13 +2,13 @@
 //! Without it an unrendered prompt leaves the core blocked on `ask()` blocking all later prompts
 
 use freya::prelude::*;
-use oneclient_events::{Answer, ChoiceInput, ChoiceStyle};
+use oneclient_events::{Answer, CheckItem, ChoiceInput, ChoiceStyle};
 use oneclient_java::JAVA_CHOICE_DOWNLOAD;
 
 use crate::account_prompt::{
     ACCOUNT_CHOICE_NEVER, ACCOUNT_CHOICE_SWITCH, NICK_MARK, nick_paragraph,
 };
-use crate::components::{Button, OVERLAY_BASE_LEVEL, OverlayPopup};
+use crate::components::{Button, OVERLAY_BASE_LEVEL, OverlayPopup, checkbox_controlled};
 use crate::hooks::{use_dispatch, use_notifications_snapshot};
 use crate::microsoft_java::MICROSOFT_JAVA_CHOICE_INSTALL;
 use crate::notifications::PendingPromptView;
@@ -22,6 +22,14 @@ fn claimed_elsewhere(prompt: &PendingPromptView) -> bool {
         || prompt.has_choice(MICROSOFT_JAVA_CHOICE_INSTALL)
 }
 
+fn ticked(checklist: &[CheckItem], toggled: &[&'static str]) -> Vec<&'static str> {
+    checklist
+        .iter()
+        .filter(|item| item.checked != toggled.contains(&item.id))
+        .map(|item| item.id)
+        .collect()
+}
+
 #[derive(PartialEq)]
 pub struct GenericPromptOverlay;
 
@@ -30,6 +38,8 @@ impl Component for GenericPromptOverlay {
         // Hooks run unconditionally before any early return to keep the hook count stable
         let snapshot = use_notifications_snapshot();
         let dispatch = use_dispatch();
+        // Boxes flipped from their defaults; cleared on every answer so the next prompt starts fresh
+        let mut toggled = use_state(Vec::<&'static str>::new);
 
         let Some(prompt) = snapshot.pending_prompt.clone() else {
             return rect().into_element();
@@ -40,6 +50,7 @@ impl Component for GenericPromptOverlay {
         }
 
         let close = dispatch.clone();
+        let checklist = prompt.checklist.clone();
         let stacked = prompt.has_choice(ACCOUNT_CHOICE_SWITCH);
         let mut stack = rect().vertical().width(Size::fill()).spacing(8.);
 
@@ -56,10 +67,10 @@ impl Component for GenericPromptOverlay {
         let mut trailing_button = None;
         if let Some(dismiss) = prompt.dismiss.clone() {
             let cancel = dispatch.clone();
-            let button = Button::new()
-                .secondary()
-                .text(dismiss)
-                .on_press(move |_| cancel.dismiss_prompt());
+            let button = Button::new().secondary().text(dismiss).on_press(move |_| {
+                toggled.set(Vec::new());
+                cancel.dismiss_prompt();
+            });
             if stacked {
                 dismiss_button = Some(button.width(Size::fill()));
             } else {
@@ -71,6 +82,7 @@ impl Component for GenericPromptOverlay {
             let dispatch = dispatch.clone();
             let id = choice.id;
             let input = choice.input.clone();
+            let checklist = checklist.clone();
 
             let button = Button::new()
                 .alt(choice.label.replace(NICK_MARK, ""))
@@ -83,31 +95,39 @@ impl Component for GenericPromptOverlay {
                 ChoiceStyle::Secondary => (button.secondary(), true),
             };
 
-            let button = button.on_press(move |_| match &input {
-                // Answered from the dialog callback not the press since no folder is picked yet
-                Some(ChoiceInput::Folder { title }) => {
-                    let dispatch = dispatch.clone();
-                    let title = title.clone();
-                    spawn(async move {
-                        if let Some(handle) = rfd::AsyncFileDialog::new()
-                            .set_title(title)
-                            .pick_folder()
-                            .await
-                        {
-                            dispatch.answer_prompt(Answer::new(id).with_folder(handle.path()));
-                        }
-                    });
+            let button = button.on_press(move |_| {
+                let answer = Answer::new(id).with_checked(ticked(&checklist, &toggled.read()));
+                match &input {
+                    // Answered from the dialog callback not the press since no folder is picked yet
+                    Some(ChoiceInput::Folder { title }) => {
+                        let dispatch = dispatch.clone();
+                        let title = title.clone();
+                        spawn(async move {
+                            if let Some(handle) = rfd::AsyncFileDialog::new()
+                                .set_title(title)
+                                .pick_folder()
+                                .await
+                            {
+                                toggled.set(Vec::new());
+                                dispatch.answer_prompt(answer.with_folder(handle.path()));
+                            }
+                        });
+                    }
+                    // No picker here answering with `selection() == None` beats blocking the core
+                    Some(ChoiceInput::Selection { hint }) => {
+                        tracing::warn!(
+                            choice = id,
+                            hint,
+                            "a prompt asked for a selection with no overlay to collect it"
+                        );
+                        toggled.set(Vec::new());
+                        dispatch.answer_prompt(answer);
+                    }
+                    None => {
+                        toggled.set(Vec::new());
+                        dispatch.answer_prompt(answer);
+                    }
                 }
-                // No picker here answering with `selection() == None` beats blocking the core
-                Some(ChoiceInput::Selection { hint }) => {
-                    tracing::warn!(
-                        choice = id,
-                        hint,
-                        "a prompt asked for a selection with no overlay to collect it"
-                    );
-                    dispatch.answer_prompt(Answer::new(id));
-                }
-                None => dispatch.answer_prompt(Answer::new(id)),
             });
             if trailing {
                 trailing_button = Some(button.width(Size::fill()));
@@ -135,9 +155,37 @@ impl Component for GenericPromptOverlay {
             buttons
         };
 
+        let checked = ticked(&checklist, &toggled.read());
+        let boxes = (!checklist.is_empty()).then(|| {
+            checklist.iter().fold(
+                rect().vertical().width(Size::fill()).spacing(10.),
+                |boxes, item| {
+                    let id = item.id;
+                    let on_toggle: EventHandler<()> = (move |()| {
+                        let mut next = toggled.read().clone();
+                        if let Some(at) = next.iter().position(|flipped| *flipped == id) {
+                            next.remove(at);
+                        } else {
+                            next.push(id);
+                        }
+                        toggled.set(next);
+                    })
+                    .into();
+                    boxes.child(rect().key(id).child(checkbox_controlled(
+                        checked.contains(&id),
+                        item.label.as_str(),
+                        on_toggle,
+                    )))
+                },
+            )
+        });
+
         OverlayPopup::new()
             .overlay_level(OVERLAY_BASE_LEVEL + 3)
-            .on_close(move |_| close.dismiss_prompt())
+            .on_close(move |_| {
+                toggled.set(Vec::new());
+                close.dismiss_prompt();
+            })
             .child(
                 rect()
                     .width(Size::window_percent(100.))
@@ -167,6 +215,7 @@ impl Component for GenericPromptOverlay {
                                     .width(Size::fill())
                                     .color(colors::fg_secondary()),
                             )
+                            .maybe_child(boxes)
                             .child(buttons),
                     ),
             )
@@ -184,6 +233,7 @@ mod tests {
             title: "Title".to_string(),
             question: "Question".to_string(),
             choices,
+            checklist: Vec::new(),
             dismiss: Some("Cancel".to_string()),
         }
     }
@@ -200,6 +250,23 @@ mod tests {
                 "{id} has its own overlay"
             );
         }
+    }
+
+    #[test]
+    fn ticked_boxes_are_the_defaults_with_flips_applied() {
+        let item = |id, checked| CheckItem {
+            id,
+            label: id.to_string(),
+            checked,
+        };
+        let checklist = [
+            item("config", true),
+            item("worlds", false),
+            item("shots", false),
+        ];
+
+        assert_eq!(ticked(&checklist, &[]), vec!["config"]);
+        assert_eq!(ticked(&checklist, &["config", "worlds"]), vec!["worlds"]);
     }
 
     #[test]

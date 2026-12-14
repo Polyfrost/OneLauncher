@@ -531,7 +531,13 @@ pub fn ensure_under<R: AsRef<Path>>(
 
 #[tracing::instrument(level = "debug", skip(exclude_top))]
 pub async fn copy_dir(src: &Path, dst: &Path, exclude_top: &[&str]) -> PolyIOResult<()> {
-    copy_dir_inner(src, dst, exclude_top, false).await
+    copy_dir_inner(src, dst, exclude_top, Existing::Overwrite).await
+}
+
+/// Merges `src` into `dst` without touching any file `dst` already has
+#[tracing::instrument(level = "debug")]
+pub async fn copy_dir_missing(src: &Path, dst: &Path) -> PolyIOResult<()> {
+    copy_dir_inner(src, dst, &[], Existing::Keep).await
 }
 
 #[tracing::instrument(level = "debug", skip(exclude_top))]
@@ -540,14 +546,21 @@ pub async fn copy_dir_replacing(
     dst: &Path,
     exclude_top: &[&str],
 ) -> PolyIOResult<()> {
-    copy_dir_inner(src, dst, exclude_top, true).await
+    copy_dir_inner(src, dst, exclude_top, Existing::ReplaceReadOnly).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    Overwrite,
+    ReplaceReadOnly,
+    Keep,
 }
 
 async fn copy_dir_inner(
     src: &Path,
     dst: &Path,
     exclude_top: &[&str],
-    replace_read_only: bool,
+    existing: Existing,
 ) -> PolyIOResult<()> {
     let mut stack: Vec<(PathBuf, PathBuf, bool)> =
         vec![(src.to_path_buf(), dst.to_path_buf(), true)];
@@ -577,10 +590,14 @@ async fn copy_dir_inner(
                     create_dir_all(parent).await?;
                 }
 
-                if replace_read_only {
-                    copy_replacing(&child_src, &child_dst).await?;
-                } else {
-                    copy(&child_src, &child_dst).await?;
+                match existing {
+                    Existing::Keep if symlink_metadata(&child_dst).await.is_ok() => {}
+                    Existing::ReplaceReadOnly => {
+                        copy_replacing(&child_src, &child_dst).await?;
+                    }
+                    Existing::Overwrite | Existing::Keep => {
+                        copy(&child_src, &child_dst).await?;
+                    }
                 }
             }
         }

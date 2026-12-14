@@ -578,6 +578,7 @@ pub fn prompt_view(state: &AppState) -> Option<PendingPromptView> {
         title: prompt.title.clone(),
         question: prompt.question.clone(),
         choices: prompt.choices.clone(),
+        checklist: prompt.checklist.clone(),
         dismiss: prompt.dismiss.clone(),
     })
 }

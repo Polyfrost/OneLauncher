@@ -3,7 +3,7 @@
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_common::paths;
 use oneclient_content::packages::PackageStore;
-use oneclient_core::clusters::{CreateClusterOptions, DirTarget};
+use oneclient_core::clusters::{CreateClusterOptions, DirTarget, SyncPart};
 use oneclient_core::game::{join_shared_folder, leave_shared_folder, materialize_content};
 
 fn pack(tag: &str) -> Vec<u8> {
@@ -220,7 +220,7 @@ async fn each_shared_folder_holds_only_its_own_clusters_packs() {
     std::fs::write(default_dir.join("options.txt"), b"from default").unwrap();
     state
         .clusters
-        .sync_from_shared(gamma.id, None, false, |_, _, _| {})
+        .sync_from_shared(gamma.id, None, &SyncPart::DEFAULTS, |_, _, _| {})
         .await
         .unwrap();
     assert_eq!(
@@ -231,7 +231,7 @@ async fn each_shared_folder_holds_only_its_own_clusters_packs() {
     assert!(
         state
             .clusters
-            .sync_from_shared(gamma.id, Some("Family"), false, |_, _, _| {})
+            .sync_from_shared(gamma.id, Some("Family"), &SyncPart::DEFAULTS, |_, _, _| {})
             .await
             .is_err(),
         "a folder cannot sync from itself"
@@ -243,7 +243,7 @@ async fn each_shared_folder_holds_only_its_own_clusters_packs() {
     assert!(
         state
             .clusters
-            .sync_from_shared(gamma.id, None, false, |_, _, _| {})
+            .sync_from_shared(gamma.id, None, &SyncPart::DEFAULTS, |_, _, _| {})
             .await
             .is_err(),
         "a sync never recreates a missing folder"
@@ -251,7 +251,7 @@ async fn each_shared_folder_holds_only_its_own_clusters_packs() {
     assert!(
         state
             .clusters
-            .sync_from_shared(alpha.id, Some("Family"), false, |_, _, _| {})
+            .sync_from_shared(alpha.id, Some("Family"), &SyncPart::DEFAULTS, |_, _, _| {})
             .await
             .is_err(),
         "a sync from a missing folder fails instead of copying nothing"

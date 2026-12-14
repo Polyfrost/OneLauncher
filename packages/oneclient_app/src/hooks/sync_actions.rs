@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use freya::prelude::spawn_global;
 use freya::radio::RadioStation;
-use oneclient_cluster::SyncReport;
+use oneclient_cluster::{SyncPart, SyncReport};
 use oneclient_content::packages::fabric_version;
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::DirTarget;
@@ -24,16 +24,18 @@ impl Actions {
 
             let newer = newer_shared_versions(&state, cluster_id, from.as_deref()).await;
             let neighbours = folder_neighbours(&state, cluster_id).await;
-            let include_worlds = match actions.events().ask(sync_prompt(&newer, &neighbours)).await
-            {
-                Ok(Some(chosen)) => chosen.value,
+            let parts = match actions.events().ask(sync_prompt(&newer, &neighbours)).await {
+                Ok(Some(chosen)) => SyncPart::ALL
+                    .into_iter()
+                    .filter(|part| chosen.is_checked(part_id(*part)))
+                    .collect::<Vec<_>>(),
                 Ok(None) => return,
                 Err(err) => {
                     tracing::warn!(cluster_id, "sync prompt failed: {err:#}");
                     return;
                 }
             };
-            if actions.refuse_during_update_check(cluster_id) {
+            if parts.is_empty() || actions.refuse_during_update_check(cluster_id) {
                 return;
             }
 
@@ -95,12 +97,9 @@ impl Actions {
             let result = off_ui(async move {
                 worker
                     .clusters
-                    .sync_from_shared(
-                        cluster_id,
-                        from.as_deref(),
-                        include_worlds,
-                        |label, done, total| progress.progress(progress_id, label, done, total),
-                    )
+                    .sync_from_shared(cluster_id, from.as_deref(), &parts, |label, done, total| {
+                        progress.progress(progress_id, label, done, total)
+                    })
                     .await
             })
             .await;
@@ -110,7 +109,7 @@ impl Actions {
                 Ok(report) => events.finish_progress(
                     progress_id,
                     t("oneclient.sync_actions.synced"),
-                    report_summary(&report, include_worlds),
+                    report_summary(&report),
                 ),
                 Err(err) => events.fail_progress(
                     progress_id,
@@ -211,7 +210,28 @@ async fn folder_neighbours(state: &LauncherState, cluster_id: ClusterId) -> Vec<
         .collect()
 }
 
-fn sync_prompt(newer: &[String], neighbours: &[String]) -> Prompt<bool> {
+fn part_id(part: SyncPart) -> &'static str {
+    match part {
+        SyncPart::Settings => "sync_shared.settings",
+        SyncPart::Config => "sync_shared.config",
+        SyncPart::Schematics => "sync_shared.schematics",
+        SyncPart::Worlds => "sync_shared.worlds",
+        SyncPart::Screenshots => "sync_shared.screenshots",
+    }
+}
+
+fn part_label(part: SyncPart) -> &'static str {
+    match part {
+        SyncPart::Settings => t("oneclient.sync_actions.part.settings"),
+        SyncPart::Config => t("oneclient.sync_actions.part.config"),
+        SyncPart::Schematics => t("oneclient.sync_actions.part.schematics"),
+        SyncPart::Worlds => t("oneclient.sync_actions.part.worlds"),
+        SyncPart::Screenshots => t("oneclient.sync_actions.part.screenshots"),
+    }
+}
+
+/// Worlds start unticked when a newer Minecraft also uses the folder since its saves can break here
+fn sync_prompt(newer: &[String], neighbours: &[String]) -> Prompt<()> {
     let names = listed(neighbours.iter().cloned());
     let body = match neighbours {
         [] => t("oneclient.sync_actions.prompt.body").to_string(),
@@ -224,52 +244,40 @@ fn sync_prompt(newer: &[String], neighbours: &[String]) -> Prompt<bool> {
             &[&names],
         ),
     };
-
-    if newer.is_empty() {
-        return Prompt::new(t("oneclient.sync_actions.prompt.title"), body)
-            .option(
-                Choice::primary(
-                    "sync_shared.everything",
-                    t("oneclient.sync_actions.prompt.sync"),
-                ),
-                true,
-            )
-            .dismiss(t("oneclient.common.cancel"));
-    }
-
-    Prompt::new(
-        t("oneclient.sync_actions.prompt.title"),
+    let body = if newer.is_empty() {
+        body
+    } else {
         tf(
             "oneclient.sync_actions.prompt.body_newer",
             &[&body, &listed(newer.iter().cloned())],
-        ),
-    )
-    .option(
-        Choice::new(
-            "sync_shared.everything",
-            t("oneclient.sync_actions.prompt.everything"),
-        ),
-        true,
-    )
-    .option(
-        Choice::primary(
-            "sync_shared.settings",
-            t("oneclient.sync_actions.prompt.settings_only"),
-        ),
-        false,
-    )
-    .dismiss(t("oneclient.common.cancel"))
+        )
+    };
+
+    SyncPart::ALL
+        .into_iter()
+        .fold(
+            Prompt::new(t("oneclient.sync_actions.prompt.title"), body),
+            |prompt, part| {
+                let checked = match part {
+                    SyncPart::Worlds => newer.is_empty(),
+                    part => SyncPart::DEFAULTS.contains(&part),
+                };
+                prompt.check(part_id(part), part_label(part), checked)
+            },
+        )
+        .option(
+            Choice::primary("sync_shared.sync", t("oneclient.sync_actions.prompt.sync")),
+            (),
+        )
+        .dismiss(t("oneclient.common.cancel"))
 }
 
-fn report_summary(report: &SyncReport, include_worlds: bool) -> String {
+fn report_summary(report: &SyncReport) -> String {
     if report.total == 0 {
         return t("oneclient.sync_actions.report.nothing").to_string();
     }
-    if !include_worlds {
-        return t("oneclient.sync_actions.report.settings").to_string();
-    }
     if report.skipped.is_empty() {
-        return t("oneclient.sync_actions.report.settings_and_worlds").to_string();
+        return t("oneclient.sync_actions.report.copied").to_string();
     }
     tf(
         "oneclient.sync_actions.report.skipped",

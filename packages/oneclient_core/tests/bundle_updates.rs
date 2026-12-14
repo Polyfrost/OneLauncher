@@ -3030,6 +3030,32 @@ async fn a_first_install_that_downloads_nothing_leaves_bundle_content_missing() 
 }
 
 #[tokio::test]
+async fn a_mod_search_round_with_every_mod_off_can_launch() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 193) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, None).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let untouched = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+    bisect_dao::start(
+        &state.services.db,
+        untouched,
+        &[("other".to_string(), "Other".to_string())],
+        "{}",
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !bundle_content_missing(untouched, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn bundle_content_is_not_missing_once_installed() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 199) as u8).collect();
@@ -3077,6 +3103,141 @@ async fn bundle_content_removed_by_the_user_is_not_missing() {
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn an_installed_resource_pack_alone_leaves_bundle_mods_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        manifest(vec![managed_file(true), resource_pack_file()]),
+    )
+    .await
+    .unwrap();
+    let cluster_id = untouched_cluster(&state).await;
+    let hash = "cccccccccccccccccccccccccccccccccccccccc";
+    artifact_dao::insert_artifact(
+        &state.services.db,
+        hash,
+        ContentType::ResourcePack as i64,
+        "artifacts/looks.zip",
+        "looks.zip",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(&state.services.db, cluster_id, hash, "looks.zip")
+        .await
+        .unwrap();
+    bundle_dao::track_bundle_artifact(&state.services.db, cluster_id, hash, BUNDLE, "v1", "looks")
+        .await
+        .unwrap();
+
+    assert!(
+        bundle_content_missing(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content()
+        )
+        .await
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_plain_copy_of_a_bundle_mod_keeps_bundle_content_from_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        manifest(vec![managed_file(true), newly_shipped_file()]),
+    )
+    .await
+    .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    bundle_dao::clear_bundle_tracking(&state.services.db, cluster_id, HASH)
+        .await
+        .unwrap();
+
+    assert!(
+        !bundle_content_missing(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content()
+        )
+        .await
+        .unwrap()
+    );
+}
+
+async fn link_other_provider_copy(state: &LauncherState, cluster_id: i64) {
+    let hash = "dddddddddddddddddddddddddddddddddddddddd";
+    artifact_dao::insert_artifact(
+        &state.services.db,
+        hash,
+        ContentType::Mod as i64,
+        "artifacts/sodium-cf.jar",
+        "sodium-cf.jar",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(&state.services.db, cluster_id, hash, "sodium-cf.jar")
+        .await
+        .unwrap();
+    artifact_dao::upsert_provider_release(
+        &state.services.db,
+        ProviderId::CurseForge as i64,
+        "394468",
+        "1",
+        hash,
+        "Sodium",
+        "1.0.0",
+        None,
+        MC_VERSION,
+        "fabric",
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_copy_from_another_provider_keeps_bundle_content_from_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(true)]))
+        .await
+        .unwrap();
+    let cluster_id = untouched_cluster(&state).await;
+    link_other_provider_copy(&state, cluster_id).await;
+
+    assert!(
+        !bundle_content_missing(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content()
+        )
+        .await
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn launch_install_keeps_the_deadline_when_a_user_mod_is_installed() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 223) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, Some(std::time::Duration::from_millis(1000))).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    link_other_provider_copy(&state, cluster_id).await;
+    let ctx = state.services.content();
+
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+
+    assert!(!linked(&state, cluster_id, &sha1).await);
 }
 
 #[tokio::test]

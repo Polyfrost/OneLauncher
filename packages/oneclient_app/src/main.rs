@@ -5,7 +5,7 @@
 #![recursion_limit = "256"]
 
 use freya::prelude::*;
-use oneclient_app::state::{AppState, LauncherInit};
+use oneclient_app::state::{AppState, AsyncStatus, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,
     EssentialConfirmOverlay, EssentialGuardState, EventPump, LinkConfirmState, StartMaximizedState,
@@ -114,7 +114,9 @@ impl App for OneClientApp {
 
         let mut palette_revision = use_state(|| 0u32);
         theme::colors::bind_revision(palette_revision);
-        let appearance = use_settings_snapshot().settings;
+        let snapshot = use_settings_snapshot();
+        let settings_ready = snapshot.status == AsyncStatus::Ready;
+        let appearance = snapshot.settings;
         let platform = Platform::get().current_window();
         #[cfg(target_os = "linux")]
         use_hook(move || {
@@ -147,9 +149,12 @@ impl App for OneClientApp {
         let theme_id = theme::system_aware(&appearance.theme, system_dark);
         theme::colors::apply(&theme_id, appearance.accent_color.as_deref());
         theme::set_scale_factor(scale_factor);
-        use_side_effect_with_deps(&appearance.ui_scale_factor().to_bits(), |scale| {
-            if scale != &theme::ui_scale().to_bits() {
-                theme::apply_ui_scale(f64::from_bits(*scale));
+        let ui_scale = settings_ready.then(|| appearance.ui_scale_factor().to_bits());
+        use_side_effect_with_deps(&ui_scale, |scale| {
+            if let Some(scale) = *scale
+                && scale != theme::ui_scale().to_bits()
+            {
+                theme::apply_ui_scale(f64::from_bits(scale));
             }
         });
         let deps = (theme_id, appearance.accent_color, scale_factor.to_bits());
@@ -350,8 +355,6 @@ fn main() {
 }
 
 fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig {
-    let size = theme::scaled_size(constants::MAIN_WINDOW_SIZE);
-    let min_size = theme::scaled_size(constants::MAIN_WINDOW_MIN_SIZE);
     let window_config = WindowConfig::new_app(app)
         .with_title(constants::WINDOW_TITLE)
         .with_renderer(platform::renderer())
@@ -359,9 +362,9 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
         .with_icon(LaunchConfig::window_icon(include_bytes!(
             "../icons/128x128.png"
         )))
-        .with_size(size.0, size.1)
-        .with_min_size(min_size.0, min_size.1)
+        .with_size(1200., 800.)
         .with_custom_scale_factor(theme::ui_scale())
+        .with_min_size(800., 600.)
         .with_transparency(false)
         .with_background(Color::BLACK)
         // A half-copied data folder is unrecoverable, so the window refuses to

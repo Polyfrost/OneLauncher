@@ -7,14 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use freya::prelude::*;
-use freya::winit::dpi::LogicalSize;
-use freya::winit::window::WindowId;
 use serde::{Deserialize, Serialize};
 
 use crate::AppAssets;
-use crate::constants::MAIN_WINDOW_MIN_SIZE;
-use crate::view::chat::window::{WINDOW_MIN_SIZE as CHAT_WINDOW_MIN_SIZE, chat_window_id};
-use crate::view::console::{WINDOW_MIN_SIZE as CONSOLE_WINDOW_MIN_SIZE, console_window_id};
 use colors::Palette;
 
 pub mod colors;
@@ -464,37 +459,16 @@ pub fn set_ui_scale(scale: f64) {
     UI_SCALE.store(scale.to_bits(), Ordering::Relaxed);
 }
 
-/// A window size given at 100% grown by the UI scale, so the content keeps the same room
-pub fn scaled_size((width, height): (f64, f64)) -> (f64, f64) {
-    let scale = ui_scale();
-    (width * scale, height * scale)
-}
-
-fn base_min_size(id: WindowId) -> Option<(f64, f64)> {
-    if crate::platform::main_window() == Some(id) {
-        Some(MAIN_WINDOW_MIN_SIZE)
-    } else if chat_window_id() == Some(id) {
-        Some(CHAT_WINDOW_MIN_SIZE)
-    } else if console_window_id() == Some(id) {
-        Some(CONSOLE_WINDOW_MIN_SIZE)
-    } else {
-        None
-    }
-}
-
 /// Rescales every open window, windows opened later pick it up from [`ui_scale`]
 pub fn apply_ui_scale(scale: f64) {
     set_ui_scale(scale);
-    let _ = Platform::get().post_callback(move |ctx: &mut RendererContext| {
-        for (id, window) in ctx.windows.iter_mut() {
-            window.set_custom_scale_factor(scale);
-            if let Some((width, height)) = base_min_size(*id) {
-                window
-                    .window()
-                    .set_min_inner_size(Some(LogicalSize::new(width * scale, height * scale)));
+    drop(
+        Platform::get().post_callback(move |ctx: &mut RendererContext| {
+            for window in ctx.windows.values_mut() {
+                window.set_custom_scale_factor(scale);
             }
-        }
-    });
+        }),
+    );
 }
 
 pub fn text_size(size: f32) -> f32 {

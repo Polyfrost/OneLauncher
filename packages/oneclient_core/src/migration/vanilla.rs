@@ -132,24 +132,30 @@ pub async fn pack_files(
     let Some(root) = old_root() else {
         return Ok(None);
     };
-    let files = list_archives(&root, content_type).await?;
-    Ok(Some((root.join(content_type.folder_name()), files)))
+    let folder = root.join(content_type.folder_name());
+    let files = list_archives(&folder, content_type).await?;
+    Ok(Some((folder, files)))
 }
 
-async fn list_archives(root: &Path, content_type: ContentType) -> LauncherResult<Vec<PathBuf>> {
-    let folder = root.join(content_type.folder_name());
+/// The importable files sitting directly in a content folder such as `mods` or
+/// `resourcepacks`
+pub async fn list_archives(
+    folder: &Path,
+    content_type: ContentType,
+) -> LauncherResult<Vec<PathBuf>> {
     if !folder.is_dir() {
         return Ok(Vec::new());
     }
 
-    let mut entries = polyio::read_dir(&folder).await?;
+    let mut entries = polyio::read_dir(folder).await?;
     let mut files = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
-        let is_zip = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
-        if is_zip && polyio::stat(&path).await.is_ok_and(|m| m.is_file()) {
+        let is_archive = path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("zip")
+                || (content_type == ContentType::Mod && ext.eq_ignore_ascii_case("jar"))
+        });
+        if is_archive && polyio::stat(&path).await.is_ok_and(|m| m.is_file()) {
             files.push(path);
         }
     }
@@ -185,7 +191,7 @@ mod tests {
             polyio::write(path, file.as_bytes().to_vec()).await.unwrap();
         }
 
-        let packs = list_archives(root, ContentType::ResourcePack)
+        let packs = list_archives(&root.join("resourcepacks"), ContentType::ResourcePack)
             .await
             .unwrap();
         assert_eq!(
@@ -196,8 +202,19 @@ mod tests {
             ]
         );
 
-        let shaders = list_archives(root, ContentType::Shader).await.unwrap();
+        let shaders = list_archives(&root.join("shaderpacks"), ContentType::Shader)
+            .await
+            .unwrap();
         assert_eq!(shaders, vec![root.join("shaderpacks/BSL_v8.2.09.zip")]);
+
+        let mods = list_archives(&root.join("mods"), ContentType::Mod)
+            .await
+            .unwrap();
+        assert_eq!(mods, vec![root.join("mods/sodium.jar")]);
+        let not_mods = list_archives(&root.join("mods"), ContentType::ResourcePack)
+            .await
+            .unwrap();
+        assert!(not_mods.is_empty());
     }
 
     #[tokio::test]
@@ -206,7 +223,7 @@ mod tests {
         let root = root.dir_path();
 
         assert!(
-            list_archives(root, ContentType::ResourcePack)
+            list_archives(&root.join("resourcepacks"), ContentType::ResourcePack)
                 .await
                 .unwrap()
                 .is_empty()

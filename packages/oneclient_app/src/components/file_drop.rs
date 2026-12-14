@@ -21,7 +21,7 @@ use crate::hooks::{
     use_dispatch,
 };
 use crate::i18n::{t, tf};
-use crate::launcher::{off_ui, off_ui_blocking};
+use crate::launcher::off_ui;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::view::app::ClusterPickerButton;
@@ -37,14 +37,6 @@ const IMPORTABLE: [ContentType; 4] = [
     ContentType::ResourcePack,
     ContentType::Shader,
     ContentType::DataPack,
-];
-
-const CONTENT_FOLDERS: [(&str, ContentType); 5] = [
-    ("mods", ContentType::Mod),
-    ("resourcepacks", ContentType::ResourcePack),
-    ("texturepacks", ContentType::ResourcePack),
-    ("shaderpacks", ContentType::Shader),
-    ("datapacks", ContentType::DataPack),
 ];
 
 const SHADER_HINTS: [&str; 5] = ["shader", "bsl", "seus", "complementary", "sildur"];
@@ -77,35 +69,36 @@ fn file_name(path: &Path) -> String {
 }
 
 fn folder_content_type(dir: &Path) -> Option<ContentType> {
-    let name = dir.file_name()?.to_str()?.to_ascii_lowercase();
-    CONTENT_FOLDERS
-        .iter()
-        .find(|(folder, _)| *folder == name)
-        .map(|(_, content_type)| *content_type)
-}
-
-fn dir_entries(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-        .unwrap_or_default()
+    ContentType::from_folder_name(dir.file_name()?.to_str()?)
+        .filter(|content_type| IMPORTABLE.contains(content_type))
 }
 
 /// A dropped game folder (a Lunar Client profile, a `.minecraft`) stands for
-/// the jars and zips in its content folders; a content folder for its own
-fn expand_dropped_folder(dir: &Path) -> Vec<PathBuf> {
-    let folders = if folder_content_type(dir).is_some() {
-        vec![dir.to_path_buf()]
-    } else {
-        dir_entries(dir)
-            .into_iter()
-            .filter(|path| folder_content_type(path).is_some() && path.is_dir())
-            .collect()
+/// the archives in its content folders; a content folder for its own
+async fn expand_dropped_folder(dir: &Path) -> Vec<PathBuf> {
+    let folders: Vec<(PathBuf, ContentType)> = match folder_content_type(dir) {
+        Some(content_type) => vec![(dir.to_path_buf(), content_type)],
+        None => {
+            let mut folders = Vec::new();
+            if let Ok(mut entries) = polyio::read_dir(dir).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let path = entry.path();
+                    if let Some(content_type) = folder_content_type(&path) {
+                        folders.push((path, content_type));
+                    }
+                }
+            }
+            folders
+        }
     };
-    let mut files: Vec<PathBuf> = folders
-        .iter()
-        .flat_map(|folder| dir_entries(folder))
-        .filter(|path| matches!(extension(path).as_deref(), Some("jar" | "zip")) && path.is_file())
-        .collect();
+    let mut files = Vec::new();
+    for (folder, content_type) in folders {
+        files.extend(
+            oneclient_core::list_content_archives(&folder, content_type)
+                .await
+                .unwrap_or_default(),
+        );
+    }
     files.sort();
     files
 }
@@ -173,7 +166,7 @@ pub fn accept_drop(
                 let dir = path.clone();
                 spawn(async move {
                     let probe = dir.clone();
-                    let files = off_ui_blocking(move || expand_dropped_folder(&probe)).await;
+                    let files = off_ui(async move { expand_dropped_folder(&probe).await }).await;
                     if files.is_empty() {
                         pending.write().push(dir);
                     } else {
@@ -774,8 +767,8 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn game_folder_expands_to_its_content() {
+    #[tokio::test]
+    async fn game_folder_expands_to_its_content() {
         let profile = scratch("profile");
         for dir in [
             "mods",
@@ -797,7 +790,7 @@ mod tests {
             fs::write(profile.join(file), b"x").unwrap();
         }
 
-        let files = expand_dropped_folder(&profile);
+        let files = expand_dropped_folder(&profile).await;
         let names: Vec<_> = files
             .iter()
             .map(|path| path.strip_prefix(&profile).unwrap().to_path_buf())
@@ -812,10 +805,14 @@ mod tests {
         );
 
         assert_eq!(
-            expand_dropped_folder(&profile.join("mods")),
+            expand_dropped_folder(&profile.join("mods")).await,
             [profile.join("mods/sodium.jar")]
         );
-        assert!(expand_dropped_folder(&profile.join("config")).is_empty());
+        assert!(
+            expand_dropped_folder(&profile.join("config"))
+                .await
+                .is_empty()
+        );
         fs::remove_dir_all(&profile).unwrap();
     }
 
@@ -830,7 +827,7 @@ mod tests {
             infer_content_type(&shader, Some(ContentType::ResourcePack), false),
             Some(ContentType::ResourcePack)
         );
-        let pack = Path::new("profile").join("TexturePacks").join("pack.zip");
+        let pack = Path::new("profile").join("ResourcePacks").join("pack.zip");
         assert_eq!(
             infer_content_type(&pack, Some(ContentType::Mod), true),
             Some(ContentType::ResourcePack)

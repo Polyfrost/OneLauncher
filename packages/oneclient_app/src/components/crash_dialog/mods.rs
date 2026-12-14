@@ -125,28 +125,27 @@ impl Component for CrashModRows {
 
             let (name, icon_url) = found.unwrap_or_default();
 
-            let done_note = match &line.row.action {
+            let enabled_since = match &line.row.action {
                 Some(CrashModAction::Enable { hash }) => installed
                     .iter()
-                    .any(|info| &info.hash == hash && info.enabled)
-                    .then_some("oneclient.components.crash_dialog.mods.enabled"),
-                Some(CrashModAction::Disable { hash }) => installed
-                    .iter()
-                    .any(|info| &info.hash == hash && !info.enabled)
-                    .then_some("oneclient.components.crash_dialog.mods.disabled"),
-                _ => None,
+                    .any(|info| &info.hash == hash && info.enabled),
+                _ => false,
             };
 
             CrashModRow {
                 cluster_id: self.cluster_id,
                 name: name.unwrap_or_else(|| line.row.name.clone()),
                 version: line.row.version.clone(),
-                note: done_note.map_or_else(|| line.row.note.clone(), |key| t(key).to_string()),
+                note: if enabled_since {
+                    t("oneclient.components.crash_dialog.mods.enabled").to_string()
+                } else {
+                    line.row.note.clone()
+                },
                 icon_url,
                 installed: line.row.hash.is_some(),
                 nested: line.nested,
-                resolved: done_note.is_some(),
-                action: line.row.action.clone().filter(|_| done_note.is_none()),
+                resolved: enabled_since,
+                action: line.row.action.clone().filter(|_| !enabled_since),
                 installed_projects: installed_projects.clone(),
             }
             .into_element()
@@ -256,18 +255,6 @@ impl Component for CrashModRow {
                     });
                 })
                 .text(t("oneclient.components.crash_dialog.mods.enable"))
-                .into_element(),
-            CrashModAction::Disable { hash } => Button::new()
-                .secondary()
-                .small()
-                .on_press(move |_| {
-                    cluster.mutate(ClusterAction::SetArtifactEnabled {
-                        cluster_id,
-                        hash: hash.clone(),
-                        enabled: false,
-                    });
-                })
-                .text(t("oneclient.components.crash_dialog.mods.disable"))
                 .into_element(),
             CrashModAction::Install { mod_id, range } => {
                 let name = self.name.clone();

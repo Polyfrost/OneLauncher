@@ -8,12 +8,48 @@ use crate::packages::types::{ExternalFile, VersionDetail, VersionFile};
 use oneclient_common::domain::{ContentType, ProviderId};
 use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
+use std::path::{Path, PathBuf};
+
+pub(super) enum CachedCopy {
+    Intact(ArtifactRow),
+    Damaged(PathBuf),
+    Missing,
+}
+
+impl CachedCopy {
+    /// Removes the damaged copy once its replacement is written to `dest`
+    pub(super) async fn discard_damaged(self, dest: &Path) {
+        if let Self::Damaged(damaged) = self
+            && damaged != dest
+        {
+            polyio::remove_file(&damaged).await.ok();
+        }
+    }
+}
+
+pub(super) async fn cached_copy(hash: &str, ctx: &ContentCtx) -> ContentResult<CachedCopy> {
+    let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await? else {
+        return Ok(CachedCopy::Missing);
+    };
+    let cached = artifact_absolute_path(&row.path)?;
+    if !cached.exists() {
+        return Ok(CachedCopy::Missing);
+    }
+    if oneclient_net::matches_on_disk(&cached, hash).await {
+        return Ok(CachedCopy::Intact(row));
+    }
+    tracing::warn!(
+        "cached copy of {hash} at {} does not match its hash, replacing it",
+        cached.display()
+    );
+    Ok(CachedCopy::Damaged(cached))
+}
 
 #[tracing::instrument(level = "debug", skip(child, ctx))]
 pub async fn ensure_artifact_file(
     hash: &str,
     url: &str,
-    dest: &std::path::Path,
+    dest: &Path,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<u64> {
@@ -167,11 +203,13 @@ pub async fn download_external(
         });
     }
     let hash = normalize_hash(&file.sha1);
-    if !force && let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, &hash).await? {
-        let path = artifact_absolute_path(&row.path)?;
-        if path.exists() {
-            return Ok(row);
-        }
+    let cached = if force {
+        CachedCopy::Missing
+    } else {
+        cached_copy(&hash, ctx).await?
+    };
+    if let CachedCopy::Intact(row) = cached {
+        return Ok(row);
     }
 
     let dest = cache_file_path(
@@ -182,6 +220,7 @@ pub async fn download_external(
         &file.name,
     )?;
     let size = ensure_artifact_file(&hash, &file.url, &dest, child, ctx).await?;
+    cached.discard_damaged(&dest).await;
     let stored_path = relative_cache_path(&dest)?;
 
     artifact_dao::insert_artifact(

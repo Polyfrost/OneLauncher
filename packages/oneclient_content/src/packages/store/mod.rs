@@ -34,11 +34,11 @@ use super::types::{
 use super::{local_manifest, metadata_cache};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use download::{CachedCopy, cached_copy};
 use oneclient_cluster::pack_meta;
 use oneclient_common::paths as common_paths;
 use oneclient_common::strip_formatting;
 use oneclient_events::GroupedProgressChild;
-use oneclient_net::matches_on_disk;
 use polyio::{normalize_hash, sha1_file};
 use std::path::{Path, PathBuf};
 
@@ -679,19 +679,9 @@ async fn cache_hashed_file(
         .ok_or_else(|| PackageError::InvalidLocalFile(path.display().to_string()))?
         .to_string();
 
-    let mut damaged = None;
-    if let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await? {
-        let cached = artifact_absolute_path(&row.path)?;
-        if cached.exists() {
-            if matches_on_disk(&cached, hash).await {
-                return Ok(row);
-            }
-            tracing::warn!(
-                "cached copy of {hash} at {} does not match its hash, replacing it",
-                cached.display()
-            );
-            damaged = Some(cached);
-        }
+    let cached = cached_copy(hash, ctx).await?;
+    if let CachedCopy::Intact(row) = cached {
+        return Ok(row);
     }
 
     let dest = cache_file_path(
@@ -705,9 +695,7 @@ async fn cache_hashed_file(
         polyio::create_dir_all(parent).await?;
     }
     polyio::copy_replacing(path, &dest).await?;
-    if let Some(damaged) = damaged.filter(|damaged| *damaged != dest) {
-        polyio::remove_file(&damaged).await.ok();
-    }
+    cached.discard_damaged(&dest).await;
 
     let size = polyio::stat(&dest).await?.len();
     let stored_path = relative_cache_path(&dest)?;

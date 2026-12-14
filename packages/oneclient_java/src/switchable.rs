@@ -109,8 +109,9 @@ pub async fn forget_switchable_gpu(exe: &Path) {
         return;
     };
 
+    let names: Vec<String> = copy_names(&file_name.to_string_lossy()).collect();
     let mut copies = Vec::new();
-    for name in copy_names(&file_name.to_string_lossy()) {
+    for name in names {
         let path = exe.with_file_name(&name);
         if polyio::try_exists(&path).await.unwrap_or(false) {
             copies.push((name, path));
@@ -130,7 +131,10 @@ pub async fn forget_switchable_gpu(exe: &Path) {
         .await;
     }
 
-    crate::platform::unregister_gpu_preference(copies.iter().map(|(_, path)| path.clone())).await;
+    crate::platform::unregister_gpu_preference(
+        copies.iter().map(|(_, path)| path.clone()).collect(),
+    )
+    .await;
     for (name, path) in copies {
         // Fails while an instance still runs from the copy, the next launch retries
         if polyio::remove_file(&path).await.is_ok() {

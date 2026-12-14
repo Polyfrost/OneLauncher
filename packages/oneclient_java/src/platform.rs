@@ -330,15 +330,17 @@ pub async fn forget_dedicated_gpu(java_path: &std::path::Path) {
     let copies = GPU_PREFERENCE_EXECUTABLES
         .iter()
         .flat_map(|exe| crate::switchable::copy_names(exe));
-    let names = GPU_PREFERENCE_EXECUTABLES
+    let paths = GPU_PREFERENCE_EXECUTABLES
         .iter()
         .map(|exe| (*exe).to_string())
-        .chain(copies);
-    unregister_gpu_preference(names.map(|exe| dir.join(exe))).await;
+        .chain(copies)
+        .map(|exe| dir.join(exe))
+        .collect();
+    unregister_gpu_preference(paths).await;
 }
 
 #[cfg(windows)]
-pub(crate) async fn unregister_gpu_preference(paths: impl IntoIterator<Item = PathBuf>) {
+pub(crate) async fn unregister_gpu_preference(paths: Vec<PathBuf>) {
     for path in paths {
         let removed = reg_command()
             .args(["delete", GPU_PREFERENCES_KEY, "/v"])

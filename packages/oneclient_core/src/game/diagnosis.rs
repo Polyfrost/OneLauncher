@@ -141,11 +141,10 @@ impl CrashDiagnosis {
                 };
                 format!(
                     "Windows (Smart App Control or an app control policy) did not let {name} \
-                     load because it is not signed and Windows does not recognise it. Nothing \
-                     is damaged, so verifying or reinstalling will not help. {fix} You can \
-                     also turn Smart App Control off in Windows Security > App & browser \
-                     control, but on some Windows versions it cannot be turned back on without \
-                     resetting Windows."
+                     load. Nothing is damaged, so verifying or reinstalling will not help. \
+                     {fix} You can also turn Smart App Control off in Windows Security > App & \
+                     browser control, but on some Windows versions it cannot be turned back on \
+                     without resetting Windows. On a work or school PC, ask your administrator."
                 )
             }
         }
@@ -203,7 +202,7 @@ fn sac_state_active(reg_output: &str) -> bool {
         .and_then(|line| line.split_whitespace().last())
         .and_then(|value| value.strip_prefix("0x"))
         .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-        .is_some_and(|state| state != 0)
+        .is_some_and(|state| state == 1)
 }
 
 #[cfg(windows)]
@@ -230,8 +229,10 @@ fn smart_app_control_active() -> bool {
 fn blocked_library(line: &str, policy_active: impl FnOnce() -> bool) -> Option<String> {
     let (_, rest) = line.split_once("UnsatisfiedLinkError: ")?;
     let end = rest.to_ascii_lowercase().find(".dll: ")? + ".dll".len();
-    (rest[end..].contains(APP_CONTROL_MARKER) || policy_active())
-        .then(|| file_name_of(rest[..end].trim()))?
+    let reason = &rest[end..];
+    let blocked =
+        reason.contains(APP_CONTROL_MARKER) || (!reason.starts_with(": Can't ") && policy_active());
+    blocked.then(|| file_name_of(rest[..end].trim()))?
 }
 
 const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
@@ -1041,7 +1042,10 @@ impl Watched {
         self.load_failed |= diagnosis.is_fatal();
 
         let damage_behind_load_failure = self.problems.is_empty()
-            && matches!(diagnosis, CrashDiagnosis::CorruptArchive { .. })
+            && matches!(
+                diagnosis,
+                CrashDiagnosis::CorruptArchive { .. } | CrashDiagnosis::BlockedByWindows { .. }
+            )
             && matches!(self.diagnosis, Some(CrashDiagnosis::ModLoadFailure { .. }));
 
         if !damage_behind_load_failure
@@ -1198,9 +1202,34 @@ mod tests {
 
         let on = "    VerifiedAndReputablePolicyState    REG_DWORD    0x1\r\n";
         let off = "    VerifiedAndReputablePolicyState    REG_DWORD    0x0\r\n";
+        let evaluating = "    VerifiedAndReputablePolicyState    REG_DWORD    0x2\r\n";
         assert!(sac_state_active(on));
         assert!(!sac_state_active(off));
-        assert!(!sac_state_active("ERROR: The system was unable to find the specified registry key"));
+        assert!(!sac_state_active(evaluating));
+        assert!(!sac_state_active(
+            "ERROR: The system was unable to find the specified registry key"
+        ));
+    }
+
+    #[test]
+    fn a_missing_dependency_is_not_a_block() {
+        let line =
+            "java.lang.UnsatisfiedLinkError: C:\\Temp\\lwjgl.dll: Can't find dependent libraries";
+        assert_eq!(blocked_library(line, || true), None);
+    }
+
+    #[test]
+    fn a_block_behind_a_fabric_wrapper_is_kept() {
+        let watch = CrashWatch::new();
+        watch.observe("net.fabricmc.loader.impl.FormattedException: java.lang.RuntimeException: Could not execute entrypoint stage 'client' due to errors, provided by 'somemod'!");
+        watch.observe("Caused by: java.lang.UnsatisfiedLinkError: C:\\mods\\native.dll: An Application Control policy has blocked this file");
+
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::BlockedByWindows {
+                file: Some("native.dll".to_string())
+            })
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use crate::cluster::Cluster;
 use crate::error::ClusterResult;
 
-const EXTENSIONS: [&str; 3] = ["litematic", "schematic", "nbt"];
+pub const SCHEMATIC_EXTENSIONS: [&str; 4] = ["litematic", "schem", "schematic", "nbt"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SchematicInfo {
@@ -16,10 +16,14 @@ pub struct SchematicInfo {
     pub path: PathBuf,
 }
 
-fn is_schematic(path: &Path) -> bool {
+pub fn is_schematic(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| EXTENSIONS.iter().any(|k| ext.eq_ignore_ascii_case(k)))
+        .is_some_and(|ext| {
+            SCHEMATIC_EXTENSIONS
+                .iter()
+                .any(|k| ext.eq_ignore_ascii_case(k))
+        })
 }
 
 pub fn schematics_dir(cluster: &Cluster) -> ClusterResult<PathBuf> {
@@ -121,6 +125,7 @@ mod tests {
         std::fs::write(root.join("house.litematic"), b"a").unwrap();
         std::fs::write(root.join("builds/castles/keep.LITEMATIC"), b"ab").unwrap();
         std::fs::write(root.join("builds/old.schematic"), b"abc").unwrap();
+        std::fs::write(root.join("builds/sponge.schem"), b"abcd").unwrap();
         std::fs::write(root.join("notes.txt"), b"x").unwrap();
 
         let mut found: Vec<(String, String, u64)> = list_schematics_in(&root)
@@ -134,6 +139,7 @@ mod tests {
             vec![
                 (String::new(), "house".into(), 1),
                 ("builds".into(), "old".into(), 3),
+                ("builds".into(), "sponge".into(), 4),
                 ("builds/castles".into(), "keep".into(), 2),
             ]
         );

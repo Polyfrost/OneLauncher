@@ -622,79 +622,6 @@ pub async fn link_cluster_artifact_recording_addition(
     hash: &str,
     cluster_file_name: &str,
 ) -> Result<(ClusterArtifactRow, Option<String>), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    upsert_cluster_link(&mut conn, cluster_id, hash, cluster_file_name).await
-}
-
-pub async fn link_cluster_artifact_under_free_name(
-    pool: &SqlitePool,
-    cluster_id: i64,
-    hash: &str,
-    wanted: &str,
-    replacing_project: Option<(i64, &str)>,
-) -> Result<(ClusterArtifactRow, Option<String>), sqlx::Error> {
-    let (provider, project_id) = replacing_project.unzip();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let taken: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
-        r#"
-        SELECT ca.cluster_file_name
-        FROM cluster_artifacts ca
-        JOIN artifacts a ON a.hash = ca.hash
-        WHERE ca.cluster_id = ?1
-          AND ca.hash != ?2
-          AND a.content_type = (SELECT content_type FROM artifacts WHERE hash = ?2)
-          AND NOT (ca.bundle_name IS NULL AND EXISTS (
-              SELECT 1 FROM provider_releases pr
-              WHERE pr.hash = ca.hash AND pr.provider = ?3 AND pr.project_id = ?4
-          ))
-        "#,
-    )
-    .bind(cluster_id)
-    .bind(hash)
-    .bind(provider)
-    .bind(project_id)
-    .fetch_all(&mut *tx)
-    .await?
-    .iter()
-    .map(|name| link_name_key(name))
-    .collect();
-
-    let name = free_link_name(wanted, |candidate| !taken.contains(&link_name_key(candidate)));
-    let linked = upsert_cluster_link(&mut *tx, cluster_id, hash, &name).await?;
-    tx.commit().await?;
-    Ok(linked)
-}
-
-const DISABLED_SUFFIX: &str = ".disabled";
-
-fn link_name_key(name: &str) -> String {
-    name.strip_suffix(DISABLED_SUFFIX).unwrap_or(name).to_lowercase()
-}
-
-fn free_link_name(wanted: &str, is_free: impl Fn(&str) -> bool) -> String {
-    if is_free(wanted) {
-        return wanted.to_string();
-    }
-    let (base, suffix) = match wanted.strip_suffix(DISABLED_SUFFIX) {
-        Some(base) => (base, DISABLED_SUFFIX),
-        None => (wanted, ""),
-    };
-    let (stem, ext) = match base.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
-        _ => (base, String::new()),
-    };
-    (2..)
-        .map(|n| format!("{stem} ({n}){ext}{suffix}"))
-        .find(|candidate| is_free(candidate))
-        .expect("an unbounded range always yields a free name")
-}
-
-async fn upsert_cluster_link(
-    conn: &mut sqlx::SqliteConnection,
-    cluster_id: i64,
-    hash: &str,
-    cluster_file_name: &str,
-) -> Result<(ClusterArtifactRow, Option<String>), sqlx::Error> {
     // Undo identifies a manual link by its timestamp. An upsert leaves it alone,
     // while unlinking and reinstalling the same hash must give it a new identity.
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -722,13 +649,60 @@ async fn upsert_cluster_link(
         .bind(hash)
         .bind(cluster_file_name)
         .bind(&added_at)
-        .fetch_one(&mut *conn)
+        .fetch_one(pool)
         .await?;
 
     Ok((
         ClusterArtifactRow { cluster_id, hash, cluster_file_name, enabled, seen_status },
         stored_added_at.filter(|stored| stored == &added_at),
     ))
+}
+
+/// The name another file of the same content type holds in `cluster_ids` when it
+/// matches `name` apart from a `.disabled` suffix, and apart from case where the
+/// file system ignores it (Windows, macOS). Links of `project` are skipped, so a
+/// new version can take its old version's name
+pub async fn cluster_file_name_holder(
+    pool: &SqlitePool,
+    cluster_ids: &[i64],
+    hash: &str,
+    name: &str,
+    content_type: i64,
+    project: Option<(i64, &str)>,
+) -> Result<Option<String>, sqlx::Error> {
+    let (provider, project_id) = project.unzip();
+    let names: Vec<String> = sqlx::query_scalar(
+        r#"
+		SELECT ca.cluster_file_name
+		FROM cluster_artifacts ca
+		JOIN artifacts a ON a.hash = ca.hash
+		WHERE ca.cluster_id IN (SELECT value FROM json_each(?1))
+			AND ca.hash <> ?2
+			AND a.content_type = ?5
+			AND NOT EXISTS (
+				SELECT 1 FROM provider_releases pr
+				WHERE pr.hash = ca.hash AND pr.provider = ?3 AND pr.project_id = ?4
+			)
+		"#,
+    )
+    .bind(json_ids(cluster_ids))
+    .bind(hash)
+    .bind(provider)
+    .bind(project_id)
+    .bind(content_type)
+    .fetch_all(pool)
+    .await?;
+
+    let key = |name: &str| {
+        let name = name.trim_end_matches(".disabled");
+        if cfg!(target_os = "linux") {
+            name.to_string()
+        } else {
+            name.to_lowercase()
+        }
+    };
+    let wanted = key(name);
+    Ok(names.into_iter().find(|taken| key(taken) == wanted))
 }
 
 pub async fn matches_manual_artifact_link(
@@ -1059,43 +1033,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_different_file_with_a_taken_name_is_linked_under_a_free_name() {
+    async fn a_name_is_held_by_a_different_file_of_the_same_type() {
         let pool = pool().await;
         let cluster_id = seed_cluster(&pool).await;
-        for (hash, content_type) in [("first", 1), ("second", 1), ("third", 1), ("mod", 0), ("next", 1)] {
-            insert_artifact(&pool, hash, content_type, hash, "Pack.zip", None)
-                .await
-                .unwrap();
-        }
-        let link = |hash: &'static str, wanted: &'static str, replacing: Option<(i64, &'static str)>| {
-            let pool = pool.clone();
-            async move {
-                link_cluster_artifact_under_free_name(&pool, cluster_id, hash, wanted, replacing)
-                    .await
-                    .unwrap()
-                    .0
-                    .cluster_file_name
-            }
-        };
+        insert_artifact(&pool, "held", 1, "held", "Pack.zip", None).await.unwrap();
+        link_cluster_artifact(&pool, cluster_id, "held", "Pack.zip.disabled").await.unwrap();
+        let ids = [cluster_id];
+        let holder = |hash, name, project| cluster_file_name_holder(&pool, &ids, hash, name, 1, project);
 
-        assert_eq!(link("first", "Pack.zip", None).await, "Pack.zip");
-        assert_eq!(link("second", "pack.ZIP", None).await, "pack (2).ZIP");
-        assert_eq!(link("third", "Pack.zip.disabled", None).await, "Pack (3).zip.disabled");
-        assert_eq!(link("second", "Pack.zip", None).await, "Pack (2).zip");
-        assert_eq!(link("first", "Pack.zip", None).await, "Pack.zip");
-        assert_eq!(link("mod", "Pack.zip", None).await, "Pack.zip");
+        assert_eq!(holder("new", "Pack.zip", None).await.unwrap().as_deref(), Some("Pack.zip.disabled"));
+        let case_only = holder("new", "pack.ZIP", None).await.unwrap();
+        assert_eq!(case_only.is_some(), !cfg!(target_os = "linux"));
+        assert_eq!(holder("held", "Pack.zip", None).await.unwrap(), None, "a file never blocks itself");
+        let other_type = cluster_file_name_holder(&pool, &ids, "mod", "Pack.zip", 0, None).await.unwrap();
+        assert_eq!(other_type, None, "other content types live elsewhere");
 
-        upsert_provider_release(&pool, 1, "pack", "v1", "first", "Pack", "1", None, "[]", "[]")
-            .await
-            .unwrap();
-        assert_eq!(link("next", "Pack.zip", Some((1, "pack"))).await, "Pack.zip");
-        assert_eq!(link("next", "Pack.zip", Some((1, "other"))).await, "Pack (4).zip");
-
-        sqlx::query("UPDATE cluster_artifacts SET bundle_name = 'b' WHERE hash = 'first'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert_eq!(link("next", "Pack.zip", Some((1, "pack"))).await, "Pack (4).zip");
+        upsert_provider_release(&pool, 1, "pack", "v1", "held", "Pack", "1", None, "[]", "[]").await.unwrap();
+        assert_eq!(holder("new", "Pack.zip", Some((1, "pack"))).await.unwrap(), None, "a new version takes its old name");
     }
 
     #[tokio::test]

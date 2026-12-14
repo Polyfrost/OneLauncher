@@ -22,7 +22,7 @@ use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bundle as bundle_dao,
     package_metadata as meta_dao,
 };
-use oneclient_db::models::{ArtifactRow, ClusterArtifactRow, ClusterRow, SeenStatus};
+use oneclient_db::models::{ArtifactRow, ClusterRow, SeenStatus};
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 // `paths` alone is this module's own cache-path helpers
@@ -150,20 +150,42 @@ impl PackageStore {
             Self::download_and_cache(provider_id, project, version, force_download, child, ctx)
                 .await?;
 
-        let replacing = LinkName::Free { replacing_project: Some((provider_id, &project.id)) };
-        let (link, added_at) =
-            Self::link_artifact_recording_addition(&artifact, &cluster, None, replacing, ctx).await?;
+        let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
         Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
             .await?;
 
-        let live = if link.enabled != 0 {
-            link::try_link_materialized(&cluster, &artifact, &link.cluster_file_name).await
+        let live = if enabled {
+            link::try_link_materialized(&cluster, &artifact, &artifact.file_name).await
         } else {
             LiveSync::Skipped
         };
 
         Ok((artifact, live, added_at))
+    }
+
+    /// Refuses a package the user picked when a different file holds its name,
+    /// before anything of it or its dependencies is installed
+    pub async fn ensure_version_name_free(
+        provider_id: ProviderId,
+        project: &ProjectDetail,
+        version: &VersionDetail,
+        cluster_id: i64,
+        ctx: &ContentCtx,
+    ) -> ContentResult<()> {
+        let file = version.primary_file().ok_or(PackageError::NoPrimaryFile)?;
+        let cluster = Self::get_cluster(cluster_id, ctx).await?;
+        let hash = polyio::normalize_hash(&file.sha1);
+        let owner = Some((provider_id, project.id.as_str()));
+        ensure_name_free(
+            &cluster,
+            &hash,
+            &file.file_name,
+            project.content_type,
+            owner,
+            ctx,
+        )
+        .await
     }
 
     /// Bundle-owned copies are stepped over
@@ -254,48 +276,26 @@ impl PackageStore {
         cluster_file_name: Option<&str>,
         ctx: &ContentCtx,
     ) -> ContentResult<bool> {
-        Self::link_artifact_recording_addition(artifact, cluster, cluster_file_name, LinkName::Exact, ctx)
+        Self::link_artifact_recording_addition(artifact, cluster, cluster_file_name, ctx)
             .await
-            .map(|(link, _)| link.enabled != 0)
-    }
-
-    #[tracing::instrument(level = "debug", skip(artifact, cluster, ctx))]
-    pub async fn link_artifact_under_free_name(
-        artifact: &ArtifactRow,
-        cluster: &ClusterRow,
-        cluster_file_name: Option<&str>,
-        ctx: &ContentCtx,
-    ) -> ContentResult<ClusterArtifactRow> {
-        let free = LinkName::Free { replacing_project: None };
-        Self::link_artifact_recording_addition(artifact, cluster, cluster_file_name, free, ctx)
-            .await
-            .map(|(link, _)| link)
+            .map(|(enabled, _)| enabled)
     }
 
     async fn link_artifact_recording_addition(
         artifact: &ArtifactRow,
         cluster: &ClusterRow,
         cluster_file_name: Option<&str>,
-        name: LinkName<'_>,
         ctx: &ContentCtx,
-    ) -> ContentResult<(ClusterArtifactRow, Option<String>)> {
+    ) -> ContentResult<(bool, Option<String>)> {
         let content_type = ContentType::from_repr(artifact.content_type as u8);
         ensure_mods_unlocked(cluster.id, content_type, ctx).await?;
 
-        let wanted = cluster_file_name.unwrap_or(&artifact.file_name);
-        let hash = &artifact.hash;
+        let name = cluster_file_name.unwrap_or(&artifact.file_name);
 
-        Ok(match name {
-            LinkName::Exact => {
-                artifact_dao::link_cluster_artifact_recording_addition(&ctx.db, cluster.id, hash, wanted)
-                    .await?
-            }
-            LinkName::Free { replacing_project } => {
-                let replacing = replacing_project.map(|(provider, project)| (provider as i64, project));
-                artifact_dao::link_cluster_artifact_under_free_name(&ctx.db, cluster.id, hash, wanted, replacing)
-                    .await?
-            }
-        })
+        let (link, added_at) =
+            artifact_dao::link_cluster_artifact_recording_addition(&ctx.db, cluster.id, &artifact.hash, name).await?;
+
+        Ok((link.enabled != 0, added_at))
     }
 
     #[tracing::instrument(level = "debug", skip(artifact, ctx), fields(hash = %artifact.hash))]
@@ -561,7 +561,7 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
-        let row = store_local_file(path, hash, content_type, &cluster, LinkName::Exact, ctx).await?;
+        let row = store_local_file(path, hash, content_type, &cluster, false, ctx).await?;
 
         describe_imports(&[(row.clone(), content_type)], ctx).await;
         Ok(row)
@@ -578,14 +578,35 @@ impl PackageStore {
         cluster_id: i64,
         ctx: &ContentCtx,
     ) -> ContentResult<LocalImportReport> {
+        Self::import_files(files, cluster_id, false, ctx).await
+    }
+
+    /// [`Self::import_local_files`] for files the user adds: a file whose name a
+    /// different file already holds is reported as failed instead of linked
+    #[tracing::instrument(level = "debug", skip(files, ctx), fields(files = files.len()))]
+    pub async fn add_local_files(
+        files: &[(PathBuf, ContentType)],
+        cluster_id: i64,
+        ctx: &ContentCtx,
+    ) -> ContentResult<LocalImportReport> {
+        Self::import_files(files, cluster_id, true, ctx).await
+    }
+
+    async fn import_files(
+        files: &[(PathBuf, ContentType)],
+        cluster_id: i64,
+        refuse_taken_name: bool,
+        ctx: &ContentCtx,
+    ) -> ContentResult<LocalImportReport> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
         let mut report = LocalImportReport::default();
         let mut stored = Vec::with_capacity(files.len());
 
         for (path, content_type) in files {
-            let name = LinkName::Free { replacing_project: None };
-            match store_local_file(path, None, *content_type, &cluster, name, ctx).await {
+            match store_local_file(path, None, *content_type, &cluster, refuse_taken_name, ctx)
+                .await
+            {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));
                     report.imported.push(row);
@@ -670,7 +691,7 @@ async fn store_local_file(
     hash: Option<&str>,
     content_type: ContentType,
     cluster: &ClusterRow,
-    name: LinkName<'_>,
+    refuse_taken_name: bool,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
     ensure_takes_mods(content_type, cluster)?;
@@ -679,13 +700,37 @@ async fn store_local_file(
         Some(hash) => cache_hashed_file(path, hash, content_type, ctx).await?,
         None => cache_local_file(path, content_type, ctx).await?,
     };
-    PackageStore::link_artifact_recording_addition(&row, cluster, None, name, ctx).await?;
+    if refuse_taken_name {
+        ensure_name_free(cluster, &row.hash, &row.file_name, content_type, None, ctx).await?;
+    }
+    PackageStore::link_artifact(&row, cluster, None, ctx).await?;
     Ok(row)
 }
 
-enum LinkName<'a> {
-    Exact,
-    Free { replacing_project: Option<(ProviderId, &'a str)> },
+/// Two different files under one name would overwrite each other in the game
+/// folder, so the newcomer is refused. Older versions of `project` do not count:
+/// the install replaces them
+async fn ensure_name_free(
+    cluster: &ClusterRow,
+    hash: &str,
+    file_name: &str,
+    content_type: ContentType,
+    project: Option<(ProviderId, &str)>,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    let clusters = if link::shares_content(cluster, content_type) {
+        sharing_with(&ctx.db, cluster).await?
+    } else {
+        vec![cluster.id]
+    };
+    let project = project.map(|(provider, id)| (provider as i64, id));
+    let kind = content_type as i64;
+    match artifact_dao::cluster_file_name_holder(&ctx.db, &clusters, hash, file_name, kind, project)
+        .await?
+    {
+        Some(taken) => Err(PackageError::NameTaken(taken).into()),
+        None => Ok(()),
+    }
 }
 
 pub async fn cache_local_file(

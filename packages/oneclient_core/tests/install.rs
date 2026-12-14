@@ -31,6 +31,7 @@ async fn a_package_that_cannot_be_looked_up_fails_and_frees_the_cluster() {
         None,
         false,
         IncompatibleMode::Ask,
+        true,
         &InstallText::ENGLISH,
     )
     .await
@@ -80,6 +81,7 @@ async fn a_mod_installs_with_its_dependencies() {
             world,
             false,
             IncompatibleMode::Ask,
+            true,
             &InstallText::ENGLISH,
         )
     };

@@ -672,6 +672,7 @@ async fn import_external(
                 None,
                 true,
                 oneclient_core::install::IncompatibleMode::Refuse,
+                true,
                 &oneclient_core::install::InstallText::ENGLISH,
             )
             .await

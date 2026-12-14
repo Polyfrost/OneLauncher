@@ -767,6 +767,7 @@ async fn add(
             None,
             false,
             oneclient_core::install::IncompatibleMode::Refuse,
+            true,
             &oneclient_core::install::InstallText::ENGLISH,
         )
         .await

@@ -538,6 +538,7 @@ async fn add_polyplus(actions: &Actions, invite_id: i32) -> bool {
             None,
             false,
             crate::install::IncompatibleMode::Refuse,
+            false,
             &crate::install::TEXT,
         )
         .await

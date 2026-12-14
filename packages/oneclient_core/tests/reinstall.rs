@@ -1,8 +1,9 @@
 mod common;
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
+use oneclient_content::ContentError;
 use oneclient_content::packages::{
-    PackageStore, VersionDetail, VersionFile, cached_project_detail,
+    PackageError, PackageStore, VersionDetail, VersionFile, cached_project_detail,
 };
 use oneclient_core::clusters::{ClusterKind, CreateClusterOptions};
 use oneclient_db::dao::artifact as artifact_dao;
@@ -70,7 +71,7 @@ async fn reinstalling_a_disabled_mod_switches_it_on() {
 }
 
 #[tokio::test]
-async fn a_store_install_takes_a_free_name_beside_a_different_file() {
+async fn a_chosen_install_is_refused_beside_a_different_file_with_its_name() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let mut options = CreateClusterOptions::new("Same name", "1.21.1", GameLoader::Fabric)
@@ -79,100 +80,82 @@ async fn a_store_install_takes_a_free_name_beside_a_different_file() {
     let cluster = state.clusters.create(&global, options).await.unwrap();
     let ctx = state.services.content();
     let db = &state.services.db;
+    let project =
+        cached_project_detail(&ctx, ProviderId::Modrinth, "NoSuchProj", ContentType::Mod).await;
 
-    let cache = |version: &'static str, bytes: &'static [u8]| {
-        let state = state.clone();
-        let cluster_id = cluster.id;
-        async move {
-            let hash = polyio::sha1_bytes(bytes);
-            common::link_modrinth_cached_jar(&state, cluster_id, version, bytes, &hash).await;
-            artifact_dao::unlink_cluster_artifact(&state.services.db, cluster_id, &hash)
-                .await
-                .unwrap();
-            hash
-        }
+    let mut versions = Vec::new();
+    for (id, bytes) in [("V1", b"PK\x05\x06first"), ("V2", b"PK\x05\x06secnd")] {
+        let hash = polyio::sha1_bytes(bytes);
+        common::link_modrinth_cached_jar(&state, cluster.id, id, bytes, &hash).await;
+        artifact_dao::unlink_cluster_artifact(db, cluster.id, &hash)
+            .await
+            .unwrap();
+        versions.push(VersionDetail {
+            version_id: id.into(),
+            project_id: "NoSuchProj".into(),
+            name: String::new(),
+            version_number: id.into(),
+            changelog: None,
+            game_versions: Vec::new(),
+            loaders: Vec::new(),
+            published: chrono::Utc::now(),
+            downloads: 0,
+            files: vec![VersionFile {
+                sha1: hash,
+                url: "https://example.invalid/not-a-real-mod.jar".into(),
+                file_name: "not-a-real-mod+1.0.jar".into(),
+                primary: true,
+                size: 0,
+                fingerprint: None,
+            }],
+            dependencies: Vec::new(),
+        });
+    }
+    let check = |version: usize| {
+        PackageStore::ensure_version_name_free(
+            ProviderId::Modrinth,
+            &project,
+            &versions[version],
+            cluster.id,
+            &ctx,
+        )
     };
-    let first = cache("V1", b"PK\x05\x06first").await;
-    let second = cache("V2", b"PK\x05\x06second").await;
 
     let scratch = polyio::tempdir().await.unwrap();
     let local = scratch.dir_path().join("not-a-real-mod+1.0.jar");
     std::fs::write(&local, b"PK\x05\x06local").unwrap();
-    let local = PackageStore::import_local_files(&[(local, ContentType::Mod)], cluster.id, &ctx)
+    let local = PackageStore::add_local_files(&[(local, ContentType::Mod)], cluster.id, &ctx)
         .await
         .unwrap()
         .imported
         .remove(0)
         .hash;
 
-    let project =
-        cached_project_detail(&ctx, ProviderId::Modrinth, "NoSuchProj", ContentType::Mod).await;
-    let install = |version_id: &'static str, hash: String| {
-        let project = project.clone();
-        let ctx = ctx.clone();
-        let cluster_id = cluster.id;
-        async move {
-            let version = VersionDetail {
-                version_id: version_id.into(),
-                project_id: "NoSuchProj".into(),
-                name: String::new(),
-                version_number: version_id.into(),
-                changelog: None,
-                game_versions: Vec::new(),
-                loaders: Vec::new(),
-                published: chrono::Utc::now(),
-                downloads: 0,
-                files: vec![VersionFile {
-                    sha1: hash,
-                    url: "https://example.invalid/not-a-real-mod.jar".into(),
-                    file_name: "not-a-real-mod+1.0.jar".into(),
-                    primary: true,
-                    size: 0,
-                    fingerprint: None,
-                }],
-                dependencies: Vec::new(),
-            };
-            PackageStore::install_to_cluster(
-                ProviderId::Modrinth,
-                &project,
-                &version,
-                cluster_id,
-                true,
-                false,
-                None,
-                &ctx,
-            )
-            .await
-            .unwrap();
-        }
-    };
-    let linked_names = || async {
-        let mut names: Vec<_> = artifact_dao::list_cluster_artifacts_detailed(db, cluster.id)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|link| (link.cluster_file_name, link.hash))
-            .collect();
-        names.sort();
-        names
-    };
-
-    install("V1", first.clone()).await;
-    assert_eq!(
-        linked_names().await,
-        vec![
-            ("not-a-real-mod+1.0 (2).jar".to_string(), first),
-            ("not-a-real-mod+1.0.jar".to_string(), local.clone()),
-        ]
+    let refused = check(0).await;
+    assert!(
+        matches!(
+            refused,
+            Err(ContentError::Package(PackageError::NameTaken(_)))
+        ),
+        "{refused:?}"
     );
 
-    install("V2", second.clone()).await;
-    assert_eq!(
-        linked_names().await,
-        vec![
-            ("not-a-real-mod+1.0 (2).jar".to_string(), second),
-            ("not-a-real-mod+1.0.jar".to_string(), local),
-        ],
-        "an update of the same project reuses its name instead of taking a third"
-    );
+    artifact_dao::unlink_cluster_artifact(db, cluster.id, &local)
+        .await
+        .unwrap();
+    PackageStore::install_to_cluster(
+        ProviderId::Modrinth,
+        &project,
+        &versions[0],
+        cluster.id,
+        true,
+        false,
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    check(1)
+        .await
+        .expect("an update takes its old version's name");
 }

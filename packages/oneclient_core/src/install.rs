@@ -148,6 +148,7 @@ pub async fn install_package(
     world: Option<String>,
     allow_flagged: bool,
     incompatible: IncompatibleMode,
+    refuse_taken_name: bool,
     text: &InstallText,
 ) -> Result<PackageInstall, InstallBlocked> {
     let _write = crate::busy::ClusterWrite::take(cluster_id);
@@ -200,6 +201,15 @@ pub async fn install_package(
             Ok(false) => return Err(InstallBlocked::Incompatible { name: project.name }),
             Err(err) => return Ok(PackageInstall::failed(err.into())),
         }
+    }
+
+    if refuse_taken_name
+        && let Err(err) = PackageStore::ensure_version_name_free(
+            provider, &project, &version, cluster_id, &content,
+        )
+        .await
+    {
+        return Ok(PackageInstall::failed(err.into()));
     }
 
     // Resolved before the session starts so its children can be announced up front

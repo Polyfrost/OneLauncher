@@ -22,6 +22,10 @@ pub enum WorldsError {
     NotFound(String),
     #[error("failed to move to trash: {0}")]
     Trash(String),
+    #[error(
+        "a different data pack named {0} is already in this world, remove it first to add this one"
+    )]
+    NameTaken(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -223,6 +227,12 @@ pub async fn add_world_datapacks(
         let target = dir.join(name);
         if is_same_file(file, &target) {
             continue;
+        }
+        let same_bytes = file.is_file()
+            && target.is_file()
+            && polyio::sha1_file(file).await? == polyio::sha1_file(&target).await?;
+        if target.exists() && !same_bytes {
+            return Err(WorldsError::NameTaken(name.to_string_lossy().into_owned()).into());
         }
         if file.is_dir() {
             polyio::copy_dir(file, &target, &[]).await?;

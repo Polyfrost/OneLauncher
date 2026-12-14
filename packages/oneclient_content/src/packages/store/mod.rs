@@ -5,7 +5,7 @@ pub mod manifest;
 pub mod undo;
 mod paths;
 
-pub(crate) use download::store_release_dependencies;
+pub(crate) use download::{CachedCopy, cached_copy, store_release_dependencies};
 pub use download::{download_external, download_version_file, ensure_artifact_file};
 pub use gc::{
     GcReport, collect_unused_artifacts, evict_if_unused, find_unreferenced_files,
@@ -34,7 +34,6 @@ use super::types::{
 use super::{local_manifest, metadata_cache};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use download::{CachedCopy, cached_copy};
 use oneclient_cluster::pack_meta;
 use oneclient_common::paths as common_paths;
 use oneclient_common::strip_formatting;
@@ -695,7 +694,7 @@ async fn cache_hashed_file(
         polyio::create_dir_all(parent).await?;
     }
     polyio::copy_replacing(path, &dest).await?;
-    cached.discard_damaged(&dest).await;
+    cached.discard_damaged(&dest, hash).await;
 
     let size = polyio::stat(&dest).await?.len();
     let stored_path = relative_cache_path(&dest)?;

@@ -991,6 +991,34 @@ async fn importing_a_file_again_under_another_name_removes_the_damaged_copy() {
     assert_eq!(std::fs::read(replacement).unwrap(), jar("modpack"));
 }
 
+#[tokio::test]
+async fn importing_a_file_again_with_only_its_case_changed_keeps_the_new_copy() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let source = scratch.dir_path().join("pack.zip");
+    std::fs::write(&source, jar("modpack")).unwrap();
+    let row = cache_local_file(&source, ContentType::Modpack, &ctx)
+        .await
+        .unwrap();
+    std::fs::write(artifact_absolute_path(&row.path).unwrap(), b"PK").unwrap();
+
+    let other = polyio::tempdir().await.unwrap();
+    let recased = other.dir_path().join("Pack.zip");
+    std::fs::write(&recased, jar("modpack")).unwrap();
+    let again = cache_local_file(&recased, ContentType::Modpack, &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(again.hash, row.hash);
+    assert_eq!(
+        std::fs::read(artifact_absolute_path(&again.path).unwrap()).unwrap(),
+        jar("modpack")
+    );
+}
+
 async fn serve_once(body: Vec<u8>) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

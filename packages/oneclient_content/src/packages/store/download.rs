@@ -10,7 +10,7 @@ use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
 use std::path::{Path, PathBuf};
 
-pub(super) enum CachedCopy {
+pub(crate) enum CachedCopy {
     Intact(ArtifactRow),
     Damaged(PathBuf),
     Missing,
@@ -18,16 +18,17 @@ pub(super) enum CachedCopy {
 
 impl CachedCopy {
     /// Removes the damaged copy once its replacement is written to `dest`
-    pub(super) async fn discard_damaged(self, dest: &Path) {
+    pub(super) async fn discard_damaged(self, dest: &Path, hash: &str) {
         if let Self::Damaged(damaged) = self
             && damaged != dest
+            && !oneclient_net::matches_on_disk(&damaged, hash).await
         {
             polyio::remove_file(&damaged).await.ok();
         }
     }
 }
 
-pub(super) async fn cached_copy(hash: &str, ctx: &ContentCtx) -> ContentResult<CachedCopy> {
+pub(crate) async fn cached_copy(hash: &str, ctx: &ContentCtx) -> ContentResult<CachedCopy> {
     let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await? else {
         return Ok(CachedCopy::Missing);
     };
@@ -220,7 +221,7 @@ pub async fn download_external(
         &file.name,
     )?;
     let size = ensure_artifact_file(&hash, &file.url, &dest, child, ctx).await?;
-    cached.discard_damaged(&dest).await;
+    cached.discard_damaged(&dest, &hash).await;
     let stored_path = relative_cache_path(&dest)?;
 
     artifact_dao::insert_artifact(

@@ -953,6 +953,23 @@ async fn a_new_bundle_mod_switches_off_only_the_user_mod_it_breaks() {
     .await;
     fabric_jar(&mods.join("fullscreenfix.jar"), "fullscreenfix", &[]).await;
     fabric_jar(&mods.join("zoomify.jar"), "zoomify", &[]).await;
+    fabric_jar(
+        &mods.join("needs_ffix.jar"),
+        "needs_ffix",
+        &["fullscreenfix"],
+    )
+    .await;
+    let chloride = serde_json::json!({
+        "schemaVersion": 1,
+        "id": "chloride",
+        "version": "1.0.0",
+        "breaks": { "cwb": "*" },
+    });
+    common::write_archive(
+        &mods.join("chloride.jar"),
+        vec![("fabric.mod.json", serde_json::to_vec(&chloride).unwrap())],
+    )
+    .await;
     assert!(sync_cluster_mods(&state, cluster.id).await);
     let cwb = linked(&state, cluster.id, "cwb.jar").await.hash;
     oneclient_db::dao::cluster_bundle::track_bundle_artifact(
@@ -981,9 +998,29 @@ async fn a_new_bundle_mod_switches_off_only_the_user_mod_it_breaks() {
     PackageStore::set_artifact_enabled_to(cluster.id, &fullscreenfix, true, &ctx)
         .await
         .unwrap();
-    assert!(check(&[]).await, "later launches with nothing new read no jars");
+    assert!(
+        check(&[]).await,
+        "later launches with nothing new read no jars"
+    );
     assert!(!check(&[cwb]).await);
     for kept in ["zoomify.jar", "sodium.jar", "cwb.jar"] {
         assert!(linked(&state, cluster.id, kept).await.enabled, "{kept}");
     }
+    assert!(
+        linked(&state, cluster.id, "needs_ffix.jar").await.enabled,
+        "a local jar has no recorded dependency edge, so only the clashing mods are switched off"
+    );
+    for off in ["fullscreenfix.jar", "chloride.jar"] {
+        assert!(!linked(&state, cluster.id, off).await.enabled, "{off}");
+    }
+    let mut on_disk: Vec<String> = std::fs::read_dir(&mods)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".jar") || name.ends_with(".disabled"))
+        .collect();
+    on_disk.sort();
+    assert_eq!(
+        on_disk,
+        ["cwb.jar", "needs_ffix.jar", "sodium.jar", "zoomify.jar"]
+    );
 }

@@ -537,7 +537,7 @@ pub async fn install_bundle(
     )
     .await?;
     restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
-    disable_user_mods_bundles_break(cluster_id, &installed, ctx).await?;
+    disable_user_mods_bundles_break_logged(cluster_id, &installed, ctx).await;
     Ok(installed)
 }
 
@@ -893,6 +893,20 @@ pub async fn disable_user_mods_bundles_break(
         migration_dao::mark_applied(&ctx.db, &first_pass).await?;
     }
     Ok(())
+}
+
+pub async fn disable_user_mods_bundles_break_logged(
+    cluster_id: i64,
+    changed: &[String],
+    ctx: &ContentCtx,
+) {
+    if let Err(err) = disable_user_mods_bundles_break(cluster_id, changed, ctx).await {
+        tracing::warn!(
+            cluster_id,
+            error = %format!("{err:#}"),
+            "failed to check bundle mods against the user's mods"
+        );
+    }
 }
 
 const EXISTING_CLASH_CHECK: &str = "disable-user-mods-bundles-break";
@@ -1763,7 +1777,8 @@ pub async fn install_cluster_bundles(
         changed.extend(installed);
     }
     restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
-    disable_user_mods_bundles_break(cluster_id, &changed, ctx).await
+    disable_user_mods_bundles_break_logged(cluster_id, &changed, ctx).await;
+    Ok(())
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]

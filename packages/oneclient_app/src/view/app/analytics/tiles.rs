@@ -61,7 +61,10 @@ impl Component for TilesRow {
         let mut rest = vec![
             stat_tile(
                 t("oneclient.analytics.tiles.sessions"),
-                stats.session_count.to_string(),
+                tf(
+                    "oneclient.analytics.tiles.sessions_value",
+                    &[&stats.session_count],
+                ),
             ),
             stat_tile(
                 t("oneclient.analytics.tiles.avg_session"),
@@ -81,7 +84,10 @@ impl Component for TilesRow {
             ),
             stat_tile(
                 t("oneclient.analytics.tiles.days_played"),
-                stats.active_days.to_string(),
+                tf(
+                    "oneclient.analytics.tiles.days_played_value",
+                    &[&stats.active_days],
+                ),
             ),
         ];
 
@@ -231,7 +237,7 @@ fn persona_badge(persona: Persona) -> Element {
         )
         .child(
             label()
-                .text(persona.title().to_string())
+                .text(persona_title(persona))
                 .font_size(text_size(13.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .max_lines(1)
@@ -239,12 +245,42 @@ fn persona_badge(persona: Persona) -> Element {
         )
         .child(
             label()
-                .text(persona.description().to_string())
+                .text(persona_description(persona))
                 .font_size(text_size(11.))
                 .max_lines(1)
                 .color(colors::fg_secondary()),
         )
         .into_element()
+}
+
+fn persona_title(persona: Persona) -> &'static str {
+    match persona {
+        Persona::Veteran => t("oneclient.analytics.badge.veteran.title"),
+        Persona::Marathoner => t("oneclient.analytics.badge.marathoner.title"),
+        Persona::Regular => t("oneclient.analytics.badge.regular.title"),
+        Persona::Loyalist => t("oneclient.analytics.badge.loyalist.title"),
+        Persona::Explorer => t("oneclient.analytics.badge.explorer.title"),
+        Persona::NightOwl => t("oneclient.analytics.badge.night_owl.title"),
+        Persona::EarlyBird => t("oneclient.analytics.badge.early_bird.title"),
+        Persona::WeekendWarrior => t("oneclient.analytics.badge.weekend_warrior.title"),
+        Persona::Gamer => t("oneclient.analytics.badge.gamer.title"),
+        Persona::Sprinter => t("oneclient.analytics.badge.sprinter.title"),
+    }
+}
+
+fn persona_description(persona: Persona) -> &'static str {
+    match persona {
+        Persona::Veteran => t("oneclient.analytics.badge.veteran.description"),
+        Persona::Marathoner => t("oneclient.analytics.badge.marathoner.description"),
+        Persona::Regular => t("oneclient.analytics.badge.regular.description"),
+        Persona::Loyalist => t("oneclient.analytics.badge.loyalist.description"),
+        Persona::Explorer => t("oneclient.analytics.badge.explorer.description"),
+        Persona::NightOwl => t("oneclient.analytics.badge.night_owl.description"),
+        Persona::EarlyBird => t("oneclient.analytics.badge.early_bird.description"),
+        Persona::WeekendWarrior => t("oneclient.analytics.badge.weekend_warrior.description"),
+        Persona::Gamer => t("oneclient.analytics.badge.gamer.description"),
+        Persona::Sprinter => t("oneclient.analytics.badge.sprinter.description"),
+    }
 }
 
 fn persona_icon(persona: Persona) -> IconType {

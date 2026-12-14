@@ -231,6 +231,9 @@ fn crash_report(crash: &GameCrash) -> String {
                 CrashModAction::Enable { hash } => {
                     format!("oneclient cluster {id} package enable {hash}")
                 }
+                CrashModAction::Disable { hash } => {
+                    format!("oneclient cluster {id} package disable {hash}")
+                }
                 CrashModAction::Install { mod_id, .. } => {
                     format!("oneclient cluster {id} package add {mod_id} --mod-id")
                 }

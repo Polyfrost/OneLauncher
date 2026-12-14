@@ -1497,6 +1497,8 @@
   "oneclient.components.crash_dialog.discord.join": "Join Discord",
   "oneclient.components.crash_dialog.discord.title": "Still stuck? Ask us on Discord",
   "oneclient.components.crash_dialog.game_folder_fallback": "your game folder",
+  "oneclient.components.crash_dialog.mods.disable": "Disable",
+  "oneclient.components.crash_dialog.mods.disabled": "Disabled",
   "oneclient.components.crash_dialog.mods.enable": "Enable",
   "oneclient.components.crash_dialog.mods.enabled": "Enabled",
   "oneclient.components.crash_dialog.mods.installed": "Installed",

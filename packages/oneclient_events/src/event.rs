@@ -177,6 +177,9 @@ pub enum CrashModAction {
     Enable {
         hash: String,
     },
+    Disable {
+        hash: String,
+    },
     Install {
         mod_id: String,
         range: Option<VersionRange>,

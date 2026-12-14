@@ -461,8 +461,19 @@ pub(crate) fn attach_jar(issues: &mut [CrashModIssue], jar: &InstalledJar) {
             }
         }
 
+        let incompatible = issue.kind == CrashModIssueKind::Incompatible;
+        if incompatible && enabled == Some(true) {
+            issue.target.action = Some(CrashModAction::Disable {
+                hash: jar.hash.clone(),
+            });
+        }
+
         for source in &mut issue.sources {
-            fill(source);
+            if fill(source) == Some(true) && incompatible {
+                source.action = Some(CrashModAction::Disable {
+                    hash: jar.hash.clone(),
+                });
+            }
         }
     }
 }
@@ -1518,6 +1529,65 @@ mod tests {
         );
 
         assert_eq!(issues[0].target.action, None);
+    }
+
+    #[test]
+    fn both_enabled_mods_of_an_incompatible_pair_offer_a_disable() {
+        let line = "\t - 'CWB' (cwb) 5.0.0 is incompatible with any version of \
+                    'Fullscreen Fix' (fullscreenfix), but a matching version is present: 2.5.1!";
+        let mut issues = problem_issues(&problems_in(line));
+        attach_installed(
+            &mut issues,
+            &[
+                jar("cwb-hash", true, "CWB", "cwb", "5.0.0+26.3"),
+                jar("ff-hash", true, "Fullscreen Fix", "fullscreenfix", "2.5.1"),
+            ],
+        );
+
+        assert_eq!(
+            issues[0].target.action,
+            Some(CrashModAction::Disable {
+                hash: "ff-hash".to_string()
+            })
+        );
+        assert_eq!(
+            issues[0].sources[0].action,
+            Some(CrashModAction::Disable {
+                hash: "cwb-hash".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn a_disabled_or_missing_mod_of_an_incompatible_pair_offers_nothing() {
+        let line = "\t - 'CWB' (cwb) 5.0.0 is incompatible with any version of \
+                    'Fullscreen Fix' (fullscreenfix), but a matching version is present: 2.5.1!";
+        let mut issues = problem_issues(&problems_in(line));
+        attach_installed(
+            &mut issues,
+            &[jar(
+                "ff-hash",
+                false,
+                "Fullscreen Fix",
+                "fullscreenfix",
+                "2.5.1",
+            )],
+        );
+
+        assert_eq!(issues[0].target.action, None);
+        assert_eq!(issues[0].sources[0].action, None);
+    }
+
+    #[test]
+    fn a_dependency_problem_offers_no_disable() {
+        let line = " - 'Iris' (iris) 1.8.0 requires any version of sodium, which is missing!";
+        let mut issues = problem_issues(&problems_in(line));
+        attach_installed(
+            &mut issues,
+            &[jar("iris-hash", true, "Iris Shaders", "iris", "1.8.0")],
+        );
+
+        assert_eq!(issues[0].sources[0].action, None);
     }
 
     #[test]

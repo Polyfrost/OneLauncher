@@ -38,6 +38,11 @@ pub enum CrashDiagnosis {
         option: String,
         experimental: bool,
     },
+    /// Smart App Control or another Windows Application Control policy refused
+    /// to load an unsigned native library
+    BlockedByWindows {
+        file: Option<String>,
+    },
 }
 
 impl CrashDiagnosis {
@@ -56,6 +61,7 @@ impl CrashDiagnosis {
             Self::UnknownJvmOption { option, .. } => {
                 format!("Java does not accept the {option} flag")
             }
+            Self::BlockedByWindows { .. } => "Windows blocked a game file".to_string(),
         }
     }
 
@@ -125,6 +131,22 @@ impl CrashDiagnosis {
                  or fix it in JVM Arguments in the cluster's settings or the global Minecraft \
                  settings, or pick a newer Java version for this cluster."
             ),
+            Self::BlockedByWindows { file } => {
+                let name = file.as_deref().unwrap_or("a game library");
+                let fix = if name.starts_with("lwjgl") {
+                    "Minecraft 26.4 and newer ship signed game libraries, so playing a newer \
+                     version avoids it."
+                } else {
+                    "If a mod ships this file, removing that mod avoids it."
+                };
+                format!(
+                    "Windows Smart App Control blocked {name} because it is not signed and \
+                     Windows does not recognise it. Nothing is damaged, so verifying or \
+                     reinstalling will not help. {fix} You can also turn Smart App Control off \
+                     in Windows Security > App & browser control, but on some Windows versions \
+                     it cannot be turned back on without resetting Windows."
+                )
+            }
         }
     }
 
@@ -138,7 +160,10 @@ impl CrashDiagnosis {
                 Some(CrashRemedy::OpenMods)
             }
             // Verifying re-downloads the game and fixes nothing here
-            Self::GraphicsDriver | Self::ShutdownTimeout | Self::UnknownJvmOption { .. } => None,
+            Self::GraphicsDriver
+            | Self::ShutdownTimeout
+            | Self::UnknownJvmOption { .. }
+            | Self::BlockedByWindows { .. } => None,
         }
     }
 
@@ -160,6 +185,10 @@ impl CrashDiagnosis {
         }
     }
 }
+
+/// The Windows message for ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION; Windows
+/// localizes it, so only English systems are caught
+const APP_CONTROL_MARKER: &str = ": An Application Control policy has blocked this file";
 
 const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
     "java.util.zip.ZipException",
@@ -212,6 +241,13 @@ const GRAPHICS_MARKERS: [&str; 3] = [
 #[must_use]
 pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
     let hit = |markers: &[&str]| markers.iter().any(|marker| line.contains(marker));
+
+    if let Some((path, _)) = line.split_once(APP_CONTROL_MARKER) {
+        let path = path.rsplit_once("UnsatisfiedLinkError: ").map_or(path, |(_, path)| path);
+        return Some(CrashDiagnosis::BlockedByWindows {
+            file: file_name_of(path.trim()),
+        });
+    }
 
     if hit(&CORRUPT_ARCHIVE_MARKERS) {
         return Some(CrashDiagnosis::CorruptArchive { file: jar_in(line) });
@@ -1095,6 +1131,19 @@ impl CrashWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_blocked_by_smart_app_control_is_named() {
+        let line = "java.lang.UnsatisfiedLinkError: C:\\Users\\x\\AppData\\Local\\Temp\\lwjgl_x\\26.3\\x64\\lwjgl_vma.dll: An Application Control policy has blocked this file";
+        let diagnosis = diagnose(line);
+        assert_eq!(
+            diagnosis,
+            Some(CrashDiagnosis::BlockedByWindows {
+                file: Some("lwjgl_vma.dll".to_string())
+            })
+        );
+        assert_eq!(diagnosis.unwrap().remedy(), None);
+    }
 
     #[test]
     fn the_shutdown_watchdog_is_recognised() {

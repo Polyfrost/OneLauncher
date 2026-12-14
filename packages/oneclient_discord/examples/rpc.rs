@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use oneclient_discord::{DiscordRpc, Presence};
+use oneclient_discord::{DiscordRpc, Location, Presence};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -8,6 +8,7 @@ fn main() {
         .init();
 
     let rpc = DiscordRpc::spawn(true);
+    rpc.set_show_server(true);
 
     println!("idle presence for 10s...");
     std::thread::sleep(Duration::from_secs(10));
@@ -16,6 +17,7 @@ fn main() {
     rpc.set_presence(Presence::Playing {
         cluster: "Example Cluster".to_owned(),
         mc_version: "1.8.9".to_owned(),
+        location: Some(Location::Server("mc.hypixel.net".to_owned())),
     });
     std::thread::sleep(Duration::from_secs(10));
 

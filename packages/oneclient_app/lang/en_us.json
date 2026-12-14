@@ -1552,6 +1552,8 @@
   "oneclient.components.file_drop.destination_world": "Destination world",
   "oneclient.components.file_drop.drop_subtitle": "You'll pick where they go next.",
   "oneclient.components.file_drop.drop_title": "Drop files to add them",
+  "oneclient.components.file_drop.empty_folder.body": "%s has no mods, resource packs or shaders to add.",
+  "oneclient.components.file_drop.empty_folder.title": "Nothing to add",
   "oneclient.components.file_drop.files": "Files",
   "oneclient.components.file_drop.needs_loader": "Needs a mod loader",
   "oneclient.components.file_drop.no_cluster.body": "Create a cluster first, then drop the files again.",

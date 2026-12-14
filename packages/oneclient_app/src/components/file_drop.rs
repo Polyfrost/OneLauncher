@@ -74,7 +74,8 @@ fn folder_content_type(dir: &Path) -> Option<ContentType> {
 }
 
 /// A dropped game folder (a Lunar Client profile, a `.minecraft`) stands for
-/// the archives in its content folders; a content folder for its own
+/// the archives in its content folders; a content folder for its own. Mods
+/// are also read one folder down, where Lunar keeps them (`mods/fabric-1.21`)
 async fn expand_dropped_folder(dir: &Path) -> Vec<PathBuf> {
     let folders: Vec<(PathBuf, ContentType)> = match folder_content_type(dir) {
         Some(content_type) => vec![(dir.to_path_buf(), content_type)],
@@ -93,11 +94,24 @@ async fn expand_dropped_folder(dir: &Path) -> Vec<PathBuf> {
     };
     let mut files = Vec::new();
     for (folder, content_type) in folders {
-        files.extend(
-            oneclient_core::list_content_archives(&folder, content_type)
-                .await
-                .unwrap_or_default(),
-        );
+        let mut sources = vec![folder.clone()];
+        if content_type == ContentType::Mod
+            && let Ok(mut entries) = polyio::read_dir(&folder).await
+        {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if polyio::stat(&path).await.is_ok_and(|m| m.is_dir()) {
+                    sources.push(path);
+                }
+            }
+        }
+        for source in sources {
+            files.extend(
+                oneclient_core::list_content_archives(&source, content_type)
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
     }
     files.sort();
     files
@@ -142,6 +156,7 @@ pub fn accept_drop(
     paths: &[PathBuf],
     mut pending: State<Vec<PathBuf>>,
     mut modpacks: State<Vec<PathBuf>>,
+    dispatch: &crate::Actions,
 ) {
     for path in paths {
         match extension(path).as_deref() {
@@ -164,11 +179,18 @@ pub fn accept_drop(
             }
             _ if path.is_dir() => {
                 let dir = path.clone();
+                let dispatch = dispatch.clone();
                 spawn(async move {
                     let probe = dir.clone();
                     let files = off_ui(async move { expand_dropped_folder(&probe).await }).await;
                     if files.is_empty() {
-                        pending.write().push(dir);
+                        dispatch
+                            .notify(t("oneclient.components.file_drop.empty_folder.title"))
+                            .body(tf(
+                                "oneclient.components.file_drop.empty_folder.body",
+                                &[&file_name(&dir)],
+                            ))
+                            .send();
                     } else {
                         pending.write().extend(files);
                     }
@@ -776,12 +798,15 @@ mod tests {
             "shaderpacks",
             "config",
             "mods/nested.jar",
+            "mods/fabric-1.21",
+            "mods/fabric-1.21/deep/skipped.jar",
         ] {
             fs::create_dir_all(profile.join(dir)).unwrap();
         }
         for file in [
             "mods/sodium.jar",
             "mods/notes.txt",
+            "mods/fabric-1.21/lithium.jar",
             "ResourcePacks/faithful.zip",
             "shaderpacks/complementary.ZIP",
             "config/sodium.jar",
@@ -799,6 +824,7 @@ mod tests {
             names,
             [
                 Path::new("ResourcePacks/faithful.zip"),
+                Path::new("mods/fabric-1.21/lithium.jar"),
                 Path::new("mods/sodium.jar"),
                 Path::new("shaderpacks/complementary.ZIP"),
             ]
@@ -806,7 +832,10 @@ mod tests {
 
         assert_eq!(
             expand_dropped_folder(&profile.join("mods")).await,
-            [profile.join("mods/sodium.jar")]
+            [
+                profile.join("mods/fabric-1.21/lithium.jar"),
+                profile.join("mods/sodium.jar")
+            ]
         );
         assert!(
             expand_dropped_folder(&profile.join("config"))

@@ -101,7 +101,7 @@ impl Component for AppShell {
             .on_global_file_hover_cancelled(move |_| drop_hovering.set(false))
             .on_file_drop(move |e: Event<FileEventData>| {
                 drop_hovering.set(false);
-                accept_drop(&e.file_paths, drop_pending, dropped_modpacks);
+                accept_drop(&e.file_paths, drop_pending, dropped_modpacks, &dispatch);
             })
             .child(AppNavbar)
             .child(AppHomeBackground)

@@ -12,16 +12,17 @@ pub use external_import::{AlternativePick, ExternalImportJob};
 mod modpacks;
 
 pub(crate) use crate::utils::listed;
-pub(crate) use modpacks::modpack_job_in_shared_dir;
-pub use modpacks::{modpack_job_running, remember_reviewed_pack};
+pub use modpacks::remember_reviewed_pack;
+use oneclient_core::busy::{ClusterWrite, UpdateCheckClaim, cluster_writing};
+pub use oneclient_core::busy::{exporting, modpack_job_running, update_check_running};
 mod release_migration;
 mod share;
 pub use share::{
-    add_collaborator, exporting, load_collaborators, load_embedded_files, load_is_shared,
-    load_owner_check, load_setting_files, measure_share, remove_collaborator,
+    add_collaborator, load_collaborators, load_embedded_files, load_is_shared, load_owner_check,
+    load_setting_files, measure_share, remove_collaborator,
 };
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -29,10 +30,7 @@ use std::time::{Duration, Instant};
 use freya::prelude::spawn_global;
 use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
-use oneclient_cluster::profiles::list_named_profiles;
-use oneclient_cluster::{
-    Cluster, ClusterStage, GameSettingsProfile, PackageUpdateMode, ProfileUpdate,
-};
+use oneclient_cluster::{ClusterStage, GameSettingsProfile, ProfileUpdate};
 use oneclient_common::domain::{ContentType, GraphicsBackend, ProviderId};
 use oneclient_content::packages::{LiveSync, LocalImportReport};
 use oneclient_core::BUNDLE_APPLY_BUDGET;
@@ -46,92 +44,22 @@ use tokio::sync::mpsc;
 use crate::components::IconType;
 use crate::hooks::{GraphicsBackendQuery, PackageUpdatesQuery};
 use crate::i18n::{t, tf};
+use crate::install::IncompatibleMode;
 use crate::launcher::off_ui;
 use crate::notifications::{
     BundleChoices, ClusterUpdateSummary, NotificationAction, NotificationSpec, OptionalModRef,
     OptionalModsGroup, OptionalModsOutcome, PackageUpdateGroup, PendingPrompt,
 };
 use crate::state::{
-    AppChannel, AppState, AsyncStatus, FlaggedInstallPrompt, IncompatibleInstallPrompt, MissingModInstall,
-    RelocationState,
+    AppChannel, AppState, AsyncStatus, FlaggedInstallPrompt, IncompatibleInstallPrompt,
+    MissingModInstall, RelocationState,
 };
-use crate::install::IncompatibleMode;
 use crate::{invalidate_java_queries, launcher};
 
 pub static COPIES_REQUEST: Mutex<Option<(i64, Vec<String>)>> = Mutex::new(None);
 
 /// Over-disabling is the cheaper mistake a dead button beats a second game
 const LAUNCH_HOLD: Duration = Duration::from_secs(2);
-
-/// Mirrors `oneclient_net`'s reachability probe not reqwest's per-request
-/// timeouts which are minutes long This sits between Play and the game
-const UPDATE_CHECK_BUDGET: Duration = Duration::from_secs(8);
-const BUNDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
-const BUNDLE_SYNC_BUDGET: Duration = Duration::from_secs(30);
-
-#[derive(Debug, Default)]
-struct BundleCheckLog {
-    checked_at: HashMap<ClusterId, Instant>,
-}
-
-impl BundleCheckLog {
-    fn due(&self, cluster_id: ClusterId, now: Instant) -> bool {
-        self.checked_at
-            .get(&cluster_id)
-            .is_none_or(|last| now.duration_since(*last) >= BUNDLE_CHECK_INTERVAL)
-    }
-
-    fn record(&mut self, cluster_id: ClusterId, now: Instant) {
-        self.checked_at.insert(cluster_id, now);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum LaunchUpdatePlan {
-    Nothing,
-    Apply(Vec<oneclient_core::BrowserPackageUpdate>),
-    Prompt(Vec<oneclient_core::BrowserPackageUpdate>),
-}
-
-/// Kept pure and separate from the work it describes so the three-way mode is
-/// testable without a launcher database or provider
-///
-/// `pending` has already had declined versions filtered out by
-/// `BrowserUpdateCheck::pending`
-fn plan_launch_updates(
-    mode: PackageUpdateMode,
-    pending: Vec<oneclient_core::BrowserPackageUpdate>,
-) -> LaunchUpdatePlan {
-    if pending.is_empty() {
-        return LaunchUpdatePlan::Nothing;
-    }
-
-    match mode {
-        // The cache was already written skipping only affects what is shown
-        PackageUpdateMode::Skip => LaunchUpdatePlan::Nothing,
-        PackageUpdateMode::Automatic => LaunchUpdatePlan::Apply(pending),
-        PackageUpdateMode::Prompt => LaunchUpdatePlan::Prompt(pending),
-    }
-}
-
-/// Names the clusters that pinned `java_path` to this runtime by hand
-fn clusters_pinned_to_java(
-    profiles: &[GameSettingsProfile],
-    clusters: &[Cluster],
-    absolute_path: &str,
-) -> Vec<String> {
-    clusters
-        .iter()
-        .filter(|cluster| {
-            cluster.setting_profile_name.as_deref().is_some_and(|name| {
-                profiles.iter().any(|profile| {
-                    profile.name == name && profile.java_path.as_deref() == Some(absolute_path)
-                })
-            })
-        })
-        .map(|cluster| cluster.name.clone())
-        .collect()
-}
 
 /// The pump alone owns the toast timers so adding or removing a toast has to
 /// tell it to re-arm hover-pause is a timer property not component state
@@ -156,7 +84,6 @@ pub struct Actions {
     station: RadioStation<AppState, AppChannel>,
     pump: mpsc::UnboundedSender<PumpSignal>,
     events: oneclient_events::EventBus,
-    bundle_checks: Arc<Mutex<BundleCheckLog>>,
 }
 
 impl Actions {
@@ -181,30 +108,11 @@ impl Actions {
             station,
             pump,
             events,
-            bundle_checks: Arc::new(Mutex::new(BundleCheckLog::default())),
         }
     }
 
     pub(super) fn nudge(&self, signal: PumpSignal) {
         let _ = self.pump.send(signal);
-    }
-
-    fn bundle_check_due(&self, cluster_id: ClusterId) -> bool {
-        self.bundle_checks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .due(cluster_id, Instant::now())
-    }
-
-    fn record_bundle_checks(&self, cluster_ids: impl IntoIterator<Item = ClusterId>) {
-        let now = Instant::now();
-        let mut log = self
-            .bundle_checks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for cluster_id in cluster_ids {
-            log.record(cluster_id, now);
-        }
     }
 
     fn with_engine(&self, mutate: impl FnOnce(&mut AppState)) {
@@ -313,7 +221,10 @@ impl Actions {
 
     /// Applies the net config before resyncing so the sync fetches the new channel
     pub fn set_nightly_bundles(&self, enabled: bool) {
-        if self.mutate_settings(|s| s.nightly_bundles = enabled).is_none() {
+        if self
+            .mutate_settings(|s| s.nightly_bundles = enabled)
+            .is_none()
+        {
             return;
         }
         let actions = self.clone();
@@ -576,7 +487,7 @@ impl Actions {
     pub fn set_graphics_backend(&self, game_dir: PathBuf, backend: GraphicsBackend) {
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
-            match oneclient_core::game::write_graphics_backend(&game_dir, backend).await {
+            match oneclient_core::game::write_graphics_backend(&state, &game_dir, backend).await {
                 Ok(()) => QueriesStorage::<GraphicsBackendQuery>::invalidate_all().await,
                 Err(err) => state
                     .services
@@ -761,28 +672,27 @@ impl Actions {
             let Ok(state) = launcher::state() else { return };
             let events = state.services.events.clone();
 
-            // Checks if the jdk is pinned to the cluster
-            match (
-                list_named_profiles(&state.services.db).await,
-                state.clusters.list().await,
-            ) {
-                (Ok(profiles), Ok(clusters)) => {
-                    let pinned = clusters_pinned_to_java(&profiles, &clusters, &path);
-                    if !pinned.is_empty() {
-                        events
-                            .notify(t("oneclient.actions.java.remove_blocked.title"))
-                            .body(tf(
-                                "oneclient.actions.java.remove_blocked.body",
-                                &[&pinned.join(", ")],
-                            ))
-                            .error()
-                            .send();
-                        return;
-                    }
+            let blocked = match oneclient_core::clusters::java_runtime_in_use(&state, &path).await {
+                Ok(Some(oneclient_core::clusters::JavaInUse::Global)) => {
+                    Some(t("oneclient.actions.java.remove_blocked.global").to_string())
                 }
-                (Err(err), _) | (_, Err(err)) => {
+                Ok(Some(oneclient_core::clusters::JavaInUse::Clusters(pinned))) => Some(tf(
+                    "oneclient.actions.java.remove_blocked.body",
+                    &[&pinned.join(", ")],
+                )),
+                Ok(None) => None,
+                Err(err) => {
                     tracing::error!("could not check whether the java runtime is in use: {err:#}");
+                    None
                 }
+            };
+            if let Some(body) = blocked {
+                events
+                    .notify(t("oneclient.actions.java.remove_blocked.title"))
+                    .body(body)
+                    .error()
+                    .send();
+                return;
             }
 
             match state.java.remove_runtime(&path).await {
@@ -951,19 +861,7 @@ impl Actions {
 
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
-            let content = state.services.content();
-
-            for (cluster_id, package_ids) in group_by_cluster(&mods) {
-                if let Err(err) =
-                    oneclient_core::skip_optional_mods(cluster_id, &package_ids, &content).await
-                {
-                    tracing::warn!(
-                        cluster_id,
-                        error = %err,
-                        "failed to record skipped optional mods, they will come back as new"
-                    );
-                }
-            }
+            oneclient_core::install::skip_optional_mods(&state, &mods).await;
         });
     }
 
@@ -988,91 +886,14 @@ impl Actions {
             };
             let events = state.services.events.clone();
             let (installed, failed) = off_ui(async move {
-                let content = state.services.content();
-                let session = oneclient_events::GroupedProgressSession::start(
-                    &state.services.events,
+                let outcome = oneclient_core::install::enable_optional_mods(
+                    &state,
+                    &mods,
                     t("oneclient.actions.optional_mods.adding"),
-                );
-                let opt_in = session.child(
                     t("oneclient.actions.optional_mods.enabling"),
-                    mods.len() as u64,
-                    oneclient_events::TaskCategory::Packages,
-                );
-                opt_in.set_phase(oneclient_events::TaskPhase::Installing);
-
-                let mut clusters: Vec<ClusterId> = Vec::new();
-                let mut enabled: Vec<(ClusterId, OptionalModRef)> = Vec::new();
-                let mut failed = 0usize;
-                for (cluster_id, (bundle_name, package_id)) in &mods {
-                    match oneclient_core::set_bundle_package_enabled(
-                        *cluster_id,
-                        bundle_name,
-                        package_id,
-                        true,
-                        false,
-                        &content,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            if !clusters.contains(cluster_id) {
-                                clusters.push(*cluster_id);
-                            }
-                            enabled.push((*cluster_id, (bundle_name.clone(), package_id.clone())));
-                        }
-                        Err(err) => {
-                            failed += 1;
-                            tracing::warn!(
-                                cluster_id,
-                                %bundle_name,
-                                %package_id,
-                                error = %err,
-                                "failed to opt in to an optional mod"
-                            );
-                        }
-                    }
-                }
-
-                opt_in.finish();
-
-                let mut installed = 0usize;
-                let mut applied: Vec<ClusterId> = Vec::new();
-                for cluster_id in &clusters {
-                    match oneclient_core::apply_bundle_updates_with(
-                        *cluster_id,
-                        state.bundles.as_ref(),
-                        &content,
-                        Some(&session),
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(result) => {
-                            installed += result.additions_applied.len();
-                            failed +=
-                                result.additions_failed.len() + result.downloads_failed.len();
-                            applied.push(*cluster_id);
-                        }
-                        Err(err) => {
-                            tracing::warn!(cluster_id, error = %err, "failed to install optional mods");
-                        }
-                    }
-                }
-
-                // An offer only counts as answered once its mod really was enabled
-                // and installed otherwise the click is lost and never comes back
-                enabled.retain(|(cluster_id, _)| applied.contains(cluster_id));
-                for (cluster_id, package_ids) in group_by_cluster(&enabled) {
-                    if let Err(err) =
-                        oneclient_core::resolve_optional_mods(cluster_id, &package_ids, &content)
-                            .await
-                    {
-                        tracing::warn!(cluster_id, error = %err, "failed to clear answered offers");
-                    }
-                }
-
-                session.finish();
-                (installed, failed)
+                )
+                .await;
+                (outcome.installed, outcome.failed)
             })
             .await;
 
@@ -1205,7 +1026,9 @@ impl Actions {
             self.notify(title).body(body).send();
             return;
         }
-        if self.station.peek().game.is_checking_updates(cluster_id) {
+        if self.station.peek().game.is_checking_updates(cluster_id)
+            || oneclient_core::busy::update_check_running(cluster_id)
+        {
             self.notify(t("oneclient.actions.launch.checking_updates.title"))
                 .body(t("oneclient.actions.launch.checking_updates.body"))
                 .send();
@@ -1222,9 +1045,11 @@ impl Actions {
             return;
         }
 
+        let claim = oneclient_core::busy::LaunchClaim::take(cluster_id);
         let station = self.station;
         let actions = self.clone();
         spawn_global(async move {
+            let _claim = claim;
             let started = Instant::now();
             match cluster_busy_elsewhere(cluster_id).await {
                 Some((title, body)) => actions.notify(title).body(body).send(),
@@ -1264,12 +1089,35 @@ impl Actions {
             return None;
         }
 
-        self.station
+        let Some(claim) = UpdateCheckClaim::take(cluster_id) else {
+            self.refuse_during_update_check(cluster_id);
+            return None;
+        };
+        let begun = self
+            .station
             .clone()
             .write_channel(AppChannel::Game)
             .game
-            .begin_update_check(cluster_id)
-            .then(|| UpdateCheckClaim::take(cluster_id))
+            .begin_update_check(cluster_id);
+        if begun {
+            return Some(claim);
+        }
+        let playing = {
+            let game = &self.station.peek().game;
+            game.is_running(cluster_id)
+                || game.is_active(cluster_id)
+                || game.is_launch_pending(cluster_id)
+        };
+        if playing {
+            self.notify(t("oneclient.actions.update_check.running.title"))
+                .body(t("oneclient.actions.update_check.running.body"))
+                .send();
+        } else {
+            self.notify(t("oneclient.actions.update_check.busy.title"))
+                .body(t("oneclient.actions.update_check.busy.body"))
+                .send();
+        }
+        None
     }
 
     pub fn check_cluster_updates(&self, cluster_id: ClusterId) {
@@ -1633,12 +1481,18 @@ impl Actions {
                         report.imported.iter().map(|row| row.hash.clone()).collect();
                     let duplicates = off_ui({
                         let state = state.clone();
-                        async move { oneclient_core::game::shadowed_bundle_mods(&state, cluster_id).await }
+                        async move {
+                            oneclient_core::game::shadowed_bundle_mods(&state, cluster_id).await
+                        }
                     })
                     .await;
                     let copied = imported.iter().any(|hash| {
                         duplicates.copies.contains_key(hash)
-                            || duplicates.copies.values().flatten().any(|copy| copy == hash)
+                            || duplicates
+                                .copies
+                                .values()
+                                .flatten()
+                                .any(|copy| copy == hash)
                     });
                     // Set before the refetch so the mods list sees it when the new copies arrive
                     if copied {
@@ -1769,7 +1623,7 @@ impl Actions {
                 let version_id = version_id.clone();
                 let world = world.clone();
                 async move {
-                    crate::install::install_package(
+                    oneclient_core::install::install_package(
                         &state,
                         provider,
                         &project_id,
@@ -1778,6 +1632,7 @@ impl Actions {
                         world,
                         allow_flagged,
                         incompatible,
+                        &crate::install::TEXT,
                     )
                     .await
                 }
@@ -1838,7 +1693,8 @@ impl Actions {
         let spec = match &install.result {
             Ok(name) => NotificationSpec {
                 title: t("oneclient.actions.installed").to_string(),
-                body: crate::install::install_body(
+                body: oneclient_core::install::install_body(
+                    &crate::install::TEXT,
                     name,
                     &install.dependencies,
                     &install.missing_dependencies,
@@ -2042,7 +1898,7 @@ impl Actions {
             };
 
             if result.settled() {
-                actions.record_bundle_checks([cluster_id]);
+                oneclient_core::game::record_bundle_check(cluster_id);
             }
 
             let failures: Vec<String> = result
@@ -2211,7 +2067,7 @@ impl Actions {
         cluster_id: ClusterId,
         manual: bool,
     ) -> Option<UpdateCheck> {
-        if !manual && !self.bundle_check_due(cluster_id) {
+        if !manual && !oneclient_core::game::bundle_check_due(cluster_id) {
             tracing::debug!(cluster_id, "bundle update check skipped, checked recently");
             return Some(UpdateCheck::default());
         }
@@ -2229,27 +2085,14 @@ impl Actions {
             .launcher
             .syncing_bundles = true;
 
-        let sync = {
-            let bundles = state.bundles.clone();
-            let content = content.clone();
-            let budget = update_budget(manual, BUNDLE_SYNC_BUDGET);
-            off_ui(async move { tokio::time::timeout(budget, bundles.sync(&content)).await })
-        };
-        let synced = match sync.await {
-            Ok(Ok(_)) => true,
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    cluster_id,
-                    error = %err,
-                    "bundle catalog sync failed, launching against the cached catalog"
-                );
-                false
+        let synced = off_ui({
+            let state = state.clone();
+            async move {
+                oneclient_core::game::sync_bundle_catalog_for_launch(&state, cluster_id, manual)
+                    .await
             }
-            Err(_elapsed) => {
-                tracing::debug!(cluster_id, "bundle catalog sync exceeded its launch budget");
-                false
-            }
-        };
+        })
+        .await;
 
         self.station
             .clone()
@@ -2262,76 +2105,30 @@ impl Actions {
         // A failed update leaves the cluster half updated, e.g. a mod that
         // needs a newer library next to the old library, so one retry then
         // refuse to launch rather than hand Fabric a set that cannot load
-        let mut changed = false;
-        let mut incomplete = !synced;
-        let mut failures = Vec::new();
         let started = Instant::now();
         let budget_left =
             || (!manual).then(|| BUNDLE_APPLY_BUDGET.saturating_sub(started.elapsed()));
-        for attempt in 1..=2 {
-            let deadline = (!manual).then(|| Instant::now() + BUNDLE_APPLY_BUDGET);
-            failures = match off_ui({
-                let state = state.clone();
-                async move {
-                    oneclient_core::apply_bundle_updates(
-                        cluster_id,
-                        state.bundles.as_ref(),
-                        &state.services.content(),
-                        deadline,
-                    )
+        let outcome = off_ui({
+            let state = state.clone();
+            async move {
+                oneclient_core::game::apply_bundle_updates_for_launch(&state, cluster_id, manual)
                     .await
-                }
-            })
-            .await
-            {
-                Ok(result) => {
-                    if synced && result.settled() {
-                        self.record_bundle_checks([cluster_id]);
-                    }
-
-                    changed |= !result.updates_applied.is_empty()
-                        || !result.additions_applied.is_empty()
-                        || !result.removals_applied.is_empty();
-
-                    if !result.stopped_early {
-                        result.failures().cloned().collect()
-                    } else if attempt == 1 {
-                        incomplete = true;
-                        tracing::warn!(
-                            cluster_id,
-                            failed = result.downloads_failed.len(),
-                            "bundle updates could not be downloaded in full; launching on the current content, they go at the next launch"
-                        );
-                        Vec::new()
-                    } else {
-                        result.downloads_failed
-                    }
-                }
-                Err(err) if attempt == 1 => {
-                    tracing::warn!(
-                        cluster_id,
-                        error = %err,
-                        "bundle update failed, launching anyway"
-                    );
-                    return Some(UpdateCheck {
-                        found: changed,
-                        failed: true,
-                        bundle_budget: budget_left(),
-                    });
-                }
-                Err(err) => vec![format!("{err:#}")],
-            };
-
-            if failures.is_empty() {
-                break;
             }
-            tracing::warn!(
-                cluster_id,
-                attempt,
-                failed = failures.len(),
-                "bundle updates failed before launch"
-            );
+        })
+        .await;
+        if synced && outcome.settled {
+            oneclient_core::game::record_bundle_check(cluster_id);
         }
+        let changed = outcome.changed;
+        if outcome.gave_up {
+            return Some(UpdateCheck {
+                found: changed,
+                failed: true,
+                bundle_budget: budget_left(),
+            });
+        }
+        let incomplete = !synced || outcome.incomplete;
+        let failures = outcome.failures;
 
         if changed {
             super::invalidate_cluster_queries().await;
@@ -2389,51 +2186,22 @@ impl Actions {
         cluster_id: ClusterId,
         manual: bool,
     ) -> Option<bool> {
-        let content = state.services.content();
-
-        // Bounded a hanging network would otherwise hold the launch for
-        // reqwest's much longer timeouts
-        let budget = update_budget(manual, UPDATE_CHECK_BUDGET);
-        let check = match off_ui(async move {
-            tokio::time::timeout(
-                budget,
-                oneclient_core::refresh_browser_package_updates(cluster_id, &content),
-            )
-            .await
+        let plan = off_ui({
+            let state = state.clone();
+            async move {
+                oneclient_core::game::plan_package_updates_for_launch(&state, cluster_id, manual)
+                    .await
+            }
         })
-        .await
-        {
-            Ok(Ok(check)) => check,
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    cluster_id,
-                    error = %err,
-                    "browser package update check failed, launching anyway"
-                );
-                return None;
-            }
-            Err(_elapsed) => {
-                tracing::debug!(
-                    cluster_id,
-                    "browser package update check exceeded its launch budget"
-                );
-                return None;
-            }
-        };
+        .await?;
 
-        let pending = check.pending();
-        let mode = match self.cluster_update_mode(state, cluster_id).await {
-            PackageUpdateMode::Skip if manual => PackageUpdateMode::Prompt,
-            mode => mode,
-        };
-
-        match plan_launch_updates(mode, pending) {
-            LaunchUpdatePlan::Nothing => Some(false),
-            LaunchUpdatePlan::Apply(updates) => self
+        match plan {
+            oneclient_core::game::LaunchUpdatePlan::Nothing => Some(false),
+            oneclient_core::game::LaunchUpdatePlan::Apply(updates) => self
                 .apply_updates_for_launch(state, &updates)
                 .await
                 .then_some(true),
-            LaunchUpdatePlan::Prompt(updates) => {
+            oneclient_core::game::LaunchUpdatePlan::Prompt(updates) => {
                 let group =
                     crate::install::package_update_group(cluster_id, &updates, &state.services)
                         .await?;
@@ -2466,28 +2234,6 @@ impl Actions {
         })
     }
 
-    /// Anything unreadable falls back to the default rather than blocking the
-    /// launch on a settings lookup
-    async fn cluster_update_mode(
-        &self,
-        state: &Arc<oneclient_core::LauncherState>,
-        cluster_id: ClusterId,
-    ) -> PackageUpdateMode {
-        let global = state.settings.read().global_game_settings.clone();
-
-        let Ok(cluster) = state.clusters.get(cluster_id).await else {
-            return PackageUpdateMode::default();
-        };
-
-        state
-            .clusters
-            .resolve_settings(&global, &cluster)
-            .await
-            .ok()
-            .and_then(|profile| profile.browser_update_mode)
-            .unwrap_or_default()
-    }
-
     /// One grouped progress notification so the pre-launch pause shows something
     async fn apply_updates_for_launch(
         &self,
@@ -2498,40 +2244,12 @@ impl Actions {
         let updates = updates.to_vec();
         let total = updates.len();
         let (applied, session_id) = off_ui(async move {
-            let content = state.services.content();
-            let session = oneclient_events::GroupedProgressSession::start(
-                &state.services.events,
+            oneclient_core::install::apply_package_updates(
+                &state,
+                &updates,
                 t("oneclient.actions.package_updates.updating"),
-            );
-            session.expect(
-                oneclient_events::TaskCategory::Packages,
-                updates.len() as u64,
-                updates.len() as u64,
-            );
-
-            let mut applied = 0usize;
-            for update in &updates {
-                let child = session.child(
-                    update.display_name.clone(),
-                    1,
-                    oneclient_events::TaskCategory::Packages,
-                );
-                match oneclient_core::apply_browser_package_update(update, Some(&child), &content)
-                    .await
-                {
-                    Ok(_) => applied += 1,
-                    // Not a reason to hold the game back the cache row survives
-                    // so the next launch offers it again
-                    Err(err) => tracing::warn!(
-                        package = %update.display_name,
-                        error = %err,
-                        "automatic package update failed"
-                    ),
-                }
-                child.finish();
-            }
-
-            (applied, session.detach())
+            )
+            .await
         })
         .await;
         let spec = (applied > 0).then(|| NotificationSpec {
@@ -2615,12 +2333,7 @@ impl Actions {
             cluster_name: crate::install::cluster_display_name(cluster_id, &state.services).await,
             bundles: bundles
                 .iter()
-                .map(|a| {
-                    (
-                        a.manifest.name.clone(),
-                        crate::utils::bundle_display_name(a),
-                    )
-                })
+                .map(|a| (a.manifest.name.clone(), a.display_name()))
                 .collect(),
         };
         let (done, wait) = tokio::sync::oneshot::channel();
@@ -2819,23 +2532,6 @@ impl Actions {
     }
 }
 
-fn group_by_cluster(mods: &[(ClusterId, OptionalModRef)]) -> Vec<(ClusterId, Vec<String>)> {
-    let mut grouped: Vec<(ClusterId, Vec<String>)> = Vec::new();
-
-    for (cluster_id, (_bundle_name, package_id)) in mods {
-        match grouped.iter_mut().find(|(id, _)| id == cluster_id) {
-            Some((_, package_ids)) => package_ids.push(package_id.clone()),
-            None => grouped.push((*cluster_id, vec![package_id.clone()])),
-        }
-    }
-
-    grouped
-}
-
-fn update_budget(manual: bool, launch_budget: Duration) -> Duration {
-    if manual { Duration::MAX } else { launch_budget }
-}
-
 fn cluster_busy(cluster_id: ClusterId) -> Option<(&'static str, &'static str)> {
     if modpack_job_running(cluster_id) {
         return Some((
@@ -2859,15 +2555,23 @@ fn cluster_busy(cluster_id: ClusterId) -> Option<(&'static str, &'static str)> {
 }
 
 async fn cluster_busy_elsewhere(cluster_id: ClusterId) -> Option<(&'static str, &'static str)> {
-    if let Some(reason) = super::sync_actions::sync_launch_block(cluster_id).await {
-        return Some((t("oneclient.actions.launch.syncing"), reason));
-    }
-    modpacks::modpack_job_in_shared_dir(cluster_id)
-        .await
-        .then_some((
+    use oneclient_core::busy::Busy;
+    let state = launcher::state().ok()?;
+    match oneclient_core::busy::launch_block(&state, cluster_id).await? {
+        Busy::Syncing => Some((
+            t("oneclient.actions.launch.syncing"),
+            t("oneclient.sync_actions.launch_block.this"),
+        )),
+        Busy::SharedSync => Some((
+            t("oneclient.actions.launch.syncing"),
+            t("oneclient.sync_actions.launch_block.other"),
+        )),
+        Busy::SharedModpackJob => Some((
             t("oneclient.actions.launch.shared_modpack.title"),
             t("oneclient.actions.launch.shared_modpack.body"),
-        ))
+        )),
+        _ => cluster_busy(cluster_id),
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2875,73 +2579,6 @@ struct UpdateCheck {
     found: bool,
     failed: bool,
     bundle_budget: Option<Duration>,
-}
-
-static UPDATE_CHECKS: Mutex<BTreeSet<ClusterId>> = Mutex::new(BTreeSet::new());
-
-struct UpdateCheckClaim(ClusterId);
-
-impl UpdateCheckClaim {
-    fn take(cluster_id: ClusterId) -> Self {
-        UPDATE_CHECKS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(cluster_id);
-        Self(cluster_id)
-    }
-}
-
-impl Drop for UpdateCheckClaim {
-    fn drop(&mut self) {
-        UPDATE_CHECKS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.0);
-    }
-}
-
-static CLUSTER_WRITES: Mutex<BTreeMap<ClusterId, usize>> = Mutex::new(BTreeMap::new());
-
-struct ClusterWrite(ClusterId);
-
-impl ClusterWrite {
-    fn take(cluster_id: ClusterId) -> Self {
-        *CLUSTER_WRITES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(cluster_id)
-            .or_default() += 1;
-        Self(cluster_id)
-    }
-}
-
-impl Drop for ClusterWrite {
-    fn drop(&mut self) {
-        let mut writes = CLUSTER_WRITES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = writes.get_mut(&self.0) {
-            *count -= 1;
-            if *count == 0 {
-                writes.remove(&self.0);
-            }
-        }
-    }
-}
-
-fn cluster_writing(cluster_id: ClusterId) -> bool {
-    CLUSTER_WRITES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains_key(&cluster_id)
-}
-
-#[must_use]
-pub fn update_check_running(cluster_id: ClusterId) -> bool {
-    UPDATE_CHECKS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&cluster_id)
 }
 
 async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<String>) {
@@ -3003,15 +2640,9 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
     let _cloud_hold = actions.sync_before_launch(&state, cluster_id).await;
     actions.share_update_before_launch(&state, cluster_id).await;
 
-    let content = state.services.content();
-    tokio::spawn(async move {
-        if let Err(err) = oneclient_content::packages::refresh_bad_mods(&content).await {
-            tracing::warn!(%err, "bad mods list refresh failed, keeping the last one");
-        }
-        if let Err(err) = oneclient_content::packages::refresh_bad_modpacks(&content).await {
-            tracing::warn!(%err, "bad modpacks list refresh failed, keeping the last one");
-        }
-    });
+    tokio::spawn(oneclient_core::game::refresh_bad_lists(
+        state.services.content(),
+    ));
 
     // Before the game process never after Minecraft reads its mods once at
     // startup
@@ -3031,80 +2662,32 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
     }
 
     off_ui(async move {
-        let extra = extra_jvm_arg.as_deref();
-        if let Err(err) = oneclient_core::launch_cluster_with(
+        if let Err(err) = oneclient_core::launch_cluster_or_repair(
             &state,
             cluster_id,
             &account,
             true,
-            extra,
+            extra_jvm_arg.as_deref(),
             check.bundle_budget,
+            &REPAIR_TEXT,
         )
         .await
         {
-            // A missing file is the one failure the launcher can fix itself and a
-            // path inside our metadata folder gives the user nothing to act on
-            if err.indicates_missing_files() {
-                repair_and_relaunch(&state, cluster_id, &account, err, extra).await;
-                return;
-            }
-
-            events.game_failed(cluster_id, format!("{err:#}"));
+            let message = err
+                .downcast_ref::<oneclient_core::LauncherError>()
+                .map_or_else(|| format!("{err:#}"), |err| format!("{err:#}"));
+            events.game_failed(cluster_id, message);
         }
     })
     .await;
 }
 
-/// Only ever one retry if the game still will not start after a full rehash and
-/// repair the problem is not missing files
-async fn repair_and_relaunch(
-    state: &std::sync::Arc<oneclient_core::LauncherState>,
-    cluster_id: ClusterId,
-    account: &oneclient_auth::MinecraftAccount,
-    original: oneclient_core::LauncherError,
-    extra_jvm_arg: Option<&str>,
-) {
-    let events = state.services.events.clone();
-
-    tracing::warn!(
-        cluster_id,
-        "launch failed on a missing file; repairing: {original:#}"
-    );
-    events
-        .notify(t("oneclient.actions.repair.started.title"))
-        .body(t("oneclient.actions.repair.started.body"))
-        .send();
-
-    let report = match oneclient_core::verify_cluster_files(state, cluster_id).await {
-        Ok(report) => report,
-        Err(repair_err) => {
-            tracing::error!(cluster_id, "repair failed: {repair_err:#}");
-            // Lead with the original failure the repair failure explains why
-            // it was not fixed
-            events.game_failed(
-                cluster_id,
-                tf(
-                    "oneclient.actions.repair.failed",
-                    &[&format!("{original:#}"), &format!("{repair_err:#}")],
-                ),
-            );
-            return;
-        }
-    };
-
-    events
-        .notify(t("oneclient.actions.repair.complete"))
-        .body(report.summary())
-        .send();
-
-    if let Err(err) =
-        oneclient_core::launch_cluster_with(state, cluster_id, account, true, extra_jvm_arg, None)
-            .await
-    {
-        tracing::error!(cluster_id, "launch failed again after repair: {err:#}");
-        events.game_failed(cluster_id, format!("{err:#}"));
-    }
-}
+const REPAIR_TEXT: oneclient_core::RepairText = oneclient_core::RepairText {
+    started_title: || t("oneclient.actions.repair.started.title").to_string(),
+    started_body: || t("oneclient.actions.repair.started.body").to_string(),
+    complete_title: || t("oneclient.actions.repair.complete").to_string(),
+    failed: |original, repair| tf("oneclient.actions.repair.failed", &[&original, &repair]),
+};
 
 fn notify_import(events: &oneclient_events::EventBus, report: &LocalImportReport, deferred: bool) {
     let failed = report.failed.len();
@@ -3213,206 +2796,5 @@ impl NotificationBuilder {
 
     pub fn send(self) {
         self.actions.push_notification(self.spec);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use oneclient_common::domain::ProviderId;
-
-    fn update(hash: &str) -> oneclient_core::BrowserPackageUpdate {
-        oneclient_core::BrowserPackageUpdate {
-            cluster_id: 1,
-            hash: hash.into(),
-            provider: ProviderId::Modrinth,
-            project_id: "sodium".into(),
-            installed_version_id: "v1".into(),
-            installed_version_name: "1.0".into(),
-            latest_version_id: "v2".into(),
-            latest_version_name: "2.0".into(),
-            display_name: "Sodium".into(),
-            skipped: false,
-        }
-    }
-
-    #[test]
-    fn skip_mode_launches_without_asking_or_installing() {
-        assert_eq!(
-            plan_launch_updates(PackageUpdateMode::Skip, vec![update("a")]),
-            LaunchUpdatePlan::Nothing,
-        );
-    }
-
-    #[test]
-    fn automatic_mode_installs_without_asking() {
-        assert_eq!(
-            plan_launch_updates(PackageUpdateMode::Automatic, vec![update("a")]),
-            LaunchUpdatePlan::Apply(vec![update("a")]),
-        );
-    }
-
-    #[test]
-    fn prompt_mode_is_the_default_and_asks() {
-        assert_eq!(
-            plan_launch_updates(PackageUpdateMode::default(), vec![update("a")]),
-            LaunchUpdatePlan::Prompt(vec![update("a")]),
-        );
-    }
-
-    #[test]
-    fn a_cluster_that_was_never_checked_is_due() {
-        assert!(BundleCheckLog::default().due(1, Instant::now()));
-    }
-
-    #[test]
-    fn a_relaunch_inside_the_window_reuses_the_last_check() {
-        let mut log = BundleCheckLog::default();
-        let now = Instant::now();
-        log.record(1, now);
-
-        assert!(!log.due(1, now));
-        assert!(!log.due(1, now + BUNDLE_CHECK_INTERVAL / 2));
-    }
-
-    #[test]
-    fn the_window_reopens_once_the_interval_has_passed() {
-        let mut log = BundleCheckLog::default();
-        let now = Instant::now();
-        log.record(1, now);
-
-        assert!(log.due(1, now + BUNDLE_CHECK_INTERVAL));
-        assert!(log.due(1, now + BUNDLE_CHECK_INTERVAL * 2));
-    }
-
-    #[test]
-    fn clusters_are_throttled_independently() {
-        let mut log = BundleCheckLog::default();
-        let now = Instant::now();
-        log.record(1, now);
-
-        assert!(!log.due(1, now));
-        assert!(log.due(2, now));
-    }
-
-    #[test]
-    fn nothing_pending_never_opens_a_modal() {
-        for mode in PackageUpdateMode::ALL.iter().copied() {
-            assert_eq!(
-                plan_launch_updates(mode, Vec::new()),
-                LaunchUpdatePlan::Nothing,
-                "{mode:?} must not hold a launch up over an empty list",
-            );
-        }
-    }
-
-    const JDK_25: &str = r"C:\jdk-25\bin\javaw.exe";
-
-    fn profile(name: &str, java_path: Option<&str>) -> GameSettingsProfile {
-        GameSettingsProfile {
-            name: name.into(),
-            java_path: java_path.map(Into::into),
-            ..GameSettingsProfile::default_global_profile()
-        }
-    }
-
-    fn cluster(id: i64, name: &str, profile_name: Option<&str>) -> Cluster {
-        Cluster {
-            id,
-            name: name.into(),
-            folder_name: name.into(),
-            setting_profile_name: profile_name.map(Into::into),
-            mc_version: "26.2".into(),
-            mc_loader: oneclient_common::domain::GameLoader::default(),
-            mc_loader_version: None,
-            stage: ClusterStage::default(),
-            created_at: None,
-            last_played: None,
-            overall_played: Duration::ZERO,
-            linked_modpack_hash: None,
-            kind: oneclient_db::models::ClusterKind::OneClient,
-            user_created: false,
-            description: None,
-            tags: Vec::new(),
-            cover_path: None,
-            dir_target: Default::default(),
-            takes_bundles: false,
-        }
-    }
-
-    #[test]
-    fn a_runtime_nobody_pinned_is_free_to_go() {
-        let profiles = vec![profile("26.2 Fabric", None)];
-        let clusters = vec![cluster(1, "26.2 Fabric", Some("26.2 Fabric"))];
-
-        assert!(clusters_pinned_to_java(&profiles, &clusters, JDK_25).is_empty());
-    }
-
-    #[test]
-    fn a_pinned_runtime_is_reported_under_its_cluster_name() {
-        let profiles = vec![profile("26.2 Fabric", Some(JDK_25))];
-        let clusters = vec![cluster(1, "26.2 Fabric", Some("26.2 Fabric"))];
-
-        assert_eq!(
-            clusters_pinned_to_java(&profiles, &clusters, JDK_25),
-            vec!["26.2 Fabric".to_string()],
-        );
-    }
-
-    #[test]
-    fn only_the_runtime_being_removed_counts() {
-        let profiles = vec![
-            profile("21 pinned", Some(r"C:\jdk-21\bin\javaw.exe")),
-            profile("25 pinned", Some(JDK_25)),
-        ];
-        let clusters = vec![
-            cluster(1, "Old pack", Some("21 pinned")),
-            cluster(2, "New pack", Some("25 pinned")),
-        ];
-
-        assert_eq!(
-            clusters_pinned_to_java(&profiles, &clusters, JDK_25),
-            vec!["New pack".to_string()],
-        );
-    }
-
-    #[test]
-    fn every_cluster_holding_the_runtime_is_named() {
-        let profiles = vec![profile("a", Some(JDK_25)), profile("b", Some(JDK_25))];
-        let clusters = vec![
-            cluster(1, "Alpha", Some("a")),
-            cluster(2, "Beta", Some("b")),
-        ];
-
-        assert_eq!(
-            clusters_pinned_to_java(&profiles, &clusters, JDK_25),
-            vec!["Alpha".to_string(), "Beta".to_string()],
-        );
-    }
-
-    #[test]
-    fn the_profile_of_a_deleted_cluster_does_not_hold_the_runtime() {
-        let profiles = vec![
-            profile("1.8.9 Forge", Some(JDK_25)),
-            profile("26.2 Fabric", None),
-        ];
-        let clusters = vec![cluster(1, "26.2 Fabric", Some("26.2 Fabric"))];
-
-        assert!(clusters_pinned_to_java(&profiles, &clusters, JDK_25).is_empty());
-        assert!(clusters_pinned_to_java(&profiles, &[], JDK_25).is_empty());
-    }
-
-    #[test]
-    fn every_cluster_sharing_a_pinned_profile_is_named() {
-        let profiles = vec![profile("shared", Some(JDK_25))];
-        let clusters = vec![
-            cluster(1, "Alpha", Some("shared")),
-            cluster(2, "Beta", Some("shared")),
-        ];
-
-        assert_eq!(
-            clusters_pinned_to_java(&profiles, &clusters, JDK_25),
-            vec!["Alpha".to_string(), "Beta".to_string()],
-        );
     }
 }

@@ -529,7 +529,7 @@ async fn add_polyplus(actions: &Actions, invite_id: i32) -> bool {
         .await?
         .ok_or_else(|| anyhow::anyhow!("no Poly+ version fits this cluster"))?;
 
-        let install = crate::install::install_package(
+        let install = oneclient_core::install::install_package(
             &state,
             POLYPLUS.provider,
             &target.project_id,
@@ -538,6 +538,7 @@ async fn add_polyplus(actions: &Actions, invite_id: i32) -> bool {
             None,
             false,
             crate::install::IncompatibleMode::Refuse,
+            &crate::install::TEXT,
         )
         .await
         .map_err(|blocked| match blocked {

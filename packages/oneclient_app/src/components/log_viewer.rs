@@ -56,15 +56,15 @@ fn line_ptr(line: &Arc<str>) -> usize {
 impl WidthCache {
     fn max_cols(&mut self, lines: &Arc<Vec<Arc<str>>>) -> usize {
         let len = lines.len();
-        let appended = len >= self.len
-            && self.len > 0
-            && lines.get(self.len - 1).map(line_ptr) == Some(self.last_ptr);
+        let seen = lines[..self.len.min(len)]
+            .iter()
+            .rposition(|line| line_ptr(line) == self.last_ptr);
 
-        let start = if appended {
-            if len == self.len {
+        let start = if let Some(last) = seen {
+            if last + 1 == len {
                 return self.max;
             }
-            self.len
+            last + 1
         } else {
             self.max = 0;
             0
@@ -697,4 +697,24 @@ fn log_line_row(
             ),
         )
         .child(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_survives_a_trimmed_front_and_resets_on_a_new_log() {
+        let mut cache = WidthCache::default();
+        let mut lines: Arc<Vec<Arc<str>>> = Arc::new(["a", "bbbb"].map(Arc::from).to_vec());
+        assert_eq!(cache.max_cols(&lines), 4);
+
+        let buffer = Arc::make_mut(&mut lines);
+        buffer.push(Arc::from("cc"));
+        buffer.drain(..1);
+        assert_eq!(cache.max_cols(&lines), 4);
+
+        let fresh: Arc<Vec<Arc<str>>> = Arc::new(vec![Arc::from("dd")]);
+        assert_eq!(cache.max_cols(&fresh), 2);
+    }
 }

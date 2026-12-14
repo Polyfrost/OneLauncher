@@ -9,9 +9,14 @@ use oneclient_core::clusters::{
 };
 use oneclient_core::sharing::{
     CODE_LENGTH, LinkedLedger, LocalShareStore, MAX_SHARE_BYTES, ShareCode, ShareLedger, ShareMeta,
-    ShareStore, ShareUpdate, SharingError, apply_update, check_update, describe_payload,
-    fetch_share_into, link_import, owner_status, share_cluster, share_settings_only, stop_sharing,
+    ShareStore, ShareUpdate, SharingError, UnlistedApproval, apply_update, check_update,
+    describe_payload, fetch_share_into, link_import, owner_status, share_cluster,
+    share_settings_only, stop_sharing,
 };
+
+/// Published copies are kept in the process's data dir by cluster id and
+/// every test's database numbers its clusters from 1, so these take turns
+static PUBLISHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn jar(tag: &str) -> Vec<u8> {
     let mut bytes = b"PK\x05\x06".to_vec();
@@ -166,6 +171,7 @@ async fn fetching_an_unknown_or_malformed_code_fails_cleanly() {
 
 #[tokio::test]
 async fn a_tampered_share_is_not_imported() {
+    let _publishing = PUBLISHING.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let mut options = CreateClusterOptions::new("Tamper", "1.21.1", GameLoader::Fabric)
@@ -207,6 +213,7 @@ async fn a_tampered_share_is_not_imported() {
 
 #[tokio::test]
 async fn a_shared_code_imports_with_mods_and_settings() {
+    let _publishing = PUBLISHING.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let ctx = state.services.content();
@@ -310,8 +317,14 @@ async fn a_shared_code_imports_with_mods_and_settings() {
         .collect();
     assert_eq!(links, vec!["local-only.jar".to_string()]);
 
+    let owner_followed = ledger.linked().find(source.id).await.unwrap();
     let stopped = stop_sharing(source.id, &store, &ledger).await.unwrap();
     assert_eq!(stopped, Some(shared.published.code.clone()));
+    assert!(owner_followed.is_some(), "the owner follows its own share");
+    assert!(
+        ledger.linked().find(source.id).await.unwrap().is_none(),
+        "a stopped share leaves its owner following nothing"
+    );
     assert!(matches!(
         fetch_share_into(&store, shared.published.code.as_str(), &incoming).await,
         Err(LauncherError::SharingError(SharingError::NotFound(_)))
@@ -320,6 +333,7 @@ async fn a_shared_code_imports_with_mods_and_settings() {
 
 #[tokio::test]
 async fn settings_stay_home_unless_asked_for() {
+    let _publishing = PUBLISHING.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let mut options = CreateClusterOptions::new("No Settings", "1.21.1", GameLoader::Fabric)
@@ -362,6 +376,7 @@ async fn settings_stay_home_unless_asked_for() {
 
 #[tokio::test]
 async fn unchecked_content_types_stay_out_of_the_file() {
+    let _publishing = PUBLISHING.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let ctx = state.services.content();
@@ -423,6 +438,7 @@ async fn unchecked_content_types_stay_out_of_the_file() {
 
 #[tokio::test]
 async fn a_linked_import_follows_the_owners_updates() {
+    let _publishing = PUBLISHING.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
     let ctx = state.services.content();
@@ -528,7 +544,7 @@ async fn a_linked_import_follows_the_owners_updates() {
     };
     assert_eq!(remote.revision, 2);
 
-    let applied = apply_update(&state, &store, &links, cluster.id)
+    let applied = apply_update(&state, &store, &links, cluster.id, &UnlistedApproval::All)
         .await
         .unwrap();
     assert_eq!(applied, cluster.id);
@@ -563,4 +579,129 @@ async fn a_linked_import_follows_the_owners_updates() {
         check_update(&store, &links, cluster.id).await.unwrap(),
         Some(ShareUpdate::Ended { .. })
     ));
+}
+
+#[tokio::test]
+#[ignore = "requires network"]
+async fn an_update_with_new_unpublished_mods_waits_for_a_yes() {
+    let _publishing = PUBLISHING.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+
+    let mut options = CreateClusterOptions::new("Unlisted Pack", "1.21.1", GameLoader::Fabric)
+        .kind(ClusterKind::Modded)
+        .user_created(true);
+    options.mc_loader_version = Some("0.16.5".into());
+    let source = state.clusters.create(&global, options).await.unwrap();
+    let scratch = polyio::testing::ScratchDir::new("share-unlisted-update");
+    let add_jar = |name: &str| {
+        let path = scratch.path().join(name);
+        std::fs::write(&path, jar(name)).unwrap();
+        (path, ContentType::Mod)
+    };
+    PackageStore::import_local_files(&[add_jar("owner.jar")], source.id, &ctx)
+        .await
+        .unwrap();
+
+    let store = LocalShareStore::new(scratch.path().join("store"));
+    let ledger = ShareLedger::at(scratch.path().join("published.json"));
+    let shared = share_cluster(
+        &state,
+        source.id,
+        ExportOptions::new(ExportMode::OneClient),
+        &store,
+        &ledger,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let fetched = fetch_share_into(
+        &store,
+        shared.published.code.as_str(),
+        &scratch.path().join("incoming"),
+    )
+    .await
+    .unwrap();
+    let prepared = prepare_modpack(&state, &ModpackSource::File(fetched.path.clone()), None)
+        .await
+        .unwrap();
+    let cluster = create_modpack_instance(&state, &prepared).await.unwrap();
+    install_modpack_instance(&state, cluster.id, &prepared, None)
+        .await
+        .unwrap();
+    let links = LinkedLedger::at(scratch.path().join("linked.json"));
+    link_import(
+        &state,
+        &links,
+        cluster.id,
+        &fetched.code,
+        &fetched.remote,
+        &fetched.path,
+    )
+    .await
+    .unwrap();
+
+    PackageStore::import_local_files(&[add_jar("fresh.jar")], source.id, &ctx)
+        .await
+        .unwrap();
+    share_cluster(
+        &state,
+        source.id,
+        ExportOptions::new(ExportMode::OneClient),
+        &store,
+        &ledger,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let names = || async {
+        let mut names: Vec<String> = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|link| link.cluster_file_name)
+            .collect();
+        names.sort();
+        names
+    };
+
+    let fresh = match apply_update(&state, &store, &links, cluster.id, &UnlistedApproval::Ask).await
+    {
+        Err(LauncherError::SharingError(SharingError::Unlisted(mods))) => {
+            let names: Vec<&str> = mods.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(names, vec!["fresh.jar"], "owner.jar was accepted at import");
+            mods[0].sha1.clone()
+        }
+        other => panic!("the update should wait for a yes: {other:?}"),
+    };
+    let elsewhere = UnlistedApproval::Approved(vec!["0".repeat(40)]);
+    assert!(
+        matches!(
+            apply_update(&state, &store, &links, cluster.id, &elsewhere).await,
+            Err(LauncherError::SharingError(SharingError::Unlisted(_)))
+        ),
+        "a yes to other mods is not a yes to these"
+    );
+    assert_eq!(
+        names().await,
+        vec!["owner.jar".to_string()],
+        "nothing changed yet"
+    );
+
+    apply_update(
+        &state,
+        &store,
+        &links,
+        cluster.id,
+        &UnlistedApproval::Approved(vec![fresh]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        names().await,
+        vec!["fresh.jar".to_string(), "owner.jar".to_string()]
+    );
 }

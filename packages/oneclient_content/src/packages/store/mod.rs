@@ -26,6 +26,7 @@ use oneclient_db::models::{ArtifactRow, ClusterRow, SeenStatus};
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 // `paths` alone is this module's own cache-path helpers
+use super::bad_mods::BadModList;
 use super::error::PackageError;
 use super::file_identity::FileIdentity;
 use super::types::{
@@ -576,6 +577,53 @@ impl PackageStore {
         Ok(report)
     }
 
+    /// Imported mods on the bad mods list are switched off on the clusters
+    /// OneClient manages, as installing them from the browser is refused
+    /// there. Mods from another client often clash with or duplicate a bundled
+    /// mod (More Culling, Noisium). Returns the names of the mods turned off
+    #[tracing::instrument(level = "debug", skip(imported, ctx), fields(files = imported.len()))]
+    pub async fn switch_off_flagged_mods(
+        cluster_id: i64,
+        imported: &[ArtifactRow],
+        ctx: &ContentCtx,
+    ) -> ContentResult<Vec<String>> {
+        let mods: Vec<&ArtifactRow> = imported
+            .iter()
+            .filter(|row| ContentType::from_repr(row.content_type as u8) == Some(ContentType::Mod))
+            .collect();
+        if mods.is_empty() || Self::get_cluster(cluster_id, ctx).await?.user_created != 0 {
+            return Ok(Vec::new());
+        }
+        let list = super::load_bad_mods(ctx).await;
+        if list.bad_mods.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut hashes = Vec::new();
+        let mut names = Vec::new();
+        for row in mods {
+            let release = artifact_dao::get_release_by_hash(&ctx.db, &row.hash)
+                .await
+                .ok()
+                .flatten();
+            let project = release.as_ref().and_then(|release| {
+                let provider = ProviderId::from_repr(u8::try_from(release.provider).ok()?)?;
+                Some((provider, release.project_id.as_str()))
+            });
+            if is_flagged(&list, &row.hash, project) {
+                hashes.push(row.hash.clone());
+                names.push(release.map_or_else(|| row.file_name.clone(), |r| r.display_name));
+            }
+        }
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        tracing::info!(cluster_id, mods = ?names, "switching off imported mods on the bad mods list");
+        Self::disable_artifacts(cluster_id, &hashes, &[], ctx).await?;
+        Ok(names)
+    }
+
     #[tracing::instrument(level = "debug", skip(artifacts, ctx), fields(files = artifacts.len()))]
     pub async fn describe_artifacts(artifacts: &[(ArtifactRow, ContentType)], ctx: &ContentCtx) {
         describe_imports(artifacts, ctx).await;
@@ -669,6 +717,11 @@ pub async fn cache_local_file(
 
 /// Windows refuses to open a folder as a file with "access denied", which
 /// reads like a permissions problem
+fn is_flagged(list: &BadModList, hash: &str, project: Option<(ProviderId, &str)>) -> bool {
+    list.find(hash).is_some()
+        || project.is_some_and(|(provider, id)| list.find_project(provider, id).is_some())
+}
+
 async fn ensure_not_folder(path: &Path) -> ContentResult<()> {
     if polyio::stat(path).await?.is_dir() {
         return Err(PackageError::LocalFolder(path.display().to_string()).into());
@@ -1087,6 +1140,30 @@ mod tests {
             result,
             Err(ContentError::Package(PackageError::IncompatibleMcVersion))
         ));
+    }
+
+    #[test]
+    fn imported_mod_is_flagged_by_hash_or_project() {
+        let list: BadModList = serde_json::from_str(
+            r#"{"bad-mods":[
+                {"project-ids":{"modrinth":"51shyZVL"},"name":"More Culling"},
+                {"hash":"AAAA","name":"Lomka"}
+            ]}"#,
+        )
+        .unwrap();
+
+        assert!(is_flagged(
+            &list,
+            "ffff",
+            Some((ProviderId::Modrinth, "51shyZVL"))
+        ));
+        assert!(is_flagged(&list, "aaaa", None));
+        assert!(!is_flagged(
+            &list,
+            "ffff",
+            Some((ProviderId::CurseForge, "51shyZVL"))
+        ));
+        assert!(!is_flagged(&list, "ffff", None));
     }
 
     #[tokio::test]

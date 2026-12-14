@@ -1452,6 +1452,17 @@ impl Actions {
                         &state.services.content(),
                     )
                     .await?;
+                    let switched_off =
+                        oneclient_content::packages::PackageStore::switch_off_flagged_mods(
+                            cluster_id,
+                            &report.imported,
+                            &state.services.content(),
+                        )
+                        .await
+                        .unwrap_or_else(|err| {
+                            tracing::warn!(cluster_id, error = %err, "could not screen imported mods");
+                            Vec::new()
+                        });
 
                     let mut deferred = false;
                     for row in &report.imported {
@@ -1465,17 +1476,18 @@ impl Actions {
 
                         deferred |= live == LiveSync::Deferred;
                     }
-                    Ok::<_, oneclient_content::ContentError>((report, deferred))
+                    Ok::<_, oneclient_content::ContentError>((report, deferred, switched_off))
                 }
             })
             .await;
 
             match imported {
-                Ok((report, deferred)) => {
+                Ok((report, deferred, switched_off)) => {
                     notify_import(
                         &events,
                         &report,
                         deferred && state.games.is_active(cluster_id),
+                        &switched_off,
                     );
                     let imported: Vec<String> =
                         report.imported.iter().map(|row| row.hash.clone()).collect();
@@ -2689,7 +2701,12 @@ const REPAIR_TEXT: oneclient_core::RepairText = oneclient_core::RepairText {
     failed: |original, repair| tf("oneclient.actions.repair.failed", &[&original, &repair]),
 };
 
-fn notify_import(events: &oneclient_events::EventBus, report: &LocalImportReport, deferred: bool) {
+fn notify_import(
+    events: &oneclient_events::EventBus,
+    report: &LocalImportReport,
+    deferred: bool,
+    switched_off: &[String],
+) {
     let failed = report.failed.len();
 
     let Some(mut body) = (match report.imported.as_slice() {
@@ -2720,6 +2737,13 @@ fn notify_import(events: &oneclient_events::EventBus, report: &LocalImportReport
         body = tf(
             "oneclient.actions.local_import.with_failed",
             &[&body, &failed],
+        );
+    }
+
+    if !switched_off.is_empty() {
+        body = tf(
+            "oneclient.actions.local_import.switched_off",
+            &[&body, &switched_off.join(", ")],
         );
     }
 

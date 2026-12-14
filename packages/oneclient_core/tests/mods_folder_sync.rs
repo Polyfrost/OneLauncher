@@ -933,3 +933,57 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
     );
     assert_eq!(override_ids(&state, cluster.id).await, vec!["orphan"]);
 }
+
+#[tokio::test]
+async fn a_new_bundle_mod_switches_off_only_the_user_mod_it_breaks() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = library_cluster(&state, "Breaking Bundle", &[("sodium", false, &[])]).await;
+    let mods = cluster.dir().unwrap().join("mods");
+    let cwb = serde_json::json!({
+        "schemaVersion": 1,
+        "id": "cwb",
+        "version": "1.0.0",
+        "breaks": { "fullscreenfix": "*", "zoomify": "<1" },
+    });
+    common::write_archive(
+        &mods.join("cwb.jar"),
+        vec![("fabric.mod.json", serde_json::to_vec(&cwb).unwrap())],
+    )
+    .await;
+    fabric_jar(&mods.join("fullscreenfix.jar"), "fullscreenfix", &[]).await;
+    fabric_jar(&mods.join("zoomify.jar"), "zoomify", &[]).await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    let cwb = linked(&state, cluster.id, "cwb.jar").await.hash;
+    oneclient_db::dao::cluster_bundle::track_bundle_artifact(
+        &state.services.db,
+        cluster.id,
+        &cwb,
+        LIBRARY_BUNDLE,
+        "v1",
+        "cwb",
+    )
+    .await
+    .unwrap();
+    let ctx = state.services.content();
+    let check = async |changed: &[String]| {
+        oneclient_content::bundles::disable_user_mods_bundles_break(cluster.id, changed, &ctx)
+            .await
+            .unwrap();
+        linked(&state, cluster.id, "fullscreenfix.jar").await.enabled
+    };
+    let fullscreenfix = linked(&state, cluster.id, "fullscreenfix.jar").await.hash;
+
+    assert!(
+        !check(&[]).await,
+        "the first check covers bundle mods installed before it existed"
+    );
+    PackageStore::set_artifact_enabled_to(cluster.id, &fullscreenfix, true, &ctx)
+        .await
+        .unwrap();
+    assert!(check(&[]).await, "later launches with nothing new read no jars");
+    assert!(!check(&[cwb]).await);
+    for kept in ["zoomify.jar", "sodium.jar", "cwb.jar"] {
+        assert!(linked(&state, cluster.id, kept).await.enabled, "{kept}");
+    }
+}

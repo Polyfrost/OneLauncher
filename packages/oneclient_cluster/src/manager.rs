@@ -494,6 +494,16 @@ impl ClusterManager {
         Cluster::try_from_row(row)
     }
 
+    pub async fn clear_interrupted_stages(&self) -> ClusterResult<u64> {
+        let mut cleared = 0;
+        for stage in [ClusterStage::Downloading, ClusterStage::Repairing] {
+            cleared +=
+                cluster_dao::replace_stage(&self.db, stage as i64, ClusterStage::NotReady as i64)
+                    .await?;
+        }
+        Ok(cleared)
+    }
+
     #[tracing::instrument(level = "debug", skip(self))]
     pub async fn uses_dedicated_dir(&self, cluster_id: ClusterId) -> ClusterResult<bool> {
         Ok(self.get(cluster_id).await?.uses_dedicated_dir())
@@ -1040,9 +1050,61 @@ pub struct SyncReport {
 #[cfg(test)]
 mod tests {
     use super::{
-        COVER_MAX_EDGE, ClusterManager, cap_folder_stem, copy_from_shared, is_cover_file,
-        shrink_cover, unique_folder_name,
+        COVER_MAX_EDGE, ClusterManager, ClusterStage, NewCluster, cap_folder_stem, cluster_dao,
+        copy_from_shared, is_cover_file, shrink_cover, unique_folder_name,
     };
+
+    #[tokio::test]
+    async fn a_prepare_cut_short_by_a_killed_launcher_does_not_stay_busy() {
+        let dir = polyio::tempdir().await.expect("db dir");
+        let db = oneclient_db::connect(dir.dir_path().join("test.db"))
+            .await
+            .expect("db");
+        let clusters = ClusterManager::new(db);
+        let mut ids = Vec::new();
+        for (name, stage) in [
+            ("1.21.1", ClusterStage::Downloading),
+            ("1.21.11", ClusterStage::Repairing),
+            ("26.2", ClusterStage::Ready),
+        ] {
+            let cluster = cluster_dao::insert(
+                &clusters.db,
+                &NewCluster {
+                    name,
+                    folder_name: name,
+                    mc_version: name,
+                    mc_loader: 1,
+                    mc_loader_version: None,
+                    setting_profile_name: None,
+                    stage: 0,
+                    kind: 0,
+                    user_created: 0,
+                    description: None,
+                    tags: "[]",
+                    cover_path: None,
+                },
+            )
+            .await
+            .expect("insert");
+            clusters.set_stage(cluster.id, stage).await.expect("stage");
+            ids.push(cluster.id);
+        }
+
+        assert_eq!(clusters.clear_interrupted_stages().await.expect("clear"), 2);
+
+        let mut stages = Vec::new();
+        for id in ids {
+            stages.push(clusters.get(id).await.expect("get").stage);
+        }
+        assert_eq!(
+            stages,
+            [
+                ClusterStage::NotReady,
+                ClusterStage::NotReady,
+                ClusterStage::Ready
+            ]
+        );
+    }
 
     #[test]
     fn a_folder_left_by_a_row_differing_only_in_case_is_taken() {

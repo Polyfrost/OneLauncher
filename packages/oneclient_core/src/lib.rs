@@ -109,8 +109,8 @@ pub use oneclient_mc::{McError as MetadataError, MetadataStore};
 pub use settings::ProfileUpdate;
 pub use state::LauncherServices;
 pub use state::LauncherState;
-pub use state::run_startup_tasks;
 pub use state::shutdown;
+pub use state::{clear_interrupted_stages, run_startup_tasks};
 pub use tos::{TermsDocument, fetch_terms};
 pub use verify::{ClusterVerifyReport, verify_cluster_files};
 pub use versions::{

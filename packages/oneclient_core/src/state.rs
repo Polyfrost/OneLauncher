@@ -130,6 +130,17 @@ async fn sweep_java_scratch_files() {
     }
 }
 
+pub async fn clear_interrupted_stages(state: &LauncherState) {
+    match state.clusters.clear_interrupted_stages().await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(
+            count,
+            "cleared cluster installs a previous run never finished"
+        ),
+        Err(err) => tracing::warn!("could not clear interrupted cluster installs: {err:#}"),
+    }
+}
+
 pub fn run_startup_tasks(state: &Arc<LauncherState>) {
     let crash_data = Arc::clone(state);
     tokio::spawn(async move {
@@ -138,6 +149,7 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
 
     let background = Arc::clone(state);
     tokio::spawn(async move {
+        clear_interrupted_stages(&background).await;
         sweep_java_scratch_files().await;
         crate::migration::launchers::sweep_instance_archives().await;
         background.clusters.sweep_trash().await;

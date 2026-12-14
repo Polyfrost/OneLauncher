@@ -21,6 +21,7 @@ use super::share::{
     SharedCluster, install_shared_instance, planned_bundle_content, resolve_base_modpack,
     shared_options,
 };
+use super::{can_migrate_manually, loader_version_offered};
 use crate::LauncherResult;
 use crate::images::DEFAULT_IMAGE_EDGE;
 use crate::state::LauncherState;
@@ -146,20 +147,7 @@ pub async fn prepare_modpack(
     let instance_name = unique_name(&instance_name(&share.name), &taken);
     let extras = modpacks::read_share_extras(&archive_path, &share).await?;
     let bundled = planned_bundle_content(state, &share).await;
-    let mut checked = manifest.clone();
-    checked.contents.loose.extend(
-        share
-            .downloads
-            .iter()
-            .filter(|download| modpacks::trusted_download(&download.url))
-            .map(|download| modpacks::LooseFile {
-                path: download.path.clone(),
-                url: download.url.clone(),
-                sha1: download.sha1.clone(),
-                size: download.size,
-            }),
-    );
-    let unlisted = unlisted_mods(&archive_path, &checked, &content).await;
+    let unlisted = share_unlisted(&archive_path, &manifest, Some(&share), &content).await;
     let mut shared = SharedCluster {
         archive_path: archive_path.clone(),
         manifest: manifest.clone(),
@@ -206,6 +194,30 @@ pub async fn prepare_modpack(
         share: Some(shared),
         choices: PackChoices::default(),
     })
+}
+
+/// The pack's mods and the share's own downloads from trusted hosts, `None`
+/// when they could not be checked
+pub(crate) async fn share_unlisted(
+    archive_path: &std::path::Path,
+    manifest: &ModpackManifest,
+    share: Option<&modpacks::ClusterShare>,
+    content: &ContentCtx,
+) -> Option<modpacks::UnlistedReport> {
+    let mut checked = manifest.clone();
+    checked.contents.loose.extend(
+        share
+            .iter()
+            .flat_map(|share| &share.downloads)
+            .filter(|download| modpacks::trusted_download(&download.url))
+            .map(|download| modpacks::LooseFile {
+                path: download.path.clone(),
+                url: download.url.clone(),
+                sha1: download.sha1.clone(),
+                size: download.size,
+            }),
+    );
+    unlisted_mods(archive_path, &checked, content).await
 }
 
 async fn unlisted_mods(
@@ -430,7 +442,9 @@ pub async fn update_modpack_cluster(
     let archive_path = artifact_absolute_path(&artifact.path)?;
     let manifest = modpacks::read_modpack(&archive_path, &content).await?;
 
-    if manifest.mc_version != cluster.mc_version || manifest.loader != cluster.mc_loader {
+    if manifest.mc_version != cluster.mc_version
+        || !can_migrate_manually(manifest.loader, cluster.mc_loader)
+    {
         return Err(ContentError::InvalidData {
             reason: format!(
                 "This version needs Minecraft {} with {}. Install it as a new instance instead.",
@@ -450,14 +464,23 @@ pub async fn update_modpack_cluster(
     )
     .await?;
 
-    let keeps_newer_loader = match (&manifest.loader_version, &cluster.mc_loader_version) {
+    let offered_version = match &manifest.loader_version {
+        Some(version)
+            if loader_version_offered(state, &cluster.mc_version, cluster.mc_loader, version)
+                .await =>
+        {
+            Some(version.clone())
+        }
+        _ => None,
+    };
+    let keeps_newer_loader = match (&offered_version, &cluster.mc_loader_version) {
         (Some(version), Some(current)) => {
             modpacks::is_newer_version(current, version)
                 && super::modpack_import::has_imported_packs(&cluster).await
         }
         _ => false,
     };
-    let loader_version = match &manifest.loader_version {
+    let loader_version = match &offered_version {
         Some(version)
             if cluster.mc_loader_version.as_ref() != Some(version) && !keeps_newer_loader =>
         {

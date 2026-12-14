@@ -9,7 +9,7 @@ use oneclient_db::dao::package_metadata as meta_dao;
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::ProviderId;
-use crate::packages::store::artifact_absolute_path;
+use crate::packages::store::{artifact_absolute_path, describe_local_packs};
 use crate::packages::types::{
     DependencyKind, PackageBody, ProjectDetail, VersionDependency, VersionDetail, VersionFile,
 };
@@ -215,6 +215,15 @@ pub async fn fetch_package_meta(
     }
 
     if provider == ProviderId::Local {
+        let undescribed: Vec<String> = project_ids
+            .iter()
+            .filter(|id| !out.contains_key(*id))
+            .cloned()
+            .collect();
+        if !undescribed.is_empty() {
+            describe_local_packs(&undescribed, ctx).await;
+            out.extend(read_cached_package_meta(ctx, provider, &undescribed).await);
+        }
         return Ok(out);
     }
 

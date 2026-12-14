@@ -616,6 +616,11 @@ async fn seed_delisted_bundle(state: &LauncherState) {
 async fn delisted_bundle_content_is_removed() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     seed_delisted_bundle(&state).await;
+    let mut sibling = manifest(vec![]);
+    sibling.name = "Sibling Bundle".to_string();
+    oneclient_core::dev::seed_bundle_archive(&state, sibling)
+        .await
+        .unwrap();
     let cluster_id = cluster_with_tracked_mod(&state).await;
 
     let check = check_bundle_updates(
@@ -632,6 +637,27 @@ async fn delisted_bundle_content_is_removed() {
         "content exclusive to a bundle the catalog dropped should be removed"
     );
     assert_eq!(check.removals_available[0].package_id, PROJECT_ID);
+}
+
+#[tokio::test]
+async fn retired_version_keeps_its_bundle_content() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        check.removals_available.is_empty(),
+        "a catalog that dropped every bundle for the version must not strip the cluster: {:?}",
+        check.removals_available
+    );
 }
 
 #[tokio::test]
@@ -2923,6 +2949,50 @@ async fn launch_install_stops_waiting_at_the_deadline() {
 
     assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(linked(&state, fresh, &sha1).await);
+}
+
+#[tokio::test]
+async fn launch_install_starts_every_bundle_download_before_the_deadline_cuts_the_wait() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let stall = Some(std::time::Duration::from_millis(1500));
+    let mut servers = Vec::new();
+    for (name, modulo) in [("Bundle A", 233u32), ("Bundle B", 241)] {
+        let body: Vec<u8> = (0..64 * 1024).map(|i| (i % modulo) as u8).collect();
+        let sha1 = polyio::sha1_bytes(&body);
+        let size = body.len() as u64;
+        let (url, connections) = serve_jar(body, stall).await;
+        let mut file = github_mod_served(&url, &sha1, size);
+        file.path = format!("mods/{name}.jar");
+        if let BundleFileKind::External { file: ext, id, .. } = &mut file.kind {
+            ext.name = format!("{name}.jar");
+            *id = Some(format!("{GITHUB_MOD_ID}-{modulo}"));
+        }
+        seed_bundle_with_pack(&state, named_manifest(name, vec![file])).await;
+        servers.push(connections);
+    }
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+
+    let started = std::time::Instant::now();
+    let deadline = Some(started + std::time::Duration::from_millis(300));
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+
+    let requested = || servers.iter().all(|c| c.load(Ordering::SeqCst) == 1);
+    let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !requested() && std::time::Instant::now() < wait_until {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        requested(),
+        "a bundle reached after the deadline must still start its download"
+    );
 }
 
 #[tokio::test]

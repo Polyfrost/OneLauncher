@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use interfrost::api::minecraft::VersionInfo;
-use oneclient_cluster::profiles::get_profile_or_default;
+use oneclient_cluster::profiles::{
+    clusters_pinned_to_java, get_profile_or_default, list_named_profiles,
+};
 use oneclient_cluster::{Cluster, ProfileUpdate};
 use oneclient_common::patch::Patch;
 use oneclient_db::dao::cluster_flag::{self as flag_dao, ClusterFlag};
@@ -160,4 +162,23 @@ pub(crate) async fn effective_java_major(
         }
     }
     info.java_version.as_ref().map(|java| java.major_version)
+}
+
+pub enum JavaInUse {
+    Global,
+    Clusters(Vec<String>),
+}
+
+pub async fn java_runtime_in_use(
+    state: &LauncherState,
+    absolute_path: &str,
+) -> LauncherResult<Option<JavaInUse>> {
+    let global = state.settings.read().global_game_settings.java_path.clone();
+    if global.as_deref() == Some(absolute_path) {
+        return Ok(Some(JavaInUse::Global));
+    }
+    let profiles = list_named_profiles(&state.services.db).await?;
+    let clusters = state.clusters.list().await?;
+    let pinned = clusters_pinned_to_java(&profiles, &clusters, absolute_path);
+    Ok((!pinned.is_empty()).then_some(JavaInUse::Clusters(pinned)))
 }

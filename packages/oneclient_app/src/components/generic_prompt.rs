@@ -16,6 +16,8 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::updater::UPDATE_CHOICE_INSTALL;
 
+const BODY_MAX_H: f32 = 320.;
+
 fn claimed_elsewhere(prompt: &PendingPromptView) -> bool {
     prompt.has_choice(JAVA_CHOICE_DOWNLOAD)
         || prompt.has_choice(UPDATE_CHOICE_INSTALL)
@@ -158,14 +160,24 @@ impl Component for GenericPromptOverlay {
                                     .text(prompt.title.clone())
                                     .font_size(text_size(16.))
                                     .font_weight(FontWeight::SEMI_BOLD)
+                                    .max_lines(2)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .width(Size::fill())
                                     .color(colors::fg_primary()),
                             )
                             .child(
-                                nick_paragraph(&prompt.question)
-                                    .font_size(text_size(12.))
-                                    .max_lines(6)
+                                ScrollView::new()
                                     .width(Size::fill())
-                                    .color(colors::fg_secondary()),
+                                    .height(Size::Inner)
+                                    .max_height(Size::px(BODY_MAX_H))
+                                    .child(
+                                        nick_paragraph(&prompt.question)
+                                            .font_size(text_size(12.))
+                                            .width(Size::fill())
+                                            .color(colors::fg_secondary())
+                                            .into_element(),
+                                    )
+                                    .into_element(),
                             )
                             .child(buttons),
                     ),

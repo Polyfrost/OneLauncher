@@ -36,8 +36,10 @@ pub struct ShortcutRequest {
 }
 
 pub fn create(request: &ShortcutRequest) -> Result<PathBuf> {
-    let exe = launcher_exe()?;
+    create_with(request, &launcher_exe()?)
+}
 
+pub fn create_with(request: &ShortcutRequest, exe: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(&request.dir)
         .with_context(|| format!("couldn't open {}", request.dir.display()))?;
 
@@ -46,7 +48,7 @@ pub fn create(request: &ShortcutRequest) -> Result<PathBuf> {
         &file_stem(&request.cluster_name),
         imp::EXTENSION,
     )?;
-    imp::write(request, &exe, &path)
+    imp::write(request, exe, &path)
         .with_context(|| format!("couldn't write {}", path.display()))?;
 
     tracing::info!(path = %path.display(), folder = request.folder_name, "wrote cluster shortcut");
@@ -61,28 +63,36 @@ pub fn default_dir() -> Option<PathBuf> {
 }
 
 pub fn launcher_exe() -> Result<PathBuf> {
+    if let Some(path) = packaged_launcher_exe() {
+        return Ok(path);
+    }
+    let exe = std::env::current_exe().context("couldn't locate the OneClient executable")?;
+    Ok(dunce::canonicalize(&exe).unwrap_or(exe))
+}
+
+#[must_use]
+pub fn packaged_launcher_exe() -> Option<PathBuf> {
     if let Some(exe) = std::env::var_os("ONECLIENT_LAUNCHER_EXE") {
         let path = PathBuf::from(exe);
         if path.is_absolute() {
-            return Ok(path);
+            return Some(path);
         }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(wrapper) = flatpak_wrapper() {
-        return Ok(wrapper);
+        return Some(wrapper);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(appimage) = std::env::var_os("APPIMAGE") {
         let path = PathBuf::from(appimage);
         if path.is_file() {
-            return Ok(path);
+            return Some(path);
         }
     }
 
-    let exe = std::env::current_exe().context("couldn't locate the OneClient executable")?;
-    Ok(dunce::canonicalize(&exe).unwrap_or(exe))
+    None
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

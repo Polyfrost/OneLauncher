@@ -1,4 +1,6 @@
-use tokio::sync::{mpsc, oneshot};
+use std::sync::OnceLock;
+
+use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::error::{EventError, EventResult};
@@ -16,6 +18,18 @@ pub struct EventBus {
 }
 
 pub type EventReceiver = mpsc::UnboundedReceiver<Event>;
+
+fn launches() -> &'static broadcast::Sender<GameEvent> {
+    static LAUNCHES: OnceLock<broadcast::Sender<GameEvent>> = OnceLock::new();
+    LAUNCHES.get_or_init(|| broadcast::channel(64).0)
+}
+
+/// Launch stages, failures and crashes from every bus in this process, for code that
+/// is not the bus's reader, such as a CLI command run inside the app
+#[must_use]
+pub fn watch_launches() -> broadcast::Receiver<GameEvent> {
+    launches().subscribe()
+}
 
 impl EventBus {
     #[must_use]
@@ -86,7 +100,12 @@ impl EventBus {
     }
 
     pub fn game_stage(&self, cluster_id: i64, stage: LaunchStage) {
-        self.emit(GameEvent::Stage { cluster_id, stage });
+        self.emit_launch(GameEvent::Stage { cluster_id, stage });
+    }
+
+    fn emit_launch(&self, event: GameEvent) {
+        let _ = launches().send(event.clone());
+        self.emit(event);
     }
 
     pub fn game_log(&self, cluster_id: i64, line: impl Into<String>) {
@@ -97,7 +116,7 @@ impl EventBus {
     }
 
     pub fn game_failed(&self, cluster_id: i64, message: impl Into<String>) {
-        self.emit(GameEvent::Failed {
+        self.emit_launch(GameEvent::Failed {
             cluster_id,
             message: message.into(),
         });
@@ -108,7 +127,7 @@ impl EventBus {
     }
 
     pub fn game_crashed(&self, crash: GameCrash) {
-        self.emit(GameEvent::Crashed(Box::new(crash)));
+        self.emit_launch(GameEvent::Crashed(Box::new(crash)));
     }
 
     pub fn signal(&self, signal: Signal) {

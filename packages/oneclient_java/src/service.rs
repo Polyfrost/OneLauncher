@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use oneclient_events::{Choice, EventBus, GroupedProgressSession, Prompt};
+use oneclient_events::{Choice, EventBus, GroupedProgressSession, Prompt, Signal};
 use oneclient_net::RequestClient;
 
 use crate::checker::{self, JavaCheckInfo};
@@ -77,7 +77,8 @@ impl JavaService {
     pub async fn list_runtimes(&self) -> JavaResult<Vec<JavaRuntime>> {
         let mut runtimes = Vec::new();
         for runtime in self.store.list().await? {
-            if runtime.probe_version == PROBE_VERSION {
+            if runtime.probe_version == PROBE_VERSION && Path::new(&runtime.absolute_path).is_file()
+            {
                 runtimes.push(runtime);
             } else if let Some(runtime) = self.revalidate(runtime).await? {
                 runtimes.push(runtime);
@@ -125,6 +126,7 @@ impl JavaService {
                 "forgetting recorded Java runtime: the executable is gone"
             );
             self.store.delete_by_path(&runtime.absolute_path).await?;
+            self.events.signal(Signal::JavaChanged);
             return Ok(None);
         }
 
@@ -936,6 +938,54 @@ mod tests {
 
         assert!(service.revalidate(runtime).await.unwrap().is_none());
         assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_current_probe_whose_folder_was_deleted_is_not_listed() {
+        let dir = async_tempfile::TempDir::new().await.unwrap();
+        let kept = dir.dir_path().join("kept").join("bin").join("java");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"").unwrap();
+        let deleted = dir.dir_path().join("deleted").join("bin").join("java");
+
+        let store = crate::store::MemoryJavaStore::new();
+        for path in [&kept, &deleted] {
+            store
+                .upsert(&JavaRuntime {
+                    absolute_path: path.to_string_lossy().into_owned(),
+                    major: 25,
+                    version: "25.0.5".into(),
+                    vendor: JavaVendor::Microsoft,
+                    os_arch: "x64".into(),
+                    is_jdk: true,
+                    probe_version: PROBE_VERSION,
+                })
+                .await
+                .unwrap();
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, events);
+
+        let kept = kept.to_string_lossy().into_owned();
+        let listed: Vec<String> = service
+            .list_runtimes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|runtime| runtime.absolute_path)
+            .collect();
+        assert_eq!(listed, [kept.clone()]);
+        let recorded: Vec<String> = store
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|runtime| runtime.absolute_path)
+            .collect();
+        assert_eq!(recorded, [kept]);
     }
 
     #[tokio::test]

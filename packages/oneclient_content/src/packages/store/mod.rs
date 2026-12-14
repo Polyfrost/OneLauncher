@@ -34,7 +34,9 @@ use super::types::{
 use super::{local_manifest, metadata_cache};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use oneclient_cluster::pack_meta;
 use oneclient_common::paths as common_paths;
+use oneclient_common::strip_formatting;
 use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
 use std::path::{Path, PathBuf};
@@ -815,18 +817,32 @@ async fn record_manifest(
     content_type: ContentType,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
-    // Only mods carry a loader manifest resource packs and shaders describe
-    // themselves too but in formats that name neither an author nor a mod
-    if content_type != ContentType::Mod {
-        return Ok(());
-    }
-
-    let jar = artifact_absolute_path(&row.path)?;
-    let manifest = local_manifest::read_jar_manifest(&jar).await;
-
-    let icon = match &manifest.icon_entry {
-        Some(entry) => store_local_icon(&row.hash, &jar, entry).await,
-        None => None,
+    let path = artifact_absolute_path(&row.path)?;
+    let (name, description, author, icon) = match content_type {
+        ContentType::Mod => {
+            let manifest = local_manifest::read_jar_manifest(&path).await;
+            let icon = match &manifest.icon_entry {
+                Some(entry) => store_local_icon(&row.hash, &path, entry).await,
+                None => None,
+            };
+            let author = manifest.author_line();
+            (manifest.name, manifest.description, author, icon)
+        }
+        ContentType::ResourcePack => {
+            if polyio::stat(&path).await.is_err() {
+                return Ok(());
+            }
+            let pack = pack_meta::read_pack_meta(&path).await;
+            let icon = match &pack.icon {
+                Some(bytes) => match pack_meta::store_pack_icon(bytes).await {
+                    Some(icon) => Some(icon),
+                    None => return Ok(()),
+                },
+                None => None,
+            };
+            (None, pack.description, String::new(), icon)
+        }
+        _ => return Ok(()),
     };
 
     // A jar that parsed to nothing still gets a row so `already_described` stops
@@ -835,14 +851,30 @@ async fn record_manifest(
         &ctx.db,
         ProviderId::Local as i64,
         &row.hash,
-        manifest.name.as_deref().unwrap_or(&row.file_name),
-        manifest.description.as_deref().unwrap_or_default(),
-        &manifest.author_line(),
+        &name.unwrap_or_else(|| strip_formatting(&row.file_name)),
+        description.as_deref().unwrap_or_default(),
+        &author,
         icon.as_deref(),
     )
     .await?;
 
     Ok(())
+}
+
+pub(crate) async fn describe_local_packs(hashes: &[String], ctx: &ContentCtx) {
+    for hash in hashes {
+        let row = match artifact_dao::get_artifact_by_hash(&ctx.db, hash).await {
+            Ok(Some(row)) if row.content_type == ContentType::ResourcePack as i64 => row,
+            Ok(_) => continue,
+            Err(err) => {
+                tracing::debug!("could not look up artifact {hash}: {err}");
+                continue;
+            }
+        };
+        if let Err(err) = record_manifest(&row, ContentType::ResourcePack, ctx).await {
+            tracing::debug!("could not read {} for metadata: {err}", row.file_name);
+        }
+    }
 }
 
 /// Kept out of the package cache which the collector sweeps by artifact path

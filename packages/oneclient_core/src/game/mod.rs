@@ -37,8 +37,8 @@ pub use folder_packs::{
     FolderPack, list_folder_packs, remove_folder_pack, set_folder_pack_enabled,
 };
 pub use game_options::{
-    SettingsImport, changed_options, export_options, import_game_settings, is_boolean_option,
-    read_graphics_backend, read_options, write_graphics_backend, write_options,
+    SettingsImport, changed_options, export_options, has_game_settings, import_game_settings,
+    is_boolean_option, read_graphics_backend, read_options, write_graphics_backend, write_options,
 };
 pub use heal::clear_zeroed_files;
 pub use launch::{

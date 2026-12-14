@@ -126,8 +126,20 @@ async fn copy_settings(src: &Path, game_dir: &Path) -> LauncherResult<SettingsIm
     Ok(report)
 }
 
-fn merge_options(existing: &str, incoming: &str) -> String {
-    let incoming: Vec<(String, String)> = parse_options(incoming)
+pub async fn has_game_settings(dir: &Path) -> bool {
+    collect_settings(dir)
+        .await
+        .is_ok_and(|scan| !scan.files.is_empty())
+}
+
+/// The game upgrades the whole file from its `version` line, and its key fixes
+/// throw on values already in the newer format, so files of two versions are
+/// never mixed: the incoming file is taken as it stands and upgraded on load
+fn merge_options(existing: &str, incoming_text: &str) -> String {
+    if options_version(existing) != options_version(incoming_text) {
+        return incoming_text.to_string();
+    }
+    let incoming: Vec<(String, String)> = parse_options(incoming_text)
         .into_iter()
         .filter(|(key, _)| key != "version")
         .collect();
@@ -146,6 +158,15 @@ fn merge_options(existing: &str, incoming: &str) -> String {
         }
     }
     merged
+}
+
+/// Files from before 1.9 have no `version` line, which the game reads as 0
+fn options_version(options: &str) -> u32 {
+    parse_options(options)
+        .into_iter()
+        .find(|(key, _)| key == "version")
+        .and_then(|(_, value)| value.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 pub fn changed_options(
@@ -235,14 +256,34 @@ mod tests {
     }
 
     #[test]
-    fn merged_options_take_the_incoming_values_but_keep_the_version() {
+    fn options_of_the_same_version_are_merged_key_by_key() {
         let existing = "version:4189\r\nfov:0.0\nlang:en_us";
-        let incoming = "version:3953\nfov:1.0\nguiScale:2\nfov:0.5\n";
+        let incoming = "version:4189\nfov:1.0\nguiScale:2\nfov:0.5\n";
         assert_eq!(
             merge_options(existing, incoming),
             "version:4189\r\nfov:0.5\nlang:en_us\nguiScale:2\n"
         );
         assert_eq!(merge_options("", "fov:1.0"), "fov:1.0\n");
+        assert_eq!(
+            merge_options("key_key.attack:-100\nfov:0.0", "fov:1.0"),
+            "key_key.attack:-100\nfov:1.0"
+        );
+    }
+
+    #[test]
+    fn options_of_another_version_replace_the_file_so_the_game_upgrades_them() {
+        let existing = "version:4189\nkey_key.attack:key.mouse.left\nfov:0.0\n";
+        let legacy = "key_key.attack:-100\nkey_key.jump:57\nfov:1.0\n";
+        assert_eq!(merge_options(existing, legacy), legacy);
+
+        let older = "version:3953\nfov:1.0\n";
+        assert_eq!(merge_options(existing, older), older);
+
+        let newer = "version:4325\nfov:1.0\n";
+        assert_eq!(merge_options(existing, newer), newer);
+
+        assert_eq!(options_version(legacy), 0);
+        assert_eq!(options_version("version: 4189 \n"), 4189);
     }
 
     fn files_under(root: &Path) -> Vec<String> {
@@ -270,7 +311,7 @@ mod tests {
         let (src, dst) = (src.dir_path(), dst.dir_path());
 
         for (file, body) in [
-            ("options.txt", "version:3953\nfov:1.0\nguiScale:2\n"),
+            ("options.txt", "version:4189\nfov:1.0\nguiScale:2\n"),
             ("optionsof.txt", "ofFogType:3"),
             ("optionsLC.txt", "{}"),
             ("servers.dat", "x"),
@@ -331,5 +372,17 @@ mod tests {
             std::fs::read_to_string(dst.join("options.txt")).unwrap(),
             "version:3953\nfov:1.0\n"
         );
+    }
+
+    #[tokio::test]
+    async fn settings_presence_ignores_folders_without_setting_files() {
+        let dir = polyio::tempdir().await.expect("dir");
+        let dir = dir.dir_path();
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        std::fs::write(dir.join("mods/sodium.jar"), "x").unwrap();
+        assert!(!has_game_settings(dir).await);
+
+        std::fs::write(dir.join("options.txt"), "fov:1.0\n").unwrap();
+        assert!(has_game_settings(dir).await);
     }
 }

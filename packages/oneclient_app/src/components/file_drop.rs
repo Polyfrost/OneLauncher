@@ -175,9 +175,6 @@ pub fn accept_drop(
     mut settings: State<Vec<PathBuf>>,
     dispatch: &crate::Actions,
 ) {
-    if pending.peek().is_empty() {
-        settings.set(Vec::new());
-    }
     for path in paths {
         match extension(path).as_deref() {
             Some("mrpack") => modpacks.write().push(path.clone()),
@@ -202,8 +199,14 @@ pub fn accept_drop(
                 let dispatch = dispatch.clone();
                 spawn(async move {
                     let probe = dir.clone();
-                    let files = off_ui(async move { expand_dropped_folder(&probe).await }).await;
-                    if files.is_empty() {
+                    let (files, has_settings) = off_ui(async move {
+                        let files = expand_dropped_folder(&probe).await;
+                        let has_settings = folder_content_type(&probe).is_none()
+                            && oneclient_core::game::has_game_settings(&probe).await;
+                        (files, has_settings)
+                    })
+                    .await;
+                    if files.is_empty() && !has_settings {
                         dispatch
                             .notify(t("oneclient.components.file_drop.empty_folder.title"))
                             .body(tf(
@@ -212,7 +215,7 @@ pub fn accept_drop(
                             ))
                             .send();
                     } else {
-                        if folder_content_type(&dir).is_none() {
+                        if has_settings {
                             settings.write().push(dir);
                         }
                         pending.write().extend(files);
@@ -269,7 +272,7 @@ impl Component for FileDropOverlay {
         use_dropped_modpack_driver(self.pending, self.modpacks);
         let files = self.pending.read().clone();
 
-        if !files.is_empty() {
+        if !files.is_empty() || !self.settings.read().is_empty() {
             return DropPrompt {
                 files,
                 pending: self.pending,
@@ -372,6 +375,7 @@ impl Component for DropPrompt {
 
         let files = self.files.clone();
         let mut pending = self.pending;
+        let mut settings = self.settings;
 
         let target = route_target(&route);
         let initial_cluster = target.map(|(id, _)| id).or(*active_cluster.peek());
@@ -396,7 +400,7 @@ impl Component for DropPrompt {
             .collect();
 
         let body = match cluster_id {
-            None => no_clusters_body(pending),
+            None => no_clusters_body(pending, settings),
             Some(cluster_id) => prompt_body(
                 &files,
                 &clusters,
@@ -408,12 +412,15 @@ impl Component for DropPrompt {
                 overrides,
                 dispatch,
                 pending,
-                self.settings,
+                settings,
             ),
         };
 
         OverlayPopup::new()
-            .on_close(move |_| pending.set(Vec::new()))
+            .on_close(move |_| {
+                pending.set(Vec::new());
+                settings.set(Vec::new());
+            })
             .child(
                 rect()
                     .width(Size::window_percent(100.))
@@ -475,7 +482,10 @@ fn dialog_header(title: String, subtitle: String) -> impl IntoElement {
         )
 }
 
-fn no_clusters_body(mut pending: State<Vec<PathBuf>>) -> Element {
+fn no_clusters_body(
+    mut pending: State<Vec<PathBuf>>,
+    mut settings: State<Vec<PathBuf>>,
+) -> Element {
     rect()
         .vertical()
         .width(Size::fill())
@@ -492,7 +502,10 @@ fn no_clusters_body(mut pending: State<Vec<PathBuf>>) -> Element {
                 .child(
                     Button::new()
                         .primary()
-                        .on_press(move |_| pending.set(Vec::new()))
+                        .on_press(move |_| {
+                            pending.set(Vec::new());
+                            settings.set(Vec::new());
+                        })
                         .text(t("oneclient.common.close")),
                 ),
         )
@@ -548,7 +561,9 @@ fn prompt_body(
         .filter(|name| worlds.contains(name))
         .cloned()
         .or_else(|| worlds.first().cloned());
-    let can_import = !resolved.is_empty() && (!has_datapacks || world.is_some());
+    let settings_from: Vec<String> = settings.read().iter().map(|dir| file_name(dir)).collect();
+    let can_import =
+        (!resolved.is_empty() || !settings_from.is_empty()) && (!has_datapacks || world.is_some());
     let skipped = rejected.len();
     let destination_name = destination.map(|c| c.name.clone()).unwrap_or_default();
 
@@ -601,7 +616,9 @@ fn prompt_body(
         .width(Size::fill())
         .spacing(16.)
         .child(dialog_header(
-            if files.len() == 1 {
+            if files.is_empty() {
+                t("oneclient.components.file_drop.settings.title").to_string()
+            } else if files.len() == 1 {
                 t("oneclient.components.file_drop.add.title.one").to_string()
             } else {
                 tf(
@@ -616,7 +633,18 @@ fn prompt_body(
             has_datapacks
                 .then(|| world_field(worlds, world.as_deref(), cluster_id, remembered_world)),
         )
-        .child(file_field(&resolved, &rejected, mod_loader, overrides))
+        .maybe_child(
+            (!files.is_empty()).then(|| file_field(&resolved, &rejected, mod_loader, overrides)),
+        )
+        .maybe_child((!settings_from.is_empty()).then(|| {
+            label()
+                .text(tf(
+                    "oneclient.components.file_drop.settings.note",
+                    &[&settings_from.join(", ")],
+                ))
+                .font_size(text_size(12.))
+                .color(colors::fg_secondary())
+        }))
         .child(
             rect()
                 .horizontal()
@@ -627,7 +655,10 @@ fn prompt_body(
                 .child(
                     Button::new()
                         .ghost()
-                        .on_press(move |_| pending.set(Vec::new()))
+                        .on_press(move |_| {
+                            pending.set(Vec::new());
+                            settings.set(Vec::new());
+                        })
                         .text(t("oneclient.common.cancel")),
                 )
                 .child(
@@ -637,6 +668,7 @@ fn prompt_body(
                         .on_press(import)
                         .child(Icon::new(IconType::Plus).size(15.))
                         .text(match files.len() {
+                            0 => t("oneclient.components.file_drop.settings.title").to_string(),
                             1 => t("oneclient.components.file_drop.add.confirm.one").to_string(),
                             n => tf("oneclient.components.file_drop.add.confirm.other", &[&n]),
                         }),

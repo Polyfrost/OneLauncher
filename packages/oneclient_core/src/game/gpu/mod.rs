@@ -1,6 +1,8 @@
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux;
 
+use std::path::PathBuf;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gpu {
     pub id: String,
@@ -37,6 +39,28 @@ pub fn detect() -> Vec<Gpu> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// The java executable to launch, which on Windows depends on an explicitly picked
+/// GPU because AMD switchable graphics keys its OpenGL GPU choice on the file name
+#[allow(unused_variables)]
+pub async fn executable(java_exe: PathBuf, explicit: Option<&str>) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let preference = explicit.and_then(|id| {
+            WINDOWS_PREFERENCES
+                .iter()
+                .find(|(known, ..)| *known == id)
+                .map(|(_, _, preference)| *preference)
+        });
+        match preference {
+            Some(preference) => {
+                return oneclient_java::switchable_gpu_executable(&java_exe, preference).await;
+            }
+            None => oneclient_java::forget_switchable_gpu(&java_exe).await,
+        }
+    }
+    java_exe
 }
 
 #[allow(unused_variables)]

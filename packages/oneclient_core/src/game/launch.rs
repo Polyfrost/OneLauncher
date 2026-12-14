@@ -658,6 +658,7 @@ async fn start(
     tracing::debug!(cluster_id, ?jvm_args, %main_class, "jvm arguments");
 
     let java_exe = oneclient_java::legacy_gl_executable(Path::new(&java.absolute_path)).await;
+    let java_exe = crate::game::gpu::executable(java_exe, profile.gpu()).await;
     let (mut command, wrapper) = base_command(&profile, &java_exe.to_string_lossy());
 
     if let Some(gpu) = profile.gpu().or(crate::game::gpu::DEFAULT) {

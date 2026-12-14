@@ -1,6 +1,8 @@
 //! Host detection is shared here but the *naming* stays per-vendor
 //! each API spells the same platform differently (e.g. Adoptium `mac`/`alpine-linux`/`x32`)
 
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::data::PackageArchive;
@@ -268,6 +270,11 @@ pub async fn set_gpu_preference(java_path: &std::path::Path, preference: u8) {
         }
     }
 
+    register_gpu_preference(targets, preference).await;
+}
+
+#[cfg(windows)]
+pub(crate) async fn register_gpu_preference(targets: Vec<PathBuf>, preference: u8) {
     if targets.is_empty() {
         return;
     }
@@ -320,8 +327,19 @@ pub async fn forget_dedicated_gpu(java_path: &std::path::Path) {
         return;
     };
 
-    for exe in GPU_PREFERENCE_EXECUTABLES {
-        let path = dir.join(exe);
+    let copies = GPU_PREFERENCE_EXECUTABLES
+        .iter()
+        .flat_map(|exe| crate::switchable::copy_names(exe));
+    let names = GPU_PREFERENCE_EXECUTABLES
+        .iter()
+        .map(|exe| (*exe).to_string())
+        .chain(copies);
+    unregister_gpu_preference(names.map(|exe| dir.join(exe))).await;
+}
+
+#[cfg(windows)]
+pub(crate) async fn unregister_gpu_preference(paths: impl IntoIterator<Item = PathBuf>) {
+    for path in paths {
         let removed = reg_command()
             .args(["delete", GPU_PREFERENCES_KEY, "/v"])
             .arg(&path)
@@ -401,8 +419,6 @@ async fn find_legacy_intel_gpu() -> bool {
 
 #[cfg(windows)]
 pub async fn legacy_gl_executable(java_path: &std::path::Path) -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicU32, Ordering};
-
     let original = java_path.to_path_buf();
     if !has_legacy_intel_gpu().await {
         return original;
@@ -412,41 +428,67 @@ pub async fn legacy_gl_executable(java_path: &std::path::Path) -> std::path::Pat
     };
     let patched = java_path.with_file_name(format!("{}-legacygl.exe", stem.to_string_lossy()));
 
-    if let (Ok(src), Ok(copy)) = (
-        tokio::fs::metadata(java_path).await,
-        tokio::fs::metadata(&patched).await,
-    ) && src.len() == copy.len()
-        && src.modified().ok() <= copy.modified().ok()
+    match refresh_copy(java_path, &patched, strip_win10_manifest).await {
+        Ok(()) => {
+            tracing::info!(path = %patched.display(), "launching through the legacy OpenGL java executable");
+            patched
+        }
+        Err(CopyError::Patch) => {
+            tracing::warn!(path = %java_path.display(), "no Windows 10 manifest entry to strip");
+            original
+        }
+        Err(err) => {
+            tracing::warn!(%err, "could not write the legacy OpenGL java executable");
+            original
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CopyError {
+    #[error("the source executable could not be patched")]
+    Patch,
+    #[error(transparent)]
+    Read(#[from] std::io::Error),
+    #[error(transparent)]
+    Write(#[from] polyio::IOError),
+}
+
+/// Keeps `copy` a patched copy of `source`, rewriting it only when `source` changed
+#[cfg(windows)]
+pub(crate) async fn refresh_copy(
+    source: &Path,
+    copy: &Path,
+    patch: impl FnOnce(Vec<u8>) -> Option<Vec<u8>>,
+) -> Result<(), CopyError> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    if let (Ok(src), Ok(existing)) = (
+        tokio::fs::metadata(source).await,
+        tokio::fs::metadata(copy).await,
+    ) && src.len() == existing.len()
+        && src.modified().ok() <= existing.modified().ok()
     {
-        return patched;
+        return Ok(());
     }
 
-    let Ok(bytes) = tokio::fs::read(java_path).await else {
-        return original;
-    };
-    let Some(bytes) = strip_win10_manifest(bytes) else {
-        tracing::warn!(path = %java_path.display(), "no Windows 10 manifest entry to strip");
-        return original;
-    };
+    let bytes = patch(tokio::fs::read(source).await?).ok_or(CopyError::Patch)?;
     static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
-    let temp = patched.with_extension(format!(
+    let temp = copy.with_extension(format!(
         "{}-{}.tmp",
         std::process::id(),
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
     ));
-    if let Err(err) = polyio::write(&temp, bytes).await {
-        tracing::warn!(%err, "could not write the legacy OpenGL java executable");
-        return original;
-    }
-    if let Err(err) = polyio::rename(&temp, &patched).await {
+    polyio::write(&temp, bytes).await?;
+    if let Err(err) = polyio::rename(&temp, copy).await {
         let _ = polyio::remove_file(&temp).await;
-        if !polyio::try_exists(&patched).await.unwrap_or(false) {
-            tracing::warn!(%err, "could not write the legacy OpenGL java executable");
-            return original;
+        // Another launch may have won the race to write the same copy
+        if !polyio::try_exists(copy).await.unwrap_or(false) {
+            return Err(err.into());
         }
     }
-    tracing::info!(path = %patched.display(), "launching through the legacy OpenGL java executable");
-    patched
+    Ok(())
 }
 
 #[cfg(not(windows))]

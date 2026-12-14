@@ -10,6 +10,7 @@ mod platform;
 mod resolve;
 mod service;
 mod store;
+mod switchable;
 
 pub mod vendors;
 
@@ -26,4 +27,5 @@ pub use service::{
     JavaService, LEGACY_MACOS_CHOICE_DOWNGRADE, LEGACY_MACOS_CHOICE_KEEP, LEGACY_MACOS_MAX_MAJOR,
 };
 pub use store::{JavaStore, MemoryJavaStore, StoreError, StoreResult};
+pub use switchable::{forget_switchable_gpu, switchable_gpu_executable};
 pub use vendors::JavaVendor;

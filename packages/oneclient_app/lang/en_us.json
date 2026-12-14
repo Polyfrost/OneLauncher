@@ -386,6 +386,7 @@
   "oneclient.app.launch.checking": "Checking",
   "oneclient.app.launch.downloading": "Downloading",
   "oneclient.app.launch.folder_in_use": "Folder in use",
+  "oneclient.app.launch.folder_in_use.tooltip": "%s is using the shared game folder. Close it to play this one.",
   "oneclient.app.launch.launch": "Launch",
   "oneclient.app.launch.launching": "Launching",
   "oneclient.app.launch.running": "Running",

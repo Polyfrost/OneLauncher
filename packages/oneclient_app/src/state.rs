@@ -629,7 +629,7 @@ impl GameState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::app::{launch_button_state, shared_dir_taken};
+    use crate::view::app::{launch_button_state, shared_dir_holder, shared_dir_taken};
     use crate::view::onboarding::test_support::cluster;
 
     #[test]
@@ -967,5 +967,31 @@ mod tests {
 
         game.end_shared_sync(3);
         assert!(!shared_dir_taken(&game, &clusters, 1));
+    }
+
+    #[test]
+    fn a_running_shared_cluster_is_named_as_the_folder_holder() {
+        let mut game = GameState::default();
+        let dedicated = Cluster {
+            kind: oneclient_db::models::ClusterKind::Vanilla,
+            dir_target: DirTarget::Dedicated,
+            ..cluster(3)
+        };
+        let clusters = [cluster(1), cluster(2), dedicated];
+
+        assert!(shared_dir_holder(&game, &clusters, 2).is_none());
+
+        game.stages.insert(1, LaunchStage::Running);
+        assert_eq!(
+            shared_dir_holder(&game, &clusters, 2).map(|c| c.id),
+            Some(1)
+        );
+        assert!(shared_dir_taken(&game, &clusters, 2));
+        assert!(shared_dir_holder(&game, &clusters, 1).is_none());
+        assert!(shared_dir_holder(&game, &clusters, 3).is_none());
+
+        game.stages.insert(1, LaunchStage::Exited);
+        assert!(shared_dir_holder(&game, &clusters, 2).is_none());
+        assert!(!shared_dir_taken(&game, &clusters, 2));
     }
 }

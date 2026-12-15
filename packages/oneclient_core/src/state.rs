@@ -149,7 +149,6 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
 
     let background = Arc::clone(state);
     tokio::spawn(async move {
-        clear_interrupted_stages(&background).await;
         sweep_java_scratch_files().await;
         crate::migration::launchers::sweep_instance_archives().await;
         background.clusters.sweep_trash().await;

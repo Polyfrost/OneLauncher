@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::bail;
 use oneclient_cli::ipc::{self, Incoming, Listener};
-use oneclient_cli::{Command, Host, Output, Reply};
+use oneclient_cli::{Command, Host, LogsCommand, Output, Reply};
 use oneclient_common::paths;
 use oneclient_core::LauncherState;
 
@@ -42,6 +42,9 @@ pub async fn run(listener: Option<Listener>, command: Command) -> i32 {
     };
 
     serve(Arc::clone(&state));
+    if matches!(command, Command::Logs(LogsCommand::Follow { .. })) {
+        ipc::allow_handover();
+    }
 
     let (out, replies) = Output::channel();
     tokio::spawn(oneclient_cli::run(

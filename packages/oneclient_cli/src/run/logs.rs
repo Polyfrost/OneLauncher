@@ -259,7 +259,6 @@ async fn follow_from(cluster: Cluster, out: Output, backlog: Option<usize>) -> a
         }
     }
 
-    crate::ipc::allow_handover();
     let mut partial = Vec::new();
     while !out.is_closed() && !crate::ipc::winding_down() {
         if let Ok(mut file) = tokio::fs::File::open(&path).await {

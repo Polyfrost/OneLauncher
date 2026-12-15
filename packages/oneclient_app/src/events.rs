@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use freya::prelude::spawn_global;
 use freya::radio::RadioStation;
+use oneclient_core::LauncherError;
 use oneclient_events::{
     ChatEvent, Event, EventReceiver, GameEvent, LaunchStage, ProgressEvent, Signal,
 };
@@ -665,7 +666,12 @@ pub async fn start_launcher(
     events: oneclient_events::EventBus,
 ) -> Result<(), anyhow::Error> {
     let state = crate::launcher::install(
-        crate::launcher::off_ui(oneclient_core::LauncherState::new(events)).await?,
+        crate::launcher::off_ui(async {
+            let state = oneclient_core::LauncherState::new(events).await?;
+            oneclient_core::clear_interrupted_stages(&state).await;
+            Ok::<_, LauncherError>(state)
+        })
+        .await?,
     );
 
     oneclient_net::status::start(state.services.requester.clone());

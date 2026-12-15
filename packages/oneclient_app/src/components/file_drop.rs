@@ -8,6 +8,7 @@ use std::time::Duration;
 use freya::animation::{AnimNum, Ease, Function, OnCreation, use_animation};
 use freya::prelude::*;
 use freya::router::use_route;
+use oneclient_common::domain::GameLoader;
 use oneclient_common::version::parse_mc_version;
 use oneclient_content::modpacks::detect_format;
 use oneclient_content::packages::ContentType;
@@ -81,6 +82,7 @@ fn folder_content_type(dir: &Path) -> Option<ContentType> {
 async fn expand_dropped_folder(dir: &Path) -> Vec<PathBuf> {
     let folders: Vec<(PathBuf, ContentType)> = match folder_content_type(dir) {
         Some(content_type) => vec![(dir.to_path_buf(), content_type)],
+        None if versioned_mods_dir(dir).is_some() => vec![(dir.to_path_buf(), ContentType::Mod)],
         None => {
             let mut folders = Vec::new();
             if let Ok(mut entries) = polyio::read_dir(dir).await {
@@ -98,7 +100,7 @@ async fn expand_dropped_folder(dir: &Path) -> Vec<PathBuf> {
     for (folder, content_type) in folders {
         let mut sources = vec![folder.clone()];
         if content_type == ContentType::Mod {
-            sources.extend(newest_versioned_subfolder(&folder).await);
+            sources.extend(versioned_subfolders(&folder).await);
         }
         for source in sources {
             files.extend(
@@ -112,27 +114,55 @@ async fn expand_dropped_folder(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn folder_mc_version(dir: &Path) -> Option<(u32, Option<u32>, Option<u32>)> {
-    let name = dir.file_name()?.to_str()?;
-    let version = parse_mc_version(name.rsplit('-').next()?)?;
-    Some((version.major, version.minor, version.patch))
+fn mc_version_key(version: &str) -> Option<(u32, u32, u32)> {
+    let version = parse_mc_version(version)?;
+    Some((
+        version.major,
+        version.minor.unwrap_or(0),
+        version.patch.unwrap_or(0),
+    ))
 }
 
-async fn newest_versioned_subfolder(mods: &Path) -> Option<PathBuf> {
-    let mut newest = None;
-    let mut entries = polyio::read_dir(mods).await.ok()?;
+fn version_folder_target(name: &str) -> Option<(Option<GameLoader>, (u32, u32, u32))> {
+    let (loader, version) = name.rsplit_once('-').unwrap_or(("", name));
+    Some((loader.parse().ok(), mc_version_key(version)?))
+}
+
+fn versioned_mods_dir(dir: &Path) -> Option<(Option<GameLoader>, (u32, u32, u32))> {
+    if dir.parent().and_then(folder_content_type) != Some(ContentType::Mod) {
+        return None;
+    }
+    version_folder_target(dir.file_name()?.to_str()?)
+}
+
+fn versioned_mods_target(path: &Path) -> Option<(Option<GameLoader>, (u32, u32, u32))> {
+    versioned_mods_dir(path.parent()?)
+}
+
+fn fits_destination(path: &Path, mc_loader: GameLoader, mc_version: &str) -> bool {
+    versioned_mods_target(path).is_none_or(|(loader, version)| {
+        loader.is_none_or(|loader| mc_loader.compatible_with(loader))
+            && mc_version_key(mc_version) == Some(version)
+    })
+}
+
+async fn versioned_subfolders(mods: &Path) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    let Ok(mut entries) = polyio::read_dir(mods).await else {
+        return folders;
+    };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        let Some(version) = folder_mc_version(&path) else {
-            continue;
-        };
-        if polyio::stat(&path).await.is_ok_and(|m| m.is_dir())
-            && newest.as_ref().is_none_or(|(best, _)| version > *best)
-        {
-            newest = Some((version, path));
+        let versioned = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(version_folder_target)
+            .is_some();
+        if versioned && polyio::stat(&path).await.is_ok_and(|m| m.is_dir()) {
+            folders.push(path);
         }
     }
-    newest.map(|(_, path)| path)
+    folders
 }
 
 /// Precedence `.jar` is always a mod then the folder it sits in then the
@@ -145,7 +175,11 @@ fn infer_content_type(
     if extension(path).as_deref() == Some("jar") {
         return mod_loader.then_some(ContentType::Mod);
     }
-    if let Some(folder_type) = path.parent().and_then(folder_content_type) {
+    let folder_type = path
+        .parent()
+        .and_then(folder_content_type)
+        .or_else(|| versioned_mods_target(path).map(|_| ContentType::Mod));
+    if let Some(folder_type) = folder_type {
         return (mod_loader || !folder_type.needs_mod_loader()).then_some(folder_type);
     }
     if let Some(route_type) = route_type {
@@ -508,6 +542,15 @@ fn prompt_body(
 
     let destination = clusters.get(cluster_idx);
     let mod_loader = destination.is_none_or(|c| !c.lacks_mod_loader());
+    let dropped = files.len();
+    let files: Vec<PathBuf> = files
+        .iter()
+        .filter(|path| {
+            destination.is_none_or(|c| fits_destination(path, c.mc_loader, &c.mc_version))
+        })
+        .cloned()
+        .collect();
+    let other_version = dropped - files.len();
 
     let mut rejected: Vec<PathBuf> = Vec::new();
     let resolved: Vec<(PathBuf, ContentType)> = files
@@ -604,6 +647,15 @@ fn prompt_body(
                 .then(|| world_field(worlds, world.as_deref(), cluster_id, remembered_world)),
         )
         .child(file_field(&resolved, &rejected, mod_loader, overrides))
+        .maybe_child((other_version > 0).then(|| {
+            label()
+                .text(tf(
+                    "oneclient.components.file_drop.other_version",
+                    &[&other_version],
+                ))
+                .font_size(text_size(12.))
+                .color(colors::fg_secondary())
+        }))
         .child(
             rect()
                 .horizontal()
@@ -846,6 +898,8 @@ mod tests {
             names,
             [
                 Path::new("ResourcePacks/faithful.zip"),
+                Path::new("mods/fabric-1.20.4/old.jar"),
+                Path::new("mods/fabric-1.21/lithium.jar"),
                 Path::new("mods/fabric-1.21.4/iris.jar"),
                 Path::new("mods/sodium.jar"),
                 Path::new("shaderpacks/complementary.ZIP"),
@@ -855,6 +909,8 @@ mod tests {
         assert_eq!(
             expand_dropped_folder(&profile.join("mods")).await,
             [
+                profile.join("mods/fabric-1.20.4/old.jar"),
+                profile.join("mods/fabric-1.21/lithium.jar"),
                 profile.join("mods/fabric-1.21.4/iris.jar"),
                 profile.join("mods/sodium.jar")
             ]
@@ -877,7 +933,43 @@ mod tests {
             expand_dropped_folder(&profile).await,
             [profile.join("mods/fabric-1.21.11/sodium.jar")]
         );
+        assert_eq!(
+            expand_dropped_folder(&profile.join("mods/fabric-1.21.11")).await,
+            [profile.join("mods/fabric-1.21.11/sodium.jar")]
+        );
         fs::remove_dir_all(&profile).unwrap();
+    }
+
+    #[test]
+    fn version_folder_must_match_destination() {
+        let mods = Path::new("profile").join("mods");
+        let fabric_121 = mods.join("fabric-1.21").join("lithium.jar");
+        assert!(fits_destination(&fabric_121, GameLoader::Fabric, "1.21"));
+        assert!(fits_destination(&fabric_121, GameLoader::Fabric, "1.21.0"));
+        assert!(fits_destination(&fabric_121, GameLoader::Quilt, "1.21"));
+        assert!(!fits_destination(&fabric_121, GameLoader::Fabric, "1.21.4"));
+        assert!(!fits_destination(&fabric_121, GameLoader::NeoForge, "1.21"));
+        assert!(fits_destination(
+            &mods.join("1.20.1").join("a.jar"),
+            GameLoader::Forge,
+            "1.20.1"
+        ));
+        assert!(fits_destination(
+            &mods.join("a.jar"),
+            GameLoader::Fabric,
+            "1.8.9"
+        ));
+        assert!(fits_destination(
+            &Path::new("downloads").join("fabric-1.21").join("a.jar"),
+            GameLoader::Fabric,
+            "1.8.9"
+        ));
+
+        let zip = mods.join("forge-1.12.2").join("old.zip");
+        assert_eq!(
+            infer_content_type(&zip, Some(ContentType::ResourcePack), true),
+            Some(ContentType::Mod)
+        );
     }
 
     #[test]

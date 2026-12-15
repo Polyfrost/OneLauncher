@@ -1560,6 +1560,7 @@
   "oneclient.components.file_drop.no_cluster.body": "Create a cluster first, then drop the files again.",
   "oneclient.components.file_drop.no_cluster.title": "Nowhere to put these",
   "oneclient.components.file_drop.no_worlds": "This cluster has no worlds yet. Create one in game, then drop the data packs again.",
+  "oneclient.components.file_drop.other_version": "Mods for another Minecraft version or loader were left out: %s",
   "oneclient.components.file_drop.skipped.body.one": "%s has no mod loader, so 1 mod or shader file was skipped.",
   "oneclient.components.file_drop.skipped.body.other": "%s has no mod loader, so %s mod or shader files were skipped.",
   "oneclient.components.file_drop.skipped.title": "Some files weren't added",

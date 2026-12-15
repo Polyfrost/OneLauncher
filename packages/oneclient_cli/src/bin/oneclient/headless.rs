@@ -93,6 +93,7 @@ async fn start() -> anyhow::Result<Arc<LauncherState>> {
         anyhow::anyhow!("{err:#}, if the database is damaged try `oneclient recovery restore`")
     })?;
     oneclient_core::game::recover_sessions(&state).await;
+    oneclient_core::clear_interrupted_stages(&state).await;
     Ok(state)
 }
 

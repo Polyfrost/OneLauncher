@@ -259,6 +259,15 @@ pub async fn set_stage(pool: &SqlitePool, id: i64, stage: i64) -> Result<Cluster
     .await
 }
 
+pub async fn replace_stage(pool: &SqlitePool, from: i64, to: i64) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("UPDATE clusters SET stage = ? WHERE stage = ?")
+        .bind(to)
+        .bind(from)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
+}
+
 pub async fn set_takes_bundles(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE clusters SET takes_bundles = 1 WHERE id = ?")
         .bind(id)
@@ -429,6 +438,24 @@ mod tests {
         let improved = get_by_id(&pool, seeded.id).await.unwrap().unwrap();
         assert!(improved.is_isolated());
         assert!(improved.uses_bundles());
+    }
+
+    #[tokio::test]
+    async fn replace_stage_touches_only_rows_in_that_stage() {
+        let pool = pool().await;
+        let downloading = seed(&pool, "1.21.1", "Downloading").await;
+        let ready = seed(&pool, "1.21.11", "Ready").await;
+        set_stage(&pool, downloading.id, 1).await.unwrap();
+        set_stage(&pool, ready.id, 3).await.unwrap();
+
+        assert_eq!(replace_stage(&pool, 1, 0).await.unwrap(), 1);
+
+        let stage = |id| {
+            let pool = pool.clone();
+            async move { get_by_id(&pool, id).await.unwrap().unwrap().stage }
+        };
+        assert_eq!(stage(downloading.id).await, 0);
+        assert_eq!(stage(ready.id).await, 3);
     }
 
     #[tokio::test]

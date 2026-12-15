@@ -476,6 +476,10 @@ async fn start(
             .await
             {
                 progress.finish();
+                let _ = state
+                    .clusters
+                    .set_stage(cluster_id, ClusterStage::NotReady)
+                    .await;
                 stage(LaunchStage::Exited);
                 return Err(err.into());
             }

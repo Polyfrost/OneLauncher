@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n\t\tINSERT INTO setting_profile_os_commands (profile_name, os, hook_pre, hook_wrapper, hook_post, launch_env)\n\t\tVALUES (?, ?, ?, ?, ?, ?)\n\t\tON CONFLICT(profile_name, os) DO UPDATE SET\n\t\t\thook_pre = excluded.hook_pre,\n\t\t\thook_wrapper = excluded.hook_wrapper,\n\t\t\thook_post = excluded.hook_post,\n\t\t\tlaunch_env = excluded.launch_env\n\t\t",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "887a1e63ad32087f18866747de9b8282c8f0e05ba1a53c2180a446e71ce68c88"
+}

@@ -502,10 +502,11 @@ impl GameState {
     }
 
     #[must_use]
-    pub fn shared_sync_touches(&self, folder: &DirTarget) -> bool {
+    pub fn shared_sync_holding(&self, folder: &DirTarget) -> Option<i64> {
         self.shared_syncs
-            .values()
-            .any(|folders| folders.contains(folder))
+            .iter()
+            .find(|(_, folders)| folders.contains(folder))
+            .map(|(cluster_id, _)| *cluster_id)
     }
 
     #[must_use]
@@ -629,7 +630,7 @@ impl GameState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::app::{launch_button_state, shared_dir_holder, shared_dir_taken};
+    use crate::view::app::{FolderHolder, folder_in_use, launch_button_state, shared_dir_holder};
     use crate::view::onboarding::test_support::cluster;
 
     #[test]
@@ -957,16 +958,16 @@ mod tests {
         let clusters = [shared, dedicated, elsewhere];
 
         game.start_shared_sync(3, vec![DirTarget::Shared(None), DirTarget::Dedicated]);
-        assert!(shared_dir_taken(&game, &clusters, 1));
-        assert!(!shared_dir_taken(&game, &clusters, 2));
-        assert!(!shared_dir_taken(&game, &clusters, 4));
+        assert!(folder_in_use(&game, &clusters, 1).0);
+        assert!(!folder_in_use(&game, &clusters, 2).0);
+        assert!(!folder_in_use(&game, &clusters, 4).0);
         assert_eq!(
             launch_button_state(&game, 3, false, false),
             ("Syncing", false)
         );
 
         game.end_shared_sync(3);
-        assert!(!shared_dir_taken(&game, &clusters, 1));
+        assert!(!folder_in_use(&game, &clusters, 1).0);
     }
 
     #[test]
@@ -982,16 +983,35 @@ mod tests {
         assert!(shared_dir_holder(&game, &clusters, 2).is_none());
 
         game.stages.insert(1, LaunchStage::Running);
-        assert_eq!(
-            shared_dir_holder(&game, &clusters, 2).map(|c| c.id),
-            Some(1)
-        );
-        assert!(shared_dir_taken(&game, &clusters, 2));
+        assert!(matches!(
+            shared_dir_holder(&game, &clusters, 2),
+            Some(FolderHolder::Game(c)) if c.id == 1
+        ));
+        assert!(folder_in_use(&game, &clusters, 2).0);
         assert!(shared_dir_holder(&game, &clusters, 1).is_none());
         assert!(shared_dir_holder(&game, &clusters, 3).is_none());
 
         game.stages.insert(1, LaunchStage::Exited);
         assert!(shared_dir_holder(&game, &clusters, 2).is_none());
-        assert!(!shared_dir_taken(&game, &clusters, 2));
+        assert!(!folder_in_use(&game, &clusters, 2).0);
+
+        game.start_shared_sync(1, vec![DirTarget::Shared(None)]);
+        assert!(matches!(
+            shared_dir_holder(&game, &clusters, 2),
+            Some(FolderHolder::Sync(Some(c))) if c.id == 1
+        ));
+        assert!(folder_in_use(&game, &clusters, 2).0);
+        assert!(folder_in_use(&game, &clusters, 2).1.is_some());
+        assert!(shared_dir_holder(&game, &clusters, 3).is_none());
+
+        game.end_shared_sync(1);
+        game.start_shared_sync(9, vec![DirTarget::Shared(None)]);
+        assert!(matches!(
+            shared_dir_holder(&game, &clusters, 2),
+            Some(FolderHolder::Sync(None))
+        ));
+        assert_eq!(folder_in_use(&game, &clusters, 2), (true, None));
+        game.end_shared_sync(9);
+        assert!(!folder_in_use(&game, &clusters, 2).0);
     }
 }

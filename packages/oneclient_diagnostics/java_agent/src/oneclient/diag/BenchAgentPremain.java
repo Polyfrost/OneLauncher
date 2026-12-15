@@ -1,5 +1,6 @@
 package oneclient.diag;
 
+import java.io.RandomAccessFile;
 import java.lang.instrument.Instrumentation;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
@@ -116,18 +117,34 @@ public final class BenchAgentPremain {
         Path latestLog = Paths.get("logs", "latest.log");
         long start = System.currentTimeMillis();
         long stableFallbackDeadline = start + 18_000L;
+        long lastOffset = 0L;
 
         while (System.currentTimeMillis() - start < maxWaitMs) {
             if (Files.isRegularFile(latestLog)) {
                 try {
-                    byte[] bytes = Files.readAllBytes(latestLog);
-                    String log = new String(bytes, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
-                    if (log.contains("logged in")
-                            || log.contains("joined game")
-                            || log.contains("preparing start region")
-                            || log.contains("saving chunks")
-                            || log.contains("changing view distance")) {
-                        return;
+                    long len = Files.size(latestLog);
+                    if (len < lastOffset) {
+                        lastOffset = 0L;
+                    }
+                    if (len > lastOffset) {
+                        long readFrom = Math.max(0L, lastOffset - 64L);
+                        int toRead = (int) Math.min(262_144L, len - readFrom);
+                        if (toRead > 0) {
+                            byte[] buf = new byte[toRead];
+                            try (RandomAccessFile raf = new RandomAccessFile(latestLog.toFile(), "r")) {
+                                raf.seek(readFrom);
+                                raf.readFully(buf);
+                            }
+                            lastOffset = readFrom + toRead;
+                            String chunk = new String(buf, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+                            if (chunk.contains("logged in")
+                                    || chunk.contains("joined game")
+                                    || chunk.contains("preparing start region")
+                                    || chunk.contains("saving chunks")
+                                    || chunk.contains("changing view distance")) {
+                                return;
+                            }
+                        }
                     }
                 } catch (Throwable ignored) {
                 }

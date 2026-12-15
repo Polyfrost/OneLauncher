@@ -18,6 +18,8 @@ pub enum LauncherSource {
     OneClient,
     Prism,
     LunarClient,
+    ModrinthApp,
+    Pandora,
     Custom,
 }
 
@@ -27,6 +29,8 @@ impl fmt::Display for LauncherSource {
             Self::OneClient => "OneClient",
             Self::Prism => "Prism Launcher",
             Self::LunarClient => "Lunar Client",
+            Self::ModrinthApp => "Modrinth App",
+            Self::Pandora => "Pandora Launcher",
             Self::Custom => "Custom Instance",
         })
     }
@@ -69,7 +73,35 @@ pub fn default_oneclient_roots() -> Vec<PathBuf> {
         roots.push(PathBuf::from(dir));
     }
     if let Some(base) = BaseDirs::new() {
+        roots.push(base.data_dir().join("Polyfrost").join("OneClient"));
+        roots.push(base.data_dir().join("Polyfrost").join("OneClient-dev"));
         roots.push(base.data_dir().join("OneClient"));
+    }
+    dedup_existing_dirs(roots)
+}
+
+#[must_use]
+pub fn default_modrinth_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("MODRINTH_APP_DIR").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(dir));
+    }
+    if let Some(base) = BaseDirs::new() {
+        roots.push(base.data_dir().join("ModrinthApp"));
+        roots.push(base.data_dir().join("com.modrinth.theseus"));
+        roots.push(base.config_dir().join("ModrinthApp"));
+    }
+    dedup_existing_dirs(roots)
+}
+
+#[must_use]
+pub fn default_pandora_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("PANDORA_DIR").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(dir));
+    }
+    if let Some(base) = BaseDirs::new() {
+        roots.push(base.data_dir().join("PandoraLauncher"));
     }
     dedup_existing_dirs(roots)
 }
@@ -200,6 +232,91 @@ pub fn scan_lunar_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
     if multiver_dir.is_dir() {
         let scraped =
             scrape_instance_dir(LauncherSource::LunarClient, "Lunar Offline Multiver", &multiver_dir);
+        if !scraped.scraped_files.is_empty() {
+            results.push(scraped);
+        }
+    }
+
+    results.sort_by(|a, b| a.instance_name.cmp(&b.instance_name));
+    results
+}
+
+#[must_use]
+pub fn scan_modrinth_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
+    let profiles_dir = if root.file_name().and_then(|n| n.to_str()) == Some("profiles") {
+        root.to_path_buf()
+    } else {
+        root.join("profiles")
+    };
+    let Ok(entries) = std::fs::read_dir(&profiles_dir) else {
+        return Vec::new();
+    };
+
+    let mut results = Vec::new();
+    for entry in entries.flatten() {
+        let folder = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if folder.starts_with(['.', '_']) || !path.is_dir() {
+            continue;
+        }
+
+        let (meta_name, mc_version, loader, ram_mb) =
+            read_modrinth_profile_json(&path.join("profile.json"));
+        let mut scraped = scrape_instance_dir(
+            LauncherSource::ModrinthApp,
+            meta_name.unwrap_or(folder),
+            &path,
+        );
+        scraped.mc_version = mc_version;
+        scraped.loader = loader;
+        scraped.allocated_ram_mb = ram_mb;
+
+        if !scraped.scraped_files.is_empty() {
+            results.push(scraped);
+        }
+    }
+
+    results.sort_by(|a, b| a.instance_name.cmp(&b.instance_name));
+    results
+}
+
+#[must_use]
+pub fn scan_pandora_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
+    let instances_dir = if root.file_name().and_then(|n| n.to_str()) == Some("instances") {
+        root.to_path_buf()
+    } else {
+        root.join("instances")
+    };
+    let Ok(entries) = std::fs::read_dir(&instances_dir) else {
+        return Vec::new();
+    };
+
+    let mut results = Vec::new();
+    for entry in entries.flatten() {
+        let folder = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if folder.starts_with(['.', '_']) || !path.is_dir() {
+            continue;
+        }
+        let info_path = path.join("info_v1.json");
+        if !info_path.is_file() {
+            continue;
+        }
+        let (meta_name, mc_version, loader, ram_mb) = read_pandora_info_json(&info_path);
+        let game_dir = if path.join(".minecraft").is_dir() {
+            path.join(".minecraft")
+        } else {
+            path
+        };
+        let mut scraped = scrape_instance_dir(
+            LauncherSource::Pandora,
+            meta_name.unwrap_or(folder),
+            &game_dir,
+        );
+        scraped.mc_version = mc_version;
+        scraped.loader = loader;
+        scraped.allocated_ram_mb = ram_mb;
+
         if !scraped.scraped_files.is_empty() {
             results.push(scraped);
         }
@@ -403,4 +520,95 @@ fn read_prism_mmc_pack(path: &Path) -> (Option<String>, Option<String>) {
     }
 
     (mc_version, loader)
+}
+
+fn read_modrinth_profile_json(
+    path: &Path,
+) -> (Option<String>, Option<String>, Option<String>, Option<u32>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (None, None, None, None);
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, None, None, None);
+    };
+    let metadata = json.get("metadata");
+    let name = metadata
+        .and_then(|m| m.get("name"))
+        .or_else(|| json.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mc_version = metadata
+        .and_then(|m| m.get("game_version"))
+        .or_else(|| json.get("game_version"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let loader = metadata
+        .and_then(|m| m.get("loader"))
+        .or_else(|| json.get("loader"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.to_ascii_lowercase().as_str() {
+            "fabric" => "Fabric".to_string(),
+            "neoforge" => "NeoForge".to_string(),
+            "forge" => "Forge".to_string(),
+            "quilt" => "Quilt".to_string(),
+            _ => s.to_string(),
+        });
+    let ram_mb = json
+        .get("memory")
+        .and_then(|m| m.get("maximum"))
+        .or_else(|| json.get("allocatedMemory"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    (name, mc_version, loader, ram_mb)
+}
+
+fn read_pandora_info_json(
+    path: &Path,
+) -> (Option<String>, Option<String>, Option<String>, Option<u32>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (None, None, None, None);
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, None, None, None);
+    };
+    let name = json
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mc_version = json
+        .get("minecraft_version")
+        .or_else(|| json.get("mc_version"))
+        .or_else(|| json.get("version"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let loader = json
+        .get("loader")
+        .or_else(|| json.get("mod_loader"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.to_ascii_lowercase().as_str() {
+            "fabric" => "Fabric".to_string(),
+            "neoforge" => "NeoForge".to_string(),
+            "forge" => "Forge".to_string(),
+            "quilt" => "Quilt".to_string(),
+            _ => s.to_string(),
+        });
+    let ram_mb = json
+        .get("max_memory")
+        .or_else(|| json.get("memory").and_then(|m| m.get("max")))
+        .or_else(|| json.get("memory"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    (name, mc_version, loader, ram_mb)
 }

@@ -1,7 +1,9 @@
 #![allow(deprecated)]
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use async_zip::base::read::seek::ZipFileReader;
 use futures_lite::AsyncReadExt as _;
@@ -55,11 +57,73 @@ pub fn normalize_mod_id(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
+type JarCacheKey = (PathBuf, u64, Option<SystemTime>);
+
+fn mod_jar_cache() -> &'static Mutex<HashMap<JarCacheKey, Option<ParsedModMetadata>>> {
+    static CACHE: OnceLock<Mutex<HashMap<JarCacheKey, Option<ParsedModMetadata>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Inspects a mod `.jar` file on disk and extracts provided mod IDs + required dependencies.
+///
+/// Results are cached in-memory keyed by `(path, byte_len, modified_timestamp)` so repeated
+/// preflight/benchmark runs skip re-reading and decompressing ~150+ mod JARs.
 #[must_use]
 pub fn inspect_mod_jar(path: &Path) -> Option<ParsedModMetadata> {
+    let meta = std::fs::metadata(path).ok()?;
+    let cache_key: JarCacheKey = (path.to_path_buf(), meta.len(), meta.modified().ok());
+
+    if let Ok(guard) = mod_jar_cache().lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return cached.clone();
+    }
+
     let bytes = std::fs::read(path).ok()?;
-    inspect_mod_jar_bytes(&bytes)
+    let parsed = inspect_mod_jar_bytes(&bytes);
+
+    if let Ok(mut guard) = mod_jar_cache().lock() {
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        guard.insert(cache_key, parsed.clone());
+    }
+
+    parsed
+}
+
+/// Inspects multiple optional mod `.jar` paths in parallel while preserving exact index order.
+#[must_use]
+pub fn inspect_mod_jars_parallel(paths: &[Option<PathBuf>]) -> Vec<Option<ParsedModMetadata>> {
+    if paths.len() <= 4 {
+        return paths
+            .iter()
+            .map(|p| p.as_deref().and_then(inspect_mod_jar))
+            .collect();
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .clamp(1, 8)
+        .min(paths.len());
+    let chunk_size = paths.len().div_ceil(worker_count);
+    let mut results: Vec<Option<ParsedModMetadata>> = vec![None; paths.len()];
+
+    std::thread::scope(|scope| {
+        for (in_chunk, out_chunk) in paths
+            .chunks(chunk_size)
+            .zip(results.chunks_mut(chunk_size))
+        {
+            scope.spawn(move || {
+                for (slot_in, slot_out) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                    *slot_out = slot_in.as_deref().and_then(inspect_mod_jar);
+                }
+            });
+        }
+    });
+
+    results
 }
 
 /// Inspects raw `.jar` archive bytes and recursively extracts metadata from top-level and
@@ -939,5 +1003,64 @@ mod tests {
 
         apply_fabric_dependency_overrides(&mut mods, overrides);
         assert_eq!(mods[0].required_dependencies, vec!["added_dep".to_string()]);
+    }
+
+    #[test]
+    fn parallel_jar_inspection_preserves_order_and_caches_by_mtime_size() {
+        let dir_id = format!(
+            "oneclient_jar_cache_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let dir = std::env::temp_dir().join(dir_id);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let jar_a = dir.join("mod_a.jar");
+        let jar_b = dir.join("mod_b.jar");
+        let jar_c = dir.join("mod_c.jar");
+        let jar_d = dir.join("mod_d.jar");
+        let jar_e = dir.join("mod_e.jar");
+
+        let mk_fabric_jar = |mod_id: &str| {
+            let json = format!(r#"{{"id":"{mod_id}","name":"{mod_id}"}}"#);
+            build_test_zip(&[("fabric.mod.json", json.as_bytes())])
+        };
+
+        std::fs::write(&jar_a, mk_fabric_jar("alpha_mod")).unwrap();
+        std::fs::write(&jar_b, mk_fabric_jar("beta_mod")).unwrap();
+        std::fs::write(&jar_c, mk_fabric_jar("gamma_mod")).unwrap();
+        std::fs::write(&jar_d, mk_fabric_jar("delta_mod")).unwrap();
+        std::fs::write(&jar_e, mk_fabric_jar("epsilon_mod")).unwrap();
+
+        let inputs = vec![
+            Some(jar_a.clone()),
+            None,
+            Some(jar_b),
+            Some(jar_c),
+            Some(jar_d),
+            Some(jar_e),
+        ];
+        let parsed = inspect_mod_jars_parallel(&inputs);
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(
+            parsed[0].as_ref().and_then(|m| m.primary_id.as_deref()),
+            Some("alpha_mod")
+        );
+        assert!(parsed[1].is_none());
+        assert_eq!(
+            parsed[5].as_ref().and_then(|m| m.primary_id.as_deref()),
+            Some("epsilon_mod")
+        );
+
+        // Overwrite jar_a with different length so cache invalidates cleanly.
+        std::fs::write(&jar_a, mk_fabric_jar("alpha_mod_updated_longer_id")).unwrap();
+        let refreshed = inspect_mod_jar(&jar_a).expect("re-parse updated jar");
+        assert_eq!(
+            refreshed.primary_id.as_deref(),
+            Some("alpha_mod_updated_longer_id")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -511,11 +511,13 @@ pub fn redact_sensitive_paths(text: &str) -> String {
             continue;
         }
 
-        // 1. Windows drive-letter user path: C:\Users\<name>, C:\\Users\\<name>, or C:/Users/<name>
+        // 1. Windows drive-letter user path: C:\Users\<name>, C:\\Users\\<name>, C:\/Users\/<name>, or C:/Users/<name>
         if i + 2 < len && bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' {
             let rest = &text[i + 2..];
             let matched_sep_len = if starts_with_ignore_ascii_case(rest, "\\\\Users\\\\") {
                 Some((9usize, "\\\\Users\\\\"))
+            } else if starts_with_ignore_ascii_case(rest, "\\/Users\\/") {
+                Some((9usize, "\\/Users\\/"))
             } else if starts_with_ignore_ascii_case(rest, "\\Users\\") {
                 Some((7usize, "\\Users\\"))
             } else if starts_with_ignore_ascii_case(rest, "/Users/") {
@@ -726,7 +728,7 @@ mod tests {
 
     #[test]
     fn redacts_windows_macos_and_linux_usernames() {
-        let input = r#"win=C:\Users\alice\AppData json="C:\\Users\\alice\\AppData" fwd=D:/Users/bob/Desktop mac=/Users/carol/Library linux=/home/dave/.lunarclient"#;
+        let input = r#"win=C:\Users\alice\AppData json="C:\\Users\\alice\\AppData" fwd=D:/Users/bob/Desktop json_fwd="D:\/Users\/bob\/Desktop" mac=/Users/carol/Library linux=/home/dave/.lunarclient"#;
         let redacted = redact_sensitive_paths(input);
 
         assert!(!redacted.contains("alice"));
@@ -736,6 +738,7 @@ mod tests {
         assert!(redacted.contains(r"C:\Users\<USER>\AppData"));
         assert!(redacted.contains(r"C:\\Users\\<USER>\\AppData"));
         assert!(redacted.contains("D:/Users/<USER>/Desktop"));
+        assert!(redacted.contains(r"D:\/Users\/<USER>\/Desktop"));
         assert!(redacted.contains("/Users/<USER>/Library"));
         assert!(redacted.contains("/home/<USER>/.lunarclient"));
     }

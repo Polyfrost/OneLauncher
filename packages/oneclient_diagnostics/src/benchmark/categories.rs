@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::mod_metadata::{inspect_mod_jar, normalize_mod_id};
+use super::mod_metadata::{inspect_mod_jars_parallel, normalize_mod_id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -210,7 +210,7 @@ pub fn discover_mods_in_dir(mods_dir: &Path) -> Vec<ModEntry> {
         return Vec::new();
     };
 
-    let mut mods = Vec::new();
+    let mut candidates: Vec<(bool, String, std::path::PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -224,13 +224,26 @@ pub fn discover_mods_in_dir(mods_dir: &Path) -> Vec<ModEntry> {
         } else {
             continue;
         };
+        candidates.push((enabled, stem.to_string(), path));
+    }
 
-        let meta = inspect_mod_jar(&path);
+    let jar_paths: Vec<Option<std::path::PathBuf>> = candidates
+        .iter()
+        .map(|(_, _, p)| Some(p.clone()))
+        .collect();
+    let parsed_list = inspect_mod_jars_parallel(&jar_paths);
+
+    let mut mods = Vec::with_capacity(candidates.len());
+    for ((enabled, stem, path), meta) in candidates.into_iter().zip(parsed_list) {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let id = stem.to_ascii_lowercase();
         let display_name = meta
             .as_ref()
             .and_then(|m| m.display_name.clone())
-            .unwrap_or_else(|| stem.to_string());
+            .unwrap_or_else(|| stem.clone());
         let classify_key = match meta.as_ref().and_then(|m| m.primary_id.as_deref()) {
             Some(primary_id) => format!("{primary_id} {display_name} {stem}"),
             None => format!("{display_name} {stem}"),
@@ -240,13 +253,13 @@ pub fn discover_mods_in_dir(mods_dir: &Path) -> Vec<ModEntry> {
         let (provided_mod_ids, required_dependencies) = match meta {
             Some(parsed) => {
                 let provided = if parsed.provided_mod_ids.is_empty() {
-                    vec![normalize_mod_id(stem)]
+                    vec![normalize_mod_id(&stem)]
                 } else {
                     parsed.provided_mod_ids
                 };
                 (provided, parsed.required_dependencies)
             }
-            None => (vec![normalize_mod_id(stem)], Vec::new()),
+            None => (vec![normalize_mod_id(&stem)], Vec::new()),
         };
 
         mods.push(ModEntry {

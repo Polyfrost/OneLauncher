@@ -49,6 +49,7 @@ public final class BenchRuntime {
     private enum Stage {
         WAITING_FOR_WORLD,
         WARMUP,
+        STARTING_SPARK,
         CAPTURING,
         WAITING_FOR_SPARK_UPLOAD,
         STOPPING
@@ -187,6 +188,7 @@ public final class BenchRuntime {
         long now = System.nanoTime();
         switch (stage) {
             case WAITING_FOR_WORLD:
+                ensureWindowFullscreen(mc);
                 stage = Stage.WARMUP;
                 stageStartNs = now;
                 System.out.println(
@@ -199,25 +201,19 @@ public final class BenchRuntime {
 
             case WARMUP:
                 if (now - stageStartNs >= warmupSecs * 1_000_000_000L) {
-                    stage = Stage.CAPTURING;
-                    stageStartNs = now;
-                    frameSampleCount = 0;
-                    captureFrameCount = 0;
-                    lastFrameWallNs = -1L;
-                    msptSum = 0.0;
-                    msptCount = 0;
-                    peakHeapBytes = 0;
-                    lastTotalGcMs = readTotalGcMillis();
-                    maxGcTickDeltaMs = 0;
                     sparkStarted = tryDispatchServerCommand(mc, "spark profiler start --thread *");
-                    System.out.println(
-                            "[OneClient-Diag] Started "
-                                    + durationSecs
-                                    + "s capture for pass="
-                                    + passId
-                                    + " (spark="
-                                    + sparkStarted
-                                    + ")");
+                    if (sparkStarted) {
+                        stage = Stage.STARTING_SPARK;
+                        stageStartNs = now;
+                    } else {
+                        beginCaptureStage(now);
+                    }
+                }
+                break;
+
+            case STARTING_SPARK:
+                if (now - stageStartNs >= 250_000_000L) {
+                    beginCaptureStage(now);
                 }
                 break;
 
@@ -267,6 +263,91 @@ public final class BenchRuntime {
             case STOPPING:
                 break;
         }
+    }
+
+    private static void beginCaptureStage(long nowNs) {
+        stage = Stage.CAPTURING;
+        stageStartNs = nowNs;
+        frameSampleCount = 0;
+        captureFrameCount = 0;
+        lastFrameWallNs = -1L;
+        msptSum = 0.0;
+        msptCount = 0;
+        peakHeapBytes = 0;
+        lastTotalGcMs = readTotalGcMillis();
+        maxGcTickDeltaMs = 0;
+        System.out.println(
+                "[OneClient-Diag] Started "
+                        + durationSecs
+                        + "s capture for pass="
+                        + passId
+                        + " (spark="
+                        + sparkStarted
+                        + ")");
+    }
+
+    private static void ensureWindowFullscreen(Minecraft mc) {
+        if (mc == null) {
+            return;
+        }
+        try {
+            ClassLoader cl = mc.getClass().getClassLoader();
+            Class<?> fsMgrClass = Class.forName("dev.kirant.cwb.FullscreenManager", false, cl);
+            Object mgr = fsMgrClass.getMethod("getInstance").invoke(null);
+            if (mgr != null) {
+                Object curMode = fsMgrClass.getMethod("getFullscreenMode").invoke(mgr);
+                if (curMode != null && "OFF".equals(curMode.toString())) {
+                    @SuppressWarnings({"rawtypes", "unchecked"})
+                    Class<? extends Enum> modeEnum =
+                            (Class<? extends Enum>)
+                                    Class.forName("dev.kirant.cwb.FullscreenMode", false, cl);
+                    @SuppressWarnings({"rawtypes", "unchecked"})
+                    Object exclusive = Enum.valueOf(modeEnum, "EXCLUSIVE");
+                    fsMgrClass.getMethod("setFullscreenMode", modeEnum).invoke(mgr, exclusive);
+                    System.out.println(
+                            "[OneClient-Diag] Enforced CWB FullscreenMode.EXCLUSIVE in-game");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            Object window = resolveWindow(mc);
+            if (window != null) {
+                Object isFs = invokeZeroArg(window, "isFullscreen");
+                if (Boolean.FALSE.equals(isFs)) {
+                    invokeZeroArg(window, "toggleFullScreen");
+                    System.out.println("[OneClient-Diag] Enforced Window.toggleFullScreen() in-game");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Object resolveWindow(Minecraft mc) {
+        Object direct = invokeZeroArg(mc, "getWindow");
+        if (direct != null) {
+            return direct;
+        }
+        for (Method m : mc.getClass().getMethods()) {
+            if (m.getParameterCount() == 0
+                    && m.getReturnType().getName().endsWith("Window")) {
+                try {
+                    return m.invoke(mc);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        for (Field f : mc.getClass().getDeclaredFields()) {
+            if (f.getType().getName().endsWith("Window")) {
+                try {
+                    f.setAccessible(true);
+                    return f.get(mc);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
     }
 
     private static void tryAutoBypassConfirmationScreen(Minecraft mc) {
@@ -405,17 +486,7 @@ public final class BenchRuntime {
                 if (totalSampleNs > 0.0) {
                     avgFps = frameSampleCount / (totalSampleNs / 1_000_000_000.0);
                 }
-                long[] sorted = Arrays.copyOf(frameTimesNs, frameSampleCount);
-                Arrays.sort(sorted);
-                int lowCount = Math.max(1, (int) Math.ceil(frameSampleCount * 0.01));
-                double slowestSumNs = 0.0;
-                for (int i = frameSampleCount - lowCount; i < frameSampleCount; i++) {
-                    slowestSumNs += sorted[i];
-                }
-                double slowestAvgNs = slowestSumNs / lowCount;
-                if (slowestAvgNs > 0.0) {
-                    onePercentLow = 1_000_000_000.0 / slowestAvgNs;
-                }
+                onePercentLow = computeTimeWeightedOnePercentLowFps(frameTimesNs, frameSampleCount);
             } else if (captureFrameCount > 0 && elapsedSecs > 0.5) {
                 avgFps = captureFrameCount / elapsedSecs;
             } else {
@@ -466,6 +537,49 @@ public final class BenchRuntime {
         } catch (Throwable err) {
             System.err.println("[OneClient-Diag] Failed to write telemetry file: " + err);
         }
+    }
+
+    public static Double computeTimeWeightedOnePercentLowFps(long[] samples, int count) {
+        if (samples == null || count < 10 || count > samples.length) {
+            return null;
+        }
+        double totalSampleNs = 0.0;
+        for (int i = 0; i < count; i++) {
+            if (samples[i] > 0L) {
+                totalSampleNs += samples[i];
+            }
+        }
+        if (totalSampleNs <= 0.0) {
+            return null;
+        }
+        double avgFps = count / (totalSampleNs / 1_000_000_000.0);
+        long[] sorted = Arrays.copyOf(samples, count);
+        Arrays.sort(sorted);
+
+        double targetTailNs = totalSampleNs * 0.01;
+        if (targetTailNs <= 0.0) {
+            return null;
+        }
+        double remainingNs = targetTailNs;
+        double weightedFrames = 0.0;
+        for (int i = count - 1; i >= 0 && remainingNs > 0.0; i--) {
+            double d = (double) sorted[i];
+            if (d <= 0.0) {
+                continue;
+            }
+            if (d >= remainingNs) {
+                weightedFrames += remainingNs / d;
+                remainingNs = 0.0;
+                break;
+            }
+            weightedFrames += 1.0;
+            remainingNs -= d;
+        }
+        if (weightedFrames <= 0.0) {
+            return null;
+        }
+        double lowFps = weightedFrames / (targetTailNs / 1_000_000_000.0);
+        return Double.valueOf(Math.min(avgFps, lowFps));
     }
 
     private static void triggerCleanStop(Minecraft mc) {

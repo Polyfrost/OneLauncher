@@ -18,46 +18,68 @@ pub async fn detect_all_external_targets(
     let mut targets = Vec::new();
     let mut seen_keys: HashSet<(String, String, String, GameLoader)> = HashSet::new();
 
-    // 1. Existing Prism / PolyMC / MultiMC / Modrinth App detectors
-    for detection in detect_builtin_launchers().await {
+    // 1. Run builtin launcher detector (Prism / PolyMC / MultiMC / Modrinth) concurrently with
+    //    additional external client filesystem scanning.
+    let (detections, extra) = tokio::join!(
+        detect_builtin_launchers(),
+        tokio::task::spawn_blocking(scan_additional_clients_sync)
+    );
+
+    let mut builtin_mods_dirs = Vec::new();
+    let mut builtin_entries = Vec::new();
+    for detection in detections {
         let launcher_name = detection.launcher.display_name().to_string();
         for inst in detection.instances {
             if inst.unsupported_loader.is_some() {
                 continue;
             }
-            let mods_dir = inst.game_dir.join("mods");
-            let mod_count = tokio::task::spawn_blocking(move || count_top_level_jars(&mods_dir))
-                .await
-                .unwrap_or(0);
-
-            push_unique_target(
-                &mut targets,
-                &mut seen_keys,
-                DetectedExternalTarget {
-                    launcher_name: launcher_name.clone(),
-                    id: inst.id,
-                    name: inst.name,
-                    mc_version: inst.mc_version,
-                    loader: inst.loader,
-                    loader_version: inst.loader_version,
-                    game_dir: inst.game_dir,
-                    mods_dir_override: None,
-                    java_path: inst.settings.java_path,
-                    mem_max: inst.settings.mem_max,
-                    jvm_args: inst.settings.jvm_args,
-                    env: inst.settings.env,
-                    resolution: inst.settings.resolution,
-                    mod_count,
-                },
-            );
+            builtin_mods_dirs.push(inst.game_dir.join("mods"));
+            builtin_entries.push((launcher_name.clone(), inst));
         }
     }
 
-    // 2. Additional client detectors run safely off the async executor
-    let extra = tokio::task::spawn_blocking(scan_additional_clients_sync)
+    let builtin_counts = if builtin_mods_dirs.is_empty() {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            builtin_mods_dirs
+                .into_iter()
+                .map(|dir| count_top_level_jars(&dir))
+                .collect::<Vec<_>>()
+        })
         .await
-        .unwrap_or_default();
-    for target in extra {
+        .unwrap_or_default()
+    };
+
+    for ((launcher_name, inst), mod_count) in builtin_entries.into_iter().zip(
+        builtin_counts
+            .into_iter()
+            .chain(std::iter::repeat(0usize)),
+    ) {
+        push_unique_target(
+            &mut targets,
+            &mut seen_keys,
+            DetectedExternalTarget {
+                launcher_name,
+                id: inst.id,
+                name: inst.name,
+                mc_version: inst.mc_version,
+                loader: inst.loader,
+                loader_version: inst.loader_version,
+                game_dir: inst.game_dir,
+                mods_dir_override: None,
+                java_path: inst.settings.java_path,
+                mem_max: inst.settings.mem_max,
+                jvm_args: inst.settings.jvm_args,
+                env: inst.settings.env,
+                resolution: inst.settings.resolution,
+                mod_count,
+            },
+        );
+    }
+
+    // 2. Append additional client detectors
+    for target in extra.unwrap_or_default() {
         push_unique_target(&mut targets, &mut seen_keys, target);
     }
 
@@ -392,16 +414,20 @@ fn parse_pandora_instance_dir(dir: &Path) -> Option<DetectedExternalTarget> {
         .unwrap_or(GameLoader::Vanilla);
     let loader_version = json_str(&json, &["loader_version"]);
 
+    let folder_key = dir
+        .file_name()
+        .map_or_else(|| "pandora".to_string(), |s| s.to_string_lossy().into_owned());
+
     let game_dir = if dir.join(".minecraft").is_dir() {
         dir.join(".minecraft")
     } else if dir.join("mods").is_dir() || dir.join("options.txt").is_file() {
         dir.to_path_buf()
     } else {
-        return None;
+        // Fresh unlaunched Pandora instances may not have `.minecraft` created yet.
+        dir.join(".minecraft")
     };
 
-    let name = json_str(&json, &["name"])
-        .unwrap_or_else(|| dir.file_name().map_or_else(|| "Pandora".into(), |s| s.to_string_lossy().into_owned()));
+    let name = json_str(&json, &["name"]).unwrap_or_else(|| folder_key.clone());
     let mem_max = json_u32(&json, &["memory", "max_memory", "ram_mb", "mem_max"])
         .or_else(|| json.get("memory").and_then(|m| json_u32(m, &["max", "maximum"])));
     let java_path = json_str(&json, &["java_path", "javaPath"]).map(PathBuf::from);
@@ -410,7 +436,7 @@ fn parse_pandora_instance_dir(dir: &Path) -> Option<DetectedExternalTarget> {
 
     Some(DetectedExternalTarget {
         launcher_name: "Pandora Launcher".to_string(),
-        id: format!("pandora:{}", name),
+        id: format!("pandora:{folder_key}"),
         name,
         mc_version,
         loader,
@@ -829,11 +855,11 @@ fn parse_norisk_instance_dir(dir: &Path) -> Option<DetectedExternalTarget> {
         return None;
     }
 
-    let json = json_opt.unwrap_or(Value::Null);
-    let fallback_name = dir
+    let folder_key = dir
         .file_name()
-        .map_or_else(|| "NoRisk Profile".into(), |s| s.to_string_lossy().into_owned());
-    let name = json_str(&json, &["name", "profileName", "title"]).unwrap_or(fallback_name);
+        .map_or_else(|| "norisk".to_string(), |s| s.to_string_lossy().into_owned());
+    let json = json_opt.unwrap_or(Value::Null);
+    let name = json_str(&json, &["name", "profileName", "title"]).unwrap_or_else(|| folder_key.clone());
     let mc_version = json_str(&json, &["mcVersion", "minecraftVersion", "minecraft_version", "gameVersion"])
         .unwrap_or_else(|| infer_mc_version_from_game_dir(&game_dir).unwrap_or_else(|| "1.21.4".to_string()));
     let loader = json_str(&json, &["loader", "modLoader", "loaderType"])
@@ -847,7 +873,7 @@ fn parse_norisk_instance_dir(dir: &Path) -> Option<DetectedExternalTarget> {
 
     Some(DetectedExternalTarget {
         launcher_name: "NoRisk Client".to_string(),
-        id: format!("norisk:{name}"),
+        id: format!("norisk:{folder_key}"),
         name,
         mc_version,
         loader,
@@ -887,8 +913,10 @@ fn parse_curseforge_instance_dir(dir: &Path) -> Option<DetectedExternalTarget> {
     let raw = std::fs::read_to_string(&manifest_path).ok()?;
     let json: Value = serde_json::from_str(&raw).ok()?;
     let mc_version = json_str(&json, &["gameVersion"])?;
-    let name = json_str(&json, &["name"])
-        .unwrap_or_else(|| dir.file_name().map_or_else(|| "CurseForge".into(), |s| s.to_string_lossy().into_owned()));
+    let folder_key = dir
+        .file_name()
+        .map_or_else(|| "curseforge".to_string(), |s| s.to_string_lossy().into_owned());
+    let name = json_str(&json, &["name"]).unwrap_or_else(|| folder_key.clone());
 
     let loader_name = json
         .get("baseModLoader")
@@ -901,7 +929,7 @@ fn parse_curseforge_instance_dir(dir: &Path) -> Option<DetectedExternalTarget> {
 
     Some(DetectedExternalTarget {
         launcher_name: "CurseForge".to_string(),
-        id: format!("curseforge:{name}"),
+        id: format!("curseforge:{folder_key}"),
         name,
         mc_version,
         loader,
@@ -957,8 +985,10 @@ fn parse_atlauncher_instance_dir(dir: &Path) -> Option<DetectedExternalTarget> {
     let json: Value = serde_json::from_str(&raw).ok()?;
     let launcher_obj = json.get("launcher")?;
     let mc_version = json_str(&json, &["id"])?;
-    let name = json_str(launcher_obj, &["name"])
-        .unwrap_or_else(|| dir.file_name().map_or_else(|| "ATLauncher".into(), |s| s.to_string_lossy().into_owned()));
+    let folder_key = dir
+        .file_name()
+        .map_or_else(|| "atlauncher".to_string(), |s| s.to_string_lossy().into_owned());
+    let name = json_str(launcher_obj, &["name"]).unwrap_or_else(|| folder_key.clone());
 
     let loader_obj = launcher_obj.get("loaderVersion");
     let loader = loader_obj
@@ -974,7 +1004,7 @@ fn parse_atlauncher_instance_dir(dir: &Path) -> Option<DetectedExternalTarget> {
 
     Some(DetectedExternalTarget {
         launcher_name: "ATLauncher".to_string(),
-        id: format!("atlauncher:{name}"),
+        id: format!("atlauncher:{folder_key}"),
         name,
         mc_version,
         loader,
@@ -1020,8 +1050,10 @@ fn parse_gdlauncher_instance_dir(dir: &Path) -> Option<DetectedExternalTarget> {
         .and_then(parse_loader_str)
         .unwrap_or(GameLoader::Vanilla);
     let loader_version = json_str(loader_obj, &["loaderVersion", "version"]);
-    let name = json_str(&json, &["name"])
-        .unwrap_or_else(|| dir.file_name().map_or_else(|| "GDLauncher".into(), |s| s.to_string_lossy().into_owned()));
+    let folder_key = dir
+        .file_name()
+        .map_or_else(|| "gdlauncher".to_string(), |s| s.to_string_lossy().into_owned());
+    let name = json_str(&json, &["name"]).unwrap_or_else(|| folder_key.clone());
     let mem_max = json_u32(&json, &["javaMemory", "memory"]);
     let java_path = json_str(&json, &["customJavaPath", "javaPath"]).map(PathBuf::from);
     let jvm_args = json_str(&json, &["javaArgs", "jvmArgs"]);
@@ -1029,7 +1061,7 @@ fn parse_gdlauncher_instance_dir(dir: &Path) -> Option<DetectedExternalTarget> {
 
     Some(DetectedExternalTarget {
         launcher_name: "GDLauncher".to_string(),
-        id: format!("gdlauncher:{name}"),
+        id: format!("gdlauncher:{folder_key}"),
         name,
         mc_version,
         loader,
@@ -1218,32 +1250,97 @@ fn parse_official_version_id(
         return (GameLoader::Vanilla, None, None);
     }
 
-    // e.g. `fabric-loader-0.16.9-1.21.4` or `fabric-loader-0.20.1-26.3`
-    if let Some(rest) = trimmed.strip_prefix("fabric-loader-") {
-        if let Some((lv, mc)) = rest.rsplit_once('-') {
-            return (GameLoader::Fabric, Some(mc.to_string()), Some(lv.to_string()));
+    // 1. Check installed `versions/<id>/<id>.json` metadata (`inheritsFrom` / `mainClass`) first.
+    let version_json_path = dot_mc
+        .join("versions")
+        .join(trimmed)
+        .join(format!("{trimmed}.json"));
+    if version_json_path.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&version_json_path)
+        && let Ok(json) = serde_json::from_str::<Value>(&raw)
+    {
+        let parent_mc = json
+            .get("inheritsFrom")
+            .or_else(|| json.get("jar"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let main_class = json
+            .get("mainClass")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let lower_id = trimmed.to_ascii_lowercase();
+        if let Some(mc_ver) = parent_mc {
+            let loader = if lower_id.contains("fabric") || main_class.contains("fabricmc") {
+                GameLoader::Fabric
+            } else if lower_id.contains("quilt") || main_class.contains("quiltmc") {
+                GameLoader::Quilt
+            } else if lower_id.contains("neoforge") || main_class.contains("neoforged") {
+                GameLoader::NeoForge
+            } else if lower_id.contains("forge")
+                || main_class.contains("fml")
+                || main_class.contains("launchwrapper")
+            {
+                GameLoader::Forge
+            } else {
+                GameLoader::Vanilla
+            };
+            let (_, _, lv) = parse_official_version_string(trimmed);
+            return (loader, Some(mc_ver), lv);
         }
     }
-    // e.g. `quilt-loader-0.27.0-1.21.1`
-    if let Some(rest) = trimmed.strip_prefix("quilt-loader-") {
-        if let Some((lv, mc)) = rest.rsplit_once('-') {
-            return (GameLoader::Quilt, Some(mc.to_string()), Some(lv.to_string()));
-        }
-    }
-    // e.g. `neoforge-21.1.72` (MC 1.21.1)
-    if let Some(rest) = trimmed.strip_prefix("neoforge-") {
-        let mut nums = rest.split('.').take(2);
-        if let (Some(a), Some(b)) = (nums.next(), nums.next()) {
-            let mc = format!("1.{a}.{b}");
-            return (GameLoader::NeoForge, Some(mc), Some(rest.to_string()));
-        }
-    }
-    // e.g. `1.20.1-forge-47.2.0`
-    if let Some((mc, lv)) = trimmed.split_once("-forge-") {
-        return (GameLoader::Forge, Some(mc.to_string()), Some(lv.to_string()));
+
+    let (loader, mc_opt, lv) = parse_official_version_string(trimmed);
+    if mc_opt.is_some() {
+        return (loader, mc_opt, lv);
     }
     if dot_mc.join("versions").join(trimmed).is_dir() || looks_like_mc_version(trimmed) {
         return (GameLoader::Vanilla, Some(trimmed.to_string()), None);
+    }
+    (GameLoader::Vanilla, None, None)
+}
+
+fn parse_official_version_string(trimmed: &str) -> (GameLoader, Option<String>, Option<String>) {
+    // e.g. `fabric-loader-0.16.9-1.21.4` or `fabric-loader-0.20.1-26.3`
+    if let Some(rest) = trimmed.strip_prefix("fabric-loader-")
+        && let Some((lv, mc)) = rest.rsplit_once('-')
+    {
+        return (GameLoader::Fabric, Some(mc.to_string()), Some(lv.to_string()));
+    }
+    // e.g. `quilt-loader-0.27.0-1.21.1`
+    if let Some(rest) = trimmed.strip_prefix("quilt-loader-")
+        && let Some((lv, mc)) = rest.rsplit_once('-')
+    {
+        return (GameLoader::Quilt, Some(mc.to_string()), Some(lv.to_string()));
+    }
+    // e.g. `neoforge-21.1.72` -> `1.21.1`, `neoforge-21.0.167` -> `1.21`, `neoforge-26.3.1` -> `26.3`
+    if let Some(rest) = trimmed.strip_prefix("neoforge-") {
+        let mut nums = rest.split('.');
+        if let (Some(a), Some(b)) = (nums.next(), nums.next())
+            && let Ok(first_num) = a.parse::<u32>()
+        {
+            let second_clean: String = b.chars().take_while(char::is_ascii_digit).collect();
+            let mc = if first_num >= 26 {
+                format!("{first_num}.{second_clean}")
+            } else if second_clean == "0" || second_clean.is_empty() {
+                format!("1.{first_num}")
+            } else {
+                format!("1.{first_num}.{second_clean}")
+            };
+            return (GameLoader::NeoForge, Some(mc), Some(rest.to_string()));
+        }
+    }
+    // e.g. `1.20.1-forge-47.2.0` or `1.8.9-Forge11.15.1.2318-1.8.9`
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find("-forge") {
+        let mc = trimmed[..pos].trim();
+        let tail = trimmed[pos + "-forge".len()..].trim_start_matches('-');
+        let lv = (!tail.is_empty()).then(|| tail.to_string());
+        if looks_like_mc_version(mc) {
+            return (GameLoader::Forge, Some(mc.to_string()), lv);
+        }
     }
     (GameLoader::Vanilla, None, None)
 }
@@ -1615,5 +1712,61 @@ mod tests {
         assert_eq!(manual_target.mc_version, "26.3");
         assert_eq!(manual_target.loader, GameLoader::Fabric);
         assert_eq!(manual_target.mod_count, 1);
+
+        // 6. Unlaunched Pandora instance & distinct folders with duplicate display name
+        let pandora_unlaunched = root.join("PandoraLauncher").join("instances").join("fresh_inst");
+        std::fs::create_dir_all(&pandora_unlaunched).unwrap();
+        std::fs::write(
+            pandora_unlaunched.join("info_v1.json"),
+            r#"{"name":"DuplicateName","minecraft_version":"1.21.11","loader":"fabric"}"#,
+        )
+        .unwrap();
+        let pandora_inst2 = root.join("PandoraLauncher").join("instances").join("other_inst");
+        std::fs::create_dir_all(pandora_inst2.join(".minecraft")).unwrap();
+        std::fs::write(
+            pandora_inst2.join("info_v1.json"),
+            r#"{"name":"DuplicateName","minecraft_version":"1.21.11","loader":"fabric"}"#,
+        )
+        .unwrap();
+        let pandora_all = scan_pandora_instances(&root.join("PandoraLauncher").join("instances"));
+        assert_eq!(pandora_all.len(), 3);
+        let fresh = pandora_all
+            .iter()
+            .find(|t| t.id == "pandora:fresh_inst")
+            .expect("unlaunched Pandora instance");
+        let other = pandora_all
+            .iter()
+            .find(|t| t.id == "pandora:other_inst")
+            .expect("second Pandora instance with same display name");
+        assert_ne!(fresh.id, other.id);
+
+        // 7. Official version ID edge cases + versions/<id>/<id>.json inheritsFrom
+        let ver_dir = dot_mc.join("versions").join("custom-neoforge");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        std::fs::write(
+            ver_dir.join("custom-neoforge.json"),
+            r#"{"id":"custom-neoforge","inheritsFrom":"1.21","mainClass":"net.neoforged.fml.loading.FMLClientLaunchProvider"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_official_version_id("custom-neoforge", &dot_mc),
+            (GameLoader::NeoForge, Some("1.21".to_string()), None)
+        );
+        assert_eq!(
+            parse_official_version_id("neoforge-21.0.167", &dot_mc),
+            (GameLoader::NeoForge, Some("1.21".to_string()), Some("21.0.167".to_string()))
+        );
+        assert_eq!(
+            parse_official_version_id("neoforge-26.3.1", &dot_mc),
+            (GameLoader::NeoForge, Some("26.3".to_string()), Some("26.3.1".to_string()))
+        );
+        assert_eq!(
+            parse_official_version_id("1.8.9-Forge11.15.1.2318-1.8.9", &dot_mc),
+            (
+                GameLoader::Forge,
+                Some("1.8.9".to_string()),
+                Some("11.15.1.2318-1.8.9".to_string())
+            )
+        );
     }
 }

@@ -46,7 +46,8 @@ pub use diagnostics_external::inspect_external_instance_folder;
 pub use diagnostics_runner::{
     DetectedExternalTarget, DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress,
     DiagnosticsRunOptions, PassExecutionState, PassProgressEntry, extract_spark_urls_from_log,
-    is_diagnostics_shadow_cluster, preflight_cluster_diagnostics, run_cluster_diagnostics,
+    is_diagnostics_active_cluster, is_diagnostics_shadow_cluster, preflight_cluster_diagnostics,
+    run_cluster_diagnostics,
 };
 pub use disable_warnings::{DisableWarnings, fetch_disable_warnings};
 pub use error::{LauncherError, LauncherResult, SentryExclusion};

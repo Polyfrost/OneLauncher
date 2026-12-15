@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -171,12 +172,24 @@ pub(crate) fn parse_mclogs_response(
     })
 }
 
-pub async fn upload_to_mclogs(content: &str) -> Result<MclogsUploadResult, UploadError> {
+fn shared_async_client() -> Result<&'static reqwest::Client, UploadError> {
+    static ASYNC_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = ASYNC_CLIENT.get() {
+        return Ok(client);
+    }
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(REQUEST_TIMEOUT)
         .build()?;
-    upload_to_mclogs_endpoint(&client, DEFAULT_MCLOGS_ENDPOINT, content).await
+    let _ = ASYNC_CLIENT.set(client);
+    Ok(ASYNC_CLIENT
+        .get()
+        .expect("ASYNC_CLIENT initialized just above"))
+}
+
+pub async fn upload_to_mclogs(content: &str) -> Result<MclogsUploadResult, UploadError> {
+    let client = shared_async_client()?;
+    upload_to_mclogs_endpoint(client, DEFAULT_MCLOGS_ENDPOINT, content).await
 }
 
 pub async fn upload_to_mclogs_endpoint(

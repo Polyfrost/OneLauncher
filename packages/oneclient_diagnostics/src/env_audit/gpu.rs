@@ -335,7 +335,237 @@ pub(crate) fn probe_platform_hardware(cpu_model: &str) -> PlatformHardwareProbe 
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone)]
+struct RawWindowsAdapter {
+    name: String,
+    pnp_id: String,
+    vram_bytes: Option<u64>,
+    is_software: bool,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Default)]
+struct RawWindowsProbe {
+    adapters: Vec<RawWindowsAdapter>,
+    installed_ram_bytes: Option<u64>,
+}
+
+#[cfg(windows)]
+mod win32_dxgi {
+    use std::ffi::c_void;
+
+    use super::RawWindowsAdapter;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid: Luid,
+        flags: u32,
+    }
+
+    const IID_IDXGI_FACTORY1: Guid = Guid {
+        data1: 0x770aae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 0x2;
+
+    #[link(name = "dxgi")]
+    unsafe extern "system" {
+        fn CreateDXGIFactory1(riid: *const Guid, pp_factory: *mut *mut c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetPhysicallyInstalledSystemMemory(total_memory_in_kilobytes: *mut u64) -> i32;
+    }
+
+    unsafe fn vtable_entry<T: Copy>(obj: *mut c_void, slot: usize) -> T {
+        unsafe {
+            let vtable = *(obj as *const *const usize);
+            std::ptr::read_unaligned(vtable.add(slot) as *const T)
+        }
+    }
+
+    unsafe fn release_com(obj: *mut c_void) {
+        if !obj.is_null() {
+            type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+            let release: ReleaseFn = unsafe { vtable_entry(obj, 2) };
+            let _ = unsafe { release(obj) };
+        }
+    }
+
+    pub(super) fn query_installed_ram_bytes() -> Option<u64> {
+        let mut total_kb: u64 = 0;
+        let ok = unsafe { GetPhysicallyInstalledSystemMemory(&mut total_kb) };
+        if ok != 0 && total_kb > 0 {
+            Some(total_kb.saturating_mul(1024))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn enum_dxgi_adapters() -> Vec<RawWindowsAdapter> {
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe { CreateDXGIFactory1(&IID_IDXGI_FACTORY1, &mut factory) };
+        if hr < 0 || factory.is_null() {
+            return Vec::new();
+        }
+
+        type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+
+        let enum_adapters1: EnumAdapters1Fn = unsafe { vtable_entry(factory, 12) };
+        let mut all = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut idx: u32 = 0;
+
+        loop {
+            let mut adapter: *mut c_void = std::ptr::null_mut();
+            let step_hr = unsafe { enum_adapters1(factory, idx, &mut adapter) };
+            if step_hr < 0 || adapter.is_null() {
+                break;
+            }
+            idx = idx.saturating_add(1);
+
+            let get_desc1: GetDesc1Fn = unsafe { vtable_entry(adapter, 10) };
+            let mut desc: DxgiAdapterDesc1 = unsafe { std::mem::zeroed() };
+            let desc_hr = unsafe { get_desc1(adapter, &mut desc) };
+            unsafe { release_com(adapter) };
+
+            if desc_hr < 0 {
+                continue;
+            }
+
+            let nul_pos = desc
+                .description
+                .iter()
+                .position(|&ch| ch == 0)
+                .unwrap_or(desc.description.len());
+            let name = String::from_utf16_lossy(&desc.description[..nul_pos])
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+
+            let dedup_key = (
+                name.clone(),
+                desc.vendor_id,
+                desc.device_id,
+                desc.dedicated_video_memory,
+            );
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+
+            let pnp_id = format!(
+                "PCI\\VEN_{:04X}&DEV_{:04X}&SUBSYS_{:08X}&REV_{:02X}",
+                desc.vendor_id, desc.device_id, desc.sub_sys_id, desc.revision
+            );
+            let vram_bytes = (desc.dedicated_video_memory > 0)
+                .then_some(desc.dedicated_video_memory as u64);
+            let is_software = (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+
+            all.push(RawWindowsAdapter {
+                name,
+                pnp_id,
+                vram_bytes,
+                is_software,
+            });
+        }
+
+        unsafe { release_com(factory) };
+
+        if all.iter().any(|a| !a.is_software) {
+            all.retain(|a| !a.is_software);
+        }
+        all
+    }
+}
+
+#[cfg(windows)]
 fn probe_windows_hardware(cpu_model: &str) -> PlatformHardwareProbe {
+    static WINDOWS_RAW_PROBE: std::sync::OnceLock<RawWindowsProbe> = std::sync::OnceLock::new();
+
+    let raw = WINDOWS_RAW_PROBE.get_or_init(|| {
+        let adapters = win32_dxgi::enum_dxgi_adapters();
+        let installed_ram_bytes = win32_dxgi::query_installed_ram_bytes();
+        if !adapters.is_empty() {
+            return RawWindowsProbe {
+                adapters,
+                installed_ram_bytes,
+            };
+        }
+
+        // Fallback to PowerShell WMI/CIM only if DXGI adapter enumeration returns nothing.
+        let ps = probe_windows_hardware_powershell(cpu_model);
+        let fallback_adapters = ps
+            .gpus
+            .into_iter()
+            .map(|gpu| RawWindowsAdapter {
+                name: gpu.name,
+                pnp_id: gpu.pnp_device_id.unwrap_or_default(),
+                vram_bytes: gpu.vram_bytes,
+                is_software: gpu.kind == GpuKind::Virtual,
+            })
+            .collect();
+        RawWindowsProbe {
+            adapters: fallback_adapters,
+            installed_ram_bytes: installed_ram_bytes.or(ps.installed_physical_ram_bytes),
+        }
+    });
+
+    let gpus = raw
+        .adapters
+        .iter()
+        .map(|adapter| {
+            let hint = (!adapter.pnp_id.is_empty()).then_some(adapter.pnp_id.as_str());
+            let (vendor, kind) = classify_gpu(&adapter.name, hint, cpu_model);
+            let vram_mb = adapter.vram_bytes.map(|bytes| bytes / (1024 * 1024));
+            GpuInfo {
+                name: adapter.name.clone(),
+                vendor,
+                kind,
+                vram_bytes: adapter.vram_bytes,
+                vram_mb,
+                shared_memory: kind == GpuKind::Integrated,
+                pnp_device_id: hint.map(str::to_string),
+            }
+        })
+        .collect();
+
+    PlatformHardwareProbe {
+        gpus,
+        installed_physical_ram_bytes: raw.installed_ram_bytes,
+    }
+}
+
+#[cfg(windows)]
+fn probe_windows_hardware_powershell(cpu_model: &str) -> PlatformHardwareProbe {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -864,6 +1094,36 @@ mod tests {
                 "Intel(R) Core(TM) i7-920"
             ),
             (GpuVendor::Amd, GpuKind::Unknown)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_dxgi_probe_is_fast_and_finds_gpu_and_ram() {
+        let cold_start = std::time::Instant::now();
+        let cold = probe_platform_hardware("AMD Ryzen 5 8600G w/ Radeon 760M Graphics");
+        let cold_ms = cold_start.elapsed();
+
+        assert!(
+            !cold.gpus.is_empty(),
+            "native DXGI probe should detect at least one display adapter"
+        );
+        assert!(
+            cold.installed_physical_ram_bytes.is_some(),
+            "GetPhysicallyInstalledSystemMemory should report installed physical RAM"
+        );
+        assert!(
+            cold_ms < std::time::Duration::from_millis(250),
+            "cold native DXGI probe took too long: {cold_ms:?}"
+        );
+
+        let warm_start = std::time::Instant::now();
+        let warm = probe_platform_hardware("AMD Ryzen 5 8600G w/ Radeon 760M Graphics");
+        let warm_ms = warm_start.elapsed();
+        assert_eq!(cold, warm);
+        assert!(
+            warm_ms < std::time::Duration::from_millis(5),
+            "warm cached probe should be instantaneous, took {warm_ms:?}"
         );
     }
 }

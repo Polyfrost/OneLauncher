@@ -236,9 +236,15 @@ async fn start(
         }
     }
 
-    match state.clusters.mark_played(cluster_id).await {
-        Ok(()) => events.signal(oneclient_events::Signal::ClustersChanged),
-        Err(err) => tracing::debug!(cluster_id, error = %err, "could not record the launch time"),
+    let is_diag_shadow = crate::is_diagnostics_shadow_cluster(cluster_id);
+
+    if !is_diag_shadow {
+        match state.clusters.mark_played(cluster_id).await {
+            Ok(()) => events.signal(oneclient_events::Signal::ClustersChanged),
+            Err(err) => {
+                tracing::debug!(cluster_id, error = %err, "could not record the launch time")
+            }
+        }
     }
 
     let progress = GroupedProgressSession::start(
@@ -465,30 +471,36 @@ async fn start(
     let custom_args = profile.launch_args.clone().unwrap_or_default();
     let loader_version_id = loader_version.as_ref().map(|lv| lv.id.as_str());
 
-    let mods_in_cluster =
-        crate::game::uses_cluster_mods_folder(cluster.mc_loader, loader_version_id, &custom_args);
+    let mods_in_cluster = !is_diag_shadow
+        && crate::game::uses_cluster_mods_folder(
+            cluster.mc_loader,
+            loader_version_id,
+            &custom_args,
+        );
 
-    match crate::game::materialize_content(
-        &state.services,
-        &state.bundles,
-        &cluster,
-        &cwd,
-        mods_in_cluster,
-        profile.copy_mod_files.unwrap_or(false),
-    )
-    .await
-    {
-        Ok(()) => {}
-        Err(err @ crate::LauncherError::GameError(GameError::ModCopyFailed(_))) => {
-            return Err(err);
+    if !is_diag_shadow {
+        match crate::game::materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &cwd,
+            mods_in_cluster,
+            profile.copy_mod_files.unwrap_or(false),
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(err @ crate::LauncherError::GameError(GameError::ModCopyFailed(_))) => {
+                return Err(err);
+            }
+            Err(err) => {
+                tracing::warn!(cluster_id, error = %err, "failed to materialize cluster content");
+            }
         }
-        Err(err) => {
-            tracing::warn!(cluster_id, error = %err, "failed to materialize cluster content");
-        }
-    }
 
-    if !dedicated {
-        crate::game::link_cluster_logs(&cluster, &cwd).await;
+        if !dedicated {
+            crate::game::link_cluster_logs(&cluster, &cwd).await;
+        }
     }
 
     if matches!(cluster.mc_loader, GameLoader::Fabric | GameLoader::Ornithe) {
@@ -707,23 +719,29 @@ async fn start(
 
     stage(LaunchStage::Running);
     state.games.set_pid(cluster_id, pid);
-    if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
-        tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
+    if !is_diag_shadow {
+        if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
+            tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
+        }
+        state.discord.set_presence(Presence::Playing {
+            cluster: cluster.name.clone(),
+            mc_version: cluster.mc_version.clone(),
+        });
     }
-    state.discord.set_presence(Presence::Playing {
-        cluster: cluster.name.clone(),
-        mc_version: cluster.mc_version.clone(),
-    });
 
-    let recorder = SessionRecorder::start(
-        state,
-        cluster_id,
-        profile
-            .mem_max
-            .unwrap_or_else(oneclient_common::default_mem_max),
-        &java,
-    )
-    .await;
+    let recorder = if is_diag_shadow {
+        None
+    } else {
+        SessionRecorder::start(
+            state,
+            cluster_id,
+            profile
+                .mem_max
+                .unwrap_or_else(oneclient_common::default_mem_max),
+            &java,
+        )
+        .await
+    };
 
     // Pinned to the session row so that if the launcher exits first the next
     // start can tell whether the game is still playing
@@ -905,6 +923,8 @@ pub(crate) async fn finalize_session(
     end: SessionEnd,
 ) {
     let cluster_id = cluster.id;
+    let is_diag_shadow = crate::is_diagnostics_shadow_cluster(cluster_id);
+    let is_diag_active = crate::is_diagnostics_active_cluster(cluster_id);
     let played = (end.ended_at - end.started_at).to_std().unwrap_or_default();
 
     if end.owns_slot {
@@ -919,7 +939,7 @@ pub(crate) async fn finalize_session(
         }
     }
 
-    if played > Duration::from_secs(1) {
+    if played > Duration::from_secs(1) && !is_diag_shadow {
         let _ = state.clusters.add_playtime(cluster_id, played).await;
     }
 
@@ -941,20 +961,23 @@ pub(crate) async fn finalize_session(
             .send();
     }
 
-    if dedicated {
-        // The folder stays materialized so it remains a real Minecraft directory
-        // for external tools adopting drop-ins now keeps the UI right on close
-        crate::game::import_manual_content(&state.services, cluster, cwd).await;
-    } else {
-        if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await {
-            tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
+    if !is_diag_shadow {
+        if dedicated {
+            // The folder stays materialized so it remains a real Minecraft directory
+            // for external tools adopting drop-ins now keeps the UI right on close
+            crate::game::import_manual_content(&state.services, cluster, cwd).await;
+        } else {
+            if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await
+            {
+                tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
+            }
+            crate::game::unlink_cluster_logs(cwd).await;
         }
-        crate::game::unlink_cluster_logs(cwd).await;
+        state
+            .services
+            .events
+            .signal(oneclient_events::Signal::ClustersChanged);
     }
-    state
-        .services
-        .events
-        .signal(oneclient_events::Signal::ClustersChanged);
 
     let name = &cluster.name;
     let reported = end.watch.as_ref().is_some_and(CrashWatch::reported_crash);
@@ -991,25 +1014,24 @@ pub(crate) async fn finalize_session(
 
     match &end.outcome {
         Exit::Observed { success: true, .. } => {}
-        Exit::Observed { .. } => state
+        Exit::Observed { .. } if !is_diag_active => state
             .services
             .events
             .notify("Game crashed")
             .body(format!("{name} exited with {display}"))
             .error()
             .send(),
-        Exit::Failed(err) => state
+        Exit::Failed(err) if !is_diag_active => state
             .services
             .events
             .notify("Game error")
             .body(format!("{name}: {err}"))
             .error()
             .send(),
-        Exit::Killed => {}
-        Exit::Inferred => {}
+        Exit::Observed { .. } | Exit::Failed(_) | Exit::Killed | Exit::Inferred => {}
     }
 
-    if crashed {
+    if crashed && !is_diag_active {
         report_crash(state, cluster, cwd, &display, played, &end).await;
     }
 }

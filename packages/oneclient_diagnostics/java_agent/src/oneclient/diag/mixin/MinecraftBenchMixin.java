@@ -11,6 +11,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class MinecraftBenchMixin {
     @Inject(method = "runTick", at = @At("TAIL"))
     private void oneclient$onRenderFrame(boolean renderLevel, CallbackInfo ci) {
+        if (!renderLevel) {
+            return;
+        }
         Minecraft mc = (Minecraft) (Object) this;
         BenchRuntime.onRenderFrame(mc.getFrameTimeNs());
     }

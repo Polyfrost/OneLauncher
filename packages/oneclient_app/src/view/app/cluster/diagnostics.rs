@@ -595,13 +595,40 @@ impl Component for DiagnosticsModal {
     }
 }
 
+fn normalize_target_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let unified = stripped.replace('\\', "/");
+    if cfg!(windows) {
+        unified.to_ascii_lowercase()
+    } else {
+        unified
+    }
+}
+
+fn same_external_target(a: &DetectedExternalTarget, b: &DetectedExternalTarget) -> bool {
+    if a.id == b.id {
+        return true;
+    }
+    let same_dir = normalize_target_path(&a.game_dir) == normalize_target_path(&b.game_dir);
+    let same_mods = a.mods_dir_override.as_deref().map(normalize_target_path)
+        == b.mods_dir_override.as_deref().map(normalize_target_path);
+    same_dir
+        && same_mods
+        && a.mc_version.eq_ignore_ascii_case(&b.mc_version)
+        && a.loader == b.loader
+}
+
 fn merge_external_targets(
     detected: &[DetectedExternalTarget],
     manual: &[DetectedExternalTarget],
 ) -> Vec<DetectedExternalTarget> {
     let mut combined = detected.to_vec();
     for item in manual {
-        if !combined.iter().any(|existing| existing.id == item.id) {
+        if !combined
+            .iter()
+            .any(|existing| same_external_target(existing, item))
+        {
             combined.push(item.clone());
         }
     }
@@ -699,7 +726,7 @@ fn render_idle_view(
             let show_external_picker = *run_cross_client.read();
             let fallback_mc_ver = pre.mc_version.clone();
             let fallback_loader: GameLoader = pre.loader;
-            let detected_count = pre.external_targets.len();
+            let detected_snapshot = pre.external_targets.clone();
             let browse_error = manual_browse_error.read().clone();
 
             rect()
@@ -847,9 +874,11 @@ fn render_idle_view(
                                 .color(colors::fg_secondary()),
                         )
                         .maybe_child(show_external_picker.then(|| {
+                            let detected_for_browse = detected_snapshot.clone();
                             let on_browse_folder = move |_| {
                                 let mc_ver = fallback_mc_ver.clone();
                                 let loader = fallback_loader;
+                                let detected_for_merge = detected_for_browse.clone();
                                 manual_browse_error.set(None);
                                 spawn(async move {
                                     let Some(handle) = rfd::AsyncFileDialog::new()
@@ -867,20 +896,31 @@ fn render_idle_view(
                                     .await;
                                     match res {
                                         Ok(target) => {
-                                            let target_id = target.id.clone();
                                             let mut manual_list =
                                                 manual_external_targets.peek().clone();
-                                            if let Some(pos) =
-                                                manual_list.iter().position(|t| t.id == target_id)
+                                            if !detected_for_merge
+                                                .iter()
+                                                .any(|existing| same_external_target(existing, &target))
                                             {
-                                                manual_list[pos] = target;
-                                                selected_external_idx.set(detected_count + pos);
-                                            } else {
-                                                let pos = manual_list.len();
-                                                manual_list.push(target);
-                                                selected_external_idx.set(detected_count + pos);
+                                                if let Some(pos) = manual_list
+                                                    .iter()
+                                                    .position(|t| same_external_target(t, &target))
+                                                {
+                                                    manual_list[pos] = target.clone();
+                                                } else {
+                                                    manual_list.push(target.clone());
+                                                }
+                                                manual_external_targets.set(manual_list.clone());
                                             }
-                                            manual_external_targets.set(manual_list);
+                                            let merged = merge_external_targets(
+                                                &detected_for_merge,
+                                                &manual_list,
+                                            );
+                                            let idx = merged
+                                                .iter()
+                                                .position(|t| same_external_target(t, &target))
+                                                .unwrap_or(0);
+                                            selected_external_idx.set(idx);
                                         }
                                         Err(err_msg) => {
                                             manual_browse_error.set(Some(err_msg));
@@ -1277,32 +1317,40 @@ fn pass_row(entry: &PassProgressEntry) -> Element {
         GraphicsBackend::Vulkan => "Vulkan",
     };
 
-    let fps_part = entry
-        .avg_fps
-        .map_or_else(String::new, |fps| format!(" · {fps:.1} FPS"));
-
-    let detail = match (entry.duration_secs, &entry.spark_url, &entry.log_url) {
-        (Some(secs), Some(url), Some(log_url)) => format!(
-            "{backend_text} · {} active / {} off{fps_part} · {secs}s · {url} · Log: {log_url}",
-            entry.enabled_mod_count, entry.disabled_mod_count
-        ),
-        (Some(secs), Some(url), None) => format!(
-            "{backend_text} · {} active / {} off{fps_part} · {secs}s · {url}",
-            entry.enabled_mod_count, entry.disabled_mod_count
-        ),
-        (Some(secs), None, Some(log_url)) => format!(
-            "{backend_text} · {} active / {} off{fps_part} · {secs}s · Log: {log_url}",
-            entry.enabled_mod_count, entry.disabled_mod_count
-        ),
-        (Some(secs), None, None) => format!(
-            "{backend_text} · {} active / {} off{fps_part} · {secs}s",
-            entry.enabled_mod_count, entry.disabled_mod_count
-        ),
-        _ => format!(
-            "{backend_text} · {} active / {} disabled mods",
-            entry.enabled_mod_count, entry.disabled_mod_count
-        ),
+    let heading = if entry.label.starts_with("Pass ") {
+        entry.label.clone()
+    } else {
+        format!("{}. {}", entry.index, entry.label)
     };
+
+    let mut parts = vec![
+        backend_text.to_string(),
+        format!(
+            "{} active / {} off",
+            entry.enabled_mod_count, entry.disabled_mod_count
+        ),
+    ];
+    if let Some(fps) = entry.avg_fps {
+        parts.push(format!("{fps:.1} FPS"));
+    }
+    if let Some(secs) = entry.duration_secs {
+        parts.push(format!("{secs}s"));
+    }
+    if let Some(ref url) = entry.spark_url {
+        parts.push(url.clone());
+    }
+    if let Some(ref log_url) = entry.log_url {
+        parts.push(format!("Log: {log_url}"));
+    }
+    if matches!(
+        entry.state,
+        PassExecutionState::Failed | PassExecutionState::Skipped
+    ) && let Some(ref note) = entry.note
+        && !note.trim().is_empty()
+    {
+        parts.push(note.clone());
+    }
+    let detail = parts.join(" · ");
 
     rect()
         .horizontal()
@@ -1321,7 +1369,7 @@ fn pass_row(entry: &PassProgressEntry) -> Element {
                 .spacing(2.)
                 .child(
                     label()
-                        .text(format!("{}. {}", entry.index, entry.label))
+                        .text(heading)
                         .font_size(text_size(12.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .color(colors::fg_primary()),

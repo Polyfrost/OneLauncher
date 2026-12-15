@@ -30,8 +30,8 @@ pub use graphics_api::{
 };
 pub use mod_metadata::{
     IMPLICIT_MOD_IDS, ParsedModMetadata, apply_fabric_dependency_overrides, inspect_mod_jar,
-    inspect_mod_jar_bytes, is_implicit_mod_dependency, parse_fabric_mod_json,
-    parse_forge_mods_toml, parse_legacy_mcmod_info, parse_quilt_mod_json,
+    inspect_mod_jar_bytes, inspect_mod_jars_parallel, is_implicit_mod_dependency,
+    parse_fabric_mod_json, parse_forge_mods_toml, parse_legacy_mcmod_info, parse_quilt_mod_json,
     resolve_required_dependency_closure,
 };
 pub use world_routing::{

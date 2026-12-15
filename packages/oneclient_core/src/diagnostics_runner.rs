@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use oneclient_auth::MinecraftAccount;
 use oneclient_cluster::logs::cluster_output_log;
@@ -19,11 +19,11 @@ use oneclient_diagnostics::{
     PayloadFormat, PublishOutcome, SparkTelemetrySummary, VulkanToggleMechanism,
     WorldInjectionSource, apply_fabric_dependency_overrides, build_benchmark_plan, classify_mod,
     cleanup_benchmark_agent, cleanup_legacy_autojoin, copy_to_clipboard, discover_mods_in_dir,
-    force_remove_injected_world_dir, inject_benchmark_world_with_versions_dir, inspect_mod_jar,
-    is_benchmark_pinned_mod, prepare_legacy_autojoin, prepare_pass_benchmark_agent_with_spark,
-    read_pass_telemetry, redact_sensitive_paths, refresh_environment_audit_opt_in,
-    resolve_auto_load_route, resolve_graphics_api_plan, run_environment_audit_opt_in,
-    scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
+    force_remove_injected_world_dir, inject_benchmark_world_with_versions_dir,
+    inspect_mod_jars_parallel, is_benchmark_pinned_mod, prepare_legacy_autojoin,
+    prepare_pass_benchmark_agent_with_spark, read_pass_telemetry, redact_sensitive_paths,
+    refresh_environment_audit_opt_in, resolve_auto_load_route, resolve_graphics_api_plan,
+    run_environment_audit_opt_in, scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
 };
 use oneclient_events::Signal;
 use tokio::sync::watch;
@@ -39,11 +39,17 @@ use crate::LauncherResult;
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 const GPU_DRIVER_COOLDOWN: Duration = Duration::from_millis(1500);
+const SHADOW_CLUSTER_MARKER: &str = ".oneclient_diag_shadow";
 
 static ACTIVE_SHADOW_CLUSTERS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+static ACTIVE_DIAGNOSTICS_CLUSTERS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
 
 fn active_shadow_clusters() -> &'static Mutex<HashSet<i64>> {
     ACTIVE_SHADOW_CLUSTERS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn active_diagnostics_clusters() -> &'static Mutex<HashSet<i64>> {
+    ACTIVE_DIAGNOSTICS_CLUSTERS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn register_shadow_cluster(cluster_id: i64) {
@@ -58,6 +64,40 @@ fn unregister_shadow_cluster(cluster_id: i64) {
     }
 }
 
+struct ShadowClusterGuard(i64);
+
+impl ShadowClusterGuard {
+    fn enter(cluster_id: i64) -> Self {
+        register_shadow_cluster(cluster_id);
+        Self(cluster_id)
+    }
+}
+
+impl Drop for ShadowClusterGuard {
+    fn drop(&mut self) {
+        unregister_shadow_cluster(self.0);
+    }
+}
+
+struct ActiveDiagnosticsGuard(i64);
+
+impl ActiveDiagnosticsGuard {
+    fn enter(cluster_id: i64) -> Self {
+        if let Ok(mut guard) = active_diagnostics_clusters().lock() {
+            guard.insert(cluster_id);
+        }
+        Self(cluster_id)
+    }
+}
+
+impl Drop for ActiveDiagnosticsGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = active_diagnostics_clusters().lock() {
+            guard.remove(&self.0);
+        }
+    }
+}
+
 /// Returns `true` when `cluster_id` belongs to a temporary diagnostics cross-client shadow
 /// instance so UI listeners do not navigate onto the temporary cluster before deletion.
 #[must_use]
@@ -65,6 +105,16 @@ pub fn is_diagnostics_shadow_cluster(cluster_id: i64) -> bool {
     active_shadow_clusters()
         .lock()
         .is_ok_and(|guard| guard.contains(&cluster_id))
+}
+
+/// Returns `true` when `cluster_id` is actively executing Performance Diagnostics (either the
+/// target cluster or a temporary cross-client shadow cluster).
+#[must_use]
+pub fn is_diagnostics_active_cluster(cluster_id: i64) -> bool {
+    active_diagnostics_clusters()
+        .lock()
+        .is_ok_and(|guard| guard.contains(&cluster_id))
+        || is_diagnostics_shadow_cluster(cluster_id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,26 +299,35 @@ pub async fn preflight_cluster_diagnostics(
     let game_dir = cluster.game_dir()?;
     let custom_args = profile.launch_args.clone().unwrap_or_default();
     let mods_dir = resolve_active_mods_dir(&cluster, &game_dir, &custom_args)?;
-    let (mods, _, _) = collect_cluster_mods(state, &cluster, &mods_dir).await;
-    let enabled_count = mods.iter().filter(|m| m.enabled).count();
 
-    // Privacy-first preflight: skip process/startup enumeration until user opts in.
-    let environment_audit = match tokio::task::spawn_blocking(move || {
-        run_environment_audit_opt_in(Some(configured_ram_mb), false)
-    })
-    .await
-    {
-        Ok(audit) => audit,
-        Err(err) => {
-            tracing::warn!(cluster_id, error = %err, "preflight environment audit task panicked; retrying on blocking worker");
-            tokio::task::spawn_blocking(move || {
-                run_environment_audit_opt_in(Some(configured_ram_mb), false)
-            })
-            .await
-            .expect("environment audit worker panicked")
+    // Run mod inspection, hardware/RAM preflight audit, external client scan, and orphaned shadow
+    // cleanup concurrently off the UI thread.
+    let audit_fut = async move {
+        match tokio::task::spawn_blocking(move || {
+            run_environment_audit_opt_in(Some(configured_ram_mb), false)
+        })
+        .await
+        {
+            Ok(audit) => audit,
+            Err(err) => {
+                tracing::warn!(cluster_id, error = %err, "preflight environment audit task panicked; retrying on blocking worker");
+                tokio::task::spawn_blocking(move || {
+                    run_environment_audit_opt_in(Some(configured_ram_mb), false)
+                })
+                .await
+                .expect("environment audit worker panicked")
+            }
         }
     };
 
+    let ((mods, _, _), environment_audit, external_targets, _) = tokio::join!(
+        collect_cluster_mods(state, &cluster, &mods_dir),
+        audit_fut,
+        detect_external_targets(&cluster.mc_version, cluster.mc_loader),
+        sweep_orphaned_shadow_cluster_dirs(state),
+    );
+
+    let enabled_count = mods.iter().filter(|m| m.enabled).count();
     let auto_load_route = resolve_auto_load_route(
         &cluster.mc_version,
         cluster.mc_loader,
@@ -283,7 +342,6 @@ pub async fn preflight_cluster_diagnostics(
         vulkanmod_available,
         GraphicsApiTestToggle::Auto,
     );
-    let external_targets = detect_external_targets(&cluster.mc_version, cluster.mc_loader).await;
 
     Ok(DiagnosticsPreflight {
         cluster_name: cluster.name,
@@ -303,7 +361,7 @@ struct ModRestoreState {
     unmanaged_files: Vec<(String, PathBuf, bool)>,
     original_graphics_backend: Option<GraphicsBackend>,
     original_fullscreen: Option<bool>,
-    original_cwb_config: Option<Vec<u8>>,
+    original_cwb_configs: Vec<(PathBuf, Vec<u8>)>,
     original_spark_config: Option<Vec<u8>>,
     spark_config_existed: bool,
     game_dir: PathBuf,
@@ -331,6 +389,8 @@ pub async fn run_cluster_diagnostics(
         let _ = progress_tx.send(progress);
         return;
     }
+
+    let _active_guard = ActiveDiagnosticsGuard::enter(cluster_id);
 
     let setup: LauncherResult<(Cluster, u32, PathBuf, PathBuf)> = async {
         let cluster = state.clusters.get(cluster_id).await?;
@@ -412,7 +472,7 @@ pub async fn run_cluster_diagnostics(
     let game_dir_scrape = game_dir.clone();
     let cluster_name_scrape = cluster.name.clone();
     let include_external_configs = options.include_external_launcher_configs;
-    let config_report = match spawn_blocking_cancellable(&mut cancel_rx, move || {
+    let mut config_report = match spawn_blocking_cancellable(&mut cancel_rx, move || {
         let mut report = if include_external_configs {
             scan_standard_launchers()
         } else {
@@ -448,25 +508,6 @@ pub async fn run_cluster_diagnostics(
         collect_cluster_mods(&state, &cluster, &mods_dir).await;
     let original_graphics_backend = read_graphics_backend(&game_dir).await;
     let original_fullscreen = read_options_fullscreen(&game_dir).await;
-    let game_dir_patch = game_dir.clone();
-    let (original_cwb_config, (original_spark_config, spark_config_existed)) =
-        tokio::task::spawn_blocking(move || {
-            let cwb = patch_cwb_fullscreen(&game_dir_patch);
-            let spark = patch_spark_background_profiler_false(&game_dir_patch);
-            (cwb, spark)
-        })
-        .await
-        .unwrap_or((None, (None, false)));
-    let restore_state = ModRestoreState {
-        linked_artifacts,
-        unmanaged_files,
-        original_graphics_backend,
-        original_fullscreen,
-        original_cwb_config,
-        original_spark_config,
-        spark_config_existed,
-        game_dir: game_dir.clone(),
-    };
 
     if is_cancelled(&cancel_rx) {
         progress.phase = DiagnosticsPhase::Cancelled;
@@ -501,6 +542,41 @@ pub async fn run_cluster_diagnostics(
     };
 
     if let Some(ref target) = external_target {
+        if include_external_configs
+            && !config_report
+                .instances
+                .iter()
+                .any(|inst| inst.instance_dir == target.game_dir)
+        {
+            let scraped = scrape_instance_dir(
+                LauncherSource::Custom,
+                format!("{} — {}", target.launcher_name, target.name),
+                &target.game_dir,
+            );
+            config_report.instances.push(scraped);
+        }
+
+        let target_mods_dir = target
+            .mods_dir_override
+            .clone()
+            .unwrap_or_else(|| target.game_dir.join("mods"));
+        let target_mod_count = target.mod_count;
+        let external_mod_names = tokio::task::spawn_blocking(move || {
+            let mut names = list_top_level_jar_names(&target_mods_dir);
+            if names.is_empty() && target_mod_count > 0 {
+                names = (0..target_mod_count)
+                    .map(|i| format!("external_mod_{i}.jar"))
+                    .collect();
+            }
+            names
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (0..target_mod_count)
+                .map(|i| format!("external_mod_{i}.jar"))
+                .collect()
+        });
+
         let next_idx = plan.passes.len() + 1;
         plan.passes.push(BenchmarkPass {
             index: next_idx,
@@ -515,7 +591,7 @@ pub async fn run_cluster_diagnostics(
             },
             graphics_backend: GraphicsBackend::OpenGl,
             excluded_categories: Vec::new(),
-            enabled_mods: vec![format!("{} ({} mods)", target.name, target.mod_count)],
+            enabled_mods: external_mod_names,
             disabled_mods: Vec::new(),
             safe_mode_only: false,
         });
@@ -528,6 +604,28 @@ pub async fn run_cluster_diagnostics(
         let _ = progress_tx.send(progress);
         return;
     }
+
+    // Mutate `cwb.json` / `spark/config.json` only after all pre-run cancellation/empty checks
+    // succeed so every code path below reaches `restore_cluster_state`.
+    let game_dir_patch = game_dir.clone();
+    let (original_cwb_configs, (original_spark_config, spark_config_existed)) =
+        tokio::task::spawn_blocking(move || {
+            let cwb = patch_cwb_fullscreen(&game_dir_patch);
+            let spark = patch_spark_background_profiler_false(&game_dir_patch);
+            (cwb, spark)
+        })
+        .await
+        .unwrap_or((Vec::new(), (None, false)));
+    let restore_state = ModRestoreState {
+        linked_artifacts,
+        unmanaged_files,
+        original_graphics_backend,
+        original_fullscreen,
+        original_cwb_configs,
+        original_spark_config,
+        spark_config_existed,
+        game_dir: game_dir.clone(),
+    };
 
     let route = resolve_auto_load_route(
         &cluster.mc_version,
@@ -628,7 +726,7 @@ pub async fn run_cluster_diagnostics(
                     }
                     break;
                 }
-                ExternalShadowOutcome::Finished(pass_result) => {
+                ExternalShadowOutcome::Finished(pass_result, elapsed_secs) => {
                     if let Some(entry) = progress.pass_statuses.get_mut(idx) {
                         entry.state = if pass_result.succeeded {
                             PassExecutionState::Completed
@@ -638,6 +736,7 @@ pub async fn run_cluster_diagnostics(
                         entry.spark_url = pass_result.telemetry.spark_report_url.clone();
                         entry.log_url = pass_result.isolated_log_url.clone();
                         entry.avg_fps = pass_result.telemetry.avg_fps;
+                        entry.duration_secs = Some(elapsed_secs);
                         if !pass_result.succeeded {
                             entry.note = pass_result.notes.first().cloned();
                         }
@@ -801,6 +900,7 @@ pub async fn run_cluster_diagnostics(
         }
         let _ = progress_tx.send(progress.clone());
 
+        let launch_wall_time = SystemTime::now();
         let pass_start = Instant::now();
         let launch_outcome = tokio::select! {
             biased;
@@ -880,11 +980,25 @@ pub async fn run_cluster_diagnostics(
                 &game_dir,
                 &cluster,
                 &pass,
+                &route,
                 elapsed_secs,
+                launch_wall_time,
                 options.auto_upload,
                 &mut cancel_rx,
             )
             .await;
+
+        let pass_succeeded = pass_result.succeeded;
+        let pass_failure_note = if pass_succeeded {
+            None
+        } else {
+            pass_result
+                .notes
+                .iter()
+                .find(|n| n.contains("exited before"))
+                .cloned()
+                .or_else(|| pass_result.notes.last().cloned())
+        };
 
         if let Err(err) = sequencer.record_result(pass_result) {
             fatal_error = Some(err.to_string());
@@ -893,11 +1007,18 @@ pub async fn run_cluster_diagnostics(
 
         progress.progress_pct = 20.0 + (idx as f32 + 1.0) * pass_span;
         if let Some(entry) = progress.pass_statuses.get_mut(idx) {
-            entry.state = PassExecutionState::Completed;
+            entry.state = if pass_succeeded {
+                PassExecutionState::Completed
+            } else {
+                PassExecutionState::Failed
+            };
             entry.spark_url = primary_spark;
             entry.log_url = isolated_log_url;
             entry.avg_fps = recorded_avg_fps;
             entry.duration_secs = Some(elapsed_secs);
+            if !pass_succeeded {
+                entry.note = pass_failure_note;
+            }
         }
         let _ = progress_tx.send(progress.clone());
     }
@@ -1002,7 +1123,7 @@ pub async fn run_cluster_diagnostics(
 
 enum ExternalShadowOutcome {
     Cancelled,
-    Finished(BenchmarkPassResult),
+    Finished(BenchmarkPassResult, u64),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1051,6 +1172,7 @@ async fn execute_external_shadow_pass(
         .take(20)
         .collect();
     let shadow_ram_mb = target.mem_max.unwrap_or(configured_ram_mb);
+    sweep_orphaned_shadow_cluster_dirs(state).await;
     let mut create_opts = CreateClusterOptions::new(
         format!("Diag Shadow {}", short_name.trim()),
         &target.mc_version,
@@ -1065,22 +1187,28 @@ async fn execute_external_shadow_pass(
     let shadow_cluster = match state.clusters.create(&global, create_opts).await {
         Ok(c) => c,
         Err(err) => {
-            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
-                pass_id: pass.id.clone(),
-                graphics_backend: pass.graphics_backend,
-                succeeded: false,
-                telemetry: SparkTelemetrySummary::default(),
-                notes: vec![format!(
-                    "Failed to create cross-client shadow profile for '{}': {err:#}",
-                    target.name
-                )],
-                isolated_log_url: None,
-                f3_debug_lines: Vec::new(),
-            });
+            return ExternalShadowOutcome::Finished(
+                BenchmarkPassResult {
+                    pass_id: pass.id.clone(),
+                    graphics_backend: pass.graphics_backend,
+                    succeeded: false,
+                    telemetry: SparkTelemetrySummary::default(),
+                    notes: vec![format!(
+                        "Failed to create cross-client shadow profile for '{}': {err:#}",
+                        target.name
+                    )],
+                    isolated_log_url: None,
+                    f3_debug_lines: Vec::new(),
+                },
+                0,
+            );
         }
     };
     let shadow_id = shadow_cluster.id;
-    register_shadow_cluster(shadow_id);
+    let _shadow_guard = ShadowClusterGuard::enter(shadow_id);
+    if let Ok(shadow_dir) = shadow_cluster.dir() {
+        let _ = std::fs::write(shadow_dir.join(SHADOW_CLUSTER_MARKER), b"shadow\n");
+    }
     let temp_profile_name = format!("__oneclient_diag_shadow_{shadow_id}");
 
     // Pin a dedicated temporary profile with fullscreen=true and all settings copied verbatim
@@ -1190,7 +1318,7 @@ async fn execute_external_shadow_pass(
     .await;
 
     cleanup_shadow_cluster(state, shadow_id, Some(&temp_profile_name)).await;
-    unregister_shadow_cluster(shadow_id);
+    drop(_shadow_guard);
     inner_outcome
 }
 
@@ -1263,29 +1391,35 @@ async fn run_external_shadow_pass_inner(
     let shadow_game_dir = match shadow_cluster.game_dir() {
         Ok(dir) => dir,
         Err(err) => {
-            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
-                pass_id: pass.id.clone(),
-                graphics_backend: pass.graphics_backend,
-                succeeded: false,
-                telemetry: SparkTelemetrySummary::default(),
-                notes: vec![format!("Failed to resolve shadow game_dir: {err:#}")],
-                isolated_log_url: None,
-                f3_debug_lines: Vec::new(),
-            });
+            return ExternalShadowOutcome::Finished(
+                BenchmarkPassResult {
+                    pass_id: pass.id.clone(),
+                    graphics_backend: pass.graphics_backend,
+                    succeeded: false,
+                    telemetry: SparkTelemetrySummary::default(),
+                    notes: vec![format!("Failed to resolve shadow game_dir: {err:#}")],
+                    isolated_log_url: None,
+                    f3_debug_lines: Vec::new(),
+                },
+                0,
+            );
         }
     };
     let shadow_mods_dir = match resolve_active_mods_dir(shadow_cluster, &shadow_game_dir, "") {
         Ok(dir) => dir,
         Err(err) => {
-            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
-                pass_id: pass.id.clone(),
-                graphics_backend: pass.graphics_backend,
-                succeeded: false,
-                telemetry: SparkTelemetrySummary::default(),
-                notes: vec![format!("Failed to resolve shadow mods dir: {err:#}")],
-                isolated_log_url: None,
-                f3_debug_lines: Vec::new(),
-            });
+            return ExternalShadowOutcome::Finished(
+                BenchmarkPassResult {
+                    pass_id: pass.id.clone(),
+                    graphics_backend: pass.graphics_backend,
+                    succeeded: false,
+                    telemetry: SparkTelemetrySummary::default(),
+                    notes: vec![format!("Failed to resolve shadow mods dir: {err:#}")],
+                    isolated_log_url: None,
+                    f3_debug_lines: Vec::new(),
+                },
+                0,
+            );
         }
     };
 
@@ -1314,28 +1448,34 @@ async fn run_external_shadow_pass_inner(
     let shadow_spark_jar = match mount_res {
         Err(()) => return ExternalShadowOutcome::Cancelled,
         Ok(Err(err)) => {
-            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
-                pass_id: pass.id.clone(),
-                graphics_backend: pass.graphics_backend,
-                succeeded: false,
-                telemetry: SparkTelemetrySummary::default(),
-                notes: vec![format!("Cross-client file mount task panicked: {err}")],
-                isolated_log_url: None,
-                f3_debug_lines: Vec::new(),
-            });
+            return ExternalShadowOutcome::Finished(
+                BenchmarkPassResult {
+                    pass_id: pass.id.clone(),
+                    graphics_backend: pass.graphics_backend,
+                    succeeded: false,
+                    telemetry: SparkTelemetrySummary::default(),
+                    notes: vec![format!("Cross-client file mount task panicked: {err}")],
+                    isolated_log_url: None,
+                    f3_debug_lines: Vec::new(),
+                },
+                0,
+            );
         }
         Ok(Ok(Err(err))) => {
-            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
-                pass_id: pass.id.clone(),
-                graphics_backend: pass.graphics_backend,
-                succeeded: false,
-                telemetry: SparkTelemetrySummary::default(),
-                notes: vec![format!(
-                    "Failed to copy external instance mods/options into shadow profile: {err}"
-                )],
-                isolated_log_url: None,
-                f3_debug_lines: Vec::new(),
-            });
+            return ExternalShadowOutcome::Finished(
+                BenchmarkPassResult {
+                    pass_id: pass.id.clone(),
+                    graphics_backend: pass.graphics_backend,
+                    succeeded: false,
+                    telemetry: SparkTelemetrySummary::default(),
+                    notes: vec![format!(
+                        "Failed to copy external instance mods/options into shadow profile: {err}"
+                    )],
+                    isolated_log_url: None,
+                    f3_debug_lines: Vec::new(),
+                },
+                0,
+            );
         }
         Ok(Ok(Ok(spark_opt))) => spark_opt,
     };
@@ -1421,6 +1561,7 @@ async fn run_external_shadow_pass_inner(
     }
     let _ = progress_tx.send(progress.clone());
 
+    let launch_wall_time = SystemTime::now();
     let pass_start = Instant::now();
     let launch_outcome = tokio::select! {
         biased;
@@ -1449,23 +1590,28 @@ async fn run_external_shadow_pass_inner(
             if let Some(ref hook) = legacy_hook {
                 cleanup_legacy_autojoin(hook);
             }
+            let elapsed_secs = pass_start.elapsed().as_secs();
             let log_url = upload_isolated_pass_log(
                 &shadow_game_dir,
                 shadow_cluster,
                 &pass.label,
+                Some(launch_wall_time),
                 auto_upload,
                 cancel_rx,
             )
             .await;
-            return ExternalShadowOutcome::Finished(BenchmarkPassResult {
-                pass_id: pass.id.clone(),
-                graphics_backend: pass.graphics_backend,
-                succeeded: false,
-                telemetry: SparkTelemetrySummary::default(),
-                notes: vec![format!("Cross-client shadow pass launch failed: {err:#}")],
-                isolated_log_url: log_url,
-                f3_debug_lines: Vec::new(),
-            });
+            return ExternalShadowOutcome::Finished(
+                BenchmarkPassResult {
+                    pass_id: pass.id.clone(),
+                    graphics_backend: pass.graphics_backend,
+                    succeeded: false,
+                    telemetry: SparkTelemetrySummary::default(),
+                    notes: vec![format!("Cross-client shadow pass launch failed: {err:#}")],
+                    isolated_log_url: log_url,
+                    f3_debug_lines: Vec::new(),
+                },
+                elapsed_secs,
+            );
         }
         Some(Ok(launched)) => {
             spawn_game_window_focus_task(Arc::clone(state), shadow_cluster.id, launched.pid);
@@ -1497,7 +1643,9 @@ async fn run_external_shadow_pass_inner(
         &shadow_game_dir,
         shadow_cluster,
         pass,
+        &route,
         elapsed_secs,
+        launch_wall_time,
         auto_upload,
         cancel_rx,
     )
@@ -1505,7 +1653,7 @@ async fn run_external_shadow_pass_inner(
     copied_runtime_notes.extend(pass_result.notes);
     pass_result.notes = copied_runtime_notes;
 
-    ExternalShadowOutcome::Finished(pass_result)
+    ExternalShadowOutcome::Finished(pass_result, elapsed_secs)
 }
 
 async fn cleanup_shadow_cluster(
@@ -1514,13 +1662,89 @@ async fn cleanup_shadow_cluster(
     temp_profile_name: Option<&str>,
 ) {
     kill_cluster_game(state, shadow_id).await;
+    let shadow_dir = state
+        .clusters
+        .get(shadow_id)
+        .await
+        .ok()
+        .and_then(|c| c.dir().ok());
     if let Err(err) = state.clusters.delete(shadow_id, true).await {
         tracing::warn!(shadow_id, error = %err, "failed to delete temporary cross-client shadow cluster");
+    }
+    if let Some(dir) = shadow_dir {
+        for _ in 0..10 {
+            if !dir.exists() {
+                break;
+            }
+            if tokio::fs::remove_dir_all(&dir).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
     if let Some(profile_name) = temp_profile_name {
         let _ = oneclient_cluster::profiles::delete_named_profile(&state.services.db, profile_name)
             .await;
     }
+    sweep_orphaned_shadow_cluster_dirs(state).await;
+}
+
+async fn sweep_orphaned_shadow_cluster_dirs(state: &Arc<LauncherState>) {
+    let known_folders: HashSet<String> = state
+        .clusters
+        .list()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.folder_name)
+        .collect();
+    let Ok(clusters_root) = paths::clusters_dir() else {
+        return;
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        sweep_orphaned_shadow_dirs_sync(&clusters_root, &known_folders);
+    })
+    .await;
+}
+
+fn sweep_orphaned_shadow_dirs_sync(clusters_root: &Path, known_folders: &HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(clusters_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let folder_name = entry.file_name().to_string_lossy().into_owned();
+        if !folder_name.starts_with("Diag Shadow ") || known_folders.contains(&folder_name) {
+            continue;
+        }
+        let has_marker = path.join(SHADOW_CLUSTER_MARKER).is_file()
+            || path.join(oneclient_diagnostics::BENCHMARK_TELEMETRY_FILE).is_file();
+        if has_marker {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn list_top_level_jar_names(mods_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(mods_dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.to_ascii_lowercase().ends_with(".jar").then_some(name)
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 fn mount_external_files_into_shadow(
@@ -1647,7 +1871,9 @@ async fn collect_finished_pass_result(
     game_dir: &Path,
     cluster: &Cluster,
     pass: &BenchmarkPass,
+    route: &AutoLoadRoute,
     elapsed_secs: u64,
+    launch_wall_time: SystemTime,
     auto_upload: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> (BenchmarkPassResult, Option<String>, Option<String>, Option<f32>) {
@@ -1661,7 +1887,8 @@ async fn collect_finished_pass_result(
     .ok()
     .flatten();
 
-    let (raw_log, spark_urls) = read_pass_log_and_spark_urls(game_dir, cluster).await;
+    let (raw_log, spark_urls) =
+        read_pass_log_and_spark_urls(game_dir, cluster, Some(launch_wall_time)).await;
     let primary_spark = spark_urls.last().cloned();
     let isolated_log_url = if auto_upload {
         upload_log_text_to_mclogs(raw_log.as_deref(), &pass.label, cancel_rx).await
@@ -1669,7 +1896,16 @@ async fn collect_finished_pass_result(
         None
     };
 
+    let requires_telemetry = !matches!(route.strategy, AutoLoadStrategy::ManualFallback { .. });
+    let succeeded = !requires_telemetry || recorded.is_some();
+
     let mut notes = vec![format!("Completed in {elapsed_secs}s")];
+    if !succeeded {
+        notes.push(
+            "Game exited before completing telemetry capture — check isolated log for crash details."
+                .to_string(),
+        );
+    }
     if let Some(ref m) = recorded
         && let Some(fps) = m.avg_fps
     {
@@ -1696,7 +1932,7 @@ async fn collect_finished_pass_result(
     let result = BenchmarkPassResult {
         pass_id: pass.id.clone(),
         graphics_backend: pass.graphics_backend,
-        succeeded: true,
+        succeeded,
         telemetry,
         notes,
         isolated_log_url: isolated_log_url.clone(),
@@ -1709,12 +1945,18 @@ async fn collect_finished_pass_result(
 async fn read_pass_log_and_spark_urls(
     game_dir: &Path,
     cluster: &Cluster,
+    launch_wall_time: Option<SystemTime>,
 ) -> (Option<String>, Vec<String>) {
     let latest_log_path = game_dir.join("logs").join("latest.log");
-    let latest_text = tokio::fs::read_to_string(&latest_log_path)
-        .await
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let latest_is_fresh = is_log_fresh_since_launch(&latest_log_path, launch_wall_time);
+    let latest_text = if latest_is_fresh {
+        tokio::fs::read_to_string(&latest_log_path)
+            .await
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
     let output_text = match cluster_output_log(cluster) {
         Ok(path) => tokio::fs::read_to_string(&path)
             .await
@@ -1742,17 +1984,34 @@ async fn read_pass_log_and_spark_urls(
     (latest_text.or(output_text), urls)
 }
 
+fn is_log_fresh_since_launch(log_path: &Path, launch_wall_time: Option<SystemTime>) -> bool {
+    let Some(cutoff_base) = launch_wall_time else {
+        return true;
+    };
+    let Ok(meta) = std::fs::metadata(log_path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return true;
+    };
+    let cutoff = cutoff_base
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    modified >= cutoff
+}
+
 async fn upload_isolated_pass_log(
     game_dir: &Path,
     cluster: &Cluster,
     pass_label: &str,
+    launch_wall_time: Option<SystemTime>,
     auto_upload: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Option<String> {
     if !auto_upload {
         return None;
     }
-    let (raw_log, _) = read_pass_log_and_spark_urls(game_dir, cluster).await;
+    let (raw_log, _) = read_pass_log_and_spark_urls(game_dir, cluster, launch_wall_time).await;
     upload_log_text_to_mclogs(raw_log.as_deref(), pass_label, cancel_rx).await
 }
 
@@ -1987,14 +2246,10 @@ async fn collect_cluster_mods(
         pending_jar_paths.push(jar_path);
     }
 
-    let inspected_linked = tokio::task::spawn_blocking(move || {
-        pending_jar_paths
-            .into_iter()
-            .map(|path_opt| path_opt.and_then(|path| inspect_mod_jar(&path)))
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
+    let inspected_linked =
+        tokio::task::spawn_blocking(move || inspect_mod_jars_parallel(&pending_jar_paths))
+            .await
+            .unwrap_or_default();
 
     for (idx, info) in linked.into_iter().enumerate() {
         let parsed_meta = inspected_linked.get(idx).and_then(Clone::clone);
@@ -2087,13 +2342,26 @@ async fn apply_pass_mod_state(
 ) -> LauncherResult<()> {
     let ctx = state.services.content();
     let want_enabled: HashSet<&str> = pass.enabled_mods.iter().map(String::as_str).collect();
+    let live_enabled: HashMap<String, bool> =
+        PackageStore::list_linked_artifacts(cluster_id, &ctx)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|info| (info.hash, info.enabled))
+            .collect();
+
+    let mut changed_any = false;
 
     for (id, hash, was_enabled) in &restore.linked_artifacts {
         if !was_enabled {
             continue;
         }
         let target = want_enabled.contains(id.as_str());
+        if live_enabled.get(hash).copied() == Some(target) {
+            continue;
+        }
         PackageStore::set_artifact_enabled_to(cluster_id, hash, target, &ctx).await?;
+        changed_any = true;
     }
 
     for (id, original_path, was_enabled) in &restore.unmanaged_files {
@@ -2101,10 +2369,14 @@ async fn apply_pass_mod_state(
             continue;
         }
         let target = want_enabled.contains(id.as_str());
-        set_unmanaged_jar_enabled(original_path, target).await?;
+        if set_unmanaged_jar_enabled(original_path, target).await? {
+            changed_any = true;
+        }
     }
 
-    state.services.events.signal(Signal::ClustersChanged);
+    if changed_any {
+        state.services.events.signal(Signal::ClustersChanged);
+    }
     Ok(())
 }
 
@@ -2114,22 +2386,43 @@ async fn restore_cluster_state(
     restore: &ModRestoreState,
 ) {
     let ctx = state.services.content();
+    let live_enabled: HashMap<String, bool> =
+        PackageStore::list_linked_artifacts(cluster_id, &ctx)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|info| (info.hash, info.enabled))
+            .collect();
+
+    let mut changed_any = false;
+
     for (_id, hash, was_enabled) in &restore.linked_artifacts {
-        if let Err(err) =
-            PackageStore::set_artifact_enabled_to(cluster_id, hash, *was_enabled, &ctx).await
-        {
-            tracing::warn!(cluster_id, %hash, error = %err, "failed to restore mod artifact state");
+        if live_enabled.get(hash).copied() == Some(*was_enabled) {
+            continue;
+        }
+        match PackageStore::set_artifact_enabled_to(cluster_id, hash, *was_enabled, &ctx).await {
+            Ok(_) => changed_any = true,
+            Err(err) => {
+                tracing::warn!(cluster_id, %hash, error = %err, "failed to restore mod artifact state");
+            }
         }
     }
 
     for (_id, original_path, was_enabled) in &restore.unmanaged_files {
-        if let Err(err) = set_unmanaged_jar_enabled(original_path, *was_enabled).await {
-            tracing::warn!(
-                cluster_id,
-                path = %original_path.display(),
-                error = %err,
-                "failed to restore unmanaged mod file state"
-            );
+        match set_unmanaged_jar_enabled(original_path, *was_enabled).await {
+            Ok(changed) => {
+                if changed {
+                    changed_any = true;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    cluster_id,
+                    path = %original_path.display(),
+                    error = %err,
+                    "failed to restore unmanaged mod file state"
+                );
+            }
         }
     }
 
@@ -2146,11 +2439,11 @@ async fn restore_cluster_state(
     }
 
     let game_dir_cleanup = restore.game_dir.clone();
-    let cwb_backup = restore.original_cwb_config.clone();
+    let cwb_backups = restore.original_cwb_configs.clone();
     let spark_backup = restore.original_spark_config.clone();
     let spark_existed = restore.spark_config_existed;
     if let Err(err) = tokio::task::spawn_blocking(move || {
-        restore_cwb_config(&game_dir_cleanup, cwb_backup.as_deref());
+        restore_cwb_config(&cwb_backups);
         restore_spark_config(&game_dir_cleanup, spark_backup.as_deref(), spark_existed);
         cleanup_benchmark_agent(&game_dir_cleanup);
         if let Err(err) = force_remove_injected_world_dir(&game_dir_cleanup) {
@@ -2162,7 +2455,9 @@ async fn restore_cluster_state(
         tracing::warn!(cluster_id, error = %err, "benchmark cleanup task panicked");
     }
 
-    state.services.events.signal(Signal::ClustersChanged);
+    if changed_any {
+        state.services.events.signal(Signal::ClustersChanged);
+    }
 }
 
 async fn wait_gpu_driver_cooldown(cancel_rx: &mut watch::Receiver<bool>) -> bool {
@@ -2176,19 +2471,11 @@ async fn wait_gpu_driver_cooldown(cancel_rx: &mut watch::Receiver<bool>) -> bool
     }
 }
 
-/// Patches `<game_dir>/config/cwb.json` (Cubes Without Borders) to `"fullscreenMode": "EXCLUSIVE"`
-/// (and `"preferredFullscreenMode": "EXCLUSIVE"` across root + OS-specific sections) so mods that
-/// manage borderless/windowed fullscreen (`dev.kirant.cwb.FullscreenMode`) do not override `options.txt`
-/// and trap passes in `854x480`.
-fn patch_cwb_fullscreen(game_dir: &Path) -> Option<Vec<u8>> {
-    let cwb_path = game_dir.join("config").join("cwb.json");
-    if !cwb_path.is_file() {
-        return None;
-    }
-    let original = std::fs::read(&cwb_path).ok()?;
-    let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&original) else {
-        return None;
-    };
+/// Patches `<game_dir>/config/cwb.json` and `<game_dir>/config/modpack_defaults/config/cwb.json`
+/// (Cubes Without Borders) to `"fullscreenMode": "EXCLUSIVE"` and `"preferredFullscreenMode": "EXCLUSIVE"`
+/// across root + OS-specific sections so borderless/windowed fullscreen managers do not override
+/// `options.txt` and trap passes in `854x480`.
+fn patch_cwb_fullscreen(game_dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     fn apply_cwb_exclusive(obj: &mut serde_json::Map<String, serde_json::Value>, set_mode: bool) {
         if set_mode || obj.contains_key("fullscreenMode") {
             obj.insert(
@@ -2201,24 +2488,47 @@ fn patch_cwb_fullscreen(game_dir: &Path) -> Option<Vec<u8>> {
             serde_json::Value::String("EXCLUSIVE".to_string()),
         );
     }
-    let Some(obj) = root.as_object_mut() else {
-        return None;
-    };
-    apply_cwb_exclusive(obj, true);
-    for os_key in ["windows", "linux", "macos"] {
-        if let Some(sub) = obj.get_mut(os_key).and_then(serde_json::Value::as_object_mut) {
-            apply_cwb_exclusive(sub, false);
+
+    let candidates = [
+        game_dir.join("config").join("cwb.json"),
+        game_dir
+            .join("config")
+            .join("modpack_defaults")
+            .join("config")
+            .join("cwb.json"),
+    ];
+
+    let mut backups = Vec::new();
+    for cwb_path in candidates {
+        if !cwb_path.is_file() {
+            continue;
+        }
+        let Ok(original) = std::fs::read(&cwb_path) else {
+            continue;
+        };
+        let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&original) else {
+            continue;
+        };
+        let Some(obj) = root.as_object_mut() else {
+            continue;
+        };
+        apply_cwb_exclusive(obj, true);
+        for os_key in ["windows", "linux", "macos"] {
+            if let Some(sub) = obj.get_mut(os_key).and_then(serde_json::Value::as_object_mut) {
+                apply_cwb_exclusive(sub, false);
+            }
+        }
+        if let Ok(updated) = serde_json::to_vec_pretty(&root)
+            && std::fs::write(&cwb_path, updated).is_ok()
+        {
+            backups.push((cwb_path, original));
         }
     }
-    if let Ok(updated) = serde_json::to_vec_pretty(&root) {
-        let _ = std::fs::write(&cwb_path, updated);
-    }
-    Some(original)
+    backups
 }
 
-fn restore_cwb_config(game_dir: &Path, original: Option<&[u8]>) {
-    if let Some(bytes) = original {
-        let cwb_path = game_dir.join("config").join("cwb.json");
+fn restore_cwb_config(backups: &[(PathBuf, Vec<u8>)]) {
+    for (cwb_path, bytes) in backups {
         let _ = std::fs::write(cwb_path, bytes);
     }
 }
@@ -2267,16 +2577,18 @@ fn restore_spark_config(game_dir: &Path, original: Option<&[u8]>, existed: bool)
     }
 }
 
-async fn set_unmanaged_jar_enabled(original_enabled_path: &Path, enabled: bool) -> std::io::Result<()> {
+async fn set_unmanaged_jar_enabled(original_enabled_path: &Path, enabled: bool) -> std::io::Result<bool> {
     let disabled_path = PathBuf::from(format!("{}.disabled", original_enabled_path.display()));
     if enabled {
         if !original_enabled_path.exists() && disabled_path.exists() {
             tokio::fs::rename(&disabled_path, original_enabled_path).await?;
+            return Ok(true);
         }
     } else if original_enabled_path.exists() && !disabled_path.exists() {
         tokio::fs::rename(original_enabled_path, &disabled_path).await?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn ensure_fullscreen_game_arg(game_args: &mut Vec<String>) {
@@ -2628,15 +2940,27 @@ mod tests {
         let dir = polyio::tempdir().await.unwrap();
         let game_dir = dir.dir_path();
         let cwb_path = game_dir.join("config").join("cwb.json");
+        let defaults_cwb_path = game_dir
+            .join("config")
+            .join("modpack_defaults")
+            .join("config")
+            .join("cwb.json");
         std::fs::create_dir_all(cwb_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(defaults_cwb_path.parent().unwrap()).unwrap();
         let orig_cwb = br#"{"fullscreenMode":"OFF","preferredFullscreenMode":"BORDERLESS"}"#;
+        let orig_defaults_cwb = br#"{"preferredFullscreenMode":"BORDERLESS"}"#;
         std::fs::write(&cwb_path, orig_cwb).unwrap();
+        std::fs::write(&defaults_cwb_path, orig_defaults_cwb).unwrap();
 
-        let cwb_backup = patch_cwb_fullscreen(game_dir).expect("cwb backup");
+        let cwb_backups = patch_cwb_fullscreen(game_dir);
+        assert_eq!(cwb_backups.len(), 2);
         let patched_cwb = std::fs::read_to_string(&cwb_path).unwrap();
+        let patched_defaults_cwb = std::fs::read_to_string(&defaults_cwb_path).unwrap();
         assert!(patched_cwb.contains("\"EXCLUSIVE\""));
-        restore_cwb_config(game_dir, Some(&cwb_backup));
+        assert!(patched_defaults_cwb.contains("\"EXCLUSIVE\""));
+        restore_cwb_config(&cwb_backups);
         assert_eq!(std::fs::read(&cwb_path).unwrap(), orig_cwb);
+        assert_eq!(std::fs::read(&defaults_cwb_path).unwrap(), orig_defaults_cwb);
 
         // When config/spark/config.json does not initially exist, restore removes temporary file.
         let (spark_backup, existed) = patch_spark_background_profiler_false(game_dir);
@@ -2647,11 +2971,65 @@ mod tests {
         restore_spark_config(game_dir, spark_backup.as_deref(), existed);
         assert!(!spark_cfg.exists());
 
-        // Shadow cluster registry guard tracks temporary cluster IDs safely.
+        // Shadow & active cluster RAII registry guards track cluster IDs safely.
         assert!(!is_diagnostics_shadow_cluster(99_999));
-        register_shadow_cluster(99_999);
-        assert!(is_diagnostics_shadow_cluster(99_999));
-        unregister_shadow_cluster(99_999);
+        assert!(!is_diagnostics_active_cluster(99_998));
+        {
+            let _shadow = ShadowClusterGuard::enter(99_999);
+            let _active = ActiveDiagnosticsGuard::enter(99_998);
+            assert!(is_diagnostics_shadow_cluster(99_999));
+            assert!(is_diagnostics_active_cluster(99_999));
+            assert!(is_diagnostics_active_cluster(99_998));
+        }
         assert!(!is_diagnostics_shadow_cluster(99_999));
+        assert!(!is_diagnostics_active_cluster(99_998));
+    }
+
+    #[tokio::test]
+    async fn sweep_orphaned_shadow_dirs_respects_known_and_markerless_folders() {
+        let dir = polyio::tempdir().await.unwrap();
+        let clusters_root = dir.dir_path();
+
+        let orphan_with_marker = clusters_root.join("Diag Shadow Fabulously Optimized");
+        let known_shadow = clusters_root.join("Diag Shadow Kept Pack");
+        let non_shadow_dir = clusters_root.join("Diag Shadow UserManual");
+        let normal_cluster = clusters_root.join("26.3 Fabric");
+
+        for d in [
+            &orphan_with_marker,
+            &known_shadow,
+            &non_shadow_dir,
+            &normal_cluster,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(orphan_with_marker.join(SHADOW_CLUSTER_MARKER), b"shadow").unwrap();
+        std::fs::write(known_shadow.join(SHADOW_CLUSTER_MARKER), b"shadow").unwrap();
+        std::fs::write(normal_cluster.join("options.txt"), b"fov:0").unwrap();
+
+        let mut known = HashSet::new();
+        known.insert("Diag Shadow Kept Pack".to_string());
+        known.insert("26.3 Fabric".to_string());
+
+        sweep_orphaned_shadow_dirs_sync(clusters_root, &known);
+
+        assert!(!orphan_with_marker.exists());
+        assert!(known_shadow.exists());
+        assert!(non_shadow_dir.exists());
+        assert!(normal_cluster.exists());
+    }
+
+    #[tokio::test]
+    async fn rejects_stale_latest_log_from_earlier_pass() {
+        let dir = polyio::tempdir().await.unwrap();
+        let log_path = dir.dir_path().join("latest.log");
+        std::fs::write(&log_path, "old log").unwrap();
+
+        let future_launch = SystemTime::now() + Duration::from_secs(60);
+        assert!(!is_log_fresh_since_launch(&log_path, Some(future_launch)));
+
+        let past_launch = SystemTime::now() - Duration::from_secs(1);
+        assert!(is_log_fresh_since_launch(&log_path, Some(past_launch)));
+        assert!(is_log_fresh_since_launch(&log_path, None));
     }
 }

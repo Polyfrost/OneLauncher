@@ -20,7 +20,8 @@ pub use benchmark::{
     cleanup_legacy_autojoin, discover_mods_in_dir, force_remove_injected_world_dir,
     inject_benchmark_world, inject_benchmark_world_with_versions_dir,
     inspect_embedded_agent_entries, inspect_mod_jar, inspect_mod_jar_bytes,
-    is_benchmark_pinned_mod, is_implicit_mod_dependency, is_oneclient_base_or_spark_mod,
+    inspect_mod_jars_parallel, is_benchmark_pinned_mod, is_implicit_mod_dependency,
+    is_oneclient_base_or_spark_mod,
     parse_fabric_mod_json, parse_forge_mods_toml, parse_legacy_mcmod_info, parse_quilt_mod_json,
     prepare_legacy_autojoin, prepare_pass_benchmark_agent,
     prepare_pass_benchmark_agent_with_spark, prepare_spark_javaagent_from_jar,
@@ -33,8 +34,9 @@ pub use benchmark::{
 };
 pub use config_scraper::{
     ConfigFinding, ConfigScanReport, LauncherSource, PerformanceModOptions, ScrapedInstanceConfig,
-    VideoOptions, default_lunar_roots, default_oneclient_roots, default_prism_roots,
-    evaluate_config_findings, scan_lunar_root, scan_oneclient_root, scan_prism_root,
+    VideoOptions, default_lunar_roots, default_modrinth_roots, default_oneclient_roots,
+    default_pandora_roots, default_prism_roots, evaluate_config_findings, scan_lunar_root,
+    scan_modrinth_root, scan_oneclient_root, scan_pandora_root, scan_prism_root,
     scan_standard_launchers, scrape_instance_dir,
 };
 pub use env_audit::{

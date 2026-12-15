@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::env_audit::WarningSeverity;
 
 pub use launchers::{
-    LauncherSource, default_lunar_roots, default_oneclient_roots, default_prism_roots,
-    scan_lunar_root, scan_oneclient_root, scan_prism_root, scrape_instance_dir,
+    LauncherSource, default_lunar_roots, default_modrinth_roots, default_oneclient_roots,
+    default_pandora_roots, default_prism_roots, scan_lunar_root, scan_modrinth_root,
+    scan_oneclient_root, scan_pandora_root, scan_prism_root, scrape_instance_dir,
 };
 pub use mod_configs::PerformanceModOptions;
 pub use options::VideoOptions;
@@ -232,6 +233,16 @@ pub fn scan_standard_launchers() -> ConfigScanReport {
         instances.extend(scan_lunar_root(&root));
     }
 
+    for root in default_modrinth_roots() {
+        scanned_roots.push(root.clone());
+        instances.extend(scan_modrinth_root(&root));
+    }
+
+    for root in default_pandora_roots() {
+        scanned_roots.push(root.clone());
+        instances.extend(scan_pandora_root(&root));
+    }
+
     ConfigScanReport {
         scanned_roots,
         instances,
@@ -395,5 +406,58 @@ mod tests {
 
         let findings = evaluate_config_findings(&VideoOptions::default(), &perf);
         assert!(!findings.iter().any(|f| f.code == "SHADERS_ACTIVE"));
+    }
+
+    #[test]
+    fn scans_modrinth_app_and_pandora_roots() {
+        let tmp = TempDir::new("modrinth_pandora");
+        let root = tmp.path();
+
+        // Modrinth App layout
+        let modrinth_prof = root.join("ModrinthApp").join("profiles").join("Fabulously");
+        write_file(
+            &modrinth_prof.join("profile.json"),
+            r#"{"metadata":{"name":"Fabulously Optimized","game_version":"26.3","loader":"fabric"},"memory":{"maximum":4096}}"#,
+        );
+        write_file(
+            &modrinth_prof.join("options.txt"),
+            "renderDistance:12\nmaxFps:260\nenableVsync:false\n",
+        );
+
+        let modrinth_scraped = scan_modrinth_root(&root.join("ModrinthApp"));
+        assert_eq!(modrinth_scraped.len(), 1);
+        assert_eq!(modrinth_scraped[0].source, LauncherSource::ModrinthApp);
+        assert_eq!(modrinth_scraped[0].instance_name, "Fabulously Optimized");
+        assert_eq!(modrinth_scraped[0].mc_version.as_deref(), Some("26.3"));
+        assert_eq!(modrinth_scraped[0].loader.as_deref(), Some("Fabric"));
+        assert_eq!(modrinth_scraped[0].allocated_ram_mb, Some(4096));
+        assert_eq!(modrinth_scraped[0].video.render_distance, Some(12));
+
+        // Pandora Launcher layout
+        let pandora_inst = root.join("PandoraLauncher").join("instances").join("26.3");
+        write_file(
+            &pandora_inst.join("info_v1.json"),
+            r#"{"minecraft_version":"26.3","loader":"fabric"}"#,
+        );
+        write_file(
+            &pandora_inst.join(".minecraft").join("options.txt"),
+            "renderDistance:10\nenableVsync:true\n",
+        );
+
+        let pandora_scraped = scan_pandora_root(&root.join("PandoraLauncher"));
+        assert_eq!(pandora_scraped.len(), 1);
+        assert_eq!(pandora_scraped[0].source, LauncherSource::Pandora);
+        assert_eq!(pandora_scraped[0].instance_name, "26.3");
+        assert_eq!(pandora_scraped[0].mc_version.as_deref(), Some("26.3"));
+        assert_eq!(pandora_scraped[0].loader.as_deref(), Some("Fabric"));
+        assert_eq!(pandora_scraped[0].video.render_distance, Some(10));
+        assert!(
+            pandora_scraped[0]
+                .findings
+                .iter()
+                .any(|f| f.code == "VSYNC_ENABLED")
+        );
+        assert_eq!(LauncherSource::ModrinthApp.to_string(), "Modrinth App");
+        assert_eq!(LauncherSource::Pandora.to_string(), "Pandora Launcher");
     }
 }

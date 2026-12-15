@@ -127,7 +127,14 @@ impl GameSettingsProfile {
         }
     }
 
+    /// Hook commands and the launch environment saved by another OS are
+    /// dropped so they inherit this install's global profile instead
     pub fn from_row(row: SettingProfileRow) -> crate::ClusterResult<Self> {
+        let here = row
+            .saved_on_os
+            .as_deref()
+            .is_none_or(|os| os == std::env::consts::OS);
+        let here_only = |value: Option<String>| value.filter(|_| here);
         Ok(Self {
             name: row.name,
             java_path: row.java_path,
@@ -139,10 +146,10 @@ impl GameSettingsProfile {
             mem_max: row.mem_max.map(|v| v as u32),
             launch_args: row.launch_args,
             game_args: row.game_args,
-            launch_env: row.launch_env,
-            hook_pre: row.hook_pre,
-            hook_wrapper: row.hook_wrapper,
-            hook_post: row.hook_post,
+            launch_env: here_only(row.launch_env),
+            hook_pre: here_only(row.hook_pre),
+            hook_wrapper: here_only(row.hook_wrapper),
+            hook_post: here_only(row.hook_post),
             os_extra: row
                 .os_extra
                 .map(|json| serde_json::from_str(&json))
@@ -182,6 +189,7 @@ impl GameSettingsProfile {
                 .browser_update_mode
                 .map(|mode| mode.as_str().to_string()),
             copy_mod_files: self.copy_mod_files.map(i64::from),
+            saved_on_os: Some(std::env::consts::OS.to_string()),
         })
     }
 }
@@ -240,6 +248,44 @@ mod tests {
         let original: serde_json::Value = serde_json::from_str(stored).unwrap();
 
         assert_eq!(written, original);
+    }
+
+    #[test]
+    fn commands_saved_on_another_os_inherit_this_global() {
+        let mut global = GameSettingsProfile::default_global_profile();
+        global.hook_wrapper = Some("here-wrapper".into());
+        let mut profile = GameSettingsProfile::default_global_profile();
+        profile.name = "Shared".into();
+        profile.java_path = Some("/opt/java/bin/java".into());
+        profile.mem_max = Some(4096);
+        profile.launch_env = Some("__NV_PRIME_RENDER_OFFLOAD=1".into());
+        profile.hook_pre = Some("./pre.sh".into());
+        profile.hook_wrapper = Some("prime-run".into());
+        profile.hook_post = Some("./post.sh".into());
+        let mut row = profile.into_row().unwrap();
+        assert_eq!(row.saved_on_os.as_deref(), Some(std::env::consts::OS));
+
+        for saved_on_os in [None, Some(std::env::consts::OS.to_string())] {
+            row.saved_on_os = saved_on_os;
+            assert_eq!(GameSettingsProfile::from_row(row.clone()).unwrap(), profile);
+        }
+
+        row.saved_on_os = Some("some-other-os".into());
+        let mut foreign = GameSettingsProfile::from_row(row).unwrap();
+        assert_eq!(
+            (
+                &foreign.launch_env,
+                &foreign.hook_pre,
+                &foreign.hook_wrapper,
+                &foreign.hook_post
+            ),
+            (&None, &None, &None, &None)
+        );
+        assert_eq!(foreign.java_path, profile.java_path);
+        assert_eq!(foreign.mem_max, Some(4096));
+
+        foreign.merge_global(&global);
+        assert_eq!(foreign.hook_wrapper.as_deref(), Some("here-wrapper"));
     }
 
     #[test]

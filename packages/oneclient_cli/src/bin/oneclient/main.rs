@@ -11,6 +11,7 @@ use oneclient_cli::{
     Cli, ClusterCommand, Command, LaunchArgs, LogsCommand, ModpackCommand, RecoveryCommand,
     ShareCommand, StorageCommand, WorldCommand,
 };
+use oneclient_core::settings::data_dir;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
@@ -123,10 +124,16 @@ fn confirmation(command: &Command) -> Option<String> {
         Command::Storage(StorageCommand::Move {
             dir, yes: false, ..
         }) => Some(match dir {
-            Some(dir) => format!(
-                "Move the game data folder to {}? If it already holds OneClient data, that data is used instead.",
-                dir.display()
-            ),
+            Some(dir)
+                if data_dir::holds_game_data(dir)
+                    || data_dir::holds_game_data(&dir.join(data_dir::FOLDER_NAME)) =>
+            {
+                format!(
+                    "Switch to the OneClient game data already in {}? Nothing is copied and the current folder is left as it is.",
+                    dir.display()
+                )
+            }
+            Some(dir) => format!("Move the game data folder to {}?", dir.display()),
             None => "Move the game data folder back to the default place?".to_string(),
         }),
         Command::Storage(StorageCommand::DiscardOld { yes: false }) => {

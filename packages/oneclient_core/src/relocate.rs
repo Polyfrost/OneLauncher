@@ -1013,7 +1013,7 @@ mod tests {
 
         let stale = root.join("Old Games");
         state.settings.write().previous_data_dir = Some(stale.clone());
-        let outcome = switch(&state, &planned).await.unwrap();
+        let outcome = relocate(&state, &planned, |_, _| {}).await.unwrap();
         assert!(outcome.switched);
         assert_eq!(outcome.bytes, 0);
         {

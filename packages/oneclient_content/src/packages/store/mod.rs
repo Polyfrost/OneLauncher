@@ -176,11 +176,15 @@ impl PackageStore {
         let file = version.primary_file().ok_or(PackageError::NoPrimaryFile)?;
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
         let hash = polyio::normalize_hash(&file.sha1);
+        let cached = artifact_dao::get_artifact_by_hash(&ctx.db, &hash)
+            .await?
+            .filter(|row| artifact_absolute_path(&row.path).is_ok_and(|path| path.exists()));
+        let file_name = cached.map_or_else(|| file.file_name.clone(), |row| row.file_name);
         let owner = Some((provider_id, project.id.as_str()));
         ensure_name_free(
             &cluster,
             &hash,
-            &file.file_name,
+            &file_name,
             project.content_type,
             owner,
             ctx,

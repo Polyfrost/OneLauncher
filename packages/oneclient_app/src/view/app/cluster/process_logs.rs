@@ -36,6 +36,7 @@ impl Component for ProcessLogs {
         let mut level = use_state(|| LevelFilter::All);
         let mut confirm = use_state(|| None::<Confirm>);
         let mut dump_path = use_state(|| None::<PathBuf>);
+        use_forget_dump_on_close(confirm, dump_path);
         let search_id = use_a11y();
         let filter = use_hook(|| Rc::new(RefCell::new(LiveLogFilter::new())));
 
@@ -87,21 +88,15 @@ impl Component for ProcessLogs {
                 .numbers(numbers)
                 .on_jump(on_jump)
                 .streaming(true)
-                .actions(
-                    rect()
-                        .horizontal()
-                        .spacing(10.)
-                        .cross_align(Alignment::Center)
-                        .maybe_child(dump_button)
-                        .child(viewer_controls(
-                            search,
-                            level,
-                            confirm,
-                            has_log,
-                            output_path.clone().filter(|_| has_log),
-                            search_id,
-                        )),
-                )
+                .actions(viewer_controls(
+                    search,
+                    level,
+                    confirm,
+                    has_log,
+                    output_path.clone().filter(|_| has_log),
+                    search_id,
+                    dump_button,
+                ))
                 .into_element()
         } else {
             *filter.borrow_mut() = LiveLogFilter::new();
@@ -112,24 +107,26 @@ impl Component for ProcessLogs {
             .child(body)
             .maybe_child(
                 (*confirm.read())
-                    .zip(confirm_target(&dump_path.read(), output_path))
+                    .zip(dump_path.read().clone().or(output_path))
                     .map(|(kind, path)| confirm_overlay(kind, confirm, action, upload, path)),
             )
             .into_element()
     }
 }
 
-/// A dump just written is the file being uploaded or cleared, the selected log is
-/// only the fallback while no dump has been taken this session
-fn confirm_target(
-    dump_path: &Option<PathBuf>,
-    output_path: Option<PathBuf>,
-) -> Option<PathBuf> {
-    dump_path.clone().or(output_path)
-}
-
 /// Original line numbers of the visible lines, `None` when unfiltered
 type Numbers = Option<Arc<Vec<usize>>>;
+
+fn use_forget_dump_on_close(
+    confirm: State<Option<Confirm>>,
+    mut dump_path: State<Option<PathBuf>>,
+) {
+    use_side_effect(move || {
+        if confirm.read().is_none() && dump_path.peek().is_some() {
+            dump_path.set(None);
+        }
+    });
+}
 
 struct LiveLogFilter {
     search: String,
@@ -224,22 +221,42 @@ impl LiveLogFilter {
 
 #[cfg(test)]
 mod tests {
+    use freya_testing::TestingRunner;
+
     use super::*;
 
+    type DumpStates = (State<Option<Confirm>>, State<Option<PathBuf>>);
+
+    fn dump_app() -> impl IntoElement {
+        let (confirm, dump_path) = use_consume::<DumpStates>();
+        use_forget_dump_on_close(confirm, dump_path);
+        rect()
+    }
+
     #[test]
-    fn a_requested_dump_is_the_file_that_gets_confirmed() {
+    fn closing_the_dialog_forgets_the_dump() {
+        let (mut test, (mut confirm, dump_path)) = TestingRunner::new(
+            dump_app,
+            Size2D::new(100., 100.),
+            |runner| {
+                runner.provide_root_context(|| {
+                    (
+                        State::create(Some(Confirm::Upload)),
+                        State::create(Some(PathBuf::from("thread-dump.log"))),
+                    )
+                })
+            },
+            1.,
+        );
+        test.sync_and_update();
         assert_eq!(
-            confirm_target(
-                &Some(PathBuf::from("thread-dump.log")),
-                Some(PathBuf::from("latest.log"))
-            ),
+            test.run_in(|| dump_path.peek().clone()),
             Some(PathBuf::from("thread-dump.log"))
         );
-        assert_eq!(
-            confirm_target(&None, Some(PathBuf::from("latest.log"))),
-            Some(PathBuf::from("latest.log"))
-        );
-        assert_eq!(confirm_target(&None, None), None);
+
+        test.run_in(|| confirm.set(None));
+        test.sync_and_update();
+        assert_eq!(test.run_in(|| dump_path.peek().clone()), None);
     }
 
     #[test]

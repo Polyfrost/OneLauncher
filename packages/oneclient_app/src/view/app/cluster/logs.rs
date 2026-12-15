@@ -8,8 +8,8 @@ use oneclient_core::{LogFileInfo, LogKind, LogLevel, LogTrim};
 
 use crate::components::upload_mclogs::UploadToMclogs;
 use crate::components::{
-    Button, Icon, IconType, LogViewer, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea, Segment,
-    SegmentedControl, TextInput, open_folder_button,
+    Button, Dropdown, Icon, IconType, LogViewer, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea,
+    Segment, SegmentedControl, TextInput, open_folder_button,
 };
 use crate::hooks::{
     ClusterLogsQuery, LogAction, UploadLogKeys, UseLogAction, UseUploadLog,
@@ -37,6 +37,14 @@ pub enum LevelFilter {
     Info,
     Debug,
 }
+
+const LEVELS: [LevelFilter; 5] = [
+    LevelFilter::All,
+    LevelFilter::Error,
+    LevelFilter::Warn,
+    LevelFilter::Info,
+    LevelFilter::Debug,
+];
 
 impl LevelFilter {
     pub fn to_level(self) -> Option<LogLevel> {
@@ -132,10 +140,7 @@ impl Component for ClusterLogs {
         let mut selected = use_state(PathBuf::new);
         let search_id = use_a11y();
         let open_game_output = use_hook(try_consume_root_context::<OpenGameOutput>);
-        let dispatch = use_dispatch();
-        let mut dumping = use_state(|| false);
         let running = use_game_snapshot().is_running(cluster_id);
-        let current_cluster = use_reactive(&cluster_id);
 
         // Reads `category` too so switching the picker re-picks a file instead of keeping a stale selection
         use_side_effect(move || {
@@ -278,8 +283,6 @@ impl Component for ClusterLogs {
     }
 }
 
-/// Shared by the Logs page and the Live Log so both capture dumps the same way.
-/// `on_dump` gets the written file and whether it is too long to upload as-is.
 #[derive(PartialEq)]
 pub struct ThreadDumpButton {
     cluster_id: i64,
@@ -450,6 +453,7 @@ pub fn viewer_header(
                     has_log,
                     upload_path,
                     search_id,
+                    None,
                 )),
         )
         .child(
@@ -463,11 +467,12 @@ pub fn viewer_header(
 
 pub fn viewer_controls(
     search: State<String>,
-    level: State<LevelFilter>,
+    mut level: State<LevelFilter>,
     confirm: State<Option<Confirm>>,
     has_log: bool,
     upload_path: Option<PathBuf>,
     search_id: AccessibilityId,
+    dump_button: Option<Element>,
 ) -> impl IntoElement {
     let search_input = {
         let base = TextInput::new(search)
@@ -496,22 +501,19 @@ pub fn viewer_controls(
         .spacing(10.)
         .child(rect().width(Size::flex(1.0)).child(search_input))
         .child(
-            SegmentedControl::new(level)
-                .no_tint()
-                .disabled(!has_log)
-                .segments(
-                    [
-                        LevelFilter::All,
-                        LevelFilter::Error,
-                        LevelFilter::Warn,
-                        LevelFilter::Info,
-                        LevelFilter::Debug,
-                    ]
-                    .into_iter()
-                    .map(|filter| Segment::new(filter).label(filter.label())),
-                )
-                .into_element(),
+            Dropdown::new(
+                level.read().label(),
+                LEVELS.iter().map(|f| f.label().to_string()).collect(),
+            )
+            .width(Size::px(110.))
+            .height(Size::px(34.))
+            .on_select(move |idx: usize| {
+                if has_log && let Some(&filter) = LEVELS.get(idx) {
+                    level.set(filter);
+                }
+            }),
         )
+        .maybe_child(dump_button)
         .child(UploadToMclogs::new(upload_path, confirm))
         .into_element()
 }

@@ -101,6 +101,7 @@ pub struct LauncherSettings {
     pub nightly_bundles: bool,
     pub data_dir: Option<PathBuf>,
     pub previous_data_dir: Option<PathBuf>,
+    pub data_dir_adopted: bool,
 }
 
 impl LauncherSettings {
@@ -178,6 +179,7 @@ impl Default for LauncherSettings {
             nightly_bundles: false,
             data_dir: None,
             previous_data_dir: None,
+            data_dir_adopted: false,
         }
     }
 }

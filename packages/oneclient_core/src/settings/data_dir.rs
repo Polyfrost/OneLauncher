@@ -183,6 +183,7 @@ pub async fn apply(picked: Option<PathBuf>) -> Result<(), String> {
             .await
             .map_err(|err| format!("Couldn't create {}: {err}", checked.path.display()))?;
 
+        settings.data_dir_adopted = holds_game_data(&checked.path);
         settings.data_dir = Some(checked.path.clone());
         chosen = Some(checked.path);
     }

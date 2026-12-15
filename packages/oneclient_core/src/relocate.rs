@@ -153,7 +153,7 @@ async fn weigh(
         ));
     }
 
-    let found = collect(&from, &skipped_names(&from, &to)).await?;
+    let found = collect(&from, &skipped_names(&from)).await?;
     refuse_nested(&from, &found)?;
     let bytes = found.total;
     let available = data_dir::available_space(&to);
@@ -228,11 +228,7 @@ pub async fn relocate(
 
     let _in_progress = InProgress::begin();
 
-    drop_materialized_content(state).await;
-
-    let skip = skipped_names(&plan.from, &plan.to);
-    let found = collect(&plan.from, &skip).await?;
-    refuse_nested(&plan.from, &found)?;
+    let found = source_tree(state, &plan.from).await?;
 
     polyio::create_dir_all(&plan.to)
         .await
@@ -274,6 +270,21 @@ pub async fn relocate(
     })
 }
 
+async fn source_tree(state: &LauncherState, from: &Path) -> Result<Found, String> {
+    let adopted = state.settings.read().data_dir_adopted;
+    if !adopted {
+        drop_materialized_content(state).await;
+    }
+
+    let mut found = collect(from, &skipped_names(from)).await?;
+    refuse_nested(from, &found)?;
+    if adopted {
+        found.leave_out(&materialized_paths(state, from).await);
+    }
+
+    Ok(found)
+}
+
 async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<RelocationOutcome, String> {
     if !data_dir::holds_game_data(&plan.to) || incomplete(&plan.to) {
         return Err(format!(
@@ -282,11 +293,12 @@ async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<Relocati
         ));
     }
 
-    let (settled, previous) = {
+    let (settled, previous, adopted) = {
         let mut settings = state.settings.write();
         (
             settings.data_dir.replace(plan.to.clone()),
             settings.previous_data_dir.take(),
+            std::mem::replace(&mut settings.data_dir_adopted, true),
         )
     };
 
@@ -294,6 +306,7 @@ async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<Relocati
         let mut settings = state.settings.write();
         settings.data_dir = settled;
         settings.previous_data_dir = previous;
+        settings.data_dir_adopted = adopted;
         return Err(format!("Couldn't save your settings: {err}"));
     }
 
@@ -525,11 +538,11 @@ fn busy_reason(state: &LauncherState) -> Option<String> {
     ))
 }
 
-fn skipped_names(from: &Path, to: &Path) -> Vec<OsString> {
+fn skipped_names(from: &Path) -> Vec<OsString> {
     let mut names = database_names();
     names.extend(config_owned_names(from));
     for name in [paths::SETTINGS_FILE, paths::AUTH_FILE].map(OsString::from) {
-        if to.join(&name).exists() && !names.contains(&name) {
+        if !names.contains(&name) {
             names.push(name);
         }
     }
@@ -569,7 +582,7 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
     }
 }
 
-async fn drop_materialized_content(state: &LauncherState) {
+async fn manifest_dirs(state: &LauncherState) -> (Vec<(PathBuf, &'static str)>, Vec<PathBuf>) {
     let mut dirs = Vec::new();
     let mut shared_dirs: Vec<_> = paths::shared_minecraft_dir().into_iter().collect();
 
@@ -592,10 +605,7 @@ async fn drop_materialized_content(state: &LauncherState) {
                 if cluster.uses_dedicated_dir()
                     && let Ok(dir) = cluster.game_dir()
                 {
-                    {
-                        let _manifest = manifest::lock().await;
-                        crate::game::unlink_shared_packs(&dir).await;
-                    }
+                    dirs.push((dir.clone(), manifest::SHARED_PACKS_MANIFEST_NAME));
                     dirs.push((dir, manifest::MANIFEST_NAME));
                 }
             }
@@ -610,7 +620,19 @@ async fn drop_materialized_content(state: &LauncherState) {
         dirs.push((shared.clone(), manifest::GLOBAL_MANIFEST_NAME));
     }
 
+    (dirs, shared_dirs)
+}
+
+async fn drop_materialized_content(state: &LauncherState) {
+    let (dirs, shared_dirs) = manifest_dirs(state).await;
+
     for (dir, manifest_name) in dirs {
+        if manifest_name == manifest::SHARED_PACKS_MANIFEST_NAME {
+            let _manifest = manifest::lock().await;
+            crate::game::unlink_shared_packs(&dir).await;
+            continue;
+        }
+
         let Some(loaded) = manifest::load(&dir, manifest_name).await else {
             continue;
         };
@@ -632,6 +654,28 @@ async fn drop_materialized_content(state: &LauncherState) {
     }
 }
 
+async fn materialized_paths(state: &LauncherState, root: &Path) -> Vec<PathBuf> {
+    let (dirs, _) = manifest_dirs(state).await;
+    let mut out = Vec::new();
+
+    for (dir, manifest_name) in dirs {
+        let Ok(base) = dir.strip_prefix(root) else {
+            continue;
+        };
+
+        if let Some(loaded) = manifest::load(&dir, manifest_name).await {
+            for entry in &loaded.entries {
+                let mut path = base.to_path_buf();
+                path.extend(entry.path.split('/'));
+                out.push(path);
+            }
+        }
+        out.push(base.join(manifest_name));
+    }
+
+    out
+}
+
 #[derive(Debug, Default)]
 struct Found {
     dirs: Vec<PathBuf>,
@@ -639,6 +683,17 @@ struct Found {
     links: Vec<PathBuf>,
     nested: Vec<PathBuf>,
     total: u64,
+}
+
+impl Found {
+    fn leave_out(&mut self, paths: &[PathBuf]) {
+        let kept = |path: &PathBuf| !paths.iter().any(|left| path.starts_with(left));
+
+        self.dirs.retain(kept);
+        self.links.retain(kept);
+        self.files.retain(|(path, _)| kept(path));
+        self.total = self.files.iter().map(|(_, size)| size).sum();
+    }
 }
 
 fn refuse_nested(root: &Path, found: &Found) -> Result<(), String> {
@@ -903,7 +958,8 @@ async fn commit(state: &LauncherState, from: &Path, to: &Path) -> Result<(), Str
     {
         let mut settings = state.settings.write();
         settings.data_dir = Some(to.to_path_buf());
-        settings.previous_data_dir = Some(from.to_path_buf());
+        settings.previous_data_dir =
+            (!std::mem::take(&mut settings.data_dir_adopted)).then(|| from.to_path_buf());
     }
 
     save_current_settings(&state.settings)
@@ -968,8 +1024,11 @@ async fn remove_children_except(dir: &Path, keep: &[OsString]) -> Result<(), Str
 mod tests {
     use super::*;
 
+    static PLACED_FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn a_shared_folder_nobody_uses_forgets_its_links_too() {
+        let _placed = PLACED_FILES.lock().await;
         let state = crate::dev::ephemeral_state().await.unwrap();
         let group = state.clusters.create_shared_group("Emptied").await.unwrap();
         let dir = paths::shared_group_dir(Some(&group)).unwrap();
@@ -1305,28 +1364,109 @@ mod tests {
         assert_eq!(state.settings.read().previous_data_dir, None);
     }
 
-    #[tokio::test]
-    async fn a_move_never_overwrites_settings_or_sign_in_already_there() {
-        let root = polyio::testing::ScratchDir::new("relocate_keep_dest_config");
-        let from = root.join("Adopted");
-        let to = root.join("Home");
-        polyio::create_dir_all(&from).await.unwrap();
-        polyio::create_dir_all(&to).await.unwrap();
+    #[test]
+    fn another_installs_settings_and_sign_in_are_never_copied() {
+        let skipped = skipped_names(Path::new("Adopted"));
+
         for name in [paths::SETTINGS_FILE, paths::AUTH_FILE] {
-            polyio::write(from.join(name), b"theirs".as_slice())
+            assert!(skipped.contains(&OsString::from(name)), "{name} was copied");
+        }
+    }
+
+    #[tokio::test]
+    async fn moving_off_an_adopted_folder_never_offers_to_delete_it() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_adopted_leftovers");
+
+        let shared = root.join("Shared Games");
+        for file in [
+            "clusters/1.21.11 Fabric/mods/sodium.jar",
+            "clusters/1.21.11 Fabric/saves/w/level.dat",
+            paths::SETTINGS_FILE,
+            paths::AUTH_FILE,
+        ] {
+            let path = shared.join(file);
+            polyio::create_dir_all(path.parent().unwrap())
                 .await
                 .unwrap();
+            polyio::write(&path, b"theirs".as_slice()).await.unwrap();
         }
-        polyio::write(to.join(paths::AUTH_FILE), b"mine".as_slice())
-            .await
-            .unwrap();
+        data_dir::write_test_database(&shared).await;
+        let before = snapshot(&shared);
 
-        let skipped = skipped_names(&from, &to);
-        assert!(skipped.contains(&OsString::from(paths::AUTH_FILE)));
-        assert!(
-            !skipped.contains(&OsString::from(paths::SETTINGS_FILE)),
-            "a file the destination lacks is still carried over"
+        let planned = plan(&state, &shared).await.unwrap();
+        relocate(&state, &planned, |_, _| {}).await.unwrap();
+        assert!(state.settings.read().data_dir_adopted);
+
+        let home = root.join("Home");
+        commit(&state, &shared, &home).await.unwrap();
+        {
+            let settings = state.settings.read();
+            assert_eq!(settings.data_dir.as_deref(), Some(home.as_path()));
+            assert_eq!(
+                settings.previous_data_dir, None,
+                "the other install still uses the folder it was moved from"
+            );
+            assert!(
+                !settings.data_dir_adopted,
+                "the new folder is this install's own"
+            );
+        }
+        assert_eq!(discard_leftovers(&state).await.unwrap(), 0);
+        assert_eq!(snapshot(&shared), before, "the adopted folder was touched");
+
+        let next = root.join("Next");
+        commit(&state, &home, &next).await.unwrap();
+        assert_eq!(
+            state.settings.read().previous_data_dir.as_deref(),
+            Some(home.as_path()),
+            "a folder this install filled itself is still offered for clearing"
         );
+    }
+
+    #[tokio::test]
+    async fn moving_off_an_adopted_folder_leaves_its_placed_files_alone() {
+        let _placed = PLACED_FILES.lock().await;
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let from = paths::data_dir().unwrap().to_path_buf();
+        let shared = paths::shared_minecraft_dir().unwrap();
+        for (file, bytes) in [
+            ("resourcepacks/placed.zip", b"placed".as_slice()),
+            ("resourcepacks/own.zip", b"own".as_slice()),
+        ] {
+            let path = shared.join(file);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(&path, bytes).await.unwrap();
+        }
+        manifest::save(
+            &shared,
+            manifest::GLOBAL_MANIFEST_NAME,
+            &manifest::MaterializedManifest::new(
+                1,
+                vec![manifest::ManifestEntry {
+                    path: "resourcepacks/placed.zip".to_string(),
+                    hash: "abc".to_string(),
+                    stamp: None,
+                }],
+            ),
+        )
+        .await;
+        state.settings.write().data_dir_adopted = true;
+        let before = snapshot(&shared);
+
+        let found = source_tree(&state, &from).await.unwrap();
+
+        assert_eq!(snapshot(&shared), before, "the adopted folder was touched");
+        let base = shared.strip_prefix(&from).unwrap();
+        let copies = |relative: &str| {
+            let path = base.join(relative);
+            found.files.iter().any(|(file, _)| *file == path)
+        };
+        assert!(copies("resourcepacks/own.zip"));
+        assert!(!copies("resourcepacks/placed.zip"));
+        assert!(!copies(manifest::GLOBAL_MANIFEST_NAME));
     }
 
     #[test]

@@ -1446,7 +1446,7 @@ impl Actions {
             let imported = off_ui({
                 let state = state.clone();
                 async move {
-                    let report = oneclient_content::packages::PackageStore::import_picked_files(
+                    let report = oneclient_content::packages::PackageStore::import_local_files(
                         &files,
                         cluster_id,
                         &state.services.content(),
@@ -2720,13 +2720,6 @@ fn notify_import(events: &oneclient_events::EventBus, report: &LocalImportReport
         body = tf(
             "oneclient.actions.local_import.with_failed",
             &[&body, &failed],
-        );
-    }
-
-    if !report.switched_off.is_empty() {
-        body = tf(
-            "oneclient.actions.local_import.switched_off",
-            &[&body, &report.switched_off.join(", ")],
         );
     }
 

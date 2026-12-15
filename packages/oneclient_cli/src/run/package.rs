@@ -576,7 +576,7 @@ pub(super) async fn run(
                 .into_iter()
                 .map(|file| (dunce::canonicalize(&file).unwrap_or(file), kind))
                 .collect();
-            let report = PackageStore::import_picked_files(&files, cluster.id, &ctx).await?;
+            let report = PackageStore::import_local_files(&files, cluster.id, &ctx).await?;
             let mut deferred = false;
             for row in &report.imported {
                 let live = PackageStore::sync_live_content(cluster.id, row, &ctx)
@@ -593,13 +593,6 @@ pub(super) async fn run(
                     "{} {}: {err}",
                     warn("Could not add"),
                     path.display()
-                ));
-            }
-            if !report.switched_off.is_empty() {
-                out.line(format!(
-                    "{} {}, which clash with or repeat mods OneClient already ships",
-                    warn("Turned off"),
-                    report.switched_off.join(", ")
                 ));
             }
             if deferred && state.games.is_active(cluster.id) {

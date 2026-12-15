@@ -632,6 +632,11 @@ async fn import_external(
                 report.files_skipped.join(", ")
             )));
         }
+        if report.mods_only {
+            out.line(dim(
+                "  Only mods came over; worlds and settings were left where they are",
+            ));
+        }
         if !report.parts_skipped.is_empty() {
             out.line(dim(format!(
                 "  Not carried over: {}",

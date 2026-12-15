@@ -3,8 +3,8 @@ mod common;
 use oneclient_common::domain::GameLoader;
 use oneclient_content::packages::PackageStore;
 use oneclient_core::{
-    ImportChoices, discard_instance_archive, import_external_instance, is_instance_archive,
-    open_instance_archive,
+    ImportChoices, detect_external_folder, discard_instance_archive, import_external_instance,
+    is_instance_archive, open_instance_archive,
 };
 
 fn jar(tag: &str) -> Vec<u8> {
@@ -468,4 +468,73 @@ async fn a_zip_with_several_instances_yields_all_of_them_and_moves_their_files()
     );
 
     discard_instance_archive(&opened.workdir).await;
+}
+
+fn snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[tokio::test]
+async fn a_lunar_version_folder_imports_only_its_own_mods_and_leaves_lunar_untouched() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let scratch = polyio::testing::ScratchDir::new("lunar-import");
+    let root = scratch.path().join(".lunarclient");
+    let profile = root.join("profiles/optimized");
+    for (file, bytes) in [
+        ("mods/fabric-1.21.1/sodium.jar", jar("sodium")),
+        ("mods/fabric-1.21.1/zoom.jar.disabled", jar("zoom")),
+        ("mods/fabric-1.21.1/dependencies/lib.jar", jar("lib")),
+        ("mods/fabric-1.20.1/noisium.jar", jar("noisium")),
+        ("options.txt", b"key_key.jump:key.keyboard.space".to_vec()),
+    ] {
+        let path = profile.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let before = snapshot(&root);
+
+    let detection = detect_external_folder(root.clone()).await.unwrap().unwrap();
+    let instance = detection
+        .instances
+        .iter()
+        .find(|instance| instance.mc_version == "1.21.1")
+        .unwrap();
+    assert_eq!(instance.game_dir, profile.join("mods/fabric-1.21.1"));
+    let choices = ImportChoices {
+        move_files: true,
+        ..ImportChoices::default()
+    };
+    let report = import_external_instance(&state, instance, &choices, None)
+        .await
+        .unwrap();
+
+    assert_eq!(snapshot(&root), before, "nothing in .lunarclient changes");
+    let cluster = state.clusters.get(report.cluster_id).await.unwrap();
+    assert_eq!(cluster.mc_loader, GameLoader::Fabric);
+    let mut mods: Vec<String> =
+        PackageStore::list_linked_artifacts(cluster.id, &state.services.content())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|link| link.cluster_file_name)
+            .collect();
+    mods.sort();
+    assert_eq!(mods, ["sodium.jar", "zoom.jar"]);
+    let game_dir = cluster.game_dir().unwrap();
+    assert!(!game_dir.join("sodium.jar").exists());
+    assert!(!game_dir.join("dependencies").exists());
+    assert!(!game_dir.join("mods/dependencies").exists());
 }

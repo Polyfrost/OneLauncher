@@ -8,8 +8,6 @@ use std::time::Duration;
 use freya::animation::{AnimNum, Ease, Function, OnCreation, use_animation};
 use freya::prelude::*;
 use freya::router::use_route;
-use oneclient_common::domain::GameLoader;
-use oneclient_common::version::parse_mc_version;
 use oneclient_content::modpacks::detect_format;
 use oneclient_content::packages::ContentType;
 use oneclient_core::clusters::Cluster;
@@ -70,103 +68,7 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn folder_content_type(dir: &Path) -> Option<ContentType> {
-    ContentType::from_folder_name(dir.file_name()?.to_str()?)
-        .filter(|content_type| IMPORTABLE.contains(content_type))
-}
-
-/// A dropped game folder (a Lunar Client profile, a `.minecraft`) stands for
-/// the archives in its content folders; a content folder for its own. Mods
-/// are also read from the newest version folder one level down, where Lunar
-/// keeps them (`mods/fabric-1.21`)
-async fn expand_dropped_folder(dir: &Path) -> Vec<PathBuf> {
-    let folders: Vec<(PathBuf, ContentType)> = match folder_content_type(dir) {
-        Some(content_type) => vec![(dir.to_path_buf(), content_type)],
-        None if versioned_mods_dir(dir).is_some() => vec![(dir.to_path_buf(), ContentType::Mod)],
-        None => {
-            let mut folders = Vec::new();
-            if let Ok(mut entries) = polyio::read_dir(dir).await {
-                while let Ok(Some(entry)) = entries.next_entry().await {
-                    let path = entry.path();
-                    if let Some(content_type) = folder_content_type(&path) {
-                        folders.push((path, content_type));
-                    }
-                }
-            }
-            folders
-        }
-    };
-    let mut files = Vec::new();
-    for (folder, content_type) in folders {
-        let mut sources = vec![folder.clone()];
-        if content_type == ContentType::Mod {
-            sources.extend(versioned_subfolders(&folder).await);
-        }
-        for source in sources {
-            files.extend(
-                oneclient_core::list_content_archives(&source, content_type)
-                    .await
-                    .unwrap_or_default(),
-            );
-        }
-    }
-    files.sort();
-    files
-}
-
-fn mc_version_key(version: &str) -> Option<(u32, u32, u32)> {
-    let version = parse_mc_version(version)?;
-    Some((
-        version.major,
-        version.minor.unwrap_or(0),
-        version.patch.unwrap_or(0),
-    ))
-}
-
-fn version_folder_target(name: &str) -> Option<(Option<GameLoader>, (u32, u32, u32))> {
-    let (loader, version) = name.rsplit_once('-').unwrap_or(("", name));
-    Some((loader.parse().ok(), mc_version_key(version)?))
-}
-
-fn versioned_mods_dir(dir: &Path) -> Option<(Option<GameLoader>, (u32, u32, u32))> {
-    if dir.parent().and_then(folder_content_type) != Some(ContentType::Mod) {
-        return None;
-    }
-    version_folder_target(dir.file_name()?.to_str()?)
-}
-
-fn versioned_mods_target(path: &Path) -> Option<(Option<GameLoader>, (u32, u32, u32))> {
-    versioned_mods_dir(path.parent()?)
-}
-
-fn fits_destination(path: &Path, mc_loader: GameLoader, mc_version: &str) -> bool {
-    versioned_mods_target(path).is_none_or(|(loader, version)| {
-        loader.is_none_or(|loader| mc_loader.compatible_with(loader))
-            && mc_version_key(mc_version) == Some(version)
-    })
-}
-
-async fn versioned_subfolders(mods: &Path) -> Vec<PathBuf> {
-    let mut folders = Vec::new();
-    let Ok(mut entries) = polyio::read_dir(mods).await else {
-        return folders;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        let versioned = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(version_folder_target)
-            .is_some();
-        if versioned && polyio::stat(&path).await.is_ok_and(|m| m.is_dir()) {
-            folders.push(path);
-        }
-    }
-    folders
-}
-
-/// Precedence `.jar` is always a mod then the folder it sits in then the
-/// current route then a name sniff
+/// Precedence `.jar` is always a mod then the current route then a name sniff
 fn infer_content_type(
     path: &Path,
     route_type: Option<ContentType>,
@@ -174,13 +76,6 @@ fn infer_content_type(
 ) -> Option<ContentType> {
     if extension(path).as_deref() == Some("jar") {
         return mod_loader.then_some(ContentType::Mod);
-    }
-    let folder_type = path
-        .parent()
-        .and_then(folder_content_type)
-        .or_else(|| versioned_mods_target(path).map(|_| ContentType::Mod));
-    if let Some(folder_type) = folder_type {
-        return (mod_loader || !folder_type.needs_mod_loader()).then_some(folder_type);
     }
     if let Some(route_type) = route_type {
         if mod_loader || !route_type.needs_mod_loader() {
@@ -206,7 +101,6 @@ pub fn accept_drop(
     paths: &[PathBuf],
     mut pending: State<Vec<PathBuf>>,
     mut modpacks: State<Vec<PathBuf>>,
-    dispatch: &crate::Actions,
 ) {
     for path in paths {
         match extension(path).as_deref() {
@@ -224,25 +118,6 @@ pub fn accept_drop(
                         modpacks.write().push(path);
                     } else {
                         pending.write().push(path);
-                    }
-                });
-            }
-            _ if path.is_dir() => {
-                let dir = path.clone();
-                let dispatch = dispatch.clone();
-                spawn(async move {
-                    let probe = dir.clone();
-                    let files = off_ui(async move { expand_dropped_folder(&probe).await }).await;
-                    if files.is_empty() {
-                        dispatch
-                            .notify(t("oneclient.components.file_drop.empty_folder.title"))
-                            .body(tf(
-                                "oneclient.components.file_drop.empty_folder.body",
-                                &[&file_name(&dir)],
-                            ))
-                            .send();
-                    } else {
-                        pending.write().extend(files);
                     }
                 });
             }
@@ -542,15 +417,6 @@ fn prompt_body(
 
     let destination = clusters.get(cluster_idx);
     let mod_loader = destination.is_none_or(|c| !c.lacks_mod_loader());
-    let dropped = files.len();
-    let files: Vec<PathBuf> = files
-        .iter()
-        .filter(|path| {
-            destination.is_none_or(|c| fits_destination(path, c.mc_loader, &c.mc_version))
-        })
-        .cloned()
-        .collect();
-    let other_version = dropped - files.len();
 
     let mut rejected: Vec<PathBuf> = Vec::new();
     let resolved: Vec<(PathBuf, ContentType)> = files
@@ -647,15 +513,6 @@ fn prompt_body(
                 .then(|| world_field(worlds, world.as_deref(), cluster_id, remembered_world)),
         )
         .child(file_field(&resolved, &rejected, mod_loader, overrides))
-        .maybe_child((other_version > 0).then(|| {
-            label()
-                .text(tf(
-                    "oneclient.components.file_drop.other_version",
-                    &[&other_version],
-                ))
-                .font_size(text_size(12.))
-                .color(colors::fg_secondary())
-        }))
         .child(
             rect()
                 .horizontal()
@@ -841,152 +698,4 @@ fn file_row(
                 .color(colors::fg_primary()),
         )
         .child(control)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("oneclient-file-drop-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[tokio::test]
-    async fn game_folder_expands_to_its_content() {
-        let profile = scratch("profile");
-        for dir in [
-            "mods",
-            "ResourcePacks",
-            "shaderpacks",
-            "config",
-            "mods/nested.jar",
-            "mods/fabric-1.20.4",
-            "mods/fabric-1.21",
-            "mods/fabric-1.21/deep/skipped.jar",
-            "mods/fabric-1.21.4",
-            "mods/backup",
-        ] {
-            fs::create_dir_all(profile.join(dir)).unwrap();
-        }
-        for file in [
-            "mods/sodium.jar",
-            "mods/notes.txt",
-            "mods/fabric-1.20.4/old.jar",
-            "mods/fabric-1.21/lithium.jar",
-            "mods/fabric-1.21.4/iris.jar",
-            "mods/backup/stale.jar",
-            "ResourcePacks/faithful.zip",
-            "shaderpacks/complementary.ZIP",
-            "config/sodium.jar",
-            "options.txt",
-        ] {
-            fs::write(profile.join(file), b"x").unwrap();
-        }
-
-        let files = expand_dropped_folder(&profile).await;
-        let names: Vec<_> = files
-            .iter()
-            .map(|path| path.strip_prefix(&profile).unwrap().to_path_buf())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                Path::new("ResourcePacks/faithful.zip"),
-                Path::new("mods/fabric-1.20.4/old.jar"),
-                Path::new("mods/fabric-1.21/lithium.jar"),
-                Path::new("mods/fabric-1.21.4/iris.jar"),
-                Path::new("mods/sodium.jar"),
-                Path::new("shaderpacks/complementary.ZIP"),
-            ]
-        );
-
-        assert_eq!(
-            expand_dropped_folder(&profile.join("mods")).await,
-            [
-                profile.join("mods/fabric-1.20.4/old.jar"),
-                profile.join("mods/fabric-1.21/lithium.jar"),
-                profile.join("mods/fabric-1.21.4/iris.jar"),
-                profile.join("mods/sodium.jar")
-            ]
-        );
-        assert!(
-            expand_dropped_folder(&profile.join("config"))
-                .await
-                .is_empty()
-        );
-        fs::remove_dir_all(&profile).unwrap();
-    }
-
-    #[tokio::test]
-    async fn lone_version_folder_is_imported() {
-        let profile = scratch("lone");
-        fs::create_dir_all(profile.join("mods/fabric-1.21.11")).unwrap();
-        fs::write(profile.join("mods/fabric-1.21.11/sodium.jar"), b"x").unwrap();
-
-        assert_eq!(
-            expand_dropped_folder(&profile).await,
-            [profile.join("mods/fabric-1.21.11/sodium.jar")]
-        );
-        assert_eq!(
-            expand_dropped_folder(&profile.join("mods/fabric-1.21.11")).await,
-            [profile.join("mods/fabric-1.21.11/sodium.jar")]
-        );
-        fs::remove_dir_all(&profile).unwrap();
-    }
-
-    #[test]
-    fn version_folder_must_match_destination() {
-        let mods = Path::new("profile").join("mods");
-        let fabric_121 = mods.join("fabric-1.21").join("lithium.jar");
-        assert!(fits_destination(&fabric_121, GameLoader::Fabric, "1.21"));
-        assert!(fits_destination(&fabric_121, GameLoader::Fabric, "1.21.0"));
-        assert!(fits_destination(&fabric_121, GameLoader::Quilt, "1.21"));
-        assert!(!fits_destination(&fabric_121, GameLoader::Fabric, "1.21.4"));
-        assert!(!fits_destination(&fabric_121, GameLoader::NeoForge, "1.21"));
-        assert!(fits_destination(
-            &mods.join("1.20.1").join("a.jar"),
-            GameLoader::Forge,
-            "1.20.1"
-        ));
-        assert!(fits_destination(
-            &mods.join("a.jar"),
-            GameLoader::Fabric,
-            "1.8.9"
-        ));
-        assert!(fits_destination(
-            &Path::new("downloads").join("fabric-1.21").join("a.jar"),
-            GameLoader::Fabric,
-            "1.8.9"
-        ));
-
-        let zip = mods.join("forge-1.12.2").join("old.zip");
-        assert_eq!(
-            infer_content_type(&zip, Some(ContentType::ResourcePack), true),
-            Some(ContentType::Mod)
-        );
-    }
-
-    #[test]
-    fn folder_picks_content_type_over_route() {
-        let shader = Path::new("profile").join("shaderpacks").join("pack.zip");
-        assert_eq!(
-            infer_content_type(&shader, Some(ContentType::Mod), true),
-            Some(ContentType::Shader)
-        );
-        assert_eq!(
-            infer_content_type(&shader, Some(ContentType::ResourcePack), false),
-            None
-        );
-        let pack = Path::new("profile").join("ResourcePacks").join("pack.zip");
-        assert_eq!(
-            infer_content_type(&pack, Some(ContentType::Mod), true),
-            Some(ContentType::ResourcePack)
-        );
-    }
 }

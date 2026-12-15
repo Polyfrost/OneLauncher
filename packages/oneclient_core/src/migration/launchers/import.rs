@@ -85,6 +85,7 @@ pub struct ExternalImportReport {
     /// for it, were left out rather than stop the game from starting
     pub jvm_args_dropped_for: Option<u32>,
     pub parts_skipped: Vec<String>,
+    pub mods_only: bool,
 }
 
 /// What the import does about Java, decided before any settings are written
@@ -214,7 +215,7 @@ pub async fn import_instance(
     let mut status = ImportStatus::new(progress);
     status.stage(format!("Reading {}", instance.name));
     let staging = polyio::tempdir().await?;
-    let mut scanned = scan_content(&instance.game_dir).await;
+    let mut scanned = scan_content(instance).await;
     let found = scanned.files.len();
     scanned
         .files
@@ -276,6 +277,7 @@ pub async fn import_instance(
             report.mods_left_out += left_out;
             report.cluster_name = cluster.name.clone();
             report.parts_skipped = instance.skipped_parts.clone();
+            report.mods_only = instance.mods_only();
             tracing::info!(
                 cluster_id = cluster.id,
                 imported = report.content_imported,
@@ -397,7 +399,7 @@ async fn populate(
     let game_dir = cluster.game_dir()?;
     polyio::create_dir_all(&game_dir).await?;
     status.stage("Copying worlds and settings");
-    if instance.game_dir.is_dir() {
+    if !instance.mods_only() && instance.game_dir.is_dir() {
         let source = instance.game_dir.as_path();
         if choices.move_files {
             move_tree(source, &game_dir, &mut report.files_skipped).await;
@@ -803,90 +805,95 @@ fn is_archive(content_type: ContentType, name: &str) -> bool {
 
 /// Never fails: a file that cannot be read is listed in `unreadable` so one
 /// bad jar does not stop the rest of the instance from coming over
-async fn scan_content(game_dir: &Path) -> ScannedContent {
-    scan_folders(game_dir, CONTENT_FOLDERS).await
+async fn scan_content(instance: &ExternalInstance) -> ScannedContent {
+    if instance.mods_only() {
+        let mut scanned = ScannedContent::default();
+        scan_folder(&mut scanned, &instance.game_dir, ContentType::Mod).await;
+        return scanned;
+    }
+    scan_folders(&instance.game_dir, CONTENT_FOLDERS).await
 }
 
 pub(super) async fn scan_folders(game_dir: &Path, folders: &[ContentType]) -> ScannedContent {
     let mut scanned = ScannedContent::default();
-
     for content_type in folders.iter().copied() {
         let folder = game_dir.join(content_type.folder_name());
-        if !folder.is_dir() {
-            continue;
+        if folder.is_dir() {
+            scan_folder(&mut scanned, &folder, content_type).await;
         }
+    }
+    scanned
+}
 
-        let mut entries = match polyio::read_dir(&folder).await {
-            Ok(entries) => entries,
+async fn scan_folder(scanned: &mut ScannedContent, folder: &Path, content_type: ContentType) {
+    let mut entries = match polyio::read_dir(folder).await {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::debug!(folder = %folder.display(), error = %err, "could not list content folder");
+            scanned
+                .unreadable
+                .push(content_type.folder_name().to_string());
+            return;
+        }
+    };
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
             Err(err) => {
                 tracing::debug!(folder = %folder.display(), error = %err, "could not list content folder");
                 scanned
                     .unreadable
                     .push(content_type.folder_name().to_string());
+                break;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let relative = format!("{}/{name}", content_type.folder_name());
+
+        if content_type == ContentType::Mod
+            && MODS_SKIP
+                .iter()
+                .any(|skip| skip.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+
+        // Follows links: a linked jar or pack folder is the user's real content
+        let metadata = match tokio::fs::metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                tracing::debug!(path = %path.display(), error = %err, "could not read content entry");
+                scanned.unreadable.push(relative);
                 continue;
             }
         };
-        loop {
-            let entry = match entries.next_entry().await {
-                Ok(Some(entry)) => entry,
-                Ok(None) => break,
-                Err(err) => {
-                    tracing::debug!(folder = %folder.display(), error = %err, "could not list content folder");
-                    scanned
-                        .unreadable
-                        .push(content_type.folder_name().to_string());
-                    break;
+
+        if metadata.is_file() && is_archive(content_type, &name) {
+            match hash_file(&path, false).await {
+                Ok((hash, _)) => {
+                    let hash = polyio::normalize_hash(&hash);
+                    scanned.present.insert(hash.clone());
+                    scanned.files.push(LocalContent {
+                        enabled: !name.to_ascii_lowercase().ends_with(DISABLED_SUFFIX),
+                        hash,
+                        import_path: path.clone(),
+                        path,
+                        content_type,
+                    });
                 }
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let path = entry.path();
-            let relative = format!("{}/{name}", content_type.folder_name());
-
-            if content_type == ContentType::Mod
-                && MODS_SKIP
-                    .iter()
-                    .any(|skip| skip.eq_ignore_ascii_case(&name))
-            {
-                continue;
-            }
-
-            // Follows links: a linked jar or pack folder is the user's real content
-            let metadata = match tokio::fs::metadata(&path).await {
-                Ok(metadata) => metadata,
                 Err(err) => {
-                    tracing::debug!(path = %path.display(), error = %err, "could not read content entry");
+                    tracing::debug!(path = %path.display(), error = %err, "could not hash content file");
                     scanned.unreadable.push(relative);
-                    continue;
                 }
-            };
-
-            if metadata.is_file() && is_archive(content_type, &name) {
-                match hash_file(&path, false).await {
-                    Ok((hash, _)) => {
-                        let hash = polyio::normalize_hash(&hash);
-                        scanned.present.insert(hash.clone());
-                        scanned.files.push(LocalContent {
-                            enabled: !name.to_ascii_lowercase().ends_with(DISABLED_SUFFIX),
-                            hash,
-                            import_path: path.clone(),
-                            path,
-                            content_type,
-                        });
-                    }
-                    Err(err) => {
-                        tracing::debug!(path = %path.display(), error = %err, "could not hash content file");
-                        scanned.unreadable.push(relative);
-                    }
-                }
-            } else if metadata.is_file() || metadata.is_dir() {
-                scanned
-                    .loose
-                    .push(PathBuf::from(content_type.folder_name()).join(&name));
             }
+        } else if metadata.is_file() || metadata.is_dir() {
+            scanned
+                .loose
+                .push(PathBuf::from(content_type.folder_name()).join(&name));
         }
     }
-
-    scanned
 }
 
 #[derive(Debug, Clone)]
@@ -907,7 +914,23 @@ pub(super) struct ModFile {
 }
 
 pub(super) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
-    let root = game_dir.join(ContentType::Mod.folder_name());
+    list_mod_files_in(
+        &game_dir.join(ContentType::Mod.folder_name()),
+        MOD_JAR_DEPTH,
+    )
+    .await
+}
+
+pub(super) async fn instance_mod_files(instance: &ExternalInstance) -> Vec<ModFile> {
+    if instance.mods_only() {
+        list_mod_files_in(&instance.game_dir, 0).await
+    } else {
+        list_mod_files(&instance.game_dir).await
+    }
+}
+
+pub(super) async fn list_mod_files_in(root: &Path, max_depth: usize) -> Vec<ModFile> {
+    let root = root.to_path_buf();
     let mut pending = vec![(root.clone(), 0usize)];
     let mut files = Vec::new();
 
@@ -929,7 +952,7 @@ pub(super) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
                 continue;
             };
             if metadata.is_dir() {
-                if depth < MOD_JAR_DEPTH {
+                if depth < max_depth {
                     pending.push((path, depth + 1));
                 }
                 continue;
@@ -959,7 +982,8 @@ pub(super) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
     files
 }
 
-pub(super) async fn scan_mod_jars(game_dir: &Path) -> Vec<ModJar> {
+#[cfg(test)]
+async fn scan_mod_jars(game_dir: &Path) -> Vec<ModJar> {
     hash_mod_files(list_mod_files(game_dir).await).await
 }
 
@@ -1234,7 +1258,7 @@ mod tests {
             .collect();
         assert_eq!(skip.len(), 2);
 
-        let mut scanned = scan_content(&source).await;
+        let mut scanned = scan_folders(&source, CONTENT_FOLDERS).await;
         scanned.files.retain(|file| !skip.contains(&file.hash));
         let dropped = drop_skipped_nested_mods(&source, &dest, &skip).await;
 
@@ -1329,7 +1353,7 @@ mod tests {
             touch(root.join(file)).await;
         }
 
-        let scanned = scan_content(root).await;
+        let scanned = scan_folders(root, CONTENT_FOLDERS).await;
 
         let mut stored: Vec<(String, bool)> = scanned
             .files
@@ -1462,7 +1486,7 @@ mod tests {
         touch(src.dir_path().join("mods/old.jar.DISABLED")).await;
         touch(src.dir_path().join("mods/live.jar")).await;
 
-        let mut scanned = scan_content(src.dir_path()).await;
+        let mut scanned = scan_folders(src.dir_path(), CONTENT_FOLDERS).await;
         stage_disabled(&mut scanned, staging.dir_path()).await;
 
         assert!(scanned.unreadable.is_empty());

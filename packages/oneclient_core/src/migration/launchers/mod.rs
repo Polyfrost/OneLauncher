@@ -1,5 +1,5 @@
 //! Imports instances from third-party launchers (Prism and its MultiMC
-//! relatives, the Modrinth App)
+//! relatives, the Modrinth App, Lunar Client)
 //!
 //! Unlike the onboarding migration these never map onto OneClient's curated
 //! clusters: every imported instance becomes its own isolated cluster with its
@@ -9,6 +9,7 @@ mod archive;
 mod import;
 mod ini;
 mod java;
+pub mod lunar;
 pub mod modrinth_app;
 pub mod prism;
 mod screen;
@@ -36,6 +37,7 @@ pub enum ExternalLauncher {
     PolyMc,
     MultiMc,
     ModrinthApp,
+    LunarClient,
 }
 
 impl ExternalLauncher {
@@ -45,6 +47,7 @@ impl ExternalLauncher {
             Self::PolyMc => "polymc",
             Self::MultiMc => "multimc",
             Self::ModrinthApp => "modrinth_app",
+            Self::LunarClient => "lunar_client",
         }
     }
 
@@ -54,6 +57,7 @@ impl ExternalLauncher {
             Self::PolyMc => "PolyMC",
             Self::MultiMc => "MultiMC",
             Self::ModrinthApp => "Modrinth App",
+            Self::LunarClient => "Lunar Client",
         }
     }
 }
@@ -125,6 +129,14 @@ pub struct ExternalInstance {
     pub skipped_parts: Vec<String>,
 }
 
+impl ExternalInstance {
+    /// Lunar Client's `game_dir` is the folder of one game version's mods;
+    /// nothing else in it belongs to the instance
+    pub(super) fn mods_only(&self) -> bool {
+        self.launcher == ExternalLauncher::LunarClient
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalDetection {
     pub launcher: ExternalLauncher,
@@ -182,6 +194,21 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
         }
     }
 
+    for root in lunar::default_roots() {
+        match lunar::detect_at(&root).await {
+            Ok(Some(detection)) if !detection.instances.is_empty() => found.push(detection),
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(root = %root.display(), error = %err, "could not read Lunar Client install");
+                found.push(ExternalDetection::unreadable(
+                    ExternalLauncher::LunarClient,
+                    root,
+                    &err,
+                ));
+            }
+        }
+    }
+
     found
 }
 
@@ -193,6 +220,9 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
     }
     if let Some(launcher) = prism::looks_like_root(&root) {
         return prism::detect_at(launcher, &root).await;
+    }
+    if lunar::looks_like_root(&root) {
+        return lunar::detect_at(&root).await;
     }
     Ok(None)
 }

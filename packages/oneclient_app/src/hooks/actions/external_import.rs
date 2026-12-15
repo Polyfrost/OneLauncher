@@ -746,6 +746,13 @@ fn notify_summary(actions: &Actions, imported: &[ExternalImportReport], unavaila
         body.push_str(t("oneclient.actions.external_import.summary.blocked"));
     }
     for report in imported {
+        if report.mods_only {
+            body.push(' ');
+            body.push_str(&tf(
+                "oneclient.actions.external_import.summary.mods_only",
+                &[&report.cluster_name],
+            ));
+        }
         if !report.parts_skipped.is_empty() {
             body.push(' ');
             body.push_str(&tf(

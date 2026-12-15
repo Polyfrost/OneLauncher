@@ -26,7 +26,6 @@ use oneclient_db::models::{ArtifactRow, ClusterRow, SeenStatus};
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 // `paths` alone is this module's own cache-path helpers
-use super::bad_mods::BadModList;
 use super::error::PackageError;
 use super::file_identity::FileIdentity;
 use super::types::{
@@ -40,7 +39,6 @@ use oneclient_common::paths as common_paths;
 use oneclient_common::strip_formatting;
 use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub struct PackageStore;
@@ -51,8 +49,6 @@ pub struct PackageStore;
 pub struct LocalImportReport {
     pub imported: Vec<ArtifactRow>,
     pub failed: Vec<(PathBuf, ContentError)>,
-    /// Names of the mods turned off by [`PackageStore::import_picked_files`]
-    pub switched_off: Vec<String>,
 }
 
 impl PackageStore {
@@ -580,75 +576,6 @@ impl PackageStore {
         Ok(report)
     }
 
-    /// Files the user picked by hand, as from a drop or Add from file. On the
-    /// clusters OneClient manages, imported mods on the bad mods list are
-    /// turned off, as installing them from the browser is refused there. Mods
-    /// from another client often clash with or repeat a bundled mod (More
-    /// Culling, Noisium)
-    #[tracing::instrument(level = "debug", skip(files, ctx), fields(files = files.len()))]
-    pub async fn import_picked_files(
-        files: &[(PathBuf, ContentType)],
-        cluster_id: i64,
-        ctx: &ContentCtx,
-    ) -> ContentResult<LocalImportReport> {
-        let mut report = Self::import_local_files(files, cluster_id, ctx).await?;
-        report.switched_off = Self::switch_off_flagged_mods(cluster_id, &report.imported, ctx)
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!(cluster_id, error = %err, "could not screen imported mods");
-                Vec::new()
-            });
-        Ok(report)
-    }
-
-    async fn switch_off_flagged_mods(
-        cluster_id: i64,
-        imported: &[ArtifactRow],
-        ctx: &ContentCtx,
-    ) -> ContentResult<Vec<String>> {
-        let mods: Vec<&ArtifactRow> = imported
-            .iter()
-            .filter(|row| ContentType::from_repr(row.content_type as u8) == Some(ContentType::Mod))
-            .collect();
-        if mods.is_empty() || Self::get_cluster(cluster_id, ctx).await?.user_created != 0 {
-            return Ok(Vec::new());
-        }
-        let list = super::load_bad_mods(ctx).await;
-        if list.bad_mods.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut flagged = Vec::new();
-        let mut unmatched = Vec::new();
-        for row in mods {
-            let release = artifact_dao::get_release_by_hash(&ctx.db, &row.hash)
-                .await
-                .ok()
-                .flatten();
-            let project = release.as_ref().and_then(|release| {
-                let provider = ProviderId::from_repr(u8::try_from(release.provider).ok()?)?;
-                Some((provider, release.project_id.clone()))
-            });
-            if is_flagged(&list, &row.hash, project.as_ref()) {
-                let name = release.map_or_else(|| row.file_name.clone(), |r| r.display_name);
-                flagged.push((row.hash.clone(), name));
-            } else {
-                unmatched.push((row, project));
-            }
-        }
-        if list.has_name_only_entries() {
-            flagged.extend(flagged_by_name(&list, &unmatched, ctx).await);
-        }
-        if flagged.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let (hashes, names): (Vec<String>, Vec<String>) = flagged.into_iter().unzip();
-        tracing::info!(cluster_id, mods = ?names, "switching off imported mods on the bad mods list");
-        Self::disable_artifacts(cluster_id, &hashes, &[], ctx).await?;
-        Ok(names)
-    }
-
     #[tracing::instrument(level = "debug", skip(artifacts, ctx), fields(files = artifacts.len()))]
     pub async fn describe_artifacts(artifacts: &[(ArtifactRow, ContentType)], ctx: &ContentCtx) {
         describe_imports(artifacts, ctx).await;
@@ -738,67 +665,6 @@ pub async fn cache_local_file(
     ensure_not_folder(path).await?;
     let hash = normalize_hash(&sha1_file(path).await?);
     cache_hashed_file(path, &hash, content_type, ctx).await
-}
-
-fn is_flagged(list: &BadModList, hash: &str, project: Option<&(ProviderId, String)>) -> bool {
-    list.find(hash).is_some()
-        || project.is_some_and(|(provider, id)| list.find_project(*provider, id).is_some())
-}
-
-/// Name and author entries need the project's name and team, so identified
-/// mods are fetched in one request per provider and the rest are matched
-/// against the name and authors their own manifest gave
-async fn flagged_by_name(
-    list: &BadModList,
-    unmatched: &[(&ArtifactRow, Option<(ProviderId, String)>)],
-    ctx: &ContentCtx,
-) -> Vec<(String, String)> {
-    let mut ids: HashMap<ProviderId, Vec<String>> = HashMap::new();
-    for (provider, id) in unmatched.iter().filter_map(|(_, project)| project.as_ref()) {
-        ids.entry(*provider).or_default().push(id.clone());
-    }
-    let mut projects = HashMap::new();
-    for (provider_id, ids) in ids {
-        let fetched = match ctx.providers.get(provider_id) {
-            Ok(provider) => provider.get_projects(&ids, ctx).await,
-            Err(err) => Err(err),
-        };
-        match fetched {
-            Ok(fetched) => projects.extend(
-                fetched
-                    .into_iter()
-                    .map(|project| ((provider_id, project.id.clone()), project)),
-            ),
-            Err(err) => {
-                tracing::warn!(%err, ?provider_id, "could not fetch imported mods for screening")
-            }
-        }
-    }
-
-    let local_hashes: Vec<String> = unmatched
-        .iter()
-        .filter(|(_, project)| project.is_none())
-        .map(|(row, _)| row.hash.clone())
-        .collect();
-    let local =
-        metadata_cache::read_cached_package_meta(ctx, ProviderId::Local, &local_hashes).await;
-
-    unmatched
-        .iter()
-        .filter_map(|(row, project)| match project {
-            Some(key) => {
-                let project = projects.get(key)?;
-                list.find_by_name_and_author(project)?;
-                Some((row.hash.clone(), project.name.clone()))
-            }
-            None => {
-                let meta = local.get(&row.hash)?;
-                let authors: Vec<&str> = meta.author.split(", ").collect();
-                list.find_name_and_author(&meta.name, &authors)?;
-                Some((row.hash.clone(), meta.name.clone()))
-            }
-        })
-        .collect()
 }
 
 /// Windows refuses to open a folder as a file with "access denied", which
@@ -1223,41 +1089,15 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn imported_mod_is_flagged_by_hash_or_project() {
-        let list: BadModList = serde_json::from_str(
-            r#"{"bad-mods":[
-                {"project-ids":{"modrinth":"51shyZVL"},"name":"More Culling"},
-                {"hash":"AAAA","name":"Lomka"}
-            ]}"#,
-        )
-        .unwrap();
-
-        assert!(is_flagged(
-            &list,
-            "ffff",
-            Some(&(ProviderId::Modrinth, "51shyZVL".to_string()))
-        ));
-        assert!(is_flagged(&list, "aaaa", None));
-        assert!(!is_flagged(
-            &list,
-            "ffff",
-            Some(&(ProviderId::CurseForge, "51shyZVL".to_string()))
-        ));
-        assert!(!is_flagged(&list, "ffff", None));
-    }
-
     #[tokio::test]
     async fn folder_is_refused_before_hashing() {
-        let dir =
-            std::env::temp_dir().join(format!("oneclient-store-folder-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = polyio::tempdir().await.unwrap();
+        let dir = dir.dir_path();
         let file = dir.join("mod.jar");
-        std::fs::write(&file, b"x").unwrap();
+        polyio::write(&file, b"x".to_vec()).await.unwrap();
 
-        let err = ensure_not_folder(&dir).await.unwrap_err();
+        let err = ensure_not_folder(dir).await.unwrap_err();
         assert!(err.to_string().contains("is a folder"), "{err}");
         assert!(ensure_not_folder(&file).await.is_ok());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

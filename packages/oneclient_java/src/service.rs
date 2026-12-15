@@ -113,28 +113,9 @@ impl JavaService {
             return Ok(None);
         };
         let Some(runtime) = self.store.get_by_path(path).await? else {
-            return Ok(self.adopt_unrecorded(Path::new(path)).await);
+            return Ok(None);
         };
         self.revalidate(runtime).await
-    }
-
-    async fn adopt_unrecorded(&self, executable: &Path) -> Option<JavaRuntime> {
-        if !executable.is_absolute() || !executable.is_file() {
-            return None;
-        }
-        match self.register_checked(executable, None).await {
-            Ok(runtime) => {
-                self.events.signal(Signal::JavaChanged);
-                Some(runtime)
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %executable.display(),
-                    "pinned Java runtime is not recorded and failed to probe: {err}"
-                );
-                None
-            }
-        }
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
@@ -1032,39 +1013,6 @@ mod tests {
                 "the other OS still launches with it"
             );
         }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_unrecorded_pin_on_disk_is_probed_and_kept() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = async_tempfile::TempDir::new().await.unwrap();
-        let java = dir.dir_path().join("java");
-        std::fs::write(
-            &java,
-            "#!/bin/sh\nprintf 'java.version=17.0.9\\njava.vendor=Azul Systems, Inc.\\nos.arch=aarch64\\njava.awt=true\\njava.awt.natives=true\\njava.awt.link=true\\n'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = java.to_string_lossy().into_owned();
-
-        let store = crate::store::MemoryJavaStore::new();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let events = EventBus::new(tx);
-        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
-        let service = JavaService::new(store.clone(), net, events);
-
-        let runtime = service
-            .runtime_for_profile(Some(&path))
-            .await
-            .unwrap()
-            .expect("the pin is probed");
-        assert_eq!(runtime.major, 17);
-        assert_eq!(
-            store.get_by_path(&path).await.unwrap().map(|r| r.major),
-            Some(17)
-        );
     }
 
     #[tokio::test]

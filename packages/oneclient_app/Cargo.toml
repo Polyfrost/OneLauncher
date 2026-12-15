@@ -15,6 +15,7 @@ default = []
 
 [dependencies]
 oneclient_auth.workspace = true
+oneclient_cli.workspace = true
 oneclient_cluster.workspace = true
 oneclient_common.workspace = true
 oneclient_content.workspace = true
@@ -22,6 +23,7 @@ oneclient_events.workspace = true
 oneclient_java.workspace = true
 oneclient_mc.workspace = true
 oneclient_polyplus.workspace = true
+oneclient_protocol.workspace = true
 oneclient_net.workspace = true
 oneclient_core.workspace = true
 oneclient_db.workspace = true
@@ -50,15 +52,12 @@ anyhow.workspace = true
 regex.workspace = true
 emojis.workspace = true
 directories.workspace = true
-dunce.workspace = true
-percent-encoding.workspace = true
 
 cargo-packager-updater = "=0.2.3"
 
 # rfd = "=0.17.2"
 # open = "=5.4.0"
 rfd.workspace = true
-open.workspace = true
 url.workspace = true
 
 # clipboard image copy + decode for it

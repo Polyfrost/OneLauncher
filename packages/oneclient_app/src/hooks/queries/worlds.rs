@@ -187,6 +187,14 @@ pub async fn invalidate_cluster_worlds() {
     QueriesStorage::<ClusterWorldsQuery>::invalidate_all().await;
 }
 
+/// Everything about worlds, for a change the app did not make itself such as
+/// a CLI command
+pub async fn invalidate_all_world_queries() {
+    QueriesStorage::<ClusterWorldsQuery>::invalidate_all().await;
+    QueriesStorage::<WorldDataPacksQuery>::invalidate_all().await;
+    QueriesStorage::<WorldSizeQuery>::invalidate_all().await;
+}
+
 pub async fn delete_world_datapack(
     cluster_id: i64,
     world: String,

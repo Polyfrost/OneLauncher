@@ -90,14 +90,21 @@ pub(super) fn parse(bytes: &[u8]) -> ContentResult<ModpackManifest> {
 
         let sha1 = entry.hashes.sha1.to_ascii_lowercase();
 
-        if let Some(content_type) = tracked_content_type(&path)
-            && let Some(kind) = mrpack_file_kind(&path, &entry.downloads, &sha1, entry.file_size)
+        // A pack lists a file it ships switched off as `<name>.disabled`
+        let (tracked_path, switched_off) = match path.strip_suffix(".disabled") {
+            Some(on) => (on, true),
+            None => (path.as_str(), false),
+        };
+
+        if let Some(content_type) = tracked_content_type(tracked_path)
+            && let Some(kind) =
+                mrpack_file_kind(tracked_path, &entry.downloads, &sha1, entry.file_size)
         {
             if let (BundleFileKind::Managed { .. }, Some(url)) = (&kind, entry.downloads.first()) {
                 contents.direct.insert(
                     sha1.clone(),
                     ExternalFile {
-                        name: file_name(&path),
+                        name: file_name(tracked_path),
                         url: url.clone(),
                         sha1: sha1.clone(),
                         size: entry.file_size,
@@ -105,13 +112,13 @@ pub(super) fn parse(bytes: &[u8]) -> ContentResult<ModpackManifest> {
                     },
                 );
             }
-            if entry.optional() {
+            if entry.optional() || switched_off {
                 contents.optional.insert(kind.package_id());
             }
             contents.files.push(BundleFile {
                 enabled: true,
                 hidden: false,
-                path,
+                path: tracked_path.to_string(),
                 size: entry.file_size,
                 file_type: BundleFileType::Normal,
                 kind,

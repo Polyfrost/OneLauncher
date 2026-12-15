@@ -1107,18 +1107,30 @@ fn cap_folder_stem(name: &str) -> String {
 
 async fn resolve_unique_folder_name(db: &DbPool, name: &str) -> ClusterResult<String> {
     let cluster_dir = oneclient_common::paths::clusters_dir()?;
+    let rows: std::collections::HashSet<String> = cluster_dao::list_all(db)
+        .await?
+        .into_iter()
+        .map(|row| row.folder_name.to_lowercase())
+        .chain(
+            profile_dao::list_all(db)
+                .await?
+                .into_iter()
+                .map(|row| row.name.to_lowercase()),
+        )
+        .collect();
+    Ok(unique_folder_name(name, |candidate| {
+        cluster_dir.join(candidate).exists() || rows.contains(&candidate.to_lowercase())
+    }))
+}
+
+fn unique_folder_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     let mut candidate = name.to_string();
-    let mut which = 1;
-    while cluster_dir.join(&candidate).exists()
-        || cluster_dao::get_by_folder_name(db, &candidate)
-            .await?
-            .is_some()
-        || profile_dao::get_by_name(db, &candidate).await?.is_some()
-    {
-        candidate = format!("{name} ({which})");
+    let mut which = 0;
+    while taken(&candidate) {
         which += 1;
+        candidate = format!("{name} ({which})");
     }
-    Ok(candidate)
+    candidate
 }
 
 #[tracing::instrument(level = "debug")]
@@ -1135,7 +1147,7 @@ async fn ensure_content_dirs(cluster_path: &std::path::Path) -> ClusterResult<()
     Ok(())
 }
 
-const SYNCED_SETTINGS: [&str; 6] = [
+pub const SYNCED_SETTINGS: [&str; 6] = [
     "options.txt",
     "optionsof.txt",
     "optionsshaders.txt",
@@ -1244,7 +1256,7 @@ pub struct SyncReport {
 mod tests {
     use super::{
         COVER_MAX_EDGE, ClusterManager, Created, cap_folder_stem, copy_from_shared,
-        copy_instance_files, duplicate_rows, is_cover_file, shrink_cover,
+        copy_instance_files, duplicate_rows, is_cover_file, shrink_cover, unique_folder_name,
     };
     use crate::cluster::Cluster;
     use oneclient_db::dao::{cluster as cluster_dao, setting_profile as profile_dao};
@@ -1457,6 +1469,14 @@ mod tests {
             assert!(!dst.join(skipped).exists());
         }
         assert!(!dst.join(".instance.json").exists());
+    }
+
+    #[test]
+    fn a_folder_left_by_a_row_differing_only_in_case_is_taken() {
+        let rows = ["pack".to_string(), "pack (1)".to_string()];
+        let taken = |candidate: &str| rows.contains(&candidate.to_lowercase());
+        assert_eq!(unique_folder_name("Pack", taken), "Pack (2)");
+        assert_eq!(unique_folder_name("Other", taken), "Other");
     }
 
     #[tokio::test]

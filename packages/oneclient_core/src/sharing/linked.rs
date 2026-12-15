@@ -362,6 +362,7 @@ pub async fn apply_update(
     store: &dyn ShareStore,
     ledger: &LinkedLedger,
     cluster_id: i64,
+    unlisted: &UnlistedApproval,
 ) -> LauncherResult<i64> {
     let link = ledger.find(cluster_id).await?.ok_or_else(|| {
         SharingError::Unavailable("this instance isn't linked to a share code".into())
@@ -383,6 +384,19 @@ pub async fn apply_update(
         .map(|artifact| artifact.hash)
         .collect();
     let user_added: HashSet<String> = before.difference(&owned).cloned().collect();
+    if !matches!(unlisted, UnlistedApproval::All) {
+        let mut added = new_unlisted(&payload, &before, &content).await?;
+        if let UnlistedApproval::Approved(hashes) = unlisted {
+            added.retain(|unlisted| {
+                !hashes.iter().any(|hash| {
+                    polyio::normalize_hash(hash) == polyio::normalize_hash(&unlisted.sha1)
+                })
+            });
+        }
+        if !added.is_empty() {
+            return Err(SharingError::Unlisted(added).into());
+        }
+    }
 
     let (applied, failed) = Box::pin(apply_existing(
         state,
@@ -418,6 +432,37 @@ pub async fn apply_update(
     }
     tracing::info!(cluster_id = applied, code = %link.code, revision = remote.revision, "updated an instance from its share code");
     Ok(applied)
+}
+
+/// What an update may bring in that is not on Modrinth or CurseForge
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnlistedApproval {
+    /// Nothing, the update stops with [`SharingError::Unlisted`]
+    Ask,
+    /// Only these sha1s, the ones the player was shown, so a revision pushed
+    /// while they decided cannot slip in something else
+    Approved(Vec<String>),
+    /// Anything, for `--force`
+    All,
+}
+
+/// Unpublished mods in the payload that the cluster does not already have,
+/// the ones a player accepted before are not asked about again
+async fn new_unlisted(
+    payload: &Path,
+    installed: &HashSet<String>,
+    content: &oneclient_content::ContentCtx,
+) -> LauncherResult<Vec<modpacks::UnlistedMod>> {
+    let manifest = modpacks::read_modpack(payload, content).await?;
+    let share = modpacks::read_cluster_share(payload).await?;
+    let report =
+        crate::clusters::modpack::share_unlisted(payload, &manifest, share.as_ref(), content).await;
+    Ok(report
+        .map(|report| report.unlisted)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|unlisted| !installed.contains(&polyio::normalize_hash(&unlisted.sha1)))
+        .collect())
 }
 
 pub(crate) async fn strip_linked(

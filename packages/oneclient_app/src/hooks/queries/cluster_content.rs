@@ -194,6 +194,7 @@ fn touches_pack(_root: &Path, event: &Event) -> bool {
         };
         !name.starts_with('.')
             && (name == "pack.mcmeta"
+                || name == "pack.png"
                 || name.to_ascii_lowercase().ends_with(".zip")
                 || !path.exists()
                 || path.is_dir())

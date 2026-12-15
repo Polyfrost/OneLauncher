@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use oneclient_events::EventBus;
-use reqwest::{ClientBuilder, Response};
+use reqwest::header::HeaderMap;
+use reqwest::{ClientBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
 
@@ -12,6 +14,8 @@ use crate::request::HttpRequest;
 use crate::response::{ResponseExt, ResponseOptions};
 
 const MAX_THROTTLE_RETRIES: u32 = 6;
+
+const MAX_BODY_ATTEMPTS: u32 = 3;
 
 const MAX_INFLIGHT_REQUESTS: usize = 64;
 
@@ -266,10 +270,7 @@ impl RequestClient {
         &self,
         request: impl Into<HttpRequest>,
     ) -> Result<T, RequestError> {
-        let res = self.send(request).await?;
-        let status = res.status();
-        let url = res.url().to_string();
-        let bytes = res.bytes().await?;
+        let (status, _, url, bytes) = self.send_and_read(request.into()).await?;
 
         if !status.is_success() {
             return Err(RequestError::HttpStatus {
@@ -286,6 +287,50 @@ impl RequestClient {
             status: status.as_u16(),
             snippet: body_snippet(&bytes),
         })
+    }
+
+    /// [`Self::send`] stops retrying once the headers land so a body cut off
+    /// after that is retried here. Only idempotent requests are, as the server
+    /// has already acted on the cut-off one
+    pub(crate) async fn send_and_read(
+        &self,
+        mut request: HttpRequest,
+    ) -> Result<(StatusCode, HeaderMap, String, Bytes), RequestError> {
+        let mut attempt = 1;
+        loop {
+            let next = if attempt < MAX_BODY_ATTEMPTS
+                && request.options.max_retries > 0
+                && request.request.method().is_idempotent()
+            {
+                request.request.try_clone().map(|retry| HttpRequest {
+                    request: retry,
+                    options: request.options.clone(),
+                })
+            } else {
+                None
+            };
+
+            let res = self.send(request).await?;
+            let status = res.status();
+            let headers = res.headers().clone();
+            let url = res.url().to_string();
+            match res.bytes().await {
+                Ok(bytes) => return Ok((status, headers, url, bytes)),
+                Err(_) if !status.is_success() => {
+                    return Ok((status, headers, url, Bytes::new()));
+                }
+                Err(err) => {
+                    let Some(next) = next else {
+                        return Err(err.into());
+                    };
+                    tracing::warn!(attempt, %url, "response body cut off, retrying: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
+                        .await;
+                    request = next;
+                    attempt += 1;
+                }
+            }
+        }
     }
 
     #[tracing::instrument(level = "debug", skip(self, body, extra_headers), fields(method = %method, %url))]

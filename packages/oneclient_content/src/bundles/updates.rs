@@ -1009,9 +1009,6 @@ async fn sync_cluster_loader_version_from_bundles(
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    if keeps_chosen_loader(&cluster, ctx).await? {
-        return Ok(());
-    }
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
     let bundle_packages = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
     let all_linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
@@ -1041,11 +1038,19 @@ async fn sync_cluster_loader_version_from_bundles(
         return Ok(());
     };
 
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let kept = keeps_chosen_loader(&cluster, ctx).await?;
     if cluster
         .mc_loader_version
         .as_deref()
         .is_some_and(|current| compare_version_like(current, &target).is_ge())
     {
+        if kept {
+            flag_dao::clear(&ctx.db, cluster_id, ClusterFlag::LoaderPick).await?;
+        }
+        return Ok(());
+    }
+    if kept {
         return Ok(());
     }
 

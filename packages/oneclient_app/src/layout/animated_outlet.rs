@@ -92,6 +92,17 @@ fn settings_shortcut(route: &Route, overlay_open: bool) -> Option<Route> {
     (!overlay_open && !is_sidebar_route(route)).then_some(Route::SettingsLauncher {})
 }
 
+fn track_back_trail(trail: &mut Vec<Route>, from: &Route, to: &Route, can_go_forward: bool) {
+    if from == to || (is_sidebar_route(from) && is_sidebar_route(to)) {
+        return;
+    }
+    if can_go_forward && trail.last() == Some(to) {
+        trail.pop();
+    } else {
+        trail.push(from.clone());
+    }
+}
+
 fn enter_kind(from: &Route, to: &Route) -> Enter {
     if (is_sidebar_route(from) && is_sidebar_route(to))
         || (is_cluster_route(from) && is_cluster_route(to))
@@ -118,18 +129,25 @@ impl Component for AnimatedAppOutlet {
         let escape = escape_action(&route);
         let search_targets = use_search_targets();
 
-        let mut origin_route = use_state(|| route.clone());
+        let history = RouterContext::get();
+        let mut back_trail = use_state(Vec::<Route>::new);
         let mut last_route = use_state(|| route.clone());
 
         use_side_effect_with_deps(&route, move |current| {
-            let prev = last_route.peek().clone();
-            if !(is_sidebar_route(&prev) && is_sidebar_route(current)) {
-                origin_route.set(prev);
-            }
+            track_back_trail(
+                &mut back_trail.write(),
+                &last_route.peek(),
+                current,
+                history.can_go_forward(),
+            );
             last_route.set(current.clone());
         });
 
-        let back_title = origin_route.read().title();
+        let back_title = back_trail
+            .read()
+            .last()
+            .unwrap_or(&Route::Home {})
+            .title();
 
         let window = Platform::get().current_window();
         let focused_node = window.focused_accessibility_node;
@@ -320,5 +338,46 @@ mod tests {
             EscapeAction::ExitSection
         );
         assert_eq!(escape_action(&Route::Clusters {}), EscapeAction::Back);
+    }
+
+    #[test]
+    fn going_back_names_the_page_before_not_the_one_just_left() {
+        let home = Route::Home {};
+        let overview = Route::ClusterOverview { cluster_id: 1 };
+        let mods = Route::ClusterMods { cluster_id: 1 };
+        let mut trail = Vec::new();
+
+        track_back_trail(&mut trail, &home, &overview, false);
+        track_back_trail(&mut trail, &overview, &mods, false);
+        assert_eq!(trail.last(), Some(&overview));
+
+        track_back_trail(&mut trail, &mods, &overview, true);
+        assert_eq!(trail.last(), Some(&home));
+
+        track_back_trail(&mut trail, &overview, &mods, true);
+        assert_eq!(trail.last(), Some(&overview));
+    }
+
+    #[test]
+    fn opening_the_previous_tab_is_not_going_back() {
+        let overview = Route::ClusterOverview { cluster_id: 1 };
+        let mods = Route::ClusterMods { cluster_id: 1 };
+        let mut trail = vec![overview.clone()];
+
+        track_back_trail(&mut trail, &mods, &overview, false);
+        assert_eq!(trail.last(), Some(&mods));
+    }
+
+    #[test]
+    fn settings_tabs_keep_the_page_settings_was_opened_from() {
+        let mut trail = vec![Route::Wardrobe {}];
+
+        track_back_trail(
+            &mut trail,
+            &Route::SettingsJava {},
+            &Route::SettingsLauncher {},
+            false,
+        );
+        assert_eq!(trail, [Route::Wardrobe {}]);
     }
 }

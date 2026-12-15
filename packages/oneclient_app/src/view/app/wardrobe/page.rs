@@ -946,6 +946,20 @@ impl Component for Wardrobe {
         let current = use_current_account();
         let account = try_default_account(&current);
 
+        let can_add_skin = query_is_loading(&current)
+            || account
+                .as_ref()
+                .is_some_and(|account| account.is_microsoft());
+        let skin_dropped = dropped_skin().read().is_some();
+        use_side_effect_with_deps(
+            &(can_add_skin, skin_dropped),
+            move |&(can_add_skin, skin_dropped)| {
+                if skin_dropped && !can_add_skin {
+                    dropped_skin().set(None);
+                }
+            },
+        );
+
         let body = match account {
             Some(account) if account.is_microsoft() => WardrobeBody {
                 account: account.id,
@@ -1078,9 +1092,15 @@ impl Component for WardrobeBody {
         let skin_dropped = dropped_skin().read().is_some();
         use_side_effect_with_deps(&skin_dropped, move |&skin_dropped| {
             if skin_dropped {
-                let (mut section, mut show_cart, mut status, mut adding_skin) =
-                    (section, shared.show_cart, shared.status, shared.adding_skin);
+                let (mut section, mut show_history, mut show_cart, mut status, mut adding_skin) = (
+                    section,
+                    show_history,
+                    shared.show_cart,
+                    shared.status,
+                    shared.adding_skin,
+                );
                 section.set(Section::Skins);
+                show_history.set(false);
                 show_cart.set(false);
                 status.set(None);
                 adding_skin.set(true);

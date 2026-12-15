@@ -170,7 +170,7 @@ pub async fn add_world_datapacks(
 ) -> Result<(), LauncherError> {
     let state = crate::launcher::state()?;
     let cluster = state.clusters.get(cluster_id).await?;
-    let result = oneclient_core::add_world_datapacks(&cluster, &world, &files, true).await;
+    let result = oneclient_core::add_world_datapacks(&cluster, &world, &files).await;
     invalidate_world_contents(cluster_id, world).await;
     Ok(result?)
 }

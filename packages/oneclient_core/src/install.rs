@@ -403,7 +403,7 @@ async fn install_datapack(
         .await?;
         let path = oneclient_content::packages::store::artifact_absolute_path(&artifact.path)?;
         let cluster = state.clusters.get(cluster_id).await?;
-        crate::add_world_datapacks(&cluster, &world, &[path], false).await?;
+        crate::add_world_datapacks(&cluster, &world, &[path]).await?;
         anyhow::Ok(())
     }
     .await;

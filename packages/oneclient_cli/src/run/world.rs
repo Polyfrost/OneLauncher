@@ -235,7 +235,7 @@ pub(super) async fn run(
             let cluster = find_cluster(state, &cluster).await?;
             refuse_while_running(state, &cluster).await?;
             let world = world(&cluster, &name)?;
-            oneclient_core::add_world_datapacks(&cluster, &world.folder_name, &files, true).await?;
+            oneclient_core::add_world_datapacks(&cluster, &world.folder_name, &files).await?;
             clusters_changed(state);
             out.line(format!(
                 "Added {} data pack{} to {}",

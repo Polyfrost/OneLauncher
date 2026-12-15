@@ -193,7 +193,7 @@ async fn a_different_data_pack_with_a_taken_name_is_refused() {
         let source = scratch.dir_path().join(dir).join("Pack.zip");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         std::fs::write(&source, bytes).unwrap();
-        added.push(oneclient_core::add_world_datapacks(&cluster, "World", &[source], true).await);
+        added.push(oneclient_core::add_world_datapacks(&cluster, "World", &[source]).await);
     }
     assert!(added[0].is_ok() && added[1].is_ok(), "{added:?}");
     assert!(
@@ -205,8 +205,4 @@ async fn a_different_data_pack_with_a_taken_name_is_refused() {
         ),
         "{added:?}"
     );
-    let second = scratch.dir_path().join("second").join("Pack.zip");
-    oneclient_core::add_world_datapacks(&cluster, "World", &[second], false)
-        .await
-        .unwrap();
 }

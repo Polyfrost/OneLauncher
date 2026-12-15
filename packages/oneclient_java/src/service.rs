@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use oneclient_common::paths;
 use oneclient_events::{Choice, EventBus, GroupedProgressSession, Prompt, Signal};
 use oneclient_net::RequestClient;
 
@@ -161,9 +160,6 @@ impl JavaService {
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
         if !Path::new(&runtime.absolute_path).is_file() {
-            if !recorded_here(&runtime.absolute_path) {
-                return Ok(None);
-            }
             tracing::warn!(
                 path = %runtime.absolute_path,
                 "forgetting recorded Java runtime: the executable is gone"
@@ -182,13 +178,6 @@ impl JavaService {
                 self.persist(Path::new(&runtime.absolute_path), &info)
                     .await?,
             )),
-            Err(err) if err.is_invalid_installation() && !recorded_here(&runtime.absolute_path) => {
-                tracing::warn!(
-                    path = %runtime.absolute_path,
-                    "skipping recorded Java runtime that fails here: {err}"
-                );
-                Ok(None)
-            }
             Err(err) if err.is_invalid_installation() => {
                 tracing::warn!(
                     path = %runtime.absolute_path,
@@ -894,15 +883,6 @@ fn recorded_by_other_os(runtime: &JavaRuntime) -> bool {
     !Path::new(&runtime.absolute_path).is_absolute()
 }
 
-fn recorded_here(absolute_path: &str) -> bool {
-    let path = Path::new(absolute_path);
-    path.is_absolute()
-        && paths::java_dir().is_ok_and(|dir| {
-            path.starts_with(&dir)
-                || polyio::canonicalize(&dir).is_ok_and(|real| path.starts_with(real))
-        })
-}
-
 /// A located runtime displaces a recorded one by being a fixed build
 /// first, a native one second and a JDK third
 fn displaces(info: &JavaCheckInfo, runtime: &JavaRuntime) -> bool {
@@ -978,6 +958,8 @@ pub(crate) fn parse_major_version(version: &str) -> Result<u32, JavaError> {
 
 #[cfg(test)]
 mod tests {
+    use oneclient_common::paths;
+
     use super::*;
 
     #[tokio::test]
@@ -1006,54 +988,6 @@ mod tests {
 
         assert!(service.revalidate(runtime).await.unwrap().is_none());
         assert!(store.list().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_missing_runtime_outside_this_java_dir_is_hidden_but_kept() {
-        let store = crate::store::MemoryJavaStore::new();
-        let elsewhere = if cfg!(windows) {
-            r"Z:\Volumes\Shared\OneClient\metadata\java\zulu21-macos_aarch64\bin\java"
-        } else {
-            "/Volumes/Shared/OneClient/metadata/java/zulu21-macos_aarch64/bin/java"
-        };
-        for probe_version in [PROBE_VERSION, PROBE_VERSION - 1] {
-            store
-                .upsert(&JavaRuntime {
-                    absolute_path: elsewhere.into(),
-                    major: 21,
-                    version: "21.0.5".into(),
-                    vendor: JavaVendor::Zulu,
-                    os_arch: "aarch64".into(),
-                    is_jdk: true,
-                    probe_version,
-                })
-                .await
-                .unwrap();
-
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-            let events = EventBus::new(tx);
-            let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
-            let service = JavaService::new(store.clone(), net, events);
-
-            assert!(service.list_runtimes().await.unwrap().is_empty());
-            assert!(
-                service
-                    .runtime_for_profile(Some(elsewhere))
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(
-                service.pinned_major(Some(elsewhere)).await.unwrap(),
-                None,
-                "a pin missing on this OS does not override the game's Java"
-            );
-            assert_eq!(
-                store.list().await.unwrap().len(),
-                1,
-                "another install that mounts the folder elsewhere still uses it"
-            );
-        }
     }
 
     #[tokio::test]
@@ -1178,12 +1112,7 @@ mod tests {
             .into_iter()
             .map(|runtime| runtime.absolute_path)
             .collect();
-        assert_eq!(
-            recorded.len(),
-            2,
-            "a runtime outside this install's java dir is hidden, not forgotten"
-        );
-        assert!(recorded.contains(&kept));
+        assert_eq!(recorded, [kept]);
     }
 
     #[tokio::test]

@@ -126,7 +126,7 @@ impl Component for ClusterShell {
         let launcher = use_launcher();
         let cluster = use_cluster(cluster_id);
         let syncing = launch_syncing(&launcher, cluster.as_ref().is_none_or(|c| c.uses_bundles()));
-        let shared_dir_taken = use_shared_dir_taken(cluster_id);
+        let (shared_dir_taken, folder_in_use_tooltip) = use_shared_dir_taken(cluster_id);
 
         let show_game_log = game.is_active(cluster_id);
         let show_datapacks = cluster
@@ -196,6 +196,7 @@ impl Component for ClusterShell {
                 cluster_id,
                 dispatch,
                 launch_state,
+                folder_in_use_tooltip,
                 game.is_running(cluster_id),
                 // The instance's own folder, like the Versions page row button -
                 // game_dir() would open the shared group dir for shared clusters
@@ -332,6 +333,7 @@ fn cluster_header(
     cluster_id: i64,
     dispatch: crate::Actions,
     launch_state: (&'static str, bool),
+    launch_tooltip: Option<String>,
     running: bool,
     folder: Option<std::path::PathBuf>,
     mut sharing: State<bool>,
@@ -404,6 +406,7 @@ fn cluster_header(
                         .large()
                         .height(Size::px(ACTION_HEIGHT))
                         .enabled(launch_enabled)
+                        .map(launch_tooltip.filter(|_| !launch_enabled), Button::tooltip)
                         .on_press(move |_| {
                             if launch_enabled {
                                 dispatch.launch_cluster(cluster_id);

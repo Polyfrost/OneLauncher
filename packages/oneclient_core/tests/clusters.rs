@@ -5,6 +5,7 @@ use oneclient_common::domain::GameLoader;
 use oneclient_common::patch::Patch;
 use oneclient_core::ProfileUpdate;
 use oneclient_core::clusters::{ClusterStage, CreateClusterOptions};
+use oneclient_db::dao::cluster_flag::{self as flag_dao, ClusterFlag};
 
 #[tokio::test]
 async fn cluster_lifecycle_with_settings_profile() {
@@ -236,6 +237,13 @@ async fn picking_a_loader_keeps_a_custom_cluster_update_choice() {
         loader_update_policy(&state, &cluster).await.unwrap(),
         PackageUpdateMode::Skip
     );
+    assert_eq!(
+        flag_dao::get(&state.services.db, cluster.id, ClusterFlag::LoaderPick)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(NEWEST_LOADER)
+    );
 }
 
 #[tokio::test]
@@ -259,5 +267,11 @@ async fn picking_the_newest_loader_keeps_auto_update() {
     assert_eq!(
         loader_update_policy(&state, &cluster).await.unwrap(),
         PackageUpdateMode::Automatic
+    );
+    assert_eq!(
+        flag_dao::get(&state.services.db, cluster.id, ClusterFlag::LoaderPick)
+            .await
+            .unwrap(),
+        None
     );
 }

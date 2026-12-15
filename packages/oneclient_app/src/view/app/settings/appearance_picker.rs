@@ -712,7 +712,7 @@ fn play_button(theme: &Theme, pixel: bool, dense: bool) -> Element {
                 } else {
                     FontWeight::SEMI_BOLD
                 })
-                .color(Color::WHITE),
+                .color(colors::on_color(theme.colors.accent.0)),
         )
         .into_element()
 }

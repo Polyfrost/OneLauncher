@@ -1054,6 +1054,71 @@ mod tests {
         );
     }
 
+    fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let bytes = if meta.is_file() {
+                    std::fs::read(&path).unwrap()
+                } else {
+                    stack.push(path.clone());
+                    Vec::new()
+                };
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                out.push((relative, bytes, meta.modified().unwrap()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn switching_folders_writes_nothing_but_this_installs_settings() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_switch_untouched");
+
+        let shared = root.join("Shared Games");
+        for (file, bytes) in [
+            ("clusters/1.21.11 Fabric/mods/sodium.jar", b"jar".as_slice()),
+            ("clusters/1.21.11 Fabric/saves/w/level.dat", b"world"),
+            ("clusters/1.21.11 Fabric/.oneclient-mods.json", b"{}"),
+            ("metadata/packages/mod/modrinth/sodium/1/sodium.jar", b"jar"),
+            ("metadata/java/jdk/bin/java", b"java"),
+            (paths::SETTINGS_FILE, b"{\"theirs\":true}"),
+            (paths::AUTH_FILE, b"{\"accounts\":[]}"),
+        ] {
+            let path = shared.join(file);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(&path, bytes).await.unwrap();
+        }
+        oneclient_db::connect(shared.join(paths::DATABASE_FILE))
+            .await
+            .unwrap()
+            .close()
+            .await;
+        let before = snapshot(&shared);
+
+        let planned = plan(&state, &shared).await.unwrap();
+        assert_eq!(snapshot(&shared), before, "planning changed the folder");
+        assert!(planned.switch);
+
+        let settings_file = paths::settings_file().unwrap();
+        polyio::remove_file(&settings_file).await.ok();
+        relocate(&state, &planned, |_, _| {}).await.unwrap();
+
+        assert_eq!(snapshot(&shared), before, "switching changed the folder");
+        assert!(
+            !settings_file.starts_with(&shared),
+            "this install's settings live outside the shared folder"
+        );
+        assert!(settings_file.is_file(), "the switch is saved");
+    }
+
     #[tokio::test]
     async fn the_folder_left_behind_can_be_switched_back_to() {
         let state = crate::dev::ephemeral_state().await.unwrap();

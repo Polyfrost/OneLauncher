@@ -65,7 +65,8 @@ pub fn holds_game_data(dir: &Path) -> bool {
 async fn has_current_schema(database: &Path) -> bool {
     let options = SqliteConnectOptions::new()
         .filename(database)
-        .read_only(true);
+        .read_only(true)
+        .immutable(true);
     let Ok(pool) = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)

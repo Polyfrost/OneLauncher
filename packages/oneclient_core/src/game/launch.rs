@@ -958,7 +958,7 @@ pub(crate) async fn finalize_session(
     let outcome = match &end.outcome {
         Exit::Observed { display, .. } => display.as_str(),
         Exit::Failed(err) => err.as_str(),
-        Exit::Inferred => "gone while the launcher was closed",
+        Exit::Inferred => "exit code unavailable",
         Exit::Killed => "stopped by the launcher",
     };
     tracing::info!(

@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use chrono::DateTime;
+use chrono::{DateTime, FixedOffset};
 use futures_util::StreamExt;
 use oneclient_db::dao::applied_migration as migration_dao;
 use oneclient_db::dao::artifact as artifact_dao;
@@ -21,7 +21,7 @@ use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
     LiveSync, PackageStore, artifact_absolute_path, drop_unmanaged_mod, evict_if_unused,
-    try_unlink_materialized,
+    record_release, try_unlink_materialized,
 };
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -848,7 +848,10 @@ async fn supersede_outdated_user_copies(
                 continue;
             }
         };
-        if !ships_newer(&shipped, copy) {
+        let Some(copy_published) = copy_published_at(*provider, copy, ctx).await else {
+            continue;
+        };
+        if shipped.published <= copy_published {
             continue;
         }
 
@@ -868,11 +871,49 @@ async fn supersede_outdated_user_copies(
     Ok(())
 }
 
-fn ships_newer(shipped: &VersionDetail, copy: &LinkedArtifactInfo) -> bool {
-    copy.published_at
+async fn copy_published_at(
+    provider: ProviderId,
+    copy: &LinkedArtifactInfo,
+    ctx: &ContentCtx,
+) -> Option<DateTime<FixedOffset>> {
+    if let Some(at) = copy
+        .published_at
         .as_deref()
         .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-        .is_some_and(|at| shipped.published > at)
+    {
+        return Some(at);
+    }
+
+    let (Some(project_id), Some(version_id)) =
+        (copy.project_id.as_deref(), copy.version_id.as_deref())
+    else {
+        return None;
+    };
+    let version = match ctx
+        .providers
+        .get(provider)
+        .ok()?
+        .get_version(project_id, version_id, ctx)
+        .await
+    {
+        Ok(version) => version,
+        Err(err) => {
+            tracing::warn!(project_id, version_id, error = %format!("{err:#}"), "could not read the user's copy's version, leaving it on");
+            return None;
+        }
+    };
+    if !version
+        .files
+        .iter()
+        .any(|file| file.sha1.eq_ignore_ascii_case(&copy.hash))
+    {
+        return None;
+    }
+
+    if let Err(err) = record_release(provider, &version, &copy.hash, ctx).await {
+        tracing::warn!(hash = %copy.hash, error = %format!("{err:#}"), "failed to record the user's copy's release date");
+    }
+    Some(version.published.fixed_offset())
 }
 
 #[tracing::instrument(level = "debug", skip(archives, ctx))]

@@ -386,21 +386,24 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
     let window_config =
         window_config
             .with_decorations(true)
-            .with_window_attributes(move |attrs, _| {
+            .with_window_attributes(move |attrs, event_loop| {
                 use freya::winit::platform::macos::WindowAttributesExtMacOS;
-                attrs
+                let attrs = attrs
                     .with_title_hidden(true)
                     .with_titlebar_transparent(true)
                     .with_titlebar_buttons_hidden(true)
                     .with_fullsize_content_view(true)
                     .with_has_shadow(true)
-                    .with_maximized(start_maximized)
+                    .with_maximized(start_maximized);
+                platform::fit_to_work_area(attrs, event_loop)
             });
 
     #[cfg(not(target_os = "macos"))]
     let window_config = window_config
         .with_decorations(false)
-        .with_window_attributes(move |attrs, _| attrs.with_maximized(start_maximized));
+        .with_window_attributes(move |attrs, event_loop| {
+            platform::fit_to_work_area(attrs.with_maximized(start_maximized), event_loop)
+        });
 
     window_config
 }

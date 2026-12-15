@@ -6,7 +6,10 @@ use freya::prelude::{
     WindowConfig, WinitPlatformExt, spawn_global,
 };
 use freya::radio::RadioStation;
-use freya::winit::window::WindowId;
+use freya::winit::dpi::{PhysicalPosition, PhysicalSize};
+use freya::winit::event_loop::ActiveEventLoop;
+use freya::winit::monitor::MonitorHandle;
+use freya::winit::window::{WindowAttributes, WindowId};
 use freya_core::integration::{KeyboardEventName, PlatformEvent};
 use freya_winit::plugins::PluginHandle;
 use oneclient_core::settings::LaunchBehaviour;
@@ -37,6 +40,66 @@ pub fn renderer() -> RendererPreference {
 /// Builds the main window again after it was closed to the background
 pub fn set_main_window_config(config: impl Fn() -> WindowConfig + 'static) {
     MAIN_WINDOW_CONFIG.set(Some(Box::new(config)));
+}
+
+pub fn fit_to_work_area(attrs: WindowAttributes, event_loop: &ActiveEventLoop) -> WindowAttributes {
+    let Some(monitor) = event_loop
+        .primary_monitor()
+        .or_else(|| event_loop.available_monitors().next())
+    else {
+        return attrs;
+    };
+    let Some(size) = attrs.inner_size else {
+        return attrs;
+    };
+    let scale = monitor.scale_factor();
+    let (origin, area) = work_area(&monitor);
+    let size: PhysicalSize<u32> = size.to_physical(scale);
+    let width = size.width.min(area.width * 17 / 20);
+    let height = size.height.min(area.height * 17 / 20);
+    let position = PhysicalPosition::new(
+        origin.x + (area.width - width) as i32 / 2,
+        origin.y + (area.height - height) as i32 / 2,
+    );
+
+    let min_size = attrs.min_inner_size.map(|min| {
+        let min: PhysicalSize<u32> = min.to_physical(scale);
+        PhysicalSize::new(min.width.min(width), min.height.min(height))
+    });
+    let attrs = attrs
+        .with_inner_size(PhysicalSize::new(width, height))
+        .with_position(position);
+    match min_size {
+        Some(min_size) => attrs.with_min_inner_size(min_size),
+        None => attrs,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn work_area(monitor: &MonitorHandle) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    use freya::winit::platform::windows::MonitorHandleExtWindows;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(HMONITOR(monitor.hmonitor() as _), &mut info) }.as_bool() {
+        let work = info.rcWork;
+        return (
+            PhysicalPosition::new(work.left, work.top),
+            PhysicalSize::new(
+                (work.right - work.left) as u32,
+                (work.bottom - work.top) as u32,
+            ),
+        );
+    }
+    (monitor.position(), monitor.size())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn work_area(monitor: &MonitorHandle) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    (monitor.position(), monitor.size())
 }
 
 /// Called from the main window's root so window ops target it from anywhere, including global tasks

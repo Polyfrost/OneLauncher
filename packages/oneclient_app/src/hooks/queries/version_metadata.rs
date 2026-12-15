@@ -88,8 +88,10 @@ pub async fn refresh_version_art_gallery() {
 }
 
 pub async fn invalidate_version_queries() {
-    QueriesStorage::<VersionsMetadataQuery>::invalidate_all().await;
-    QueriesStorage::<VersionArtsQuery>::invalidate_all().await;
+    tokio::join!(
+        QueriesStorage::<VersionsMetadataQuery>::invalidate_all(),
+        QueriesStorage::<VersionArtsQuery>::invalidate_all(),
+    );
 }
 
 pub fn use_version_art_gallery() -> Vec<String> {

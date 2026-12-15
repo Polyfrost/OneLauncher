@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_common::paths;
-use oneclient_content::packages::{PackageStore, ProviderId, fetch_package_meta};
+use oneclient_content::ContentError;
+use oneclient_content::packages::{PackageError, PackageStore, ProviderId, fetch_package_meta};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{Cluster, CreateClusterOptions};
 use oneclient_core::game::list_folder_packs;
@@ -154,5 +155,54 @@ async fn folder_packs_show_their_own_icon_and_follow_changes() {
     assert_eq!(
         describe("§b§lWater_ 50k Special .ZIP"),
         (Some("Lava".into()), false)
+    );
+}
+
+#[tokio::test]
+async fn a_different_pack_with_a_taken_name_is_refused() {
+    let (state, cluster) = setup("same name packs").await;
+    let ctx = state.services.content();
+    let scratch = polyio::tempdir().await.unwrap();
+    for (dir, description) in [("first", "Water"), ("second", "Lava")] {
+        let folder = scratch.dir_path().join(dir);
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("Pack.zip");
+        let meta = format!(r#"{{"pack":{{"pack_format":75,"description":"{description}"}}}}"#);
+        write_zip(&source, &[("pack.mcmeta", meta.as_bytes())]).await;
+        let report =
+            PackageStore::add_local_files(&[(source, ContentType::ResourcePack)], cluster.id, &ctx)
+                .await
+                .unwrap();
+        match (dir, report.failed.as_slice()) {
+            ("first", []) => {}
+            ("second", [(_, ContentError::Package(PackageError::NameTaken(name)))]) => {
+                assert_eq!(name, "Pack.zip")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_different_data_pack_with_a_taken_name_is_refused() {
+    let (_state, cluster) = setup("same name datapacks").await;
+    std::fs::create_dir_all(cluster.game_dir().unwrap().join("saves/World")).unwrap();
+    let scratch = polyio::tempdir().await.unwrap();
+    let mut added = Vec::new();
+    for (dir, bytes) in [("first", "one"), ("again", "one"), ("second", "two")] {
+        let source = scratch.dir_path().join(dir).join("Pack.zip");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, bytes).unwrap();
+        added.push(oneclient_core::add_world_datapacks(&cluster, "World", &[source]).await);
+    }
+    assert!(added[0].is_ok() && added[1].is_ok(), "{added:?}");
+    assert!(
+        matches!(
+            added[2],
+            Err(oneclient_cluster::ClusterError::Worlds(
+                oneclient_core::WorldsError::NameTaken(_)
+            ))
+        ),
+        "{added:?}"
     );
 }

@@ -658,6 +658,53 @@ pub async fn link_cluster_artifact_recording_addition(
     ))
 }
 
+/// The name another file of the same content type holds in `cluster_ids` when it
+/// matches `name` apart from a `.disabled` suffix, and apart from case where the
+/// file system ignores it (Windows, macOS). Links of `project` are skipped, so a
+/// new version can take its old version's name
+pub async fn cluster_file_name_holder(
+    pool: &SqlitePool,
+    cluster_ids: &[i64],
+    hash: &str,
+    name: &str,
+    content_type: i64,
+    project: Option<(i64, &str)>,
+) -> Result<Option<String>, sqlx::Error> {
+    let (provider, project_id) = project.unzip();
+    let names: Vec<String> = sqlx::query_scalar(
+        r#"
+		SELECT ca.cluster_file_name
+		FROM cluster_artifacts ca
+		JOIN artifacts a ON a.hash = ca.hash
+		WHERE ca.cluster_id IN (SELECT value FROM json_each(?1))
+			AND ca.hash <> ?2
+			AND a.content_type = ?5
+			AND NOT EXISTS (
+				SELECT 1 FROM provider_releases pr
+				WHERE pr.hash = ca.hash AND pr.provider = ?3 AND pr.project_id = ?4
+			)
+		"#,
+    )
+    .bind(json_ids(cluster_ids))
+    .bind(hash)
+    .bind(provider)
+    .bind(project_id)
+    .bind(content_type)
+    .fetch_all(pool)
+    .await?;
+
+    let key = |name: &str| {
+        let name = name.trim_end_matches(".disabled");
+        if cfg!(target_os = "linux") {
+            name.to_string()
+        } else {
+            name.to_lowercase()
+        }
+    };
+    let wanted = key(name);
+    Ok(names.into_iter().find(|taken| key(taken) == wanted))
+}
+
 pub async fn matches_manual_artifact_link(
     pool: &SqlitePool,
     cluster_id: i64,
@@ -983,6 +1030,26 @@ mod tests {
         .await
         .expect("insert cluster")
         .id
+    }
+
+    #[tokio::test]
+    async fn a_name_is_held_by_a_different_file_of_the_same_type() {
+        let pool = pool().await;
+        let cluster_id = seed_cluster(&pool).await;
+        insert_artifact(&pool, "held", 1, "held", "Pack.zip", None).await.unwrap();
+        link_cluster_artifact(&pool, cluster_id, "held", "Pack.zip.disabled").await.unwrap();
+        let ids = [cluster_id];
+        let holder = |hash, name, project| cluster_file_name_holder(&pool, &ids, hash, name, 1, project);
+
+        assert_eq!(holder("new", "Pack.zip", None).await.unwrap().as_deref(), Some("Pack.zip.disabled"));
+        let case_only = holder("new", "pack.ZIP", None).await.unwrap();
+        assert_eq!(case_only.is_some(), !cfg!(target_os = "linux"));
+        assert_eq!(holder("held", "Pack.zip", None).await.unwrap(), None, "a file never blocks itself");
+        let other_type = cluster_file_name_holder(&pool, &ids, "mod", "Pack.zip", 0, None).await.unwrap();
+        assert_eq!(other_type, None, "other content types live elsewhere");
+
+        upsert_provider_release(&pool, 1, "pack", "v1", "held", "Pack", "1", None, "[]", "[]").await.unwrap();
+        assert_eq!(holder("new", "Pack.zip", Some((1, "pack"))).await.unwrap(), None, "a new version takes its old name");
     }
 
     #[tokio::test]

@@ -35,6 +35,8 @@ pub enum PackageError {
     NotFound(String),
     #[error("{0} names several CurseForge projects, pick one by id: {1}")]
     AmbiguousSlug(String, String),
+    #[error("a different file named {0} is already in this instance, remove it first to add this one")]
+    NameTaken(String),
     #[error("Stop mod diagnostics before adding, removing or updating mods in this cluster")]
     DiagnosticsRunning,
 }

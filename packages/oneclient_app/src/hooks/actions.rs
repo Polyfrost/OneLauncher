@@ -32,7 +32,8 @@ use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
 use oneclient_cluster::{ClusterStage, GameSettingsProfile, ProfileUpdate};
 use oneclient_common::domain::{ContentType, GraphicsBackend, ProviderId};
-use oneclient_content::packages::{LiveSync, LocalImportReport, ModLookup};
+use oneclient_content::ContentError;
+use oneclient_content::packages::{LiveSync, LocalImportReport, ModLookup, PackageError};
 use oneclient_core::BUNDLE_APPLY_BUDGET;
 use oneclient_core::relocate::RelocationPlan;
 use oneclient_core::settings::LauncherSettings;
@@ -1446,7 +1447,7 @@ impl Actions {
             let imported = off_ui({
                 let state = state.clone();
                 async move {
-                    let report = oneclient_content::packages::PackageStore::import_local_files(
+                    let report = oneclient_content::packages::PackageStore::add_local_files(
                         &files,
                         cluster_id,
                         &state.services.content(),
@@ -1632,6 +1633,7 @@ impl Actions {
                         world,
                         allow_flagged,
                         incompatible,
+                        true,
                         &crate::install::TEXT,
                     )
                     .await
@@ -2721,6 +2723,11 @@ fn notify_import(events: &oneclient_events::EventBus, report: &LocalImportReport
             "oneclient.actions.local_import.with_failed",
             &[&body, &failed],
         );
+        for (_, err) in &report.failed {
+            if matches!(err, ContentError::Package(PackageError::NameTaken(_))) {
+                body = format!("{body}\n{err}");
+            }
+        }
     }
 
     if deferred {

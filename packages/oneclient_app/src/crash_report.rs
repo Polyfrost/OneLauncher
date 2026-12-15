@@ -5,30 +5,22 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 #[cfg(target_os = "linux")]
 use directories::BaseDirs;
 
 pub const REPORT_FILE: &str = "OneClient-crash.txt";
 
-static DONE: AtomicBool = AtomicBool::new(false);
-static CURRENT: AtomicPtr<Prepared> = AtomicPtr::new(null_mut());
-
-struct Prepared {
-    stage: &'static str,
-    path: PathBuf,
-    header: String,
-}
+static STAGE: Mutex<Option<&'static str>> = Mutex::new(None);
 
 pub fn install() {
     stage("starting up");
 
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Some(prepared) = current() {
-            report(prepared, info);
+        if let Some(stage) = current() {
+            report(stage, info);
         }
         previous(info);
     }));
@@ -38,37 +30,36 @@ pub fn install() {
 }
 
 pub fn stage(stage: &'static str) {
-    let header = format!(
+    set(Some(stage));
+}
+
+pub fn done() {
+    set(None);
+}
+
+fn set(stage: Option<&'static str>) {
+    *STAGE.lock().unwrap_or_else(PoisonError::into_inner) = stage;
+}
+
+fn current() -> Option<&'static str> {
+    *STAGE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn header(stage: &str) -> String {
+    format!(
         "{}\n{} {}\nstage: {stage}\n",
         oneclient_common::constants::LAUNCHER_LABEL,
         std::env::consts::OS,
         std::env::consts::ARCH,
-    );
-    let prepared = Box::new(Prepared {
-        stage,
-        path: report_dir().join(REPORT_FILE),
-        header,
-    });
-    CURRENT.store(Box::into_raw(prepared), Ordering::Release);
+    )
 }
 
-fn report_dir() -> PathBuf {
+fn report_path() -> PathBuf {
     #[cfg(target_os = "linux")]
     if let Some(dirs) = BaseDirs::new() {
-        return dirs.cache_dir().to_path_buf();
+        return dirs.cache_dir().join(REPORT_FILE);
     }
-    std::env::temp_dir()
-}
-
-pub fn done() {
-    DONE.store(true, Ordering::Release);
-}
-
-fn current() -> Option<&'static Prepared> {
-    if DONE.load(Ordering::Acquire) {
-        return None;
-    }
-    unsafe { CURRENT.load(Ordering::Acquire).as_ref() }
+    std::env::temp_dir().join(REPORT_FILE)
 }
 
 fn panic_summary(info: &PanicHookInfo<'_>) -> String {
@@ -88,19 +79,20 @@ fn panic_summary(info: &PanicHookInfo<'_>) -> String {
     )
 }
 
-fn report(prepared: &Prepared, info: &PanicHookInfo<'_>) {
+fn report(stage: &str, info: &PanicHookInfo<'_>) {
     let summary = panic_summary(info);
     let text = format!(
         "{}{summary}\n\n{}\n",
-        prepared.header,
+        header(stage),
         std::backtrace::Backtrace::force_capture()
     );
 
-    let saved = create(&prepared.path)
+    let path = report_path();
+    let saved = create(&path)
         .and_then(|mut file| file.write_all(text.as_bytes()))
         .is_ok();
     eprintln!("{text}");
-    notify(prepared, &summary, saved);
+    notify(stage, &path, &summary, saved);
 }
 
 fn create(path: &Path) -> std::io::Result<File> {
@@ -115,17 +107,14 @@ fn create(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-fn notify(prepared: &Prepared, summary: &str, saved: bool) {
+fn notify(stage: &str, path: &Path, summary: &str, saved: bool) {
     if cfg!(not(debug_assertions)) {
-        let mut message = format!(
-            "OneClient crashed while {}.\n\n{summary}\n\n",
-            prepared.stage
-        );
+        let mut message = format!("OneClient crashed while {stage}.\n\n{summary}\n\n");
         if saved {
             let _ = write!(
                 message,
                 "Details were saved to:\n{}\n\nPlease send that file to Polyfrost support.",
-                prepared.path.display()
+                path.display()
             );
         } else {
             message.push_str("Please send a screenshot of this message to Polyfrost support.");
@@ -188,17 +177,18 @@ mod native {
     }
 
     fn write(cause: &str) {
-        let Some(prepared) = super::current() else {
+        let Some(stage) = super::current() else {
             return;
         };
-        let saved = super::create(&prepared.path)
+        let path = super::report_path();
+        let saved = super::create(&path)
             .and_then(|mut file| {
-                file.write_all(prepared.header.as_bytes())?;
+                file.write_all(super::header(stage).as_bytes())?;
                 file.write_all(cause.as_bytes())?;
                 file.write_all(b"\n")
             })
             .is_ok();
-        super::notify(prepared, cause, saved);
+        super::notify(stage, &path, cause, saved);
     }
 
     extern "C" fn on_abort(_sig: c_int) {

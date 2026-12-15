@@ -22,6 +22,7 @@ pub enum CrashDiagnosis {
         file: Option<String>,
     },
     OutOfMemory,
+    NativeOutOfMemory,
     UnsupportedJava,
     ModLoadFailure {
         problems: Vec<ModProblem>,
@@ -46,6 +47,7 @@ impl CrashDiagnosis {
         match self {
             Self::CorruptArchive { .. } => "A damaged file crashed the game".to_string(),
             Self::OutOfMemory => "Minecraft ran out of memory".to_string(),
+            Self::NativeOutOfMemory => "Your PC ran out of memory".to_string(),
             Self::UnsupportedJava => "This Java version cannot run the game".to_string(),
             Self::ModLoadFailure { problems } => problems_title(problems),
             Self::ModLinkage => "A mod does not fit this version of Minecraft".to_string(),
@@ -73,6 +75,9 @@ impl CrashDiagnosis {
             Self::OutOfMemory => "The game asked for more memory than it was allowed. \
                  Raising the memory allocation usually fixes this, and so does running \
                  fewer mods."
+                .to_string(),
+            Self::NativeOutOfMemory => "Your computer had no memory left for the game. Close \
+                 other programs, or lower the memory allocation if it is more than half your RAM."
                 .to_string(),
             Self::UnsupportedJava => "The game was built for a different Java version than \
                  the one it launched with. Switching this cluster to the Java version it \
@@ -132,7 +137,7 @@ impl CrashDiagnosis {
     pub fn remedy(&self) -> Option<CrashRemedy> {
         match self {
             Self::CorruptArchive { .. } => Some(CrashRemedy::VerifyFiles),
-            Self::OutOfMemory => Some(CrashRemedy::RaiseMemory),
+            Self::OutOfMemory | Self::NativeOutOfMemory => Some(CrashRemedy::RaiseMemory),
             Self::UnsupportedJava => Some(CrashRemedy::OpenJavaSettings),
             Self::ModLoadFailure { .. } | Self::ModLinkage | Self::NativeCrash { .. } => {
                 Some(CrashRemedy::OpenMods)
@@ -149,7 +154,7 @@ impl CrashDiagnosis {
 
     #[must_use]
     pub fn leaves_game_broken(&self) -> bool {
-        matches!(self, Self::OutOfMemory)
+        matches!(self, Self::OutOfMemory | Self::NativeOutOfMemory)
     }
 
     #[must_use]
@@ -161,6 +166,17 @@ impl CrashDiagnosis {
     }
 }
 
+const BROKEN_CLASS_EXCEPTION: &str = "java.lang.ArrayIndexOutOfBoundsException";
+const CLASS_READER: &str = "org.objectweb.asm.ClassReader.";
+const CLASS_READER_INIT: &str = "org.objectweb.asm.ClassReader.<init>";
+
+const RAW_CLASS_TRANSFORMS: [&str; 4] = [
+    "net.fabricmc.loader.impl.transformer.FabricTransformer.transform",
+    "org.quiltmc.loader.impl.transformer.QuiltTransformer.transform",
+    "cpw.mods.modlauncher.ClassTransformer.transform",
+    "net.neoforged.fml.classloading.transformation.ClassTransformer.transform",
+];
+
 const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
     "java.util.zip.ZipException",
     "java.util.zip.ZipError",
@@ -171,10 +187,12 @@ const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
     "Incompatible magic value",
 ];
 
-const OUT_OF_MEMORY_MARKERS: [&str; 3] = [
-    "java.lang.OutOfMemoryError",
+const OUT_OF_MEMORY_MARKERS: [&str; 1] = ["java.lang.OutOfMemoryError"];
+
+const NATIVE_OUT_OF_MEMORY_MARKERS: [&str; 3] = [
     "Could not reserve enough space for",
     "There is insufficient memory for the Java Runtime Environment",
+    "Native memory allocation (",
 ];
 
 const UNSUPPORTED_JAVA_MARKERS: [&str; 3] = [
@@ -221,6 +239,10 @@ pub fn diagnose(line: &str) -> Option<CrashDiagnosis> {
     // jar named anywhere in it is still the thing to fix
     if hit(&SHUTDOWN_WATCHDOG_MARKERS) {
         return Some(CrashDiagnosis::ShutdownTimeout);
+    }
+
+    if hit(&NATIVE_OUT_OF_MEMORY_MARKERS) {
+        return Some(CrashDiagnosis::NativeOutOfMemory);
     }
 
     if hit(&OUT_OF_MEMORY_MARKERS) {
@@ -523,6 +545,11 @@ fn frame_class(line: &str) -> Option<String> {
     ours.then(|| class.replace('.', "/"))
 }
 
+fn frame_call(line: &str) -> Option<&str> {
+    let frame = line.trim_start().strip_prefix("at ")?;
+    frame.split('(').next()?.trim().rsplit('/').next()
+}
+
 fn continues_trace(line: &str) -> bool {
     let line = line.trim_start();
     line.starts_with("at ")
@@ -769,6 +796,7 @@ struct Watched {
     crash_report: bool,
     report_cause: bool,
     pending_frame: bool,
+    class_read: Option<bool>,
     suspects: Vec<String>,
     culprits: Vec<(String, Option<String>)>,
     problems: Vec<ModProblem>,
@@ -948,13 +976,31 @@ impl Watched {
         })
     }
 
+    fn read_broken_class(&mut self, line: &str) -> bool {
+        let Some(call) = frame_call(line) else {
+            self.class_read = line.contains(BROKEN_CLASS_EXCEPTION).then_some(false);
+            return false;
+        };
+        if self.class_read.is_none() {
+            return false;
+        }
+        if call.starts_with(CLASS_READER) {
+            self.class_read = Some(call == CLASS_READER_INIT);
+            return false;
+        }
+
+        self.class_read.take() == Some(true) && RAW_CLASS_TRANSFORMS.contains(&call)
+    }
+
     fn capture_diagnosis(&mut self, raw: &str, line: &str) {
+        let broken_class = self.read_broken_class(line);
         let Some(diagnosis) = unknown_jvm_option(raw)
             .map(|(option, experimental)| CrashDiagnosis::UnknownJvmOption {
                 option: oneclient_cluster::logs::censor(&option).into_owned(),
                 experimental,
             })
             .or_else(|| diagnose(line))
+            .or_else(|| broken_class.then_some(CrashDiagnosis::CorruptArchive { file: None }))
         else {
             return;
         };
@@ -970,7 +1016,11 @@ impl Watched {
         if !damage_behind_load_failure
             && matches!(
                 self.diagnosis,
-                Some(CrashDiagnosis::ModLoadFailure { .. } | CrashDiagnosis::OutOfMemory)
+                Some(
+                    CrashDiagnosis::ModLoadFailure { .. }
+                        | CrashDiagnosis::OutOfMemory
+                        | CrashDiagnosis::NativeOutOfMemory
+                )
             )
         {
             return;
@@ -978,7 +1028,7 @@ impl Watched {
 
         let replaces = self.diagnosis.is_none()
             || damage_behind_load_failure
-            || diagnosis == CrashDiagnosis::OutOfMemory
+            || diagnosis.leaves_game_broken()
             || (self.crash_report && !self.report_cause);
         if !replaces {
             return;
@@ -1333,6 +1383,94 @@ mod tests {
         ));
     }
 
+    fn watch_trace(lines: &[&str]) -> CrashWatch {
+        let watch = CrashWatch::new();
+        watch.observe("---- Minecraft Crash Report ----");
+        for line in lines {
+            watch.observe(line);
+        }
+        watch
+    }
+
+    const ASM_READING_GARBAGE: [&str; 4] = [
+        "Caused by: java.lang.ArrayIndexOutOfBoundsException: Index 151066888 out of bounds for length 10301",
+        "\tat org.objectweb.asm.ClassReader.readInt(ClassReader.java:3650)",
+        "\tat org.objectweb.asm.ClassReader.readBootstrapMethodsAttribute(ClassReader.java:3489)",
+        "\tat org.objectweb.asm.ClassReader.<init>(ClassReader.java:276)",
+    ];
+
+    #[test]
+    fn class_bytes_asm_cannot_parse_off_disk_are_a_damaged_file() {
+        let loaders = [
+            "\tat net.fabricmc.loader.impl.transformer.FabricTransformer.transform(FabricTransformer.java:44)",
+            "\tat org.quiltmc.loader.impl.transformer.QuiltTransformer.transform(QuiltTransformer.java:54)",
+            "\tat MC-BOOTSTRAP/cpw.mods.modlauncher@10.0.9/cpw.mods.modlauncher.ClassTransformer.transform(ClassTransformer.java:75)",
+            "\tat net.neoforged.fml.classloading.transformation.ClassTransformer.transform(ClassTransformer.java:71)",
+        ];
+
+        for loader in loaders {
+            let watch = watch_trace(&[&ASM_READING_GARBAGE[..], &[loader]].concat());
+            assert_eq!(
+                watch.take(),
+                Some(CrashDiagnosis::CorruptArchive { file: None }),
+                "{loader}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_class_keeps_the_mods_the_crash_report_suspects() {
+        let watch = watch_trace(
+            &[
+                &ASM_READING_GARBAGE[..],
+                &[
+                    "\tat net.fabricmc.loader.impl.transformer.FabricTransformer.transform(FabricTransformer.java:44)",
+                    "\tSuspected Mods: Minecraft (minecraft), Polydium (polydium), Fabric Loader (fabricloader)",
+                ],
+            ]
+            .concat(),
+        );
+
+        assert_eq!(watch.suspects(), vec!["Polydium (polydium)".to_string()]);
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { file: None })
+        );
+    }
+
+    #[test]
+    fn bad_bytecode_from_a_mod_is_not_a_damaged_file() {
+        let in_mixin = watch_trace(&[
+            "Caused by: java.lang.ArrayIndexOutOfBoundsException: Index 7 out of bounds for length 3",
+            "\tat org.objectweb.asm.ClassReader.readCode(ClassReader.java:1600)",
+            "\tat org.objectweb.asm.ClassReader.accept(ClassReader.java:745)",
+            "\tat org.spongepowered.asm.mixin.transformer.MixinProcessor.applyMixins(MixinProcessor.java:392)",
+        ]);
+        let in_a_visitor = watch_trace(&[
+            "Caused by: java.lang.ArrayIndexOutOfBoundsException: Index 2 out of bounds for length 2",
+            "\tat org.objectweb.asm.ClassReader.readMethod(ClassReader.java:1350)",
+            "\tat org.objectweb.asm.ClassReader.accept(ClassReader.java:745)",
+            "\tat net.fabricmc.loader.impl.transformer.FabricTransformer.transform(FabricTransformer.java:57)",
+        ]);
+        let newer_java = watch_trace(&[
+            "Caused by: java.lang.IllegalArgumentException: Unsupported class file major version 70",
+            "\tat org.objectweb.asm.ClassReader.<init>(ClassReader.java:200)",
+            "\tat net.fabricmc.loader.impl.transformer.FabricTransformer.transform(FabricTransformer.java:44)",
+        ]);
+        let in_a_mod = watch_trace(
+            &[
+                &ASM_READING_GARBAGE[..],
+                &["\tat com.example.Scanner.scan(Scanner.java:12)"],
+            ]
+            .concat(),
+        );
+
+        assert_eq!(in_mixin.take(), None);
+        assert_eq!(in_a_visitor.take(), None);
+        assert_eq!(newer_java.take(), None);
+        assert_eq!(in_a_mod.take(), None);
+    }
+
     #[test]
     fn damaged_class_bytes_inside_an_intact_jar_are_recognised() {
         let line = "java.lang.ClassFormatError: Invalid code attribute name index 0 \
@@ -1349,6 +1487,23 @@ mod tests {
         assert_eq!(
             diagnose("java.lang.OutOfMemoryError: Java heap space"),
             Some(CrashDiagnosis::OutOfMemory)
+        );
+        assert_eq!(
+            diagnose(
+                "# There is insufficient memory for the Java Runtime Environment to continue."
+            ),
+            Some(CrashDiagnosis::NativeOutOfMemory)
+        );
+        assert_eq!(
+            diagnose(
+                "# Native memory allocation (malloc) failed to allocate 65552 bytes. \
+                 Error detail: Chunk::new"
+            ),
+            Some(CrashDiagnosis::NativeOutOfMemory)
+        );
+        assert_eq!(
+            diagnose("Error: Could not reserve enough space for 16777216KB object heap"),
+            Some(CrashDiagnosis::NativeOutOfMemory)
         );
         assert_eq!(
             diagnose("java.lang.UnsupportedClassVersionError: net/minecraft/client/Main"),

@@ -24,7 +24,7 @@ pub use cluster::{
 };
 pub use error::{ClusterError, ClusterResult};
 pub use identity::InstanceIdentity;
-pub use manager::{ClusterManager, SyncReport, unlinked_mods_repair_id};
+pub use manager::{ClusterManager, SYNCED_SETTINGS, SyncReport, unlinked_mods_repair_id};
 pub use oneclient_db::models::ClusterKind;
 pub use options::{ClusterUpdate, CreateClusterOptions};
 pub use profile::{GameSettingsProfile, PackageUpdateMode, SettingsOsExtra};

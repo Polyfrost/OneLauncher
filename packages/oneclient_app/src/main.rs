@@ -9,17 +9,19 @@ use oneclient_app::state::{AppState, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,
     EssentialConfirmOverlay, EssentialGuardState, EventPump, LinkConfirmState, StartMaximizedState,
-    constants, events, microsoft_java, platform, router, theme, translations, use_provide_actions,
+    constants, platform, recovery, router, theme, translations, use_provide_actions,
     use_provide_disable_confirm, use_provide_essential_guard, use_provide_link_confirm,
     use_provide_start_maximized, use_provide_station, use_settings_snapshot,
 };
 use oneclient_cli::Reply;
 use oneclient_cli::ipc::{self, Claim, Request};
 use std::cell::Cell;
+use std::path::PathBuf;
 use tokio::runtime::Builder;
 
 struct OneClientApp {
     needs_location: bool,
+    unreachable_data_dir: Option<(PathBuf, String)>,
     start_maximized: bool,
     boot_launch: Cell<Option<String>>,
     boot_share: Cell<Option<String>>,
@@ -28,12 +30,22 @@ struct OneClientApp {
 impl App for OneClientApp {
     fn render(&self) -> impl IntoElement {
         let needs_location = self.needs_location;
+        let unreachable_data_dir = self.unreachable_data_dir.clone();
+        let blocked = unreachable_data_dir.is_some();
 
         // Radio state is `!Send` so every writer runs on the UI thread `spawn_in_window`
         let station = use_provide_station(move || AppState {
-            launcher: LauncherInit {
-                needs_location,
-                ..LauncherInit::default()
+            launcher: match unreachable_data_dir {
+                Some((dir, reason)) => LauncherInit {
+                    error: Some(recovery::unreachable_message(&dir, &reason)),
+                    data_dir: dir.display().to_string(),
+                    unreachable_data_dir: Some(dir),
+                    ..LauncherInit::default()
+                },
+                None => LauncherInit {
+                    needs_location,
+                    ..LauncherInit::default()
+                },
             },
             ..AppState::default()
         });
@@ -55,7 +67,7 @@ impl App for OneClientApp {
 
             let (signals_tx, signals_rx) = tokio::sync::mpsc::unbounded_channel();
             let (events_bus, events_rx) = oneclient_events::EventBus::channel();
-            let actions = Actions::new(station, signals_tx, events_bus.clone());
+            let actions = Actions::new(station, signals_tx, events_bus);
 
             // Global so game tracking and the tray outlive the window when it closes to the background
             spawn_global(
@@ -68,25 +80,8 @@ impl App for OneClientApp {
                 .run(),
             );
 
-            if !needs_location {
-                let startup = actions.clone();
-                let rescue_bus = events_bus.clone();
-                spawn_global(async move {
-                    match events::start_launcher(station, events_bus).await {
-                        // Must follow startup `sync_bundles` needs the launcher handle and firing
-                        // it early leaves `syncing_bundles` stuck disabling every launch button
-                        Ok(()) => {
-                            startup.sync_bundles();
-                            startup.start_cloud_sync();
-                            Actions::check_sessions();
-                            microsoft_java::spawn_auto_install();
-                        }
-                        Err(err) => {
-                            events::report_startup_failure(&station, &err);
-                            oneclient_app::updater::spawn_update_check(false, rescue_bus);
-                        }
-                    }
-                });
+            if !needs_location && !blocked {
+                recovery::boot(&actions);
             }
 
             if let Some(folder) = boot_launch {
@@ -237,10 +232,14 @@ fn main() {
         .clone()
         .filter(|dir| oneclient_core::relocate::incomplete(dir));
 
+    let mut unreachable_data_dir = None;
     if let Some(dir) = settings.data_dir.clone()
         && abandoned_move.is_none()
     {
-        oneclient_common::paths::set_data_dir(dir);
+        match oneclient_core::settings::data_dir::unreachable(&dir) {
+            None => oneclient_common::paths::set_data_dir(dir),
+            Some(err) => unreachable_data_dir = Some((dir, err.to_string())),
+        }
     }
 
     if settings.log_debug {
@@ -272,6 +271,10 @@ fn main() {
         ),
     }
 
+    if let Some((dir, reason)) = &unreachable_data_dir {
+        tracing::error!(path = %dir.display(), "the data folder can't be reached: {reason}");
+    }
+
     if let Some(dir) = abandoned_move {
         tracing::error!(
             path = %dir.display(),
@@ -294,6 +297,7 @@ fn main() {
         main_window_config(
             OneClientApp {
                 needs_location: false,
+                unreachable_data_dir: None,
                 start_maximized,
                 boot_launch: Cell::new(None),
                 boot_share: Cell::new(None),
@@ -305,6 +309,7 @@ fn main() {
     let window_config = main_window_config(
         OneClientApp {
             needs_location,
+            unreachable_data_dir,
             start_maximized,
             boot_launch: Cell::new(cli.launch_folder()),
             boot_share: Cell::new(cli.share_code()),

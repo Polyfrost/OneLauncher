@@ -2061,6 +2061,7 @@
   "oneclient.mutations.blocked.modpack_before_reset": "Wait for the modpack to finish, or close its dialog, before resetting this instance.",
   "oneclient.mutations.blocked.modpack_folder": "Wait for the modpack to finish before changing the folder.",
   "oneclient.mutations.blocked.modpacks_before_folder": "Remove the modpacks added to this instance under Added Modpacks before changing its folder.",
+  "oneclient.mutations.blocked.reset_before_content": "Wait for the reset or copy to finish before changing this instance's content.",
   "oneclient.mutations.blocked.reset_before_delete": "Wait for the reset or copy to finish before deleting this instance.",
   "oneclient.mutations.blocked.reset_before_duplicate": "Wait for the reset or copy to finish before duplicating this instance.",
   "oneclient.mutations.blocked.reset_before_folder": "Wait for the reset or copy to finish before changing the directory.",

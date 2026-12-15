@@ -328,6 +328,11 @@ pub async fn install_package(
     allow_flagged: bool,
     incompatible: IncompatibleMode,
 ) -> Result<PackageInstall, InstallBlocked> {
+    if oneclient_core::clusters::is_resetting(cluster_id) {
+        return Ok(PackageInstall::failed(anyhow::anyhow!(t(
+            "oneclient.mutations.blocked.reset_before_content"
+        ))));
+    }
     let lookup = async {
         let provider_impl = state.services.packages.get(provider)?;
         let project = provider_impl

@@ -410,6 +410,21 @@ impl MutationCapability for ClusterMutation {
                     reason: t("oneclient.mutations.blocked.update_check").to_string(),
                 })
             }
+            ClusterAction::SetArtifactEnabled { cluster_id, .. }
+            | ClusterAction::RemoveArtifact { cluster_id, .. }
+            | ClusterAction::RemoveBundlePackageFromDisk { cluster_id, .. }
+            | ClusterAction::SetFolderPackEnabled { cluster_id, .. }
+            | ClusterAction::RemoveFolderPack { cluster_id, .. }
+            | ClusterAction::DeleteBundledArtifact { cluster_id, .. }
+            | ClusterAction::SetBundlePackageEnabled { cluster_id, .. }
+            | ClusterAction::SetBundlePackageRemoved { cluster_id, .. }
+            | ClusterAction::SetSharedPacks { cluster_id, .. }
+                if oneclient_core::clusters::is_resetting(*cluster_id) =>
+            {
+                Err(oneclient_content::ContentError::InvalidData {
+                    reason: t("oneclient.mutations.blocked.reset_before_content").to_string(),
+                })
+            }
             ClusterAction::SetArtifactEnabled {
                 cluster_id,
                 hash,

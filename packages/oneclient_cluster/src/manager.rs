@@ -973,6 +973,9 @@ async fn copy_instance_files(
                 && [
                     crate::worlds::SAVES_DIR,
                     oneclient_common::paths::INSTANCE_FILE,
+                    "logs",
+                    "crash-reports",
+                    "screenshots",
                 ]
                 .iter()
                 .any(|skip| entry.file_name().eq_ignore_ascii_case(skip))
@@ -1393,6 +1396,9 @@ mod tests {
             "config/deep/b.json",
             "saves/World/level.dat",
             ".instance.json",
+            "logs/latest.log",
+            "crash-reports/crash.txt",
+            "screenshots/shot.png",
         ] {
             let path = src.join(path);
             polyio::create_dir_all(path.parent().unwrap())
@@ -1447,7 +1453,9 @@ mod tests {
         }
         assert!(dst.join("config/deep/b.json").is_file());
         assert!(dst.join("resourcepacks").is_dir());
-        assert!(!dst.join("saves").exists());
+        for skipped in ["saves", "logs", "crash-reports", "screenshots"] {
+            assert!(!dst.join(skipped).exists());
+        }
         assert!(!dst.join(".instance.json").exists());
     }
 

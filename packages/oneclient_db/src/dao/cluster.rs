@@ -393,6 +393,8 @@ pub async fn copy_content_state(pool: &SqlitePool, from: i64, to: i64) -> Result
         SELECT ?, key, value FROM cluster_flags WHERE cluster_id = ?"#,
         r#"INSERT INTO browser_package_updates (cluster_id, hash, provider, project_id, installed_version_id, installed_version_name, latest_version_id, latest_version_name, display_name, checked_at, skipped)
         SELECT ?, hash, provider, project_id, installed_version_id, installed_version_name, latest_version_id, latest_version_name, display_name, checked_at, skipped FROM browser_package_updates WHERE cluster_id = ?"#,
+        r#"INSERT INTO release_migration_waitlist (target_cluster_id, provider, project_id, content_type, source_hash, display_name, added_at, expires_at, enabled)
+        SELECT ?, provider, project_id, content_type, source_hash, display_name, added_at, expires_at, enabled FROM release_migration_waitlist WHERE target_cluster_id = ?"#,
     ] {
         sqlx::query(statement)
             .bind(to)
@@ -448,6 +450,7 @@ mod tests {
             "INSERT INTO cluster_artifacts (cluster_id, hash, cluster_file_name, enabled) VALUES (?, 'h', 'f.jar', 0)",
             "INSERT INTO cluster_bundle_choices (cluster_id, bundle_name, accepted) VALUES (?, 'b', 1)",
             "INSERT INTO cluster_flags (cluster_id, key, value) VALUES (?, 'k', 'v')",
+            "INSERT INTO release_migration_waitlist (target_cluster_id, provider, project_id, content_type, source_hash, added_at, expires_at) VALUES (?, 1, 'p', 1, 'h', 'a', 'e')",
         ] {
             sqlx::query(statement)
                 .bind(source.id)
@@ -462,6 +465,7 @@ mod tests {
             "SELECT COUNT(*) FROM cluster_artifacts WHERE cluster_id = ?",
             "SELECT COUNT(*) FROM cluster_bundle_choices WHERE cluster_id = ?",
             "SELECT COUNT(*) FROM cluster_flags WHERE cluster_id = ?",
+            "SELECT COUNT(*) FROM release_migration_waitlist WHERE target_cluster_id = ?",
         ] {
             for id in [source.id, copy.id] {
                 let count: i64 = sqlx::query_scalar(query)

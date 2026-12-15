@@ -1280,7 +1280,7 @@ mod tests {
                 .await
                 .unwrap();
             polyio::write(&path, b"data".as_slice()).await.unwrap();
-            data_dir::write_test_database(&dir).await;
+            data_dir::write_test_database(dir).await;
         }
 
         let found = collect(&outer, &[]).await.unwrap();

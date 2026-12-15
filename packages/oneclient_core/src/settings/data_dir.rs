@@ -63,10 +63,19 @@ pub fn holds_game_data(dir: &Path) -> bool {
 }
 
 async fn has_current_schema(database: &Path) -> bool {
+    for immutable in [true, false] {
+        if has_table(database, immutable).await {
+            return true;
+        }
+    }
+    false
+}
+
+async fn has_table(database: &Path, immutable: bool) -> bool {
     let options = SqliteConnectOptions::new()
         .filename(database)
         .read_only(true)
-        .immutable(true);
+        .immutable(immutable);
     let Ok(pool) = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -334,6 +343,32 @@ mod tests {
             .unwrap();
         write_test_database(&dir).await;
         assert_eq!(check(&dir).await.unwrap().path, dir);
+    }
+
+    #[tokio::test]
+    async fn a_schema_still_in_the_write_ahead_log_is_seen() {
+        let root = polyio::testing::ScratchDir::new("data_dir_wal");
+        let database = root.join(paths::DATABASE_FILE);
+
+        let options = SqliteConnectOptions::new()
+            .filename(&database)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .pragma("wal_autocheckpoint", "0");
+        let writer = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE cluster_artifacts (id INTEGER)")
+            .execute(&writer)
+            .await
+            .unwrap();
+
+        assert!(!has_table(&database, true).await);
+        assert!(has_current_schema(&database).await);
+
+        writer.close().await;
     }
 
     #[tokio::test]

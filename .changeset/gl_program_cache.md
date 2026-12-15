@@ -2,4 +2,4 @@
 default: patch
 ---
 
-Fixed launcher stutter when opening tabs and scrolling on some Windows OpenGL drivers
+Fixed launcher stutter when opening tabs and scrolling with AMD OpenGL on Windows

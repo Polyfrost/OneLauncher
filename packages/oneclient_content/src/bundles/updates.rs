@@ -8,10 +8,12 @@ use oneclient_db::dao::bundle as bundle_catalog_dao;
 use oneclient_db::dao::cluster as cluster_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
+use oneclient_db::dao::cluster_flag::{self as flag_dao, ClusterFlag};
 use oneclient_db::dao::cluster_optional_mod as optional_dao;
 use oneclient_db::models::ClusterPatch;
 use oneclient_db::models::{
-    BundleTrackedArtifactRow, ClusterBundleOverrideRow, OptionalModStatus, OverrideType, SeenStatus,
+    BundleTrackedArtifactRow, ClusterBundleOverrideRow, ClusterRow, OptionalModStatus,
+    OverrideType, SeenStatus,
 };
 use oneclient_events::GroupedProgressChild;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -1036,11 +1038,19 @@ async fn sync_cluster_loader_version_from_bundles(
         return Ok(());
     };
 
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let kept = keeps_chosen_loader(&cluster, ctx).await?;
     if cluster
         .mc_loader_version
         .as_deref()
         .is_some_and(|current| compare_version_like(current, &target).is_ge())
     {
+        if kept {
+            flag_dao::clear(&ctx.db, cluster_id, ClusterFlag::LoaderPick).await?;
+        }
+        return Ok(());
+    }
+    if kept {
         return Ok(());
     }
 
@@ -1055,6 +1065,11 @@ async fn sync_cluster_loader_version_from_bundles(
     .await?;
 
     Ok(())
+}
+
+async fn keeps_chosen_loader(cluster: &ClusterRow, ctx: &ContentCtx) -> ContentResult<bool> {
+    let pick = flag_dao::get(&ctx.db, cluster.id, ClusterFlag::LoaderPick).await?;
+    Ok(pick.is_some() && pick == cluster.mc_loader_version)
 }
 
 #[tracing::instrument(level = "debug", skip(bundles, ctx))]

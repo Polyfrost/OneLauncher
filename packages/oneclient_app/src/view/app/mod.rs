@@ -60,7 +60,9 @@ pub fn shared_dir_holder<'a>(
 
     if let Some(syncing) = game.shared_sync_holding(&this.dir_target) {
         return Some(FolderHolder::Sync(
-            clusters.iter().find(|c| c.id == syncing),
+            clusters
+                .iter()
+                .find(|c| c.id == syncing && c.id != cluster_id),
         ));
     }
     clusters
@@ -81,13 +83,22 @@ pub fn folder_in_use(
     clusters: &[Cluster],
     cluster_id: i64,
 ) -> (bool, Option<String>) {
-    let tooltip = match shared_dir_holder(game, clusters, cluster_id) {
-        None => return (false, None),
-        Some(FolderHolder::Game(holder)) => Some(tf(
-            "oneclient.app.launch.folder_in_use.tooltip",
+    let Some(holder) = shared_dir_holder(game, clusters, cluster_id) else {
+        return (false, None);
+    };
+    if !launch_button_state(game, cluster_id, false, false).1 {
+        return (true, None);
+    }
+    let tooltip = match holder {
+        FolderHolder::Game(holder) => Some(tf(
+            if game.is_running(holder.id) {
+                "oneclient.app.launch.folder_in_use.tooltip"
+            } else {
+                "oneclient.app.launch.folder_in_use.launching_tooltip"
+            },
             &[&holder.name],
         )),
-        Some(FolderHolder::Sync(holder)) => holder.map(|holder| {
+        FolderHolder::Sync(holder) => holder.map(|holder| {
             tf(
                 "oneclient.app.launch.folder_in_use.sync_tooltip",
                 &[&holder.name],

@@ -505,8 +505,9 @@ impl GameState {
     pub fn shared_sync_holding(&self, folder: &DirTarget) -> Option<i64> {
         self.shared_syncs
             .iter()
-            .find(|(_, folders)| folders.contains(folder))
+            .filter(|(_, folders)| folders.contains(folder))
             .map(|(cluster_id, _)| *cluster_id)
+            .min()
     }
 
     #[must_use]
@@ -1011,7 +1012,22 @@ mod tests {
             Some(FolderHolder::Sync(None))
         ));
         assert_eq!(folder_in_use(&game, &clusters, 2), (true, None));
+        game.start_shared_sync(4, vec![DirTarget::Shared(None)]);
+        assert_eq!(game.shared_sync_holding(&DirTarget::Shared(None)), Some(4));
+        game.end_shared_sync(4);
         game.end_shared_sync(9);
         assert!(!folder_in_use(&game, &clusters, 2).0);
+
+        game.start_shared_sync(2, vec![DirTarget::Shared(None)]);
+        assert_eq!(folder_in_use(&game, &clusters, 2), (true, None));
+        game.end_shared_sync(2);
+
+        game.stages.insert(1, LaunchStage::Downloading);
+        let launching = folder_in_use(&game, &clusters, 2).1;
+        game.stages.insert(1, LaunchStage::Running);
+        assert_ne!(launching, folder_in_use(&game, &clusters, 2).1);
+
+        game.pending.insert(2);
+        assert_eq!(folder_in_use(&game, &clusters, 2), (true, None));
     }
 }

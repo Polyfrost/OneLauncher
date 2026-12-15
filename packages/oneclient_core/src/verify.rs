@@ -64,7 +64,7 @@ pub struct ClusterVerifyReport {
     /// Game files re-downloaded uncounted because the assets index was gone too
     pub reinstalled_game_files: bool,
     pub natives_in_use_by: Option<String>,
-    pub processed_mods_kept: bool,
+    pub loader_caches_kept: bool,
 }
 
 impl ClusterVerifyReport {
@@ -79,9 +79,9 @@ impl ClusterVerifyReport {
     #[must_use]
     pub fn summary(&self) -> String {
         let mut summary = self.counts_summary();
-        if self.processed_mods_kept {
+        if self.loader_caches_kept {
             summary.push_str(
-                " Cached mod jars could not be cleared, verify again after closing the game.",
+                " Cached game and mod jars could not be cleared, verify again after closing the game.",
             );
         }
         match &self.natives_in_use_by {
@@ -258,7 +258,7 @@ async fn run_verify(
 
     let game_dir = cluster.game_dir()?;
     let holder = state.games.dir_in_use_by(&game_dir, None);
-    report.processed_mods_kept = !clear_processed_mods(&game_dir, holder).await;
+    report.loader_caches_kept = !clear_loader_caches(&game_dir, holder).await;
 
     // Runs `prepare` directly not the launch path which skips clusters already
     // marked `Ready` and so never heals one with deleted files
@@ -293,27 +293,60 @@ async fn run_verify(
     Ok(report)
 }
 
-async fn clear_processed_mods(game_dir: &Path, holder: Option<i64>) -> bool {
-    let dir = game_dir.join(".fabric").join("processedMods");
-    if matches!(tokio::fs::try_exists(&dir).await, Ok(false)) {
+async fn loader_cache_paths(game_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![game_dir.join(".fabric").join("processedMods")];
+
+    for remapped in [
+        game_dir.join(".fabric").join("remappedJars"),
+        game_dir
+            .join(".cache")
+            .join("quilt_loader")
+            .join("remappedJars"),
+    ] {
+        let Ok(mut entries) = polyio::read_dir(&remapped).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("minecraft-")
+            {
+                paths.push(entry.path());
+            }
+        }
+    }
+
+    paths
+}
+
+async fn clear_loader_caches(game_dir: &Path, holder: Option<i64>) -> bool {
+    let mut present = Vec::new();
+    for path in loader_cache_paths(game_dir).await {
+        if !matches!(tokio::fs::try_exists(&path).await, Ok(false)) {
+            present.push(path);
+        }
+    }
+    if present.is_empty() {
         return true;
     }
 
     if let Some(holder) = holder {
         tracing::info!(
             holder,
-            "a game is using this directory; keeping its processed mods"
+            "a game is using this directory; keeping its cached game and mod jars"
         );
         return false;
     }
 
-    match polyio::remove_dir_all(&dir).await {
-        Ok(()) => true,
-        Err(err) => {
-            tracing::warn!(path = %dir.display(), "could not clear the processed mods: {err}");
-            false
+    let mut cleared = true;
+    for path in present {
+        if let Err(err) = polyio::remove_dir_all(&path).await {
+            tracing::warn!(path = %path.display(), "could not clear a loader cache: {err}");
+            cleared = false;
         }
     }
+    cleared
 }
 
 fn staged_path(path: &Path) -> Option<PathBuf> {
@@ -569,7 +602,7 @@ mod tests {
             unrepairable: Vec::new(),
             reinstalled_game_files: false,
             natives_in_use_by: None,
-            processed_mods_kept: false,
+            loader_caches_kept: false,
         };
 
         assert!(!report.is_clean());
@@ -637,38 +670,73 @@ mod tests {
         );
     }
 
+    fn files_under(root: &Path) -> Vec<String> {
+        let mut files = Vec::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let relative = path.strip_prefix(root).unwrap().components();
+                    let parts: Vec<_> = relative
+                        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    files.push(parts.join("/"));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
     #[tokio::test]
-    async fn clearing_processed_mods_leaves_the_rest_of_the_game_dir() {
-        let root = std::env::temp_dir().join(format!("oneclient-processed-{}", std::process::id()));
-        let processed = root.join(".fabric").join("processedMods");
-        std::fs::create_dir_all(&processed).unwrap();
-        std::fs::write(processed.join("jankson.jar"), [0u8; 64]).unwrap();
-        std::fs::write(root.join(".fabric").join("other"), b"x").unwrap();
-        std::fs::write(root.join("options.txt"), b"x").unwrap();
+    async fn verifying_clears_only_the_loader_caches_of_game_and_mod_jars() {
+        let root = polyio::testing::ScratchDir::new("loader_caches");
+        let root = root.path();
+        let cleared = [
+            ".fabric/processedMods/jankson.jar",
+            ".fabric/remappedJars/minecraft-1.21.1-0.16.14/client-intermediary.jar",
+            ".fabric/remappedJars/minecraft-1.21-alpha.24.14.a-0.16.14/client-intermediary.jar",
+            ".cache/quilt_loader/remappedJars/minecraft-1.20.1-0.26.0/client-intermediary.jar",
+        ];
+        let kept = [
+            ".fabric/other",
+            ".fabric/remappedJars/oneclient-1.21.1.mappings",
+            ".cache/quilt_loader/transform-cache-client/quilt-transform-cache.zip",
+            "mods/sodium.jar",
+            "options.txt",
+        ];
+        for file in cleared.iter().chain(&kept) {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        let everything = files_under(root);
 
-        assert!(!clear_processed_mods(&root, Some(1)).await);
-        assert!(processed.join("jankson.jar").exists());
+        assert!(!clear_loader_caches(root, Some(1)).await);
+        assert_eq!(files_under(root), everything);
 
-        assert!(clear_processed_mods(&root, None).await);
-        assert!(!processed.exists());
+        assert!(clear_loader_caches(root, None).await);
+        let mut left: Vec<_> = kept.iter().map(ToString::to_string).collect();
+        left.sort();
+        assert_eq!(files_under(root), left);
+        assert!(!root.join(".fabric/processedMods").exists());
 
-        assert!(clear_processed_mods(&root, None).await);
-        assert!(clear_processed_mods(&root, Some(1)).await);
-        assert!(root.join(".fabric").join("other").exists());
-        assert!(root.join("options.txt").exists());
-
-        std::fs::remove_dir_all(&root).ok();
+        assert!(clear_loader_caches(root, None).await);
+        assert!(clear_loader_caches(root, Some(1)).await);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_unreadable_processed_mods_path_is_not_reported_cleared() {
+    async fn an_unreadable_loader_cache_path_is_not_reported_cleared() {
         let root =
             std::env::temp_dir().join(format!("oneclient-unreadable-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".fabric"), b"x").unwrap();
 
-        assert!(!clear_processed_mods(&root, None).await);
+        assert!(!clear_loader_caches(&root, None).await);
 
         std::fs::remove_dir_all(&root).ok();
     }

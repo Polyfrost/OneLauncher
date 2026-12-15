@@ -716,6 +716,16 @@ fn miniature(theme: &Theme, pixel: bool, dense: bool, manage: bool) -> Element {
         .maybe(!theme.liquid_glass, |el| {
             el.border(border_all_color(1., palette.border.0))
         })
+        .maybe_child((!dense).then(|| {
+            rect()
+                .width(Size::px(30.))
+                .height(Size::px(30.))
+                .center()
+                .corner_radius(radius(6.))
+                .background(colors::brand_for(theme).with_a(60))
+                .child(theme_icon(theme, "cube-01", 16., colors::brand_for(theme)))
+                .into_element()
+        }))
         .child(
             rect()
                 .vertical()
@@ -757,7 +767,7 @@ fn play_button(theme: &Theme, pixel: bool, dense: bool) -> Element {
     let radius = 7. * theme.radius_scale;
     rect()
         .corner_radius(CornerRadius::new_all(radius))
-        .background(theme.colors.accent.0)
+        .background(colors::brand_for(theme))
         .width(Size::px(42.))
         .height(Size::px(if dense { 20. } else { 26. }))
         .center()
@@ -771,7 +781,7 @@ fn play_button(theme: &Theme, pixel: bool, dense: bool) -> Element {
                 } else {
                     FontWeight::SEMI_BOLD
                 })
-                .color(colors::on_color(theme.colors.accent.0)),
+                .color(colors::on_color(colors::brand_for(theme))),
         )
         .into_element()
 }

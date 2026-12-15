@@ -898,18 +898,18 @@ fn counts_as_crash(outcome: &Exit, diagnosis: Option<&CrashDiagnosis>, reported:
 ///
 /// Short on purpose: someone reaching for the launcher's stop button usually
 /// has a game that is already stuck, and should not wait long to find out
-const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(7);
+pub(crate) const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 
 /// Asks the game to close before killing it
 ///
-/// `start_kill` is SIGKILL, so the game gets no chance to save. A terminate
-/// runs its shutdown hooks, and the kill is only the fallback for a game that
-/// will not go.
+/// `start_kill` is SIGKILL, so the game gets no chance to save. A close
+/// request lets it save and exit, and the kill is only the fallback for a game
+/// that will not go.
 async fn stop_child(
     child: &mut tokio::process::Child,
 ) -> std::io::Result<std::process::ExitStatus> {
     if let Some(pid) = child.id()
-        && crate::game::kill_process(pid)
+        && crate::game::request_close(pid)
     {
         match tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, child.wait()).await {
             Ok(status) => return status,

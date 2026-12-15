@@ -22,6 +22,7 @@ pub struct InstallText {
     pub added_with_dependencies: fn(&str, usize) -> String,
     pub could_not_add: fn(&str) -> String,
     pub live_deferred: fn() -> String,
+    pub resetting: fn() -> String,
 }
 
 impl InstallText {
@@ -45,6 +46,10 @@ impl InstallText {
         could_not_add: |missing| format!("Could not add: {missing}."),
         live_deferred: || {
             "Minecraft is running, so it will be there at the next launch.".to_string()
+        },
+        resetting: || {
+            "Wait for the reset or copy to finish before changing this instance's content."
+                .to_string()
         },
     };
 }
@@ -194,6 +199,9 @@ pub async fn install_package_with(
     text: &InstallText,
 ) -> Result<PackageInstall, InstallBlocked> {
     let _write = crate::busy::ClusterWrite::take(cluster_id);
+    if crate::clusters::is_resetting(cluster_id) {
+        return Ok(PackageInstall::failed(anyhow::anyhow!((text.resetting)())));
+    }
     let _instance = oneclient_content::packages::instance_package_guard(cluster_id).await;
     let lookup = async {
         let provider_impl = state.services.packages.get(provider)?;

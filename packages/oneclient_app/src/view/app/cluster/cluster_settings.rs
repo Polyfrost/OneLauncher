@@ -620,6 +620,8 @@ impl Component for InstanceRow {
         let cluster_id = self.facts.cluster_id;
         let name = self.display_name.clone();
         let facts = self.facts.clone();
+        let mutation = use_cluster_mutation();
+        let duplicating = mutation_is_running(&mutation);
 
         let buttons = rect()
             .horizontal()
@@ -630,6 +632,18 @@ impl Component for InstanceRow {
                     .secondary()
                     .on_press(move |_| editing.set(true))
                     .text(t("oneclient.common.edit")),
+            )
+            .child(
+                Button::new()
+                    .small()
+                    .secondary()
+                    .enabled(!duplicating)
+                    .maybe(!duplicating, |el| {
+                        el.on_press(move |_| {
+                            mutation.mutate(ClusterAction::DuplicateInstance { cluster_id })
+                        })
+                    })
+                    .text(t("oneclient.common.duplicate")),
             )
             .child(
                 Button::new()

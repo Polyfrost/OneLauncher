@@ -17,6 +17,4 @@ pub struct SettingProfileRow {
     /// `PackageUpdateMode::as_str` NULL inherits the global setting
     pub browser_update_mode: Option<String>,
     pub copy_mod_files: Option<i64>,
-    /// `std::env::consts::OS` of the install that last saved the row
-    pub saved_on_os: Option<String>,
 }

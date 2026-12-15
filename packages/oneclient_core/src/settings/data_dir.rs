@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use oneclient_common::paths;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use super::launcher::LauncherSettings;
 use super::store::save_settings;
@@ -61,6 +62,45 @@ pub fn holds_game_data(dir: &Path) -> bool {
     dir.join(paths::DATABASE_FILE).is_file()
 }
 
+async fn has_current_schema(database: &Path) -> bool {
+    let options = SqliteConnectOptions::new()
+        .filename(database)
+        .read_only(true);
+    let Ok(pool) = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+    else {
+        return false;
+    };
+
+    let found = sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cluster_artifacts'",
+    )
+    .fetch_optional(&pool)
+    .await;
+    pool.close().await;
+
+    matches!(found, Ok(Some(_)))
+}
+
+#[cfg(test)]
+pub(crate) async fn write_test_database(dir: &Path) {
+    let options = SqliteConnectOptions::new()
+        .filename(dir.join(paths::DATABASE_FILE))
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE cluster_artifacts (id INTEGER)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
 pub async fn resolve(picked: &Path) -> PathBuf {
     if picked.file_name().is_some_and(|name| name == FOLDER_NAME)
         || holds_game_data(picked)
@@ -93,6 +133,14 @@ pub async fn check_exact(path: &Path) -> Result<DataDirCheck, String> {
     if crate::relocate::incomplete(&path) {
         return Err(format!(
             "{} holds a move that was interrupted. Delete that folder and try again.",
+            path.display()
+        ));
+    }
+
+    if holds_game_data(&path) && !has_current_schema(&path.join(paths::DATABASE_FILE)).await {
+        return Err(format!(
+            "{} holds data this version of OneClient can't open. If it is from the old OneClient, \
+             import it instead.",
             path.display()
         ));
     }
@@ -251,13 +299,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_oneclient_database_is_refused() {
+        let root = polyio::testing::ScratchDir::new("data_dir_v1");
+        let dir = root.join("OneClient");
+        polyio::create_dir_all(&dir).await.unwrap();
+
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join(paths::DATABASE_FILE))
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE cluster_packages (id INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        assert!(check(&dir).await.is_err());
+
+        polyio::remove_file(dir.join(paths::DATABASE_FILE))
+            .await
+            .unwrap();
+        polyio::write(dir.join(paths::DATABASE_FILE), b"not a database".as_slice())
+            .await
+            .unwrap();
+        assert!(check(&dir).await.is_err());
+
+        polyio::remove_file(dir.join(paths::DATABASE_FILE))
+            .await
+            .unwrap();
+        write_test_database(&dir).await;
+        assert_eq!(check(&dir).await.unwrap().path, dir);
+    }
+
+    #[tokio::test]
     async fn a_data_folder_under_another_name_is_used_as_it_stands() {
         let root = polyio::testing::ScratchDir::new("data_dir_renamed");
         let dir = root.join("Games");
         polyio::create_dir_all(dir.join("clusters")).await.unwrap();
-        polyio::write(dir.join(paths::DATABASE_FILE), b"db".as_slice())
-            .await
-            .unwrap();
+        write_test_database(&dir).await;
 
         assert_eq!(
             resolve(&dir).await,

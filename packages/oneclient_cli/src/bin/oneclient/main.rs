@@ -134,6 +134,9 @@ fn confirmation(command: &Command) -> Option<String> {
                 )
             }
             Some(dir) => format!("Move the game data folder to {}?", dir.display()),
+            None if data_dir::default_path().is_ok_and(|home| data_dir::holds_game_data(&home)) => {
+                "Switch to the OneClient game data already in the default folder? Nothing is copied and the current folder is left as it is.".to_string()
+            }
             None => "Move the game data folder back to the default place?".to_string(),
         }),
         Command::Storage(StorageCommand::DiscardOld { yes: false }) => {

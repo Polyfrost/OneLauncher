@@ -125,7 +125,9 @@ async fn weigh(
         ));
     }
 
-    if let Some(old) = leftovers(state).await {
+    if let Some(old) = leftovers(state).await
+        && !(switch && is_same_folder(&old.path, &to))
+    {
         return Err(format!(
             "Clear the {} still sitting in {} first. OneClient keeps track of one old folder at a time.",
             format_bytes(old.bytes),
@@ -151,7 +153,7 @@ async fn weigh(
         ));
     }
 
-    let found = collect(&from, &skipped_names(&from)).await?;
+    let found = collect(&from, &skipped_names(&from, &to)).await?;
     refuse_nested(&from, &found)?;
     let bytes = found.total;
     let available = data_dir::available_space(&to);
@@ -228,7 +230,7 @@ pub async fn relocate(
 
     drop_materialized_content(state).await;
 
-    let skip = skipped_names(&plan.from);
+    let skip = skipped_names(&plan.from, &plan.to);
     let found = collect(&plan.from, &skip).await?;
     refuse_nested(&plan.from, &found)?;
 
@@ -336,7 +338,12 @@ pub async fn discard_leftovers(state: &LauncherState) -> Result<u64, String> {
         return Err("That is the folder you are using now.".to_string());
     }
 
-    let keep = config_owned_names(&old);
+    let mut keep = config_owned_names(&old);
+    for name in [paths::SETTINGS_FILE, paths::AUTH_FILE].map(OsString::from) {
+        if old.join(&name).exists() && !keep.contains(&name) {
+            keep.push(name);
+        }
+    }
     let found = collect(&old, &keep).await?;
     refuse_nested(&old, &found)?;
     let freed = dir_size(&old).await;
@@ -518,9 +525,14 @@ fn busy_reason(state: &LauncherState) -> Option<String> {
     ))
 }
 
-fn skipped_names(from: &Path) -> Vec<OsString> {
+fn skipped_names(from: &Path, to: &Path) -> Vec<OsString> {
     let mut names = database_names();
     names.extend(config_owned_names(from));
+    for name in [paths::SETTINGS_FILE, paths::AUTH_FILE].map(OsString::from) {
+        if to.join(&name).exists() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
     names
 }
 
@@ -999,9 +1011,7 @@ mod tests {
         polyio::create_dir_all(shared.join("clusters"))
             .await
             .unwrap();
-        polyio::write(shared.join(paths::DATABASE_FILE), b"db".as_slice())
-            .await
-            .unwrap();
+        data_dir::write_test_database(&shared).await;
 
         let planned = plan(&state, &shared).await.unwrap();
         assert!(
@@ -1045,6 +1055,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_folder_left_behind_can_be_switched_back_to() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_switch_back");
+
+        let old = root.join("Old Games");
+        polyio::create_dir_all(&old).await.unwrap();
+        data_dir::write_test_database(&old).await;
+        state.settings.write().previous_data_dir = Some(old.clone());
+
+        let other = root.join("Other Games");
+        polyio::create_dir_all(&other).await.unwrap();
+        data_dir::write_test_database(&other).await;
+        let refused = plan(&state, &other).await.unwrap_err();
+        assert!(refused.starts_with("Clear the"), "{refused}");
+
+        let planned = plan(&state, &old).await.unwrap();
+        assert!(planned.switch);
+        relocate(&state, &planned, |_, _| {}).await.unwrap();
+        assert_eq!(state.settings.read().previous_data_dir, None);
+        assert!(old.join(paths::DATABASE_FILE).is_file());
+    }
+
+    #[tokio::test]
     async fn the_same_folder_under_another_spelling_is_caught() {
         let root = polyio::testing::ScratchDir::new("relocate_same_folder");
         let data = root.join("Games");
@@ -1081,12 +1114,8 @@ mod tests {
         let outer = root.join("OneClient");
         let inner = outer.join("Client").join("OneClient");
         polyio::create_dir_all(&inner).await.unwrap();
-        polyio::write(outer.join(paths::DATABASE_FILE), b"db".as_slice())
-            .await
-            .unwrap();
-        polyio::write(inner.join(paths::DATABASE_FILE), b"db".as_slice())
-            .await
-            .unwrap();
+        data_dir::write_test_database(&outer).await;
+        data_dir::write_test_database(&inner).await;
 
         for (from, to) in [(&inner, &outer), (&outer, &inner)] {
             let checked = data_dir::check(to).await.unwrap();
@@ -1127,9 +1156,7 @@ mod tests {
                 .await
                 .unwrap();
             polyio::write(&path, b"data".as_slice()).await.unwrap();
-            polyio::write(dir.join(paths::DATABASE_FILE), b"db".as_slice())
-                .await
-                .unwrap();
+            data_dir::write_test_database(&dir).await;
         }
 
         let found = collect(&outer, &[]).await.unwrap();
@@ -1184,6 +1211,57 @@ mod tests {
             .await
             .unwrap();
         assert!(collect(&outer, &[]).await.unwrap().nested.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clearing_an_old_folder_keeps_another_installs_settings_and_sign_in() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_discard_keeps_config");
+
+        let old = root.join("Shared Games");
+        polyio::create_dir_all(old.join("clusters/a"))
+            .await
+            .unwrap();
+        for name in [paths::DATABASE_FILE, paths::SETTINGS_FILE, paths::AUTH_FILE] {
+            polyio::write(old.join(name), b"x".as_slice())
+                .await
+                .unwrap();
+        }
+        state.settings.write().previous_data_dir = Some(old.clone());
+
+        discard_leftovers(&state).await.unwrap();
+
+        let mut entries: Vec<_> = std::fs::read_dir(&old)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, [paths::AUTH_FILE, paths::SETTINGS_FILE]);
+        assert_eq!(state.settings.read().previous_data_dir, None);
+    }
+
+    #[tokio::test]
+    async fn a_move_never_overwrites_settings_or_sign_in_already_there() {
+        let root = polyio::testing::ScratchDir::new("relocate_keep_dest_config");
+        let from = root.join("Adopted");
+        let to = root.join("Home");
+        polyio::create_dir_all(&from).await.unwrap();
+        polyio::create_dir_all(&to).await.unwrap();
+        for name in [paths::SETTINGS_FILE, paths::AUTH_FILE] {
+            polyio::write(from.join(name), b"theirs".as_slice())
+                .await
+                .unwrap();
+        }
+        polyio::write(to.join(paths::AUTH_FILE), b"mine".as_slice())
+            .await
+            .unwrap();
+
+        let skipped = skipped_names(&from, &to);
+        assert!(skipped.contains(&OsString::from(paths::AUTH_FILE)));
+        assert!(
+            !skipped.contains(&OsString::from(paths::SETTINGS_FILE)),
+            "a file the destination lacks is still carried over"
+        );
     }
 
     #[test]

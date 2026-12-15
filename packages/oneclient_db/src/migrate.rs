@@ -25,7 +25,7 @@ pub async fn run(pool: &DbPool, database_path: &Path) -> Result<(), DbError> {
     let mut attempt = 1;
     loop {
         let error = match migrator.run(pool).await {
-            Ok(()) => return claim_unmarked_profiles(pool).await,
+            Ok(()) => return Ok(()),
             Err(error) => error,
         };
 
@@ -36,16 +36,6 @@ pub async fn run(pool: &DbPool, database_path: &Path) -> Result<(), DbError> {
         tracing::warn!(attempt, %error, "migration failed, retrying");
         attempt += 1;
     }
-}
-
-/// Rows saved before `saved_on_os` existed are credited to the first install
-/// that opens the database with it, usually the one that wrote them
-async fn claim_unmarked_profiles(pool: &DbPool) -> Result<(), DbError> {
-    sqlx::query("UPDATE setting_profiles SET saved_on_os = ? WHERE saved_on_os IS NULL")
-        .bind(std::env::consts::OS)
-        .execute(pool)
-        .await?;
-    Ok(())
 }
 
 /// False on a fresh database, where there is nothing yet worth snapshotting
@@ -94,26 +84,6 @@ mod tests {
     async fn running_twice_is_a_no_op() {
         let (_dir, path, pool) = migrated().await;
         run(&pool, &path).await.expect("second run");
-    }
-
-    #[tokio::test]
-    async fn a_profile_saved_before_the_os_was_recorded_is_claimed() {
-        let (_dir, path, pool) = migrated().await;
-        sqlx::query(
-            "INSERT INTO setting_profiles (name, hook_wrapper) VALUES ('Old', 'prime-run')",
-        )
-        .execute(&pool)
-        .await
-        .expect("legacy row");
-
-        run(&pool, &path).await.expect("second run");
-
-        let os: Option<String> =
-            sqlx::query_scalar("SELECT saved_on_os FROM setting_profiles WHERE name = 'Old'")
-                .fetch_one(&pool)
-                .await
-                .expect("row");
-        assert_eq!(os.as_deref(), Some(std::env::consts::OS));
     }
 
     #[tokio::test]

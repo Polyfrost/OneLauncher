@@ -147,6 +147,7 @@ impl JavaService {
             .store
             .get_by_path(path)
             .await?
+            .filter(recorded_by_other_os)
             .map(|runtime| runtime.major))
     }
 
@@ -1041,6 +1042,11 @@ mod tests {
                     .await
                     .unwrap()
                     .is_none()
+            );
+            assert_eq!(
+                service.pinned_major(Some(elsewhere)).await.unwrap(),
+                None,
+                "a pin missing on this OS does not override the game's Java"
             );
             assert_eq!(
                 store.list().await.unwrap().len(),

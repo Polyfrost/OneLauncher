@@ -349,9 +349,15 @@ async fn relink_cluster_files(
 
             // `import_local_file` links under the artifact's own name which is
             // the `.disabled` spelling for a file the user had switched off
-            if !enabled {
-                artifact_dao::update_cluster_artifact(pool, cluster_id, &row.hash, &base_name, 0)
-                    .await?;
+            if !enabled || row.file_name != base_name {
+                artifact_dao::update_cluster_artifact(
+                    pool,
+                    cluster_id,
+                    &row.hash,
+                    &base_name,
+                    i64::from(enabled),
+                )
+                .await?;
             }
 
             report.relinked_files += 1;
@@ -559,12 +565,15 @@ async fn list_files(dir: &Path) -> LauncherResult<Vec<PathBuf>> {
         return Ok(files);
     };
     while let Some(entry) = entries.next_entry().await? {
-        if entry
-            .file_type()
-            .await
-            .map(|t| t.is_file())
-            .unwrap_or(false)
-        {
+        let Ok(file_type) = entry.file_type().await else {
+            continue;
+        };
+        let is_file = file_type.is_file()
+            || (file_type.is_symlink()
+                && polyio::stat(entry.path())
+                    .await
+                    .is_ok_and(|meta| meta.is_file()));
+        if is_file {
             files.push(entry.path());
         }
     }

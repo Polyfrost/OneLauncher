@@ -55,6 +55,7 @@ const AD_URL: &str = if option_env!("ONECLIENT_LIVE_ADS").is_some() && !cfg!(deb
     "https://polyfrost.org/ads/app?ad_dev=true"
 };
 const CONSENT_URL: &str = "https://polyfrost.org/ads/consent";
+const DEVTOOLS: bool = option_env!("ONECLIENT_ADS_DEVTOOLS").is_some();
 const BOOT_SCHEME: &str = "oneclient-ads";
 const BOOT_URL: &str = "https://oneclient-ads.localhost/";
 const TICK: Duration = Duration::from_millis(250);
@@ -1008,6 +1009,9 @@ fn create(window: &Window, kind: Kind) {
                 unmounted_since: None,
             };
             set_viewport(&view, host);
+            if DEVTOOLS {
+                view.web.open_devtools();
+            }
             with(|c| match kind {
                 Kind::Ad(slot) => c.ads[slot] = Some(view),
                 Kind::Consent => c.consent = Some(view),
@@ -1046,7 +1050,7 @@ fn build(
         .with_focused(false)
         .with_transparent(true)
         .with_hotkeys_zoom(false)
-        .with_devtools(cfg!(debug_assertions))
+        .with_devtools(cfg!(debug_assertions) || DEVTOOLS)
         .with_browser_accelerator_keys(false)
         .with_default_context_menus(false)
         .with_initialization_script_for_main_only(include_str!("guard.js"), false)

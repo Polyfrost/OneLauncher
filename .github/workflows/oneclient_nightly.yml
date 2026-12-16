@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      ads_devtools:
+        description: Aditude devtools build
+        type: boolean
+        default: false
 
 concurrency:
   group: oneclient-nightly-${{ github.ref }}
@@ -113,6 +118,9 @@ jobs:
       - name: Build release binary
         shell: bash
         run: |
+          if [ "${{ inputs.ads_devtools }}" = true ]; then
+            export ONECLIENT_ADS_DEVTOOLS=1
+          fi
           if [ "${{ matrix.platform }}" = windows-11-arm ]; then
             subst T: "$(cygpath -w "$GITHUB_WORKSPACE")"
             export CARGO_TARGET_DIR=T:/target

@@ -52,6 +52,7 @@
   "oneclient.actions.external_import.summary.left_out.one": "%s mod was left out.",
   "oneclient.actions.external_import.summary.left_out.other": "%s mods were left out.",
   "oneclient.actions.external_import.summary.mods_only": "Only %s's mods were imported. Its worlds and settings were left where they are.",
+  "oneclient.actions.external_import.summary.mods_and_settings_only": "Only %s's mods and settings were imported. Its worlds were left where they are.",
   "oneclient.actions.external_import.summary.parts_skipped": "%s was imported without %s: jar mods and custom components aren't supported.",
   "oneclient.actions.external_import.summary.ready.one": "%s is ready to play.",
   "oneclient.actions.external_import.summary.ready.other": "%s are ready to play.",

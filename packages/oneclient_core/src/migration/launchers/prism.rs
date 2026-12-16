@@ -366,6 +366,7 @@ async fn read_instance(
         linked_pack: read_linked_pack(&cfg),
         unsupported_loader,
         skipped_parts,
+        settings_files: Vec::new(),
     }))
 }
 

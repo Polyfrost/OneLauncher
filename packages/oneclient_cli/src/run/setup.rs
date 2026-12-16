@@ -632,7 +632,11 @@ async fn import_external(
                 report.files_skipped.join(", ")
             )));
         }
-        if report.mods_only {
+        if report.mods_only && report.settings_copied {
+            out.line(dim(
+                "  Only mods and settings came over; worlds were left where they are",
+            ));
+        } else if report.mods_only {
             out.line(dim(
                 "  Only mods came over; worlds and settings were left where they are",
             ));

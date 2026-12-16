@@ -498,7 +498,12 @@ async fn a_lunar_version_folder_imports_only_its_own_mods_and_leaves_lunar_untou
         ("mods/fabric-1.21.1/zoom.jar.disabled", jar("zoom")),
         ("mods/fabric-1.21.1/dependencies/lib.jar", jar("lib")),
         ("mods/fabric-1.20.1/noisium.jar", jar("noisium")),
-        ("options.txt", b"key_key.jump:key.keyboard.space".to_vec()),
+        (
+            "options.txt",
+            b"version:3955\nkey_key.jump:key.keyboard.space".to_vec(),
+        ),
+        ("config/sodium-options.json", b"{}".to_vec()),
+        ("servers.dat", b"servers".to_vec()),
     ] {
         let path = profile.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -513,6 +518,16 @@ async fn a_lunar_version_folder_imports_only_its_own_mods_and_leaves_lunar_untou
         .find(|instance| instance.mc_version == "1.21.1")
         .unwrap();
     assert_eq!(instance.game_dir, profile.join("mods/fabric-1.21.1"));
+    assert_eq!(
+        instance.settings_files,
+        [profile.join("options.txt"), profile.join("config")]
+    );
+    let older = detection
+        .instances
+        .iter()
+        .find(|instance| instance.mc_version == "1.20.1")
+        .unwrap();
+    assert!(older.settings_files.is_empty());
     let choices = ImportChoices {
         move_files: true,
         ..ImportChoices::default()
@@ -537,4 +552,11 @@ async fn a_lunar_version_folder_imports_only_its_own_mods_and_leaves_lunar_untou
     assert!(!game_dir.join("sodium.jar").exists());
     assert!(!game_dir.join("dependencies").exists());
     assert!(!game_dir.join("mods/dependencies").exists());
+    assert!(report.settings_copied);
+    assert_eq!(
+        std::fs::read(game_dir.join("options.txt")).unwrap(),
+        std::fs::read(profile.join("options.txt")).unwrap()
+    );
+    assert!(game_dir.join("config/sodium-options.json").is_file());
+    assert!(!game_dir.join("servers.dat").exists());
 }

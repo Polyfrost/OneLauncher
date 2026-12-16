@@ -127,6 +127,8 @@ pub struct ExternalInstance {
     pub unsupported_loader: Option<String>,
     #[serde(default)]
     pub skipped_parts: Vec<String>,
+    #[serde(default)]
+    pub settings_files: Vec<PathBuf>,
 }
 
 impl ExternalInstance {

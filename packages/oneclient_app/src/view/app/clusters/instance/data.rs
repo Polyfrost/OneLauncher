@@ -746,6 +746,7 @@ mod tests {
             linked_pack: None,
             unsupported_loader: None,
             skipped_parts: Vec::new(),
+            settings_files: Vec::new(),
         }
     }
 

@@ -188,6 +188,7 @@ async fn read_instances(
             ),
             unsupported_loader: None,
             skipped_parts: Vec::new(),
+            settings_files: Vec::new(),
             id: path,
         };
         match seen.get(&id) {
@@ -325,6 +326,7 @@ async fn read_legacy_profiles(
             ),
             unsupported_loader: None,
             skipped_parts: Vec::new(),
+            settings_files: Vec::new(),
             id: path,
         });
     }

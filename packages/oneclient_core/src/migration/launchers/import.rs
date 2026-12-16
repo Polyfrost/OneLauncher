@@ -86,6 +86,7 @@ pub struct ExternalImportReport {
     pub jvm_args_dropped_for: Option<u32>,
     pub parts_skipped: Vec<String>,
     pub mods_only: bool,
+    pub settings_copied: bool,
 }
 
 /// What the import does about Java, decided before any settings are written
@@ -424,6 +425,20 @@ async fn populate(
             .await;
         }
         report.mods_left_out = drop_skipped_nested_mods(source, &game_dir, &choices.skip).await;
+    }
+    for source in &instance.settings_files {
+        let Some(name) = source.file_name() else {
+            continue;
+        };
+        copy_tree(
+            source,
+            &game_dir.join(name),
+            source.parent().unwrap_or(source),
+            &[],
+            &mut report.files_skipped,
+        )
+        .await;
+        report.settings_copied = true;
     }
 
     status.stage(match scanned.files.len() {

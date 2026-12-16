@@ -749,7 +749,11 @@ fn notify_summary(actions: &Actions, imported: &[ExternalImportReport], unavaila
         if report.mods_only {
             body.push(' ');
             body.push_str(&tf(
-                "oneclient.actions.external_import.summary.mods_only",
+                if report.settings_copied {
+                    "oneclient.actions.external_import.summary.mods_and_settings_only"
+                } else {
+                    "oneclient.actions.external_import.summary.mods_only"
+                },
                 &[&report.cluster_name],
             ));
         }

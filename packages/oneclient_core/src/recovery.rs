@@ -330,6 +330,9 @@ async fn relink_cluster_files(
             .map(|file| (file.clone(), file))
             .chain(moved);
         for (file, source) in sources {
+            if is_link(&file).await && !inside_cache(&source) {
+                continue;
+            }
             let file_name = file
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -640,6 +643,20 @@ fn rebase_onto(target: &Path, tail: &Path, packages: &Path) -> Option<PathBuf> {
         rest.iter()
             .fold(packages.to_path_buf(), |path, part| path.join(part)),
     )
+}
+
+async fn is_link(path: &Path) -> bool {
+    polyio::symlink_metadata(path)
+        .await
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+fn inside_cache(path: &Path) -> bool {
+    let Ok(cache) = paths::packages_cache_dir() else {
+        return false;
+    };
+    let cache = polyio::canonicalize(&cache).unwrap_or(cache);
+    polyio::canonicalize(path).is_ok_and(|target| target.starts_with(&cache))
 }
 
 async fn list_files(dir: &Path, follow_links: bool) -> LauncherResult<Vec<PathBuf>> {

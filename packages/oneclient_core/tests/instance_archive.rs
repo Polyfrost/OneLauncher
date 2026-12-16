@@ -559,4 +559,11 @@ async fn a_lunar_version_folder_imports_only_its_own_mods_and_leaves_lunar_untou
     );
     assert!(game_dir.join("config/sodium-options.json").is_file());
     assert!(!game_dir.join("servers.dat").exists());
+
+    let mut unreadable = instance.clone();
+    unreadable.settings_files = vec![profile.join("missing-options.txt")];
+    let report = import_external_instance(&state, &unreadable, &choices, None)
+        .await
+        .unwrap();
+    assert!(!report.settings_copied);
 }

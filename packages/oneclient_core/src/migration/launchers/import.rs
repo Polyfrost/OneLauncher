@@ -430,6 +430,7 @@ async fn populate(
         let Some(name) = source.file_name() else {
             continue;
         };
+        let skipped_before = report.files_skipped.len();
         copy_tree(
             source,
             &game_dir.join(name),
@@ -438,7 +439,7 @@ async fn populate(
             &mut report.files_skipped,
         )
         .await;
-        report.settings_copied = true;
+        report.settings_copied |= report.files_skipped.len() == skipped_before;
     }
 
     status.stage(match scanned.files.len() {

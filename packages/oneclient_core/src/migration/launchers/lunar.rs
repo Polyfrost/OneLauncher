@@ -18,7 +18,6 @@ const DEFAULT_PROFILE: &str = "lunar";
 const PACK_MANIFEST: &str = "cached-install.mrpack.manifest.json";
 const OPTIONS: &str = "options.txt";
 
-
 /// `%USERPROFILE%\.lunarclient` on Windows, `~/.lunarclient` elsewhere
 pub fn default_roots() -> Vec<PathBuf> {
     let Some(home) = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) else {

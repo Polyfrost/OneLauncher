@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+use std::ffi::{OsStr, OsString};
+
 pub fn no_window(command: &mut std::process::Command) {
     #[cfg(windows)]
     {
@@ -17,7 +20,7 @@ pub fn strip_appimage_env(command: &mut std::process::Command) {
         let Some(appdir) = std::env::var_os("APPDIR").filter(|dir| !dir.is_empty()) else {
             return;
         };
-        for (key, value) in appimage_free_env(&appdir.to_string_lossy(), std::env::vars_os()) {
+        for (key, value) in appimage_free_env(&appdir, std::env::vars_os()) {
             match value {
                 Some(value) => command.env(key, value),
                 None => command.env_remove(key),
@@ -31,26 +34,33 @@ pub fn strip_appimage_env(command: &mut std::process::Command) {
 
 #[cfg(target_os = "linux")]
 fn appimage_free_env(
-    appdir: &str,
-    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-) -> Vec<(std::ffi::OsString, Option<String>)> {
+    appdir: &OsStr,
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, Option<OsString>)> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let appdir = appdir.as_bytes();
     vars.filter_map(|(key, value)| {
-        let value = value.to_string_lossy();
-        if !value.contains(appdir) {
+        let value = value.as_bytes();
+        if !value.windows(appdir.len()).any(|window| window == appdir) {
             return None;
         }
         let kept = value
-            .split(':')
+            .split(|byte| *byte == b':')
             .filter(|entry| !entry.is_empty() && !entry.starts_with(appdir))
             .collect::<Vec<_>>();
-        Some((key, (!kept.is_empty()).then(|| kept.join(":"))))
+        Some((
+            key,
+            (!kept.is_empty()).then(|| OsString::from_vec(kept.join(&b':'))),
+        ))
     })
     .collect()
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStringExt;
 
     use super::appimage_free_env;
 
@@ -79,12 +89,17 @@ mod tests {
             ("HOME", "/home/deck"),
             ("DISPLAY", ":0"),
         ]
-        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        .into_iter()
+        .chain([(
+            OsString::from("XDG_CONFIG_DIRS"),
+            OsString::from_vec(b"/tmp/.mount_OneClixyz/etc/xdg:/opt/\xff/xdg".to_vec()),
+        )]);
 
-        let mut cleaned = appimage_free_env(appdir, vars.into_iter());
+        let mut cleaned = appimage_free_env(OsStr::new(appdir), vars);
         cleaned.sort();
 
-        let expected = [
+        let mut expected = [
             ("GDK_PIXBUF_MODULE_FILE", None),
             ("GIO_MODULE_DIR", None),
             ("GTK_PATH", None),
@@ -92,7 +107,14 @@ mod tests {
             ("PATH", Some("/usr/local/bin:/usr/bin")),
             ("XDG_DATA_DIRS", Some("/usr/share")),
         ]
-        .map(|(key, value)| (OsString::from(key), value.map(str::to_string)));
+        .map(|(key, value)| (OsString::from(key), value.map(OsString::from)))
+        .into_iter()
+        .chain([(
+            OsString::from("XDG_CONFIG_DIRS"),
+            Some(OsString::from_vec(b"/opt/\xff/xdg".to_vec())),
+        )])
+        .collect::<Vec<_>>();
+        expected.sort();
         assert_eq!(cleaned, expected);
     }
 }

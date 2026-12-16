@@ -15,11 +15,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE, COREWEBVIEW2_WEB_ERROR_STATUS,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, ICoreWebView2, ICoreWebView2_8,
-    ICoreWebView2_13, ICoreWebView2Profile3, ICoreWebView2Settings2, ICoreWebView2Settings9,
+    ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2Controller3, ICoreWebView2Profile3,
+    ICoreWebView2Settings2, ICoreWebView2Settings9,
 };
 use webview2_com::{
-    CallDevToolsProtocolMethodCompletedHandler, NavigationCompletedEventHandler,
-    ProcessFailedEventHandler, take_pwstr,
+    CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
+    NavigationCompletedEventHandler, ProcessFailedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -131,12 +132,18 @@ struct View {
 }
 
 impl View {
-    fn place(&mut self, area: Area) {
+    fn place(&mut self, area: Area, host: HWND) {
         if self.area == area {
             return;
         }
+        let resized = extent(self.area) != extent(area);
         match self.web.set_bounds(bounds(area)) {
-            Ok(()) => self.area = area,
+            Ok(()) => {
+                self.area = area;
+                if resized {
+                    set_viewport(self, host);
+                }
+            }
             Err(err) => tracing::warn!("failed to place an ad webview: {err}"),
         }
     }
@@ -182,6 +189,7 @@ thread_local! {
     static CONTROLLER: RefCell<Option<Controller>> = const { RefCell::new(None) };
     static READY: Cell<bool> = const { Cell::new(false) };
     static RESTARTS: Cell<u32> = const { Cell::new(0) };
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
     static CONTEXT: Cell<Option<WebContext>> = const { Cell::new(None) };
 }
 
@@ -221,6 +229,12 @@ fn backoff(failures: u32) -> Duration {
     RETRY_AFTER * 2u32.pow(failures.min(5))
 }
 
+fn bump() -> u64 {
+    let generation = GENERATION.get() + 1;
+    GENERATION.set(generation);
+    generation
+}
+
 fn restart_later() {
     let Some(window) = with(|c| c.window) else {
         return;
@@ -228,13 +242,17 @@ fn restart_later() {
     stop();
     let failures = RESTARTS.get();
     RESTARTS.set(failures.saturating_add(1));
+    let generation = bump();
     spawn_global(async move {
         tokio::time::sleep(backoff(failures)).await;
-        launch(window);
+        if GENERATION.get() == generation {
+            launch(window);
+        }
     });
 }
 
 pub fn set_ready(ready: bool) {
+    bump();
     READY.set(ready);
     let window = Platform::window_id();
     if ready {
@@ -487,11 +505,12 @@ fn tick() -> Vec<Kind> {
     let next = with(|c| {
         let now = Instant::now();
         let mounted = SLOT.get();
+        let visible = on_screen(c.host);
         for slot in 1..SLOTS {
             let Some(view) = &mut c.ads[slot] else {
                 continue;
             };
-            if mounted[slot].is_some() {
+            if mounted[slot].is_some() || !visible {
                 view.unmounted_since = None;
             } else if now.duration_since(*view.unmounted_since.get_or_insert(now)) >= DESTROY_AFTER
             {
@@ -577,11 +596,7 @@ impl Controller {
 
         if let Some(view) = &mut self.consent {
             if on_screen && let Some(area) = content_area(host) {
-                let before = view.area;
-                view.place(area);
-                if view.area != before {
-                    set_viewport(view, host);
-                }
+                view.place(area, host);
             }
             view.show(on_screen && self.consent_open, host);
         }
@@ -603,12 +618,12 @@ impl Controller {
                         view.loaded_at = Some(Instant::now());
                         load(view, Kind::Ad(slot));
                     }
-                    view.place(area);
+                    view.place(area, host);
                     view.show(true, host);
                 }
                 None => {
                     view.show(false, host);
-                    view.place(off_screen(host));
+                    view.place(off_screen(host), host);
                 }
             }
         }
@@ -664,6 +679,10 @@ impl Controller {
             crate::platform::open_url(&url);
         }
     }
+}
+
+fn extent(area: Area) -> (i32, i32) {
+    (area.right - area.left, area.bottom - area.top)
 }
 
 fn bounds(area: Area) -> wry::Rect {
@@ -831,20 +850,33 @@ fn on_screen(host: HWND) -> bool {
 
 fn set_viewport(view: &View, host: HWND) {
     let scale = dpi_scale(host);
+    let raster = view
+        .web
+        .controller()
+        .cast::<ICoreWebView2Controller3>()
+        .and_then(|controller| unsafe {
+            controller.SetShouldDetectMonitorScaleChanges(false)?;
+            controller.SetRasterizationScale(f64::from(scale))
+        });
+    if let Err(err) = raster {
+        tracing::warn!("failed to set an ad webview's scale: {err}");
+    }
     let css = |pixels: i32| (pixels as f32 / scale).round() as i32;
+    let (width, height) = extent(view.area);
     let params = json!({
-        "width": css(view.area.right - view.area.left),
-        "height": css(view.area.bottom - view.area.top),
-        "deviceScaleFactor": 0,
+        "width": css(width),
+        "height": css(height),
+        "deviceScaleFactor": scale,
         "mobile": false,
     });
     devtools(
         &view.web.webview(),
+        None,
         "Emulation.setDeviceMetricsOverride",
         &params,
         |set| {
             if let Err(err) = set {
-                tracing::warn!("failed to resize the consent page: {err}");
+                tracing::warn!("failed to resize an ad webview's page: {err}");
             }
         },
     );
@@ -921,7 +953,7 @@ fn read_brands(window: &Window) {
                     "awaitPromise": true,
                     "returnByValue": true,
                 });
-                devtools(&web, "Runtime.evaluate", &params, move |read| {
+                devtools(&web, None, "Runtime.evaluate", &params, move |read| {
                     let brands = read
                         .ok()
                         .and_then(|body| serde_json::from_str::<Value>(&body).ok())
@@ -975,6 +1007,7 @@ fn create(window: &Window, kind: Kind) {
                 occlusion: Occlusion::default(),
                 unmounted_since: None,
             };
+            set_viewport(&view, host);
             with(|c| match kind {
                 Kind::Ad(slot) => c.ads[slot] = Some(view),
                 Kind::Consent => c.consent = Some(view),
@@ -1120,6 +1153,7 @@ fn configure(
 
 fn devtools(
     web: &ICoreWebView2,
+    session: Option<&str>,
     method: &str,
     params: &Value,
     done: impl FnOnce(windows::core::Result<String>) + 'static,
@@ -1133,12 +1167,19 @@ fn devtools(
             }
             Ok(())
         }));
+    let (method, params) = (HSTRING::from(method), HSTRING::from(params.to_string()));
     let called = unsafe {
-        web.CallDevToolsProtocolMethod(
-            &HSTRING::from(method),
-            &HSTRING::from(params.to_string()),
-            &handler,
-        )
+        match session {
+            None => web.CallDevToolsProtocolMethod(&method, &params, &handler),
+            Some(session) => web.cast::<ICoreWebView2_11>().and_then(|web| {
+                web.CallDevToolsProtocolMethodForSession(
+                    &HSTRING::from(session),
+                    &method,
+                    &params,
+                    &handler,
+                )
+            }),
+        }
     };
     if let Err(err) = called
         && let Some(done) = done.take()
@@ -1155,11 +1196,63 @@ fn identify(web: &ICoreWebView2, kind: Kind, events: UnboundedSender<Event>, bra
         return;
     };
     tracing::info!(agent = %params["userAgent"], "ad webview user agent");
-    devtools(web, "Emulation.setUserAgentOverride", &params, move |set| {
+    if let Err(err) = follow_frames(web, params.clone()) {
+        tracing::warn!("could not give the webview's frames its user agent: {err}");
+    }
+    devtools(web, None, "Emulation.setUserAgentOverride", &params, move |set| {
         if let Err(err) = set {
             tracing::warn!("could not set the webview's user agent: {err}");
         }
         let _ = events.send(Event::Ready(kind));
+    });
+}
+
+fn auto_attach() -> Value {
+    json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })
+}
+
+fn follow_frames(web: &ICoreWebView2, agent: Value) -> windows::core::Result<()> {
+    web.cast::<ICoreWebView2_11>()?;
+    let attached = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |web, args| {
+        let (Some(web), Some(args)) = (web, args) else {
+            return Ok(());
+        };
+        let mut body = PWSTR::null();
+        unsafe { args.ParameterObjectAsJson(&mut body) }?;
+        let session = serde_json::from_str::<Value>(&take_pwstr(body))
+            .ok()
+            .and_then(|body| body["sessionId"].as_str().map(str::to_owned));
+        if let Some(session) = session {
+            follow_frame(web, session, &agent);
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    unsafe {
+        web.GetDevToolsProtocolEventReceiver(&HSTRING::from("Target.attachedToTarget"))?
+            .add_DevToolsProtocolEventReceived(&attached, &mut token)?;
+    }
+    devtools(web, None, "Target.setAutoAttach", &auto_attach(), |set| {
+        if let Err(err) = set {
+            tracing::warn!("could not follow the webview's frames: {err}");
+        }
+    });
+    Ok(())
+}
+
+fn follow_frame(web: ICoreWebView2, session: String, agent: &Value) {
+    let (page, id) = (web.clone(), session.clone());
+    devtools(&web, Some(&session), "Emulation.setUserAgentOverride", agent, move |_| {
+        let (frame, id_again) = (page.clone(), id.clone());
+        devtools(&page, Some(&id), "Target.setAutoAttach", &auto_attach(), move |_| {
+            devtools(
+                &frame,
+                Some(&id_again),
+                "Runtime.runIfWaitingForDebugger",
+                &json!({}),
+                |_| {},
+            );
+        });
     });
 }
 

@@ -19,13 +19,14 @@
   const gppReady = (p) => !!p && p.cmpStatus === "loaded";
   const gppApplies = (p) => {
     const s = p && p.applicableSections;
-    return Array.isArray(s) && s.length > 0 && s[0] !== -1;
+    return Array.isArray(s) && s.some((id) => id >= 6);
   };
 
   let gpp = false;
   let gppVisible = false;
   let tcfVisible = false;
   let tcf = false;
+  let tcfSettled = false;
   let finished = false;
   let watching = null;
   const CONTAINER = ".qc-cmp2-container, #qc-cmp2-container";
@@ -97,9 +98,11 @@
         if (typeof data.gdprApplies === "boolean") tcf = data.gdprApplies;
         if (data.eventStatus === "cmpuishown") {
           tcfVisible = true;
+          tcfSettled = false;
           present();
         } else if (["useractioncomplete", "tcloaded"].includes(data.eventStatus)) {
           tcfVisible = false;
+          tcfSettled = true;
           if (!gppVisible) done();
         }
       });
@@ -110,7 +113,7 @@
         gpp = gppApplies(p);
         gppVisible = p.cmpDisplayStatus === "visible";
         if (p.cmpDisplayStatus === "visible") present();
-        else if (gpp && !tcfVisible && p.cmpDisplayStatus === "hidden" && p.signalStatus === "ready") done();
+        else if ((gpp || tcfSettled) && !tcfVisible && p.cmpDisplayStatus === "hidden" && p.signalStatus === "ready") done();
       });
 
     [t, g] = await Promise.all([tcfPing(), gppPing()]);

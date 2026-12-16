@@ -527,7 +527,7 @@ async fn a_lunar_version_folder_imports_only_its_own_mods_and_leaves_lunar_untou
         .iter()
         .find(|instance| instance.mc_version == "1.20.1")
         .unwrap();
-    assert_eq!(older.settings_files, instance.settings_files);
+    assert_eq!(older.settings_files, [profile.join("config")]);
     let choices = ImportChoices {
         move_files: true,
         ..ImportChoices::default()

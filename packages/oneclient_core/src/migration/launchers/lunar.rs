@@ -107,6 +107,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
             instances.push(instance);
         }
     }
+    keep_options_on_newest(&mut instances);
     instances.sort_by(|a, b| a.id.cmp(&b.id));
     tracing::info!(instances = instances.len(), "detected Lunar Client");
 
@@ -148,6 +149,33 @@ fn instance(
         unsupported_loader: None,
         skipped_parts: Vec::new(),
         settings_files: Vec::new(),
+    }
+}
+
+fn keep_options_on_newest(instances: &mut [ExternalInstance]) {
+    let version = |instance: &ExternalInstance| {
+        parse_mc_version(&instance.mc_version)
+            .map(|v| (v.major, v.minor.unwrap_or(0), v.patch.unwrap_or(0)))
+    };
+    let is_options = |path: &PathBuf| path.file_name().is_some_and(|name| name == OPTIONS);
+    let mut newest: HashMap<PathBuf, usize> = HashMap::new();
+    for (index, instance) in instances.iter().enumerate() {
+        let Some(options) = instance.settings_files.iter().find(|f| is_options(f)) else {
+            continue;
+        };
+        newest
+            .entry(options.clone())
+            .and_modify(|best| {
+                if version(instance) > version(&instances[*best]) {
+                    *best = index;
+                }
+            })
+            .or_insert(index);
+    }
+    for (index, instance) in instances.iter_mut().enumerate() {
+        instance
+            .settings_files
+            .retain(|f| !is_options(f) || newest.get(f) == Some(&index));
     }
 }
 
@@ -549,7 +577,7 @@ mod tests {
         );
         assert_eq!(
             settings("profiles/p/mods/fabric-1.21.4"),
-            [profile.join("options.txt"), profile.join("config")]
+            [profile.join("config")]
         );
         assert!(settings("profiles/old/mods/fabric-1.8.9").is_empty());
         assert_eq!(

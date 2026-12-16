@@ -24,7 +24,7 @@ use crate::hooks::{
     category_list, cluster_content_items, content_type_for_slug, pick_version_metadata,
     search_items, search_pending, search_total, settled_or_loading, use_browser_compat,
     use_browser_state_store, use_browser_type, use_bundle_overrides, use_bundles_with_status,
-    use_cluster_content, use_clusters, use_debounced, use_package_categories, use_package_search,
+    use_cluster_content_listed_on, use_clusters, use_debounced, use_package_categories, use_package_search,
     use_versions, use_view_state, versions_metadata,
 };
 use crate::hooks::{SearchOverride, use_cluster};
@@ -339,7 +339,11 @@ impl Component for BrowserBody {
         let all_categories = category_list(&categories_query);
 
         let installed = installed_map(
-            cluster_content_items(&use_cluster_content(cluster_id, content_type)),
+            cluster_content_items(&use_cluster_content_listed_on(
+                cluster_id,
+                content_type,
+                provider_id,
+            )),
             &bundles_with_status_items(&use_bundles_with_status(cluster_id)),
             &bundle_overrides_map(&use_bundle_overrides(cluster_id)),
         );

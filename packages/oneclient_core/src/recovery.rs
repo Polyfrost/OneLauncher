@@ -462,10 +462,10 @@ async fn orphan_instance_kind(folder_name: &str) -> Option<(ClusterKind, GameLoa
     let mut enabled = Vec::new();
     let mut disabled = Vec::new();
     for (file, source) in files {
-        let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+        let Some(name) = file.file_name() else {
             continue;
         };
-        let Some(is_enabled) = jar_enabled(name) else {
+        let Some(is_enabled) = jar_enabled(&name.to_string_lossy()) else {
             continue;
         };
         let Some(loader) = oneclient_content::packages::read_jar_loader(&source).await else {

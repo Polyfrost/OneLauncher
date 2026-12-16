@@ -16,7 +16,6 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_common::version::parse_mc_version;
 use oneclient_content::packages::PackageStore;
-use oneclient_content::packages::store::link_or_copy;
 use polyio::sha1_file;
 
 const FILE_CONTENT_TYPES: [ContentType; 4] = [
@@ -319,7 +318,7 @@ async fn relink_cluster_files(
             continue;
         }
 
-        let unrepaired = rebase_dangling_links(&dir).await;
+        let moved = dangling_link_sources(&dir).await;
 
         let files = match list_files(&dir, true).await {
             Ok(files) => files,
@@ -329,7 +328,7 @@ async fn relink_cluster_files(
         let sources = files
             .into_iter()
             .map(|file| (file.clone(), file))
-            .chain(unrepaired);
+            .chain(moved);
         for (file, source) in sources {
             let file_name = file
                 .file_name()
@@ -449,44 +448,30 @@ async fn orphan_instance_kind(folder_name: &str) -> Option<(ClusterKind, GameLoa
     let mods = paths::cluster_dir(folder_name)
         .ok()?
         .join(ContentType::Mod.folder_name());
-    let unrepaired = rebase_dangling_links(&mods).await;
+    let moved = dangling_link_sources(&mods).await;
     let jars = list_files(&mods, true)
         .await
         .unwrap_or_default()
         .into_iter()
         .map(|file| (file.clone(), file))
-        .chain(unrepaired)
+        .chain(moved)
         .filter_map(|(file, source)| {
-            let name = file.file_name()?.to_str()?;
-            let (name, enabled) = match name.strip_suffix(".disabled") {
-                Some(name) => (name, false),
-                None => (name, true),
-            };
-            Path::new(name)
-                .extension()
+            file.extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
-                .then_some((source, enabled))
+                .then_some(source)
         });
 
-    let mut enabled = Vec::new();
-    let mut disabled = Vec::new();
-    for (jar, is_enabled) in jars {
+    let mut found = Vec::new();
+    for jar in jars {
         if let Some(loader) = oneclient_content::packages::read_jar_loader(&jar).await {
-            if is_enabled {
-                &mut enabled
-            } else {
-                &mut disabled
-            }
-            .push(loader);
+            found.push(loader);
         }
     }
 
-    Some(
-        match loader_from_votes(&enabled).or_else(|| loader_from_votes(&disabled)) {
-            Some(loader) => (ClusterKind::Modded, loader),
-            None => (ClusterKind::Vanilla, GameLoader::Vanilla),
-        },
-    )
+    Some(match loader_from_votes(&found) {
+        Some(loader) => (ClusterKind::Modded, loader),
+        None => (ClusterKind::Vanilla, GameLoader::Vanilla),
+    })
 }
 
 fn loader_from_votes(found: &[GameLoader]) -> Option<GameLoader> {
@@ -578,26 +563,28 @@ async fn list_dir_names(dir: &Path) -> LauncherResult<Vec<String>> {
     Ok(names)
 }
 
-async fn rebase_dangling_links(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
-    let mut unrepaired = Vec::new();
+/// Dangling cluster links whose old target had the same layout under `metadata/packages`,
+/// paired with the file that now holds those bytes
+async fn dangling_link_sources(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut moved = Vec::new();
     if polyio::symlink_metadata(dir)
         .await
         .is_ok_and(|meta| meta.file_type().is_symlink())
     {
-        return unrepaired;
+        return moved;
     }
     let Ok(packages) = paths::packages_cache_dir() else {
-        return unrepaired;
+        return moved;
     };
     let Some(tail) = paths::data_dir()
         .ok()
         .and_then(|data| packages.strip_prefix(data).ok())
         .map(Path::to_path_buf)
     else {
-        return unrepaired;
+        return moved;
     };
     let Ok(mut entries) = polyio::read_dir(dir).await else {
-        return unrepaired;
+        return moved;
     };
 
     while let Ok(Some(entry)) = entries.next_entry().await {
@@ -620,20 +607,9 @@ async fn rebase_dangling_links(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
             continue;
         }
 
-        match link_or_copy(&rebased, &link).await {
-            Ok(()) => tracing::info!(
-                link = %link.display(),
-                from = %target.display(),
-                to = %rebased.display(),
-                "repointed dangling cluster file link"
-            ),
-            Err(err) => {
-                tracing::warn!(link = %link.display(), "failed to repoint dangling link: {err:#}");
-                unrepaired.push((link, rebased));
-            }
-        }
+        moved.push((link, rebased));
     }
-    unrepaired
+    moved
 }
 
 fn rebase_onto(target: &Path, tail: &Path, packages: &Path) -> Option<PathBuf> {

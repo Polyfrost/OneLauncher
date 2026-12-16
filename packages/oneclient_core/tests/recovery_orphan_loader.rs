@@ -33,7 +33,6 @@ async fn an_instance_without_its_file_takes_its_loader_from_moved_mod_links() {
     )
     .await;
     age(&cached);
-    let jar = std::fs::read(&cached).unwrap();
 
     let folder = "My Fabric Instance";
     let dir = paths::clusters_dir().unwrap().join(folder);
@@ -68,7 +67,7 @@ async fn an_instance_without_its_file_takes_its_loader_from_moved_mod_links() {
         .await
         .unwrap();
     assert_eq!(gc.artifacts_removed, 0);
-    assert_eq!(std::fs::read(&placed).unwrap(), jar);
+    assert_eq!(std::fs::read_link(&placed).unwrap(), old_target);
 }
 
 fn age(path: &std::path::Path) {

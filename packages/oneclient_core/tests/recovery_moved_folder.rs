@@ -11,7 +11,7 @@ use oneclient_core::recovery::reconstruct_from_disk;
 use oneclient_db::dao::cluster as cluster_dao;
 
 #[tokio::test]
-async fn dangling_links_from_a_moved_data_folder_are_repointed_and_kept_through_gc() {
+async fn dangling_links_from_a_moved_data_folder_are_relinked_and_kept_through_gc() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let db = &state.services.db;
     let global = state.settings.read().global_game_settings.clone();
@@ -59,7 +59,7 @@ async fn dangling_links_from_a_moved_data_folder_are_repointed_and_kept_through_
     assert_eq!(report.adopted_clusters, 1);
     assert_eq!(
         report.relinked_files, 1,
-        "the dangling link must be repointed and relinked"
+        "the dangling link must be relinked"
     );
 
     let gc = collect_unused_artifacts(&state.services.content())
@@ -70,7 +70,7 @@ async fn dangling_links_from_a_moved_data_folder_are_repointed_and_kept_through_
         "GC evicted a package a moved cluster uses"
     );
     assert_eq!(std::fs::read(&cached).unwrap(), jar);
-    assert_eq!(std::fs::read(&placed).unwrap(), jar);
+    assert_eq!(std::fs::read_link(&placed).unwrap(), old_target);
     assert_eq!(
         std::fs::read_link(&stray).unwrap(),
         stray_target,

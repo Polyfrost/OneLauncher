@@ -4,7 +4,7 @@ use oneclient_db::DbPool;
 use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bundle as cluster_bundle_dao,
 };
-use oneclient_db::models::{ClusterKind, NewCluster};
+use oneclient_db::models::{ArtifactRow, ClusterKind, NewCluster};
 use strum::IntoEnumIterator;
 
 use crate::LauncherResult;
@@ -16,6 +16,9 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_common::version::parse_mc_version;
 use oneclient_content::packages::PackageStore;
+use oneclient_content::packages::store::{
+    artifact_absolute_path, index_artifact, inside_cache, link_or_copy,
+};
 use polyio::sha1_file;
 
 const FILE_CONTENT_TYPES: [ContentType; 4] = [
@@ -168,15 +171,7 @@ async fn index_cache_file(
         .unwrap_or_default();
     let size = polyio::stat(file).await.ok().map(|m| m.len() as i64);
 
-    artifact_dao::insert_artifact(
-        pool,
-        &hash,
-        content_type as i64,
-        &stored_path,
-        &file_name,
-        size,
-    )
-    .await?;
+    index_artifact(pool, &hash, content_type, &stored_path, &file_name, size).await?;
 
     if matches!(provider, ProviderId::Modrinth | ProviderId::CurseForge) {
         artifact_dao::upsert_provider_release(
@@ -330,7 +325,8 @@ async fn relink_cluster_files(
             .map(|file| (file.clone(), file))
             .chain(moved);
         for (file, source) in sources {
-            if is_link(&file).await && !inside_cache(&source) {
+            let linked = is_link(&file).await;
+            if linked && !inside_cache(&source) {
                 continue;
             }
             let file_name = file
@@ -355,6 +351,10 @@ async fn relink_cluster_files(
                     continue;
                 }
             };
+
+            if linked && file == source {
+                repoint_link(&file, &row).await;
+            }
 
             // `import_local_file` links under the artifact's own name which is
             // the `.disabled` spelling for a file the user had switched off
@@ -651,12 +651,22 @@ async fn is_link(path: &Path) -> bool {
         .is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
-fn inside_cache(path: &Path) -> bool {
-    let Ok(cache) = paths::packages_cache_dir() else {
-        return false;
+/// Cleanup only keeps the copy the row names, so a link to another copy with the
+/// same bytes must move over to it
+async fn repoint_link(link: &Path, row: &ArtifactRow) {
+    let Ok(indexed) = artifact_absolute_path(&row.path) else {
+        return;
     };
-    let cache = polyio::canonicalize(&cache).unwrap_or(cache);
-    polyio::canonicalize(path).is_ok_and(|target| target.starts_with(&cache))
+    let (Ok(current), Ok(wanted)) = (polyio::file_id(link).await, polyio::file_id(&indexed).await)
+    else {
+        return;
+    };
+    if current == wanted {
+        return;
+    }
+    if let Err(err) = link_or_copy(&indexed, link).await {
+        tracing::warn!(path = %link.display(), "failed to repoint cluster link: {err:#}");
+    }
 }
 
 async fn list_files(dir: &Path, follow_links: bool) -> LauncherResult<Vec<PathBuf>> {

@@ -103,7 +103,9 @@ impl ImageCacheStore {
 
         let path = Self::disk_path(url, max_edge)?;
 
-        if let Ok(bytes) = polyio::read(&path).await {
+        if let Ok(bytes) = polyio::read(&path).await
+            && !exceeds_edge(&bytes, max_edge)
+        {
             let bytes = Bytes::from(bytes);
             self.memory.lock().await.insert(mem_key, bytes.clone());
             return Ok(bytes);
@@ -128,7 +130,10 @@ impl ImageCacheStore {
                 }
             },
         };
-        let bytes = downscale_if_oversized(raw, max_edge).await;
+        let Some(bytes) = downscale_if_oversized(raw, max_edge).await else {
+            polyio::remove_file(&path).await.ok();
+            return Err(refused(url, "too large to decode"));
+        };
 
         if let Some(parent) = path.parent() {
             polyio::create_dir_all(parent).await?;
@@ -170,6 +175,9 @@ impl ImageCacheStore {
         let sized = downscale_each_if_oversized(raw, edges).await;
 
         for ((_, path), bytes) in missing.into_iter().zip(sized) {
+            let Some(bytes) = bytes else {
+                continue;
+            };
             if let Some(parent) = path.parent() {
                 polyio::create_dir_all(parent).await?;
             }
@@ -220,6 +228,9 @@ impl ImageCacheStore {
         let sized = downscale_each_if_oversized(raw, edges).await;
 
         for ((edge, path), bytes) in stale.into_iter().zip(sized) {
+            let Some(bytes) = bytes else {
+                continue;
+            };
             if let Some(parent) = path.parent() {
                 polyio::create_dir_all(parent).await?;
             }
@@ -278,17 +289,21 @@ impl ImageCacheStore {
 static DECODE_LIMIT: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
 
-async fn downscale_if_oversized(bytes: Bytes, max_edge: u32) -> Bytes {
+async fn downscale_if_oversized(bytes: Bytes, max_edge: u32) -> Option<Bytes> {
     if max_edge == 0 {
-        return bytes;
+        return Some(bytes);
     }
 
-    let _permit = DECODE_LIMIT.acquire().await;
-    let candidate = bytes.clone();
-    match tokio::task::spawn_blocking(move || downscale(&candidate, max_edge)).await {
-        Ok(Some(smaller)) => smaller,
-        _ => bytes,
-    }
+    downscale_each_if_oversized(bytes, vec![max_edge]).await.pop().flatten()
+}
+
+fn exceeds_edge(bytes: &[u8], max_edge: u32) -> bool {
+    max_edge != 0
+        && image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|reader| reader.into_dimensions().ok())
+            .is_some_and(|(w, h)| w.max(h) > max_edge)
 }
 
 /// Icons come out of user supplied jars so the decoder gets a ceiling rather
@@ -296,7 +311,7 @@ async fn downscale_if_oversized(bytes: Bytes, max_edge: u32) -> Bytes {
 pub const MAX_DECODE_EDGE: u32 = 8192;
 pub const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 
-fn decode_limited(bytes: &[u8]) -> Option<image::DynamicImage> {
+fn decode_limited(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_EDGE);
     limits.max_image_height = Some(MAX_DECODE_EDGE);
@@ -306,18 +321,12 @@ fn decode_limited(bytes: &[u8]) -> Option<image::DynamicImage> {
     reader.limits(limits);
 
     reader
-        .with_guessed_format()
-        .ok()?
+        .with_guessed_format()?
         .decode()
         .inspect_err(|err| tracing::warn!("refused to decode an image: {err}"))
-        .ok()
 }
 
 fn encode_downscaled(img: &image::DynamicImage, max_edge: u32) -> Option<Bytes> {
-    if img.width().max(img.height()) <= max_edge {
-        return None;
-    }
-
     let resized = img.resize(max_edge, max_edge, image::imageops::FilterType::Lanczos3);
 
     let mut out = Vec::new();
@@ -335,34 +344,59 @@ fn encode_downscaled(img: &image::DynamicImage, max_edge: u32) -> Option<Bytes> 
     Some(Bytes::from(out))
 }
 
-fn downscale(bytes: &[u8], max_edge: u32) -> Option<Bytes> {
-    encode_downscaled(&decode_limited(bytes)?, max_edge)
-}
-
-fn downscale_each(bytes: &[u8], edges: &[u32]) -> Vec<Option<Bytes>> {
-    let Some(img) = decode_limited(bytes) else {
-        return vec![None; edges.len()];
+fn downscale_each(bytes: &Bytes, edges: &[u32]) -> Vec<Option<Bytes>> {
+    let img = match decode_limited(bytes) {
+        Ok(img) => img,
+        Err(image::ImageError::Limits(_)) => return vec![None; edges.len()],
+        Err(_) => return vec![Some(bytes.clone()); edges.len()],
     };
 
     edges
         .iter()
-        .map(|edge| encode_downscaled(&img, *edge))
+        .map(|edge| {
+            if img.width().max(img.height()) <= *edge {
+                Some(bytes.clone())
+            } else {
+                encode_downscaled(&img, *edge)
+            }
+        })
         .collect()
 }
 
-async fn downscale_each_if_oversized(bytes: Bytes, edges: Vec<u32>) -> Vec<Bytes> {
+async fn downscale_each_if_oversized(bytes: Bytes, edges: Vec<u32>) -> Vec<Option<Bytes>> {
     let _permit = DECODE_LIMIT.acquire().await;
-    let candidate = bytes.clone();
     let count = edges.len();
 
-    let resized = tokio::task::spawn_blocking(move || downscale_each(&candidate, &edges))
+    tokio::task::spawn_blocking(move || downscale_each(&bytes, &edges))
         .await
-        .unwrap_or_else(|_| vec![None; count]);
+        .unwrap_or_else(|_| vec![None; count])
+}
 
-    resized
-        .into_iter()
-        .map(|smaller| smaller.unwrap_or_else(|| bytes.clone()))
-        .collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(w: u32, h: u32) -> Bytes {
+        let mut out = Vec::new();
+        image::RgbaImage::new(w, h)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        Bytes::from(out)
+    }
+
+    #[test]
+    fn downscale_each_refuses_oversized_and_passes_unknown() {
+        let huge = png(MAX_DECODE_EDGE + 1, 1);
+        assert!(exceeds_edge(&huge, 384));
+        assert_eq!(downscale_each(&huge, &[384]), vec![None]);
+
+        let small = png(10, 10);
+        assert_eq!(downscale_each(&small, &[384]), vec![Some(small.clone())]);
+        assert!(!exceeds_edge(&small, 384));
+
+        let unknown = Bytes::from_static(b"RIFF\0\0\0\0WEBPVP8 ");
+        assert_eq!(downscale_each(&unknown, &[384]), vec![Some(unknown.clone())]);
+    }
 }
 
 #[tracing::instrument(level = "debug", skip(net))]

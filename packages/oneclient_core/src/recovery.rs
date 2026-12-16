@@ -318,6 +318,8 @@ async fn relink_cluster_files(
             continue;
         }
 
+        rebase_dangling_links(&dir).await;
+
         let files = match list_files(&dir).await {
             Ok(files) => files,
             Err(_) => continue,
@@ -557,6 +559,76 @@ async fn list_dir_names(dir: &Path) -> LauncherResult<Vec<String>> {
         }
     }
     Ok(names)
+}
+
+async fn rebase_dangling_links(dir: &Path) {
+    let Ok(packages) = paths::packages_cache_dir() else {
+        return;
+    };
+    let Some(tail) = paths::data_dir()
+        .ok()
+        .and_then(|data| packages.strip_prefix(data).ok())
+        .map(Path::to_path_buf)
+    else {
+        return;
+    };
+    let Ok(mut entries) = polyio::read_dir(dir).await else {
+        return;
+    };
+
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let link = entry.path();
+        if !entry.file_type().await.is_ok_and(|t| t.is_symlink())
+            || polyio::stat(&link).await.is_ok()
+        {
+            continue;
+        }
+        let Ok(target) = polyio::read_link(&link).await else {
+            continue;
+        };
+        let Some(rebased) = rebase_onto(&target, &tail, &packages) else {
+            continue;
+        };
+        if !polyio::stat(&rebased)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            continue;
+        }
+
+        match crate::relocate::replace_link(&link, &rebased).await {
+            Ok(()) => tracing::info!(
+                link = %link.display(),
+                from = %target.display(),
+                to = %rebased.display(),
+                "repointed dangling cluster file link"
+            ),
+            Err(err) => {
+                tracing::warn!(link = %link.display(), "failed to repoint dangling link: {err:#}")
+            }
+        }
+    }
+}
+
+fn rebase_onto(target: &Path, tail: &Path, packages: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let tail: Vec<_> = tail.components().collect();
+    let parts: Vec<_> = target.components().collect();
+    if tail.is_empty() || parts.len() <= tail.len() {
+        return None;
+    }
+    let at = parts
+        .windows(tail.len())
+        .rposition(|window| window == tail.as_slice())?;
+    let rest = &parts[at + tail.len()..];
+    if rest.is_empty() || !rest.iter().all(|part| matches!(part, Component::Normal(_))) {
+        return None;
+    }
+    Some(
+        rest.iter()
+            .fold(packages.to_path_buf(), |path, part| path.join(part)),
+    )
 }
 
 async fn list_files(dir: &Path) -> LauncherResult<Vec<PathBuf>> {

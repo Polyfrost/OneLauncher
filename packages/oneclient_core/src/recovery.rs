@@ -331,12 +331,11 @@ async fn relink_cluster_files(
             let enabled = !file_name.ends_with(".disabled");
             let base_name = file_name.trim_end_matches(".disabled").to_string();
 
-            let row = match PackageStore::import_cluster_file(
+            let row = match PackageStore::import_local_file(
                 &file,
                 None,
                 content_type,
                 cluster_id,
-                &base_name,
                 &content,
             )
             .await

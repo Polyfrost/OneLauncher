@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# Fixed mods and packs added by hand or recovered going back to an old file name
+# Fixed imported, recovered or hand-added mods and packs going back to an old file name

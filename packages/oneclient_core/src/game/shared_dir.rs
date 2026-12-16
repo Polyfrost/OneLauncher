@@ -1091,15 +1091,8 @@ async fn adopt_hand_edited(
                 continue;
             }
 
-            let imported = PackageStore::import_cluster_file(
-                &path,
-                None,
-                content_type,
-                cluster.id,
-                name,
-                &ctx,
-            )
-            .await;
+            let imported =
+                PackageStore::import_local_file(&path, None, content_type, cluster.id, &ctx).await;
             let through_link = detach_overwritten_link(services, &path, &entry.hash).await;
 
             let edit = match imported {
@@ -3199,16 +3192,9 @@ async fn adopt_file(
         return None;
     }
 
-    let name = path.file_name()?.to_str()?;
-    let imported = PackageStore::import_cluster_file(
-        path,
-        hash,
-        content_type,
-        cluster.id,
-        name,
-        &services.content(),
-    )
-    .await;
+    let imported =
+        PackageStore::import_local_file(path, hash, content_type, cluster.id, &services.content())
+            .await;
     if let Err(err) = &imported {
         tracing::warn!(
             file = %path.display(),

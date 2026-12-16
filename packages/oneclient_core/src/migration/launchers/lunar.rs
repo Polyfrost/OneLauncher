@@ -18,45 +18,6 @@ const DEFAULT_PROFILE: &str = "lunar";
 const PACK_MANIFEST: &str = "cached-install.mrpack.manifest.json";
 const OPTIONS: &str = "options.txt";
 
-const DATA_VERSIONS: &[(&str, u32)] = &[
-    ("1.14.4", 1976),
-    ("1.15", 2225),
-    ("1.16", 2566),
-    ("1.16.2", 2578),
-    ("1.16.5", 2586),
-    ("1.17", 2724),
-    ("1.17.1", 2730),
-    ("1.18", 2860),
-    ("1.18.2", 2975),
-    ("1.19", 3105),
-    ("1.19.1", 3117),
-    ("1.19.2", 3120),
-    ("1.19.3", 3218),
-    ("1.19.4", 3337),
-    ("1.20", 3463),
-    ("1.20.1", 3465),
-    ("1.20.2", 3578),
-    ("1.20.4", 3700),
-    ("1.20.5", 3837),
-    ("1.20.6", 3839),
-    ("1.21", 3953),
-    ("1.21.1", 3955),
-    ("1.21.2", 4080),
-    ("1.21.3", 4082),
-    ("1.21.4", 4189),
-    ("1.21.5", 4325),
-    ("1.21.6", 4435),
-    ("1.21.7", 4438),
-    ("1.21.8", 4440),
-    ("1.21.9", 4554),
-    ("1.21.10", 4556),
-    ("1.21.11", 4671),
-    ("26.1", 4786),
-    ("26.1.2", 4790),
-    ("26.2", 4903),
-    ("26.3", 5023),
-    ("26.4", 5136),
-];
 
 /// `%USERPROFILE%\.lunarclient` on Windows, `~/.lunarclient` elsewhere
 pub fn default_roots() -> Vec<PathBuf> {
@@ -116,14 +77,12 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     let mut instances = Vec::new();
     for (profile, profile_dir, mods) in mods_dirs {
         let settings_dir = mods.parent().unwrap_or(root).to_path_buf();
-        let options_version = read_options_version(&settings_dir).await;
         if let Some(profile_dir) = profile_dir
             && let Some(pack) = installed_pack(&profile_dir).await
             && !list_mod_files_in(&mods, 0).await.is_empty()
         {
             let name = instance_name(pack.name.as_deref().unwrap_or(&profile), &pack.mc_version);
-            let settings =
-                settings_files(&settings_dir, options_version, &pack.mc_version, true).await;
+            let settings = settings_files(&settings_dir).await;
             let mut instance = instance(
                 root,
                 mods.clone(),
@@ -143,7 +102,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
                 continue;
             }
             let name = instance_name(&profile, &mc_version);
-            let settings = settings_files(&settings_dir, options_version, &mc_version, false).await;
+            let settings = settings_files(&settings_dir).await;
             let mut instance = instance(root, dir, name, mc_version, loader, None);
             instance.settings_files = settings;
             instances.push(instance);
@@ -193,59 +152,11 @@ fn instance(
     }
 }
 
-async fn read_options_version(settings_dir: &Path) -> Option<u32> {
-    let options = polyio::read_to_string(settings_dir.join(OPTIONS))
-        .await
-        .ok()?;
-    Some(options_version(&options))
-}
-
-fn options_version(options: &str) -> u32 {
-    options
-        .lines()
-        .find_map(|line| line.strip_prefix("version:"))
-        .and_then(|version| version.trim().parse().ok())
-        .unwrap_or(0)
-}
-
-fn options_fit(options_version: u32, mc_version: &str) -> bool {
-    let Some(target) = version_order(mc_version) else {
-        return false;
-    };
-    let data_version = DATA_VERSIONS
-        .iter()
-        .filter(|(release, _)| version_order(release).is_some_and(|order| order <= target))
-        .map(|(_, data_version)| *data_version)
-        .max()
-        .unwrap_or(0);
-    options_version <= data_version
-}
-
-fn version_order(mc_version: &str) -> Option<(u32, u32, u32)> {
-    let parsed = parse_mc_version(mc_version)?;
-    Some((
-        parsed.major,
-        parsed.minor.unwrap_or(0),
-        parsed.patch.unwrap_or(0),
-    ))
-}
-
-async fn settings_files(
-    settings_dir: &Path,
-    options_version: Option<u32>,
-    mc_version: &str,
-    is_pack: bool,
-) -> Vec<PathBuf> {
-    let fits = match options_version {
-        Some(version) => options_fit(version, mc_version),
-        None => is_pack,
-    };
-    if !fits {
-        return Vec::new();
-    }
+async fn settings_files(settings_dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    if options_version.is_some() {
-        files.push(settings_dir.join(OPTIONS));
+    let options = settings_dir.join(OPTIONS);
+    if options.is_file() {
+        files.push(options);
     }
     if let Some(config) = child_dir(settings_dir, "config").await {
         files.push(config);
@@ -595,22 +506,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn options_only_go_to_versions_that_can_read_them() {
-        assert_eq!(options_version("version:4671\nfov:0.0"), 4671);
-        assert_eq!(options_version("invertYMouse:false"), 0);
-        assert!(options_fit(0, "1.8.9"));
-        assert!(!options_fit(4671, "1.8.9"));
-        assert!(options_fit(4671, "1.21.11"));
-        assert!(!options_fit(4671, "1.21.4"));
-        assert!(options_fit(4189, "1.21.4"));
-        assert!(options_fit(4671, "26.3"));
-        assert!(options_fit(5136, "26.9"));
-        assert!(!options_fit(5200, "26.9"));
-    }
-
     #[tokio::test]
-    async fn a_profiles_settings_go_to_the_versions_that_fit_them() {
+    async fn a_profiles_settings_go_with_each_of_its_instances() {
         let tmp = polyio::tempdir().await.unwrap();
         let root = tmp.dir_path().join(".lunarclient");
         for file in [
@@ -625,12 +522,6 @@ mod tests {
         }
         polyio::write(
             root.join("profiles/p/options.txt"),
-            b"version:4671\n".to_vec(),
-        )
-        .await
-        .unwrap();
-        polyio::write(
-            root.join("profiles/old/options.txt"),
             b"version:4671\n".to_vec(),
         )
         .await
@@ -657,7 +548,10 @@ mod tests {
             settings("profiles/p/mods/fabric-1.21.11"),
             [profile.join("options.txt"), profile.join("config")]
         );
-        assert!(settings("profiles/p/mods/fabric-1.21.4").is_empty());
+        assert_eq!(
+            settings("profiles/p/mods/fabric-1.21.4"),
+            [profile.join("options.txt"), profile.join("config")]
+        );
         assert!(settings("profiles/old/mods/fabric-1.8.9").is_empty());
         assert_eq!(
             settings("profiles/pack/mods"),

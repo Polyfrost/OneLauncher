@@ -1279,3 +1279,75 @@ async fn a_copy_whose_release_cannot_be_read_stays_on() {
     );
     assert_eq!(mods_folder(&cluster).await, before);
 }
+
+#[tokio::test]
+async fn a_newer_copy_stays_on_when_the_shipped_release_has_no_date() {
+    use oneclient_common::domain::ProviderId;
+    use oneclient_content::packages::store::{cache_file_path, relative_cache_path};
+
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, ctx, _) = cluster_with_recovered_copy(
+        &state,
+        "Undated Shipped",
+        "recovered",
+        "2026-12-15T00:00:00Z",
+    )
+    .await;
+    let shipped_sha1 = "ffffffffffffffffffffffffffffffffffffffff";
+    let cached = cache_file_path(
+        ContentType::Mod,
+        ProviderId::Modrinth,
+        "polycompose",
+        "shipped",
+        "polycompose-3.2.1.jar",
+    )
+    .unwrap();
+    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    std::fs::write(&cached, b"shipped").unwrap();
+    oneclient_db::dao::artifact::insert_artifact(
+        &state.services.db,
+        shipped_sha1,
+        ContentType::Mod as i64,
+        &relative_cache_path(&cached).unwrap(),
+        "polycompose-3.2.1.jar",
+        Some(7),
+    )
+    .await
+    .unwrap();
+    oneclient_db::dao::artifact::upsert_provider_release(
+        &state.services.db,
+        ProviderId::Modrinth as i64,
+        "polycompose",
+        "shipped",
+        shipped_sha1,
+        "polycompose-3.2.1.jar",
+        "shipped",
+        None,
+        "[]",
+        "[]",
+    )
+    .await
+    .unwrap();
+
+    heal_with(&state, &cluster, &ctx).await;
+
+    assert!(
+        linked(&state, cluster.id, "polycompose-3.1.6.jar")
+            .await
+            .enabled
+    );
+    let shipped = oneclient_db::dao::artifact::get_provider_release(
+        &state.services.db,
+        ProviderId::Modrinth as i64,
+        "polycompose",
+        "shipped",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        shipped.published_at.as_deref(),
+        Some("2026-12-14T00:00:00+00:00")
+    );
+}

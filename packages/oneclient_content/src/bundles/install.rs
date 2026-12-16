@@ -848,10 +848,33 @@ async fn supersede_outdated_user_copies(
                 continue;
             }
         };
+        let shipped_published = match artifact_dao::get_provider_release(
+            &ctx.db,
+            *provider as i64,
+            project_id,
+            &shipped.version_id,
+        )
+        .await
+        {
+            Ok(Some(release)) if release.published_at.is_none() => {
+                release_published_at(
+                    *provider,
+                    project_id,
+                    &shipped.version_id,
+                    &release.hash,
+                    ctx,
+                )
+                .await
+            }
+            _ => Some(shipped.published.fixed_offset()),
+        };
+        let Some(shipped_published) = shipped_published else {
+            continue;
+        };
         let Some(copy_published) = copy_published_at(*provider, copy, ctx).await else {
             continue;
         };
-        if shipped.published <= copy_published {
+        if shipped_published <= copy_published {
             continue;
         }
 
@@ -889,6 +912,16 @@ async fn copy_published_at(
     else {
         return None;
     };
+    release_published_at(provider, project_id, version_id, &copy.hash, ctx).await
+}
+
+async fn release_published_at(
+    provider: ProviderId,
+    project_id: &str,
+    version_id: &str,
+    hash: &str,
+    ctx: &ContentCtx,
+) -> Option<DateTime<FixedOffset>> {
     let version = match ctx
         .providers
         .get(provider)
@@ -898,20 +931,20 @@ async fn copy_published_at(
     {
         Ok(version) => version,
         Err(err) => {
-            tracing::warn!(project_id, version_id, error = %format!("{err:#}"), "could not read the user's copy's version, leaving it on");
+            tracing::warn!(project_id, version_id, error = %format!("{err:#}"), "could not read the version's release date, leaving the user's copy on");
             return None;
         }
     };
     if !version
         .files
         .iter()
-        .any(|file| file.sha1.eq_ignore_ascii_case(&copy.hash))
+        .any(|file| file.sha1.eq_ignore_ascii_case(hash))
     {
         return None;
     }
 
-    if let Err(err) = record_release(provider, &version, &copy.hash, ctx).await {
-        tracing::warn!(hash = %copy.hash, error = %format!("{err:#}"), "failed to record the user's copy's release date");
+    if let Err(err) = record_release(provider, &version, hash, ctx).await {
+        tracing::warn!(hash, error = %format!("{err:#}"), "failed to record the release date");
     }
     Some(version.published.fixed_offset())
 }

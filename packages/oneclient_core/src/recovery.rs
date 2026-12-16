@@ -452,29 +452,52 @@ async fn orphan_instance_kind(folder_name: &str) -> Option<(ClusterKind, GameLoa
         .ok()?
         .join(ContentType::Mod.folder_name());
     let moved = dangling_link_sources(&mods).await;
-    let jars = list_files(&mods, true)
+    let files = list_files(&mods, true)
         .await
         .unwrap_or_default()
         .into_iter()
         .map(|file| (file.clone(), file))
-        .chain(moved)
-        .filter_map(|(file, source)| {
-            file.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
-                .then_some(source)
-        });
+        .chain(moved);
 
-    let mut found = Vec::new();
-    for jar in jars {
-        if let Some(loader) = oneclient_content::packages::read_jar_loader(&jar).await {
-            found.push(loader);
+    let mut enabled = Vec::new();
+    let mut disabled = Vec::new();
+    for (file, source) in files {
+        let Some(name) = file.file_name() else {
+            continue;
+        };
+        let Some(is_enabled) = jar_enabled(&name.to_string_lossy()) else {
+            continue;
+        };
+        let Some(loader) = oneclient_content::packages::read_jar_loader(&source).await else {
+            continue;
+        };
+        if is_enabled {
+            enabled.push(loader);
+        } else {
+            disabled.push(loader);
         }
     }
 
-    Some(match loader_from_votes(&found) {
-        Some(loader) => (ClusterKind::Modded, loader),
-        None => (ClusterKind::Vanilla, GameLoader::Vanilla),
-    })
+    Some(
+        match loader_from_votes(&enabled).or_else(|| loader_from_votes(&disabled)) {
+            Some(loader) => (ClusterKind::Modded, loader),
+            None => (ClusterKind::Vanilla, GameLoader::Vanilla),
+        },
+    )
+}
+
+fn jar_enabled(name: &str) -> Option<bool> {
+    let (enabled, name) = match name.strip_suffix(".disabled") {
+        Some(stem) => (false, stem),
+        None => (true, name),
+    };
+    let split = name
+        .len()
+        .checked_sub(".jar".len())
+        .filter(|&split| split > 0)?;
+    name.get(split..)?
+        .eq_ignore_ascii_case(".jar")
+        .then_some(enabled)
 }
 
 fn loader_from_votes(found: &[GameLoader]) -> Option<GameLoader> {

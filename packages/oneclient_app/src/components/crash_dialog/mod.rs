@@ -33,7 +33,7 @@ const FIX_LINE_H: f32 = 20.;
 const V_SCROLLBAR_W: f32 = 16.;
 const H_SCROLLBAR_H: f32 = 14.;
 
-const DIALOG_W: f32 = 560.;
+const DIALOG_W: f32 = 720.;
 const DIALOG_PADDING: f32 = 24.;
 const DIALOG_SPACING: f32 = 16.;
 const BODY_SPACING: f32 = 16.;
@@ -49,7 +49,7 @@ const KIND_LABEL_H: f32 = 14.;
 const SUGGESTIONS_LABEL_H: f32 = 14.;
 const LINK_ROW_H: f32 = 26.;
 const CAUSE_LINE_H: f32 = 18.;
-const CAUSE_CHARS_PER_LINE: f32 = 66.;
+const CAUSE_CHARS_PER_LINE: f32 = 87.;
 const EXCERPT_LINE_H: f32 = 17.;
 const SUSPECT_HINT_H: f32 = 16.;
 const SUSPECT_MAX_LINES: f32 = 2.;

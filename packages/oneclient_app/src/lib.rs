@@ -8,6 +8,7 @@ pub mod ads;
 mod assets;
 pub mod chat;
 mod components;
+pub mod crash_report;
 pub mod disable;
 pub mod essential;
 pub mod invite_join;

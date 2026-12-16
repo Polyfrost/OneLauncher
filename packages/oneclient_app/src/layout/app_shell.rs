@@ -58,7 +58,7 @@ impl Component for AppShell {
         let datapack_world = use_state(HashMap::new);
         use_provide_datapack_world(DataPackWorldState(datapack_world));
 
-        use_mclogs_feedback(use_upload_log());
+        let mclogs_feedback = use_mclogs_feedback(use_upload_log());
         crate::ads::use_ads(use_launcher().ready && !*use_splash().active.read());
 
         let dispatch = use_dispatch();
@@ -126,7 +126,8 @@ impl Component for AppShell {
                 game.current_crash()
                     .filter(|_| game.error.is_none())
                     .map(|crash| CrashDialog { crash }.into_element()),
-            );
+            )
+            .maybe_child(mclogs_feedback);
 
         rect()
             .horizontal()

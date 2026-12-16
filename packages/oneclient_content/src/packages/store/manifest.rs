@@ -130,6 +130,21 @@ pub async fn mods_live_in_cluster(cluster_dir: &Path) -> bool {
     load(cluster_dir, MODS_MANIFEST_NAME).await.is_some()
 }
 
+pub async fn reassign(dir: &Path, cluster_id: i64) {
+    let _guard = lock().await;
+    for name in [
+        MANIFEST_NAME,
+        MODS_MANIFEST_NAME,
+        GLOBAL_MANIFEST_NAME,
+        SHARED_PACKS_MANIFEST_NAME,
+    ] {
+        if let Some(mut manifest) = load(dir, name).await {
+            manifest.cluster_id = cluster_id;
+            save(dir, name, &manifest).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +189,26 @@ mod tests {
             load(dir, MANIFEST_NAME).await.is_none(),
             "cleared manifest should be gone"
         );
+
+        std::fs::remove_dir_all(root.path()).ok();
+    }
+
+    #[tokio::test]
+    async fn reassigning_hands_every_manifest_in_a_folder_to_the_new_cluster() {
+        let root = polyio::testing::ScratchDir::new("manifest_reassign");
+        let dir = root.path();
+        polyio::create_dir_all(dir).await.unwrap();
+        save(dir, MANIFEST_NAME, &manifest()).await;
+        save(dir, MODS_MANIFEST_NAME, &manifest()).await;
+
+        reassign(dir, 9).await;
+
+        for name in [MANIFEST_NAME, MODS_MANIFEST_NAME] {
+            let loaded = load(dir, name).await.expect("manifest should load");
+            assert_eq!(loaded.cluster_id, 9);
+            assert!(loaded.contains("mods/sodium.jar"));
+        }
+        assert!(load(dir, GLOBAL_MANIFEST_NAME).await.is_none());
 
         std::fs::remove_dir_all(root.path()).ok();
     }

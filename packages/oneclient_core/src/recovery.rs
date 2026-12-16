@@ -331,11 +331,12 @@ async fn relink_cluster_files(
             let enabled = !file_name.ends_with(".disabled");
             let base_name = file_name.trim_end_matches(".disabled").to_string();
 
-            let row = match PackageStore::import_local_file(
+            let row = match PackageStore::import_cluster_file(
                 &file,
                 None,
                 content_type,
                 cluster_id,
+                &base_name,
                 &content,
             )
             .await
@@ -347,16 +348,10 @@ async fn relink_cluster_files(
                 }
             };
 
-            // `import_local_file` links under the artifact's own name which is
-            // the `.disabled` spelling for a file the user had switched off
-            artifact_dao::update_cluster_artifact(
-                pool,
-                cluster_id,
-                &row.hash,
-                &base_name,
-                i64::from(enabled),
-            )
-            .await?;
+            if !enabled {
+                artifact_dao::update_cluster_artifact(pool, cluster_id, &row.hash, &base_name, 0)
+                    .await?;
+            }
 
             report.relinked_files += 1;
         }

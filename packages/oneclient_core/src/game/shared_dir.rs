@@ -1091,8 +1091,15 @@ async fn adopt_hand_edited(
                 continue;
             }
 
-            let imported =
-                PackageStore::import_local_file(&path, None, content_type, cluster.id, &ctx).await;
+            let imported = PackageStore::import_cluster_file(
+                &path,
+                None,
+                content_type,
+                cluster.id,
+                name,
+                &ctx,
+            )
+            .await;
             let through_link = detach_overwritten_link(services, &path, &entry.hash).await;
 
             let edit = match imported {
@@ -3192,25 +3199,22 @@ async fn adopt_file(
         return None;
     }
 
-    let imported =
-        PackageStore::import_local_file(path, hash, content_type, cluster.id, &services.content())
-            .await;
-    match &imported {
-        Ok(row) => {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && row.file_name != name
-                && let Err(err) =
-                    artifact_dao::link_cluster_artifact(&services.db, cluster.id, &row.hash, name)
-                        .await
-            {
-                tracing::warn!(file = name, error = %err, "failed to keep the added file's name");
-            }
-        }
-        Err(err) => tracing::warn!(
+    let name = path.file_name()?.to_str()?;
+    let imported = PackageStore::import_cluster_file(
+        path,
+        hash,
+        content_type,
+        cluster.id,
+        name,
+        &services.content(),
+    )
+    .await;
+    if let Err(err) = &imported {
+        tracing::warn!(
             file = %path.display(),
             error = %err,
             "failed to register manually-added content"
-        ),
+        );
     }
     Some(imported)
 }

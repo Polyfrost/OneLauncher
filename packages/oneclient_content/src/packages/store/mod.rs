@@ -537,7 +537,31 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
-        let row = store_local_file(path, hash, content_type, &cluster, ctx).await?;
+        let row = store_local_file(path, hash, content_type, &cluster, None, ctx).await?;
+
+        describe_imports(&[(row.clone(), content_type)], ctx).await;
+        Ok(row)
+    }
+
+    #[tracing::instrument(level = "debug", skip(ctx))]
+    pub async fn import_cluster_file(
+        path: &Path,
+        hash: Option<&str>,
+        content_type: ContentType,
+        cluster_id: i64,
+        cluster_file_name: &str,
+        ctx: &ContentCtx,
+    ) -> ContentResult<ArtifactRow> {
+        let cluster = Self::get_cluster(cluster_id, ctx).await?;
+        let row = store_local_file(
+            path,
+            hash,
+            content_type,
+            &cluster,
+            Some(cluster_file_name),
+            ctx,
+        )
+        .await?;
 
         describe_imports(&[(row.clone(), content_type)], ctx).await;
         Ok(row)
@@ -560,7 +584,7 @@ impl PackageStore {
         let mut stored = Vec::with_capacity(files.len());
 
         for (path, content_type) in files {
-            match store_local_file(path, None, *content_type, &cluster, ctx).await {
+            match store_local_file(path, None, *content_type, &cluster, None, ctx).await {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));
                     report.imported.push(row);
@@ -645,6 +669,7 @@ async fn store_local_file(
     hash: Option<&str>,
     content_type: ContentType,
     cluster: &ClusterRow,
+    cluster_file_name: Option<&str>,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
     ensure_takes_mods(content_type, cluster)?;
@@ -653,7 +678,7 @@ async fn store_local_file(
         Some(hash) => cache_hashed_file(path, hash, content_type, ctx).await?,
         None => cache_local_file(path, content_type, ctx).await?,
     };
-    PackageStore::link_artifact(&row, cluster, None, ctx).await?;
+    PackageStore::link_artifact(&row, cluster, cluster_file_name, ctx).await?;
     Ok(row)
 }
 

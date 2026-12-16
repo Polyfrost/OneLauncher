@@ -162,6 +162,10 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
         crate::bisect::resume_unfinished_bisects(&background).await;
 
         let content = background.services.content();
+        tokio::spawn({
+            let content = content.clone();
+            async move { oneclient_content::packages::store::backfill_release_dates(&content).await }
+        });
         let (versions_res, bundles_res, _, _) = tokio::join!(
             background.versions.sync(&background.services),
             background.bundles.sync(&content),

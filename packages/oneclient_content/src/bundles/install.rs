@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use chrono::{DateTime, FixedOffset};
+use chrono::DateTime;
 use futures_util::StreamExt;
 use oneclient_db::dao::applied_migration as migration_dao;
 use oneclient_db::dao::artifact as artifact_dao;
@@ -21,7 +21,7 @@ use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
     LiveSync, PackageStore, artifact_absolute_path, drop_unmanaged_mod, evict_if_unused,
-    record_release, try_unlink_materialized,
+    try_unlink_materialized,
 };
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -848,33 +848,7 @@ async fn supersede_outdated_user_copies(
                 continue;
             }
         };
-        let shipped_published = match artifact_dao::get_provider_release(
-            &ctx.db,
-            *provider as i64,
-            project_id,
-            &shipped.version_id,
-        )
-        .await
-        {
-            Ok(Some(release)) if release.published_at.is_none() => {
-                release_published_at(
-                    *provider,
-                    project_id,
-                    &shipped.version_id,
-                    &release.hash,
-                    ctx,
-                )
-                .await
-            }
-            _ => Some(shipped.published.fixed_offset()),
-        };
-        let Some(shipped_published) = shipped_published else {
-            continue;
-        };
-        let Some(copy_published) = copy_published_at(*provider, copy, ctx).await else {
-            continue;
-        };
-        if shipped_published <= copy_published {
+        if !ships_newer(&shipped, copy) {
             continue;
         }
 
@@ -894,59 +868,11 @@ async fn supersede_outdated_user_copies(
     Ok(())
 }
 
-async fn copy_published_at(
-    provider: ProviderId,
-    copy: &LinkedArtifactInfo,
-    ctx: &ContentCtx,
-) -> Option<DateTime<FixedOffset>> {
-    if let Some(at) = copy
-        .published_at
+fn ships_newer(shipped: &VersionDetail, copy: &LinkedArtifactInfo) -> bool {
+    copy.published_at
         .as_deref()
         .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-    {
-        return Some(at);
-    }
-
-    let (Some(project_id), Some(version_id)) =
-        (copy.project_id.as_deref(), copy.version_id.as_deref())
-    else {
-        return None;
-    };
-    release_published_at(provider, project_id, version_id, &copy.hash, ctx).await
-}
-
-async fn release_published_at(
-    provider: ProviderId,
-    project_id: &str,
-    version_id: &str,
-    hash: &str,
-    ctx: &ContentCtx,
-) -> Option<DateTime<FixedOffset>> {
-    let version = match ctx
-        .providers
-        .get(provider)
-        .ok()?
-        .get_version(project_id, version_id, ctx)
-        .await
-    {
-        Ok(version) => version,
-        Err(err) => {
-            tracing::warn!(project_id, version_id, error = %format!("{err:#}"), "could not read the version's release date, leaving the user's copy on");
-            return None;
-        }
-    };
-    if !version
-        .files
-        .iter()
-        .any(|file| file.sha1.eq_ignore_ascii_case(hash))
-    {
-        return None;
-    }
-
-    if let Err(err) = record_release(provider, &version, hash, ctx).await {
-        tracing::warn!(hash, error = %format!("{err:#}"), "failed to record the release date");
-    }
-    Some(version.published.fixed_offset())
+        .is_some_and(|at| shipped.published > at)
 }
 
 #[tracing::instrument(level = "debug", skip(archives, ctx))]

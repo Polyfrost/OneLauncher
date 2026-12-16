@@ -39,6 +39,7 @@ use oneclient_common::paths as common_paths;
 use oneclient_common::strip_formatting;
 use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub struct PackageStore;
@@ -758,6 +759,80 @@ async fn describe_imports(imports: &[(ArtifactRow, ContentType)], ctx: &ContentC
 
         if let Err(err) = record_manifest(row, content_type, ctx).await {
             tracing::debug!("could not read {} for metadata: {err}", row.file_name);
+        }
+    }
+}
+
+/// Releases rebuilt from the files on disk carry no release date, which makes
+/// them look newer than everything else, so the providers are asked for the
+/// dates once and the rows are completed
+#[tracing::instrument(level = "debug", skip(ctx))]
+pub async fn backfill_release_dates(ctx: &ContentCtx) {
+    let undated = match artifact_dao::list_undated_releases(&ctx.db).await {
+        Ok(undated) if !undated.is_empty() => undated,
+        Ok(_) => return,
+        Err(err) => {
+            tracing::warn!("could not list releases without a date: {err}");
+            return;
+        }
+    };
+
+    for provider in ctx.providers.remote_ids() {
+        let rows: Vec<_> = undated
+            .iter()
+            .filter(|(id, _, _)| *id == provider as i64)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let identities: Vec<FileIdentity> = rows
+            .iter()
+            .map(|(_, _, hash)| FileIdentity::from_sha1(hash))
+            .collect();
+        let versions = match ctx
+            .providers
+            .lookup_versions_on(provider, &identities, ctx)
+            .await
+        {
+            Ok(versions) => versions,
+            Err(err) => {
+                tracing::debug!(?provider, "provider lookup failed: {err}");
+                continue;
+            }
+        };
+
+        let incomplete: HashSet<&str> = rows
+            .iter()
+            .filter(|(_, project, hash)| {
+                versions
+                    .get(hash)
+                    .is_none_or(|version| version.project_id != *project)
+            })
+            .map(|(_, project, _)| project.as_str())
+            .collect();
+        let written = async {
+            let mut tx = ctx.db.begin().await?;
+            for (_, project, hash) in rows {
+                if incomplete.contains(project.as_str()) {
+                    continue;
+                }
+                if let Some(version) = versions.get(hash) {
+                    artifact_dao::fill_release_date(
+                        &mut *tx,
+                        provider as i64,
+                        project,
+                        hash,
+                        &version.published.to_rfc3339(),
+                    )
+                    .await?;
+                }
+            }
+            tx.commit().await?;
+            ContentResult::Ok(())
+        }
+        .await;
+        if let Err(err) = written {
+            tracing::debug!(?provider, "could not record release dates: {err}");
         }
     }
 }

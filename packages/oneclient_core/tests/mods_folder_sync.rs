@@ -936,6 +936,38 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
 
 struct PublishedVersions(Vec<(&'static str, &'static str, String)>);
 
+impl PublishedVersions {
+    fn detail(
+        &self,
+        project_id: &str,
+        version_id: &str,
+    ) -> Option<oneclient_content::packages::VersionDetail> {
+        let (_, published, sha1) = self.0.iter().find(|(id, _, _)| *id == version_id)?;
+        Some(oneclient_content::packages::VersionDetail {
+            version_id: version_id.to_string(),
+            project_id: project_id.to_string(),
+            name: version_id.to_string(),
+            version_number: version_id.to_string(),
+            changelog: None,
+            game_versions: vec!["1.21.1".to_string()],
+            loaders: vec![GameLoader::Fabric],
+            published: chrono::DateTime::parse_from_rfc3339(published)
+                .unwrap()
+                .to_utc(),
+            downloads: 0,
+            files: vec![oneclient_content::packages::VersionFile {
+                sha1: sha1.clone(),
+                url: "https://example.invalid/mod.jar".to_string(),
+                file_name: format!("{version_id}.jar"),
+                primary: true,
+                size: 1,
+                fingerprint: None,
+            }],
+            dependencies: Vec::new(),
+        })
+    }
+}
+
 #[async_trait::async_trait]
 impl oneclient_content::packages::PackageProvider for PublishedVersions {
     fn id(&self) -> oneclient_common::domain::ProviderId {
@@ -983,35 +1015,11 @@ impl oneclient_content::packages::PackageProvider for PublishedVersions {
         version_id: &str,
         _: &oneclient_content::ContentCtx,
     ) -> oneclient_content::ContentResult<oneclient_content::packages::VersionDetail> {
-        let Some((_, published, sha1)) = self.0.iter().find(|(id, _, _)| *id == version_id) else {
-            return Err(
-                oneclient_content::packages::PackageError::ProviderNotRegistered(
-                    oneclient_common::domain::ProviderId::Modrinth,
-                )
-                .into(),
-            );
-        };
-        Ok(oneclient_content::packages::VersionDetail {
-            version_id: version_id.to_string(),
-            project_id: project_id.to_string(),
-            name: version_id.to_string(),
-            version_number: version_id.to_string(),
-            changelog: None,
-            game_versions: vec!["1.21.1".to_string()],
-            loaders: vec![GameLoader::Fabric],
-            published: chrono::DateTime::parse_from_rfc3339(published)
-                .unwrap()
-                .to_utc(),
-            downloads: 0,
-            files: vec![oneclient_content::packages::VersionFile {
-                sha1: sha1.clone(),
-                url: "https://example.invalid/mod.jar".to_string(),
-                file_name: format!("{version_id}.jar"),
-                primary: true,
-                size: 1,
-                fingerprint: None,
-            }],
-            dependencies: Vec::new(),
+        self.detail(project_id, version_id).ok_or_else(|| {
+            oneclient_content::packages::PackageError::ProviderNotRegistered(
+                oneclient_common::domain::ProviderId::Modrinth,
+            )
+            .into()
         })
     }
     async fn get_versions(
@@ -1023,10 +1031,22 @@ impl oneclient_content::packages::PackageProvider for PublishedVersions {
     }
     async fn lookup_versions(
         &self,
-        _: &[oneclient_content::packages::FileIdentity],
+        identities: &[oneclient_content::packages::FileIdentity],
         _: &oneclient_content::ContentCtx,
     ) -> oneclient_content::ContentResult<oneclient_content::packages::VersionLookup> {
-        Ok(Default::default())
+        Ok(identities
+            .iter()
+            .filter_map(|identity| {
+                let (version_id, _, _) = self
+                    .0
+                    .iter()
+                    .find(|(_, _, sha1)| sha1.eq_ignore_ascii_case(&identity.sha1))?;
+                Some((
+                    identity.sha1.clone(),
+                    self.detail("polycompose", version_id)?,
+                ))
+            })
+            .collect())
     }
     async fn latest_for_game_version(
         &self,
@@ -1148,14 +1168,15 @@ async fn cluster_with_recovered_copy(
 
     let mut ctx = state.services.content();
     let mut providers = oneclient_content::packages::PackageProviderRegistry::new();
-    providers.register(std::sync::Arc::new(PublishedVersions(vec![
-        (
-            "shipped",
-            "2026-12-14T00:00:00Z",
-            "ffffffffffffffffffffffffffffffffffffffff".to_string(),
-        ),
-        ("recovered", copy_published, copy.hash.to_uppercase()),
-    ])));
+    let mut published = vec![(
+        "shipped",
+        "2026-12-14T00:00:00Z",
+        "ffffffffffffffffffffffffffffffffffffffff".to_string(),
+    )];
+    if copy_version == "recovered" {
+        published.push(("recovered", copy_published, copy.hash.to_uppercase()));
+    }
+    providers.register(std::sync::Arc::new(PublishedVersions(published)));
     ctx.providers = providers;
     (cluster, ctx, copy.hash)
 }
@@ -1170,6 +1191,7 @@ async fn mods_folder(cluster: &Cluster) -> Vec<String> {
 }
 
 async fn heal_with(state: &LauncherState, cluster: &Cluster, ctx: &oneclient_content::ContentCtx) {
+    oneclient_content::packages::store::backfill_release_dates(ctx).await;
     let archives = state
         .bundles
         .archives_for(ctx, "1.21.1", GameLoader::Fabric)
@@ -1280,20 +1302,10 @@ async fn a_copy_whose_release_cannot_be_read_stays_on() {
     assert_eq!(mods_folder(&cluster).await, before);
 }
 
-#[tokio::test]
-async fn a_newer_copy_stays_on_when_the_shipped_release_has_no_date() {
+async fn undated_shipped_release(state: &LauncherState) {
     use oneclient_common::domain::ProviderId;
     use oneclient_content::packages::store::{cache_file_path, relative_cache_path};
 
-    let _shared_dir = SHARED_DIR.lock().await;
-    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    let (cluster, ctx, _) = cluster_with_recovered_copy(
-        &state,
-        "Undated Shipped",
-        "recovered",
-        "2026-12-15T00:00:00Z",
-    )
-    .await;
     let shipped_sha1 = "ffffffffffffffffffffffffffffffffffffffff";
     let cached = cache_file_path(
         ContentType::Mod,
@@ -1329,6 +1341,22 @@ async fn a_newer_copy_stays_on_when_the_shipped_release_has_no_date() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_newer_copy_stays_on_when_the_shipped_release_has_no_date() {
+    use oneclient_common::domain::ProviderId;
+
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, ctx, _) = cluster_with_recovered_copy(
+        &state,
+        "Undated Shipped",
+        "recovered",
+        "2026-12-15T00:00:00Z",
+    )
+    .await;
+    undated_shipped_release(&state).await;
 
     heal_with(&state, &cluster, &ctx).await;
 
@@ -1350,4 +1378,31 @@ async fn a_newer_copy_stays_on_when_the_shipped_release_has_no_date() {
         shipped.published_at.as_deref(),
         Some("2026-12-14T00:00:00+00:00")
     );
+}
+
+#[tokio::test]
+async fn a_newer_copy_stays_on_when_the_shipped_release_is_not_found() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mut ctx, hash) = cluster_with_recovered_copy(
+        &state,
+        "Unlisted Shipped",
+        "recovered",
+        "2026-12-15T00:00:00Z",
+    )
+    .await;
+    undated_shipped_release(&state).await;
+    let mut providers = oneclient_content::packages::PackageProviderRegistry::new();
+    providers.register(std::sync::Arc::new(PublishedVersions(vec![(
+        "recovered",
+        "2026-12-15T00:00:00Z",
+        hash,
+    )])));
+    ctx.providers = providers;
+
+    heal_with(&state, &cluster, &ctx).await;
+
+    let copy = linked(&state, cluster.id, "polycompose-3.1.6.jar").await;
+    assert!(copy.enabled);
+    assert_eq!(copy.published_at, None);
 }

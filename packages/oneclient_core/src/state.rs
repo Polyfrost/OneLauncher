@@ -84,6 +84,9 @@ impl LauncherState {
         services.requester.set_config(net_config);
         let auth =
             Arc::new(AuthService::load(services.requester.clone(), services.events.clone()).await?);
+        for account in auth.list_accounts().await {
+            oneclient_cluster::logs::censor_username(&account.username);
+        }
         let java = JavaService::new(
             std::sync::Arc::new(crate::java_store::SqlJavaStore::new(services.db.clone())),
             services.requester.clone(),

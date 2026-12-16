@@ -1,22 +1,49 @@
 use freya::prelude::*;
 use oneclient_auth::{AuthResult, MinecraftAccount};
 use oneclient_core::LauncherState;
-use oneclient_core::clusters::last_account;
+use oneclient_core::clusters::{account_prompt_skipped, last_account, set_account_prompt_skipped};
 use oneclient_db::models::ClusterId;
 use oneclient_events::{Choice, Prompt};
 use uuid::Uuid;
 
 use crate::hooks::{Actions, invalidate_auth_queries};
 use crate::i18n::{t, tf};
+use crate::launcher::{self, off_ui};
 use crate::theme::MINECRAFT_FONT;
 
 pub const ACCOUNT_CHOICE_SWITCH: &str = "account.switch";
+pub const ACCOUNT_CHOICE_NEVER: &str = "account.never";
 
 pub const NICK_MARK: char = '\u{2}';
 
 enum AccountAnswer {
     Switch,
     Keep,
+    Never,
+}
+
+pub async fn load_account_prompt_skipped(cluster_id: ClusterId) -> bool {
+    let Ok(state) = launcher::state() else {
+        return false;
+    };
+    match off_ui(async move { account_prompt_skipped(&state, cluster_id).await }).await {
+        Ok(skipped) => skipped,
+        Err(err) => {
+            tracing::warn!(cluster_id, error = %err, "could not read whether the account prompt is skipped");
+            false
+        }
+    }
+}
+
+pub async fn save_account_prompt_skipped(cluster_id: ClusterId, skipped: bool) {
+    let Ok(state) = launcher::state() else {
+        return;
+    };
+    if let Err(err) =
+        off_ui(async move { set_account_prompt_skipped(&state, cluster_id, skipped).await }).await
+    {
+        tracing::warn!(cluster_id, error = %err, "could not save whether the account prompt is skipped");
+    }
 }
 
 pub async fn choose_before_launch(
@@ -25,6 +52,13 @@ pub async fn choose_before_launch(
     cluster_id: ClusterId,
     current: MinecraftAccount,
 ) -> AuthResult<Option<MinecraftAccount>> {
+    match account_prompt_skipped(state, cluster_id).await {
+        Ok(true) => return Ok(Some(current)),
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(cluster_id, error = %err, "could not read whether the account prompt is skipped");
+        }
+    }
     let remembered = match last_account(state, cluster_id).await {
         Ok(remembered) => remembered,
         Err(err) => {
@@ -45,6 +79,12 @@ pub async fn choose_before_launch(
         Ok(Some(chosen)) => match chosen.value {
             AccountAnswer::Switch => last.clone(),
             AccountAnswer::Keep => return Ok(Some(current)),
+            AccountAnswer::Never => {
+                if let Err(err) = set_account_prompt_skipped(state, cluster_id, true).await {
+                    tracing::warn!(cluster_id, error = %err, "could not stop asking about the account");
+                }
+                return Ok(Some(current));
+            }
         },
         Ok(None) => return Ok(None),
         Err(err) => {
@@ -116,6 +156,10 @@ fn switch_prompt(cluster: &str, last: &str, current: &str) -> Prompt<AccountAnsw
             tf("oneclient.account_prompt.keep", &[&current]),
         ),
         AccountAnswer::Keep,
+    )
+    .option(
+        Choice::new(ACCOUNT_CHOICE_NEVER, t("oneclient.account_prompt.never")),
+        AccountAnswer::Never,
     )
     .dismiss(t("oneclient.account_prompt.cancel"))
 }

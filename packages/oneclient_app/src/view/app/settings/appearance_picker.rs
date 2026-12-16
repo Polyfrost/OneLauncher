@@ -661,8 +661,8 @@ fn miniature(theme: &Theme, pixel: bool, dense: bool) -> Element {
                 .height(Size::px(30.))
                 .center()
                 .corner_radius(radius(6.))
-                .background(palette.accent.0.with_a(60))
-                .child(theme_icon(theme, "cube-01", 16., palette.accent.0))
+                .background(colors::brand_for(theme).with_a(60))
+                .child(theme_icon(theme, "cube-01", 16., colors::brand_for(theme)))
                 .into_element()
         }))
         .child(
@@ -701,7 +701,7 @@ fn play_button(theme: &Theme, pixel: bool, dense: bool) -> Element {
         .height(Size::px(if dense { 20. } else { 26. }))
         .center()
         .corner_radius(CornerRadius::new_all(7. * theme.radius_scale))
-        .background(theme.colors.accent.0)
+        .background(colors::brand_for(theme))
         .child(
             label()
                 .text("Play")
@@ -712,7 +712,7 @@ fn play_button(theme: &Theme, pixel: bool, dense: bool) -> Element {
                 } else {
                     FontWeight::SEMI_BOLD
                 })
-                .color(Color::WHITE),
+                .color(colors::on_color(colors::brand_for(theme))),
         )
         .into_element()
 }

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Component, Path, PathBuf};
 
+use oneclient_cluster::pack_meta::{read_pack_meta, store_pack_icon};
 use oneclient_common::domain::ContentType;
 
 use crate::clusters::Cluster;
@@ -17,6 +18,7 @@ pub struct FolderPack {
     pub name: String,
     pub enabled: bool,
     pub description: Option<String>,
+    pub icon: Option<String>,
 }
 
 fn packs_dir(root: &Path, content_type: ContentType) -> PathBuf {
@@ -97,10 +99,12 @@ async fn scan(
         if !is_listed(&path, &name, content_type, enabled, managed).await {
             continue;
         }
+        let (description, icon) = describe(&path).await;
         packs.push(FolderPack {
             name,
             enabled,
-            description: description(&path).await,
+            description,
+            icon,
         });
     }
     packs
@@ -152,24 +156,13 @@ async fn is_folder_pack(path: &Path, content_type: ContentType) -> bool {
     }
 }
 
-async fn description(dir: &Path) -> Option<String> {
-    let raw = tokio::fs::read(dir.join(PACK_META)).await.ok()?;
-    let meta: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    let text = meta.get("pack")?.get("description")?.as_str()?;
-    Some(strip_formatting(text)).filter(|text| !text.is_empty())
-}
-
-fn strip_formatting(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '§' {
-            chars.next();
-        } else {
-            out.push(c);
-        }
-    }
-    out.trim().to_string()
+async fn describe(path: &Path) -> (Option<String>, Option<String>) {
+    let pack = read_pack_meta(path).await;
+    let icon = match &pack.icon {
+        Some(bytes) => store_pack_icon(bytes).await,
+        None => None,
+    };
+    (pack.description, icon)
 }
 
 fn checked_name(name: &str) -> Result<&str> {
@@ -326,17 +319,20 @@ mod tests {
                 FolderPack {
                     name: "Faithful".into(),
                     enabled: true,
-                    description: Some("Smooth textures".into())
+                    description: Some("Smooth textures".into()),
+                    icon: None,
                 },
                 FolderPack {
                     name: "Raw".into(),
                     enabled: true,
-                    description: None
+                    description: Some("component".into()),
+                    icon: None,
                 },
                 FolderPack {
                     name: "Zipped.zip".into(),
                     enabled: true,
-                    description: None
+                    description: None,
+                    icon: None,
                 },
             ]
         );

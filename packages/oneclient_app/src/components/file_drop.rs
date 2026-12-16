@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use freya::animation::{AnimNum, Ease, Function, OnCreation, use_animation};
 use freya::prelude::*;
-use freya::router::use_route;
+use freya::router::{RouterContext, use_route};
 use oneclient_content::modpacks::detect_format;
 use oneclient_content::packages::ContentType;
 use oneclient_core::clusters::Cluster;
@@ -97,6 +97,19 @@ fn infer_content_type(
 
 const DROP_SETTLE: Duration = Duration::from_millis(300);
 
+#[derive(Clone, Copy)]
+struct DroppedSkin(State<Option<PathBuf>>);
+
+pub fn dropped_skin() -> State<Option<PathBuf>> {
+    GlobalContexts::get()
+        .get_context_or_insert(|| DroppedSkin(State::create_global(None)))
+        .0
+}
+
+fn is_skin(path: &Path) -> bool {
+    matches!(image::image_dimensions(path), Ok((64, 64 | 32)))
+}
+
 pub fn accept_drop(
     paths: &[PathBuf],
     mut pending: State<Vec<PathBuf>>,
@@ -105,6 +118,10 @@ pub fn accept_drop(
     for path in paths {
         match extension(path).as_deref() {
             Some("mrpack") => modpacks.write().push(path.clone()),
+            Some("png") if is_skin(path) => {
+                dropped_skin().set(Some(path.clone()));
+                let _ = RouterContext::get().push(Route::Wardrobe {});
+            }
             Some("zip") => {
                 let path = path.clone();
                 spawn(async move {
@@ -698,4 +715,26 @@ fn file_row(
                 .color(colors::fg_primary()),
         )
         .child(control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_skin;
+
+    #[test]
+    fn only_skin_sized_pngs_are_skins() {
+        let dir = std::env::temp_dir().join(format!("oneclient-skin-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let check = |width, height| {
+            let path = dir.join(format!("{width}x{height}.png"));
+            image::RgbaImage::new(width, height).save(&path).unwrap();
+            is_skin(&path)
+        };
+        assert!(check(64, 64));
+        assert!(check(64, 32));
+        assert!(!check(16, 16));
+        assert!(!check(128, 128));
+        assert!(!is_skin(&dir.join("missing.png")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

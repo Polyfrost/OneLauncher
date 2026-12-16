@@ -27,7 +27,7 @@ pub use bad_mods::{
     fetch_explanation, fetch_improvements, load_bad_mods, refresh_bad_mods, resolve_alternatives,
 };
 pub use dependencies::{
-    DependencyResolution, ModInstallTarget, ResolvedDependency, artifact_mod_id,
+    DependencyResolution, ModInstallTarget, ModLookup, ResolvedDependency, artifact_mod_id,
     find_mod_for_cluster, pick_version, resolve_required, resolves_dependencies,
 };
 pub use error::{PackageError, PackageResult};
@@ -41,7 +41,8 @@ pub use metadata_cache::{
     read_cached_package_meta,
 };
 pub use dependents::{
-    DependentPackage, DisableImpact, DisableRoot, disable_impact, ensure_cluster_dependencies,
+    DependentPackage, DisableImpact, DisablePlan, DisableRoot, apply_disable, disable_impact,
+    ensure_cluster_dependencies, plan_disable,
 };
 pub use oneclient_common::domain::{ContentType, GameLoader, HashAlgorithm, ProviderId};
 pub use provider::{PackageProvider, PackageProviderRegistry};

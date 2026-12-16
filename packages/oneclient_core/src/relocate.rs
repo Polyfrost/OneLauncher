@@ -382,21 +382,18 @@ async fn repoint_links(root: &Path, old: &Path, raw_old: &Path) -> Result<(), po
                 continue;
             };
 
-            replace_link(&path, &root.join(rest)).await?;
+            let target = root.join(rest);
+            if target.is_dir() {
+                polyio::remove_symlink_dir(&path).await?;
+                polyio::symlink_dir(&target, &path).await?;
+            } else {
+                polyio::remove_file(&path).await?;
+                polyio::symlink_file(&target, &path).await?;
+            }
         }
     }
 
     Ok(())
-}
-
-pub(crate) async fn replace_link(link: &Path, target: &Path) -> Result<(), polyio::IOError> {
-    if target.is_dir() {
-        polyio::remove_symlink_dir(link).await?;
-        polyio::symlink_dir(target, link).await
-    } else {
-        polyio::remove_file(link).await?;
-        polyio::symlink_file(target, link).await
-    }
 }
 
 fn current_dir() -> Result<PathBuf, String> {

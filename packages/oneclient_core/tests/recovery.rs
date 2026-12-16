@@ -32,12 +32,7 @@ async fn adopted_clusters_keep_their_packages_through_reconstruct_and_gc() {
     .unwrap();
     std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
     std::fs::write(&cached, &jar).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&cached)
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(3 * 60 * 60))
-        .unwrap();
+    age(&cached);
 
     let mods = cluster.dir().unwrap().join(ContentType::Mod.folder_name());
     let placed = mods.join("mod.jar");
@@ -74,4 +69,13 @@ async fn adopted_clusters_keep_their_packages_through_reconstruct_and_gc() {
             .map(|link| link.cluster_file_name)
             .collect();
     assert_eq!(linked, ["mod.jar"]);
+}
+
+fn age(path: &std::path::Path) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3 * 60 * 60))
+        .unwrap();
 }

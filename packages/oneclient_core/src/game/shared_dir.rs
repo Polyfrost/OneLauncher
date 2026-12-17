@@ -16,7 +16,6 @@ use oneclient_cluster::remove_mods_link;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_content::bundles::{BundlesManager, hidden_bundle_hashes};
-use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::fabric_version;
 use oneclient_content::packages::local_manifest::JarModId;
 use oneclient_content::packages::store::manifest::{
@@ -25,6 +24,7 @@ use oneclient_content::packages::store::manifest::{
 use oneclient_content::packages::store::{
     artifact_absolute_path, link_or_copy, materialize_file, remove_entry, sweep_staging_files,
 };
+use oneclient_content::packages::{PackageError, PackageStore};
 
 const REDIRECTED_DIRS: [&str; 2] = ["logs", "crash-reports"];
 
@@ -216,7 +216,7 @@ pub async fn materialize_content(
         game_dir
     }
     .join(ContentType::Mod.folder_name());
-    clear_disabled_mod_files(services, cluster, &active_mods_dir).await;
+    clear_disabled_mod_files(services, cluster, &active_mods_dir, &failed_imports).await;
 
     let mut unrestored = Vec::new();
     let mut damaged = Vec::new();
@@ -345,16 +345,11 @@ pub async fn materialize_content(
         let mut mod_entries = link_desired(&cluster_dir, &mods, copy_mod_files, &mut failed).await;
         mods_placed(&failed)?;
         mod_entries.extend(held_mods);
-        let spared = if isolated {
-            failed_imports
-        } else {
-            HashSet::new()
-        };
         drop_unmaterialized(
             &cluster_dir.join(ContentType::Mod.folder_name()),
             ContentType::Mod,
             &mod_entries,
-            &spared,
+            &failed_imports,
         )
         .await;
         manifest::save(
@@ -1377,6 +1372,15 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
     let Some(on_disk) = jars_on_disk(&state.services, &dir, &linked).await else {
         return false;
     };
+    let materialized = match cluster.game_dir() {
+        Ok(game_dir) => {
+            let _guard = manifest::lock().await;
+            manifest::load(&game_dir, manifest::MANIFEST_NAME)
+                .await
+                .filter(|loaded| loaded.cluster_id == cluster.id)
+        }
+        Err(_) => None,
+    };
     let added: Vec<&str> = on_disk
         .iter()
         .filter(|(name, hash)| {
@@ -1384,10 +1388,18 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
                 .iter()
                 .any(|link| link.hash == *hash || link.cluster_file_name == *name)
         })
+        .filter(|(name, hash)| {
+            let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
+            !materialized.as_ref().is_some_and(|m| {
+                m.entries
+                    .iter()
+                    .any(|entry| entry.path == relative && entry.hash == *hash)
+            })
+        })
         .map(|(name, _)| name.as_str())
         .collect();
 
-    import_added(&state.services, &cluster, &dir, &added, true).await
+    import_added(&state.services, &cluster, &dir, &added).await
 }
 
 async fn launch_uses_cluster_mods(state: &LauncherState, cluster: &Cluster) -> bool {
@@ -1409,22 +1421,15 @@ async fn import_added(
     cluster: &Cluster,
     dir: &Path,
     added: &[&str],
-    discard_stale: bool,
 ) -> bool {
     let mut changed = false;
     for name in added {
-        let Some(Ok(_)) = adopt_file(
-            services,
-            cluster,
-            &dir.join(name),
-            None,
-            ContentType::Mod,
-            discard_stale,
-        )
-        .await
-        else {
+        if adopt_file(services, cluster, &dir.join(name), None, ContentType::Mod)
+            .await
+            .is_err()
+        {
             continue;
-        };
+        }
         tracing::info!(file = %name, "registered a mod added by hand");
         changed = true;
     }
@@ -1532,7 +1537,7 @@ async fn sync_mods_folder(
         added.push(name.as_str());
     }
 
-    changed |= import_added(services, cluster, &dir, &added, false).await;
+    changed |= import_added(services, cluster, &dir, &added).await;
 
     let Some(linked) = linked_mods(cluster, &ctx).await else {
         return changed;
@@ -2766,8 +2771,13 @@ async fn prune_previous(
     }
 }
 
-#[tracing::instrument(skip(services, cluster), fields(cluster_id = cluster.id), level = "debug")]
-async fn clear_disabled_mod_files(services: &LauncherServices, cluster: &Cluster, mods_dir: &Path) {
+#[tracing::instrument(skip(services, cluster, spared), fields(cluster_id = cluster.id), level = "debug")]
+async fn clear_disabled_mod_files(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    mods_dir: &Path,
+    spared: &HashSet<String>,
+) {
     let linked = match PackageStore::list_linked_artifacts(cluster.id, &services.content()).await {
         Ok(linked) => linked,
         Err(err) => {
@@ -2776,7 +2786,7 @@ async fn clear_disabled_mod_files(services: &LauncherServices, cluster: &Cluster
         }
     };
 
-    for name in disabled_mod_names(&linked) {
+    for name in disabled_mod_names(&linked).difference(spared) {
         let path = mods_dir.join(&name);
         if polyio::symlink_metadata(&path).await.is_err() {
             continue;
@@ -2935,7 +2945,11 @@ async fn import_manual_content_with(
         cluster,
         &mods_dir,
         ContentType::Mod,
-        &names_linked_here(&linked, ContentType::Mod),
+        &linked
+            .iter()
+            .filter(|link| link.content_type == ContentType::Mod && link.enabled)
+            .map(|link| link.cluster_file_name.clone())
+            .collect(),
         HashSet::new(),
         mods_manifest,
         discard_originals,
@@ -3139,27 +3153,17 @@ async fn import_from_dir(
             hash = Some(sha1);
         }
 
-        match adopt_file(
-            services,
-            cluster,
-            &path,
-            hash.as_deref(),
-            content_type,
-            true,
-        )
-        .await
-        {
-            Some(Ok(row)) => {
+        match adopt_file(services, cluster, &path, hash.as_deref(), content_type).await {
+            Ok(row) => {
                 tracing::debug!(file = name, "registered manually-added content");
                 linked_hashes.insert(row.hash.clone());
                 if discard_originals {
                     discard_adopted_original(&row, &path, name).await;
                 }
             }
-            Some(Err(_)) => {
+            Err(_) => {
                 failed.insert(name.to_owned());
             }
-            None => {}
         }
     }
 
@@ -3172,29 +3176,63 @@ async fn adopt_file(
     path: &Path,
     hash: Option<&str>,
     content_type: ContentType,
-    discard_stale: bool,
-) -> Option<oneclient_content::ContentResult<oneclient_db::models::ArtifactRow>> {
-    // Packs are never discarded: a hand-dropped pack can share a hash with a cached
-    // artifact (another instance's copy, or one removed in the launcher) and
-    // deleting it here loses the user's file without relinking it
-    if discard_stale
-        && content_type == ContentType::Mod
-        && !cluster.is_isolated()
-        && is_stale_launcher_content(services, path).await
-    {
-        tracing::debug!(
-            file = %path.display(),
-            "discarding stale launcher content; the cache still holds it"
-        );
-        if let Err(err) = polyio::remove_file(path).await {
-            tracing::warn!(file = %path.display(), error = %err, "failed to discard stale content");
+) -> oneclient_content::ContentResult<oneclient_db::models::ArtifactRow> {
+    let hash = match hash {
+        Some(hash) => hash.to_owned(),
+        None => polyio::normalize_hash(&polyio::sha1_file(path).await?),
+    };
+
+    let row = match verified_cached_artifact(services, &hash).await {
+        Ok(Some(row))
+            if content_type == ContentType::Mod
+                && duplicates_linked_file(services, cluster, path, &row.hash).await =>
+        {
+            tracing::info!(file = %path.display(), "dropped file duplicates a mod already here");
+            row
         }
-        return None;
+        Ok(_) => import_dropped(services, cluster, path, &hash, content_type).await?,
+        Err(err) => {
+            tracing::warn!(
+                file = %path.display(),
+                error = %err,
+                "cannot verify the cached copy of dropped content; leaving it in place"
+            );
+            return Err(err);
+        }
+    };
+
+    if content_type == ContentType::Mod
+        && matches_disabled_link(services, cluster, path, &row.hash).await
+    {
+        tracing::info!(file = %path.display(), "mod put back by hand; switching it on");
+        let ctx = services.content();
+        if let Err(err) =
+            oneclient_content::bundles::set_artifact_enabled_to(cluster.id, &row.hash, true, &ctx)
+                .await
+        {
+            tracing::warn!(file = %path.display(), error = %err, "failed to switch a restored mod on");
+            return Err(err);
+        }
     }
 
-    let imported =
-        PackageStore::import_local_file(path, hash, content_type, cluster.id, &services.content())
-            .await;
+    Ok(row)
+}
+
+async fn import_dropped(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    path: &Path,
+    hash: &str,
+    content_type: ContentType,
+) -> oneclient_content::ContentResult<oneclient_db::models::ArtifactRow> {
+    let imported = PackageStore::import_local_file(
+        path,
+        Some(hash),
+        content_type,
+        cluster.id,
+        &services.content(),
+    )
+    .await;
     match &imported {
         Ok(row) => {
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
@@ -3212,7 +3250,7 @@ async fn adopt_file(
             "failed to register manually-added content"
         ),
     }
-    Some(imported)
+    imported
 }
 
 async fn discard_adopted_original(
@@ -3251,15 +3289,52 @@ async fn matches_disabled_link(
     }
 }
 
-async fn is_stale_launcher_content(services: &LauncherServices, path: &Path) -> bool {
-    let Ok(hash) = polyio::sha1_file(path).await else {
+async fn duplicates_linked_file(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    path: &Path,
+    hash: &str,
+) -> bool {
+    let Ok(Some(link)) = artifact_dao::get_cluster_artifact(&services.db, cluster.id, hash).await
+    else {
         return false;
     };
-    let hash = polyio::normalize_hash(&hash);
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(&link.cluster_file_name))
+    {
+        return false;
+    }
 
-    artifact_dao::is_launcher_owned(&services.db, &hash)
+    polyio::sha1_file(path.with_file_name(&link.cluster_file_name))
         .await
-        .unwrap_or(false)
+        .is_ok_and(|on_disk| polyio::normalize_hash(&on_disk) == hash)
+}
+
+async fn verified_cached_artifact(
+    services: &LauncherServices,
+    hash: &str,
+) -> oneclient_content::ContentResult<Option<oneclient_db::models::ArtifactRow>> {
+    let Some(row) = artifact_dao::get_artifact_by_hash(&services.db, hash).await? else {
+        return Ok(None);
+    };
+
+    let cached = artifact_absolute_path(&row.path)?;
+    if !polyio::try_exists(&cached).await.unwrap_or(true) {
+        return Ok(None);
+    }
+
+    let actual = polyio::normalize_hash(&polyio::sha1_file(&cached).await?);
+    if actual != hash {
+        return Err(PackageError::HashMismatch {
+            expected: hash.to_owned(),
+            actual,
+        }
+        .into());
+    }
+
+    Ok(Some(row))
 }
 
 fn has_content_extension(content_type: ContentType, name: &str) -> bool {

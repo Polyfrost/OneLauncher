@@ -106,6 +106,7 @@ impl Component for ClusterMods {
                 .filter(|&j| {
                     items[j].in_bundle()
                         && items[j].copies.is_empty()
+                        && items[j].bridged == items[i].bridged
                         && !folded.contains(&j)
                         && identity(&items[j]).as_ref() == Some(&own)
                 })

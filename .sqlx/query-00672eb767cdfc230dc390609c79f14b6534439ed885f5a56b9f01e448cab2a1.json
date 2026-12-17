@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n\t\tUPDATE clusters\n\t\tSET overall_played = COALESCE(overall_played, 0) + ?,\n\t\t    last_played = ?\n\t\tWHERE id = ?\n\t\tRETURNING\n\t\t\tid, name, folder_name, setting_profile_name, mc_version, mc_loader,\n\t\t\tstage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,\n\t\t\tkind, user_created, description, tags, cover_path, takes_bundles\n\t\t",
+  "query": "\n\t\tSELECT\n\t\t\tid, name, folder_name, setting_profile_name, mc_version, mc_loader,\n\t\t\tstage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,\n\t\t\tkind, user_created, description, tags, cover_path, takes_bundles, bridges\n\t\tFROM clusters\n\t\tWHERE id = ?\n\t\t",
   "describe": {
     "columns": [
       {
@@ -200,10 +200,21 @@
             "name": "takes_bundles"
           }
         }
+      },
+      {
+        "name": "bridges",
+        "ordinal": 18,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "bridges"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 3
+      "Right": 1
     },
     "nullable": [
       false,
@@ -223,8 +234,9 @@
       true,
       false,
       true,
+      false,
       false
     ]
   },
-  "hash": "79a040f851d761d0b3cace1510e226076ee4efba04fe0e248d9041cbf39e04ba"
+  "hash": "00672eb767cdfc230dc390609c79f14b6534439ed885f5a56b9f01e448cab2a1"
 }

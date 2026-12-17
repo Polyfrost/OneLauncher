@@ -8,6 +8,7 @@ use oneclient_db::dao::cluster_bundle as bundle_dao;
 use crate::bundles::compare_version_like;
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::bridge::PackageKey;
 use crate::packages::read_jar_manifest;
 use crate::packages::store::{PackageStore, artifact_absolute_path};
 use oneclient_common::domain::ContentType;
@@ -82,8 +83,9 @@ pub(super) async fn disable_older_duplicates(
             .map(|row| (row.hash, row.bundle_name))
             .collect();
 
-    let mut groups: HashMap<String, Vec<Copy>> = HashMap::new();
-    for info in PackageStore::list_linked_artifacts(cluster_id, ctx).await? {
+    let (bridging, linked) = PackageStore::list_linked_with_bridging(cluster_id, ctx).await?;
+    let mut groups: HashMap<PackageKey, Vec<Copy>> = HashMap::new();
+    for info in linked {
         if !info.enabled || info.content_type != ContentType::Mod {
             continue;
         }
@@ -98,28 +100,36 @@ pub(super) async fn disable_older_duplicates(
             continue;
         };
 
+        let bridged = info
+            .bridged
+            .or_else(|| bridging.bridged_loader(ContentType::Mod, &manifest.loaders));
+
         let owner = owners.get(&info.hash).and_then(Option::as_deref);
         let from_pack = owner == Some(bundle_name);
         let switchable = from_pack || owner.is_none();
-        groups.entry(mod_id.to_lowercase()).or_default().push(Copy {
-            name: info
-                .display_name
-                .clone()
-                .unwrap_or_else(|| info.file_name.clone()),
-            published: info
-                .published_at
-                .as_deref()
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .map(|at| at.timestamp()),
-            version: manifest.version,
-            hash: info.hash,
-            from_pack,
-            switchable,
-        });
+        groups
+            .entry(PackageKey::of_mod(&mod_id, bridged))
+            .or_default()
+            .push(Copy {
+                name: info
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| info.file_name.clone()),
+                published: info
+                    .published_at
+                    .as_deref()
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .map(|at| at.timestamp()),
+                version: manifest.version,
+                hash: info.hash,
+                from_pack,
+                switchable,
+            });
     }
 
     let mut disabled = Vec::new();
-    for (mod_id, copies) in groups {
+    for (key, copies) in groups {
+        let mod_id = key.id();
         if copies.len() < 2 || !copies.iter().any(|copy| copy.from_pack) {
             continue;
         }

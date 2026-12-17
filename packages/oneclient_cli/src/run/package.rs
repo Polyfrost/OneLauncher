@@ -2044,6 +2044,7 @@ mod tests {
             published_at: None,
             added_at: None,
             seen_status: Default::default(),
+            bridged: None,
         }
     }
 

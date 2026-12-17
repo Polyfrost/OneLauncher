@@ -789,6 +789,7 @@ pub async fn process_waitlist(
                 display_version: String::new(),
                 published_at: None,
                 enabled: row.enabled != 0,
+                bridged: None,
             });
         }
         if candidates.is_empty() {

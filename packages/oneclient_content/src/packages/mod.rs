@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod bad_modpacks;
 pub mod bad_mods;
+pub mod bridge;
 pub mod dependencies;
 pub mod dependents;
 pub mod error;

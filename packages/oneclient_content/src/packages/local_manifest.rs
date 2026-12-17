@@ -23,6 +23,7 @@ pub struct JarManifest {
     pub icon_entry: Option<String>,
     pub mod_id: Option<String>,
     pub version: Option<String>,
+    pub loaders: Vec<GameLoader>,
 }
 
 impl JarManifest {
@@ -92,14 +93,30 @@ pub async fn read_jar_manifest(jar: &Path) -> JarManifest {
             None => tracing::debug!("{wanted} in {} did not parse", jar.display()),
         }
     }
+    out.loaders = manifest_loaders(entries.iter().map(|(name, _)| name.as_str()));
 
     out
+}
+
+pub fn manifest_loaders<'a>(names: impl Iterator<Item = &'a str>) -> Vec<GameLoader> {
+    let mut loaders: Vec<GameLoader> = names
+        .filter_map(|name| match name {
+            FABRIC => Some(GameLoader::Fabric),
+            QUILT => Some(GameLoader::Quilt),
+            NEOFORGE => Some(GameLoader::NeoForge),
+            FORGE | LEGACY_FORGE => Some(GameLoader::Forge),
+            _ => None,
+        })
+        .collect();
+    loaders.dedup();
+    loaders
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JarModId {
     pub id: String,
     pub version: Option<String>,
+    pub loaders: Vec<GameLoader>,
 }
 
 #[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
@@ -109,10 +126,12 @@ pub async fn read_jar_mod_id(jar: &Path) -> Option<JarModId> {
         .inspect_err(|err| tracing::debug!("could not read {}: {err}", jar.display()))
         .ok()?;
 
-    MANIFESTS.into_iter().find_map(|wanted| {
+    let mut id = MANIFESTS.into_iter().find_map(|wanted| {
         let (_, bytes) = entries.iter().find(|(name, _)| name == wanted)?;
         parse_mod(wanted, std::str::from_utf8(bytes).ok()?)
-    })
+    })?;
+    id.loaders = manifest_loaders(entries.iter().map(|(name, _)| name.as_str()));
+    Some(id)
 }
 
 const MAX_BUNDLED_JARS: usize = 64;
@@ -162,10 +181,11 @@ pub async fn read_jar_bundled_mod_ids(jar: &Path) -> Vec<JarModId> {
             continue;
         };
 
-        if let Some(id) = std::str::from_utf8(&manifest)
+        if let Some(mut id) = std::str::from_utf8(&manifest)
             .ok()
             .and_then(|text| parse_mod(FABRIC, text))
         {
+            id.loaders = vec![GameLoader::Fabric];
             found.push(id);
         }
     }
@@ -206,6 +226,7 @@ fn parse_mod(manifest: &str, text: &str) -> Option<JarModId> {
     Some(JarModId {
         id: clean(Some(id)).filter(|id| !is_placeholder_id(id))?,
         version: clean(version).filter(|version| !version.contains('$')),
+        loaders: Vec::new(),
     })
 }
 
@@ -272,6 +293,7 @@ pub fn parse_fabric(text: &str) -> Option<JarManifest> {
         icon_entry: parsed.icon.and_then(Icon::path).and_then(entry_path),
         mod_id: clean(parsed.id),
         version: real_version(parsed.version),
+        loaders: Vec::new(),
     })
 }
 
@@ -314,6 +336,7 @@ pub fn parse_quilt(text: &str) -> Option<JarManifest> {
         icon_entry: metadata.icon.and_then(Icon::path).and_then(entry_path),
         mod_id,
         version,
+        loaders: Vec::new(),
     })
 }
 
@@ -356,6 +379,7 @@ pub fn parse_forge(text: &str) -> Option<JarManifest> {
         icon_entry: first.logo_file.or(parsed.logo_file).and_then(entry_path),
         mod_id: clean(first.mod_id),
         version: real_version(first.version),
+        loaders: Vec::new(),
     })
 }
 
@@ -406,6 +430,7 @@ pub fn parse_legacy_forge(text: &str) -> Option<JarManifest> {
         icon_entry: first.logo_file.and_then(entry_path),
         mod_id: clean(first.modid),
         version: real_version(first.version),
+        loaders: Vec::new(),
     })
 }
 

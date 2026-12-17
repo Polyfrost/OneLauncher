@@ -799,6 +799,53 @@ pub async fn unlink_cluster_artifact(
     Ok(())
 }
 
+pub async fn mark_removed_by_hand(
+    pool: &SqlitePool,
+    cluster_id: i64,
+    hash: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE cluster_artifacts SET removed_by_hand_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE cluster_id = ? AND hash = ? AND enabled = 0",
+    )
+    .bind(cluster_id)
+    .bind(hash)
+    .execute(pool)
+    .await?;
+
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn list_removed_by_hand(
+    pool: &SqlitePool,
+    cluster_id: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT hash FROM cluster_artifacts \
+         WHERE cluster_id = ? AND enabled = 0 AND removed_by_hand_at IS NOT NULL AND bundle_name IS NULL",
+    )
+    .bind(cluster_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn forget_removed_by_hand(
+    pool: &SqlitePool,
+    cluster_id: i64,
+    hash: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM cluster_artifacts \
+         WHERE cluster_id = ? AND hash = ? AND enabled = 0 AND removed_by_hand_at IS NOT NULL AND bundle_name IS NULL",
+    )
+    .bind(cluster_id)
+    .bind(hash)
+    .execute(pool)
+    .await?;
+
+    Ok(result.rows_affected() > 0)
+}
+
 /// One artifact can carry several `provider_releases` rows so the release
 /// columns are taken from a single row picked by a total order rather than
 /// grouped which lets SQLite mix columns from different rows

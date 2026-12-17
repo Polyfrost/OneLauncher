@@ -5,7 +5,7 @@ pub mod manifest;
 pub mod undo;
 mod paths;
 
-pub(crate) use download::store_release_dependencies;
+pub(crate) use download::{CachedCopy, cached_copy, store_release_dependencies};
 pub use download::{download_external, download_version_file, ensure_artifact_file};
 pub use gc::{
     GcReport, collect_unused_artifacts, evict_if_unused, find_unreferenced_files,
@@ -99,7 +99,7 @@ impl PackageStore {
                 });
             }
             let sha1 = normalize_hash(&file.sha1);
-            if let Some(row) =
+            if let CachedCopy::Intact(row) =
                 download::cached_version_file(provider_id, &project.id, version, &sha1, ctx).await?
             {
                 return Ok(row);
@@ -703,9 +703,8 @@ async fn cache_hashed_file(
         .ok_or_else(|| PackageError::InvalidLocalFile(path.display().to_string()))?
         .to_string();
 
-    if let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await?
-        && artifact_absolute_path(&row.path)?.exists()
-    {
+    let cached = cached_copy(hash, ctx).await?;
+    if let CachedCopy::Intact(row) = cached {
         return Ok(row);
     }
 
@@ -719,12 +718,12 @@ async fn cache_hashed_file(
     if let Some(parent) = dest.parent() {
         polyio::create_dir_all(parent).await?;
     }
-    polyio::copy(path, &dest).await?;
+    polyio::copy_replacing(path, &dest).await?;
 
     let size = polyio::stat(&dest).await?.len();
     let stored_path = relative_cache_path(&dest)?;
 
-    artifact_dao::insert_artifact(
+    let row = artifact_dao::insert_artifact(
         &ctx.db,
         hash,
         content_type as i64,
@@ -732,8 +731,9 @@ async fn cache_hashed_file(
         &file_name,
         Some(size as i64),
     )
-    .await
-    .map_err(Into::into)
+    .await?;
+    cached.discard_damaged(&dest, hash).await;
+    Ok(row)
 }
 
 /// A dropped file arrives as a file name and nothing else so it is worth

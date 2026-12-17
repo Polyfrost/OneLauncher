@@ -792,6 +792,9 @@ impl Actions {
     }
 
     pub fn close_notification_center(&self) {
+        if !self.station.peek().center_open {
+            return;
+        }
         self.with_engine(|state| state.center_open = false);
     }
 

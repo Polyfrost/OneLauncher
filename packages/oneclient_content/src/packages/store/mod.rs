@@ -694,12 +694,11 @@ async fn cache_hashed_file(
         polyio::create_dir_all(parent).await?;
     }
     polyio::copy_replacing(path, &dest).await?;
-    cached.discard_damaged(&dest, hash).await;
 
     let size = polyio::stat(&dest).await?.len();
     let stored_path = relative_cache_path(&dest)?;
 
-    artifact_dao::insert_artifact(
+    let row = artifact_dao::insert_artifact(
         &ctx.db,
         hash,
         content_type as i64,
@@ -707,8 +706,9 @@ async fn cache_hashed_file(
         &file_name,
         Some(size as i64),
     )
-    .await
-    .map_err(Into::into)
+    .await?;
+    cached.discard_damaged(&dest, hash).await;
+    Ok(row)
 }
 
 /// A dropped file arrives as a file name and nothing else so it is worth

@@ -1019,27 +1019,6 @@ async fn importing_a_file_again_with_only_its_case_changed_keeps_the_new_copy() 
     );
 }
 
-async fn serve_once(body: Vec<u8>) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let body = body.clone();
-            tokio::spawn(async move {
-                let mut request = [0u8; 1024];
-                let _ = stream.read(&mut request).await;
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-                let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(&body).await;
-                let _ = stream.flush().await;
-            });
-        }
-    });
-    format!("http://127.0.0.1:{port}/extra.jar")
-}
-
 #[tokio::test]
 async fn downloading_an_external_file_replaces_a_damaged_cached_copy() {
     let _shared_dir = SHARED_DIR.lock().await;
@@ -1057,7 +1036,7 @@ async fn downloading_an_external_file_replaces_a_damaged_cached_copy() {
 
     let file = ExternalFile {
         name: "extra.jar".into(),
-        url: serve_once(jar("extra")).await,
+        url: common::serve(jar("extra"), jar("extra").len()).await,
         sha1: row.hash.clone(),
         size: jar("extra").len() as u64,
         content_type: ContentType::Mod,

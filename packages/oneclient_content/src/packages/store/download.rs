@@ -7,7 +7,7 @@ use crate::error::ContentResult;
 use crate::packages::types::{ExternalFile, VersionDetail, VersionFile};
 use oneclient_common::domain::{ContentType, ProviderId};
 use oneclient_events::GroupedProgressChild;
-use polyio::{normalize_hash, sha1_file};
+use polyio::normalize_hash;
 use std::path::{Path, PathBuf};
 
 pub(crate) enum CachedCopy {
@@ -90,17 +90,16 @@ pub async fn download_version_file(
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
     let hash = normalize_hash(&file.sha1);
-    if !force && let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, &hash).await? {
-        let path = artifact_absolute_path(&row.path)?;
-        if path.exists() {
-            let disk = sha1_file(&path).await?;
-            if disk == hash {
-                // The cached copy may have arrived as a local import, which
-                // knows nothing of its provider; this download does
-                record_release(provider, project_id, version, &hash, ctx).await?;
-                return Ok(row);
-            }
-        }
+    let cached = if force {
+        CachedCopy::Missing
+    } else {
+        cached_copy(&hash, ctx).await?
+    };
+    if let CachedCopy::Intact(row) = cached {
+        // The cached copy may have arrived as a local import, which
+        // knows nothing of its provider; this download does
+        record_release(provider, project_id, version, &hash, ctx).await?;
+        return Ok(row);
     }
 
     let dest = cache_file_path(
@@ -123,6 +122,7 @@ pub async fn download_version_file(
         Some(size as i64),
     )
     .await?;
+    cached.discard_damaged(&dest, &hash).await;
 
     record_release(provider, project_id, version, &hash, ctx).await?;
 
@@ -221,10 +221,9 @@ pub async fn download_external(
         &file.name,
     )?;
     let size = ensure_artifact_file(&hash, &file.url, &dest, child, ctx).await?;
-    cached.discard_damaged(&dest, &hash).await;
     let stored_path = relative_cache_path(&dest)?;
 
-    artifact_dao::insert_artifact(
+    let row = artifact_dao::insert_artifact(
         &ctx.db,
         &hash,
         file.content_type as i64,
@@ -232,6 +231,7 @@ pub async fn download_external(
         &file.name,
         Some(size as i64),
     )
-    .await
-    .map_err(Into::into)
+    .await?;
+    cached.discard_damaged(&dest, &hash).await;
+    Ok(row)
 }

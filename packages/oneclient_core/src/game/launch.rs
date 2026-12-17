@@ -339,6 +339,29 @@ async fn start(
     {
         tracing::warn!(cluster_id, error = %err, "failed to install bundle content");
     }
+    if cluster.uses_bundles() {
+        match oneclient_content::bundles::bundle_content_missing(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content(),
+        )
+        .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                tracing::warn!(
+                    cluster_id,
+                    "none of the bundle content is installed yet; not launching without it"
+                );
+                progress.finish();
+                stage(LaunchStage::Exited);
+                return Err(GameError::BundleContentMissing.into());
+            }
+            Err(err) => {
+                tracing::warn!(cluster_id, error = %err, "could not check for missing bundle content");
+            }
+        }
+    }
     let cluster = match crate::clusters::auto_update_loader(state, &cluster).await {
         Ok(updated) => updated.unwrap_or(cluster),
         Err(err) => {

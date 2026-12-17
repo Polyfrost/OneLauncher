@@ -1596,10 +1596,10 @@ pub async fn install_cluster_bundles(
         "installing enabled bundle content"
     );
     let deadline = match deadline {
-        Some(given) if !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? => {
+        Some(given) if !has_enabled_mod(cluster_id, ctx).await? => {
             tracing::info!(
                 cluster_id,
-                "first bundle install, allowing extra time before launch"
+                "no mods installed yet, allowing extra time before launch"
             );
             Some(given.max(Instant::now() + FIRST_BUNDLE_INSTALL_BUDGET))
         }
@@ -1620,6 +1620,57 @@ pub async fn install_cluster_bundles(
         );
     }
     restore_needed_hidden_libraries(cluster_id, &archives, ctx).await
+}
+
+async fn has_enabled_mod(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<bool> {
+    Ok(
+        artifact_dao::list_cluster_artifacts_detailed(&ctx.db, cluster_id)
+            .await?
+            .iter()
+            .any(|row| row.enabled != 0 && row.content_type == ContentType::Mod as i64),
+    )
+}
+
+#[tracing::instrument(level = "debug", skip(bundles, ctx))]
+pub async fn bundle_content_missing(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<bool> {
+    let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
+        return Ok(false);
+    };
+    if has_enabled_mod(cluster_id, ctx).await? || bisect_dao::is_active(&ctx.db, cluster_id).await?
+    {
+        return Ok(false);
+    }
+    let loader = GameLoader::from_repr(cluster.mc_loader as u8).ok_or_else(|| {
+        ContentError::InvalidData {
+            reason: format!("unknown loader {}", cluster.mc_loader),
+        }
+    })?;
+
+    let archives = bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    let accepted = accepted_bundles(cluster_id, ctx).await?;
+    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    let suppressors =
+        overrides_outside_declined(cluster_id, &archives, overrides.clone(), ctx).await?;
+    Ok(archives.iter().any(|archive| {
+        let taken = takes_bundle(archive, &accepted);
+        archive.manifest.files.iter().any(|file| {
+            let package_id = file.kind.package_id();
+            file.content_type() == ContentType::Mod
+                && wants_file(
+                    file,
+                    find_override(&overrides, &archive.manifest.name, &package_id)
+                        .or_else(|| find_user_suppression(&suppressors, &package_id)),
+                    taken,
+                )
+                && find_user_suppression(&overrides, &package_id) != Some(OverrideType::Removed)
+        })
+    }))
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]

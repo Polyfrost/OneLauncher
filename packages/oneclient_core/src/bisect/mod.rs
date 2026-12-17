@@ -16,6 +16,7 @@ use oneclient_content::packages::{
 };
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
+use oneclient_db::dao::cluster_bundle as bundle_dao;
 use oneclient_db::dao::cluster_bisect::BisectModState;
 use oneclient_db::models::BisectEdgeKind;
 pub use oneclient_db::models::BisectExit;
@@ -602,6 +603,21 @@ pub async fn start_bisect(
             flags.kept_off = true;
         }
     }
+
+    // Mods supplied by OneClient's selected bundles are the instance baseline.
+    // Keep enabled baseline mods on while bisecting so the search focuses on
+    // additional mods installed by the user.
+    let bundled: HashSet<String> = bundle_dao::list_bundle_tracked(db, cluster_id)
+        .await?
+        .into_iter()
+        .map(|row| row.hash)
+        .collect();
+    for info in all.iter().filter(|info| info.enabled && bundled.contains(&info.hash)) {
+        if let Some(flags) = saved.flags.get_mut(&info.hash) {
+            flags.required = true;
+        }
+    }
+
     for loser in duplicate_losers(&all) {
         if let Some(flags) = saved.flags.get_mut(&loser) {
             flags.kept_off = true;

@@ -1,0 +1,26 @@
+name: Emoji Sync Check
+
+on:
+  pull_request:
+    paths:
+      - packages/oneclient_app/assets/emoji/**
+      - .github/scripts/sync_emoji.sh
+      - .github/workflows/emoji_sync_check.yml
+  schedule:
+    - cron: "0 6 * * 1"
+
+jobs:
+  pinned:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Match the pinned PolyPlus rev
+        run: .github/scripts/sync_emoji.sh --check
+
+  latest:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Match PolyPlus main
+        run: .github/scripts/sync_emoji.sh --check main

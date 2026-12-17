@@ -97,6 +97,7 @@ pub(crate) fn spawn(client: Arc<PlusClient>) {
 }
 
 pub(crate) fn build_socket_client() -> Result<reqwest::Client, reqwest::Error> {
+    oneclient_net::install_crypto_provider();
     let builder = reqwest::Client::builder()
         .tcp_keepalive(Some(Duration::from_secs(15)))
         .connect_timeout(Duration::from_secs(10))

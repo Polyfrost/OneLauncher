@@ -306,6 +306,37 @@ pub async fn upsert_provider_release(
     .await
 }
 
+/// Provider, project and hash of Modrinth and CurseForge releases recorded
+/// without a release date
+pub async fn list_undated_releases(
+    pool: &SqlitePool,
+) -> Result<Vec<(i64, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT provider, project_id, hash FROM provider_releases WHERE published_at IS NULL AND provider IN (0, 1)",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn fill_release_date(
+    db: impl sqlx::SqliteExecutor<'_>,
+    provider_id: i64,
+    project_id: &str,
+    hash: &str,
+    published_at: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE provider_releases SET published_at = ? WHERE provider = ? AND project_id = ? AND hash = ? AND published_at IS NULL",
+    )
+    .bind(published_at)
+    .bind(provider_id)
+    .bind(project_id)
+    .bind(hash)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub async fn get_provider_release(
     pool: &SqlitePool,
     provider_id: i64,

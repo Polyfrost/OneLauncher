@@ -933,3 +933,476 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
     );
     assert_eq!(override_ids(&state, cluster.id).await, vec!["orphan"]);
 }
+
+struct PublishedVersions(Vec<(&'static str, &'static str, String)>);
+
+impl PublishedVersions {
+    fn detail(
+        &self,
+        project_id: &str,
+        version_id: &str,
+    ) -> Option<oneclient_content::packages::VersionDetail> {
+        let (_, published, sha1) = self.0.iter().find(|(id, _, _)| *id == version_id)?;
+        Some(oneclient_content::packages::VersionDetail {
+            version_id: version_id.to_string(),
+            project_id: project_id.to_string(),
+            name: version_id.to_string(),
+            version_number: version_id.to_string(),
+            changelog: None,
+            game_versions: vec!["1.21.1".to_string()],
+            loaders: vec![GameLoader::Fabric],
+            published: chrono::DateTime::parse_from_rfc3339(published)
+                .unwrap()
+                .to_utc(),
+            downloads: 0,
+            files: vec![oneclient_content::packages::VersionFile {
+                sha1: sha1.clone(),
+                url: "https://example.invalid/mod.jar".to_string(),
+                file_name: format!("{version_id}.jar"),
+                primary: true,
+                size: 1,
+                fingerprint: None,
+            }],
+            dependencies: Vec::new(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl oneclient_content::packages::PackageProvider for PublishedVersions {
+    fn id(&self) -> oneclient_common::domain::ProviderId {
+        oneclient_common::domain::ProviderId::Modrinth
+    }
+    async fn search(
+        &self,
+        _: &oneclient_content::packages::SearchFilters,
+        _: &oneclient_content::ContentCtx,
+    ) -> oneclient_content::ContentResult<
+        oneclient_content::packages::Page<oneclient_content::packages::ProjectSummary>,
+    > {
+        unreachable!()
+    }
+    async fn get_project(
+        &self,
+        _: &str,
+        _: &oneclient_content::ContentCtx,
+    ) -> oneclient_content::ContentResult<oneclient_content::packages::ProjectDetail> {
+        unreachable!()
+    }
+    async fn get_projects(
+        &self,
+        _: &[String],
+        _: &oneclient_content::ContentCtx,
+    ) -> oneclient_content::ContentResult<Vec<oneclient_content::packages::ProjectDetail>> {
+        unreachable!()
+    }
+    async fn list_versions(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<GameLoader>,
+        _: usize,
+        _: usize,
+        _: &oneclient_content::ContentCtx,
+    ) -> oneclient_content::ContentResult<
+        oneclient_content::packages::Page<oneclient_content::packages::VersionSummary>,
+    > {
+        unreachable!()
+    }
+    async fn get_version(
+        &self,
+        project_id: &str,
+        version_id: &str,
+        _: &oneclient_content::ContentCtx,
+    ) -> oneclient_content::ContentResult<oneclient_content::packages::VersionDetail> {
+        self.detail(project_id, version_id).ok_or_else(|| {
+            oneclient_content::packages::PackageError::ProviderNotRegistered(
+                oneclient_common::domain::ProviderId::Modrinth,
+            )
+            .into()
+        })
+    }
+    async fn get_versions(
+        &self,
+        _: &[String],
+        _: &oneclient_content::ContentCtx,
+    ) -> oneclient_content::ContentResult<Vec<oneclient_content::packages::VersionDetail>> {
+        unreachable!()
+    }
+    async fn lookup_versions(
+        &self,
+        identities: &[oneclient_content::packages::FileIdentity],
+        _: &oneclient_content::ContentCtx,
+    ) -> oneclient_content::ContentResult<oneclient_content::packages::VersionLookup> {
+        Ok(identities
+            .iter()
+            .filter_map(|identity| {
+                let (version_id, _, _) = self
+                    .0
+                    .iter()
+                    .find(|(_, _, sha1)| sha1.eq_ignore_ascii_case(&identity.sha1))?;
+                Some((
+                    identity.sha1.clone(),
+                    self.detail("polycompose", version_id)?,
+                ))
+            })
+            .collect())
+    }
+    async fn latest_for_game_version(
+        &self,
+        _: &[oneclient_content::packages::InstalledPackage],
+        _: &str,
+        _: GameLoader,
+        _: &oneclient_content::ContentCtx,
+    ) -> oneclient_content::ContentResult<
+        std::collections::HashMap<String, oneclient_content::packages::VersionDetail>,
+    > {
+        unreachable!()
+    }
+}
+
+const COMPOSE_BUNDLE: &str = "Compose Bundle";
+
+async fn cluster_with_recovered_copy(
+    state: &LauncherState,
+    name: &str,
+    copy_version: &'static str,
+    copy_published: &'static str,
+) -> (Cluster, oneclient_content::ContentCtx, String) {
+    use oneclient_common::domain::ProviderId;
+    use oneclient_content::bundles::{BundleFile, BundleFileKind, BundleFileType, BundleManifest};
+
+    oneclient_core::dev::seed_bundle_archive(
+        state,
+        BundleManifest {
+            name: COMPOSE_BUNDLE.to_string(),
+            version_id: "2".to_string(),
+            category: "test".to_string(),
+            mc_version: "1.21.1".to_string(),
+            loader: GameLoader::Fabric,
+            loader_version: "0.16.0".to_string(),
+            enabled: true,
+            java_version_override: None,
+            files: vec![
+                BundleFile {
+                    enabled: true,
+                    hidden: false,
+                    path: "mods/hud.jar".to_string(),
+                    size: 1,
+                    file_type: BundleFileType::Normal,
+                    kind: BundleFileKind::Managed {
+                        provider: ProviderId::Modrinth,
+                        project_id: "hud".to_string(),
+                        version_id: "v1".to_string(),
+                        sha1: String::new(),
+                    },
+                },
+                BundleFile {
+                    enabled: true,
+                    hidden: true,
+                    path: "mods/polycompose-3.2.1.jar".to_string(),
+                    size: 1,
+                    file_type: BundleFileType::Normal,
+                    kind: BundleFileKind::Managed {
+                        provider: ProviderId::Modrinth,
+                        project_id: "polycompose".to_string(),
+                        version_id: "shipped".to_string(),
+                        sha1: "ffffffffffffffffffffffffffffffffffffffff".to_string(),
+                    },
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new(name, "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    let cluster_dir = cluster.dir().unwrap();
+    let mods = cluster_dir.join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    manifest::save(
+        &cluster_dir,
+        manifest::MODS_MANIFEST_NAME,
+        &MaterializedManifest::new(cluster.id, Vec::new()),
+    )
+    .await;
+    fabric_jar(&mods.join("polycompose-3.1.6.jar"), "polycompose", &[]).await;
+    fabric_jar(&mods.join("mine.jar"), "mine", &[]).await;
+    fabric_jar(&mods.join("hud.jar"), "hud", &[]).await;
+    assert!(sync_cluster_mods(state, cluster.id).await);
+    let hud = linked(state, cluster.id, "hud.jar").await;
+    oneclient_db::dao::cluster_bundle::track_bundle_artifact(
+        &state.services.db,
+        cluster.id,
+        &hud.hash,
+        COMPOSE_BUNDLE,
+        "v1",
+        "hud",
+    )
+    .await
+    .unwrap();
+
+    let copy = linked(state, cluster.id, "polycompose-3.1.6.jar").await;
+    oneclient_db::dao::artifact::upsert_provider_release(
+        &state.services.db,
+        ProviderId::Modrinth as i64,
+        "polycompose",
+        copy_version,
+        &copy.hash,
+        "polycompose-3.1.6.jar",
+        copy_version,
+        None,
+        "[]",
+        "[]",
+    )
+    .await
+    .unwrap();
+
+    let mut ctx = state.services.content();
+    let mut providers = oneclient_content::packages::PackageProviderRegistry::new();
+    let mut published = vec![(
+        "shipped",
+        "2026-12-14T00:00:00Z",
+        "ffffffffffffffffffffffffffffffffffffffff".to_string(),
+    )];
+    if copy_version == "recovered" {
+        published.push(("recovered", copy_published, copy.hash.to_uppercase()));
+    }
+    providers.register(std::sync::Arc::new(PublishedVersions(published)));
+    ctx.providers = providers;
+    (cluster, ctx, copy.hash)
+}
+
+async fn mods_folder(cluster: &Cluster) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(cluster.dir().unwrap().join("mods"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+async fn heal_with(state: &LauncherState, cluster: &Cluster, ctx: &oneclient_content::ContentCtx) {
+    oneclient_content::packages::store::backfill_release_dates(ctx).await;
+    let archives = state
+        .bundles
+        .archives_for(ctx, "1.21.1", GameLoader::Fabric)
+        .await
+        .unwrap();
+    oneclient_content::bundles::heal_bundle_activity(cluster.id, &archives, ctx)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_older_copy_with_no_release_date_gives_way_to_the_bundle() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, ctx, hash) = cluster_with_recovered_copy(
+        &state,
+        "Recovered Copy",
+        "recovered",
+        "2026-12-01T00:00:00Z",
+    )
+    .await;
+    let before = mods_folder(&cluster).await;
+
+    heal_with(&state, &cluster, &ctx).await;
+
+    let copy = linked(&state, cluster.id, "polycompose-3.1.6.jar").await;
+    assert!(!copy.enabled);
+    assert!(linked(&state, cluster.id, "mine.jar").await.enabled);
+    assert_eq!(before, ["hud.jar", "mine.jar", "polycompose-3.1.6.jar"]);
+    assert_eq!(mods_folder(&cluster).await, ["hud.jar", "mine.jar"]);
+    let stored = oneclient_db::dao::artifact::get_artifact_by_hash(&state.services.db, &copy.hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        oneclient_content::packages::store::artifact_absolute_path(&stored.path)
+            .unwrap()
+            .exists()
+    );
+    assert_eq!(
+        linked(&state, cluster.id, "polycompose-3.1.6.jar")
+            .await
+            .published_at
+            .as_deref(),
+        Some("2026-12-01T00:00:00+00:00")
+    );
+    assert_eq!(
+        linked(&state, cluster.id, "polycompose-3.1.6.jar")
+            .await
+            .hash,
+        hash
+    );
+
+    let check = oneclient_content::bundles::check_bundle_updates(cluster.id, &state.bundles, &ctx)
+        .await
+        .unwrap();
+    assert!(
+        check.additions_available.iter().any(|addition| matches!(
+            &addition.new_file.kind,
+            oneclient_content::bundles::BundleFileKind::Managed { project_id, .. } if project_id == "polycompose"
+        )),
+        "{check:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_newer_copy_with_no_release_date_stays_on() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, ctx, _) =
+        cluster_with_recovered_copy(&state, "Newer Copy", "recovered", "2026-12-15T00:00:00Z")
+            .await;
+    let before = mods_folder(&cluster).await;
+
+    heal_with(&state, &cluster, &ctx).await;
+
+    assert!(
+        linked(&state, cluster.id, "polycompose-3.1.6.jar")
+            .await
+            .enabled
+    );
+    assert!(linked(&state, cluster.id, "mine.jar").await.enabled);
+    assert_eq!(mods_folder(&cluster).await, before);
+}
+
+#[tokio::test]
+async fn a_copy_whose_release_cannot_be_read_stays_on() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, ctx, _) =
+        cluster_with_recovered_copy(&state, "Unknown Copy", "unlisted", "2026-12-01T00:00:00Z")
+            .await;
+    let before = mods_folder(&cluster).await;
+
+    heal_with(&state, &cluster, &ctx).await;
+
+    assert!(
+        linked(&state, cluster.id, "polycompose-3.1.6.jar")
+            .await
+            .enabled
+    );
+    assert_eq!(
+        linked(&state, cluster.id, "polycompose-3.1.6.jar")
+            .await
+            .published_at,
+        None
+    );
+    assert_eq!(mods_folder(&cluster).await, before);
+}
+
+async fn undated_shipped_release(state: &LauncherState) {
+    use oneclient_common::domain::ProviderId;
+    use oneclient_content::packages::store::{cache_file_path, relative_cache_path};
+
+    let shipped_sha1 = "ffffffffffffffffffffffffffffffffffffffff";
+    let cached = cache_file_path(
+        ContentType::Mod,
+        ProviderId::Modrinth,
+        "polycompose",
+        "shipped",
+        "polycompose-3.2.1.jar",
+    )
+    .unwrap();
+    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    std::fs::write(&cached, b"shipped").unwrap();
+    oneclient_db::dao::artifact::insert_artifact(
+        &state.services.db,
+        shipped_sha1,
+        ContentType::Mod as i64,
+        &relative_cache_path(&cached).unwrap(),
+        "polycompose-3.2.1.jar",
+        Some(7),
+    )
+    .await
+    .unwrap();
+    oneclient_db::dao::artifact::upsert_provider_release(
+        &state.services.db,
+        ProviderId::Modrinth as i64,
+        "polycompose",
+        "shipped",
+        shipped_sha1,
+        "polycompose-3.2.1.jar",
+        "shipped",
+        None,
+        "[]",
+        "[]",
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_newer_copy_stays_on_when_the_shipped_release_has_no_date() {
+    use oneclient_common::domain::ProviderId;
+
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, ctx, _) = cluster_with_recovered_copy(
+        &state,
+        "Undated Shipped",
+        "recovered",
+        "2026-12-15T00:00:00Z",
+    )
+    .await;
+    undated_shipped_release(&state).await;
+
+    heal_with(&state, &cluster, &ctx).await;
+
+    assert!(
+        linked(&state, cluster.id, "polycompose-3.1.6.jar")
+            .await
+            .enabled
+    );
+    let shipped = oneclient_db::dao::artifact::get_provider_release(
+        &state.services.db,
+        ProviderId::Modrinth as i64,
+        "polycompose",
+        "shipped",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        shipped.published_at.as_deref(),
+        Some("2026-12-14T00:00:00+00:00")
+    );
+}
+
+#[tokio::test]
+async fn a_newer_copy_stays_on_when_the_shipped_release_is_not_found() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mut ctx, hash) = cluster_with_recovered_copy(
+        &state,
+        "Unlisted Shipped",
+        "recovered",
+        "2026-12-15T00:00:00Z",
+    )
+    .await;
+    undated_shipped_release(&state).await;
+    let mut providers = oneclient_content::packages::PackageProviderRegistry::new();
+    providers.register(std::sync::Arc::new(PublishedVersions(vec![(
+        "recovered",
+        "2026-12-15T00:00:00Z",
+        hash,
+    )])));
+    ctx.providers = providers;
+
+    heal_with(&state, &cluster, &ctx).await;
+
+    let copy = linked(&state, cluster.id, "polycompose-3.1.6.jar").await;
+    assert!(copy.enabled);
+    assert_eq!(copy.published_at, None);
+}

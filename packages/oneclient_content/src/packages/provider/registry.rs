@@ -7,7 +7,7 @@ use crate::error::ContentResult;
 use crate::packages::error::PackageError;
 use crate::packages::file_identity::FileIdentity;
 use crate::packages::store::artifact_absolute_path;
-use crate::packages::types::{ProviderVersionLookup, VersionDetail};
+use crate::packages::types::{ProviderVersionLookup, VersionDetail, VersionLookup};
 use oneclient_common::domain::ProviderId;
 
 #[derive(Clone)]
@@ -101,6 +101,24 @@ impl PackageProviderRegistry {
             }
         }
         Ok((merged, complete))
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, identities, ctx))]
+    pub async fn lookup_versions_on(
+        &self,
+        id: ProviderId,
+        identities: &[FileIdentity],
+        ctx: &ContentCtx,
+    ) -> ContentResult<VersionLookup> {
+        let mut identities = identities.to_vec();
+        if id == ProviderId::CurseForge {
+            for identity in &mut identities {
+                if let Err(err) = enrich_curseforge_fingerprint(identity, ctx).await {
+                    tracing::debug!(sha1 = %identity.sha1, "could not fingerprint: {err}");
+                }
+            }
+        }
+        self.get(id)?.lookup_versions(&identities, ctx).await
     }
 
     #[tracing::instrument(level = "debug", skip(self, sha1, ctx))]

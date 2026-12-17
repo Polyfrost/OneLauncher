@@ -122,10 +122,12 @@ impl EventBus {
             title,
             body,
             options,
+            checklist,
             dismiss,
         } = prompt;
 
         let (choices, values): (Vec<_>, Vec<_>) = options.into_iter().unzip();
+        let checkable: Vec<&'static str> = checklist.iter().map(|item| item.id).collect();
         let (reply, reply_rx) = oneshot::channel();
 
         self.tx
@@ -133,6 +135,7 @@ impl EventBus {
                 title,
                 body,
                 choices: choices.clone(),
+                checklist,
                 dismiss,
                 reply,
             })))
@@ -143,7 +146,12 @@ impl EventBus {
             return Ok(None);
         };
 
-        let Answer { id, input } = answer;
+        let Answer {
+            id,
+            input,
+            mut checked,
+        } = answer;
+        checked.retain(|id| checkable.contains(id));
         let index = choices
             .iter()
             .position(|choice| choice.id == id)
@@ -154,7 +162,11 @@ impl EventBus {
             .nth(index)
             .ok_or(EventError::UnknownChoice(id))?;
 
-        Ok(Some(Chosen { value, input }))
+        Ok(Some(Chosen {
+            value,
+            input,
+            checked,
+        }))
     }
 }
 
@@ -258,6 +270,42 @@ mod tests {
             chosen.input,
             Some(InputValue::Selection("adoptium".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn ticked_boxes_come_back_with_the_choice() {
+        let (bus, mut rx) = EventBus::channel();
+        let task = tokio::spawn(async move {
+            bus.ask(
+                prompt()
+                    .check("worlds", "Worlds", false)
+                    .check("config", "Configs", true),
+            )
+            .await
+        });
+
+        let Some(Event::Notification(Notification::Prompt(request))) = rx.recv().await else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(
+            request
+                .checklist
+                .iter()
+                .map(|item| (item.id, item.checked))
+                .collect::<Vec<_>>(),
+            vec![("worlds", false), ("config", true)]
+        );
+        request
+            .reply
+            .send(Some(
+                Answer::new("folder").with_checked(vec!["worlds", "stray"]),
+            ))
+            .unwrap();
+
+        let chosen = task.await.unwrap().unwrap().unwrap();
+        assert_eq!(chosen.checked, vec!["worlds"]);
+        assert!(chosen.is_checked("worlds"));
+        assert!(!chosen.is_checked("config"));
     }
 
     #[tokio::test]

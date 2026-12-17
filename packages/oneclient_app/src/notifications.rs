@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use oneclient_content::modpacks::{BlockedFile, ModpackSummary, UnlistedMod};
@@ -8,8 +9,8 @@ use oneclient_core::UnpublishedFile;
 use oneclient_core::clusters::{FlaggedModpack, FlaggedPackMod};
 use oneclient_db::models::{ClusterId, OptionalModStatus};
 use oneclient_events::{
-    Answer, Choice, Event, GroupedProgressEvent, Level, Notification, ProgressEvent, PromptRequest,
-    TaskCategory, TaskPhase,
+    Answer, CheckItem, Choice, Event, GroupedProgressEvent, Level, Notification, ProgressEvent,
+    PromptRequest, TaskCategory, TaskPhase,
 };
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -282,11 +283,15 @@ pub struct ActiveToast {
     pub entry_id: u64,
 }
 
+static PROMPT_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug)]
 pub struct PendingPrompt {
+    pub seq: u64,
     pub title: String,
     pub question: String,
     pub choices: Vec<Choice>,
+    pub checklist: Vec<CheckItem>,
     pub dismiss: Option<String>,
     /// Taken when answered so a second answer cannot fire the oneshot twice
     pub reply_tx: Option<oneshot::Sender<Option<Answer>>>,
@@ -333,9 +338,11 @@ fn localize_legacy_macos_prompt(request: &mut PromptRequest) {
 
 #[derive(Clone, Debug)]
 pub struct PendingPromptView {
+    pub seq: u64,
     pub title: String,
     pub question: String,
     pub choices: Vec<Choice>,
+    pub checklist: Vec<CheckItem>,
     pub dismiss: Option<String>,
 }
 
@@ -792,9 +799,11 @@ impl NotificationState {
             Event::Notification(Notification::Prompt(mut request)) => {
                 localize_legacy_macos_prompt(&mut request);
                 let pending_prompt = Some(PendingPrompt {
+                    seq: PROMPT_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
                     title: request.title,
                     question: request.body,
                     choices: request.choices,
+                    checklist: request.checklist,
                     dismiss: request.dismiss,
                     reply_tx: Some(request.reply),
                 });

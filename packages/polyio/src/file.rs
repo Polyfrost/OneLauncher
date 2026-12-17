@@ -531,7 +531,13 @@ pub fn ensure_under<R: AsRef<Path>>(
 
 #[tracing::instrument(level = "debug", skip(exclude_top))]
 pub async fn copy_dir(src: &Path, dst: &Path, exclude_top: &[&str]) -> PolyIOResult<()> {
-    copy_dir_inner(src, dst, exclude_top, false).await
+    copy_dir_inner(src, dst, exclude_top, Existing::Overwrite).await
+}
+
+/// Merges `src` into `dst` without touching any file `dst` already has
+#[tracing::instrument(level = "debug")]
+pub async fn copy_dir_missing(src: &Path, dst: &Path) -> PolyIOResult<()> {
+    copy_dir_inner(src, dst, &[], Existing::Keep).await
 }
 
 #[tracing::instrument(level = "debug", skip(exclude_top))]
@@ -540,14 +546,21 @@ pub async fn copy_dir_replacing(
     dst: &Path,
     exclude_top: &[&str],
 ) -> PolyIOResult<()> {
-    copy_dir_inner(src, dst, exclude_top, true).await
+    copy_dir_inner(src, dst, exclude_top, Existing::ReplaceReadOnly).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    Overwrite,
+    ReplaceReadOnly,
+    Keep,
 }
 
 async fn copy_dir_inner(
     src: &Path,
     dst: &Path,
     exclude_top: &[&str],
-    replace_read_only: bool,
+    existing: Existing,
 ) -> PolyIOResult<()> {
     let mut stack: Vec<(PathBuf, PathBuf, bool)> =
         vec![(src.to_path_buf(), dst.to_path_buf(), true)];
@@ -577,16 +590,56 @@ async fn copy_dir_inner(
                     create_dir_all(parent).await?;
                 }
 
-                if replace_read_only {
-                    copy_replacing(&child_src, &child_dst).await?;
-                } else {
-                    copy(&child_src, &child_dst).await?;
+                match existing {
+                    Existing::ReplaceReadOnly => {
+                        copy_replacing(&child_src, &child_dst).await?;
+                    }
+                    Existing::Keep => copy_if_absent(&child_src, &child_dst).await?,
+                    Existing::Overwrite => {
+                        copy(&child_src, &child_dst).await?;
+                    }
                 }
             }
         }
     }
 
     Ok(())
+}
+
+async fn copy_if_absent(from: &Path, to: &Path) -> PolyIOResult<()> {
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let path_err = |path: &Path| {
+            let path = path.to_string_lossy().to_string();
+            move |source| IOError::PathIOError { source, path }
+        };
+        if std::fs::symlink_metadata(&to).is_ok() {
+            return Ok(());
+        }
+        let mut src = std::fs::File::open(&from).map_err(path_err(&from))?;
+        let perms = src.metadata().map_err(path_err(&from))?.permissions();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(perms.mode());
+        }
+        let mut dst = match options.open(&to) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(err) => return Err(path_err(&to)(err)),
+        };
+        if let Err(err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.set_permissions(perms))
+        {
+            drop(dst);
+            std::fs::remove_file(&to).ok();
+            return Err(path_err(&to)(err));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 #[tracing::instrument(
@@ -1308,6 +1361,46 @@ mod tests {
             dst.join("keep").join("mods").join("nested.jar").exists(),
             "exclusion must not apply below the top level"
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_if_absent_keeps_existing_and_cleans_only_its_own_file() {
+        let dir = scratch("copy-if-absent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.png");
+        let kept = dir.join("kept.png");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&kept, b"old").unwrap();
+
+        copy_if_absent(&src, &kept).await.unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"old");
+
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let fresh = dir.join("fresh.png");
+        copy_if_absent(&src, &fresh).await.unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"new");
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let unreadable = dir.join("folder");
+        std::fs::create_dir(&unreadable).unwrap();
+        copy_if_absent(&unreadable, &kept).await.unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"old");
+
+        let locked = dir.join("locked.png");
+        std::fs::write(&locked, b"new").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        copy_if_absent(&locked, &kept).await.unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"old");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let failed = dir.join("failed.png");
+        assert!(copy_if_absent(&unreadable, &failed).await.is_err());
+        assert!(!failed.exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

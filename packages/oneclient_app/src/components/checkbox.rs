@@ -23,6 +23,39 @@ pub fn checkbox_labeled(value: State<bool>, text: impl Into<Box<str>>) -> impl I
     }
 }
 
+/// Follows `checked` from the caller instead of owning the value
+pub fn checkbox_controlled(
+    checked: bool,
+    text: impl Into<Box<str>>,
+    on_toggle: EventHandler<()>,
+) -> CheckControlled {
+    CheckControlled {
+        checked,
+        label: text.into(),
+        on_toggle,
+    }
+}
+
+#[derive(PartialEq)]
+pub struct CheckControlled {
+    checked: bool,
+    label: Box<str>,
+    on_toggle: EventHandler<()>,
+}
+
+impl Component for CheckControlled {
+    fn render(&self) -> impl IntoElement {
+        let mut value = use_state(|| self.checked);
+        value.set_if_modified(self.checked);
+        Check {
+            value,
+            label: Some(self.label.clone()),
+            on_press: self.on_toggle.clone(),
+            disabled: false,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 struct Check {
     value: State<bool>,

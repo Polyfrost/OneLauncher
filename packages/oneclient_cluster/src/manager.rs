@@ -665,7 +665,7 @@ impl ClusterManager {
         &self,
         cluster_id: ClusterId,
         from: Option<&str>,
-        include_worlds: bool,
+        parts: &[SyncPart],
         on_progress: impl Fn(&str, u64, u64) + Send + Sync,
     ) -> ClusterResult<SyncReport> {
         let cluster = self.get(cluster_id).await?;
@@ -680,7 +680,7 @@ impl ClusterManager {
             return Err(ClusterError::SharedGroupMissing(group.to_string()));
         }
 
-        copy_from_shared(&source, &cluster.game_dir()?, include_worlds, on_progress).await
+        copy_from_shared(&source, &cluster.game_dir()?, parts, on_progress).await
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
@@ -931,30 +931,74 @@ async fn ensure_content_dirs(cluster_path: &std::path::Path) -> ClusterResult<()
     Ok(())
 }
 
-const SYNCED_SETTINGS: [&str; 6] = [
-    "options.txt",
-    "optionsof.txt",
-    "optionsshaders.txt",
-    "servers.dat",
-    "hotbar.nbt",
-    "config",
-];
+/// What a sync from a shared folder may copy; resource and shader packs are
+/// left out since those folders are linked into every cluster already
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncPart {
+    /// Options files, the server list and saved hotbars
+    Settings,
+    Config,
+    Schematics,
+    /// Only worlds the cluster does not have yet
+    Worlds,
+    Screenshots,
+}
+
+impl SyncPart {
+    pub const ALL: [Self; 5] = [
+        Self::Settings,
+        Self::Config,
+        Self::Schematics,
+        Self::Worlds,
+        Self::Screenshots,
+    ];
+
+    /// Every part but worlds and screenshots
+    pub const DEFAULTS: [Self; 3] = [Self::Settings, Self::Config, Self::Schematics];
+
+    const fn entries(self) -> &'static [&'static str] {
+        match self {
+            Self::Settings => &[
+                "options.txt",
+                "optionsof.txt",
+                "optionsshaders.txt",
+                "servers.dat",
+                "hotbar.nbt",
+            ],
+            Self::Config => &["config"],
+            Self::Schematics => &["schematics"],
+            Self::Screenshots => &["screenshots"],
+            Self::Worlds => &[],
+        }
+    }
+
+    /// Folders the cluster may have added to on its own; a sync only fills in what is missing
+    const fn keeps_existing(self) -> bool {
+        matches!(self, Self::Schematics | Self::Screenshots)
+    }
+}
 
 const SYNC_STAGING: &str = ".sync-staging";
 
 async fn copy_from_shared(
     shared: &std::path::Path,
     dest: &std::path::Path,
-    include_worlds: bool,
+    parts: &[SyncPart],
     on_progress: impl Fn(&str, u64, u64) + Send + Sync,
 ) -> ClusterResult<SyncReport> {
     if polyio::canonicalize(shared).ok() == polyio::canonicalize(dest).ok() {
         return Ok(SyncReport::default());
     }
 
-    let settings: Vec<&str> = SYNCED_SETTINGS
+    let entries: Vec<(&str, bool)> = SyncPart::ALL
         .into_iter()
-        .filter(|name| shared.join(name).exists())
+        .filter(|part| parts.contains(part))
+        .flat_map(|part| {
+            part.entries()
+                .iter()
+                .map(move |name| (*name, part.keeps_existing()))
+        })
+        .filter(|(name, _)| shared.join(name).exists())
         .collect();
 
     let shared_saves = shared.join(crate::worlds::SAVES_DIR);
@@ -963,7 +1007,9 @@ async fn copy_from_shared(
     polyio::remove_dir_all(&staging_root).await.ok();
 
     let mut worlds = Vec::new();
-    if include_worlds && let Ok(mut entries) = polyio::read_dir(&shared_saves).await {
+    if parts.contains(&SyncPart::Worlds)
+        && let Ok(mut entries) = polyio::read_dir(&shared_saves).await
+    {
         while let Some(entry) = entries.next_entry().await? {
             if entry.path().join(crate::worlds::LEVEL_DAT).is_file() {
                 worlds.push(entry.file_name());
@@ -971,20 +1017,24 @@ async fn copy_from_shared(
         }
     }
 
-    let total = (settings.len() + worlds.len()) as u64;
+    let total = (entries.len() + worlds.len()) as u64;
     let mut done = 0;
 
-    for name in settings {
+    for (name, keep_existing) in entries {
         on_progress(&format!("Syncing {name}"), done, total);
         let src = shared.join(name);
-        if src.is_dir() {
+        if src.is_dir() && keep_existing {
+            polyio::copy_dir_missing(&src, &dest.join(name)).await?;
+        } else if src.is_dir() {
             polyio::copy_dir_replacing(&src, &dest.join(name), &[]).await?;
         } else if src.is_file() {
             polyio::copy_replacing(&src, dest.join(name)).await?;
         }
+        if name == "config" {
+            crate::rebase::rebase_config_paths(shared, dest).await;
+        }
         done += 1;
     }
-    crate::rebase::rebase_config_paths(shared, dest).await;
 
     let mut skipped = Vec::new();
     for name in worlds {
@@ -1040,9 +1090,22 @@ pub struct SyncReport {
 #[cfg(test)]
 mod tests {
     use super::{
-        COVER_MAX_EDGE, ClusterManager, cap_folder_stem, copy_from_shared, is_cover_file,
+        COVER_MAX_EDGE, ClusterManager, SyncPart, cap_folder_stem, copy_from_shared, is_cover_file,
         shrink_cover,
     };
+
+    const SETTINGS: &[SyncPart] = &[SyncPart::Settings, SyncPart::Config];
+    const WITH_WORLDS: &[SyncPart] = &[SyncPart::Settings, SyncPart::Config, SyncPart::Worlds];
+
+    async fn write_all(root: &std::path::Path, files: &[(&str, &str)]) {
+        for (path, body) in files {
+            let path = root.join(path);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(path, body.as_bytes().to_vec()).await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn syncing_overwrites_settings_but_never_an_existing_world() {
@@ -1080,7 +1143,7 @@ mod tests {
         polyio::write(&stale, b"half".to_vec()).await.unwrap();
 
         let steps = std::sync::Mutex::new(Vec::new());
-        let report = copy_from_shared(shared, dest, true, |_, done, total| {
+        let report = copy_from_shared(shared, dest, WITH_WORLDS, |_, done, total| {
             steps.lock().unwrap().push((done, total))
         })
         .await
@@ -1130,7 +1193,7 @@ mod tests {
             .await
             .unwrap();
 
-        copy_from_shared(shared, dest, false, |_, _, _| {})
+        copy_from_shared(shared, dest, SETTINGS, |_, _, _| {})
             .await
             .unwrap();
 
@@ -1169,7 +1232,7 @@ mod tests {
             set_read_only(&path, true);
         }
 
-        let result = copy_from_shared(shared, dest, false, |_, _, _| {}).await;
+        let result = copy_from_shared(shared, dest, SETTINGS, |_, _, _| {}).await;
 
         let copied = std::fs::read_to_string(dest.join(pack));
         let original = std::fs::read_to_string(shared.join(pack));
@@ -1191,9 +1254,14 @@ mod tests {
         let shared = polyio::tempdir().await.expect("shared dir");
         let dest = polyio::tempdir().await.expect("dest dir");
 
-        let report = copy_from_shared(shared.dir_path(), dest.dir_path(), true, |_, _, _| {})
-            .await
-            .unwrap();
+        let report = copy_from_shared(
+            shared.dir_path(),
+            dest.dir_path(),
+            WITH_WORLDS,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
 
         assert_eq!(report.total, 0);
         assert!(report.skipped.is_empty());
@@ -1212,12 +1280,168 @@ mod tests {
             polyio::write(path, b"shared".to_vec()).await.unwrap();
         }
 
-        let report = copy_from_shared(shared, dest, false, |_, _, _| {})
+        let report = copy_from_shared(shared, dest, SETTINGS, |_, _, _| {})
             .await
             .unwrap();
 
         assert_eq!(report.total, 1);
         assert!(dest.join("options.txt").exists());
+        assert!(!dest.join("saves").exists());
+    }
+
+    #[tokio::test]
+    async fn schematics_and_screenshots_fill_in_without_replacing() {
+        let shared = polyio::tempdir().await.expect("shared dir");
+        let dest = polyio::tempdir().await.expect("dest dir");
+        let (shared, dest) = (shared.dir_path(), dest.dir_path());
+        write_all(
+            shared,
+            &[
+                ("schematics/house.litematic", "shared"),
+                ("schematics/sub/tower.litematic", "shared"),
+                ("schematics/mine.litematic", "shared"),
+                ("screenshots/a.png", "shared"),
+            ],
+        )
+        .await;
+        write_all(
+            dest,
+            &[
+                ("schematics/mine.litematic", "mine"),
+                ("schematics/only_here.litematic", "mine"),
+            ],
+        )
+        .await;
+
+        let report = copy_from_shared(
+            shared,
+            dest,
+            &[SyncPart::Schematics, SyncPart::Screenshots],
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+
+        let read = |path: &str| std::fs::read_to_string(dest.join(path)).unwrap();
+        assert_eq!(report.total, 2);
+        assert_eq!(read("schematics/house.litematic"), "shared");
+        assert_eq!(read("schematics/sub/tower.litematic"), "shared");
+        assert_eq!(read("schematics/mine.litematic"), "mine");
+        assert_eq!(read("schematics/only_here.litematic"), "mine");
+        assert_eq!(read("screenshots/a.png"), "shared");
+    }
+
+    #[tokio::test]
+    async fn configs_are_rebased_even_when_a_later_folder_fails() {
+        let shared = polyio::tempdir().await.expect("shared dir");
+        let dest = polyio::tempdir().await.expect("dest dir");
+        let (shared, dest) = (shared.dir_path(), dest.dir_path());
+        let shared_root = dunce::canonicalize(shared).unwrap();
+        let litematica = "config/litematica/litematica_world.json";
+        let json = serde_json::json!({
+            "last_directories": {
+                "schematic_load": shared_root.join("schematics").to_string_lossy(),
+            }
+        })
+        .to_string();
+        write_all(
+            shared,
+            &[
+                (litematica, json.as_str()),
+                ("schematics/house.litematic", "x"),
+            ],
+        )
+        .await;
+        write_all(dest, &[("schematics", "not a folder")]).await;
+
+        let parts = &[SyncPart::Config, SyncPart::Schematics];
+        assert!(
+            copy_from_shared(shared, dest, parts, |_, _, _| {})
+                .await
+                .is_err()
+        );
+
+        let synced = std::fs::read_to_string(dest.join(litematica)).unwrap();
+        assert!(!synced.contains(&*shared_root.to_string_lossy()));
+    }
+
+    #[tokio::test]
+    async fn unchecked_parts_are_left_alone() {
+        let shared = polyio::tempdir().await.expect("shared dir");
+        let dest = polyio::tempdir().await.expect("dest dir");
+        let (shared, dest) = (shared.dir_path(), dest.dir_path());
+        let shared_root = dunce::canonicalize(shared).unwrap();
+        let litematica = "config/litematica/litematica_world.json";
+        let stale = serde_json::json!({
+            "last_directories": {
+                "schematic_load": shared_root.join("schematics").to_string_lossy(),
+            }
+        })
+        .to_string();
+        write_all(
+            shared,
+            &[
+                ("options.txt", "shared"),
+                ("servers.dat", "shared"),
+                ("config/sodium.json", "shared"),
+                ("schematics/house.litematic", "shared"),
+                ("screenshots/a.png", "shared"),
+                ("saves/New/level.dat", "shared"),
+            ],
+        )
+        .await;
+        write_all(
+            dest,
+            &[("options.txt", "mine"), (litematica, stale.as_str())],
+        )
+        .await;
+
+        let report = copy_from_shared(shared, dest, &[SyncPart::Schematics], |_, _, _| {})
+            .await
+            .unwrap();
+
+        assert_eq!(report.total, 1);
+        assert!(dest.join("schematics/house.litematic").exists());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("options.txt")).unwrap(),
+            "mine"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join(litematica)).unwrap(),
+            stale,
+            "configs are only rebased when they are synced"
+        );
+        for untouched in ["servers.dat", "config/sodium.json", "screenshots", "saves"] {
+            assert!(!dest.join(untouched).exists(), "{untouched} was not picked");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_parts_bring_schematics_but_not_worlds() {
+        let shared = polyio::tempdir().await.expect("shared dir");
+        let dest = polyio::tempdir().await.expect("dest dir");
+        let (shared, dest) = (shared.dir_path(), dest.dir_path());
+        write_all(
+            shared,
+            &[
+                ("options.txt", "shared"),
+                ("config/sodium.json", "shared"),
+                ("schematics/house.litematic", "shared"),
+                ("screenshots/a.png", "shared"),
+                ("saves/New/level.dat", "shared"),
+            ],
+        )
+        .await;
+
+        let report = copy_from_shared(shared, dest, &SyncPart::DEFAULTS, |_, _, _| {})
+            .await
+            .unwrap();
+
+        assert_eq!(report.total, 3);
+        assert!(dest.join("options.txt").exists());
+        assert!(dest.join("config/sodium.json").exists());
+        assert!(dest.join("schematics/house.litematic").exists());
+        assert!(!dest.join("screenshots").exists());
         assert!(!dest.join("saves").exists());
     }
 

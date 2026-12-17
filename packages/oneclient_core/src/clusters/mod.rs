@@ -51,5 +51,5 @@ pub use unlink_legacy::{SweepReport, unlink_legacy_cluster_content};
 
 pub use oneclient_cluster::{
     Cluster, ClusterError, ClusterKind, ClusterLinkTarget, ClusterManager, ClusterStage,
-    ClusterUpdate, CreateClusterOptions, DirTarget,
+    ClusterUpdate, CreateClusterOptions, DirTarget, SyncPart,
 };

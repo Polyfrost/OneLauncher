@@ -520,6 +520,8 @@ pub struct JarDependencies {
     /// Ids of the libraries nested inside it several jars often bundle the same one
     pub bundled: Vec<String>,
     pub requires: Vec<String>,
+    /// Mod ids it refuses to load beside at any version
+    pub breaks: Vec<String>,
 }
 
 const NESTED_JAR_DIRS: [&str; 2] = ["META-INF/jars/", "META-INF/jarjar/"];
@@ -574,6 +576,7 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
         if let Some(parsed) = parse_dependencies(name, text) {
             out.provides.extend(parsed.provides);
             out.requires.extend(parsed.requires);
+            out.breaks.extend(parsed.breaks);
         } else if verify {
             return None;
         }
@@ -590,6 +593,8 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
     out.requires.retain(|id| {
         out.provides.binary_search(id).is_err() && out.bundled.binary_search(id).is_err()
     });
+    out.breaks.sort();
+    out.breaks.dedup();
     Some(out)
 }
 
@@ -653,7 +658,7 @@ async fn nested_provides(bytes: &[u8]) -> Vec<String> {
 }
 
 fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
-    let (provides, requires) = match manifest {
+    let (provides, requires, breaks) = match manifest {
         FABRIC => {
             let json: serde_json::Value = serde_json::from_str(text).ok()?;
             let provides = json
@@ -672,7 +677,15 @@ fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
                 .and_then(|v| v.as_object())
                 .map(|map| map.keys().cloned().collect())
                 .unwrap_or_default();
-            (provides, requires)
+            let breaks = json
+                .get("breaks")
+                .and_then(|v| v.as_object())
+                .into_iter()
+                .flatten()
+                .filter(|(_, range)| fabric_any_version(range))
+                .map(|(id, _)| id.clone())
+                .collect();
+            (provides, requires, breaks)
         }
         QUILT => {
             let json: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -699,7 +712,7 @@ fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
                 .filter(|dep| dep.get("optional").and_then(|v| v.as_bool()) != Some(true))
                 .filter_map(quilt_id)
                 .collect();
-            (provides, requires)
+            (provides, requires, Vec::new())
         }
         NEOFORGE | FORGE => {
             let toml: toml::Value = toml::from_str(text).ok()?;
@@ -720,7 +733,7 @@ fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
                 .filter(|dep| forge_required(dep))
                 .filter_map(|dep| dep.get("modId")?.as_str().map(str::to_owned))
                 .collect();
-            (provides, requires)
+            (provides, requires, Vec::new())
         }
         LEGACY_FORGE => {
             let json: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -738,7 +751,7 @@ fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
                 .filter_map(|v| v.as_str())
                 .map(|spec| spec.split('@').next().unwrap_or(spec).to_owned())
                 .collect();
-            (provides, requires)
+            (provides, requires, Vec::new())
         }
         _ => return None,
     };
@@ -747,7 +760,16 @@ fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
         provides: normalize_ids(provides),
         bundled: Vec::new(),
         requires: normalize_ids(requires),
+        breaks: normalize_ids(breaks),
     })
+}
+
+fn fabric_any_version(range: &serde_json::Value) -> bool {
+    match range {
+        serde_json::Value::String(range) => range.trim() == "*",
+        serde_json::Value::Array(ranges) => ranges.iter().any(fabric_any_version),
+        _ => false,
+    }
 }
 
 fn quilt_id(value: &serde_json::Value) -> Option<String> {
@@ -1148,6 +1170,18 @@ credits="Thanks to everyone"
         .unwrap();
         assert_eq!(parsed.provides, ["examplemod2"]);
         assert_eq!(parsed.requires, ["forge", "cloth_config"]);
+    }
+
+    #[test]
+    fn fabric_breaks_keeps_only_any_version_entries() {
+        let parsed = parse_dependencies(
+            FABRIC,
+            r#"{"id":"chloride","breaks":{"CWB":"*","fullscreenfix":["<1"," *"],"watermedia":[">=3.0.0-beta.8 <3.0.0"],"old":"<2"}}"#,
+        )
+        .unwrap();
+        let mut breaks = parsed.breaks;
+        breaks.sort();
+        assert_eq!(breaks, ["cwb", "fullscreenfix"]);
     }
 
     #[test]

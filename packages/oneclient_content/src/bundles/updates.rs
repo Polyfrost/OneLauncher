@@ -23,10 +23,10 @@ use futures_util::{FutureExt, StreamExt};
 
 use crate::bundles::install::{
     BUNDLE_INSTALL_CONCURRENCY, accepted_bundles, bundle_cluster, decline_unasked_skyblock,
-    disable_was_deliberate, external_ids_by_sha1, find_override, find_user_suppression,
-    heal_bundle_activity, heal_restores, hidden_flags, install_package_from_bundle,
-    overrides_outside_declined, prefetch_bundle_file, remove_artifact_from_cluster,
-    set_artifact_enabled_to, takes_bundle,
+    disable_user_mods_bundles_break_logged, disable_was_deliberate, external_ids_by_sha1,
+    find_override, find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
+    install_package_from_bundle, overrides_outside_declined, prefetch_bundle_file,
+    remove_artifact_from_cluster, set_artifact_enabled_to, takes_bundle,
 };
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
@@ -762,6 +762,7 @@ pub async fn apply_bundle_updates_with(
         }
     }
 
+    let mut changed = Vec::new();
     for update in check.updates_available {
         let applied = match install_package_from_bundle(
             &update.new_file,
@@ -773,7 +774,12 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(hash) => reconcile_update(&update, &hash, &suppressing, &on_before, ctx).await,
+            Ok(hash) => {
+                let reconciled =
+                    reconcile_update(&update, &hash, &suppressing, &on_before, ctx).await;
+                changed.push(hash);
+                reconciled
+            }
             Err(err) => Err(err),
         };
         match applied {
@@ -805,7 +811,12 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(hash) => reconcile_addition(&addition, &hash, &suppressing, &on_before, ctx).await,
+            Ok(hash) => {
+                let reconciled =
+                    reconcile_addition(&addition, &hash, &suppressing, &on_before, ctx).await;
+                changed.push(hash);
+                reconciled
+            }
             Err(err) => Err(err),
         };
         match applied {
@@ -857,6 +868,7 @@ pub async fn apply_bundle_updates_with(
     if failures == 0 {
         sync_cluster_loader_version_from_bundles(cluster_id, bundles, ctx).await?;
     }
+    disable_user_mods_bundles_break_logged(cluster_id, &changed, ctx).await;
 
     Ok(result)
 }

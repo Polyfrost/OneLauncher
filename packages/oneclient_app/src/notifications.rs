@@ -5,7 +5,7 @@ use oneclient_content::modpacks::{BlockedFile, ModpackSummary, UnlistedMod};
 use oneclient_content::packages::ProviderId;
 use oneclient_core::BrowserPackageUpdate;
 use oneclient_core::UnpublishedFile;
-use oneclient_core::clusters::{FlaggedModpack, FlaggedPackMod};
+use oneclient_core::clusters::{FlaggedModpack, FlaggedPackMod, ModpackSource};
 use oneclient_db::models::{ClusterId, OptionalModStatus};
 use oneclient_events::{
     Answer, Choice, Event, GroupedProgressEvent, Level, Notification, ProgressEvent, PromptRequest,
@@ -148,10 +148,25 @@ pub struct ExistingPackView {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum BlockedTarget {
+    Cluster {
+        cluster_id: ClusterId,
+        bundle_name: String,
+    },
+    Pack(PackRetry),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PackRetry {
+    Install(ModpackSource),
+    Import(ClusterId, ModpackSource),
+    Update(ClusterId, String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlockedDownloads {
-    pub cluster_id: ClusterId,
+    pub target: BlockedTarget,
     pub cluster_name: String,
-    pub bundle_name: String,
     pub files: Vec<BlockedFile>,
     pub added: HashSet<String>,
     pub open_when_done: bool,
@@ -610,7 +625,7 @@ impl NotificationState {
             return;
         }
         match &self.blocked_downloads {
-            Some(open) if open.cluster_id != blocked.cluster_id => {
+            Some(open) if open.target != blocked.target => {
                 self.blocked_queue.push_back(blocked);
             }
             _ => self.blocked_downloads = Some(blocked),
@@ -657,11 +672,23 @@ impl NotificationState {
         closed
     }
 
-    pub fn resolve_blocked_downloads(&mut self, cluster_id: ClusterId, sha1s: &[String]) {
+    pub fn take_blocked_downloads_for(&mut self, target: &BlockedTarget) -> bool {
+        if self
+            .blocked_downloads
+            .as_ref()
+            .is_none_or(|open| open.target != *target)
+        {
+            return false;
+        }
+        self.take_blocked_downloads();
+        true
+    }
+
+    pub fn resolve_blocked_downloads(&mut self, target: &BlockedTarget, sha1s: &[String]) {
         if let Some(blocked) = self
             .blocked_downloads
             .as_mut()
-            .filter(|blocked| blocked.cluster_id == cluster_id)
+            .filter(|blocked| blocked.target == *target)
         {
             blocked.added.extend(sha1s.iter().cloned());
         }
@@ -1565,6 +1592,34 @@ mod package_update_tests {
         assert!(state.package_updates.is_some());
     }
 
+    fn cluster(cluster_id: ClusterId) -> BlockedTarget {
+        BlockedTarget::Cluster {
+            cluster_id,
+            bundle_name: oneclient_content::modpacks::MODPACK_BUNDLE_NAME.into(),
+        }
+    }
+
+    #[test]
+    fn only_one_scan_claims_a_found_pack_download() {
+        let pack = BlockedTarget::Pack(PackRetry::Install(ModpackSource::Provider {
+            provider: ProviderId::CurseForge,
+            project_id: "1".into(),
+            version_id: "2".into(),
+        }));
+        let mut state = NotificationState::default();
+        state.open_blocked_downloads(BlockedDownloads {
+            target: pack.clone(),
+            cluster_name: "Pack".into(),
+            files: vec![blocked_file("aa")],
+            added: HashSet::new(),
+            open_when_done: false,
+        });
+
+        assert!(!state.take_blocked_downloads_for(&cluster(1)));
+        assert!(state.take_blocked_downloads_for(&pack));
+        assert!(!state.take_blocked_downloads_for(&pack));
+    }
+
     fn blocked_file(sha1: &str) -> BlockedFile {
         BlockedFile {
             project_id: "1".into(),
@@ -1584,17 +1639,16 @@ mod package_update_tests {
         let mut state = NotificationState::default();
         for (cluster_id, sha1) in [(1, "aa"), (2, "bb")] {
             state.open_blocked_downloads(BlockedDownloads {
-                cluster_id,
+                target: cluster(cluster_id),
                 cluster_name: "Pack".into(),
-                bundle_name: oneclient_content::modpacks::MODPACK_BUNDLE_NAME.into(),
                 files: vec![blocked_file(sha1)],
                 added: HashSet::new(),
                 open_when_done: false,
             });
         }
 
-        assert_eq!(state.take_blocked_downloads().unwrap().cluster_id, 1);
-        assert_eq!(state.take_blocked_downloads().unwrap().cluster_id, 2);
+        assert_eq!(state.take_blocked_downloads().unwrap().target, cluster(1));
+        assert_eq!(state.take_blocked_downloads().unwrap().target, cluster(2));
         assert!(state.take_blocked_downloads().is_none());
     }
 
@@ -1602,16 +1656,15 @@ mod package_update_tests {
     fn a_found_manual_download_stays_listed_as_added() {
         let mut state = NotificationState::default();
         state.open_blocked_downloads(BlockedDownloads {
-            cluster_id: 7,
+            target: cluster(7),
             cluster_name: "Pack".into(),
-            bundle_name: oneclient_content::modpacks::MODPACK_BUNDLE_NAME.into(),
             files: vec![blocked_file("aa"), blocked_file("bb")],
             added: HashSet::new(),
             open_when_done: true,
         });
 
-        state.resolve_blocked_downloads(8, &["aa".to_string()]);
-        state.resolve_blocked_downloads(7, &["aa".to_string()]);
+        state.resolve_blocked_downloads(&cluster(8), &["aa".to_string()]);
+        state.resolve_blocked_downloads(&cluster(7), &["aa".to_string()]);
 
         let blocked = state.take_blocked_downloads().unwrap();
         assert_eq!(blocked.files.len(), 2);

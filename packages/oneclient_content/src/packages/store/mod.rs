@@ -95,6 +95,31 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
         let file = version.primary_file().ok_or(PackageError::NoPrimaryFile)?;
+        if file.url.is_empty() {
+            if file.sha1.is_empty() {
+                return Err(ContentError::InvalidData {
+                    reason: format!("{} has no download link or checksum", file.file_name),
+                });
+            }
+            let sha1 = normalize_hash(&file.sha1);
+            if let Some(row) =
+                download::cached_version_file(provider_id, &project.id, version, &sha1, ctx).await?
+            {
+                return Ok(row);
+            }
+            return Err(PackageError::ManualDownload(Box::new(crate::modpacks::BlockedFile {
+                project_id: project.id.clone(),
+                version_id: version.version_id.clone(),
+                project_name: project.name.clone(),
+                file_name: file.file_name.clone(),
+                path: file.file_name.clone(),
+                sha1,
+                size: file.size,
+                content_type: project.content_type,
+                page_url: crate::modpacks::download_page(project, &version.version_id),
+            }))
+            .into());
+        }
 
         download::download_version_file(
             provider_id,
@@ -1112,5 +1137,81 @@ mod tests {
             result,
             Err(ContentError::Package(PackageError::IncompatibleMcVersion))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_manual_download_replaces_a_damaged_cached_pack() {
+        oneclient_common::paths::set_data_dir(std::env::temp_dir().join("oneclient-content-test"));
+        let dir = polyio::testing::ScratchDir::new("manual-download");
+        let ctx = ContentCtx::new(
+            oneclient_db::connect(dir.path().join("test.db")).await.unwrap(),
+            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+            oneclient_events::EventBus::new(tokio::sync::mpsc::unbounded_channel().0),
+            super::super::provider::PackageProviderRegistry::new(),
+            Default::default(),
+        );
+        let wanted = b"the real pack";
+        let sha1 = polyio::sha1_bytes(wanted);
+        let mut version = version(Vec::new(), Vec::new());
+        version.files.push(super::super::types::VersionFile {
+            sha1: sha1.to_uppercase(),
+            url: String::new(),
+            file_name: "pack.zip".into(),
+            primary: true,
+            size: wanted.len() as u64,
+            fingerprint: None,
+        });
+        let damaged = dir.path().join("pack.zip");
+        tokio::fs::write(&damaged, b"bad").await.unwrap();
+        artifact_dao::insert_artifact(
+            &ctx.db,
+            &sha1,
+            ContentType::Modpack as i64,
+            damaged.to_str().unwrap(),
+            "pack.zip",
+            Some(3),
+        )
+        .await
+        .unwrap();
+        let project = project(ContentType::Modpack);
+
+        let result = PackageStore::download_and_cache(
+            ProviderId::CurseForge,
+            &project,
+            &version,
+            false,
+            None,
+            None,
+            &ctx,
+        )
+        .await;
+
+        let Err(ContentError::Package(PackageError::ManualDownload(file))) = result else {
+            panic!("expected a manual download, got {result:?}");
+        };
+        assert_eq!(file.sha1, sha1);
+        assert_eq!(file.file_name, "pack.zip");
+
+        let downloaded = dir.path().join("downloads").join("pack.zip");
+        tokio::fs::create_dir_all(downloaded.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&downloaded, wanted).await.unwrap();
+        cache_local_file(&downloaded, ContentType::Modpack, &ctx).await.unwrap();
+
+        let row = PackageStore::download_and_cache(
+            ProviderId::CurseForge,
+            &project,
+            &version,
+            false,
+            None,
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.hash, sha1);
+        let cached = artifact_absolute_path(&row.path).unwrap();
+        let read = tokio::fs::read(&cached).await;
+        let _ = std::fs::remove_dir_all(cached.parent().unwrap());
+        assert_eq!(read.unwrap(), wanted);
     }
 }

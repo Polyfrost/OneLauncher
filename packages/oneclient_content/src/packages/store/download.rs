@@ -107,17 +107,10 @@ pub async fn download_version_file(
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
     let hash = normalize_hash(&file.sha1);
-    if !force && let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, &hash).await? {
-        let path = artifact_absolute_path(&row.path)?;
-        if path.exists() {
-            let disk = sha1_file(&path).await?;
-            if disk == hash {
-                // The cached copy may have arrived as a local import, which
-                // knows nothing of its provider; this download does
-                record_release(provider, project_id, version, &hash, ctx).await?;
-                return Ok(row);
-            }
-        }
+    if !force
+        && let Some(row) = cached_version_file(provider, project_id, version, &hash, ctx).await?
+    {
+        return Ok(row);
     }
 
     let dest = cache_file_path(
@@ -144,6 +137,30 @@ pub async fn download_version_file(
     record_release(provider, project_id, version, &hash, ctx).await?;
 
     Ok(row)
+}
+
+pub(super) async fn cached_version_file(
+    provider: ProviderId,
+    project_id: &str,
+    version: &VersionDetail,
+    hash: &str,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<ArtifactRow>> {
+    let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await? else {
+        return Ok(None);
+    };
+    let path = artifact_absolute_path(&row.path)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    if sha1_file(&path).await? != hash {
+        let _ = polyio::remove_file(&path).await;
+        return Ok(None);
+    }
+    // The cached copy may have arrived as a local import, which
+    // knows nothing of its provider; this download does
+    record_release(provider, project_id, version, hash, ctx).await?;
+    Ok(Some(row))
 }
 
 async fn record_release(

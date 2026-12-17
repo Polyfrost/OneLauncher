@@ -4,7 +4,7 @@ use oneclient_db::DbPool;
 use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bundle as cluster_bundle_dao,
 };
-use oneclient_db::models::{ClusterKind, NewCluster};
+use oneclient_db::models::{ArtifactRow, ClusterKind, NewCluster};
 use strum::IntoEnumIterator;
 
 use crate::LauncherResult;
@@ -16,6 +16,9 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_common::version::parse_mc_version;
 use oneclient_content::packages::PackageStore;
+use oneclient_content::packages::store::{
+    artifact_absolute_path, index_artifact, inside_cache, link_or_copy,
+};
 use polyio::sha1_file;
 
 const FILE_CONTENT_TYPES: [ContentType; 4] = [
@@ -124,7 +127,7 @@ async fn rebuild_artifact_cache(pool: &DbPool) -> LauncherResult<usize> {
                 for version_id in list_dir_names(&project_dir).await? {
                     let version_dir = project_dir.join(&version_id);
 
-                    for file in list_files(&version_dir).await? {
+                    for file in list_files(&version_dir, false).await? {
                         if let Err(err) = index_cache_file(
                             pool,
                             launcher_dir,
@@ -168,15 +171,7 @@ async fn index_cache_file(
         .unwrap_or_default();
     let size = polyio::stat(file).await.ok().map(|m| m.len() as i64);
 
-    artifact_dao::insert_artifact(
-        pool,
-        &hash,
-        content_type as i64,
-        &stored_path,
-        &file_name,
-        size,
-    )
-    .await?;
+    index_artifact(pool, &hash, content_type, &stored_path, &file_name, size).await?;
 
     if matches!(provider, ProviderId::Modrinth | ProviderId::CurseForge) {
         artifact_dao::upsert_provider_release(
@@ -318,12 +313,22 @@ async fn relink_cluster_files(
             continue;
         }
 
-        let files = match list_files(&dir).await {
+        let moved = dangling_link_sources(&dir).await;
+
+        let files = match list_files(&dir, true).await {
             Ok(files) => files,
             Err(_) => continue,
         };
 
-        for file in files {
+        let sources = files
+            .into_iter()
+            .map(|file| (file.clone(), file))
+            .chain(moved);
+        for (file, source) in sources {
+            let linked = is_link(&file).await;
+            if linked && !inside_cache(&source) {
+                continue;
+            }
             let file_name = file
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -332,7 +337,7 @@ async fn relink_cluster_files(
             let base_name = file_name.trim_end_matches(".disabled").to_string();
 
             let row = match PackageStore::import_local_file(
-                &file,
+                &source,
                 None,
                 content_type,
                 cluster_id,
@@ -346,6 +351,10 @@ async fn relink_cluster_files(
                     continue;
                 }
             };
+
+            if linked && file == source {
+                repoint_link(&file, &row).await;
+            }
 
             // `import_local_file` links under the artifact's own name which is
             // the `.disabled` spelling for a file the user had switched off
@@ -442,13 +451,17 @@ async fn orphan_instance_kind(folder_name: &str) -> Option<(ClusterKind, GameLoa
     let mods = paths::cluster_dir(folder_name)
         .ok()?
         .join(ContentType::Mod.folder_name());
-    let jars = list_files(&mods)
+    let moved = dangling_link_sources(&mods).await;
+    let jars = list_files(&mods, true)
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|file| {
+        .map(|file| (file.clone(), file))
+        .chain(moved)
+        .filter_map(|(file, source)| {
             file.extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                .then_some(source)
         });
 
     let mut found = Vec::new();
@@ -553,18 +566,125 @@ async fn list_dir_names(dir: &Path) -> LauncherResult<Vec<String>> {
     Ok(names)
 }
 
-async fn list_files(dir: &Path) -> LauncherResult<Vec<PathBuf>> {
+/// Dangling cluster links whose old target had the same layout under `metadata/packages`,
+/// paired with the file that now holds those bytes
+async fn dangling_link_sources(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut moved = Vec::new();
+    if polyio::symlink_metadata(dir)
+        .await
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return moved;
+    }
+    let Ok(packages) = paths::packages_cache_dir() else {
+        return moved;
+    };
+    let Some(tail) = paths::data_dir()
+        .ok()
+        .and_then(|data| packages.strip_prefix(data).ok())
+        .map(Path::to_path_buf)
+    else {
+        return moved;
+    };
+    let Ok(mut entries) = polyio::read_dir(dir).await else {
+        return moved;
+    };
+
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let link = entry.path();
+        if !entry.file_type().await.is_ok_and(|t| t.is_symlink())
+            || polyio::stat(&link).await.is_ok()
+        {
+            continue;
+        }
+        let Ok(target) = polyio::read_link(&link).await else {
+            continue;
+        };
+        let Some(rebased) = rebase_onto(&target, &tail, &packages) else {
+            continue;
+        };
+        if !polyio::stat(&rebased)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            continue;
+        }
+
+        moved.push((link, rebased));
+    }
+    moved
+}
+
+fn rebase_onto(target: &Path, tail: &Path, packages: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let tail: Vec<_> = tail.components().collect();
+    let parts: Vec<_> = target.components().collect();
+    if tail.is_empty() || parts.len() <= tail.len() {
+        return None;
+    }
+    let at = parts
+        .windows(tail.len())
+        .rposition(|window| window == tail.as_slice())?;
+    let rest = &parts[at + tail.len()..];
+    let names: Vec<_> = rest
+        .iter()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let [content, provider, _, _, _] = names.as_slice() else {
+        return None;
+    };
+    ContentType::from_folder_name(content)?;
+    provider_from_dir_name(provider)?;
+    Some(
+        rest.iter()
+            .fold(packages.to_path_buf(), |path, part| path.join(part)),
+    )
+}
+
+async fn is_link(path: &Path) -> bool {
+    polyio::symlink_metadata(path)
+        .await
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Cleanup only keeps the copy the row names, so a link to another copy with the
+/// same bytes must move over to it
+async fn repoint_link(link: &Path, row: &ArtifactRow) {
+    let Ok(indexed) = artifact_absolute_path(&row.path) else {
+        return;
+    };
+    let (Ok(current), Ok(wanted)) = (polyio::file_id(link).await, polyio::file_id(&indexed).await)
+    else {
+        return;
+    };
+    if current == wanted {
+        return;
+    }
+    if let Err(err) = link_or_copy(&indexed, link).await {
+        tracing::warn!(path = %link.display(), "failed to repoint cluster link: {err:#}");
+    }
+}
+
+async fn list_files(dir: &Path, follow_links: bool) -> LauncherResult<Vec<PathBuf>> {
     let mut files = Vec::new();
     let Ok(mut entries) = polyio::read_dir(dir).await else {
         return Ok(files);
     };
     while let Some(entry) = entries.next_entry().await? {
-        if entry
-            .file_type()
-            .await
-            .map(|t| t.is_file())
-            .unwrap_or(false)
-        {
+        let Ok(file_type) = entry.file_type().await else {
+            continue;
+        };
+        let is_file = file_type.is_file()
+            || (follow_links
+                && file_type.is_symlink()
+                && polyio::stat(entry.path())
+                    .await
+                    .is_ok_and(|meta| meta.is_file()));
+        if is_file {
             files.push(entry.path());
         }
     }

@@ -1,6 +1,7 @@
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::models::ArtifactRow;
 
+use super::index_artifact;
 use super::paths::{artifact_absolute_path, cache_file_path, relative_cache_path};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
@@ -70,10 +71,10 @@ pub async fn download_version_file(
     let size = ensure_artifact_file(&hash, &file.url, &dest, child, ctx).await?;
     let stored_path = relative_cache_path(&dest)?;
 
-    let row = artifact_dao::insert_artifact(
+    let row = index_artifact(
         &ctx.db,
         &hash,
-        content_type as i64,
+        content_type,
         &stored_path,
         &file.file_name,
         Some(size as i64),
@@ -201,14 +202,13 @@ pub async fn download_external(
     let size = ensure_artifact_file(&hash, &file.url, &dest, child, ctx).await?;
     let stored_path = relative_cache_path(&dest)?;
 
-    artifact_dao::insert_artifact(
+    index_artifact(
         &ctx.db,
         &hash,
-        file.content_type as i64,
+        file.content_type,
         &stored_path,
         &file.name,
         Some(size as i64),
     )
     .await
-    .map_err(Into::into)
 }

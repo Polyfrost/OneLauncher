@@ -16,8 +16,9 @@ pub use link::{
     sharing_cluster_ids, sharing_with, sweep_staging_files, try_link_materialized,
     try_unlink_materialized,
 };
-pub use paths::{artifact_absolute_path, cache_file_path, relative_cache_path};
+pub use paths::{artifact_absolute_path, cache_file_path, inside_cache, relative_cache_path};
 
+use oneclient_db::DbPool;
 use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bundle as bundle_dao,
     package_metadata as meta_dao,
@@ -724,16 +725,69 @@ async fn cache_hashed_file(
     let size = polyio::stat(&dest).await?.len();
     let stored_path = relative_cache_path(&dest)?;
 
-    artifact_dao::insert_artifact(
+    index_artifact(
         &ctx.db,
         hash,
-        content_type as i64,
+        content_type,
         &stored_path,
         &file_name,
         Some(size as i64),
     )
     .await
+}
+
+/// Keeps the row on the cached copy it already names while that copy still
+/// holds `hash`: cluster links point at that copy, and moving the row would
+/// leave it for cleanup to delete under them
+pub async fn index_artifact(
+    db: &DbPool,
+    hash: &str,
+    content_type: ContentType,
+    stored_path: &str,
+    file_name: &str,
+    size_bytes: Option<i64>,
+) -> ContentResult<ArtifactRow> {
+    if let Some(row) = artifact_dao::get_artifact_by_hash(db, hash).await?
+        && row.path != stored_path
+        && holds_other_copy(&row.path, stored_path, hash).await
+    {
+        return Ok(row);
+    }
+
+    artifact_dao::insert_artifact(
+        db,
+        hash,
+        content_type as i64,
+        stored_path,
+        file_name,
+        size_bytes,
+    )
+    .await
     .map_err(Into::into)
+}
+
+async fn holds_other_copy(indexed: &str, candidate: &str, hash: &str) -> bool {
+    let (Ok(indexed), Ok(candidate)) = (
+        artifact_absolute_path(indexed),
+        artifact_absolute_path(candidate),
+    ) else {
+        return false;
+    };
+    if !inside_cache(&indexed) {
+        return false;
+    }
+    let Ok(indexed_id) = polyio::file_id(&indexed).await else {
+        return false;
+    };
+    if polyio::file_id(&candidate)
+        .await
+        .is_ok_and(|id| id == indexed_id)
+    {
+        return false;
+    }
+    sha1_file(&indexed)
+        .await
+        .is_ok_and(|disk| normalize_hash(&disk) == normalize_hash(hash))
 }
 
 /// A dropped file arrives as a file name and nothing else so it is worth

@@ -35,6 +35,8 @@ pub enum PackageError {
     NotFound(String),
     #[error("{0} names several CurseForge projects, pick one by id: {1}")]
     AmbiguousSlug(String, String),
+    #[error("{} can only be downloaded from the CurseForge website", .0.file_name)]
+    ManualDownload(Box<crate::modpacks::BlockedFile>),
     #[error("Stop mod diagnostics before adding, removing or updating mods in this cluster")]
     DiagnosticsRunning,
 }

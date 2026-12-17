@@ -671,12 +671,24 @@ async fn candidate_files(locations: &[PathBuf]) -> Vec<PathBuf> {
             continue;
         };
         while let Ok(Some(entry)) = entries.next_entry().await {
-            if entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
+            if entry.file_type().await.is_ok_and(|kind| kind.is_file())
+                && !is_partial_download(&entry.path())
+            {
                 files.push(entry.path());
             }
         }
     }
     files
+}
+
+fn is_partial_download(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["crdownload", "part", "partial", "download", "opdownload", "tmp"]
+                .iter()
+                .any(|partial| extension.eq_ignore_ascii_case(partial))
+        })
 }
 
 #[tracing::instrument(level = "debug", skip(found, ctx), fields(files = found.len()))]
@@ -840,5 +852,23 @@ mod tests {
 
         tokio::fs::write(&cached, wanted).await.unwrap();
         assert!(cached_blocked_file(&file, &ctx).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_browser_download_is_not_picked_up() {
+        let dir = polyio::testing::ScratchDir::new("partial-downloads");
+        let wanted = b"the real zip";
+        tokio::fs::write(dir.path().join("Unconfirmed 221510.crdownload"), wanted)
+            .await
+            .unwrap();
+
+        let sha1 = polyio::sha1_bytes(wanted);
+        let found = find_blocked_downloads(
+            &[dir.path().to_path_buf()],
+            &[blocked(&sha1, wanted.len() as u64)],
+        )
+        .await;
+
+        assert!(found.is_empty());
     }
 }

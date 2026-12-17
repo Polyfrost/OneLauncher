@@ -313,6 +313,10 @@ pub fn brand() -> Color {
     color(brand_rgb())
 }
 
+pub fn brand_for(theme: &Theme) -> Color {
+    color(ACCENT.get().unwrap_or_else(|| theme.colors.accent.rgb()))
+}
+
 pub fn brand_hover() -> Color {
     color(mix(brand_rgb(), (0, 0, 0), 0.13))
 }

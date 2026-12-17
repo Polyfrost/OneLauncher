@@ -93,12 +93,9 @@ pub async fn download_version_file(
     let cached = if force {
         CachedCopy::Missing
     } else {
-        cached_copy(&hash, ctx).await?
+        cached_version_file(provider, project_id, version, &hash, ctx).await?
     };
     if let CachedCopy::Intact(row) = cached {
-        // The cached copy may have arrived as a local import, which
-        // knows nothing of its provider; this download does
-        record_release(provider, project_id, version, &hash, ctx).await?;
         return Ok(row);
     }
 
@@ -127,6 +124,22 @@ pub async fn download_version_file(
     record_release(provider, project_id, version, &hash, ctx).await?;
 
     Ok(row)
+}
+
+pub(super) async fn cached_version_file(
+    provider: ProviderId,
+    project_id: &str,
+    version: &VersionDetail,
+    hash: &str,
+    ctx: &ContentCtx,
+) -> ContentResult<CachedCopy> {
+    let cached = cached_copy(hash, ctx).await?;
+    if let CachedCopy::Intact(_) = cached {
+        // The cached copy may have arrived as a local import, which
+        // knows nothing of its provider; this download does
+        record_release(provider, project_id, version, hash, ctx).await?;
+    }
+    Ok(cached)
 }
 
 async fn record_release(

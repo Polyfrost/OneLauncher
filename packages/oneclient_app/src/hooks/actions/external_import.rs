@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use freya::prelude::spawn_global;
 use oneclient_common::domain::ProviderId;
 use oneclient_content::ContentError;
-use oneclient_content::modpacks::{SHARE_EXTENSION, detect_format};
+use oneclient_content::modpacks::{MODPACK_BUNDLE_NAME, SHARE_EXTENSION, detect_format};
 use oneclient_content::packages::PackageError;
 use oneclient_core::busy::{claim_import, import_running, modpack_job_idle, set_import_running};
 use oneclient_core::clusters::ModpackSource;
@@ -19,7 +19,7 @@ use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
 use super::Actions;
 use crate::i18n::{t, tf};
 use crate::launcher::{self, off_ui};
-use crate::notifications::{BlockedDownloads, UnpublishedInstance};
+use crate::notifications::{BlockedDownloads, BlockedTarget, UnpublishedInstance};
 
 const MAX_LISTED: usize = 3;
 
@@ -419,11 +419,12 @@ impl Actions {
                         Ok(report) => {
                             if !report.blocked.is_empty() {
                                 actions.open_blocked_downloads(BlockedDownloads {
-                                    cluster_id: report.cluster_id,
+                                    target: BlockedTarget::Cluster {
+                                        cluster_id: report.cluster_id,
+                                        bundle_name: MODPACK_BUNDLE_NAME.into(),
+                                    },
                                     cluster_name: report.cluster_name.clone(),
                                     files: report.blocked.clone(),
-                                    bundle_name: oneclient_content::modpacks::MODPACK_BUNDLE_NAME
-                                        .into(),
                                     added: Default::default(),
                                     open_when_done: false,
                                 });

@@ -485,6 +485,42 @@ pub mod tray {
     }
 }
 
+/// winit drops a maximize request made while the X11 window is still hidden
+/// (rust-windowing/winit#2360), so the request is repeated once the window exists.
+/// Remove this once the winit pinned by freya contains that fix.
+#[cfg(target_os = "linux")]
+fn maximize_on_x11(window: &freya::winit::window::Window) {
+    use freya::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let on_x11 = matches!(
+        window.window_handle().map(|handle| handle.as_raw()),
+        Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
+    );
+    if on_x11 {
+        window.set_maximized(true);
+    }
+}
+
+/// Runs on `WindowCreated` because freya shows the window just before it.
+#[cfg(target_os = "linux")]
+pub struct MaximizeOnShowPlugin;
+
+#[cfg(target_os = "linux")]
+impl freya_winit::plugins::FreyaPlugin for MaximizeOnShowPlugin {
+    fn plugin_id(&self) -> &'static str {
+        "oneclient-maximize-on-show"
+    }
+
+    fn on_event(&mut self, event: &mut freya_winit::plugins::PluginEvent, _handle: PluginHandle) {
+        let freya_winit::plugins::PluginEvent::WindowCreated { window, .. } = event else {
+            return;
+        };
+        if MAIN_WINDOW.get() == Some(window.id()) {
+            maximize_on_x11(window);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub mod frame {
     use std::sync::atomic::{AtomicBool, Ordering};

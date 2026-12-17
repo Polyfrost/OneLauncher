@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
+use oneclient_common::domain::{ContentType, GameLoader, PackageUpdateMode, ProviderId};
 use oneclient_content::ContentCtx;
 use oneclient_content::bundles::{
     BundleFile, BundleFileKind, BundleFileType, BundleManifest, check_bundle_updates,
@@ -14,7 +14,9 @@ use oneclient_content::bundles::{
     set_bundle_package_removed, wanted_bundle_files,
 };
 use oneclient_core::LauncherState;
-use oneclient_core::clusters::CreateClusterOptions;
+use oneclient_core::clusters::{
+    ClusterUpdate, CreateClusterOptions, set_loader_update_policy, set_loader_version,
+};
 use oneclient_db::dao::cluster::ClusterMigration;
 use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bisect as bisect_dao,
@@ -79,12 +81,16 @@ fn manifest(files: Vec<BundleFile>) -> BundleManifest {
 }
 
 async fn cluster_with_tracked_mod(state: &LauncherState) -> i64 {
+    cluster_with_tracked_mod_on(state, GameLoader::Fabric).await
+}
+
+async fn cluster_with_tracked_mod_on(state: &LauncherState, loader: GameLoader) -> i64 {
     let global = state.settings.read().global_game_settings.clone();
     let cluster = state
         .clusters
         .create(
             &global,
-            CreateClusterOptions::new("Bundle Cluster", MC_VERSION, GameLoader::Fabric),
+            CreateClusterOptions::new("Bundle Cluster", MC_VERSION, loader),
         )
         .await
         .unwrap();
@@ -343,7 +349,10 @@ async fn deleted_mod_is_not_re_added_by_another_bundle() {
         .unwrap();
     oneclient_core::dev::seed_bundle_archive(
         &state,
-        named_manifest(SHARED_BUNDLE, vec![managed_file(true), newly_shipped_file()]),
+        named_manifest(
+            SHARED_BUNDLE,
+            vec![managed_file(true), newly_shipped_file()],
+        ),
     )
     .await
     .unwrap();
@@ -3269,7 +3278,11 @@ async fn an_offline_sync_stays_incomplete_until_the_server_answers() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let mut content = content_serving(
         &state,
-        vec![("fabric", "/reachable-once.mrpack", mrpack("reachable-once").await)],
+        vec![(
+            "fabric",
+            "/reachable-once.mrpack",
+            mrpack("reachable-once").await,
+        )],
     )
     .await;
     assert!(state.bundles.sync(&content).await.unwrap());
@@ -4055,14 +4068,22 @@ async fn update_switched_off_github_mod(
     )
     .await
     .unwrap();
-    bundle_dao::save_override(db, cluster_id, BUNDLE, GITHUB_MOD_ID, OverrideType::Disabled)
-        .await
-        .unwrap();
+    bundle_dao::save_override(
+        db,
+        cluster_id,
+        BUNDLE,
+        GITHUB_MOD_ID,
+        OverrideType::Disabled,
+    )
+    .await
+    .unwrap();
 
     if user_runs_new_file {
         let relative = format!("artifacts/own-github-mod-{case}.jar");
         let path = oneclient_common::paths::data_dir().unwrap().join(&relative);
-        tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
         tokio::fs::write(&path, &body).await.unwrap();
         artifact_dao::insert_artifact(
             db,
@@ -4249,4 +4270,136 @@ async fn the_running_copy_stays_on_through_a_second_bundle_update() {
         .enabled
         != 0;
     assert!(v3_enabled);
+}
+
+async fn loader_after_bundle_apply(
+    policy: Option<PackageUpdateMode>,
+    picked: bool,
+) -> Option<String> {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(true)]))
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    if picked {
+        set_loader_version(&state, cluster_id, "0.15.0".to_string())
+            .await
+            .unwrap();
+    } else {
+        state
+            .clusters
+            .update(
+                cluster_id,
+                ClusterUpdate::default().loader_version("0.15.0"),
+            )
+            .await
+            .unwrap();
+    }
+    if let Some(policy) = policy {
+        set_loader_update_policy(&state, cluster_id, policy)
+            .await
+            .unwrap();
+    }
+    loader_after_apply(&state, cluster_id).await
+}
+
+async fn loader_after_apply(state: &LauncherState, cluster_id: i64) -> Option<String> {
+    let result = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.failures().count(), 0);
+
+    state
+        .clusters
+        .get(cluster_id)
+        .await
+        .unwrap()
+        .mc_loader_version
+}
+
+fn forge_manifest(version_id: &str, loader_version: &str) -> BundleManifest {
+    BundleManifest {
+        version_id: version_id.to_string(),
+        loader: GameLoader::Forge,
+        loader_version: loader_version.to_string(),
+        ..manifest(vec![managed_file(true)])
+    }
+}
+
+#[tokio::test]
+async fn a_picked_older_loader_survives_a_bundle_apply() {
+    assert_eq!(
+        loader_after_bundle_apply(None, true).await.as_deref(),
+        Some("0.15.0")
+    );
+}
+
+#[tokio::test]
+async fn a_picked_loader_survives_a_bundle_apply_under_a_prompt_policy() {
+    assert_eq!(
+        loader_after_bundle_apply(Some(PackageUpdateMode::Prompt), true)
+            .await
+            .as_deref(),
+        Some("0.15.0")
+    );
+}
+
+#[tokio::test]
+async fn an_unpicked_loader_is_raised_to_the_bundle_loader_under_any_policy() {
+    for policy in [
+        None,
+        Some(PackageUpdateMode::Prompt),
+        Some(PackageUpdateMode::Skip),
+    ] {
+        assert_eq!(
+            loader_after_bundle_apply(policy, false).await.as_deref(),
+            Some("0.16.0")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_picked_forge_loader_survives_a_bundle_apply() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, forge_manifest("1", "47.3.0"))
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod_on(&state, GameLoader::Forge).await;
+    set_loader_version(&state, cluster_id, "47.2.0".to_string())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        loader_after_apply(&state, cluster_id).await.as_deref(),
+        Some("47.2.0")
+    );
+}
+
+#[tokio::test]
+async fn picking_the_bundle_loader_lets_it_follow_later_bundles() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, forge_manifest("1", "47.3.0"))
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod_on(&state, GameLoader::Forge).await;
+    set_loader_version(&state, cluster_id, "47.3.0".to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        loader_after_apply(&state, cluster_id).await.as_deref(),
+        Some("47.3.0")
+    );
+
+    oneclient_core::dev::seed_bundle_archive(&state, forge_manifest("2", "47.4.0"))
+        .await
+        .unwrap();
+    assert_eq!(
+        loader_after_apply(&state, cluster_id).await.as_deref(),
+        Some("47.4.0")
+    );
 }

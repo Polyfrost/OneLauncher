@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use oneclient_common::paths;
 use oneclient_content::packages::PackageStore;
-use oneclient_content::packages::store::artifact_absolute_path;
+use oneclient_content::packages::store::{DownloadMeta, artifact_absolute_path};
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
 use polyio::{normalize_hash, sha1_file};
@@ -434,6 +434,8 @@ async fn verify_cluster_content(
     if linked.is_empty() {
         return Ok(());
     }
+    let cluster = state.clusters.get(cluster_id).await?;
+    let meta = DownloadMeta::new(&cluster.mc_version, cluster.mc_loader);
 
     let child = progress.child(
         "Verifying content",
@@ -457,7 +459,7 @@ async fn verify_cluster_content(
 
         if !path.is_file() {
             report.missing += 1;
-            repair_content(state, link, report).await;
+            repair_content(state, link, &meta, report).await;
             continue;
         }
 
@@ -467,7 +469,7 @@ async fn verify_cluster_content(
                 tracing::warn!(path = %path.display(), "could not hash content: {err}");
                 report.corrupt += 1;
                 let _ = polyio::remove_file(&path).await;
-                repair_content(state, link, report).await;
+                repair_content(state, link, &meta, report).await;
                 continue;
             }
         };
@@ -486,7 +488,7 @@ async fn verify_cluster_content(
         );
         report.corrupt += 1;
         let _ = polyio::remove_file(&path).await;
-        repair_content(state, link, report).await;
+        repair_content(state, link, &meta, report).await;
     }
 
     child.finish();
@@ -498,6 +500,7 @@ async fn verify_cluster_content(
 async fn repair_content(
     state: &Arc<LauncherState>,
     link: &oneclient_content::packages::LinkedArtifactInfo,
+    meta: &DownloadMeta,
     report: &mut ClusterVerifyReport,
 ) {
     let content = state.services.content();
@@ -535,6 +538,7 @@ async fn repair_content(
             link.content_type,
             file,
             true,
+            Some(meta),
             None,
             &content,
         )

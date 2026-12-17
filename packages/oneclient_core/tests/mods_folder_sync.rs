@@ -1041,7 +1041,7 @@ async fn downloading_an_external_file_replaces_a_damaged_cached_copy() {
         size: jar("extra").len() as u64,
         content_type: ContentType::Mod,
     };
-    let downloaded = download_external(&file, false, None, &ctx).await.unwrap();
+    let downloaded = download_external(&file, false, None, None, &ctx).await.unwrap();
 
     let replacement = artifact_absolute_path(&downloaded.path).unwrap();
     assert_eq!(downloaded.hash, row.hash);

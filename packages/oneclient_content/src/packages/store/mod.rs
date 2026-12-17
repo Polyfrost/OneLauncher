@@ -6,7 +6,9 @@ pub mod undo;
 mod paths;
 
 pub(crate) use download::{CachedCopy, cached_copy, store_release_dependencies};
-pub use download::{download_external, download_version_file, ensure_artifact_file};
+pub use download::{
+    DownloadMeta, DownloadReason, download_external, download_version_file, ensure_artifact_file,
+};
 pub use gc::{
     GcReport, collect_unused_artifacts, evict_if_unused, find_unreferenced_files,
     remove_unreferenced_files,
@@ -88,6 +90,7 @@ impl PackageStore {
         project: &ProjectDetail,
         version: &VersionDetail,
         force: bool,
+        meta: Option<&DownloadMeta>,
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
@@ -125,6 +128,7 @@ impl PackageStore {
             project.content_type,
             file,
             force,
+            meta,
             child,
             ctx,
         )
@@ -144,7 +148,15 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync)> {
         Self::install_to_cluster_recording_link(
-            provider_id, project, version, cluster_id, skip_compatibility, force_download, child, ctx,
+            provider_id,
+            project,
+            version,
+            cluster_id,
+            skip_compatibility,
+            force_download,
+            None,
+            child,
+            ctx,
         )
         .await
         .map(|(artifact, live, _)| (artifact, live))
@@ -153,7 +165,7 @@ impl PackageStore {
     /// Returns the new link's timestamp when this install created it. Upserts of
     /// existing links return no timestamp, so an Undo cannot claim them.
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(skip(project, version, child, ctx), fields(project_id = %project.id, version_id = %version.version_id))]
+    #[tracing::instrument(skip(project, version, meta, child, ctx), fields(project_id = %project.id, version_id = %version.version_id))]
     pub async fn install_to_cluster_recording_link(
         provider_id: ProviderId,
         project: &ProjectDetail,
@@ -161,6 +173,7 @@ impl PackageStore {
         cluster_id: i64,
         skip_compatibility: bool,
         force_download: bool,
+        meta: Option<&DownloadMeta>,
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync, Option<String>)> {
@@ -171,11 +184,23 @@ impl PackageStore {
             ensure_compatible(project, version, &cluster)?;
         }
 
-        let artifact =
-            Self::download_and_cache(provider_id, project, version, force_download, child, ctx)
-                .await?;
+        let artifact = Self::download_and_cache(
+            provider_id,
+            project,
+            version,
+            force_download,
+            Some(
+                &meta
+                    .cloned()
+                    .unwrap_or_else(|| DownloadMeta::for_cluster(&cluster)),
+            ),
+            child,
+            ctx,
+        )
+        .await?;
 
-        let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
+        let (enabled, added_at) =
+            Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
         Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
             .await?;
@@ -611,6 +636,7 @@ impl PackageStore {
         provider_id: ProviderId,
         project_id: &str,
         version_id: &str,
+        meta: Option<&DownloadMeta>,
         progress: Option<&oneclient_events::GroupedProgressSession>,
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
@@ -621,8 +647,16 @@ impl PackageStore {
         let project = provider.get_project(project_id, ctx).await?;
 
         let Some(session) = progress else {
-            return Self::download_and_cache(provider_id, &project, &version, false, None, ctx)
-                .await;
+            return Self::download_and_cache(
+                provider_id,
+                &project,
+                &version,
+                false,
+                meta,
+                None,
+                ctx,
+            )
+            .await;
         };
         let size = version.primary_file().map_or(0, |file| file.size).max(1);
         session.expect(oneclient_events::TaskCategory::Packages, 1, size);
@@ -638,6 +672,7 @@ impl PackageStore {
                         &project,
                         &version,
                         false,
+                        meta,
                         Some(&child),
                         ctx,
                     )
@@ -997,7 +1032,7 @@ fn ensure_takes_mods(content_type: ContentType, cluster: &ClusterRow) -> Content
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::packages::types::PackageBody;
     use chrono::Utc;
@@ -1042,7 +1077,7 @@ mod tests {
         }
     }
 
-    fn cluster(loader: GameLoader, mc_version: &str) -> ClusterRow {
+    pub(crate) fn cluster(loader: GameLoader, mc_version: &str) -> ClusterRow {
         ClusterRow {
             id: 1,
             name: "c".into(),
@@ -1146,6 +1181,7 @@ mod tests {
             &version,
             false,
             None,
+            None,
             &ctx,
         )
         .await;
@@ -1166,6 +1202,7 @@ mod tests {
             &project,
             &version,
             false,
+            None,
             None,
             &ctx,
         )

@@ -258,7 +258,7 @@ pub async fn ephemeral_state() -> LauncherResult<Arc<LauncherState>> {
     spawn_notification_handler(rx);
 
     let db = oneclient_db::connect(root.join("example.db")).await?;
-    let settings = crate::settings::store::load_settings(None).await;
+    let settings = crate::settings::LauncherSettings::default();
 
     let services = LauncherServices {
         events: EventBus::new(tx),

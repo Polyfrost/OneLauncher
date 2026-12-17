@@ -15,6 +15,7 @@ const APPLICATION: &str = "OneClient";
 const APPLICATION: &str = "OneClient-dev";
 
 pub const SETTINGS_FILE: &str = "settings.json";
+pub const AUTH_FILE: &str = "auth.json";
 pub const DATABASE_FILE: &str = "user_data.db";
 
 static DEFAULT_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -105,7 +106,7 @@ pub fn damaged_settings_file() -> PathsResult<PathBuf> {
 }
 
 pub fn auth_file() -> PathsResult<PathBuf> {
-    Ok(config_dir()?.join("auth.json"))
+    Ok(config_dir()?.join(AUTH_FILE))
 }
 
 pub fn themes_dir() -> PathsResult<PathBuf> {

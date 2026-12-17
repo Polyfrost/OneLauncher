@@ -48,6 +48,7 @@ pub struct RelocationPlan {
     pub bytes: u64,
     pub available: Option<u64>,
     pub warning: Option<String>,
+    pub switch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +56,7 @@ pub struct RelocationOutcome {
     pub to: PathBuf,
     pub bytes: u64,
     pub skipped_links: usize,
+    pub switched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,26 +112,38 @@ async fn weigh(
         return Err("Your game data is already there.".to_string());
     }
 
-    if to.starts_with(&from) || from.starts_with(&to) {
+    let switch = data_dir::holds_game_data(&to);
+
+    if switch {
+        if is_same_folder(&to, &from) {
+            return Err(format!("{} is the folder you are using now.", to.display()));
+        }
+    } else if to.starts_with(&from) || from.starts_with(&to) {
         return Err(format!(
             "Pick a folder outside {} (one cannot hold the other).",
             from.display()
         ));
     }
 
-    if incomplete(&to) {
-        return Err(format!(
-            "{} holds a move that was interrupted. Delete that folder and try again.",
-            to.display()
-        ));
-    }
-
-    if let Some(old) = leftovers(state).await {
+    if let Some(old) = leftovers(state).await
+        && !(switch && is_same_folder(&old.path, &to))
+    {
         return Err(format!(
             "Clear the {} still sitting in {} first. OneClient keeps track of one old folder at a time.",
             format_bytes(old.bytes),
             old.path.display()
         ));
+    }
+
+    if switch {
+        return Ok(RelocationPlan {
+            from,
+            to,
+            bytes: 0,
+            available: None,
+            warning: checked.warning,
+            switch: true,
+        });
     }
 
     if !data_dir::looks_empty(&to, settled).await {
@@ -139,7 +153,9 @@ async fn weigh(
         ));
     }
 
-    let bytes = collect(&from, &skipped_names(&from)).await?.total;
+    let found = collect(&from, &skipped_names(&from)).await?;
+    refuse_nested(&from, &found)?;
+    let bytes = found.total;
     let available = data_dir::available_space(&to);
 
     if let Some(available) = available
@@ -159,7 +175,31 @@ async fn weigh(
         bytes,
         available,
         warning: checked.warning,
+        switch: false,
     })
+}
+
+fn real(path: &Path) -> PathBuf {
+    polyio::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_same_folder(a: &Path, b: &Path) -> bool {
+    same_folder(&real(a), &real(b))
+}
+
+#[cfg(unix)]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => a == b,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 /// `on_copied` is handed the bytes written and the total to write, throttled to
@@ -182,12 +222,13 @@ pub async fn relocate(
         return Err(reason);
     }
 
+    if plan.switch {
+        return switch(state, plan).await;
+    }
+
     let _in_progress = InProgress::begin();
 
-    drop_materialized_content(state).await;
-
-    let skip = skipped_names(&plan.from);
-    let found = collect(&plan.from, &skip).await?;
+    let found = source_tree(state, &plan.from).await?;
 
     polyio::create_dir_all(&plan.to)
         .await
@@ -225,6 +266,60 @@ pub async fn relocate(
         to: plan.to.clone(),
         bytes: copied,
         skipped_links: found.links.len(),
+        switched: false,
+    })
+}
+
+async fn source_tree(state: &LauncherState, from: &Path) -> Result<Found, String> {
+    let adopted = state.settings.read().data_dir_adopted;
+    if !adopted {
+        drop_materialized_content(state).await;
+    }
+
+    let mut found = collect(from, &skipped_names(from)).await?;
+    refuse_nested(from, &found)?;
+    if adopted {
+        found.leave_out(&materialized_paths(state, from).await);
+    }
+
+    Ok(found)
+}
+
+async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<RelocationOutcome, String> {
+    if !data_dir::holds_game_data(&plan.to) || incomplete(&plan.to) {
+        return Err(format!(
+            "{} no longer holds OneClient game data.",
+            plan.to.display()
+        ));
+    }
+
+    let (settled, previous, adopted) = {
+        let mut settings = state.settings.write();
+        (
+            settings.data_dir.replace(plan.to.clone()),
+            settings.previous_data_dir.take(),
+            std::mem::replace(&mut settings.data_dir_adopted, true),
+        )
+    };
+
+    if let Err(err) = save_current_settings(&state.settings).await {
+        let mut settings = state.settings.write();
+        settings.data_dir = settled;
+        settings.previous_data_dir = previous;
+        settings.data_dir_adopted = adopted;
+        return Err(format!("Couldn't save your settings: {err}"));
+    }
+
+    tracing::info!(
+        path = %plan.to.display(),
+        "switched to an existing data folder; a restart picks it up"
+    );
+
+    Ok(RelocationOutcome {
+        to: plan.to.clone(),
+        bytes: 0,
+        skipped_links: 0,
+        switched: true,
     })
 }
 
@@ -256,8 +351,15 @@ pub async fn discard_leftovers(state: &LauncherState) -> Result<u64, String> {
         return Err("That is the folder you are using now.".to_string());
     }
 
+    let mut keep = config_owned_names(&old);
+    for name in [paths::SETTINGS_FILE, paths::AUTH_FILE].map(OsString::from) {
+        if old.join(&name).exists() && !keep.contains(&name) {
+            keep.push(name);
+        }
+    }
+    let found = collect(&old, &keep).await?;
+    refuse_nested(&old, &found)?;
     let freed = dir_size(&old).await;
-    let keep = config_owned_names(&old);
 
     if keep.is_empty() {
         polyio::remove_dir_all(&old)
@@ -439,6 +541,11 @@ fn busy_reason(state: &LauncherState) -> Option<String> {
 fn skipped_names(from: &Path) -> Vec<OsString> {
     let mut names = database_names();
     names.extend(config_owned_names(from));
+    for name in [paths::SETTINGS_FILE, paths::AUTH_FILE].map(OsString::from) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
     names
 }
 
@@ -475,7 +582,7 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
     }
 }
 
-async fn drop_materialized_content(state: &LauncherState) {
+async fn manifest_dirs(state: &LauncherState) -> (Vec<(PathBuf, &'static str)>, Vec<PathBuf>) {
     let mut dirs = Vec::new();
     let mut shared_dirs: Vec<_> = paths::shared_minecraft_dir().into_iter().collect();
 
@@ -498,10 +605,7 @@ async fn drop_materialized_content(state: &LauncherState) {
                 if cluster.uses_dedicated_dir()
                     && let Ok(dir) = cluster.game_dir()
                 {
-                    {
-                        let _manifest = manifest::lock().await;
-                        crate::game::unlink_shared_packs(&dir).await;
-                    }
+                    dirs.push((dir.clone(), manifest::SHARED_PACKS_MANIFEST_NAME));
                     dirs.push((dir, manifest::MANIFEST_NAME));
                 }
             }
@@ -516,7 +620,19 @@ async fn drop_materialized_content(state: &LauncherState) {
         dirs.push((shared.clone(), manifest::GLOBAL_MANIFEST_NAME));
     }
 
+    (dirs, shared_dirs)
+}
+
+async fn drop_materialized_content(state: &LauncherState) {
+    let (dirs, shared_dirs) = manifest_dirs(state).await;
+
     for (dir, manifest_name) in dirs {
+        if manifest_name == manifest::SHARED_PACKS_MANIFEST_NAME {
+            let _manifest = manifest::lock().await;
+            crate::game::unlink_shared_packs(&dir).await;
+            continue;
+        }
+
         let Some(loaded) = manifest::load(&dir, manifest_name).await else {
             continue;
         };
@@ -538,12 +654,57 @@ async fn drop_materialized_content(state: &LauncherState) {
     }
 }
 
+async fn materialized_paths(state: &LauncherState, root: &Path) -> Vec<PathBuf> {
+    let (dirs, _) = manifest_dirs(state).await;
+    let mut out = Vec::new();
+
+    for (dir, manifest_name) in dirs {
+        let Ok(base) = dir.strip_prefix(root) else {
+            continue;
+        };
+
+        if let Some(loaded) = manifest::load(&dir, manifest_name).await {
+            for entry in &loaded.entries {
+                let mut path = base.to_path_buf();
+                path.extend(entry.path.split('/'));
+                out.push(path);
+            }
+        }
+        out.push(base.join(manifest_name));
+    }
+
+    out
+}
+
 #[derive(Debug, Default)]
 struct Found {
     dirs: Vec<PathBuf>,
     files: Vec<(PathBuf, u64)>,
     links: Vec<PathBuf>,
+    nested: Vec<PathBuf>,
     total: u64,
+}
+
+impl Found {
+    fn leave_out(&mut self, paths: &[PathBuf]) {
+        let kept = |path: &PathBuf| !paths.iter().any(|left| path.starts_with(left));
+
+        self.dirs.retain(kept);
+        self.links.retain(kept);
+        self.files.retain(|(path, _)| kept(path));
+        self.total = self.files.iter().map(|(_, size)| size).sum();
+    }
+}
+
+fn refuse_nested(root: &Path, found: &Found) -> Result<(), String> {
+    match found.nested.first() {
+        Some(nested) => Err(format!(
+            "{} holds another OneClient data folder ({}). Move that folder out of it first.",
+            root.display(),
+            root.join(nested).display()
+        )),
+        None => Ok(()),
+    }
 }
 
 async fn collect(root: &Path, skip_top: &[OsString]) -> Result<Found, String> {
@@ -580,6 +741,10 @@ async fn collect(root: &Path, skip_top: &[OsString]) -> Result<Found, String> {
             }
 
             if file_type.is_dir() {
+                if data_dir::holds_game_data(&path) {
+                    found.nested.push(relative);
+                    continue;
+                }
                 found.dirs.push(relative);
                 stack.push((path, false));
             } else if file_type.is_file() {
@@ -793,7 +958,8 @@ async fn commit(state: &LauncherState, from: &Path, to: &Path) -> Result<(), Str
     {
         let mut settings = state.settings.write();
         settings.data_dir = Some(to.to_path_buf());
-        settings.previous_data_dir = Some(from.to_path_buf());
+        settings.previous_data_dir =
+            (!std::mem::take(&mut settings.data_dir_adopted)).then(|| from.to_path_buf());
     }
 
     save_current_settings(&state.settings)
@@ -858,8 +1024,11 @@ async fn remove_children_except(dir: &Path, keep: &[OsString]) -> Result<(), Str
 mod tests {
     use super::*;
 
+    static PLACED_FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn a_shared_folder_nobody_uses_forgets_its_links_too() {
+        let _placed = PLACED_FILES.lock().await;
         let state = crate::dev::ephemeral_state().await.unwrap();
         let group = state.clusters.create_shared_group("Emptied").await.unwrap();
         let dir = paths::shared_group_dir(Some(&group)).unwrap();
@@ -890,6 +1059,414 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_folder_already_holding_game_data_is_switched_to_rather_than_filled() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_switch");
+
+        let shared = root.join("Shared Games");
+        polyio::create_dir_all(shared.join("clusters"))
+            .await
+            .unwrap();
+        data_dir::write_test_database(&shared).await;
+
+        let planned = plan(&state, &shared).await.unwrap();
+        assert!(
+            planned.switch,
+            "another install's data folder is used as it stands"
+        );
+        assert_eq!(planned.to, shared);
+        assert_eq!(planned.bytes, 0, "nothing is copied over its database");
+
+        let stale = root.join("Old Games");
+        state.settings.write().previous_data_dir = Some(stale.clone());
+        let outcome = relocate(&state, &planned, |_, _| {}).await.unwrap();
+        assert!(outcome.switched);
+        assert_eq!(outcome.bytes, 0);
+        {
+            let settings = state.settings.read();
+            assert_eq!(settings.data_dir.as_deref(), Some(shared.as_path()));
+            assert_eq!(
+                settings.previous_data_dir, None,
+                "nothing is offered for deletion after a switch"
+            );
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(&shared)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["clusters", paths::DATABASE_FILE]);
+        assert!(!stale.exists());
+
+        let unrelated = root.join(data_dir::FOLDER_NAME);
+        polyio::create_dir_all(&unrelated).await.unwrap();
+        polyio::write(unrelated.join("holiday.jpg"), b"mine".as_slice())
+            .await
+            .unwrap();
+
+        assert!(
+            plan(&state, &unrelated).await.is_err(),
+            "a folder with someone else's files in it is still refused"
+        );
+    }
+
+    fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let bytes = if meta.is_file() {
+                    std::fs::read(&path).unwrap()
+                } else {
+                    stack.push(path.clone());
+                    Vec::new()
+                };
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                out.push((relative, bytes, meta.modified().unwrap()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn switching_folders_writes_nothing_but_this_installs_settings() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_switch_untouched");
+
+        let shared = root.join("Shared Games");
+        for (file, bytes) in [
+            ("clusters/1.21.11 Fabric/mods/sodium.jar", b"jar".as_slice()),
+            ("clusters/1.21.11 Fabric/saves/w/level.dat", b"world"),
+            ("clusters/1.21.11 Fabric/.oneclient-mods.json", b"{}"),
+            ("metadata/packages/mod/modrinth/sodium/1/sodium.jar", b"jar"),
+            ("metadata/java/jdk/bin/java", b"java"),
+            (paths::SETTINGS_FILE, b"{\"theirs\":true}"),
+            (paths::AUTH_FILE, b"{\"accounts\":[]}"),
+        ] {
+            let path = shared.join(file);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(&path, bytes).await.unwrap();
+        }
+        oneclient_db::connect(shared.join(paths::DATABASE_FILE))
+            .await
+            .unwrap()
+            .close()
+            .await;
+        let before = snapshot(&shared);
+
+        let planned = plan(&state, &shared).await.unwrap();
+        assert_eq!(snapshot(&shared), before, "planning changed the folder");
+        assert!(planned.switch);
+
+        let settings_file = paths::settings_file().unwrap();
+        polyio::remove_file(&settings_file).await.ok();
+        relocate(&state, &planned, |_, _| {}).await.unwrap();
+
+        assert_eq!(snapshot(&shared), before, "switching changed the folder");
+        assert!(
+            !settings_file.starts_with(&shared),
+            "this install's settings live outside the shared folder"
+        );
+        assert!(settings_file.is_file(), "the switch is saved");
+    }
+
+    #[tokio::test]
+    async fn the_folder_left_behind_can_be_switched_back_to() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_switch_back");
+
+        let old = root.join("Old Games");
+        polyio::create_dir_all(&old).await.unwrap();
+        data_dir::write_test_database(&old).await;
+        state.settings.write().previous_data_dir = Some(old.clone());
+
+        let other = root.join("Other Games");
+        polyio::create_dir_all(&other).await.unwrap();
+        data_dir::write_test_database(&other).await;
+        let refused = plan(&state, &other).await.unwrap_err();
+        assert!(refused.starts_with("Clear the"), "{refused}");
+
+        let planned = plan(&state, &old).await.unwrap();
+        assert!(planned.switch);
+        relocate(&state, &planned, |_, _| {}).await.unwrap();
+        assert_eq!(state.settings.read().previous_data_dir, None);
+        assert!(old.join(paths::DATABASE_FILE).is_file());
+    }
+
+    #[tokio::test]
+    async fn the_same_folder_under_another_spelling_is_caught() {
+        let root = polyio::testing::ScratchDir::new("relocate_same_folder");
+        let data = root.join("Games");
+        let inner = data.join("clusters");
+        polyio::create_dir_all(&inner).await.unwrap();
+
+        assert!(is_same_folder(&data, &data));
+        assert!(is_same_folder(&data, &inner.join("..")));
+        assert!(!is_same_folder(&data, &inner));
+        assert!(!is_same_folder(&root.join("Other"), &data));
+
+        let recased = root.join("GAMES");
+        if recased.exists() {
+            assert!(
+                is_same_folder(&recased, &data),
+                "a case-insensitive drive opens the same folder under either case"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&data, &link).unwrap();
+            assert!(is_same_folder(&link, &data));
+            assert!(!is_same_folder(&link, &inner));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_game_data_folder_nested_with_the_current_one_is_switched_to() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_nested_switch");
+
+        let outer = root.join("OneClient");
+        let inner = outer.join("Client").join("OneClient");
+        polyio::create_dir_all(&inner).await.unwrap();
+        data_dir::write_test_database(&outer).await;
+        data_dir::write_test_database(&inner).await;
+
+        for (from, to) in [(&inner, &outer), (&outer, &inner)] {
+            let checked = data_dir::check(to).await.unwrap();
+            let planned = weigh(&state, from.clone(), checked, &[]).await.unwrap();
+            assert!(planned.switch, "{} from {}", to.display(), from.display());
+            assert_eq!(&planned.to, to);
+            assert_eq!(planned.bytes, 0);
+        }
+
+        let checked = data_dir::check(&outer).await.unwrap();
+        assert!(
+            weigh(&state, outer.join("."), checked, &[]).await.is_err(),
+            "the folder in use is still refused"
+        );
+
+        let empty = inner.join("New");
+        polyio::create_dir_all(&empty).await.unwrap();
+        let checked = data_dir::check(&empty).await.unwrap();
+        assert!(
+            weigh(&state, inner.clone(), checked, &[]).await.is_err(),
+            "a copy into a folder inside the current one is still refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_data_folder_nested_inside_is_never_copied_or_cleared() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_nested_keep");
+
+        let outer = root.join("OneClient");
+        let inner = outer.join("Client").join("OneClient");
+        for (dir, file) in [
+            (&outer, "clusters/a/mods/a.jar"),
+            (&inner, "clusters/b/saves/w/level.dat"),
+        ] {
+            let path = dir.join(file);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(&path, b"data".as_slice()).await.unwrap();
+            data_dir::write_test_database(dir).await;
+        }
+
+        let found = collect(&outer, &[]).await.unwrap();
+        let mut files: Vec<_> = found.files.iter().map(|(path, _)| path.clone()).collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                PathBuf::from("clusters/a/mods/a.jar"),
+                PathBuf::from(paths::DATABASE_FILE)
+            ]
+        );
+        assert_eq!(found.nested, [PathBuf::from("Client/OneClient")]);
+        assert!(
+            found
+                .dirs
+                .iter()
+                .all(|dir| !dir.starts_with("Client/OneClient")),
+            "nothing inside the other install is recreated at the destination"
+        );
+
+        let to = root.join("Moved");
+        let checked = data_dir::check(&to).await.unwrap();
+        let refused = weigh(&state, outer.clone(), checked, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("another OneClient data folder"),
+            "{refused}"
+        );
+
+        state.settings.write().previous_data_dir = Some(outer.clone());
+        let refused = discard_leftovers(&state).await.unwrap_err();
+        assert!(
+            refused.contains("another OneClient data folder"),
+            "{refused}"
+        );
+        assert_eq!(
+            state.settings.read().previous_data_dir.as_deref(),
+            Some(outer.as_path())
+        );
+        for kept in [
+            outer.join("clusters/a/mods/a.jar"),
+            outer.join(paths::DATABASE_FILE),
+            inner.join("clusters/b/saves/w/level.dat"),
+            inner.join(paths::DATABASE_FILE),
+        ] {
+            assert!(kept.is_file(), "{} was removed", kept.display());
+        }
+
+        polyio::remove_file(inner.join(paths::DATABASE_FILE))
+            .await
+            .unwrap();
+        assert!(collect(&outer, &[]).await.unwrap().nested.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clearing_an_old_folder_keeps_another_installs_settings_and_sign_in() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_discard_keeps_config");
+
+        let old = root.join("Shared Games");
+        polyio::create_dir_all(old.join("clusters/a"))
+            .await
+            .unwrap();
+        for name in [paths::DATABASE_FILE, paths::SETTINGS_FILE, paths::AUTH_FILE] {
+            polyio::write(old.join(name), b"x".as_slice())
+                .await
+                .unwrap();
+        }
+        state.settings.write().previous_data_dir = Some(old.clone());
+
+        discard_leftovers(&state).await.unwrap();
+
+        let mut entries: Vec<_> = std::fs::read_dir(&old)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, [paths::AUTH_FILE, paths::SETTINGS_FILE]);
+        assert_eq!(state.settings.read().previous_data_dir, None);
+    }
+
+    #[test]
+    fn another_installs_settings_and_sign_in_are_never_copied() {
+        let skipped = skipped_names(Path::new("Adopted"));
+
+        for name in [paths::SETTINGS_FILE, paths::AUTH_FILE] {
+            assert!(skipped.contains(&OsString::from(name)), "{name} was copied");
+        }
+    }
+
+    #[tokio::test]
+    async fn moving_off_an_adopted_folder_never_offers_to_delete_it() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_adopted_leftovers");
+
+        let shared = root.join("Shared Games");
+        for file in [
+            "clusters/1.21.11 Fabric/mods/sodium.jar",
+            "clusters/1.21.11 Fabric/saves/w/level.dat",
+            paths::SETTINGS_FILE,
+            paths::AUTH_FILE,
+        ] {
+            let path = shared.join(file);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(&path, b"theirs".as_slice()).await.unwrap();
+        }
+        data_dir::write_test_database(&shared).await;
+        let before = snapshot(&shared);
+
+        let planned = plan(&state, &shared).await.unwrap();
+        relocate(&state, &planned, |_, _| {}).await.unwrap();
+        assert!(state.settings.read().data_dir_adopted);
+
+        let home = root.join("Home");
+        commit(&state, &shared, &home).await.unwrap();
+        {
+            let settings = state.settings.read();
+            assert_eq!(settings.data_dir.as_deref(), Some(home.as_path()));
+            assert_eq!(
+                settings.previous_data_dir, None,
+                "the other install still uses the folder it was moved from"
+            );
+            assert!(
+                !settings.data_dir_adopted,
+                "the new folder is this install's own"
+            );
+        }
+        assert_eq!(discard_leftovers(&state).await.unwrap(), 0);
+        assert_eq!(snapshot(&shared), before, "the adopted folder was touched");
+
+        let next = root.join("Next");
+        commit(&state, &home, &next).await.unwrap();
+        assert_eq!(
+            state.settings.read().previous_data_dir.as_deref(),
+            Some(home.as_path()),
+            "a folder this install filled itself is still offered for clearing"
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_off_an_adopted_folder_leaves_its_placed_files_alone() {
+        let _placed = PLACED_FILES.lock().await;
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let from = paths::data_dir().unwrap().to_path_buf();
+        let shared = paths::shared_minecraft_dir().unwrap();
+        for (file, bytes) in [
+            ("resourcepacks/placed.zip", b"placed".as_slice()),
+            ("resourcepacks/own.zip", b"own".as_slice()),
+        ] {
+            let path = shared.join(file);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(&path, bytes).await.unwrap();
+        }
+        manifest::save(
+            &shared,
+            manifest::GLOBAL_MANIFEST_NAME,
+            &manifest::MaterializedManifest::new(
+                1,
+                vec![manifest::ManifestEntry {
+                    path: "resourcepacks/placed.zip".to_string(),
+                    hash: "abc".to_string(),
+                    stamp: None,
+                }],
+            ),
+        )
+        .await;
+        state.settings.write().data_dir_adopted = true;
+        let before = snapshot(&shared);
+
+        let found = source_tree(&state, &from).await.unwrap();
+
+        assert_eq!(snapshot(&shared), before, "the adopted folder was touched");
+        let base = shared.strip_prefix(&from).unwrap();
+        let copies = |relative: &str| {
+            let path = base.join(relative);
+            found.files.iter().any(|(file, _)| *file == path)
+        };
+        assert!(copies("resourcepacks/own.zip"));
+        assert!(!copies("resourcepacks/placed.zip"));
+        assert!(!copies(manifest::GLOBAL_MANIFEST_NAME));
     }
 
     #[test]

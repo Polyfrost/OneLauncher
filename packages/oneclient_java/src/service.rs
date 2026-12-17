@@ -77,6 +77,9 @@ impl JavaService {
     pub async fn list_runtimes(&self) -> JavaResult<Vec<JavaRuntime>> {
         let mut runtimes = Vec::new();
         for runtime in self.store.list().await? {
+            if recorded_by_other_os(&runtime) {
+                continue;
+            }
             if runtime.probe_version == PROBE_VERSION && Path::new(&runtime.absolute_path).is_file()
             {
                 runtimes.push(runtime);
@@ -116,7 +119,24 @@ impl JavaService {
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
+    pub async fn pinned_major(&self, java_path: Option<&str>) -> JavaResult<Option<u32>> {
+        let Some(path) = java_path else {
+            return Ok(None);
+        };
+        Ok(self
+            .store
+            .get_by_path(path)
+            .await?
+            .filter(recorded_by_other_os)
+            .map(|runtime| runtime.major))
+    }
+
+    #[tracing::instrument(level = "debug", skip(self))]
     async fn revalidate(&self, runtime: JavaRuntime) -> JavaResult<Option<JavaRuntime>> {
+        if recorded_by_other_os(&runtime) {
+            return Ok(None);
+        }
+
         #[cfg(unix)]
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
@@ -840,6 +860,10 @@ fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
     }
 }
 
+fn recorded_by_other_os(runtime: &JavaRuntime) -> bool {
+    !Path::new(&runtime.absolute_path).is_absolute()
+}
+
 /// A located runtime displaces a recorded one by being a fixed build
 /// first, a native one second and a JDK third
 fn displaces(info: &JavaCheckInfo, runtime: &JavaRuntime) -> bool {
@@ -915,13 +939,20 @@ pub(crate) fn parse_major_version(version: &str) -> Result<u32, JavaError> {
 
 #[cfg(test)]
 mod tests {
+    use oneclient_common::paths;
+
     use super::*;
 
     #[tokio::test]
     async fn a_stale_probe_with_a_missing_executable_is_forgotten() {
         let store = crate::store::MemoryJavaStore::new();
+        let missing = paths::java_dir()
+            .unwrap()
+            .join("zulu25-missing")
+            .join("bin")
+            .join("java");
         let runtime = JavaRuntime {
-            absolute_path: "/oneclient/missing/bin/java".into(),
+            absolute_path: missing.to_string_lossy().into_owned(),
             major: 25,
             version: "25.0.5".into(),
             vendor: JavaVendor::Zulu,
@@ -938,6 +969,50 @@ mod tests {
 
         assert!(service.revalidate(runtime).await.unwrap().is_none());
         assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_runtime_recorded_by_the_other_os_is_skipped_but_kept() {
+        let foreign = if cfg!(windows) {
+            "/mnt/shared/OneClient/metadata/java/zulu21-linux_x64/bin/java"
+        } else {
+            r"D:\OneClient\metadata\java\zulu21-win_x64\bin\javaw.exe"
+        };
+        let store = crate::store::MemoryJavaStore::new();
+        for probe_version in [PROBE_VERSION, PROBE_VERSION - 1] {
+            store
+                .upsert(&JavaRuntime {
+                    absolute_path: foreign.into(),
+                    major: 21,
+                    version: "21.0.5".into(),
+                    vendor: JavaVendor::Zulu,
+                    os_arch: "amd64".into(),
+                    is_jdk: true,
+                    probe_version,
+                })
+                .await
+                .unwrap();
+
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let events = EventBus::new(tx);
+            let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+            let service = JavaService::new(store.clone(), net, events);
+
+            assert!(service.list_runtimes().await.unwrap().is_empty());
+            assert!(
+                service
+                    .runtime_for_profile(Some(foreign))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(service.pinned_major(Some(foreign)).await.unwrap(), Some(21));
+            assert_eq!(
+                store.list().await.unwrap().len(),
+                1,
+                "the other OS still launches with it"
+            );
+        }
     }
 
     #[tokio::test]
@@ -977,7 +1052,7 @@ mod tests {
             .into_iter()
             .map(|runtime| runtime.absolute_path)
             .collect();
-        assert_eq!(listed, [kept.clone()]);
+        assert_eq!(listed, std::slice::from_ref(&kept));
         let recorded: Vec<String> = store
             .list()
             .await

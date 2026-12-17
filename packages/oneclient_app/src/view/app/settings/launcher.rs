@@ -439,7 +439,11 @@ fn confirm_move(
                 .child(Icon::new(IconType::FolderDownload).size(20.))
                 .child(
                     label()
-                        .text(t("oneclient.settings.launcher.move.title"))
+                        .text(if planned.switch {
+                            t("oneclient.settings.launcher.switch.title")
+                        } else {
+                            t("oneclient.settings.launcher.move.title")
+                        })
                         .font_size(text_size(16.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .color(colors::fg_primary()),
@@ -452,8 +456,10 @@ fn confirm_move(
         .child(path_block(
             t("oneclient.settings.launcher.move.to"),
             &planned.to,
-        ))
-        .child(
+        ));
+
+    if !planned.switch {
+        card = card.child(
             label()
                 .text(match free_after {
                     Some(free) => tf(
@@ -468,6 +474,7 @@ fn confirm_move(
                 .font_size(text_size(12.))
                 .color(colors::fg_secondary()),
         );
+    }
 
     if let Some(warning) = planned.warning.clone() {
         card = card.child(note(warning, colors::code_warn()));
@@ -476,7 +483,11 @@ fn confirm_move(
     card = card
         .child(
             label()
-                .text(t("oneclient.settings.launcher.move.explanation"))
+                .text(if planned.switch {
+                    t("oneclient.settings.launcher.switch.explanation")
+                } else {
+                    t("oneclient.settings.launcher.move.explanation")
+                })
                 .font_size(text_size(12.))
                 .max_lines(4)
                 .color(colors::fg_secondary()),
@@ -501,7 +512,11 @@ fn confirm_move(
                             pending.set(None);
                             let _ = RouterContext::get().replace(Route::Relocating {});
                         })
-                        .text(t("oneclient.settings.launcher.move.confirm")),
+                        .text(if planned.switch {
+                            t("oneclient.settings.launcher.switch.confirm")
+                        } else {
+                            t("oneclient.settings.launcher.move.confirm")
+                        }),
                 ),
         );
 

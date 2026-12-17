@@ -435,7 +435,14 @@ async fn start(
                     );
                     runtime.major
                 }
-                None => required_major.ok_or(GameError::MissingJavaVersion)?,
+                None => match state
+                    .java
+                    .pinned_major(profile.java_path.as_deref())
+                    .await?
+                {
+                    Some(major) => major,
+                    None => required_major.ok_or(GameError::MissingJavaVersion)?,
+                },
             };
 
             state

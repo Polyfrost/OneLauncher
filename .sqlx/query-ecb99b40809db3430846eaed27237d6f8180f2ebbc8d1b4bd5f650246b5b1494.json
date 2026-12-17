@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n\t\tSELECT name, java_path, resolution, force_fullscreen, mem_max, launch_args, game_args, launch_env,\n\t\t       hook_pre, hook_wrapper, hook_post, os_extra, browser_update_mode, copy_mod_files\n\t\tFROM setting_profiles\n\t\tWHERE name = ?\n\t\t",
+  "query": "\n\t\tSELECT p.name, p.java_path, p.resolution, p.force_fullscreen, p.mem_max, p.launch_args, p.game_args,\n\t\t       CASE WHEN o.os IS NULL THEN p.launch_env ELSE o.launch_env END AS launch_env,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_pre ELSE o.hook_pre END AS hook_pre,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_wrapper ELSE o.hook_wrapper END AS hook_wrapper,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_post ELSE o.hook_post END AS hook_post,\n\t\t       p.os_extra, p.browser_update_mode, p.copy_mod_files\n\t\tFROM setting_profiles p\n\t\tLEFT JOIN setting_profile_os_commands o ON o.profile_name = p.name AND o.os = ?\n\t\tWHERE p.name = ?\n\t\t",
   "describe": {
     "columns": [
       {
@@ -84,45 +84,25 @@
         "name": "launch_env",
         "ordinal": 7,
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "setting_profiles",
-            "name": "launch_env"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "hook_pre",
         "ordinal": 8,
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "setting_profiles",
-            "name": "hook_pre"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "hook_wrapper",
         "ordinal": 9,
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "setting_profiles",
-            "name": "hook_wrapper"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "hook_post",
         "ordinal": 10,
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "setting_profiles",
-            "name": "hook_post"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "os_extra",
@@ -159,7 +139,7 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 2
     },
     "nullable": [
       false,
@@ -178,5 +158,5 @@
       true
     ]
   },
-  "hash": "8c629168ace376e9779ba4a648a07fa36304361bed66a8f4bc0ccd9d35c12eb1"
+  "hash": "ecb99b40809db3430846eaed27237d6f8180f2ebbc8d1b4bd5f650246b5b1494"
 }

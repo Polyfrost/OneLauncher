@@ -263,7 +263,7 @@ const NATIVE_SUFFIXES: &[&str] = if cfg!(windows) {
     &[".so"]
 };
 
-pub fn is_native_file(name: &str) -> bool {
+fn is_native_file(name: &str) -> bool {
     NATIVE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 

@@ -852,8 +852,10 @@ fn package_list(
                         key: DiffKey::None,
                     }
                     .key(format!(
-                        "dependency:{}:{}",
-                        plan.source_cluster_id, dependency.project.id
+                        "dependency:{}:{}:{}",
+                        plan.source_cluster_id,
+                        dependency.project.id,
+                        dependency.version.version_id
                     ))
                     .into_element(),
                 );
@@ -879,7 +881,10 @@ fn package_list(
         ));
 
         if open {
-            if !cross_loader {
+            let waitlisted = skipped.iter().any(|skip| {
+                skip.reason == SkipReason::NoCompatibleVersion && skip.bridged.is_none()
+            });
+            if !cross_loader && waitlisted {
                 scroll = scroll.child(
                     label()
                         .text(tf(
@@ -908,7 +913,7 @@ fn package_list(
                     }
                     .key(format!(
                         "skip:{}:{}",
-                        plan.source_cluster_id, skip.project_id
+                        plan.source_cluster_id, skip.source_hash
                     ))
                     .into_element(),
                 );
@@ -963,6 +968,9 @@ fn reason_text(reason: SkipReason, mc_version: &str) -> String {
         SkipReason::MissingDependency => {
             t("oneclient.components.release_migration.reason.missing_dependency").to_string()
         }
+        SkipReason::NeedsBridge => {
+            t("oneclient.components.release_migration.reason.needs_bridge").to_string()
+        }
     }
 }
 
@@ -975,6 +983,7 @@ fn most_common_reason(skipped: &[&ReleaseMigrationSkip]) -> Option<SkipReason> {
         SkipReason::NoCompatibleVersion,
         SkipReason::MissingDependency,
         SkipReason::ProviderUnavailable,
+        SkipReason::NeedsBridge,
     ]
     .into_iter()
     .filter(|reason| counts.contains_key(reason))

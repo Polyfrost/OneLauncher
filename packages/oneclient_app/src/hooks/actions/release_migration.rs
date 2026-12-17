@@ -132,6 +132,7 @@ fn fake_package(
         project_id: project_id.to_string(),
         content_type,
         display_name: name.to_string(),
+        bridged: None,
         version: fake_version(name, project_id, 2_400_000),
         version_name: "1.0.0".to_string(),
         size: 2_400_000,
@@ -146,6 +147,7 @@ fn fake_skip(name: &str, project_id: &str, reason: SkipReason) -> ReleaseMigrati
         project_id: project_id.to_string(),
         content_type: ContentType::Mod,
         display_name: name.to_string(),
+        bridged: None,
         reason,
     }
 }
@@ -157,6 +159,7 @@ fn fake_dependency(
 ) -> ReleaseMigrationDependency {
     let now = chrono::Utc::now();
     ReleaseMigrationDependency {
+        bridged: None,
         provider: ProviderId::Modrinth,
         project: ProjectDetail {
             id: project_id.to_string(),

@@ -8,11 +8,13 @@ use oneclient_common::domain::GameLoader;
 use oneclient_cluster::{Cluster, SYNCED_SETTINGS};
 use oneclient_common::version::parse_mc_version;
 use oneclient_content::bundles::bundle_override_paths;
+use oneclient_content::packages::bridge::{Bridge, Bridging};
 use oneclient_content::packages::release_migration::{
-    ReleaseMigrationPackage, ReleaseMigrationPlan, SkipReason, add_to_waitlist,
-    apply_release_migration_dependency, apply_release_migration_package, has_migratable_packages,
-    has_packages_to_migrate,
+    ReleaseMigrationDependency, ReleaseMigrationPackage, ReleaseMigrationPlan, SkipReason,
+    add_to_waitlist, apply_release_migration_dependency, apply_release_migration_package,
+    has_migratable_packages, has_packages_to_migrate,
 };
+use oneclient_content::packages::store::PackageStore;
 
 use crate::LauncherResult;
 use crate::state::LauncherState;
@@ -688,7 +690,9 @@ pub async fn migrate_release_packages(
                 .collect(),
             plan.unavailable
                 .iter()
-                .filter(|skip| skip.reason == SkipReason::NoCompatibleVersion)
+                .filter(|skip| {
+                    skip.reason == SkipReason::NoCompatibleVersion && skip.bridged.is_none()
+                })
                 .cloned()
                 .collect(),
         ),
@@ -706,57 +710,133 @@ pub async fn migrate_release_packages(
 
     let mut migrated = 0usize;
     let mut blocked: HashSet<String> = HashSet::new();
-    for (dependency, enabled) in &dependencies {
+
+    let (bridge_packages, packages): (Vec<_>, Vec<_>) = packages
+        .iter()
+        .partition(|package| Bridge::of_project(package.provider, &package.project_id).is_some());
+
+    let apply_package = async |package: &ReleaseMigrationPackage| {
+        let child = session.child(
+            package.display_name.clone(),
+            1,
+            oneclient_events::TaskCategory::Packages,
+        );
+        let applied =
+            apply_release_migration_package(target.id, package, Some(&child), &content).await;
+        child.finish();
+        match applied {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(
+                    package = %package.display_name,
+                    error = %err,
+                    "release migration failed for package"
+                );
+                false
+            }
+        }
+    };
+
+    let apply_dependency = async |dependency: &ReleaseMigrationDependency, enabled: bool| {
         let child = session.child(
             dependency.project.name.clone(),
             1,
             oneclient_events::TaskCategory::Packages,
         );
-        match apply_release_migration_dependency(
+        let applied = apply_release_migration_dependency(
             target.id,
             dependency,
-            *enabled,
+            enabled,
             Some(&child),
             &content,
         )
-        .await
-        {
-            Ok(_) => migrated += 1,
+        .await;
+        child.finish();
+        match applied {
+            Ok(_) => true,
             Err(err) => {
                 tracing::warn!(
                     dependency = %dependency.project.name,
                     error = %err,
                     "release migration failed for dependency"
                 );
-                blocked.extend(dependency.required_by.iter().cloned());
+                false
             }
         }
-        child.finish();
+    };
+
+    let skip_package = |package: &ReleaseMigrationPackage| {
+        tracing::warn!(
+            package = %package.display_name,
+            "skipping release migration for a package whose dependency or bridge is missing"
+        );
+        session
+            .child(
+                package.display_name.clone(),
+                1,
+                oneclient_events::TaskCategory::Packages,
+            )
+            .finish();
+    };
+
+    let (bridged_dependencies, native_dependencies): (Vec<_>, Vec<_>) = dependencies
+        .iter()
+        .partition(|(dependency, _)| dependency.bridged.is_some());
+
+    for (dependency, enabled) in native_dependencies {
+        if apply_dependency(dependency, *enabled).await {
+            migrated += 1;
+        } else {
+            blocked.extend(dependency.required_by.iter().cloned());
+        }
+    }
+
+    for package in &bridge_packages {
+        if blocked.contains(&package.source_hash) {
+            skip_package(package);
+            continue;
+        }
+        migrated += usize::from(apply_package(package).await);
+    }
+
+    let bridging = match PackageStore::get_cluster(target.id, &content).await {
+        Ok(cluster) => Bridging::of(&cluster),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the target's bridges, leaving bridged builds out");
+            Bridging::none()
+        }
+    };
+    let loads = |bridged: Option<GameLoader>| bridged.is_none_or(|build| bridging.carries(build));
+
+    for (dependency, enabled) in bridged_dependencies {
+        if !loads(dependency.bridged) {
+            tracing::warn!(
+                dependency = %dependency.project.name,
+                "skipping a bridged dependency, the target has no bridge for it"
+            );
+            session
+                .child(
+                    dependency.project.name.clone(),
+                    1,
+                    oneclient_events::TaskCategory::Packages,
+                )
+                .finish();
+            blocked.extend(dependency.required_by.iter().cloned());
+            continue;
+        }
+        if apply_dependency(dependency, *enabled).await {
+            migrated += 1;
+        } else {
+            blocked.extend(dependency.required_by.iter().cloned());
+        }
     }
 
     for package in &packages {
-        let child = session.child(
-            package.display_name.clone(),
-            1,
-            oneclient_events::TaskCategory::Packages,
-        );
-        if blocked.contains(&package.source_hash) {
-            tracing::warn!(
-                package = %package.display_name,
-                "skipping release migration for a package whose dependency failed"
-            );
-            child.finish();
+        if blocked.contains(&package.source_hash) || !loads(package.bridged) {
+            skip_package(package);
             continue;
         }
-        match apply_release_migration_package(target.id, package, Some(&child), &content).await {
-            Ok(_) => migrated += 1,
-            Err(err) => tracing::warn!(
-                package = %package.display_name,
-                error = %err,
-                "release migration failed for package"
-            ),
-        }
-        child.finish();
+        migrated += usize::from(apply_package(package).await);
     }
 
     if !waitlisted {

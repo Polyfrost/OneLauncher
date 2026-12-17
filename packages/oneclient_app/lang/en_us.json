@@ -1876,6 +1876,7 @@
   "oneclient.components.release_migration.nothing_in_tab": "Nothing here has a %s version yet. Check the other tabs.",
   "oneclient.components.release_migration.provider.local": "Local",
   "oneclient.components.release_migration.reason.missing_dependency": "Depends on a package that can't migrate",
+  "oneclient.components.release_migration.reason.needs_bridge": "Needs Kilt or Sinytra Connector in the new instance first",
   "oneclient.components.release_migration.reason.no_build": "No %s build yet",
   "oneclient.components.release_migration.reason.provider_unavailable": "Couldn't check its provider",
   "oneclient.components.release_migration.required_by": "Required by %s",

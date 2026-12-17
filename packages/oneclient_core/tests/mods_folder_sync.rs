@@ -974,12 +974,18 @@ impl BridgeJar {
     }
 }
 
-async fn bridge_cluster(
+struct SeededBridgeCluster {
+    cluster: Cluster,
+    fabric: String,
+    neoforge: String,
+}
+
+async fn seed_bridge_cluster(
     state: &LauncherState,
     name: &str,
     loader: GameLoader,
     bridge: Option<BridgeJar>,
-) -> Vec<String> {
+) -> SeededBridgeCluster {
     use oneclient_common::domain::ProviderId;
     use oneclient_db::dao::artifact as artifact_dao;
 
@@ -1056,6 +1062,23 @@ async fn bridge_cluster(
         .unwrap();
     }
 
+    SeededBridgeCluster {
+        cluster,
+        fabric,
+        neoforge,
+    }
+}
+
+async fn bridge_cluster(
+    state: &LauncherState,
+    name: &str,
+    loader: GameLoader,
+    bridge: Option<BridgeJar>,
+) -> Vec<String> {
+    let SeededBridgeCluster { cluster, .. } =
+        seed_bridge_cluster(state, name, loader, bridge).await;
+    let game_dir = cluster.game_dir().unwrap();
+    let cluster_dir = cluster.dir().unwrap();
     materialize_content(
         &state.services,
         &state.bundles,
@@ -1077,6 +1100,66 @@ async fn bridge_cluster(
     files
 }
 
+async fn linked_hashes(state: &LauncherState, cluster_id: i64) -> Vec<String> {
+    let ctx = state.services.content();
+    let mut hashes: Vec<String> = PackageStore::list_linked_artifacts(cluster_id, &ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|link| link.project_id.as_deref() == Some("G1hIVOrD"))
+        .map(|link| link.hash)
+        .collect();
+    hashes.sort();
+    hashes
+}
+
+async fn install_keeping(
+    state: &LauncherState,
+    seeded: &SeededBridgeCluster,
+    keep: &str,
+    loader: GameLoader,
+) -> Vec<String> {
+    let ctx = state.services.content();
+    let row = PackageStore::get_cluster(seeded.cluster.id, &ctx)
+        .await
+        .unwrap();
+    PackageStore::replace_other_versions(
+        &row,
+        oneclient_common::domain::ProviderId::Modrinth,
+        "G1hIVOrD",
+        (keep, ContentType::Mod, &[loader]),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    linked_hashes(state, seeded.cluster.id).await
+}
+
+#[tokio::test]
+async fn with_a_bridge_a_new_build_replaces_only_the_old_build_of_its_own_loader() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let seeded =
+        seed_bridge_cluster(&state, "Kilt", GameLoader::Fabric, Some(BridgeJar::Kilt)).await;
+    let mut both = vec![seeded.fabric.clone(), seeded.neoforge.clone()];
+    both.sort();
+    assert_eq!(linked_hashes(&state, seeded.cluster.id).await, both);
+
+    let after = install_keeping(&state, &seeded, &seeded.neoforge, GameLoader::NeoForge).await;
+    assert_eq!(after, both);
+    let after = install_keeping(&state, &seeded, &seeded.fabric, GameLoader::Fabric).await;
+    assert_eq!(after, both);
+}
+
+#[tokio::test]
+async fn without_a_bridge_a_new_build_replaces_the_old_one() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let seeded = seed_bridge_cluster(&state, "Plain", GameLoader::Fabric, None).await;
+
+    let after = install_keeping(&state, &seeded, &seeded.neoforge, GameLoader::NeoForge).await;
+    assert_eq!(after, [seeded.neoforge.clone()]);
+}
 #[tokio::test]
 async fn kilt_keeps_both_builds_of_a_mod_in_the_mods_folder() {
     let _shared_dir = SHARED_DIR.lock().await;

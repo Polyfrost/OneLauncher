@@ -20,6 +20,19 @@ impl Bridge {
     }
 
     #[must_use]
+    pub fn of_project(provider: ProviderId, project_id: &str) -> Option<Self> {
+        match (provider, project_id) {
+            (ProviderId::Modrinth, "t87XZEqv") | (ProviderId::CurseForge, "1295823") => {
+                Some(Self::Kilt)
+            }
+            (ProviderId::Modrinth, "u58R1TMW") | (ProviderId::CurseForge, "890127") => {
+                Some(Self::Connector)
+            }
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub const fn carrying(loader: GameLoader) -> Option<Self> {
         match loader {
             GameLoader::Forge | GameLoader::NeoForge => Some(Self::Kilt),
@@ -65,6 +78,14 @@ impl Bridging {
     }
 
     #[must_use]
+    pub fn with_bridges(mut self, bridges: impl IntoIterator<Item = Bridge>) -> Self {
+        for bridge in bridges {
+            self.bridges |= bridge.bit();
+        }
+        self
+    }
+
+    #[must_use]
     pub fn any(&self) -> bool {
         self.bridges != 0
     }
@@ -80,7 +101,8 @@ impl Bridging {
                 && self.legacy_forge)
     }
 
-    pub(crate) fn carries(&self, build: GameLoader) -> bool {
+    #[must_use]
+    pub fn carries(&self, build: GameLoader) -> bool {
         match self.loader {
             GameLoader::Fabric => {
                 self.has(Bridge::Kilt) && matches!(build, GameLoader::Forge | GameLoader::NeoForge)

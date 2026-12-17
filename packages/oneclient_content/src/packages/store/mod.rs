@@ -1032,7 +1032,7 @@ fn ensure_takes_mods(content_type: ContentType, cluster: &ClusterRow) -> Content
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::packages::types::PackageBody;
     use chrono::Utc;
@@ -1077,7 +1077,7 @@ mod tests {
         }
     }
 
-    fn cluster(loader: GameLoader, mc_version: &str) -> ClusterRow {
+    pub(crate) fn cluster(loader: GameLoader, mc_version: &str) -> ClusterRow {
         ClusterRow {
             id: 1,
             name: "c".into(),

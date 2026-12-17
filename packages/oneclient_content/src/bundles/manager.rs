@@ -578,4 +578,22 @@ mod tests {
         drop(publishing);
         assert!(read.await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn bundle_downloads_credit_the_modpack_for_their_game_version() {
+        let bundles = BundlesManager::new();
+        *bundles.manifest.write().await =
+            serde_json::from_str(r#"{"versions":{},"modrinthVersions":{"1.21.11":"zSLSxmnP"}}"#)
+                .unwrap();
+        let cluster = |mc_version| {
+            crate::packages::store::tests::cluster(GameLoader::Fabric, mc_version)
+        };
+
+        let known = bundles.download_meta(&cluster("1.21.11")).await;
+        assert_eq!(known.reason, Some(DownloadReason::Modpack));
+        assert_eq!(known.dependent_on.as_deref(), Some("zSLSxmnP"));
+
+        let unknown = bundles.download_meta(&cluster("1.8.9")).await;
+        assert_eq!(unknown.dependent_on, None);
+    }
 }

@@ -814,6 +814,61 @@ async fn cached_blocked_file(file: &BlockedFile, ctx: &ContentCtx) -> Option<Art
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn only_modrinth_packs_are_credited() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ContentCtx::new(
+            oneclient_db::connect(dir.dir_path().join("test.db"))
+                .await
+                .unwrap(),
+            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+            oneclient_events::EventBus::new(tx),
+            crate::packages::provider::PackageProviderRegistry::new(),
+            Default::default(),
+        );
+        for (provider, version_id, hash) in [
+            (ProviderId::Modrinth, "zSLSxmnP", "aaaa"),
+            (ProviderId::CurseForge, "123456", "bbbb"),
+        ] {
+            artifact_dao::insert_artifact(
+                &ctx.db,
+                hash,
+                ContentType::Modpack as i64,
+                hash,
+                "pack.mrpack",
+                None,
+            )
+            .await
+            .unwrap();
+            artifact_dao::upsert_provider_release(
+                &ctx.db,
+                provider as i64,
+                "pack",
+                version_id,
+                hash,
+                "Pack",
+                "1.0",
+                None,
+                "[]",
+                "[]",
+            )
+            .await
+            .unwrap();
+        }
+        let cluster = store::tests::cluster(oneclient_common::domain::GameLoader::Fabric, "1.21.11");
+        let dependent_on = async |hash| {
+            modpack_download_meta(&cluster, hash, &ctx)
+                .await
+                .dependent_on
+        };
+
+        assert_eq!(dependent_on(Some("aaaa")).await.as_deref(), Some("zSLSxmnP"));
+        assert_eq!(dependent_on(Some("bbbb")).await, None);
+        assert_eq!(dependent_on(Some("cccc")).await, None);
+        assert_eq!(dependent_on(None).await, None);
+    }
+
     fn blocked(sha1: &str, size: u64) -> BlockedFile {
         BlockedFile {
             project_id: "1".into(),

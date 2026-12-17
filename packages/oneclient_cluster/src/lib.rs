@@ -14,6 +14,7 @@ pub mod logs;
 pub mod pack_meta;
 pub mod naming;
 pub mod profiles;
+pub mod rebase;
 pub mod schematics;
 pub mod screenshots;
 pub mod worlds;

@@ -168,6 +168,7 @@ pub async fn import_game_dir(
 
     polyio::create_dir_all(&dest).await?;
     polyio::copy_dir(&src, &dest, IMPORT_EXCLUDE_TOP).await?;
+    super::rebase_config_paths(&src, &dest).await;
 
     Ok(())
 }

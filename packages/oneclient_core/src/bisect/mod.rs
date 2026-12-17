@@ -570,10 +570,6 @@ pub async fn start_bisect(
         .collect();
     all.sort_by(|a, b| a.hash.cmp(&b.hash));
     all.dedup_by(|a, b| a.hash == b.hash);
-    if all.iter().filter(|info| info.enabled).count() < 2 {
-        return Err(BisectError::TooFewMods.into());
-    }
-
     let total = all.len() as u64 + 2;
     for (read, info) in all.iter().enumerate() {
         progress("Reading mods", read as u64, total);
@@ -616,6 +612,9 @@ pub async fn start_bisect(
         if let Some(flags) = saved.flags.get_mut(&info.hash) {
             flags.required = true;
         }
+    }
+    if saved.candidates().len() < 2 {
+        return Err(BisectError::TooFewMods.into());
     }
 
     for loser in duplicate_losers(&all) {

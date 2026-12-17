@@ -37,6 +37,7 @@ use crate::bundles::types::{
 };
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use crate::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
 use crate::packages::store::{DownloadMeta, PackageStore};
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -359,7 +360,7 @@ async fn check_bundle_updates_inner(
         let Some(bundle_name) = &bundle_pkg.bundle_name else {
             continue;
         };
-        if unavailable_tracked.contains(bundle_name) && !delisted_bundles.contains(bundle_name) {
+        if bundle_name == MODPACK_BUNDLE_NAME || is_imported_bundle(bundle_name) {
             continue;
         }
 
@@ -418,6 +419,11 @@ async fn check_bundle_updates_inner(
                 });
             }
         } else {
+            if unavailable_tracked.contains(bundle_name) && !delisted_bundles.contains(bundle_name)
+            {
+                continue;
+            }
+
             let user_disabled = matches!(
                 overrides_map.get(&(bundle_name.clone(), pkg_id.clone())),
                 Some(OverrideType::Disabled | OverrideType::Removed)
@@ -1304,7 +1310,7 @@ impl<'a> TypeOptOuts<'a> {
         let stray_overrides = overrides
             .iter()
             .filter(|o| !shipped.contains(&(o.bundle_name.as_str(), o.package_id.clone())))
-            .filter(|o| !crate::modpacks::is_imported_bundle(&o.bundle_name))
+            .filter(|o| !is_imported_bundle(&o.bundle_name))
             .cloned()
             .collect();
 

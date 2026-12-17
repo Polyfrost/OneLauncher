@@ -47,7 +47,7 @@ pub enum BisectError {
     #[error("No problem mod search is running for this cluster")]
     NotRunning,
 
-    #[error("At least two enabled mods are needed to search for a problem mod")]
+    #[error("At least two enabled user-added mods are needed to search for a problem mod")]
     TooFewMods,
 
     #[error("There is no earlier answer to undo")]

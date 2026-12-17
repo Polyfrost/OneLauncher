@@ -563,10 +563,18 @@ impl Component for OtherVersionsTile {
                     .width(Size::fill())
                     .height(Size::fill())
                     .center()
+                    .spacing(8.)
                     .child(
                         Icon::new(IconType::DotsGrid)
-                            .size(50.)
+                            .size(34.)
                             .color(colors::on_art()),
+                    )
+                    .child(
+                        label()
+                            .text(Route::Clusters {}.title())
+                            .font_size(text_size(12.))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .color(colors::on_art_secondary()),
                     ),
             )
     }

@@ -240,6 +240,31 @@ impl BundlesManager {
     }
 
     #[tracing::instrument(level = "debug", skip(self, ctx))]
+    pub async fn retired_archives_for(
+        &self,
+        ctx: &ContentCtx,
+        mc_version: &str,
+        loader: GameLoader,
+    ) -> ContentResult<Vec<BundleArchive>> {
+        let _catalog = self.catalog.read().await;
+        let rows =
+            bundle_dao::list_retired_for_version_loader(&ctx.db, mc_version, loader as i64).await?;
+        let mut archives = Vec::new();
+        for row in rows {
+            let bundle = Bundle::try_from_row(row)?;
+            match self.manifest_for_archive(ctx, &bundle.path).await {
+                Ok(manifest) => archives.push(BundleArchive { bundle, manifest }),
+                Err(err) => tracing::warn!(
+                    bundle = %bundle.name,
+                    error = %err,
+                    "cannot read a retired bundle; skipping it"
+                ),
+            }
+        }
+        Ok(archives)
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, ctx))]
     async fn manifest_for_archive(
         &self,
         ctx: &ContentCtx,

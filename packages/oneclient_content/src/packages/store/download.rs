@@ -9,7 +9,44 @@ use oneclient_common::constants::MODRINTH_CDN_PREFIX;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_db::models::ClusterRow;
 use oneclient_events::GroupedProgressChild;
-use polyio::{normalize_hash, sha1_file};
+use polyio::normalize_hash;
+use std::path::{Path, PathBuf};
+
+pub(crate) enum CachedCopy {
+    Intact(ArtifactRow),
+    Damaged(PathBuf),
+    Missing,
+}
+
+impl CachedCopy {
+    /// Removes the damaged copy once its replacement is written to `dest`
+    pub(super) async fn discard_damaged(self, dest: &Path, hash: &str) {
+        if let Self::Damaged(damaged) = self
+            && damaged != dest
+            && !oneclient_net::matches_on_disk(&damaged, hash).await
+        {
+            polyio::remove_file(&damaged).await.ok();
+        }
+    }
+}
+
+pub(crate) async fn cached_copy(hash: &str, ctx: &ContentCtx) -> ContentResult<CachedCopy> {
+    let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await? else {
+        return Ok(CachedCopy::Missing);
+    };
+    let cached = artifact_absolute_path(&row.path)?;
+    if !cached.exists() {
+        return Ok(CachedCopy::Missing);
+    }
+    if oneclient_net::matches_on_disk(&cached, hash).await {
+        return Ok(CachedCopy::Intact(row));
+    }
+    tracing::warn!(
+        "cached copy of {hash} at {} does not match its hash, replacing it",
+        cached.display()
+    );
+    Ok(CachedCopy::Damaged(cached))
+}
 
 /// What a file is downloaded for. Modrinth reads it from the
 /// `modrinth-download-meta` header to fill in the game version and loader of
@@ -64,7 +101,7 @@ impl DownloadMeta {
 pub async fn ensure_artifact_file(
     hash: &str,
     url: &str,
-    dest: &std::path::Path,
+    dest: &Path,
     meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
@@ -107,9 +144,12 @@ pub async fn download_version_file(
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
     let hash = normalize_hash(&file.sha1);
-    if !force
-        && let Some(row) = cached_version_file(provider, project_id, version, &hash, ctx).await?
-    {
+    let cached = if force {
+        CachedCopy::Missing
+    } else {
+        cached_version_file(provider, project_id, version, &hash, ctx).await?
+    };
+    if let CachedCopy::Intact(row) = cached {
         return Ok(row);
     }
 
@@ -133,6 +173,7 @@ pub async fn download_version_file(
         Some(size as i64),
     )
     .await?;
+    cached.discard_damaged(&dest, &hash).await;
 
     record_release(provider, project_id, version, &hash, ctx).await?;
 
@@ -145,22 +186,14 @@ pub(super) async fn cached_version_file(
     version: &VersionDetail,
     hash: &str,
     ctx: &ContentCtx,
-) -> ContentResult<Option<ArtifactRow>> {
-    let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await? else {
-        return Ok(None);
-    };
-    let path = artifact_absolute_path(&row.path)?;
-    if !path.exists() {
-        return Ok(None);
+) -> ContentResult<CachedCopy> {
+    let cached = cached_copy(hash, ctx).await?;
+    if let CachedCopy::Intact(_) = cached {
+        // The cached copy may have arrived as a local import, which
+        // knows nothing of its provider; this download does
+        record_release(provider, project_id, version, hash, ctx).await?;
     }
-    if sha1_file(&path).await? != hash {
-        let _ = polyio::remove_file(&path).await;
-        return Ok(None);
-    }
-    // The cached copy may have arrived as a local import, which
-    // knows nothing of its provider; this download does
-    record_release(provider, project_id, version, hash, ctx).await?;
-    Ok(Some(row))
+    Ok(cached)
 }
 
 async fn record_release(
@@ -239,11 +272,13 @@ pub async fn download_external(
         });
     }
     let hash = normalize_hash(&file.sha1);
-    if !force && let Some(row) = artifact_dao::get_artifact_by_hash(&ctx.db, &hash).await? {
-        let path = artifact_absolute_path(&row.path)?;
-        if path.exists() {
-            return Ok(row);
-        }
+    let cached = if force {
+        CachedCopy::Missing
+    } else {
+        cached_copy(&hash, ctx).await?
+    };
+    if let CachedCopy::Intact(row) = cached {
+        return Ok(row);
     }
 
     let dest = cache_file_path(
@@ -256,7 +291,7 @@ pub async fn download_external(
     let size = ensure_artifact_file(&hash, &file.url, &dest, meta, child, ctx).await?;
     let stored_path = relative_cache_path(&dest)?;
 
-    artifact_dao::insert_artifact(
+    let row = artifact_dao::insert_artifact(
         &ctx.db,
         &hash,
         file.content_type as i64,
@@ -264,8 +299,9 @@ pub async fn download_external(
         &file.name,
         Some(size as i64),
     )
-    .await
-    .map_err(Into::into)
+    .await?;
+    cached.discard_damaged(&dest, &hash).await;
+    Ok(row)
 }
 
 #[cfg(test)]

@@ -799,15 +799,10 @@ async fn link_blocked_file(
 }
 
 async fn cached_blocked_file(file: &BlockedFile, ctx: &ContentCtx) -> Option<ArtifactRow> {
-    let row = artifact_dao::get_artifact_by_hash(&ctx.db, &file.sha1)
-        .await
-        .ok()
-        .flatten()?;
-    let path = store::artifact_absolute_path(&row.path).ok()?;
-    polyio::try_exists(&path)
-        .await
-        .unwrap_or(false)
-        .then_some(row)
+    match store::cached_copy(&file.sha1, ctx).await.ok()? {
+        store::CachedCopy::Intact(row) => Some(row),
+        store::CachedCopy::Damaged(_) | store::CachedCopy::Missing => None,
+    }
 }
 
 #[cfg(test)]
@@ -907,6 +902,41 @@ mod tests {
             find_blocked_downloads(std::slice::from_ref(&renamed), &[blocked(&sha1, wanted.len() as u64)])
                 .await;
         assert_eq!(picked.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_cached_manual_download_is_not_reused() {
+        let dir = polyio::testing::ScratchDir::new("damaged-blocked-cache");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ContentCtx::new(
+            oneclient_db::connect(dir.path().join("test.db"))
+                .await
+                .unwrap(),
+            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+            oneclient_events::EventBus::new(tx),
+            crate::packages::provider::PackageProviderRegistry::new(),
+            Default::default(),
+        );
+        let wanted = b"the real jar";
+        let sha1 = polyio::sha1_bytes(wanted);
+        let cached = dir.path().join("thing.jar");
+        tokio::fs::write(&cached, b"PK").await.unwrap();
+        artifact_dao::insert_artifact(
+            &ctx.db,
+            &sha1,
+            ContentType::Mod as i64,
+            cached.to_str().unwrap(),
+            "thing.jar",
+            Some(wanted.len() as i64),
+        )
+        .await
+        .unwrap();
+        let file = blocked(&sha1, wanted.len() as u64);
+
+        assert!(cached_blocked_file(&file, &ctx).await.is_none());
+
+        tokio::fs::write(&cached, wanted).await.unwrap();
+        assert!(cached_blocked_file(&file, &ctx).await.is_some());
     }
 
     #[tokio::test]

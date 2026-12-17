@@ -1961,7 +1961,7 @@
   "oneclient.disable.confirm.anyway": "Disable anyway",
   "oneclient.disable.disabled_heading": "Will be disabled with %s (%s)",
   "oneclient.disable.failed": "Could not disable",
-  "oneclient.disable.optional_heading": "Optionally depends on %s (%s) â€” stays enabled",
+  "oneclient.disable.optional_heading": "Optionally depends on %s (%s) — stays enabled",
   "oneclient.disable.summary.optional.one": "One installed package optionally depends on %s. It runs without it, so it stays enabled.",
   "oneclient.disable.summary.optional.other": "%s installed packages optionally depend on %s. They run without it, so they stay enabled.",
   "oneclient.disable.summary.required.one": "One installed package requires %s. Turning it off turns that one off too. A package left without a dependency it requires usually stops the game from starting.",

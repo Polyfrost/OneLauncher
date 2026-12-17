@@ -1299,6 +1299,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
+        crate::install_crypto_provider();
         let err = reqwest::Client::new()
             .get(format!("http://{addr}/"))
             .send()

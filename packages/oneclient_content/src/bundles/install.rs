@@ -20,7 +20,7 @@ use crate::error::ContentResult;
 use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
-    DownloadMeta, LiveSync, PackageStore, artifact_absolute_path, drop_unmanaged_mod,
+    CachedCopy, DownloadMeta, LiveSync, PackageStore, cached_copy, drop_unmanaged_mod,
     evict_if_unused, try_unlink_materialized,
 };
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
@@ -420,7 +420,10 @@ async fn resolve_bundle_version(
         && (version
             .primary_file()
             .is_some_and(|file| !file.url.is_empty())
-            || cached_copy_intact(&release.hash, ctx).await)
+            || matches!(
+                cached_copy(&release.hash, ctx).await,
+                Ok(CachedCopy::Intact(_))
+            ))
     {
         return Ok(version);
     }
@@ -428,16 +431,6 @@ async fn resolve_bundle_version(
         return Ok(version);
     }
     crate::packages::get_version_cached(ctx, provider, project_id, version_id).await
-}
-
-async fn cached_copy_intact(hash: &str, ctx: &ContentCtx) -> bool {
-    let Ok(Some(artifact)) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await else {
-        return false;
-    };
-    let Ok(path) = artifact_absolute_path(&artifact.path) else {
-        return false;
-    };
-    oneclient_net::matches_on_disk(&path, hash).await
 }
 
 /// Puts the file in the package cache without linking it to any cluster

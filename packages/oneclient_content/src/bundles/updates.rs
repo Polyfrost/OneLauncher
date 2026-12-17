@@ -35,6 +35,7 @@ use crate::bundles::types::{
 };
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use crate::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -354,6 +355,10 @@ async fn check_bundle_updates_inner(
         let Some(bundle_name) = &bundle_pkg.bundle_name else {
             continue;
         };
+        if bundle_name == MODPACK_BUNDLE_NAME || is_imported_bundle(bundle_name) {
+            continue;
+        }
+
         let mut matched_target = bundle_versions.get(bundle_name).and_then(|files_map| {
             files_map
                 .get(&installed_key)

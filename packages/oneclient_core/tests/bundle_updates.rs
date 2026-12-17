@@ -4260,6 +4260,45 @@ async fn migrated_cluster_updates_from_the_renamed_bundle() {
 }
 
 #[tokio::test]
+async fn bundles_never_update_mods_from_an_imported_modpack() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let mut newer = managed_file(true);
+    if let BundleFileKind::Managed { version_id, .. } = &mut newer.kind {
+        *version_id = "v2".to_string();
+    }
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        named_manifest("Sibling Bundle", vec![newer]),
+    )
+    .await
+    .unwrap();
+
+    for (tracked_under, updates) in [
+        (BUNDLE, 1),
+        ("modpack", 0),
+        ("modpack:modrinth:pack", 0),
+        ("modpack:file:pack", 0),
+    ] {
+        sqlx::query("UPDATE cluster_artifacts SET bundle_name = ? WHERE cluster_id = ?")
+            .bind(tracked_under)
+            .bind(cluster_id)
+            .execute(&state.services.db)
+            .await
+            .unwrap();
+        let check = check_bundle_updates(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(check.updates_available.len(), updates, "{tracked_under}");
+        assert!(check.removals_available.is_empty(), "{tracked_under}");
+    }
+}
+
+#[tokio::test]
 async fn launch_refills_a_retired_version_from_its_last_bundles() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let db = &state.services.db;

@@ -223,7 +223,8 @@ async fn check_bundle_updates_inner(
         .filter(|name| !loaded_bundle_names.contains(name))
         .collect();
 
-    let delisted_bundles: HashSet<String> = if unavailable_tracked.is_empty() {
+    let delisted_bundles: HashSet<String> = if unavailable_tracked.is_empty() || archives.is_empty()
+    {
         HashSet::new()
     } else {
         bundle_catalog_dao::list_delisted_names_for_version_loader(
@@ -353,10 +354,6 @@ async fn check_bundle_updates_inner(
         let Some(bundle_name) = &bundle_pkg.bundle_name else {
             continue;
         };
-        if unavailable_tracked.contains(bundle_name) && !delisted_bundles.contains(bundle_name) {
-            continue;
-        }
-
         let mut matched_target = bundle_versions.get(bundle_name).and_then(|files_map| {
             files_map
                 .get(&installed_key)
@@ -412,6 +409,11 @@ async fn check_bundle_updates_inner(
                 });
             }
         } else {
+            if unavailable_tracked.contains(bundle_name) && !delisted_bundles.contains(bundle_name)
+            {
+                continue;
+            }
+
             let user_disabled = matches!(
                 overrides_map.get(&(bundle_name.clone(), pkg_id.clone())),
                 Some(OverrideType::Disabled | OverrideType::Removed)

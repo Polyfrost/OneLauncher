@@ -10,8 +10,8 @@ use oneclient_content::ContentCtx;
 use oneclient_content::bundles::{
     BundleFile, BundleFileKind, BundleFileType, BundleManifest, check_bundle_updates,
     get_bundles_with_update_status, install_cluster_bundles, on_user_disable_artifact,
-    on_user_enable_artifact, on_user_remove_artifact, set_bundle_package_enabled,
-    set_bundle_package_removed, wanted_bundle_files,
+    on_user_enable_artifact, on_user_remove_artifact, remove_artifact_from_cluster,
+    set_bundle_package_enabled, set_bundle_package_removed, wanted_bundle_files,
 };
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::CreateClusterOptions;
@@ -616,6 +616,11 @@ async fn seed_delisted_bundle(state: &LauncherState) {
 async fn delisted_bundle_content_is_removed() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     seed_delisted_bundle(&state).await;
+    let mut sibling = manifest(vec![]);
+    sibling.name = "Sibling Bundle".to_string();
+    oneclient_core::dev::seed_bundle_archive(&state, sibling)
+        .await
+        .unwrap();
     let cluster_id = cluster_with_tracked_mod(&state).await;
 
     let check = check_bundle_updates(
@@ -632,6 +637,27 @@ async fn delisted_bundle_content_is_removed() {
         "content exclusive to a bundle the catalog dropped should be removed"
     );
     assert_eq!(check.removals_available[0].package_id, PROJECT_ID);
+}
+
+#[tokio::test]
+async fn retired_version_keeps_its_bundle_content() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        check.removals_available.is_empty(),
+        "a catalog that dropped every bundle for the version must not strip the cluster: {:?}",
+        check.removals_available
+    );
 }
 
 #[tokio::test]
@@ -4179,4 +4205,114 @@ async fn the_running_copy_stays_on_through_a_second_bundle_update() {
         .enabled
         != 0;
     assert!(v3_enabled);
+}
+
+#[tokio::test]
+async fn migrated_cluster_updates_from_the_renamed_bundle() {
+    const RENAMED: &str = "Test Bundle 26.4.1";
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    let mut newer = managed_file(true);
+    if let BundleFileKind::Managed { version_id, .. } = &mut newer.kind {
+        *version_id = "v2".to_string();
+    }
+    let mut renamed = named_manifest(RENAMED, vec![newer]);
+    renamed.mc_version = "26.4.1".to_string();
+    oneclient_core::dev::seed_bundle_archive(&state, renamed)
+        .await
+        .unwrap();
+
+    let source = cluster_dao::get_by_id(db, cluster_id)
+        .await
+        .unwrap()
+        .unwrap();
+    cluster_dao::migrate_version_if_unchanged(
+        db,
+        &source,
+        ClusterMigration {
+            mc_version: "26.4.1",
+            mc_loader: source.mc_loader,
+            mc_loader_version: source.mc_loader_version.as_deref(),
+            stage: source.stage,
+            name: None,
+            folder_name: &source.folder_name,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(check.updates_available.len(), 1);
+    assert_eq!(check.updates_available[0].bundle_name, RENAMED);
+    assert_eq!(check.updates_available[0].new_version_id, "v2");
+    assert!(check.removals_available.is_empty());
+}
+
+#[tokio::test]
+async fn launch_refills_a_retired_version_from_its_last_bundles() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    let ctx = state.services.content();
+    let mut hashes = Vec::new();
+    for (name, id, synced_at) in [
+        (BUNDLE, "kept", "2026-12-17T04:46:04.845330+00:00"),
+        (SHARED_BUNDLE, "removed", "2026-12-17T04:46:04.845853+00:00"),
+        ("Dropped Earlier", "stale", "2026-12-09T21:15:02.948638+00:00"),
+    ] {
+        let body = id.repeat(64).into_bytes();
+        let sha1 = polyio::sha1_bytes(&body);
+        let size = body.len() as u64;
+        let (url, _) = serve_jar(body, None).await;
+        let mut file = github_mod_served(&url, &sha1, size);
+        file.path = format!("mods/{id}.jar");
+        if let BundleFileKind::External { file: ext, id: key, .. } = &mut file.kind {
+            ext.name = format!("{id}.jar");
+            *key = Some(id.to_string());
+        }
+        seed_bundle_with_pack(&state, named_manifest(name, vec![file])).await;
+        sqlx::query("UPDATE bundles SET hidden = 1, synced_at = ? WHERE name = ?")
+            .bind(synced_at)
+            .bind(name)
+            .execute(db)
+            .await
+            .unwrap();
+        hashes.push(sha1);
+    }
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    remove_artifact_from_cluster(cluster_id, HASH, false, &ctx)
+        .await
+        .unwrap();
+    bundle_dao::save_override(
+        db,
+        cluster_id,
+        SHARED_BUNDLE,
+        "removed",
+        OverrideType::Removed,
+    )
+    .await
+    .unwrap();
+
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+
+    assert!(linked(&state, cluster_id, &hashes[0]).await);
+    assert!(!linked(&state, cluster_id, &hashes[1]).await);
+    assert!(!linked(&state, cluster_id, &hashes[2]).await);
+
+    let check = check_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+    assert!(check.removals_available.is_empty());
 }

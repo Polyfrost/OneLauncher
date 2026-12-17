@@ -1,3 +1,11 @@
+## 2.15.1 (2026-12-17)
+
+### Fixes
+
+- Keep updating bundle mods after an instance moves to a new game version
+- Bring back bundle mods removed from instances on a retired game version
+- Keep a cluster's mods when its game version stops getting bundles
+
 ## 2.15.0 (2026-12-13)
 
 ### Features

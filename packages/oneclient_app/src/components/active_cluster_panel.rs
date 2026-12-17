@@ -68,11 +68,23 @@ impl Component for ActiveClusterPanel {
                 .vertical()
                 .width(Size::fill())
                 .main_align(Alignment::Center)
+                .cross_align(Alignment::Center)
+                .spacing(16.)
+                .padding(Gaps::new_symmetric(24., 32.))
                 .child(
                     label()
                         .text(t("oneclient.components.active_cluster_panel.empty"))
                         .font_size(text_size(24.))
                         .color(colors::on_art_secondary()),
+                )
+                .child(
+                    Button::new()
+                        .primary()
+                        .medium()
+                        .on_press(|_| {
+                            let _ = RouterContext::get().push(Route::Clusters {});
+                        })
+                        .text(t("oneclient.routes.clusters")),
                 )
                 .child(LobbyHeroChip);
         };

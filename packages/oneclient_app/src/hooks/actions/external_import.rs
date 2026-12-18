@@ -145,6 +145,10 @@ pub struct AlternativePick {
     pub name: String,
 }
 
+fn should_review_mods(choices: &ImportChoices) -> bool {
+    choices.into_cluster.is_none() && choices.parts.contains(oneclient_core::Part::Mods)
+}
+
 impl ExternalImportJob {
     pub fn as_is(instance: ExternalInstance) -> Self {
         Self {
@@ -255,9 +259,7 @@ impl Actions {
                 .jobs
                 .iter()
                 .flatten()
-                // A profile poured into one of OneClient's own versions
-                // leaves its mods behind, so there is nothing to warn about
-                .filter(|job| job.choices.into_cluster.is_none())
+                .filter(|job| should_review_mods(&job.choices))
                 .map(|job| (job.instance.clone(), job.reviewed.clone()))
                 .collect();
             let found = off_ui(async move {
@@ -862,6 +864,17 @@ fn listed(names: impl Iterator<Item = String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Admission, admit, import_running, listed, next_batch, queued_count};
+
+    #[test]
+    fn only_review_mods_that_will_be_imported() {
+        let mut choices = super::ImportChoices::default();
+        assert!(super::should_review_mods(&choices));
+        choices.parts.remove(oneclient_core::Part::Mods);
+        assert!(!super::should_review_mods(&choices));
+        choices.parts.insert(oneclient_core::Part::Mods);
+        choices.into_cluster = Some(1);
+        assert!(!super::should_review_mods(&choices));
+    }
 
     #[test]
     fn later_imports_wait_in_the_queue() {

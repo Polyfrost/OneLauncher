@@ -32,7 +32,7 @@ use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
 use oneclient_cluster::{ClusterStage, GameSettingsProfile, ProfileUpdate};
 use oneclient_common::domain::{ContentType, GraphicsBackend, ProviderId};
-use oneclient_content::packages::{LiveSync, LocalImportReport, ModLookup};
+use oneclient_content::packages::{LocalImportReport, ModLookup};
 use oneclient_core::BUNDLE_APPLY_BUDGET;
 use oneclient_core::relocate::RelocationPlan;
 use oneclient_core::settings::LauncherSettings;
@@ -1449,26 +1449,12 @@ impl Actions {
             let imported = off_ui({
                 let state = state.clone();
                 async move {
-                    let report = oneclient_content::packages::PackageStore::import_local_files(
+                    oneclient_content::bundles::import_local_files_enabled(
                         &files,
                         cluster_id,
                         &state.services.content(),
                     )
-                    .await?;
-
-                    let mut deferred = false;
-                    for row in &report.imported {
-                        let live = oneclient_content::packages::PackageStore::sync_live_content(
-                            cluster_id,
-                            row,
-                            &state.services.content(),
-                        )
-                        .await
-                        .unwrap_or(LiveSync::Skipped);
-
-                        deferred |= live == LiveSync::Deferred;
-                    }
-                    Ok::<_, oneclient_content::ContentError>((report, deferred))
+                    .await
                 }
             })
             .await;

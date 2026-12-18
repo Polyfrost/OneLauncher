@@ -61,7 +61,13 @@ fn search_index() -> Vec<SearchItem> {
     let mut items: Vec<SearchItem> = inventory::iter::<SearchItem>
         .into_iter()
         .map(|item| SearchItem {
-            title: t(item.title),
+            title: if item.id == "launcher.privacy_choices"
+                && crate::ads::regulation() == crate::ads::Regulation::Gpp
+            {
+                t("oneclient.settings.launcher.privacy_choices.us_title")
+            } else {
+                t(item.title)
+            },
             description: t(item.description),
             ..item.clone()
         })

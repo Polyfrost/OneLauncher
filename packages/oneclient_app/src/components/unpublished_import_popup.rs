@@ -37,7 +37,7 @@ impl Component for UnpublishedImportPopup {
             .on_close(move |_| close.cancel_unpublished_import())
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(dialog(
@@ -135,7 +135,7 @@ fn dialog(
     rect()
         .vertical()
         .width(Size::px(DIALOG_W))
-        .max_width(Size::window_percent(95.))
+        .max_width(crate::ui::app_width_percent(95.))
         .spacing(SECTION_GAP)
         .padding(Gaps::new_all(DIALOG_PAD))
         .corner_radius(rounded(16.))

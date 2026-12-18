@@ -74,6 +74,7 @@ fn blocked_by_route(route: &Route) -> bool {
             | Route::OnboardingWelcome {}
             | Route::OnboardingLocation {}
             | Route::OnboardingTerms {}
+            | Route::OnboardingAds {}
             | Route::OnboardingMigration {}
             | Route::OnboardingLanguage {}
             | Route::OnboardingAccount {}
@@ -185,7 +186,7 @@ impl Component for ReleaseMigrationPopup {
             .on_close(move |_| close.dismiss_release_migration())
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(dialog(
@@ -225,7 +226,7 @@ fn dialog(
         .horizontal()
         .width(Size::px(DIALOG_W))
         .height(Size::px(DIALOG_H))
-        .max_width(Size::window_percent(95.))
+        .max_width(crate::ui::app_width_percent(95.))
         .max_height(Size::window_percent(92.))
         .overflow(Overflow::Clip)
         .corner_radius(rounded(18.))

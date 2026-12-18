@@ -87,7 +87,7 @@ impl Component for VersionArtGallery {
             .on_close(move |()| scrim_close.call(()))
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
@@ -95,7 +95,7 @@ impl Component for VersionArtGallery {
                             .vertical()
                             .width(Size::px(DIALOG_WIDTH))
                             .height(Size::px(DIALOG_HEIGHT))
-                            .max_width(Size::window_percent(94.))
+                            .max_width(crate::ui::app_width_percent(94.))
                             .max_height(Size::window_percent(92.))
                             .content(Content::Flex)
                             .corner_radius(rounded(16.))

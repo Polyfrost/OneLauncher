@@ -31,6 +31,7 @@ struct CurtainFade;
 
 impl Component for CurtainFade {
     fn render(&self) -> impl IntoElement {
+        crate::ads::use_ad_hold_when(true);
         let splash = use_splash();
         let ready = *splash.home_ready.read();
 

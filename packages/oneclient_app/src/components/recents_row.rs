@@ -48,14 +48,14 @@ pub struct RecentsRow;
 impl Component for RecentsRow {
     fn render(&self) -> impl IntoElement {
         let clusters_query = use_clusters();
-        let root_size = Platform::get().current_window().root_size;
+        let mut row_width =
+            use_state(|| crate::ui::window_logical_size().width - theme::HOME_PADDING_PX * 2.);
 
         let clusters = settled_or_loading(&clusters_query).unwrap_or_default();
 
         let sorted: Vec<Cluster> = sort_clusters_for_home(clusters);
 
-        let slots =
-            recent_card_slots_for_width(root_size.read().width - theme::HOME_PADDING_PX * 2.);
+        let slots = recent_card_slots_for_width(*row_width.read());
 
         // Budget off cluster count not slot count an offset-only change makes the layout
         // engine reuse a card's cached area freezing survivors at pre-resize widths
@@ -78,6 +78,9 @@ impl Component for RecentsRow {
             .content(Content::Flex)
             .horizontal()
             .spacing(CARD_GAP_PX)
+            .on_sized(move |e: Event<SizedEventData>| {
+                row_width.set_if_modified(e.area.width());
+            })
             .children(display.iter().enumerate().map(|(index, cluster)| {
                 ClusterCard {
                     cluster: cluster.clone(),

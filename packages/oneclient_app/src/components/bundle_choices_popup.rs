@@ -76,7 +76,7 @@ impl Component for BundleChoicesPopup {
             })
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
@@ -84,7 +84,7 @@ impl Component for BundleChoicesPopup {
                             .vertical()
                             .width(Size::px(DIALOG_W))
                             .height(Size::Inner)
-                            .max_width(Size::window_percent(95.))
+                            .max_width(crate::ui::app_width_percent(95.))
                             .max_height(Size::window_percent(85.))
                             .padding(Gaps::new_all(22.))
                             .spacing(14.)

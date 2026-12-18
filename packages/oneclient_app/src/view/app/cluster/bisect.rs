@@ -582,14 +582,14 @@ fn panel_frame(
         .on_close(move |_| panel.set(Panel::None))
         .child(
             rect()
-                .width(Size::window_percent(100.))
+                .width(crate::ui::app_width())
                 .height(Size::window_percent(100.))
                 .center()
                 .child(
                     rect()
                         .vertical()
                         .width(Size::px(560.))
-                        .max_width(Size::window_percent(92.))
+                        .max_width(crate::ui::app_width_percent(92.))
                         .spacing(12.)
                         .padding(Gaps::new_all(20.))
                         .corner_radius(rounded(14.))
@@ -1285,14 +1285,14 @@ impl Component for BisectQuestion {
         OverlayPopup::new()
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
                         rect()
                             .vertical()
                             .width(Size::px(440.))
-                            .max_width(Size::window_percent(90.))
+                            .max_width(crate::ui::app_width_percent(90.))
                             .spacing(14.)
                             .padding(Gaps::new_all(20.))
                             .corner_radius(rounded(14.))

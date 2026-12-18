@@ -128,7 +128,7 @@ impl Component for PackageUpdatePopup {
             })
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(dialog(
@@ -179,7 +179,7 @@ fn dialog(
         .vertical()
         .width(Size::px(DIALOG_W))
         .height(Size::px(DIALOG_H))
-        .max_width(Size::window_percent(95.))
+        .max_width(crate::ui::app_width_percent(95.))
         .overflow(Overflow::Clip)
         .corner_radius(rounded(16.))
         .background(colors::card())

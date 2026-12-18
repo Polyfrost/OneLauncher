@@ -159,7 +159,7 @@ impl Component for ServersSection {
                     .on_close(move |_| show_all.set(false))
                     .child(
                         rect()
-                            .width(Size::window_percent(100.))
+                            .width(crate::ui::app_width())
                             .height(Size::window_percent(100.))
                             .center()
                             .child(ServerDetailsPopup {

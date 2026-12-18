@@ -120,6 +120,7 @@ pub fn rail(parts: Rail) -> Element {
 
     rect()
         .width(Size::px(RAIL_WIDTH))
+        .max_width(Size::window_percent(40.))
         .height(Size::fill())
         .overflow(Overflow::Clip)
         .child(

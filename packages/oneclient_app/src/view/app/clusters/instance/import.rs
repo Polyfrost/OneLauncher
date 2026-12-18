@@ -6,7 +6,7 @@ use oneclient_core::{
     ExternalDetection, ExternalInstance, detect_external_folder, same_external_folder,
 };
 
-use super::cards::{BUNDLE_CARD_H, BUNDLE_COLUMNS, CellCard, cell_card};
+use super::cards::{BUNDLE_CARD_H, CellCard, bundle_columns, cell_card};
 use crate::components::{Button, GRID_GAP, Icon, IconType, ScrollArea, centered_spinner};
 use crate::hooks::{Actions, external_launchers, use_dispatch, use_external_launchers};
 use crate::i18n::{t, tf};
@@ -55,6 +55,7 @@ impl Component for ImportStep {
         }
 
         ScrollArea::new()
+            .scrollbar_gutter(true)
             .width(Size::fill())
             .height(Size::fill())
             .child(
@@ -312,7 +313,7 @@ fn launcher_section(
             .font_size(text_size(12.))
             .color(colors::fg_secondary())
             .into_element(),
-        None => fixed_grid(cards, BUNDLE_COLUMNS, BUNDLE_CARD_H, GRID_GAP),
+        None => fixed_grid(cards, bundle_columns(), BUNDLE_CARD_H, GRID_GAP),
     };
 
     rect()

@@ -46,6 +46,8 @@ pub fn shell(parts: Shell) -> Element {
     } = parts;
 
     let close_scrim = on_close.clone();
+    // A new step starts at the top even when the previous list was scrolled.
+    let scroll_key = title.clone();
 
     OverlayPopup::new()
         .on_close(move |()| close_scrim.call(()))
@@ -84,7 +86,7 @@ pub fn shell(parts: Shell) -> Element {
                                         .into_element()
                                 } else {
                                     rect()
-                                        .key("body-scroll")
+                                        .key(scroll_key)
                                         .width(Size::fill())
                                         .height(Size::flex(1.0))
                                         .child(

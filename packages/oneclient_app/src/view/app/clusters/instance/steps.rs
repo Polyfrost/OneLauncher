@@ -7,8 +7,8 @@ use oneclient_core::clusters::DirTarget;
 use oneclient_core::{BundleArchive, BundleFile};
 
 use super::cards::{
-    BUNDLE_CARD_H, BUNDLE_COLUMNS, CARD_RADIUS, CellCard, LOADER_CARD_H, LOADER_COLUMNS,
-    LOADER_MARK_SIZE, VERSION_ROW_H, VERSION_ROW_SPACING, WideCard, cell_card, loader_mark,
+    BUNDLE_CARD_H, CARD_RADIUS, CellCard, LOADER_CARD_H, LOADER_COLUMNS, LOADER_MARK_SIZE,
+    VERSION_ROW_H, VERSION_ROW_SPACING, WideCard, bundle_columns, cell_card, loader_mark,
     version_row, wide_card,
 };
 use super::data::{Picks, row_fits};
@@ -1037,7 +1037,7 @@ fn bundles_step(mut wizard: Wizard, picks: &Picks) -> Element {
         })
         .collect();
 
-    fixed_grid(cards, BUNDLE_COLUMNS, BUNDLE_CARD_H, GRID_GAP)
+    fixed_grid(cards, bundle_columns(), BUNDLE_CARD_H, GRID_GAP)
 }
 
 fn bundle_mods(mut wizard: Wizard, picks: &Picks, archive: &BundleArchive) -> Element {

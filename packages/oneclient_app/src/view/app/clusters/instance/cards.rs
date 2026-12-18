@@ -21,6 +21,11 @@ const MARKER_MARK: f32 = 12.;
 const MARKER_DOT: f32 = 7.;
 const MARKER_RADIUS: f32 = 5.;
 
+pub fn bundle_columns() -> usize {
+    let width = Platform::get().current_window().root_size.read().width;
+    if width < 1000. { 2 } else { BUNDLE_COLUMNS }
+}
+
 #[derive(PartialEq)]
 pub struct SelectCard {
     pub id: String,
@@ -290,6 +295,7 @@ pub fn cell_card(card: CellCard) -> Element {
                                 .font_size(text_size(14.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
                                 .color(colors::fg_primary()),
                         )
                         .maybe_child(corner),

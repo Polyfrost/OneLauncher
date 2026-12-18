@@ -833,7 +833,7 @@ impl Component for Sidebar {
 
         let cluster_id = self.cluster_id;
         let syncing = launch_syncing(&launcher, self.uses_bundles);
-        let shared_dir_taken = use_shared_dir_taken(cluster_id);
+        let (shared_dir_taken, launch_tooltip) = use_shared_dir_taken(cluster_id);
         let art_height = art_height_for(*sidebar_height.read());
         let top_padding = if art_height.is_some() { 4. } else { 22. };
 
@@ -909,6 +909,7 @@ impl Component for Sidebar {
                                 cluster_id,
                                 dispatch,
                                 launch_button_state(&game, cluster_id, syncing, shared_dir_taken),
+                                launch_tooltip,
                             ))
                             .child(
                                 Button::new()
@@ -1013,12 +1014,14 @@ fn play_button(
     cluster_id: i64,
     dispatch: crate::Actions,
     state: (&'static str, bool),
+    tooltip: Option<String>,
 ) -> impl IntoElement {
     let (label, enabled) = state;
     Button::new()
         .primary()
         .width(Size::flex(1.))
         .enabled(enabled)
+        .map(tooltip.filter(|_| !enabled), Button::tooltip)
         .on_press(move |_| {
             if enabled {
                 dispatch.launch_cluster(cluster_id);

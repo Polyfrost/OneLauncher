@@ -56,6 +56,7 @@ pub fn init(enabled: bool) -> Option<ClientInitGuard> {
         return None;
     }
 
+    oneclient_net::install_crypto_provider();
     let guard = sentry::init((
         SENTRY_DSN,
         ClientOptions::new()

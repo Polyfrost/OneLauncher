@@ -53,6 +53,8 @@ pub const CURRENT_SETTINGS_VERSION: u32 = 3;
 
 const LEGACY_DEFAULT_MEM_MAX: u32 = 4096;
 
+const PRE_V3_MIN_DEFAULT_MEM_MAX: u32 = 2048;
+
 /// Newest game log lines kept in memory for the live log view, `0` keeps the
 /// whole session. The full log is always on disk either way
 pub const DEFAULT_LIVE_LOG_LINES: usize = 20_000;
@@ -99,6 +101,7 @@ pub struct LauncherSettings {
     pub custom_meta_url_base: Option<String>,
     pub custom_plus_endpoint: Option<String>,
     pub nightly_bundles: bool,
+    pub cloud_sync: Option<bool>,
     pub data_dir: Option<PathBuf>,
     pub previous_data_dir: Option<PathBuf>,
 }
@@ -122,7 +125,9 @@ impl LauncherSettings {
             self.allow_parallel_running_clusters = true;
         }
         if self.settings_version < 3 {
-            self.forget_stored_default_memory(oneclient_common::default_mem_max());
+            self.forget_stored_default_memory(pre_v3_stored_default(
+                oneclient_common::total_ram_mb(),
+            ));
         }
         self.settings_version = CURRENT_SETTINGS_VERSION;
     }
@@ -133,6 +138,10 @@ impl LauncherSettings {
             *mem_max = None;
         }
     }
+}
+
+fn pre_v3_stored_default(total_mb: u32) -> u32 {
+    oneclient_common::default_mem_max_for_total(total_mb).max(PRE_V3_MIN_DEFAULT_MEM_MAX)
 }
 
 impl Default for LauncherSettings {
@@ -176,6 +185,7 @@ impl Default for LauncherSettings {
             custom_meta_url_base: None,
             custom_plus_endpoint: None,
             nightly_bundles: false,
+            cloud_sync: None,
             data_dir: None,
             previous_data_dir: None,
         }
@@ -198,5 +208,16 @@ mod tests {
         assert_eq!(migrated(Some(4096), 3072), None);
         assert_eq!(migrated(Some(3072), 3072), None);
         assert_eq!(migrated(Some(6144), 3072), Some(6144));
+    }
+
+    #[test]
+    fn a_pre_v3_small_machine_default_is_cleared() {
+        assert_eq!(pre_v3_stored_default(3987), 2048);
+        assert_eq!(migrated(Some(2048), pre_v3_stored_default(3987)), None);
+        assert_eq!(
+            migrated(Some(1536), pre_v3_stored_default(3987)),
+            Some(1536)
+        );
+        assert_eq!(pre_v3_stored_default(16290), 4096);
     }
 }

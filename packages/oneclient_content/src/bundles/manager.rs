@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use chrono::Utc;
 use oneclient_db::dao::bundle as bundle_dao;
 use oneclient_db::dao::package_metadata as meta_dao;
-use oneclient_db::models::{BundleRow, NewBundle};
+use oneclient_db::models::{BundleRow, ClusterRow, NewBundle};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::bundles::error::BundleError;
@@ -16,6 +16,7 @@ use crate::bundles::polymrpack::{self, PolyMrpackMeta};
 use crate::bundles::types::{BundleArchive, BundleFileKind};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use crate::packages::store::{DownloadMeta, DownloadReason};
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_net::RequestError;
@@ -85,6 +86,21 @@ impl BundlesManager {
             catalog_revision: AtomicU64::new(0),
             incomplete: AtomicBool::new(false),
             syncing: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Bundle files are credited to the OneClient modpack on Modrinth
+    pub async fn download_meta(&self, cluster: &ClusterRow) -> DownloadMeta {
+        DownloadMeta {
+            reason: Some(DownloadReason::Modpack),
+            dependent_on: self
+                .manifest
+                .read()
+                .await
+                .modrinth_versions
+                .get(&cluster.mc_version)
+                .cloned(),
+            ..DownloadMeta::for_cluster(cluster)
         }
     }
 
@@ -219,6 +235,31 @@ impl BundlesManager {
         for bundle in self.list_for(ctx, mc_version, loader).await? {
             let manifest = self.manifest_for_archive(ctx, &bundle.path).await?;
             archives.push(BundleArchive { bundle, manifest });
+        }
+        Ok(archives)
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, ctx))]
+    pub async fn retired_archives_for(
+        &self,
+        ctx: &ContentCtx,
+        mc_version: &str,
+        loader: GameLoader,
+    ) -> ContentResult<Vec<BundleArchive>> {
+        let _catalog = self.catalog.read().await;
+        let rows =
+            bundle_dao::list_retired_for_version_loader(&ctx.db, mc_version, loader as i64).await?;
+        let mut archives = Vec::new();
+        for row in rows {
+            let bundle = Bundle::try_from_row(row)?;
+            match self.manifest_for_archive(ctx, &bundle.path).await {
+                Ok(manifest) => archives.push(BundleArchive { bundle, manifest }),
+                Err(err) => tracing::warn!(
+                    bundle = %bundle.name,
+                    error = %err,
+                    "cannot read a retired bundle; skipping it"
+                ),
+            }
         }
         Ok(archives)
     }
@@ -561,5 +602,23 @@ mod tests {
 
         drop(publishing);
         assert!(read.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bundle_downloads_credit_the_modpack_for_their_game_version() {
+        let bundles = BundlesManager::new();
+        *bundles.manifest.write().await =
+            serde_json::from_str(r#"{"versions":{},"modrinthVersions":{"1.21.11":"zSLSxmnP"}}"#)
+                .unwrap();
+        let cluster = |mc_version| {
+            crate::packages::store::tests::cluster(GameLoader::Fabric, mc_version)
+        };
+
+        let known = bundles.download_meta(&cluster("1.21.11")).await;
+        assert_eq!(known.reason, Some(DownloadReason::Modpack));
+        assert_eq!(known.dependent_on.as_deref(), Some("zSLSxmnP"));
+
+        let unknown = bundles.download_meta(&cluster("1.8.9")).await;
+        assert_eq!(unknown.dependent_on, None);
     }
 }

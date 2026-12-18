@@ -236,19 +236,21 @@ fn persona_badge(persona: Persona) -> Element {
                 .color(colors::brand()),
         )
         .child(
-            label()
-                .text(persona_title(persona))
-                .font_size(text_size(13.))
-                .font_weight(FontWeight::SEMI_BOLD)
+            // One paragraph so the smaller description shares the title's baseline
+            paragraph()
                 .max_lines(1)
-                .color(colors::fg_primary()),
-        )
-        .child(
-            label()
-                .text(persona_description(persona))
-                .font_size(text_size(11.))
-                .max_lines(1)
-                .color(colors::fg_secondary()),
+                .span(
+                    Span::new(persona_title(persona))
+                        .font_size(text_size(13.))
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .color(colors::fg_primary()),
+                )
+                .child(rect().width(Size::px(7.)).height(Size::px(1.)))
+                .span(
+                    Span::new(persona_description(persona))
+                        .font_size(text_size(11.))
+                        .color(colors::fg_secondary()),
+                ),
         )
         .into_element()
 }

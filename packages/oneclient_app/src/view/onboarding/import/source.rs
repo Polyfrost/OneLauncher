@@ -100,20 +100,33 @@ pub(crate) fn played_last(sources: &[ExternalDetection]) -> Option<&ExternalDete
         .map(|(_, d)| d)
 }
 
-/// Three across, two on narrow windows so launcher names fit
-pub(crate) fn columns() -> usize {
-    let width = Platform::get().current_window().root_size.read().width;
-    if width < 1000. { 2 } else { 3 }
+const SLIM_CARD_HEIGHT: f32 = 76.;
+
+// Two rows share the space above Start fresh. At the default window
+// height, full-size cards would push the last choice below the fold.
+fn card_height(height: f32, dense: bool) -> f32 {
+    if dense || height < 800. {
+        SLIM_CARD_HEIGHT
+    } else {
+        (140. + (height - 800.) / 2.).min(152.)
+    }
 }
 
-fn card_height() -> f32 {
-    if onboarding_dense() { 76. } else { 152. }
+fn grid_card_height() -> f32 {
+    let height = Platform::get().current_window().root_size.read().height;
+    card_height(height, onboarding_dense())
 }
 
 /// Cards in rows, the last row's cards from the left like any other
 pub(crate) fn card_rows(cards: Vec<Element>) -> Vec<Element> {
-    let height = card_height();
-    let per_row = columns();
+    let height = grid_card_height();
+    let width = Platform::get().current_window().root_size.read().width;
+    // Keep four choices balanced instead of leaving a single card on its own.
+    let per_row = if width < 1000. || cards.len() == 4 {
+        2
+    } else {
+        3
+    };
     let mut rows: Vec<Element> = Vec::new();
     let mut cards = cards.into_iter().peekable();
     while cards.peek().is_some() {
@@ -681,7 +694,13 @@ impl Component for PickCard {
         let hovering = use_state(|| false);
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        pick_card(self, hovering, onboarding_dense(), a11y_id, focus())
+        pick_card(
+            self,
+            hovering,
+            grid_card_height() == SLIM_CARD_HEIGHT,
+            a11y_id,
+            focus(),
+        )
     }
 }
 
@@ -1132,6 +1151,16 @@ mod tests {
     use oneclient_core::ExternalInstance;
 
     use super::*;
+
+    #[test]
+    fn two_launcher_rows_fit_above_start_fresh_at_default_size() {
+        let available = 451.;
+        let fresh_and_spacing = 2. + GRID_GAP * 2. + 12. + 19. + 18. + 80. + 12.;
+        assert!(2. * card_height(800., false) + fresh_and_spacing <= available);
+        assert_eq!(card_height(600., true), 76.);
+        assert_eq!(card_height(720., false), 76.);
+        assert_eq!(card_height(980., false), 152.);
+    }
 
     fn instance(launcher: ExternalLauncher, unsupported: bool) -> ExternalInstance {
         ExternalInstance {

@@ -103,6 +103,7 @@ impl RunningImport {
 
 impl Drop for RunningImport {
     fn drop(&mut self) {
+        self.actions.set_importing(false);
         if self.finished {
             return;
         }
@@ -227,6 +228,14 @@ fn discard_workdir_set(workdirs: HashSet<PathBuf>) {
 }
 
 impl Actions {
+    fn set_importing(&self, importing: bool) {
+        self.station
+            .clone()
+            .write_channel(super::AppChannel::Game)
+            .game
+            .importing = importing;
+    }
+
     pub fn import_external_instances(&self, jobs: Vec<ExternalImportJob>) {
         if jobs.is_empty() {
             return;
@@ -395,6 +404,7 @@ impl Actions {
             }
         };
 
+        self.set_importing(true);
         let actions = self.clone();
         spawn_global(async move {
             let mut running = RunningImport {
@@ -450,11 +460,9 @@ impl Actions {
                                 Some(&session),
                             )
                             .await;
-                            if outcome.is_ok() {
-                                session.finish();
-                            } else {
-                                session.abort();
-                            }
+                            // The batch summary below is the completion notice. Remove the
+                            // temporary progress card before the next instance starts.
+                            session.abort();
                             outcome
                         }
                     })

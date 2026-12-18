@@ -358,7 +358,9 @@ pub async fn sync_launch_block(state: &LauncherState, cluster_id: i64) -> Option
 }
 
 pub async fn launch_block(state: &LauncherState, cluster_id: i64) -> Option<Busy> {
-    if modpack_job_running(cluster_id) {
+    if import_running() {
+        Some(Busy::Importing)
+    } else if modpack_job_running(cluster_id) {
         Some(Busy::ModpackJob)
     } else if is_resetting(cluster_id) {
         Some(Busy::Resetting)

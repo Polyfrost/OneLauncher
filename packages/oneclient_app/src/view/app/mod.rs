@@ -34,6 +34,7 @@ pub fn launch_button_state(
         _ if game.is_launch_pending(cluster_id) => (t("oneclient.app.launch.launching"), false),
         _ if game.is_checking_updates(cluster_id) => (t("oneclient.app.launch.checking"), false),
         _ if game.is_syncing_shared(cluster_id) => (t("oneclient.app.launch.syncing"), false),
+        _ if game.importing => (t("oneclient.app.launch.importing"), false),
         // Core refuses it anyway the shared game dir holds one game at a time
         _ if shared_dir_taken => (t("oneclient.app.launch.folder_in_use"), false),
         _ => (t("oneclient.app.launch.launch"), true),
@@ -43,6 +44,18 @@ pub fn launch_button_state(
         return (t("oneclient.app.launch.syncing"), false);
     }
     state
+}
+
+#[cfg(test)]
+#[test]
+fn play_waits_for_imports_to_finish() {
+    let mut game = GameSnapshot::default();
+    game.importing = true;
+    assert!(!launch_button_state(&game, 1, false, false).1);
+    assert!(!game.begin_launch(1));
+    game.importing = false;
+    assert!(launch_button_state(&game, 1, false, false).1);
+    assert!(game.begin_launch(1));
 }
 
 pub(crate) fn launch_button_label(button: Button, label: &'static str) -> Button {

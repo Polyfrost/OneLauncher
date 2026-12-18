@@ -2765,6 +2765,10 @@ async fn cluster_busy_elsewhere(cluster_id: ClusterId) -> Option<(&'static str, 
             t("oneclient.actions.launch.syncing"),
             t("oneclient.sync_actions.launch_block.other"),
         )),
+        Busy::Importing => Some((
+            t("oneclient.app.launch.importing"),
+            t("oneclient.actions.launch.importing.body"),
+        )),
         Busy::SharedModpackJob => Some((
             t("oneclient.actions.launch.shared_modpack.title"),
             t("oneclient.actions.launch.shared_modpack.body"),

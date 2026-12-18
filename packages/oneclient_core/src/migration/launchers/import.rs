@@ -294,13 +294,13 @@ pub async fn import_instance(
         .into());
     }
 
+    if let Some(cluster_id) = choices.into_cluster {
+        return merge_into(state, instance, cluster_id, choices, progress).await;
+    }
     let content = state.services.content();
     let mut status = ImportStatus::new(progress);
     status.stage(format!("Reading {}", instance.name));
     let staging = polyio::tempdir().await?;
-    if let Some(cluster_id) = choices.into_cluster {
-        return merge_into(state, instance, cluster_id, choices, progress).await;
-    }
 
     let mut scanned = scan_instance(instance).await;
     scanned.keep_parts(choices.parts);
@@ -1520,6 +1520,12 @@ async fn merge_into(
         .len();
 
     let game_dir = cluster.game_dir()?;
+    if state.games.dir_in_use_by(&game_dir, None).is_some() {
+        return Err(oneclient_content::ContentError::InvalidData {
+            reason: "Close Minecraft before importing into its game folder.".into(),
+        }
+        .into());
+    }
     polyio::create_dir_all(&game_dir).await?;
     status.stage("Copying worlds and settings");
     copy_game(

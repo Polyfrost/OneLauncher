@@ -159,7 +159,7 @@ impl Component for ClusterShell {
             &hidden_tab.then_some(cluster_id),
             move |redirect: &Option<i64>| {
                 if let Some(cluster_id) = *redirect {
-                    let _ = RouterContext::get().replace(Route::ClusterOverview { cluster_id });
+                    super::replace_route(Route::ClusterOverview { cluster_id });
                 }
             },
         );

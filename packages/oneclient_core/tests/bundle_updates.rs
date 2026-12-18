@@ -4569,52 +4569,84 @@ fn declined_dependency_file() -> BundleFile {
     }
 }
 
+struct DeclinedDependencyInstall {
+    cluster_id: i64,
+    hash: String,
+}
+
+impl DeclinedDependencyInstall {
+    async fn enabled(&self, state: &LauncherState) -> bool {
+        artifact_dao::get_cluster_artifact(&state.services.db, self.cluster_id, &self.hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+            != 0
+    }
+}
+
+/// A bundle shipping Sodium, which requires Item Lite, with Item Lite
+/// switched off before the bundle's first install
 async fn install_with_declined_dependency(
     state: &LauncherState,
     sodium_override: Option<OverrideType>,
     dependency: (&str, &str),
     root_installed: bool,
-) -> (i64, bool) {
+    first_install: bool,
+) -> DeclinedDependencyInstall {
+    let body = b"sodium".repeat(64);
+    let hash = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, None).await;
+    let mut sodium = github_mod_served(&url, &hash, size);
+    sodium.path = "mods/sodium.jar".to_string();
+    if let BundleFileKind::External { file, id, .. } = &mut sodium.kind {
+        file.name = "sodium.jar".to_string();
+        *id = Some(PROJECT_ID.to_string());
+    }
     seed_bundle_with_pack(
         state,
-        named_manifest(BUNDLE, vec![managed_file(true), declined_dependency_file()]),
+        named_manifest(BUNDLE, vec![sodium, declined_dependency_file()]),
     )
     .await;
-    let cluster_id = cluster_with_tracked_mod(state).await;
+
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster_id = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Bundle Cluster", MC_VERSION, GameLoader::Fabric),
+        )
+        .await
+        .unwrap()
+        .id;
     let db = &state.services.db;
-    if root_installed {
-        let hash = "cccccccccccccccccccccccccccccccccccccccc";
-        artifact_dao::insert_artifact(
-            db,
-            hash,
-            ContentType::Mod as i64,
-            "artifacts/itemlite.jar",
-            "itemlite.jar",
-            Some(1),
-        )
-        .await
-        .unwrap();
-        artifact_dao::link_cluster_artifact(db, cluster_id, hash, "itemlite.jar")
-            .await
-            .unwrap();
-        artifact_dao::update_cluster_artifact(db, cluster_id, hash, "itemlite.jar", 0)
-            .await
-            .unwrap();
-        artifact_dao::upsert_provider_release(
-            db,
-            ProviderId::Modrinth as i64,
-            "itemlite",
-            "lite1",
-            hash,
-            "Item Lite",
-            "1.0.0",
-            None,
-            MC_VERSION,
-            "fabric",
-        )
-        .await
-        .unwrap();
-    }
+    let ctx = state.services.content();
+    // The release has to be recorded before the install that downloads the jar
+    artifact_dao::insert_artifact(
+        db,
+        &hash,
+        ContentType::Mod as i64,
+        "artifacts/sodium.jar",
+        "sodium.jar",
+        Some(size as i64),
+    )
+    .await
+    .unwrap();
+    artifact_dao::upsert_provider_release(
+        db,
+        ProviderId::Modrinth as i64,
+        PROJECT_ID,
+        VERSION_ID,
+        &hash,
+        "Sodium",
+        "1.0.0",
+        None,
+        MC_VERSION,
+        "fabric",
+    )
+    .await
+    .unwrap();
     artifact_dao::replace_release_dependencies(
         db,
         ProviderId::Modrinth as i64,
@@ -4628,6 +4660,45 @@ async fn install_with_declined_dependency(
     )
     .await
     .unwrap();
+    if root_installed {
+        let root = "cccccccccccccccccccccccccccccccccccccccc";
+        artifact_dao::insert_artifact(
+            db,
+            root,
+            ContentType::Mod as i64,
+            "artifacts/itemlite.jar",
+            "itemlite.jar",
+            Some(1),
+        )
+        .await
+        .unwrap();
+        artifact_dao::link_cluster_artifact(db, cluster_id, root, "itemlite.jar")
+            .await
+            .unwrap();
+        artifact_dao::update_cluster_artifact(db, cluster_id, root, "itemlite.jar", 0)
+            .await
+            .unwrap();
+        artifact_dao::upsert_provider_release(
+            db,
+            ProviderId::Modrinth as i64,
+            "itemlite",
+            "lite1",
+            root,
+            "Item Lite",
+            "1.0.0",
+            None,
+            MC_VERSION,
+            "fabric",
+        )
+        .await
+        .unwrap();
+    }
+    if !first_install {
+        install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+            .await
+            .unwrap();
+    }
+
     let mut overrides = vec![(
         BUNDLE.to_string(),
         "itemlite".to_string(),
@@ -4639,79 +4710,77 @@ async fn install_with_declined_dependency(
     bundle_dao::save_overrides(db, cluster_id, &overrides)
         .await
         .unwrap();
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
 
-    install_cluster_bundles(
-        cluster_id,
-        state.bundles.as_ref(),
-        None,
-        &state.services.content(),
-        None,
-    )
-    .await
-    .unwrap();
-
-    (cluster_id, cluster_mod_enabled(state, cluster_id).await)
+    DeclinedDependencyInstall { cluster_id, hash }
 }
 
 #[tokio::test]
 async fn a_bundle_mod_that_requires_a_switched_off_mod_is_turned_off() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    assert!(
-        !install_with_declined_dependency(&state, None, ("itemlite", ""), false)
-            .await
-            .1
-    );
+    let install =
+        install_with_declined_dependency(&state, None, ("itemlite", ""), false, true).await;
+    assert!(!install.enabled(&state).await);
 }
 
 #[tokio::test]
 async fn a_dependency_pinned_by_version_is_matched() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    assert!(
-        !install_with_declined_dependency(&state, None, ("", "lite1"), false)
-            .await
-            .1
-    );
+    let install = install_with_declined_dependency(&state, None, ("", "lite1"), false, true).await;
+    assert!(!install.enabled(&state).await);
 }
 
 #[tokio::test]
 async fn a_dependent_the_user_kept_on_stays_on() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    assert!(
-        install_with_declined_dependency(
-            &state,
-            Some(OverrideType::Enabled),
-            ("itemlite", ""),
-            false
-        )
-        .await
-        .1
-    );
+    let install = install_with_declined_dependency(
+        &state,
+        Some(OverrideType::Enabled),
+        ("itemlite", ""),
+        false,
+        true,
+    )
+    .await;
+    assert!(install.enabled(&state).await);
 }
 
 #[tokio::test]
 async fn a_dependent_of_an_installed_switched_off_mod_is_left_alone() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    assert!(
-        install_with_declined_dependency(&state, None, ("itemlite", ""), true)
-            .await
-            .1
-    );
+    let install =
+        install_with_declined_dependency(&state, None, ("itemlite", ""), true, true).await;
+    assert!(install.enabled(&state).await);
 }
 
 #[tokio::test]
 async fn a_dependent_turned_back_on_by_hand_stays_on() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let ctx = state.services.content();
-    let (cluster_id, enabled) =
-        install_with_declined_dependency(&state, None, ("itemlite", ""), false).await;
-    assert!(!enabled);
+    let install =
+        install_with_declined_dependency(&state, None, ("itemlite", ""), false, true).await;
+    assert!(!install.enabled(&state).await);
 
-    oneclient_content::bundles::set_artifact_enabled_to(cluster_id, HASH, true, &ctx)
+    oneclient_content::bundles::set_artifact_enabled_to(
+        install.cluster_id,
+        &install.hash,
+        true,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    install_cluster_bundles(install.cluster_id, state.bundles.as_ref(), None, &ctx, None)
         .await
         .unwrap();
-    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
-        .await
-        .unwrap();
 
-    assert!(cluster_mod_enabled(&state, cluster_id).await);
+    assert!(install.enabled(&state).await);
+}
+
+#[tokio::test]
+async fn an_install_that_already_has_bundle_content_is_left_alone() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let install =
+        install_with_declined_dependency(&state, None, ("itemlite", ""), false, false).await;
+    assert!(install.enabled(&state).await);
 }

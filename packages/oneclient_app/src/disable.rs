@@ -115,33 +115,8 @@ pub async fn apply(pending: &PendingDisable) -> anyhow::Result<()> {
 
 pub async fn apply_alone(pending: &PendingDisable) -> anyhow::Result<()> {
     let state = launcher::state()?;
-    let content = state.services.content();
     let hashes = oneclient_content::packages::dependents::artifact_hashes(&pending.request.roots);
-    apply_now(&pending.request, &hashes, &content).await?;
-    oneclient_core::keep_artifacts_enabled(
-        pending.request.cluster_id,
-        &kept_dependents(pending, &hashes),
-        &content,
-    )
-    .await?;
-    Ok(())
-}
-
-fn kept_dependents(pending: &PendingDisable, disabled: &[String]) -> Vec<String> {
-    if !pending
-        .request
-        .roots
-        .iter()
-        .any(|root| matches!(root, DisableRoot::Package(..)))
-    {
-        return Vec::new();
-    }
-    pending
-        .hashes
-        .iter()
-        .filter(|hash| !disabled.contains(hash))
-        .cloned()
-        .collect()
+    apply_now(&pending.request, &hashes, &state.services.content()).await
 }
 
 async fn apply_now(
@@ -217,8 +192,6 @@ pub fn confirm_label(pending: &PendingDisable) -> String {
 
 #[cfg(test)]
 mod tests {
-    use oneclient_common::domain::ProviderId;
-
     use super::*;
 
     fn pending(required: &[&str], optional: &[&str]) -> PendingDisable {
@@ -260,26 +233,6 @@ mod tests {
             summary.starts_with("One installed package requires Sodium."),
             "{summary}"
         );
-    }
-
-    #[test]
-    fn disabling_an_installed_package_alone_pins_nothing() {
-        let mut pending = pending(&["Iris"], &[]);
-        pending.hashes.push("iris".to_string());
-
-        assert!(kept_dependents(&pending, &["hash".to_string()]).is_empty());
-    }
-
-    #[test]
-    fn disabling_an_uninstalled_bundle_package_alone_keeps_its_dependents() {
-        let mut pending = pending(&["Iris"], &[]);
-        pending.request.roots = vec![DisableRoot::Package(
-            ProviderId::Modrinth,
-            "sodium".to_string(),
-        )];
-        pending.hashes = vec!["iris".to_string()];
-
-        assert_eq!(kept_dependents(&pending, &[]), ["iris"]);
     }
 
     #[test]

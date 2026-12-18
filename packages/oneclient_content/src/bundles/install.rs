@@ -17,7 +17,7 @@ use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
-use crate::packages::dependencies::artifact_path;
+use crate::packages::dependencies::{artifact_path, project_installed_under_mod_id};
 use crate::packages::dependents::{DisableRoot, required_dependent_hashes};
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
@@ -1613,8 +1613,9 @@ pub async fn install_cluster_bundles(
         bundles = archives.len(),
         "installing enabled bundle content"
     );
+    let first_install = !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await?;
     let deadline = match deadline {
-        Some(given) if !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? => {
+        Some(given) if first_install => {
             tracing::info!(
                 cluster_id,
                 "first bundle install, allowing extra time before launch"
@@ -1647,7 +1648,12 @@ pub async fn install_cluster_bundles(
         );
     }
     restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
-    if let Err(err) = disable_dependents_of_declined(cluster_id, &archives, &accepted, ctx).await {
+    // Only right after the picks are made: a later run would undo a mod the
+    // user has since turned back on, and would reach installs that predate it
+    if first_install
+        && let Err(err) =
+            disable_dependents_of_declined(cluster_id, &archives, &accepted, ctx).await
+    {
         tracing::warn!(cluster_id, %err, "failed to turn off mods that need a switched-off mod");
     }
     Ok(())
@@ -1674,23 +1680,37 @@ async fn disable_dependents_of_declined(
         .iter()
         .filter_map(|info| info.project_id.as_deref())
         .collect();
-    let roots: Vec<DisableRoot> = declined
+    let mut missing: Vec<_> = declined
         .into_iter()
         .filter(|(_, project_id, _)| !installed.contains(project_id))
-        .flat_map(|(provider, project_id, version_id)| {
-            [
-                DisableRoot::Package(provider, project_id.to_string()),
-                DisableRoot::Package(provider, version_id.to_string()),
-            ]
-        })
         .collect();
-    if roots.is_empty() {
+    let mut dependents =
+        required_dependent_hashes(cluster_id, &roots(&missing), &linked, ctx).await?;
+    if dependents.is_empty() {
         return Ok(());
     }
 
-    let dependents = required_dependent_hashes(cluster_id, &roots, &linked, ctx).await?;
-    if dependents.is_empty() {
-        return Ok(());
+    // Reads every jar in the cluster, so only once something would go off
+    let count = missing.len();
+    let mut mod_ids = None;
+    let mut absent = Vec::with_capacity(count);
+    for declined in missing {
+        let (provider, project_id, _) = declined;
+        if !project_installed_under_mod_id(
+            ctx.providers.get(provider)?,
+            project_id,
+            cluster_id,
+            &mut mod_ids,
+            ctx,
+        )
+        .await
+        {
+            absent.push(declined);
+        }
+    }
+    missing = absent;
+    if missing.len() != count {
+        dependents = required_dependent_hashes(cluster_id, &roots(&missing), &linked, ctx).await?;
     }
 
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
@@ -1722,12 +1742,27 @@ async fn disable_dependents_of_declined(
         .collect::<Vec<_>>()
         .join(", ");
     ctx.events
-        .notify("Turned off mods missing a dependency")
-        .body(format!(
-            "These need a mod you switched off: {names}. Turn them back on in the package manager to keep them."
-        ))
+        .notify(DECLINED_DEPENDENTS_NOTICE)
+        .body(names)
         .send();
     Ok(())
+}
+
+/// Title of the notice listing what the declined-dependency pass switched off,
+/// with the names joined into the body. The content crate has no i18n, so the
+/// app recognises this key and translates both
+pub const DECLINED_DEPENDENTS_NOTICE: &str = "oneclient.bundles.declined_dependents.title";
+
+fn roots(declined: &[(ProviderId, &str, &str)]) -> Vec<DisableRoot> {
+    declined
+        .iter()
+        .flat_map(|(provider, project_id, version_id)| {
+            [
+                DisableRoot::Package(*provider, (*project_id).to_string()),
+                DisableRoot::Package(*provider, (*version_id).to_string()),
+            ]
+        })
+        .collect()
 }
 
 fn declined_packages<'a>(
@@ -1769,32 +1804,6 @@ fn user_kept(
         row.package_id == package_id
             && OverrideType::parse(&row.override_type) == Some(OverrideType::Enabled)
     })
-}
-
-fn keeps_enabled_on_reenable(
-    overrides: &[oneclient_db::models::ClusterBundleOverrideRow],
-    choices: &[(String, bool)],
-    bundle_name: &str,
-    package_id: &str,
-) -> bool {
-    find_user_suppression(overrides, package_id) == Some(OverrideType::Disabled)
-        && !choices
-            .iter()
-            .any(|(name, accepted)| name == bundle_name && !accepted)
-}
-
-#[tracing::instrument(level = "debug", skip(ctx))]
-pub async fn keep_artifacts_enabled(
-    cluster_id: i64,
-    hashes: &[String],
-    ctx: &ContentCtx,
-) -> ContentResult<()> {
-    for hash in hashes {
-        for id in override_scope(cluster_id, hash, ctx).await? {
-            handle_user_artifact_action(id, hash, ctx, OverrideType::Enabled).await?;
-        }
-    }
-    Ok(())
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
@@ -1869,30 +1878,13 @@ pub async fn on_user_enable_artifact(
             continue;
         };
         let overrides = bundle_dao::list_overrides(&ctx.db, id).await?;
-        let removed = tracked.bundle_name.as_deref().is_some_and(|name| {
-            find_override(&overrides, name, &package_id) == Some(OverrideType::Removed)
+        let removed = tracked.bundle_name.is_some_and(|name| {
+            find_override(&overrides, &name, &package_id) == Some(OverrideType::Removed)
         });
         if removed {
             restore_opt_ins(id, &package_id, ctx).await?;
-            continue;
-        }
-        clear_suppressing_overrides(id, &package_id, ctx).await?;
-        if let Some(bundle_name) = tracked.bundle_name
-            && keeps_enabled_on_reenable(
-                &overrides,
-                &bundle_dao::list_bundle_choices(&ctx.db, id).await?,
-                &bundle_name,
-                &package_id,
-            )
-        {
-            bundle_dao::save_override(
-                &ctx.db,
-                id,
-                &bundle_name,
-                &package_id,
-                OverrideType::Enabled,
-            )
-            .await?;
+        } else {
+            clear_suppressing_overrides(id, &package_id, ctx).await?;
         }
     }
 
@@ -2333,23 +2325,6 @@ mod tests {
 
         assert!(user_kept(&overrides, "config"));
         assert!(!user_kept(&overrides, "other"));
-    }
-
-    #[test]
-    fn only_a_re_enable_of_a_switched_off_mod_in_a_kept_bundle_pins_it_on() {
-        let disabled = [row("QoL", "config", OverrideType::Disabled)];
-        let removed = [
-            row("QoL", "config", OverrideType::Disabled),
-            row("Other", "config", OverrideType::Removed),
-        ];
-        let declined = [("QoL".to_string(), false)];
-
-        assert!(keeps_enabled_on_reenable(&disabled, &[], "QoL", "config"));
-        assert!(!keeps_enabled_on_reenable(&[], &[], "QoL", "config"));
-        assert!(!keeps_enabled_on_reenable(&removed, &[], "QoL", "config"));
-        assert!(!keeps_enabled_on_reenable(
-            &disabled, &declined, "QoL", "config"
-        ));
     }
 
     #[test]

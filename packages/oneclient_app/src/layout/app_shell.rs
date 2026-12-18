@@ -144,9 +144,16 @@ impl Component for AppShell {
                     event.stop_propagation();
                 }
             })
-            .on_global_file_hover(move |_| drop_hovering.set(true))
+            .on_global_file_hover({
+                let dispatch = dispatch.clone();
+                move |_| {
+                    dispatch.close_notification_center();
+                    drop_hovering.set(true);
+                }
+            })
             .on_global_file_hover_cancelled(move |_| drop_hovering.set(false))
             .on_file_drop(move |e: Event<FileEventData>| {
+                dispatch.close_notification_center();
                 drop_hovering.set(false);
                 accept_drop(&e.file_paths, drop_pending, dropped_modpacks);
             })

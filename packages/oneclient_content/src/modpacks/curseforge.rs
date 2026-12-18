@@ -263,7 +263,7 @@ impl ModpackContents {
     }
 }
 
-fn download_page(project: &ProjectDetail, file_id: &str) -> Option<String> {
+pub(crate) fn download_page(project: &ProjectDetail, file_id: &str) -> Option<String> {
     let website = project.web_url()?;
     Some(format!(
         "{}/download/{file_id}",

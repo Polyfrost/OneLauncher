@@ -27,6 +27,7 @@ pub enum DbError {
 pub(crate) type DbResult<T> = Result<T, DbError>;
 
 const SQLITE_FULL: i32 = 13;
+const SQLITE_IOERR_SHMSIZE: i32 = 4874;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
@@ -91,7 +92,7 @@ impl Failure {
         let full = error
             .code()
             .and_then(|code| code.parse::<i32>().ok())
-            .is_some_and(|code| code & 0xff == SQLITE_FULL);
+            .is_some_and(|code| code & 0xff == SQLITE_FULL || code == SQLITE_IOERR_SHMSIZE);
 
         if full { Self::Storage } else { Self::Database }
     }
@@ -182,13 +183,18 @@ mod tests {
     }
 
     #[test]
-    fn only_sqlite_full_is_a_storage_failure() {
+    fn other_sqlite_codes_are_database_failures() {
         let failure = |code| Failure::of_code(&Coded(code));
 
         assert_eq!(failure("13"), Failure::Storage);
-        for code in ["10", "1546", "4618", "4874", "5386"] {
+        for code in ["10", "1546", "4618", "5386"] {
             assert_eq!(failure(code), Failure::Database, "code {code}");
         }
+    }
+
+    #[test]
+    fn a_shm_that_cannot_grow_is_a_storage_failure() {
+        assert_eq!(Failure::of_code(&Coded("4874")), Failure::Storage);
     }
 
     #[test]

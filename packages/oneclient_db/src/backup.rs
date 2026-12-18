@@ -95,18 +95,15 @@ pub fn set_aside(database_path: &Path) -> Result<Option<PathBuf>, DbError> {
     let dir = dir(database_path);
     std::fs::create_dir_all(&dir)?;
 
-    let target = dir.join(format!(
-        "{}-replaced-{}.db",
-        stem(database_path),
-        timestamp()
-    ));
+    let base = format!("{}-replaced-{}", stem(database_path), timestamp());
+    let target = reserve(&dir, &base)?;
 
     let mut moves: Vec<(PathBuf, PathBuf)> = sidecars
         .iter()
         .map(|suffix| (sidecar(database_path, suffix), sidecar(&target, suffix)))
         .collect();
     if has_database {
-        moves.insert(0, (database_path.to_path_buf(), target.clone()));
+        moves.push((database_path.to_path_buf(), target.clone()));
     }
 
     for (done, (from, to)) in moves.iter().enumerate() {
@@ -121,11 +118,37 @@ pub fn set_aside(database_path: &Path) -> Result<Option<PathBuf>, DbError> {
                     );
                 }
             }
+            let _ = std::fs::remove_file(&target);
             return Err(err.into());
         }
     }
 
     Ok(has_database.then_some(target))
+}
+
+fn reserve(dir: &Path, base: &str) -> Result<PathBuf, DbError> {
+    for n in 0.. {
+        let target = match n {
+            0 => dir.join(format!("{base}.db")),
+            n => dir.join(format!("{base}-{n}.db")),
+        };
+        if SIDECARS
+            .iter()
+            .any(|suffix| sidecar(&target, suffix).exists())
+        {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(_) => return Ok(target),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    unreachable!("ran out of names")
 }
 
 fn sidecar(database_path: &Path, suffix: &str) -> PathBuf {
@@ -296,6 +319,23 @@ mod tests {
             b"shm"
         );
         assert!(!sidecar(&moved, "-journal").exists());
+    }
+
+    #[tokio::test]
+    async fn setting_aside_twice_never_pairs_a_database_with_an_older_wal() {
+        let dir = TempDir::new().await.expect("tempdir");
+        let db = dir.dir_path().join("user_data.db");
+        std::fs::write(&db, b"first").expect("write");
+        std::fs::write(sidecar(&db, "-wal"), b"first wal").expect("write");
+        let first = set_aside(&db).expect("set aside").expect("moved");
+
+        std::fs::write(&db, b"second").expect("write");
+        let second = set_aside(&db).expect("set aside").expect("moved");
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).expect("read"), b"first");
+        assert_eq!(std::fs::read(&second).expect("read"), b"second");
+        assert!(!sidecar(&second, "-wal").exists());
     }
 
     #[tokio::test]

@@ -187,6 +187,9 @@ const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
     "Incompatible magic value",
 ];
 
+const MAIN_CLASS_NOT_LOADED: &str = "Error: Could not find or load main class ";
+const MAIN_CLASS_NOT_FOUND: &str = "java.lang.ClassNotFoundException: ";
+
 const OUT_OF_MEMORY_MARKERS: [&str; 1] = ["java.lang.OutOfMemoryError"];
 
 const NATIVE_OUT_OF_MEMORY_MARKERS: [&str; 3] = [
@@ -802,6 +805,7 @@ struct Watched {
     problems: Vec<ModProblem>,
     diagnosis: Option<CrashDiagnosis>,
     load_failed: bool,
+    main_class: Option<String>,
     excerpt: Option<Vec<String>>,
     pending_after: usize,
     lines: VecDeque<String>,
@@ -1001,6 +1005,10 @@ impl Watched {
             })
             .or_else(|| diagnose(line))
             .or_else(|| broken_class.then_some(CrashDiagnosis::CorruptArchive { file: None }))
+            .or_else(|| {
+                self.main_class_missing(line)
+                    .then_some(CrashDiagnosis::CorruptArchive { file: None })
+            })
         else {
             return;
         };
@@ -1040,6 +1048,19 @@ impl Watched {
         self.anchor(diagnosis, line);
     }
 
+    fn main_class_missing(&self, line: &str) -> bool {
+        let Some(main_class) = self.main_class.as_deref() else {
+            return false;
+        };
+        line.trim_end()
+            .strip_suffix(main_class)
+            .is_some_and(|rest| {
+                [MAIN_CLASS_NOT_LOADED, MAIN_CLASS_NOT_FOUND]
+                    .iter()
+                    .any(|marker| rest.ends_with(marker))
+            })
+    }
+
     fn after_skipped_pack(&self) -> bool {
         self.lines
             .iter()
@@ -1077,6 +1098,14 @@ pub(crate) struct CrashWatch {
 impl CrashWatch {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn for_main_class(main_class: &str) -> Self {
+        let watch = Self::default();
+        if let Ok(mut watched) = watch.inner.lock() {
+            watched.main_class = Some(main_class.to_string());
+        }
+        watch
     }
 
     #[cfg(test)]
@@ -1145,6 +1174,48 @@ impl CrashWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const KNOT_CLIENT: &str = "net.fabricmc.loader.impl.launch.knot.KnotClient";
+
+    #[test]
+    fn a_start_class_java_cannot_load_is_a_damaged_file() {
+        let watch = CrashWatch::for_main_class(KNOT_CLIENT);
+        watch.observe("WARNING: Using incubator modules: jdk.incubator.vector");
+        watch.observe(&format!(
+            "Error: Could not find or load main class {KNOT_CLIENT}"
+        ));
+        watch.observe(&format!(
+            "Caused by: java.lang.ClassNotFoundException: {KNOT_CLIENT}"
+        ));
+
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { file: None })
+        );
+    }
+
+    #[test]
+    fn a_translated_start_class_error_is_a_damaged_file() {
+        let watch = CrashWatch::for_main_class(KNOT_CLIENT);
+        watch.observe(&format!("错误: 找不到或无法加载主类 {KNOT_CLIENT}"));
+        watch.observe(&format!(
+            "原因: java.lang.ClassNotFoundException: {KNOT_CLIENT}"
+        ));
+
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { file: None })
+        );
+    }
+
+    #[test]
+    fn a_jvm_argument_without_its_dash_is_not_a_damaged_file() {
+        let watch = CrashWatch::for_main_class(KNOT_CLIENT);
+        watch.observe("Error: Could not find or load main class Xmx4G");
+        watch.observe("Caused by: java.lang.ClassNotFoundException: Xmx4G");
+
+        assert_eq!(watch.take(), None);
+    }
 
     #[test]
     fn the_shutdown_watchdog_is_recognised() {

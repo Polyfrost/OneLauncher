@@ -201,10 +201,19 @@ fn tasks_section(entry: &InboxEntry, mut expanded: State<bool>) -> impl IntoElem
                 })
                 .child(
                     label()
-                        .text(if is_expanded {
-                            t("oneclient.components.notifications.hide_tasks").to_string()
-                        } else {
-                            tf("oneclient.components.notifications.show_tasks", &[&count])
+                        .text(match (is_expanded, count) {
+                            (true, 1) => {
+                                t("oneclient.components.notifications.hide_task").to_string()
+                            }
+                            (true, _) => {
+                                t("oneclient.components.notifications.hide_tasks").to_string()
+                            }
+                            (false, 1) => {
+                                t("oneclient.components.notifications.show_task").to_string()
+                            }
+                            (false, _) => {
+                                tf("oneclient.components.notifications.show_tasks", &[&count])
+                            }
                         })
                         .font_size(text_size(11.))
                         .color(colors::fg_secondary()),
@@ -234,6 +243,9 @@ fn tasks_section(entry: &InboxEntry, mut expanded: State<bool>) -> impl IntoElem
 }
 
 fn task_row(task: &crate::notifications::TaskView) -> impl IntoElement {
+    // Import stages arrive one at a time. Their count is not a package
+    // total or a measurement of bytes copied.
+    let importing = task.phase == oneclient_events::TaskPhase::Importing.label();
     let percent = ((task.current as f32 / task.total.max(1) as f32) * 100.0).round() as u64;
     rect()
         .horizontal()
@@ -244,13 +256,20 @@ fn task_row(task: &crate::notifications::TaskView) -> impl IntoElement {
         .child(phase_badge(task.phase))
         .child(
             label()
-                .text(task.label.clone())
+                .text(if importing {
+                    tf(
+                        "oneclient.components.notifications.import_step",
+                        &[&(task.done_count + 1)],
+                    )
+                } else {
+                    task.label.clone()
+                })
                 .font_size(text_size(11.))
                 .max_lines(1)
                 .width(Size::flex(1.0))
                 .color(colors::fg_primary()),
         )
-        .maybe(task.total_count > 1, |el| {
+        .maybe(!importing && task.total_count > 1, |el| {
             el.child(
                 label()
                     .text(format!("{}/{}", task.done_count, task.total_count))
@@ -258,12 +277,14 @@ fn task_row(task: &crate::notifications::TaskView) -> impl IntoElement {
                     .color(colors::fg_secondary()),
             )
         })
-        .child(
-            label()
-                .text(format!("{percent}%"))
-                .font_size(text_size(10.))
-                .color(colors::fg_secondary()),
-        )
+        .maybe(!importing, |el| {
+            el.child(
+                label()
+                    .text(format!("{percent}%"))
+                    .font_size(text_size(10.))
+                    .color(colors::fg_secondary()),
+            )
+        })
         .into_element()
 }
 

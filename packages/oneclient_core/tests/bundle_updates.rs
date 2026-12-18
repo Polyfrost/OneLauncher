@@ -4552,3 +4552,135 @@ async fn launch_refills_a_retired_version_from_its_last_bundles() {
         .unwrap();
     assert!(check.removals_available.is_empty());
 }
+
+fn declined_dependency_file() -> BundleFile {
+    BundleFile {
+        enabled: true,
+        hidden: false,
+        path: "mods/itemlite.jar".to_string(),
+        size: 1,
+        file_type: BundleFileType::Normal,
+        kind: BundleFileKind::Managed {
+            provider: ProviderId::Modrinth,
+            project_id: "itemlite".to_string(),
+            version_id: "lite1".to_string(),
+            sha1: "cccccccccccccccccccccccccccccccccccccccc".to_string(),
+        },
+    }
+}
+
+async fn install_with_declined_dependency(
+    state: &LauncherState,
+    sodium_override: Option<OverrideType>,
+    dependency: (&str, &str),
+    root_installed: bool,
+) -> bool {
+    seed_bundle_with_pack(
+        state,
+        named_manifest(BUNDLE, vec![managed_file(true), declined_dependency_file()]),
+    )
+    .await;
+    let cluster_id = cluster_with_tracked_mod(state).await;
+    let db = &state.services.db;
+    if root_installed {
+        let hash = "cccccccccccccccccccccccccccccccccccccccc";
+        artifact_dao::insert_artifact(
+            db,
+            hash,
+            ContentType::Mod as i64,
+            "artifacts/itemlite.jar",
+            "itemlite.jar",
+            Some(1),
+        )
+        .await
+        .unwrap();
+        artifact_dao::link_cluster_artifact(db, cluster_id, hash, "itemlite.jar")
+            .await
+            .unwrap();
+        artifact_dao::update_cluster_artifact(db, cluster_id, hash, "itemlite.jar", 0)
+            .await
+            .unwrap();
+        artifact_dao::upsert_provider_release(
+            db,
+            ProviderId::Modrinth as i64,
+            "itemlite",
+            "lite1",
+            hash,
+            "Item Lite",
+            "1.0.0",
+            None,
+            MC_VERSION,
+            "fabric",
+        )
+        .await
+        .unwrap();
+    }
+    artifact_dao::replace_release_dependencies(
+        db,
+        ProviderId::Modrinth as i64,
+        PROJECT_ID,
+        VERSION_ID,
+        &[(
+            dependency.0.to_string(),
+            dependency.1.to_string(),
+            "required".to_string(),
+        )],
+    )
+    .await
+    .unwrap();
+    let mut overrides = vec![(
+        BUNDLE.to_string(),
+        "itemlite".to_string(),
+        OverrideType::Disabled,
+    )];
+    if let Some(ty) = sodium_override {
+        overrides.push((BUNDLE.to_string(), PROJECT_ID.to_string(), ty));
+    }
+    bundle_dao::save_overrides(db, cluster_id, &overrides)
+        .await
+        .unwrap();
+
+    install_cluster_bundles(
+        cluster_id,
+        state.bundles.as_ref(),
+        None,
+        &state.services.content(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    cluster_mod_enabled(state, cluster_id).await
+}
+
+#[tokio::test]
+async fn a_bundle_mod_that_requires_a_switched_off_mod_is_turned_off() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    assert!(!install_with_declined_dependency(&state, None, ("itemlite", ""), false).await);
+}
+
+#[tokio::test]
+async fn a_dependency_pinned_by_version_is_matched() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    assert!(!install_with_declined_dependency(&state, None, ("", "lite1"), false).await);
+}
+
+#[tokio::test]
+async fn a_dependent_the_user_kept_on_stays_on() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    assert!(
+        install_with_declined_dependency(
+            &state,
+            Some(OverrideType::Enabled),
+            ("itemlite", ""),
+            false
+        )
+        .await
+    );
+}
+
+#[tokio::test]
+async fn a_dependent_of_an_installed_switched_off_mod_is_left_alone() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    assert!(install_with_declined_dependency(&state, None, ("itemlite", ""), true).await);
+}

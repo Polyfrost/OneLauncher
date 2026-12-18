@@ -18,6 +18,7 @@ use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
 use crate::packages::dependencies::artifact_path;
+use crate::packages::dependents::{DisableRoot, required_dependent_hashes};
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
     CachedCopy, DownloadMeta, LiveSync, PackageStore, cached_copy, drop_unmanaged_mod,
@@ -1645,7 +1646,129 @@ pub async fn install_cluster_bundles(
             "installed bundle files"
         );
     }
-    restore_needed_hidden_libraries(cluster_id, &archives, ctx).await
+    restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
+    if let Err(err) = disable_dependents_of_declined(cluster_id, &archives, &accepted, ctx).await {
+        tracing::warn!(cluster_id, %err, "failed to turn off mods that need a switched-off mod");
+    }
+    Ok(())
+}
+
+async fn disable_dependents_of_declined(
+    cluster_id: i64,
+    archives: &[BundleArchive],
+    accepted: &std::collections::HashSet<String>,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    let declined = declined_packages(
+        archives.iter().map(|archive| &archive.manifest),
+        accepted,
+        &overrides,
+    );
+    if declined.is_empty() {
+        return Ok(());
+    }
+
+    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+    let installed: std::collections::HashSet<&str> = linked
+        .iter()
+        .filter_map(|info| info.project_id.as_deref())
+        .collect();
+    let roots: Vec<DisableRoot> = declined
+        .into_iter()
+        .filter(|(_, project_id, _)| !installed.contains(project_id))
+        .flat_map(|(provider, project_id, version_id)| {
+            [
+                DisableRoot::Package(provider, project_id.to_string()),
+                DisableRoot::Package(provider, version_id.to_string()),
+            ]
+        })
+        .collect();
+    if roots.is_empty() {
+        return Ok(());
+    }
+
+    let dependents = required_dependent_hashes(cluster_id, &roots, &linked, ctx).await?;
+    if dependents.is_empty() {
+        return Ok(());
+    }
+
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let hashes: Vec<String> = dependents
+        .into_iter()
+        .filter(|hash| {
+            tracked
+                .iter()
+                .find(|row| &row.hash == hash)
+                .and_then(|row| row.package_id.as_deref())
+                .is_some_and(|package_id| !user_kept(&overrides, package_id))
+        })
+        .collect();
+    if hashes.is_empty() {
+        return Ok(());
+    }
+
+    tracing::info!(
+        cluster_id,
+        count = hashes.len(),
+        "turning off bundle content that requires a switched-off mod"
+    );
+    crate::packages::dependents::apply_disable(cluster_id, &hashes, &[], ctx).await
+}
+
+fn declined_packages<'a>(
+    manifests: impl IntoIterator<Item = &'a BundleManifest>,
+    accepted: &std::collections::HashSet<String>,
+    overrides: &[oneclient_db::models::ClusterBundleOverrideRow],
+) -> Vec<(ProviderId, &'a str, &'a str)> {
+    let mut declined = Vec::new();
+    for manifest in manifests {
+        let taken = takes_manifest(manifest, accepted);
+        for file in &manifest.files {
+            let BundleFileKind::Managed {
+                provider,
+                project_id,
+                version_id,
+                ..
+            } = &file.kind
+            else {
+                continue;
+            };
+            let off = match find_override(overrides, &manifest.name, project_id) {
+                Some(OverrideType::Disabled) => true,
+                Some(OverrideType::Removed) => !taken,
+                _ => false,
+            };
+            if off {
+                declined.push((*provider, project_id.as_str(), version_id.as_str()));
+            }
+        }
+    }
+    declined
+}
+
+fn user_kept(
+    overrides: &[oneclient_db::models::ClusterBundleOverrideRow],
+    package_id: &str,
+) -> bool {
+    overrides.iter().any(|row| {
+        row.package_id == package_id
+            && OverrideType::parse(&row.override_type) == Some(OverrideType::Enabled)
+    })
+}
+
+#[tracing::instrument(level = "debug", skip(ctx))]
+pub async fn keep_artifacts_enabled(
+    cluster_id: i64,
+    hashes: &[String],
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    for hash in hashes {
+        for id in override_scope(cluster_id, hash, ctx).await? {
+            handle_user_artifact_action(id, hash, ctx, OverrideType::Enabled).await?;
+        }
+    }
+    Ok(())
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
@@ -2113,6 +2236,60 @@ mod tests {
             package_id: pid.to_string(),
             override_type: ty.as_str().to_string(),
         }
+    }
+
+    fn managed(project_id: &str, version_id: &str) -> BundleFile {
+        let mut file = file(true);
+        file.kind = BundleFileKind::Managed {
+            provider: ProviderId::Modrinth,
+            project_id: project_id.to_string(),
+            version_id: version_id.to_string(),
+            sha1: project_id.to_string(),
+        };
+        file
+    }
+
+    #[test]
+    fn a_mod_switched_off_in_a_taken_bundle_is_declined() {
+        let manifests = [manifest(
+            "QoL",
+            true,
+            vec![managed("itemphysiclite", "v1"), managed("config", "v2")],
+        )];
+        let overrides = [row("QoL", "itemphysiclite", OverrideType::Disabled)];
+
+        assert_eq!(
+            declined_packages(&manifests, &Default::default(), &overrides),
+            vec![(ProviderId::Modrinth, "itemphysiclite", "v1")]
+        );
+    }
+
+    #[test]
+    fn a_removal_counts_only_in_a_declined_bundle() {
+        let manifests = [
+            manifest("QoL", true, vec![managed("removed-by-hand", "v1")]),
+            manifest("SkyBlock", false, vec![managed("declined", "v2")]),
+        ];
+        let overrides = [
+            row("QoL", "removed-by-hand", OverrideType::Removed),
+            row("SkyBlock", "declined", OverrideType::Removed),
+        ];
+
+        assert_eq!(
+            declined_packages(&manifests, &Default::default(), &overrides),
+            vec![(ProviderId::Modrinth, "declined", "v2")]
+        );
+    }
+
+    #[test]
+    fn an_enabled_override_marks_a_mod_the_user_kept() {
+        let overrides = [
+            row("QoL", "config", OverrideType::Enabled),
+            row("QoL", "other", OverrideType::Disabled),
+        ];
+
+        assert!(user_kept(&overrides, "config"));
+        assert!(!user_kept(&overrides, "other"));
     }
 
     #[test]

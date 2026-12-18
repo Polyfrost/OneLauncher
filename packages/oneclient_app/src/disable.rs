@@ -115,8 +115,17 @@ pub async fn apply(pending: &PendingDisable) -> anyhow::Result<()> {
 
 pub async fn apply_alone(pending: &PendingDisable) -> anyhow::Result<()> {
     let state = launcher::state()?;
+    let content = state.services.content();
     let hashes = oneclient_content::packages::dependents::artifact_hashes(&pending.request.roots);
-    apply_now(&pending.request, &hashes, &state.services.content()).await
+    let kept: Vec<String> = pending
+        .hashes
+        .iter()
+        .filter(|hash| !hashes.contains(hash))
+        .cloned()
+        .collect();
+    apply_now(&pending.request, &hashes, &content).await?;
+    oneclient_core::keep_artifacts_enabled(pending.request.cluster_id, &kept, &content).await?;
+    Ok(())
 }
 
 async fn apply_now(

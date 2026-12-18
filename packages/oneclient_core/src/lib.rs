@@ -78,7 +78,8 @@ pub use oneclient_cluster::screenshots::{
 };
 pub use oneclient_cluster::worlds::{
     DataPackInfo, LEVEL_DAT, PackIcon, WORLD_ICON, WorldInfo, WorldsError, add_world_datapacks,
-    delete_world, delete_world_datapack, list_cluster_worlds, list_world_datapacks, world_size,
+    delete_world, delete_world_datapack, import_world_zip, is_world_zip, list_cluster_worlds,
+    list_world_datapacks, world_size,
 };
 pub use oneclient_content::bundles::{
     ApplyBundleUpdatesResult, BUNDLE_APPLY_BUDGET, Bundle, BundleArchive, BundleError, BundleFile,

@@ -334,6 +334,8 @@ pub async fn adopt_legacy_dir() -> Result<Option<PathBuf>, String> {
         };
     }
 
+    rebase_game_dir_configs(&from, &to, true).await;
+
     for dir in from.ancestors().skip(1).take(2) {
         if polyio::remove_dir(dir).await.is_err() {
             break;
@@ -658,7 +660,7 @@ async fn write_everything(
         ));
     }
 
-    rebase_game_dir_configs(&plan.from, &plan.to).await;
+    rebase_game_dir_configs(&plan.from, &plan.to, false).await;
 
     let database = snapshot_database(&state.services.db, &plan.to).await?;
 
@@ -673,7 +675,7 @@ async fn write_everything(
     Ok(copied)
 }
 
-async fn rebase_game_dir_configs(from: &Path, to: &Path) {
+async fn rebase_game_dir_configs(from: &Path, to: &Path, moved: bool) {
     let mut game_dirs = vec![PathBuf::from(".minecraft")];
     for parent in ["clusters", "shared"] {
         let Ok(mut entries) = polyio::read_dir(to.join(parent)).await else {
@@ -684,7 +686,12 @@ async fn rebase_game_dir_configs(from: &Path, to: &Path) {
         }
     }
     for dir in game_dirs {
-        crate::migration::rebase_config_paths(&from.join(&dir), &to.join(&dir)).await;
+        let (old, new) = (from.join(&dir), to.join(&dir));
+        if moved {
+            crate::migration::rebase_moved_config_paths(&old, &new).await;
+        } else {
+            crate::migration::rebase_config_paths(&old, &new).await;
+        }
     }
 }
 
@@ -867,6 +874,40 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn adopting_a_renamed_folder_points_its_configs_at_the_new_folder() {
+        let root = polyio::tempdir().await.unwrap();
+        let root = dunce::canonicalize(root.dir_path()).unwrap();
+        let (from, to) = (root.join("legacy"), root.join("standard"));
+        for dir in [".minecraft", "clusters/a"] {
+            let json = serde_json::json!({ "dir": from.join(dir).join("schematics") }).to_string();
+            polyio::create_dir_all(to.join(dir).join("config"))
+                .await
+                .unwrap();
+            polyio::create_dir_all(to.join(dir).join("schematics"))
+                .await
+                .unwrap();
+            polyio::write(to.join(dir).join("config/litematica.json"), &json)
+                .await
+                .unwrap();
+        }
+
+        rebase_game_dir_configs(&from, &to, true).await;
+
+        for dir in [".minecraft", "clusters/a"] {
+            let moved: serde_json::Value = serde_json::from_str(
+                &polyio::read_to_string(to.join(dir).join("config/litematica.json"))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                Path::new(moved["dir"].as_str().unwrap()),
+                to.join(dir).join("schematics")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_move_points_every_game_folder_config_at_the_new_folder() {
         let from = polyio::tempdir().await.unwrap();
         let to = polyio::tempdir().await.unwrap();
@@ -889,7 +930,7 @@ mod tests {
             expected.push((dir, json));
         }
 
-        rebase_game_dir_configs(from, to).await;
+        rebase_game_dir_configs(from, to, false).await;
 
         for (dir, json) in expected {
             let moved: serde_json::Value = serde_json::from_str(

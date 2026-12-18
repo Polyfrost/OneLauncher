@@ -4574,7 +4574,7 @@ async fn install_with_declined_dependency(
     sodium_override: Option<OverrideType>,
     dependency: (&str, &str),
     root_installed: bool,
-) -> bool {
+) -> (i64, bool) {
     seed_bundle_with_pack(
         state,
         named_manifest(BUNDLE, vec![managed_file(true), declined_dependency_file()]),
@@ -4650,19 +4650,27 @@ async fn install_with_declined_dependency(
     .await
     .unwrap();
 
-    cluster_mod_enabled(state, cluster_id).await
+    (cluster_id, cluster_mod_enabled(state, cluster_id).await)
 }
 
 #[tokio::test]
 async fn a_bundle_mod_that_requires_a_switched_off_mod_is_turned_off() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    assert!(!install_with_declined_dependency(&state, None, ("itemlite", ""), false).await);
+    assert!(
+        !install_with_declined_dependency(&state, None, ("itemlite", ""), false)
+            .await
+            .1
+    );
 }
 
 #[tokio::test]
 async fn a_dependency_pinned_by_version_is_matched() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    assert!(!install_with_declined_dependency(&state, None, ("", "lite1"), false).await);
+    assert!(
+        !install_with_declined_dependency(&state, None, ("", "lite1"), false)
+            .await
+            .1
+    );
 }
 
 #[tokio::test]
@@ -4676,11 +4684,34 @@ async fn a_dependent_the_user_kept_on_stays_on() {
             false
         )
         .await
+        .1
     );
 }
 
 #[tokio::test]
 async fn a_dependent_of_an_installed_switched_off_mod_is_left_alone() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    assert!(install_with_declined_dependency(&state, None, ("itemlite", ""), true).await);
+    assert!(
+        install_with_declined_dependency(&state, None, ("itemlite", ""), true)
+            .await
+            .1
+    );
+}
+
+#[tokio::test]
+async fn a_dependent_turned_back_on_by_hand_stays_on() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let (cluster_id, enabled) =
+        install_with_declined_dependency(&state, None, ("itemlite", ""), false).await;
+    assert!(!enabled);
+
+    oneclient_content::bundles::set_artifact_enabled_to(cluster_id, HASH, true, &ctx)
+        .await
+        .unwrap();
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+
+    assert!(cluster_mod_enabled(&state, cluster_id).await);
 }

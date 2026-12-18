@@ -1713,7 +1713,21 @@ async fn disable_dependents_of_declined(
         count = hashes.len(),
         "turning off bundle content that requires a switched-off mod"
     );
-    crate::packages::dependents::apply_disable(cluster_id, &hashes, &[], ctx).await
+    crate::packages::dependents::apply_disable(cluster_id, &hashes, &[], ctx).await?;
+
+    let names = linked
+        .iter()
+        .filter(|info| hashes.contains(&info.hash))
+        .map(|info| info.display_name.as_deref().unwrap_or(&info.file_name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ctx.events
+        .notify("Turned off mods missing a dependency")
+        .body(format!(
+            "These need a mod you switched off: {names}. Turn them back on in the package manager to keep them."
+        ))
+        .send();
+    Ok(())
 }
 
 fn declined_packages<'a>(
@@ -1755,6 +1769,18 @@ fn user_kept(
         row.package_id == package_id
             && OverrideType::parse(&row.override_type) == Some(OverrideType::Enabled)
     })
+}
+
+fn keeps_enabled_on_reenable(
+    overrides: &[oneclient_db::models::ClusterBundleOverrideRow],
+    choices: &[(String, bool)],
+    bundle_name: &str,
+    package_id: &str,
+) -> bool {
+    find_user_suppression(overrides, package_id) == Some(OverrideType::Disabled)
+        && !choices
+            .iter()
+            .any(|(name, accepted)| name == bundle_name && !accepted)
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
@@ -1843,13 +1869,30 @@ pub async fn on_user_enable_artifact(
             continue;
         };
         let overrides = bundle_dao::list_overrides(&ctx.db, id).await?;
-        let removed = tracked.bundle_name.is_some_and(|name| {
-            find_override(&overrides, &name, &package_id) == Some(OverrideType::Removed)
+        let removed = tracked.bundle_name.as_deref().is_some_and(|name| {
+            find_override(&overrides, name, &package_id) == Some(OverrideType::Removed)
         });
         if removed {
             restore_opt_ins(id, &package_id, ctx).await?;
-        } else {
-            clear_suppressing_overrides(id, &package_id, ctx).await?;
+            continue;
+        }
+        clear_suppressing_overrides(id, &package_id, ctx).await?;
+        if let Some(bundle_name) = tracked.bundle_name
+            && keeps_enabled_on_reenable(
+                &overrides,
+                &bundle_dao::list_bundle_choices(&ctx.db, id).await?,
+                &bundle_name,
+                &package_id,
+            )
+        {
+            bundle_dao::save_override(
+                &ctx.db,
+                id,
+                &bundle_name,
+                &package_id,
+                OverrideType::Enabled,
+            )
+            .await?;
         }
     }
 
@@ -2290,6 +2333,23 @@ mod tests {
 
         assert!(user_kept(&overrides, "config"));
         assert!(!user_kept(&overrides, "other"));
+    }
+
+    #[test]
+    fn only_a_re_enable_of_a_switched_off_mod_in_a_kept_bundle_pins_it_on() {
+        let disabled = [row("QoL", "config", OverrideType::Disabled)];
+        let removed = [
+            row("QoL", "config", OverrideType::Disabled),
+            row("Other", "config", OverrideType::Removed),
+        ];
+        let declined = [("QoL".to_string(), false)];
+
+        assert!(keeps_enabled_on_reenable(&disabled, &[], "QoL", "config"));
+        assert!(!keeps_enabled_on_reenable(&[], &[], "QoL", "config"));
+        assert!(!keeps_enabled_on_reenable(&removed, &[], "QoL", "config"));
+        assert!(!keeps_enabled_on_reenable(
+            &disabled, &declined, "QoL", "config"
+        ));
     }
 
     #[test]

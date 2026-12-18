@@ -423,6 +423,7 @@ pub struct LauncherInit {
     pub error: Option<String>,
     pub data_dir: String,
     pub snapshots: usize,
+    pub offer_recovery: bool,
     pub needs_location: bool,
 }
 

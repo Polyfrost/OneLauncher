@@ -1,3 +1,6 @@
+use std::error::Error as StdError;
+
+use oneclient_db::Failure;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -85,6 +88,19 @@ pub enum LauncherError {
 }
 
 impl LauncherError {
+    #[must_use]
+    pub fn failure(err: &anyhow::Error) -> Option<Failure> {
+        Failure::of(
+            err.chain()
+                .map(|error| match error.downcast_ref::<LauncherError>() {
+                    Some(LauncherError::DbError(inner)) => inner as &(dyn StdError + 'static),
+                    Some(LauncherError::SqlError(inner)) => inner,
+                    Some(LauncherError::StdIoError(inner)) => inner,
+                    _ => error,
+                }),
+        )
+    }
+
     #[must_use]
     pub fn auth_guidance(&self) -> Option<oneclient_auth::AuthErrorGuidance> {
         match self {
@@ -312,5 +328,72 @@ mod tests {
         assert!(PlusError::NotConnected.is_sentry_excluded());
         assert!(PlusError::Auth(AuthError::OfflineRequiresMicrosoft).is_sentry_excluded());
         assert!(!PlusError::Client("boom".into()).is_sentry_excluded());
+    }
+
+    async fn capped_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("open");
+        sqlx::query("CREATE TABLE demo (data BLOB)")
+            .execute(&pool)
+            .await
+            .expect("create");
+        sqlx::query("PRAGMA max_page_count = 2")
+            .execute(&pool)
+            .await
+            .expect("cap");
+        pool
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_under_the_launcher_error_is_a_storage_failure() {
+        let pool = capped_pool().await;
+        let error = sqlx::query("INSERT INTO demo VALUES (zeroblob(100000))")
+            .execute(&pool)
+            .await
+            .expect_err("the database is capped");
+
+        let err = anyhow::Error::from(LauncherError::DbError(oneclient_db::DbError::Sqlx(error)));
+        assert_eq!(LauncherError::failure(&err), Some(Failure::Storage));
+    }
+
+    #[tokio::test]
+    async fn corruption_under_the_launcher_error_is_a_database_failure() {
+        let dir = async_tempfile::TempDir::new().await.expect("tempdir");
+        let path = dir.dir_path().join("user_data.db");
+        std::fs::write(&path, vec![0x5a; 8192]).expect("write");
+        let error = match sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display())).await {
+            Err(error) => error,
+            Ok(pool) => sqlx::query("SELECT * FROM sqlite_master")
+                .fetch_all(&pool)
+                .await
+                .expect_err("not a database"),
+        };
+
+        let err = anyhow::Error::from(LauncherError::DbError(oneclient_db::DbError::Sqlx(error)));
+        assert_eq!(LauncherError::failure(&err), Some(Failure::Database));
+    }
+
+    #[test]
+    fn a_full_disk_io_error_under_the_launcher_error_is_a_storage_failure() {
+        let full = || std::io::Error::from(std::io::ErrorKind::StorageFull);
+
+        for err in [
+            anyhow::Error::from(LauncherError::StdIoError(full())),
+            anyhow::Error::from(LauncherError::DbError(oneclient_db::DbError::Io(full()))),
+        ] {
+            assert_eq!(LauncherError::failure(&err), Some(Failure::Storage));
+        }
+    }
+
+    #[test]
+    fn unrelated_launcher_errors_are_not_classified() {
+        let err = anyhow::Error::from(LauncherError::NotInitialized);
+        assert_eq!(LauncherError::failure(&err), None);
+
+        let err = anyhow::Error::from(LauncherError::StdIoError(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )));
+        assert_eq!(LauncherError::failure(&err), None);
     }
 }

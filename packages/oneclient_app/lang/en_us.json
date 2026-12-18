@@ -2518,6 +2518,7 @@
   "oneclient.startup.recovery.reset_database": "Reset database",
   "oneclient.startup.recovery.restore_backup": "Restore last backup",
   "oneclient.startup.starting": "Starting OneClient...",
+  "oneclient.startup.storage_failed": "OneClient could not read or write its data on your disk. Make sure it has free space, then restart OneClient. (%s)",
   "oneclient.startup.tagline": "The only Minecraft launcher you'll need.",
   "oneclient.stats.description": "How, when, and how much you play.",
   "oneclient.stats.empty": "No playtime recorded yet. Launch a game and come back!",

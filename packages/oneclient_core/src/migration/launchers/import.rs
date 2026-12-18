@@ -1622,27 +1622,91 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
     if let Some(parent) = dst.parent() {
         polyio::create_dir_all(parent).await?;
     }
-    if dst.file_name().is_some_and(|n| {
-        n.eq_ignore_ascii_case("options.txt") || n.eq_ignore_ascii_case("servers.dat")
-    }) {
-        let incoming = polyio::read(src).await?;
-        if polyio::try_exists(dst).await? {
-            let original = polyio::read(dst).await?;
-            if incoming == original {
+    match tokio::fs::symlink_metadata(dst).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            polyio::copy(src, dst).await?;
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::other("Import target is not a regular file").into());
+        }
+        Ok(meta) => {
+            if meta.len() == tokio::fs::metadata(src).await?.len()
+                && polyio::sha1_file(src).await? == polyio::sha1_file(dst).await?
+            {
                 return Ok(());
             }
-            let backup = dst.with_added_extension(format!("{}.bak", uuid::Uuid::new_v4()));
-            polyio::write_atomic(backup, original).await?;
         }
-        return polyio::write_atomic(dst, incoming).await;
     }
-    polyio::copy(src, dst).await?;
-    Ok(())
+
+    // A profile can override a shared file. Keep both versions without
+    // buffering large maps or replays, and never truncate a linked file.
+    let id = uuid::Uuid::new_v4();
+    let backup = dst.with_added_extension(format!("{id}.bak"));
+    let incoming = dst.with_file_name(format!(".{id}.import"));
+    let result = async {
+        polyio::copy(src, &incoming).await?;
+        polyio::copy(dst, backup).await?;
+        polyio::rename(&incoming, dst).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = polyio::remove_file(&incoming).await;
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn conflicting_personal_files_keep_the_original_once_even_on_repeat_import() {
+        let temp = polyio::tempdir().await.unwrap();
+        let src = temp.dir_path().join("source");
+        let dst = temp.dir_path().join("target");
+        let files = [
+            "screenshots/shot.png",
+            "schematics/farm.litematic",
+            "maps/server/region/data.bin",
+            "optionsof.txt",
+            "servers.dat_old",
+            "options.txt",
+            "servers.dat",
+        ];
+        for file in files {
+            touch(src.join(file)).await;
+            touch(dst.join(file)).await;
+        }
+        let mut skipped = Vec::new();
+        for _ in 0..2 {
+            copy_tree(&src, &dst, &src, &[], &mut skipped).await;
+        }
+        assert!(skipped.is_empty(), "{skipped:?}");
+        for file in files {
+            let target = dst.join(file);
+            let name = target.file_name().unwrap().to_string_lossy();
+            let backups: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    let entry = entry.file_name();
+                    let entry = entry.to_string_lossy();
+                    entry.starts_with(&format!("{name}.")) && entry.ends_with(".bak")
+                })
+                .collect();
+            assert_eq!(backups.len(), 1, "{file}");
+            assert_eq!(
+                std::fs::read_to_string(backups[0].path()).unwrap(),
+                target.to_string_lossy()
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                src.join(file).to_string_lossy()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn existing_world_is_never_combined_with_incoming_world() {

@@ -1006,7 +1006,7 @@ impl Watched {
             .or_else(|| diagnose(line))
             .or_else(|| broken_class.then_some(CrashDiagnosis::CorruptArchive { file: None }))
             .or_else(|| {
-                self.main_class_missing(line)
+                self.main_class_missing(raw)
                     .then_some(CrashDiagnosis::CorruptArchive { file: None })
             })
         else {
@@ -1201,6 +1201,20 @@ mod tests {
         watch.observe(&format!(
             "原因: java.lang.ClassNotFoundException: {KNOT_CLIENT}"
         ));
+
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { file: None })
+        );
+    }
+
+    #[test]
+    fn a_start_class_is_matched_before_censoring() {
+        let watch = CrashWatch::for_main_class(KNOT_CLIENT);
+        watch.observe_censored(
+            &format!("Error: Could not find or load main class {KNOT_CLIENT}"),
+            "Error: Could not find or load main class net.[censored]mc.loader.impl.launch.knot.KnotClient",
+        );
 
         assert_eq!(
             watch.take(),

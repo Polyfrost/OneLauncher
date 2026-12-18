@@ -495,6 +495,22 @@ jobs:
           overwrite: true
           path: ${{ steps.win_installer.outputs.path }}
 
+      # The run's artifact list lags a fresh upload; SignPath looks the id up there
+      # and fails if it is not listed yet.
+      - name: (Windows) Wait for unsigned installer artifact to be listed
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_ID: ${{ steps.win_upload_unsigned.outputs.artifact-id }}
+        run: |
+          for _ in $(seq 1 30); do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' \
+              | grep -qx "$ARTIFACT_ID" && exit 0
+            sleep 5
+          done
+          echo "::error::artifact $ARTIFACT_ID never appeared in run $GITHUB_RUN_ID"
+          exit 1
+
       - name: (Windows) Submit SignPath signing request
         uses: signpath/github-action-submit-signing-request@ced31329c0317e779dad2eec2a7c3bb46ea1343e # v1.3
         with:
@@ -804,11 +820,47 @@ jobs:
         run: gh release upload "$TAG" "dist/$CLI_NAME" --clobber --repo "$GITHUB_REPOSITORY"
 
   manifest:
-    needs: [prepare, package, windows-sign, macos-sign]
+    needs: [prepare, package, windows-sign, macos-sign, cli]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Build downloads.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' > assets.txt
+          python3 - <<'PY'
+          import json, os, datetime
+          text = open("distribution/downloads.json").read()
+          for key in ("version", "tag"):
+              text = text.replace("{" + key + "}", os.environ[key.upper()])
+          text = text.replace("{repo}", os.environ["GITHUB_REPOSITORY"])
+          doc = json.loads(text)
+          # Warn, not fail: the Flatpak bundle is attached after publishing, by flatpak_publish.yml.
+          assets = set(open("assets.txt").read().split())
+          for p in doc["platforms"]:
+              for m in p["methods"]:
+                  for e in m["editions"]:
+                      name = e.get("raw_url", "").rsplit("/", 1)[-1]
+                      if name and name not in assets:
+                          print(f"::warning::{p['id']}/{m['id']}/{e['id']}: {name} is not on release {os.environ['TAG']} yet")
+          out = {
+              "version": os.environ["VERSION"],
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              **doc,
+          }
+          with open("downloads.json", "w") as f:
+              json.dump(out, f, indent=2)
+          PY
+          gh release upload "$TAG" downloads.json --clobber --repo "$GITHUB_REPOSITORY"
+
       - name: Download all manifest fragments
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:

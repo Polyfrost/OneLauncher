@@ -832,10 +832,23 @@ fn import_from_minecraft(
     spawn(async move {
         let listed = off_ui(oneclient_core::vanilla_pack_files(content_type)).await;
         match listed {
-            Ok(Some((_, files))) if !files.is_empty() => dispatch.import_local_files(
-                cluster_id,
-                files.into_iter().map(|path| (path, content_type)).collect(),
-            ),
+            Ok(Some((folder, files))) if !files.is_empty() => {
+                if let Some(handles) = rfd::AsyncFileDialog::new()
+                    .set_title(t("oneclient.cluster.package_manager.import.picker_title"))
+                    .set_directory(&folder)
+                    .add_filter("ZIP", &["zip"])
+                    .pick_files()
+                    .await
+                {
+                    dispatch.import_local_files(
+                        cluster_id,
+                        handles
+                            .iter()
+                            .map(|handle| (handle.path().to_path_buf(), content_type))
+                            .collect(),
+                    );
+                }
+            }
             Ok(Some((folder, _))) => {
                 let folder = folder.display().to_string();
                 dispatch

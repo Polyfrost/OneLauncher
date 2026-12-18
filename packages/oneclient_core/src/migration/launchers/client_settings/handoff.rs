@@ -233,6 +233,13 @@ pub async fn hand_over(
         keep_copied_options(&mut handoff, &options);
     }
     let path = handoff_path(game_dir, launcher);
+    use super::super::import::resolved_output;
+    if !resolved_output(&path)
+        .await?
+        .starts_with(resolved_output(game_dir).await?)
+    {
+        return Err(std::io::Error::other("Import handoff leaves the game folder").into());
+    }
     if let Some(parent) = path.parent() {
         polyio::create_dir_all(parent).await?;
     }
@@ -290,6 +297,22 @@ mod tests {
             features: Features::default(),
             unmatched: vec!["Waypoints".into()],
         }
+    }
+
+    #[tokio::test]
+    async fn handoff_does_not_follow_a_link_to_another_game() {
+        let game = polyio::tempdir().await.unwrap();
+        let other = polyio::tempdir().await.unwrap();
+        polyio::symlink_dir(other.dir_path(), game.dir_path().join("oneclient"))
+            .await
+            .unwrap();
+        let profiles = [profile("Main", true, true, vec![])];
+        assert!(
+            hand_over(ExternalLauncher::Lunar, &profiles, game.dir_path(), "26.2")
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(other.dir_path()).unwrap().count(), 0);
     }
 
     #[test]

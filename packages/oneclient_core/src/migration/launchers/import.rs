@@ -521,10 +521,12 @@ async fn populate(
     )
     .await;
     for (source, relative) in &scanned.loose {
-        copy_tree(
+        copy_tree_except(
+            &game_dir,
             source,
             &game_dir.join(relative),
             &instance.game_dir,
+            &[],
             &[],
             &mut report.files_skipped,
         )
@@ -542,7 +544,7 @@ async fn populate(
         1 => "Importing 1 mod or pack".to_string(),
         n => format!("Importing {n} mods and packs"),
     });
-    import_content(cluster, scanned, &mut report, &content).await?;
+    import_content(cluster, scanned, &mut report, &content, false).await?;
 
     status.stage("Setting up Java");
     let mut settings = instance.settings.clone();
@@ -725,6 +727,7 @@ async fn import_content(
     scanned: &ScannedContent,
     report: &mut ExternalImportReport,
     content: &ContentCtx,
+    merging: bool,
 ) -> LauncherResult<()> {
     let linked: HashSet<String> = PackageStore::list_linked_artifacts(cluster.id, content)
         .await?
@@ -783,6 +786,9 @@ async fn import_content(
         .filter(|f| !f.enabled && !enabled.contains(f.hash.as_str()))
     {
         if file.content_type == ContentType::Mod && cluster.lacks_mod_loader() {
+            continue;
+        }
+        if merging && linked.contains(&file.hash) {
             continue;
         }
         // The UI's own path: for a pack file it also records the choice so
@@ -1240,7 +1246,7 @@ async fn move_tree(source: &Path, dest: &Path, skipped: &mut Vec<String>) {
         if !target.exists() && polyio::rename(entry.path(), &target).await.is_ok() {
             continue;
         }
-        copy_tree(&entry.path(), &target, source, &[], skipped).await;
+        copy_tree_except(dest, &entry.path(), &target, source, &[], &[], skipped).await;
     }
 }
 
@@ -1251,12 +1257,26 @@ async fn copy_tree(
     exclude_top: &[&str],
     skipped: &mut Vec<String>,
 ) {
-    copy_tree_except(src, dst, display_root, exclude_top, &[], skipped).await;
+    copy_tree_except(dst, src, dst, display_root, exclude_top, &[], skipped).await;
+}
+
+pub(super) async fn resolved_output(path: &Path) -> std::io::Result<PathBuf> {
+    // Resolve the existing prefix before creating anything. A redirected
+    // source may already contain the proposed output folder.
+    for ancestor in path.ancestors() {
+        match tokio::fs::canonicalize(ancestor).await {
+            Ok(real) => return Ok(real.join(path.strip_prefix(ancestor).unwrap())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::ErrorKind::NotFound.into())
 }
 
 /// [`copy_tree`] that also leaves out `skip_nested`, paths relative to
 /// `display_root`
 async fn copy_tree_except(
+    game_dir: &Path,
     src: &Path,
     dst: &Path,
     display_root: &Path,
@@ -1270,6 +1290,18 @@ async fn copy_tree_except(
             .to_string_lossy()
             .replace('\\', "/")
     };
+
+    let Ok(output) = resolved_output(game_dir).await else {
+        skipped.push(shown(src));
+        return;
+    };
+    if !resolved_output(dst)
+        .await
+        .is_ok_and(|path| path.starts_with(&output))
+    {
+        skipped.push(shown(src));
+        return;
+    }
 
     match tokio::fs::metadata(src).await {
         Ok(metadata) if metadata.is_file() => {
@@ -1287,12 +1319,21 @@ async fn copy_tree_except(
         }
     }
 
-    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut visited = HashSet::new();
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf(), true)];
     while let Some((cur_src, cur_dst, top)) = stack.pop() {
-        if let Ok(real) = tokio::fs::canonicalize(&cur_src).await
-            && !visited.insert(real)
-        {
+        let (Ok(real), Ok(target)) = (
+            tokio::fs::canonicalize(&cur_src).await,
+            resolved_output(&cur_dst).await,
+        ) else {
+            skipped.push(shown(&cur_src));
+            continue;
+        };
+        if target.starts_with(&real) || real.starts_with(&output) || !target.starts_with(&output) {
+            skipped.push(shown(&cur_src));
+            continue;
+        }
+        if !visited.insert(real) {
             continue;
         }
 
@@ -1461,7 +1502,7 @@ async fn copy_game(
             };
             let from = root.join(nested);
             if !copied_whole && from.exists() {
-                copy_tree(&from, &dest.join(nested), root, &[], skipped).await;
+                copy_tree_except(dest, &from, &dest.join(nested), root, &[], &[], skipped).await;
             }
         }
     }
@@ -1473,7 +1514,7 @@ async fn copy_game(
             None => !plan.exclude.iter().any(|k| name_matches(relative, k)),
         };
         if wanted && !target.exists() && fallback.is_file() {
-            copy_tree(fallback, &target, fallback, &[], skipped).await;
+            copy_tree_except(dest, fallback, &target, fallback, &[], &[], skipped).await;
         }
     }
 }
@@ -1487,13 +1528,22 @@ async fn copy_filtered(
     skipped: &mut Vec<String>,
 ) {
     let Some(keep) = keep else {
-        copy_tree_except(source, dest, source, exclude, skip_nested, skipped).await;
+        copy_tree_except(dest, source, dest, source, exclude, skip_nested, skipped).await;
         return;
     };
     for name in keep {
         let from = source.join(name);
         if from.exists() {
-            copy_tree_except(&from, &dest.join(name), source, &[], skip_nested, skipped).await;
+            copy_tree_except(
+                dest,
+                &from,
+                &dest.join(name),
+                source,
+                &[],
+                skip_nested,
+                skipped,
+            )
+            .await;
         }
     }
 }
@@ -1591,10 +1641,12 @@ async fn merge_into(
         }
     }
     for (source, relative) in &scanned.loose {
-        copy_tree(
+        copy_tree_except(
+            &game_dir,
             source,
             &game_dir.join(relative),
             &instance.game_dir,
+            &[],
             &[],
             &mut report.files_skipped,
         )
@@ -1606,7 +1658,7 @@ async fn merge_into(
         1 => "Importing 1 pack".to_string(),
         n => format!("Importing {n} packs"),
     });
-    let result = import_content(&cluster, &scanned, &mut report, &content).await;
+    let result = import_content(&cluster, &scanned, &mut report, &content, true).await;
     status.finish();
     result?;
 
@@ -2302,6 +2354,65 @@ mod tests {
         )
         .await;
         assert_eq!(skipped, vec!["resourcepacks/Gone".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn filtered_and_single_file_copies_stay_inside_the_game_folder() {
+        let temp = polyio::tempdir().await.unwrap();
+        let src = temp.dir_path().join("source");
+        let dst = temp.dir_path().join("target");
+        let outside = temp.dir_path().join("other");
+        touch(src.join("screenshots/shot.png")).await;
+        touch(outside.join("shot.png")).await;
+        polyio::create_dir_all(&dst).await.unwrap();
+        polyio::symlink_dir(&outside, dst.join("screenshots"))
+            .await
+            .unwrap();
+        let mut skipped = Vec::new();
+        copy_filtered(
+            &src,
+            &dst,
+            &[],
+            Some(&["screenshots", "screenshots/shot.png"]),
+            &[],
+            &mut skipped,
+        )
+        .await;
+        assert_eq!(skipped, ["screenshots", "screenshots/shot.png"]);
+        assert_eq!(
+            polyio::read_to_string(outside.join("shot.png"))
+                .await
+                .unwrap(),
+            outside.join("shot.png").to_string_lossy()
+        );
+        assert_eq!(std::fs::read_dir(outside).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn redirected_source_never_copies_the_destination_into_itself() {
+        let temp = polyio::tempdir().await.unwrap();
+        let src = temp.dir_path().join("source");
+        let dst = temp.dir_path().join("target");
+        let shared = temp.dir_path().join("shared");
+        touch(src.join("options.txt")).await;
+        touch(dst.join("original.txt")).await;
+        touch(shared.join("Farm/level.dat")).await;
+        polyio::symlink_dir(&dst, src.join("screenshots"))
+            .await
+            .unwrap();
+        polyio::symlink_dir(&shared, src.join("saves"))
+            .await
+            .unwrap();
+        let mut skipped = Vec::new();
+        copy_tree(&src, &dst, &src, &[], &mut skipped).await;
+        assert_eq!(skipped, ["screenshots"]);
+        assert!(!dst.join("screenshots").exists());
+        assert!(dst.join("saves/Farm/level.dat").is_file());
+        assert!(dst.join("options.txt").is_file());
+        skipped.clear();
+        copy_tree(&src, &src.join("nested/new"), &src, &[], &mut skipped).await;
+        assert!(!src.join("nested").exists());
+        assert_eq!(skipped.len(), 1);
     }
 
     #[cfg(unix)]

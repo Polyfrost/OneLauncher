@@ -87,6 +87,65 @@ async fn a_prism_export_zip_imports_as_an_instance() {
     assert_eq!(mods, vec!["skyblock-helper.jar".to_string()]);
 }
 
+#[tokio::test]
+async fn merging_disabled_packs_respects_existing_choices() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let scratch = polyio::testing::ScratchDir::new("merge-disabled-packs");
+    let archive = scratch.path().join("Packs.zip");
+    common::write_archive(
+        &archive,
+        vec![
+            (
+                "instance.cfg",
+                b"[General]\nInstanceType=OneSix\nname=Packs".to_vec(),
+            ),
+            (
+                "mmc-pack.json",
+                instance_pack("1.21.1", serde_json::json!([])),
+            ),
+            (".minecraft/resourcepacks/existing.zip", jar("existing")),
+        ],
+    )
+    .await;
+    let opened = open_instance_archive(&archive).await.unwrap();
+    let source = &opened.instances[0];
+    let report = import_external_instance(&state, source, &ImportChoices::default(), None)
+        .await
+        .unwrap();
+    let packs = source.game_dir.join("resourcepacks");
+    std::fs::rename(
+        packs.join("existing.zip"),
+        packs.join("existing.zip.disabled"),
+    )
+    .unwrap();
+    std::fs::write(packs.join("new.zip.disabled"), jar("new")).unwrap();
+    let choices = ImportChoices {
+        into_cluster: Some(report.cluster_id),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        import_external_instance(&state, source, &choices, None)
+            .await
+            .unwrap();
+        let linked =
+            PackageStore::list_linked_artifacts(report.cluster_id, &state.services.content())
+                .await
+                .unwrap();
+        assert_eq!(linked.len(), 2);
+        assert!(
+            linked
+                .iter()
+                .any(|p| p.cluster_file_name == "existing.zip" && p.enabled)
+        );
+        assert!(
+            linked
+                .iter()
+                .any(|p| p.cluster_file_name == "new.zip" && !p.enabled)
+        );
+    }
+    discard_instance_archive(&opened.workdir).await;
+}
+
 fn instance_pack(mc: &str, components: serde_json::Value) -> Vec<u8> {
     let mut list = vec![serde_json::json!({"uid": "net.minecraft", "version": mc})];
     list.extend(components.as_array().unwrap().iter().cloned());

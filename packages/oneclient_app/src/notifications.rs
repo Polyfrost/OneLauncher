@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use oneclient_content::bundles::DECLINED_DEPENDENTS_NOTICE;
 use oneclient_content::modpacks::{BlockedFile, ModpackSummary, UnlistedMod};
 use oneclient_content::packages::ProviderId;
 use oneclient_core::BrowserPackageUpdate;
@@ -305,6 +306,19 @@ pub struct PendingPrompt {
     pub dismiss: Option<String>,
     /// Taken when answered so a second answer cannot fire the oneshot twice
     pub reply_tx: Option<oneshot::Sender<Option<Answer>>>,
+}
+
+/// The content crate has no i18n, so its declined-dependency notice is
+/// recognised by its key title and rewritten here
+fn localize_declined_dependents(message: &mut oneclient_events::Message) {
+    if message.title != DECLINED_DEPENDENTS_NOTICE {
+        return;
+    }
+    message.title = t("oneclient.bundles.declined_dependents.title").to_string();
+    message.body = tf(
+        "oneclient.bundles.declined_dependents.body",
+        &[&message.body],
+    );
 }
 
 /// The Java crate has no i18n, so its legacy macOS warning is recognised by
@@ -800,7 +814,8 @@ impl NotificationState {
         self.pending_timers.clear();
 
         match event {
-            Event::Notification(Notification::Message(message)) => {
+            Event::Notification(Notification::Message(mut message)) => {
+                localize_declined_dependents(&mut message);
                 let actions = message
                     .link
                     .map(|url| NotificationAction {
@@ -1474,6 +1489,28 @@ mod message_link_tests {
                 "https://polyfrost.org".into()
             )]
         );
+    }
+
+    #[test]
+    fn the_declined_dependents_notice_is_translated() {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+
+        state.dispatch(
+            &mut inbox,
+            Event::Notification(Notification::Message(oneclient_events::Message {
+                title: DECLINED_DEPENDENTS_NOTICE.into(),
+                body: "Item Physic".into(),
+                level: Level::Info,
+                link: None,
+            })),
+        );
+
+        assert_eq!(
+            inbox[0].title,
+            t("oneclient.bundles.declined_dependents.title")
+        );
+        assert!(inbox[0].body.contains("Item Physic"), "{}", inbox[0].body);
     }
 
     #[test]

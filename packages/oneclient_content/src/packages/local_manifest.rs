@@ -530,19 +530,35 @@ fn is_nested_jar(name: &str) -> bool {
 
 #[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
 pub async fn read_jar_dependencies(jar: &Path) -> JarDependencies {
-    read_dependencies(jar, false).await.unwrap_or_default()
+    read_dependencies(jar, false, None)
+        .await
+        .unwrap_or_default()
+}
+
+pub(crate) async fn complete_jar_dependencies(
+    jar: &Path,
+    loader: GameLoader,
+) -> Option<JarDependencies> {
+    read_dependencies(jar, false, Some(loader)).await
 }
 
 /// Returns no dependency proof when nested jars or unfamiliar metadata could
 /// declare additional requirements or mod IDs.
 pub(crate) async fn verified_jar_dependencies(jar: &Path) -> Option<JarDependencies> {
-    read_dependencies(jar, true).await
+    read_dependencies(jar, true, None).await
 }
 
-async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> {
-    const JARJAR_METADATA: &str = "META-INF/jarjar/metadata.json";
+const JARJAR_METADATA: &str = "META-INF/jarjar/metadata.json";
+
+async fn read_dependencies(
+    jar: &Path,
+    verify: bool,
+    complete: Option<GameLoader>,
+) -> Option<JarDependencies> {
     let entries = match polyio::read_zip_file_entries(jar, |name| {
-        MANIFESTS.contains(&name) || is_nested_jar(name) || (verify && name == JARJAR_METADATA)
+        MANIFESTS.contains(&name)
+            || is_nested_jar(name)
+            || ((verify || complete.is_some()) && name == JARJAR_METADATA)
     })
     .await
     {
@@ -553,11 +569,38 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
         }
     };
 
+    let active = match complete {
+        Some(loader) => {
+            let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+            Some(active_manifest(loader, &names)?)
+        }
+        None => None,
+    };
+
     let mut out = JarDependencies::default();
     for (name, bytes) in &entries {
+        if let Some(active) = active {
+            if MANIFESTS.contains(&name.as_str()) && name != active {
+                continue;
+            }
+            if name == JARJAR_METADATA {
+                if matches!(active, FORGE | NEOFORGE)
+                    && std::str::from_utf8(bytes)
+                        .map_or(true, |text| declares_unscanned_jars(text, "path"))
+                {
+                    return None;
+                }
+                continue;
+            }
+        }
         if is_nested_jar(name) || name == JARJAR_METADATA {
             if verify {
                 return None;
+            }
+            if complete.is_some() {
+                out.bundled
+                    .extend(nested_provider_ids(bytes.clone(), MAX_NESTING).await?);
+                continue;
             }
             out.bundled.extend(nested_provides(bytes).await);
             continue;
@@ -569,12 +612,18 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
             }
         }
         let Ok(text) = std::str::from_utf8(bytes) else {
+            if active.is_some() {
+                return None;
+            }
             continue;
         };
+        if active == Some(FABRIC) && declares_unscanned_jars(text, "file") {
+            return None;
+        }
         if let Some(parsed) = parse_dependencies(name, text) {
             out.provides.extend(parsed.provides);
             out.requires.extend(parsed.requires);
-        } else if verify {
+        } else if verify || active.is_some() {
             return None;
         }
     }
@@ -591,6 +640,71 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
         out.provides.binary_search(id).is_err() && out.bundled.binary_search(id).is_err()
     });
     Some(out)
+}
+
+const MAX_NESTING: usize = 4;
+
+fn active_manifest(loader: GameLoader, names: &[&str]) -> Option<&'static str> {
+    let has = |manifest: &str| names.contains(&manifest);
+    match loader {
+        GameLoader::Fabric | GameLoader::Ornithe => has(FABRIC).then_some(FABRIC),
+        GameLoader::Quilt => (!has(QUILT) && has(FABRIC)).then_some(FABRIC),
+        GameLoader::NeoForge => [NEOFORGE, FORGE].into_iter().find(|manifest| has(manifest)),
+        GameLoader::Forge => has(FORGE).then_some(FORGE),
+        GameLoader::Vanilla => None,
+    }
+}
+
+async fn nested_provider_ids(jar: Vec<u8>, depth: usize) -> Option<Vec<String>> {
+    if depth == 0 {
+        return None;
+    }
+    let entries = polyio::read_zip_bytes_entries(jar, |name| {
+        MANIFESTS.contains(&name) || is_nested_jar(name) || name == JARJAR_METADATA
+    })
+    .await
+    .ok()?;
+    let mut ids = Vec::new();
+    for (name, bytes) in entries {
+        if is_nested_jar(&name) {
+            ids.extend(Box::pin(nested_provider_ids(bytes, depth - 1)).await?);
+            continue;
+        }
+        let text = std::str::from_utf8(&bytes).ok()?;
+        if (name == FABRIC && declares_unscanned_jars(text, "file"))
+            || (name == JARJAR_METADATA && declares_unscanned_jars(text, "path"))
+        {
+            return None;
+        }
+        if name == JARJAR_METADATA {
+            continue;
+        }
+        ids.extend(parse_dependencies(&name, text)?.provides);
+    }
+    Some(ids)
+}
+
+fn fabric_json(text: &str) -> Option<serde_json::Value> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str(text)
+        .or_else(|_| serde_json::from_str(&text.replace(char::is_control, " ")))
+        .ok()
+}
+
+fn declares_unscanned_jars(text: &str, path_key: &str) -> bool {
+    fabric_json(text).is_some_and(|value| {
+        value
+            .get("jars")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|jars| {
+                jars.iter().any(|jar| {
+                    !jar.get(path_key)
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|file| entry_path(file.to_string()))
+                        .is_some_and(|file| is_nested_jar(&file))
+                })
+            })
+    })
 }
 
 fn manifest_can_verify_dependencies(name: &str, text: &str) -> bool {
@@ -655,7 +769,7 @@ async fn nested_provides(bytes: &[u8]) -> Vec<String> {
 fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
     let (provides, requires) = match manifest {
         FABRIC => {
-            let json: serde_json::Value = serde_json::from_str(text).ok()?;
+            let json = fabric_json(text)?;
             let provides = json
                 .get("id")
                 .into_iter()
@@ -718,6 +832,11 @@ fn parse_dependencies(manifest: &str, text: &str) -> Option<JarDependencies> {
                 .filter_map(|v| v.as_array())
                 .flatten()
                 .filter(|dep| forge_required(dep))
+                .filter(|dep| {
+                    dep.get("side")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|side| !side.eq_ignore_ascii_case("server"))
+                })
                 .filter_map(|dep| dep.get("modId")?.as_str().map(str::to_owned))
                 .collect();
             (provides, requires)
@@ -774,6 +893,7 @@ fn normalize_ids(ids: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn parse_mod_id(manifest: &str, text: &str) -> Option<String> {
         parse_mod(manifest, text).map(|parsed| parsed.id)
@@ -805,6 +925,293 @@ mod tests {
 
         assert_eq!(read_jar_dependencies(&jar).await.provides, ["outer"]);
         assert!(verified_jar_dependencies(&jar).await.is_none());
+        assert!(
+            complete_jar_dependencies(&jar, GameLoader::Fabric)
+                .await
+                .is_none()
+        );
+    }
+
+    async fn write_jar(dir: &polyio::testing::ScratchDir, entries: &[(&str, &[u8])]) -> PathBuf {
+        let jar = dir.path().join("mod.jar");
+        polyio::create_dir_all(dir.path()).await.unwrap();
+        let file = tokio::fs::File::create(&jar).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        for (name, bytes) in entries {
+            let entry =
+                async_zip::ZipEntryBuilder::new((*name).into(), async_zip::Compression::Stored);
+            writer.write_entry_whole(entry, bytes).await.unwrap();
+        }
+        writer.close().await.unwrap();
+        jar
+    }
+
+    #[tokio::test]
+    async fn only_the_active_loaders_manifest_is_read() {
+        let dir = polyio::testing::ScratchDir::new("complete_jar_dependencies");
+        let fabric = br#"{"id":"outer","depends":{"lib":"*"}}"#.as_slice();
+        let neoforge = b"[[mods]]\nmodId = \"outer\"\n[[dependencies.outer]]\nmodId = \"forgeonly\"\ntype = \"required\"\n".as_slice();
+
+        let plain = write_jar(&dir, &[(FABRIC, fabric)]).await;
+        let deps = complete_jar_dependencies(&plain, GameLoader::Fabric)
+            .await
+            .unwrap();
+        assert_eq!(
+            (deps.provides, deps.requires),
+            (vec!["outer".to_string()], vec!["lib".to_string()])
+        );
+        assert!(
+            complete_jar_dependencies(&plain, GameLoader::Quilt)
+                .await
+                .is_some()
+        );
+
+        let universal = write_jar(&dir, &[(FABRIC, fabric), (NEOFORGE, neoforge)]).await;
+        let on_fabric = complete_jar_dependencies(&universal, GameLoader::Fabric)
+            .await
+            .unwrap();
+        assert_eq!(on_fabric.requires, ["lib"]);
+        let on_neoforge = complete_jar_dependencies(&universal, GameLoader::NeoForge)
+            .await
+            .unwrap();
+        assert_eq!(on_neoforge.requires, ["forgeonly"]);
+
+        let both = write_jar(
+            &dir,
+            &[
+                (FABRIC, fabric),
+                (QUILT, br#"{"quilt_loader":{"id":"outer"}}"#.as_slice()),
+            ],
+        )
+        .await;
+        assert!(
+            complete_jar_dependencies(&both, GameLoader::Fabric)
+                .await
+                .is_some()
+        );
+        assert!(
+            complete_jar_dependencies(&both, GameLoader::Quilt)
+                .await
+                .is_none()
+        );
+
+        for entries in [
+            vec![
+                (FABRIC, fabric),
+                ("META-INF/jars/lib.jar", b"unreadable".as_slice()),
+            ],
+            vec![(NEOFORGE, neoforge)],
+            vec![(
+                FABRIC,
+                br#"{"id":"outer","jars":[{"file":"assets/lib.jar"}]}"#.as_slice(),
+            )],
+        ] {
+            let jar = write_jar(&dir, &entries).await;
+            assert!(
+                complete_jar_dependencies(&jar, GameLoader::Fabric)
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_manifest_is_unknown() {
+        let dir = polyio::testing::ScratchDir::new("complete_unparseable");
+        let lenient = write_jar(
+            &dir,
+            &[(
+                FABRIC,
+                "\u{feff}{\"id\":\"outer\",\"description\":\"a\nb\"}".as_bytes(),
+            )],
+        )
+        .await;
+        let deps = complete_jar_dependencies(&lenient, GameLoader::Fabric)
+            .await
+            .unwrap();
+        assert_eq!(deps.provides, ["outer"]);
+
+        let broken = tokio::fs::read(write_jar(&dir, &[(FABRIC, b"{\"id\":".as_slice())]).await)
+            .await
+            .unwrap();
+        for entries in [
+            vec![(FABRIC, b"{\"id\":".as_slice())],
+            vec![
+                (FABRIC, br#"{"id":"outer"}"#.as_slice()),
+                ("META-INF/jars/lib.jar", broken.as_slice()),
+            ],
+        ] {
+            let jar = write_jar(&dir, &entries).await;
+            assert!(
+                complete_jar_dependencies(&jar, GameLoader::Fabric)
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_nested_jar_is_skipped() {
+        let dir = polyio::testing::ScratchDir::new("complete_oversized_nested");
+        let big = vec![0u8; polyio::MAX_ZIP_ENTRY_BYTES as usize + 1];
+        let jar = write_jar(
+            &dir,
+            &[
+                (FABRIC, br#"{"id":"outer"}"#.as_slice()),
+                ("META-INF/jars/big.jar", big.as_slice()),
+            ],
+        )
+        .await;
+        let deps = complete_jar_dependencies(&jar, GameLoader::Fabric)
+            .await
+            .unwrap();
+        assert!(deps.bundled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nested_jars_declared_outside_the_scanned_folders_are_unknown() {
+        let dir = polyio::testing::ScratchDir::new("complete_unscanned_nested");
+        let lib = tokio::fs::read(write_jar(&dir, &[(FABRIC, br#"{"id":"lib"}"#)]).await)
+            .await
+            .unwrap();
+        let forge = b"[[mods]]\nmodId = \"outer\"\n".as_slice();
+        let jarjar = |path: &str| format!(r#"{{"jars":[{{"path":"{path}"}}]}}"#).into_bytes();
+
+        let inside = jarjar("META-INF/jarjar/lib.jar");
+        let jar = write_jar(
+            &dir,
+            &[
+                (FORGE, forge),
+                (JARJAR_METADATA, inside.as_slice()),
+                ("META-INF/jarjar/lib.jar", lib.as_slice()),
+            ],
+        )
+        .await;
+        assert_eq!(
+            complete_jar_dependencies(&jar, GameLoader::Forge)
+                .await
+                .unwrap()
+                .bundled,
+            ["lib"]
+        );
+
+        let outside = jarjar("libs/lib.jar");
+        let jar = write_jar(
+            &dir,
+            &[
+                (FABRIC, br#"{"id":"outer"}"#.as_slice()),
+                (FORGE, forge),
+                (JARJAR_METADATA, outside.as_slice()),
+            ],
+        )
+        .await;
+        assert!(
+            complete_jar_dependencies(&jar, GameLoader::Forge)
+                .await
+                .is_none()
+        );
+        assert!(
+            complete_jar_dependencies(&jar, GameLoader::Fabric)
+                .await
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_or_missing_forge_metadata_is_unknown() {
+        let dir = polyio::testing::ScratchDir::new("complete_legacy_forge");
+        let legacy = write_jar(&dir, &[(LEGACY_FORGE, br#"[{"modid":"outer"}]"#)]).await;
+        assert!(
+            complete_jar_dependencies(&legacy, GameLoader::Forge)
+                .await
+                .is_none()
+        );
+        let bare = write_jar(&dir, &[("com/example/Mod.class", b"class".as_slice())]).await;
+        assert!(
+            complete_jar_dependencies(&bare, GameLoader::Fabric)
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_server_side_forge_dependency_is_not_required() {
+        let toml = r#"
+[[mods]]
+modId = "outer"
+[[dependencies.outer]]
+modId = "serverlib"
+type = "required"
+side = "SERVER"
+[[dependencies.outer]]
+modId = "clientlib"
+type = "required"
+side = "BOTH"
+"#;
+        assert_eq!(
+            parse_dependencies(FORGE, toml).unwrap().requires,
+            ["clientlib"]
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_providers_are_read_down_to_the_depth_cap() {
+        let dir = polyio::testing::ScratchDir::new("complete_nested_providers");
+        let fabric = br#"{"id":"outer","depends":{"deep":"*"}}"#.as_slice();
+        let mut nested = tokio::fs::read(write_jar(&dir, &[(FABRIC, br#"{"id":"deep"}"#)]).await)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let wrapper = write_jar(
+                &dir,
+                &[
+                    (FABRIC, br#"{"id":"wrap"}"#.as_slice()),
+                    ("META-INF/jars/inner.jar", nested.as_slice()),
+                ],
+            )
+            .await;
+            nested = tokio::fs::read(wrapper).await.unwrap();
+        }
+
+        let jar = write_jar(
+            &dir,
+            &[
+                (FABRIC, fabric),
+                ("META-INF/jars/lib.jar", nested.as_slice()),
+            ],
+        )
+        .await;
+        let deps = complete_jar_dependencies(&jar, GameLoader::Fabric)
+            .await
+            .unwrap();
+        assert_eq!(deps.bundled, ["deep", "wrap"]);
+        assert!(deps.requires.is_empty());
+
+        let deeper = tokio::fs::read(
+            write_jar(
+                &dir,
+                &[
+                    (FABRIC, br#"{"id":"wrap"}"#.as_slice()),
+                    ("META-INF/jars/inner.jar", nested.as_slice()),
+                ],
+            )
+            .await,
+        )
+        .await
+        .unwrap();
+        let jar = write_jar(
+            &dir,
+            &[
+                (FABRIC, fabric),
+                ("META-INF/jars/lib.jar", deeper.as_slice()),
+            ],
+        )
+        .await;
+        assert!(
+            complete_jar_dependencies(&jar, GameLoader::Fabric)
+                .await
+                .is_none()
+        );
     }
 
     #[test]

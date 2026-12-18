@@ -16,11 +16,21 @@ use crate::view::app::cluster::logs::Confirm;
 pub struct UploadToMclogs {
     path: Option<PathBuf>,
     confirm: State<Option<Confirm>>,
+    toolbar: bool,
 }
 
 impl UploadToMclogs {
     pub fn new(path: Option<PathBuf>, confirm: State<Option<Confirm>>) -> Self {
-        Self { path, confirm }
+        Self {
+            path,
+            confirm,
+            toolbar: false,
+        }
+    }
+
+    pub fn toolbar(mut self) -> Self {
+        self.toolbar = true;
+        self
     }
 }
 
@@ -30,8 +40,13 @@ impl Component for UploadToMclogs {
         let path = self.path.clone();
         let current_path = use_reactive(&self.path);
 
-        Button::new()
-            .secondary()
+        let button = Button::new().secondary();
+        let button = if self.toolbar {
+            button.height(Size::px(34.)).font_size(text_size(12.))
+        } else {
+            button
+        };
+        button
             .enabled(path.is_some())
             .on_press(move |_| {
                 let Some(path) = path.clone() else {

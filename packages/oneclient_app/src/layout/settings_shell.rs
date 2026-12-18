@@ -212,7 +212,7 @@ impl Component for SettingsShell {
             active,
             changelog_unread,
             WorkspaceLayout {
-                padding: layout.padding - pane_left,
+                padding: workspace_rail::rail_gap(layout),
                 ..layout
             },
             search,
@@ -257,7 +257,7 @@ impl Component for SettingsShell {
                                 .content(Content::Flex)
                                 .cross_align(Alignment::Center)
                                 .width(Size::fill())
-                                .padding(Gaps::new(0., 0., 0., pane_left + layout.padding))
+                                .padding(Gaps::new(0., 0., 0., pane_left))
                                 .spacing(12.)
                                 .child(
                                     label()
@@ -283,7 +283,7 @@ impl Component for SettingsShell {
                                 .child(SettingsTabPane {
                                     route,
                                     searching,
-                                    left: pane_left + layout.padding,
+                                    left: pane_left,
                                     pane: pane
                                         .height(Size::fill())
                                         .scrollbar_gutter(true)
@@ -303,7 +303,7 @@ impl Component for SettingsShell {
             .child(
                 layout
                     .header()
-                    .spacing(layout.padding)
+                    .spacing(workspace_rail::rail_gap(layout) + pane_left)
                     .child(
                         rect()
                             .width(Size::px(layout.rail_width))

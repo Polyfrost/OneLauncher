@@ -19,7 +19,7 @@ use super::cluster_not_found;
 use super::folder_list::{
     CardIcon, FolderCard, confirm_dialog, content_box, content_empty, content_loading,
     content_toolbar, layout_toggle, matches_search, notify_in_use, open_folder_action,
-    open_folder_button, scope_chip, supports_datapacks, use_content_view, use_game_folder_in_use,
+    open_folder_button, supports_datapacks, use_content_view, use_game_folder_in_use,
 };
 
 #[derive(PartialEq)]
@@ -104,19 +104,10 @@ impl Component for ClusterWorlds {
             )
         };
 
-        // A shared game folder is a standing fact, so it is a chip rather than a banner
-        let mut controls = Vec::new();
-        if shared {
-            controls.push(scope_chip(
-                self.cluster_id,
-                true,
-                t("oneclient.cluster.worlds.shared_notice").to_string(),
-            ));
-        }
-        controls.push(open_folder_action(
+        let controls = vec![open_folder_action(
             saves,
             t("oneclient.cluster.folder.tip.worlds").to_string(),
-        ));
+        )];
 
         let menu_overlay = menu.read().clone().map(|(x, y, info)| {
             let open_world = info.folder_name.clone();

@@ -12,9 +12,14 @@ use crate::ui::border_all_color;
 use super::workspace_dialog::WorkspaceLayout;
 
 const TAB_INSET: f32 = 10.;
-// Reserve enough space for the rail scrollbar before lending the remaining gap to the page.
+// Reserve enough space for the rail scrollbar before lending half the remaining gap to the page.
 pub(super) fn pane_slide_space(layout: WorkspaceLayout) -> f32 {
-    (layout.padding - TAB_INSET).max(0.)
+    ((layout.padding - TAB_INSET) / 2.).max(0.)
+}
+
+/// The rail's share of the gap to the page, which holds its scrollbar
+pub(super) fn rail_gap(layout: WorkspaceLayout) -> f32 {
+    layout.padding.min(TAB_INSET)
 }
 
 /// Space above a group heading's label

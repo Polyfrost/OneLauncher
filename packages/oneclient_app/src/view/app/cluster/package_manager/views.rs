@@ -26,7 +26,7 @@ use crate::{Actions, utils};
 use super::super::folder_list::{
     CONTROL_H, SELECTION_COUNT_W, content_area, content_empty, content_grid, content_loading,
     content_scroll, content_toolbar, layout_toggle, open_folder_action, open_folder_button,
-    scope_chip, selection_action, toolbar_action, toolbar_secondary,
+    selection_action, toolbar_action, toolbar_secondary,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -363,10 +363,8 @@ fn folder_tip(content_type: ContentType, shared: bool) -> String {
     }
 }
 
-/// Whether the page's content is shared with other instances, with the sentence that explains it
 pub(super) struct Scope {
     pub(super) shared: bool,
-    pub(super) tip: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -408,9 +406,6 @@ pub(super) fn toolbar_bar(
     } else {
         let shared = scope.as_ref().is_some_and(|scope| scope.shared);
         let mut controls = Vec::new();
-        if let Some(scope) = scope {
-            controls.push(scope_chip(cluster_id, scope.shared, scope.tip));
-        }
         controls.push(copy_list_button(
             dispatch.clone(),
             export.len(),
@@ -562,20 +557,6 @@ pub(super) fn running_notice(noun_plural: &'static str, content_type: ContentTyp
 pub(super) fn bisect_notice(noun_plural: &'static str) -> String {
     tf(
         "oneclient.cluster.package_manager.notice.bisect",
-        &[&noun_plural],
-    )
-}
-
-pub(super) fn global_notice(noun_plural: &'static str) -> String {
-    tf(
-        "oneclient.cluster.package_manager.notice.global",
-        &[&noun_plural],
-    )
-}
-
-pub(in crate::view::app::cluster) fn instance_only_notice(noun_plural: &str) -> String {
-    tf(
-        "oneclient.cluster.package_manager.notice.instance_only",
         &[&noun_plural],
     )
 }

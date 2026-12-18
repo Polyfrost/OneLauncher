@@ -29,9 +29,7 @@ use views::{
     AdvancedSection, Bulk, ContentBox, ContentKind, EnabledFilter, HiddenFilter, Scope, SortMode,
     toolbar_bar,
 };
-pub(super) use views::{
-    copy_list_button, empty_hint, empty_shell, empty_title, instance_only_notice, notice_bar,
-};
+pub(super) use views::{copy_list_button, empty_hint, empty_shell, empty_title, notice_bar};
 
 const CARD_SPACING: f32 = 8.;
 pub(super) const GRID_MAX_COLS: usize = 5;
@@ -836,17 +834,9 @@ impl Component for PackageManager {
             }
         };
 
-        // Shared or instance-only is a standing fact, so it is a chip in the toolbar rather than a banner
         let scope = shares_content
             .filter(|_| content_type.is_global())
-            .map(|shared| Scope {
-                shared,
-                tip: if shared {
-                    views::global_notice(noun_plural)
-                } else {
-                    views::instance_only_notice(noun_plural)
-                },
-            });
+            .map(|shared| Scope { shared });
         let folder = cluster
             .as_ref()
             .and_then(|cluster| content_folder(cluster, content_type));

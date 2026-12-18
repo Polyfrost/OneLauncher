@@ -260,7 +260,7 @@ impl InstanceBrowse {
                 categories: self.categories,
                 selected: self.selected_categories,
                 width: rail_width,
-                gap: padding,
+                gap: ClusterShell::workspace_rail_gap(),
                 row_height,
                 row_gap,
             })

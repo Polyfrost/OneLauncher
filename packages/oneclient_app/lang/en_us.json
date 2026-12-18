@@ -806,7 +806,7 @@
   "oneclient.cluster.litematica.title": "Schematics",
   "oneclient.cluster.logs.category.crash_reports": "Crash reports",
   "oneclient.cluster.logs.category.crash_reports.empty": "No crash reports",
-  "oneclient.cluster.logs.category.crash_reports.empty_note": "No crash reports, which is the good outcome",
+  "oneclient.cluster.logs.category.crash_reports.empty_note": "No crash reports",
   "oneclient.cluster.logs.category.logs": "Logs",
   "oneclient.cluster.logs.category.logs.empty": "No logs",
   "oneclient.cluster.logs.category.logs.empty_note": "No logs recorded yet",

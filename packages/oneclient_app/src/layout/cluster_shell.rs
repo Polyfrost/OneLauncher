@@ -129,6 +129,12 @@ impl ClusterShell {
         WorkspaceLayout::current().rail_width
     }
 
+    /// The space between the rail and the page
+    pub(crate) fn workspace_rail_gap() -> f32 {
+        let layout = WorkspaceLayout::current();
+        workspace_rail::rail_gap(layout) + workspace_rail::pane_slide_space(layout)
+    }
+
     /// The rail's row height and gap, for page columns that read as part of the rail
     pub(crate) fn workspace_rail_rows() -> (f32, f32) {
         let layout = WorkspaceLayout::current();
@@ -194,7 +200,7 @@ impl Component for ClusterShell {
             &hidden_tab.then_some(cluster_id),
             move |redirect: &Option<i64>| {
                 if let Some(cluster_id) = *redirect {
-                    let _ = RouterContext::get().replace(Route::ClusterOverview { cluster_id });
+                    super::replace_route(Route::ClusterOverview { cluster_id });
                 }
             },
         );
@@ -240,7 +246,7 @@ impl Component for ClusterShell {
                         },
                         game_folder,
                         WorkspaceLayout {
-                            padding: layout.padding - pane_left,
+                            padding: workspace_rail::rail_gap(layout),
                             ..layout
                         },
                     ))

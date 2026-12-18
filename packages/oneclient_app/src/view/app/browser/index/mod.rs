@@ -27,7 +27,7 @@ use crate::hooks::{
 };
 use crate::hooks::{SearchOverride, use_cluster};
 use crate::i18n::{t, tf};
-use crate::layout::ClusterShell;
+use crate::layout::{ClusterShell, replace_route};
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::ui::{Edge, edge_line, grid_columns_for_width};
@@ -58,15 +58,15 @@ const SCROLLBAR_GUTTER: f32 = 18.;
 const CATEGORY_SIDEBAR_W: f32 = 196.;
 const PROVIDER_LABELS_W: f32 = 900.;
 const WIDE_SEARCH_W: f32 = 780.;
-const SEARCH_W: f32 = 340.;
-const SEARCH_COMPACT_W: f32 = 190.;
+const SEARCH_W: f32 = 260.;
+const SEARCH_COMPACT_W: f32 = 170.;
 const CARD_H: f32 = 164.;
 /// Icon, title and provider band at the top of each card.
 const BANNER_H: f32 = 64.;
 const CARD_ICON: f32 = 44.;
 const MAX_CARD_W: f32 = 300.;
 const LIST_ROW_H: f32 = 78.;
-const GRID_SPACING: f32 = 16.;
+const GRID_SPACING: f32 = 12.;
 const LIST_SPACING: f32 = 8.;
 const SEARCH_DEBOUNCE_MS: u64 = 250;
 /// Results column narrower than this drops secondary text and tightens the toolbar
@@ -278,7 +278,7 @@ impl Component for Browser {
             });
         use_side_effect_with_deps(&redirect, move |redirect: &Option<Route>| {
             if let Some(route) = redirect.clone() {
-                let _ = RouterContext::get().replace(route);
+                replace_route(route);
             }
         });
 
@@ -684,7 +684,7 @@ impl Component for BrowserBody {
                     .horizontal()
                     .width(Size::fill())
                     .height(Size::flex(1.0))
-                    .spacing(24.)
+                    .spacing(12.)
                     .child(
                         rect()
                             .vertical()
@@ -847,29 +847,12 @@ fn header(
         SEARCH_COMPACT_W
     };
 
-    let providers = SegmentedControl::new(provider)
-        .no_tint()
-        .static_indicator()
-        .segments(ProviderId::REMOTE_PROVIDERS.iter().map(move |provider| {
-            let mut segment = Segment::new(*provider)
-                .icon(IconType::from(*provider))
-                .tooltip(provider.to_string());
-            if curseforge_blocked && *provider == ProviderId::CurseForge {
-                segment = segment
-                    .disabled(true)
-                    .tooltip(t("oneclient.browser.index.curseforge_blocked"));
-            }
-            if show_provider_labels {
-                segment.label(provider.to_string())
-            } else {
-                segment
-            }
-        }));
-
     rect()
-        .vertical()
+        .horizontal()
         .width(Size::fill())
+        .cross_align(Alignment::End)
         .spacing(12.)
+        .content(Content::Flex)
         .on_sized(move |event: Event<SizedEventData>| {
             let w = event.data().area.width();
             if (w - *header_width.peek()).abs() > 0.5 {
@@ -878,11 +861,8 @@ fn header(
         })
         .child(
             rect()
-                .horizontal()
-                .width(Size::fill())
-                .content(Content::Flex)
-                .cross_align(Alignment::Center)
-                .spacing(12.)
+                .vertical()
+                .spacing(10.)
                 .child(
                     label()
                         .text(tf(
@@ -891,37 +871,54 @@ fn header(
                         ))
                         .font_size(text_size(32.))
                         .font_weight(FontWeight::BOLD)
-                        .width(Size::flex(1.))
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis)
                         .color(colors::fg_primary()),
                 )
-                .child(providers),
+                .child(
+                    rect()
+                        .horizontal()
+                        .cross_align(Alignment::End)
+                        .spacing(8.)
+                        .maybe_child(match picker {
+                            Some(picker) => Some(picker.into_element()),
+                            // Without the picker the cluster is fixed so the same pill is read-only
+                            None => {
+                                target.map(|(verb, name)| target_pill(verb, &name).into_element())
+                            }
+                        })
+                        .maybe_child(override_button),
+                ),
+        )
+        .child(rect().width(Size::flex(1.0)))
+        .child(
+            SegmentedControl::new(provider)
+                .no_tint()
+                .segments(ProviderId::REMOTE_PROVIDERS.iter().map(move |provider| {
+                    let mut segment = Segment::new(*provider).icon(IconType::from(*provider));
+                    if curseforge_blocked && *provider == ProviderId::CurseForge {
+                        segment = segment
+                            .disabled(true)
+                            .tooltip(t("oneclient.browser.index.curseforge_blocked"));
+                    }
+                    if show_provider_labels {
+                        segment.label(provider.to_string())
+                    } else {
+                        segment
+                    }
+                }))
+                .into_element(),
         )
         .child(
-            rect()
-                .horizontal()
-                .width(Size::fill())
-                .cross_align(Alignment::Center)
-                .spacing(10.)
-                .child(
-                    TextInput::new(query)
-                        .search()
-                        .clearable()
-                        .width(Size::px(search_width))
-                        .placeholder(t("oneclient.browser.index.search"))
-                        .leading(
-                            Icon::new(IconType::SearchMd)
-                                .size(14.)
-                                .color(colors::fg_secondary())
-                                .into_element(),
-                        ),
-                )
-                .maybe_child(match picker {
-                    Some(picker) => Some(picker.into_element()),
-                    None => target.map(|(verb, name)| target_pill(verb, &name).into_element()),
-                })
-                .maybe_child(override_button),
+            TextInput::new(query)
+                .search()
+                .clearable()
+                .width(Size::px(search_width))
+                .placeholder(t("oneclient.browser.index.search"))
+                .leading(
+                    Icon::new(IconType::SearchMd)
+                        .size(14.)
+                        .color(colors::fg_secondary())
+                        .into_element(),
+                ),
         )
 }
 
@@ -1276,7 +1273,7 @@ impl Component for ClusterPicker {
                             BrowserUiState { page: 0, ..saved },
                         );
                     }
-                    let _ = RouterContext::get().replace(Route::Browser {
+                    replace_route(Route::Browser {
                         cluster_id: cluster.id,
                         package_type: to_type,
                         pick_cluster: true,

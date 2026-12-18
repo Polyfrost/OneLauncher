@@ -1322,17 +1322,18 @@ impl Component for WardrobeBody {
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .color(colors::fg_primary()),
                             )
+                            .child(StoreSearch {
+                                data: data.clone(),
+                                query,
+                                shared,
+                                suggest: data.plus_available()
+                                    && current_section == Section::Cosmetics,
+                            })
                             .maybe_child(
                                 data.plus_available()
                                     .then(|| RedeemGiftCode { account, shared }),
                             ),
                     )
-                    .child(StoreSearch {
-                        data: data.clone(),
-                        query,
-                        shared,
-                        suggest: data.plus_available() && current_section == Section::Cosmetics,
-                    })
                     .child(
                         rect()
                             .horizontal()
@@ -1477,7 +1478,6 @@ impl Component for StoreSearch {
 
         rect()
             .width(Size::px(SEARCH_WIDTH))
-            .max_width(Size::fill())
             .on_global_pointer_up(on_global_pointer_up)
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
                 if e.key == Key::Named(NamedKey::Escape) {

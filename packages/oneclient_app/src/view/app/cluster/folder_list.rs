@@ -12,8 +12,7 @@ use crate::components::{
     Button, CARD_H, CONTENT_GRID_MIN_W, CardLayout, CardTone, GRID_GAP, Icon, IconType,
     LazySection, LocalImage, OverlayPopup, ROW_GAP, ROW_ICON, ROW_RADIUS, ScrollArea, Segment,
     SegmentedControl, Spinner, TextInput, card_description, card_surface, content_card_height,
-    icon_box, joined_line, kebab_button, meta_size, meta_text, on_secondary, row_line, row_surface,
-    row_title,
+    icon_box, joined_line, kebab_button, meta_size, on_secondary, row_line, row_surface, row_title,
 };
 use crate::hooks::{
     PersistedView, loaded_image, settled_or_loading, use_cached_image, use_clusters,
@@ -31,13 +30,12 @@ pub(super) const CONTROL_H: f32 = 34.;
 pub(super) const SELECTION_COUNT_W: f32 = 90.;
 const SEARCH_MIN_W: f32 = 160.;
 const SEARCH_MAX_W: f32 = 280.;
-/// Between controls of one toolbar group
+/// Between every toolbar control, across groups too
 const CONTROL_GAP: f32 = 8.;
-/// Between toolbar groups, and between the toolbar and the list below it
+/// Between the toolbar and the list below it
 const GROUP_GAP: f32 = 12.;
-const CONTENT_TOOLBAR_BREAKPOINT: f32 = SEARCH_MIN_W + GROUP_GAP + 298. + GROUP_GAP + 294.;
+const CONTENT_TOOLBAR_BREAKPOINT: f32 = SEARCH_MIN_W + CONTROL_GAP + 298. + CONTROL_GAP + 294.;
 const STACKED_TOOLBAR_H: f32 = CONTROL_H * 2. + CONTROL_GAP;
-const SCOPE_CHIP_H: f32 = 28.;
 const IMAGE_EDGE: u32 = 128;
 const FIRST_DATAPACK_MAJOR: u32 = 13;
 pub(crate) fn supports_datapacks(mc_version: &str) -> bool {
@@ -125,7 +123,7 @@ impl Component for ContentToolbar {
                 .content(Content::Wrap {
                     wrap_spacing: Some(CONTROL_GAP),
                 })
-                .spacing(GROUP_GAP)
+                .spacing(CONTROL_GAP)
                 .min_height(Size::px(CONTROL_H))
         };
         toolbar
@@ -143,59 +141,6 @@ pub(super) fn content_toolbar(
         search,
         filters,
         actions,
-    }
-    .into_element()
-}
-
-/// Says whether the page's content is shared with other instances; its tooltip has the full sentence
-#[derive(PartialEq)]
-struct ScopeChip {
-    cluster_id: i64,
-    shared: bool,
-    tip: String,
-}
-
-impl Component for ScopeChip {
-    fn render(&self) -> impl IntoElement {
-        let mut open = use_state(|| false);
-        let (icon, text) = if self.shared {
-            (
-                IconType::Users01,
-                t("oneclient.cluster.content.scope.shared"),
-            )
-        } else {
-            (
-                IconType::Lock01,
-                t("oneclient.cluster.content.scope.instance"),
-            )
-        };
-        rect()
-            .child(
-                Button::new()
-                    .secondary()
-                    .height(Size::px(SCOPE_CHIP_H))
-                    .corner_radius(rounded(999.))
-                    .font_size(text_size(12.))
-                    .tooltip(self.tip.clone())
-                    .on_press(move |_| open.set(true))
-                    .child(Icon::new(icon).size(14.))
-                    .text(text)
-                    .child(Icon::new(IconType::ChevronDown).size(12.)),
-            )
-            .maybe_child(
-                open().then(|| super::cluster_settings::FolderSharingDialog {
-                    cluster_id: self.cluster_id,
-                    close: EventHandler::new(move |()| open.set(false)),
-                }),
-            )
-    }
-}
-
-pub(super) fn scope_chip(cluster_id: i64, shared: bool, tip: String) -> Element {
-    ScopeChip {
-        cluster_id,
-        shared,
-        tip,
     }
     .into_element()
 }
@@ -679,7 +624,7 @@ impl Component for FolderCard {
                             .width(Size::flex(1.0))
                             .spacing(2.)
                             .child(row_title(self.title.clone(), colors::fg_strong()))
-                            .child(meta_text(meta, colors::fg_secondary())),
+                            .child(row_line(meta, colors::fg_secondary())),
                     )
                     .child(kebab_button(self.on_context.clone()));
 

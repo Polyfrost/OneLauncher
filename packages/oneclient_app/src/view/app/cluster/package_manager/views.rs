@@ -12,8 +12,8 @@ use oneclient_core::settings::ViewLayout;
 use crate::components::{
     Button, CardLayout, ChevronToggle, ContextMenu, CopyStatus, FilterMenu, FilterOption, Icon,
     IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, PackageEntry, PackageRow, ScrollArea,
-    Segment, SegmentedControl, TextInput, bundled_delete_action, checkbox_with, package_context_menu,
-    parse_folder_pack_id, run_guarded, use_shared_delete,
+    Segment, SegmentedControl, TextInput, bundled_delete_action, checkbox_with,
+    package_context_menu, parse_folder_pack_id, run_guarded, use_shared_delete,
 };
 use crate::hooks::{ClusterAction, PackageCheck, Selection, use_cluster_mutation, use_dispatch};
 use crate::i18n::{t, tf};
@@ -471,7 +471,6 @@ pub(super) fn toolbar_bar(
     if local_tab && imports_from_minecraft(content_type) {
         controls.push(
             MinecraftImportButton {
-                cluster_id,
                 content_type,
                 noun_plural,
                 compact: true,
@@ -827,9 +826,50 @@ fn imports_from_minecraft(content_type: ContentType) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+struct MinecraftPick {
+    found: State<Option<Vec<PathBuf>>>,
+    scanning: State<bool>,
+    scope: ScopeId,
+}
+
+pub(super) fn use_minecraft_pick(
+    cluster_id: i64,
+    content_type: ContentType,
+    noun_plural: &'static str,
+) -> Option<Element> {
+    let dispatch = use_dispatch();
+    let found = use_state(|| None::<Vec<PathBuf>>);
+    let scanning = use_state(|| false);
+    let pick = use_provide_context(|| MinecraftPick {
+        found,
+        scanning,
+        scope: current_scope_id(),
+    });
+    let mut found = pick.found;
+
+    let files = found.read().clone()?;
+    Some(
+        MinecraftPackPicker {
+            files,
+            noun_plural,
+            on_close: (move |()| found.set(None)).into(),
+            on_import: (move |files: Vec<PathBuf>| {
+                if dispatch.import_local_files(
+                    cluster_id,
+                    files.into_iter().map(|path| (path, content_type)).collect(),
+                ) {
+                    found.set(None);
+                }
+            })
+            .into(),
+        }
+        .into_element(),
+    )
+}
+
 #[derive(PartialEq)]
 struct MinecraftImportButton {
-    cluster_id: i64,
     content_type: ContentType,
     noun_plural: &'static str,
     compact: bool,
@@ -838,51 +878,43 @@ struct MinecraftImportButton {
 impl Component for MinecraftImportButton {
     fn render(&self) -> impl IntoElement {
         let dispatch = use_dispatch();
-        let mut found = use_state(|| None::<Vec<PathBuf>>);
-        let cluster_id = self.cluster_id;
+        let pick = use_consume::<MinecraftPick>();
         let content_type = self.content_type;
         let noun_plural = self.noun_plural;
 
-        let notify = dispatch.clone();
         let button = Button::new()
             .secondary()
             .on_press(move |_| {
-                list_minecraft_packs(content_type, noun_plural, found, notify.clone());
+                list_minecraft_packs(content_type, noun_plural, pick, dispatch.clone())
             })
             .child(Icon::new(IconType::FolderDownload).size(14.))
             .text(t("oneclient.cluster.package_manager.import_minecraft"));
-        let button = if self.compact {
+        if self.compact {
             button.height(Size::px(34.)).font_size(text_size(12.))
         } else {
             button
-        };
-
-        let picker = found.read().clone().map(|files| MinecraftPackPicker {
-            files,
-            noun_plural,
-            on_close: (move |()| found.set(None)).into(),
-            on_import: (move |files: Vec<PathBuf>| {
-                found.set(None);
-                dispatch.import_local_files(
-                    cluster_id,
-                    files.into_iter().map(|path| (path, content_type)).collect(),
-                );
-            })
-            .into(),
-        });
-
-        rect().child(button).maybe_child(picker)
+        }
     }
 }
 
 fn list_minecraft_packs(
     content_type: ContentType,
     noun_plural: &'static str,
-    mut found: State<Option<Vec<PathBuf>>>,
+    pick: MinecraftPick,
     dispatch: Actions,
 ) {
-    spawn(async move {
+    let MinecraftPick {
+        mut found,
+        mut scanning,
+        scope,
+    } = pick;
+    if *scanning.peek() {
+        return;
+    }
+    scanning.set(true);
+    let scan = async move {
         let listed = off_ui(oneclient_core::vanilla_pack_files(content_type)).await;
+        scanning.set(false);
         match listed {
             Ok(Some((_, files))) if !files.is_empty() => found.set(Some(files)),
             Ok(Some((folder, _))) => {
@@ -913,7 +945,8 @@ fn list_minecraft_packs(
                 .error()
                 .send(),
         }
-    });
+    };
+    spawn_in_scope(scan, scope);
 }
 
 #[derive(PartialEq)]
@@ -960,6 +993,10 @@ impl Component for MinecraftPackPicker {
         let picked_count = chosen.len();
 
         OverlayPopup::new()
+            .overlay_level(OVERLAY_BASE_LEVEL + 1)
+            .a11y_label(t(
+                "oneclient.cluster.package_manager.import_minecraft.pick.title",
+            ))
             .on_close(move |_| close.call(()))
             .child(
                 rect()
@@ -1655,7 +1692,6 @@ fn local_empty(
                 .spacing(8.)
                 .maybe(imports_from_minecraft(content_type), |row| {
                     row.child(MinecraftImportButton {
-                        cluster_id,
                         content_type,
                         noun_plural,
                         compact: false,

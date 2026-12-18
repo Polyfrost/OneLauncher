@@ -1,3 +1,4 @@
+use accesskit::Toggled;
 use freya::{
     animation::{AnimColor, AnimNum, AnimatedValue, Ease, Function, use_animation_transition},
     prelude::*,
@@ -102,6 +103,7 @@ impl Component for Check {
             .a11y_id(a11y_id)
             .a11y_focusable(!disabled)
             .a11y_role(AccessibilityRole::CheckBox)
+            .a11y_builder(move |node| node.set_toggled(Toggled::from(checked)))
             .maybe(!disabled, |el| {
                 el.cursor(CursorIcon::Pointer).on_press(move |_| {
                     on_press.call(());

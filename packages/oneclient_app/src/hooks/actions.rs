@@ -1436,9 +1436,13 @@ impl Actions {
         self.import_local_files(cluster_id, vec![(path, content_type)]);
     }
 
-    pub fn import_local_files(&self, cluster_id: ClusterId, files: Vec<(PathBuf, ContentType)>) {
+    pub fn import_local_files(
+        &self,
+        cluster_id: ClusterId,
+        files: Vec<(PathBuf, ContentType)>,
+    ) -> bool {
         if files.is_empty() || self.refuse_during_update_check(cluster_id) {
-            return;
+            return false;
         }
 
         let write = ClusterWrite::take(cluster_id);
@@ -1519,6 +1523,7 @@ impl Actions {
                     .send(),
             }
         });
+        true
     }
 
     pub fn install_package(

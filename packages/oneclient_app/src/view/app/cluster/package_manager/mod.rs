@@ -26,7 +26,7 @@ use super::folder_list::confirm_dialog;
 mod views;
 use views::{
     AdvancedSection, Bulk, ContentBox, ContentKind, EnabledFilter, HiddenFilter, SortMode,
-    toolbar_bar,
+    toolbar_bar, use_minecraft_pick,
 };
 pub(super) use views::{copy_list_button, empty_hint, empty_shell, empty_title, notice_bar};
 
@@ -727,6 +727,7 @@ impl Component for PackageManager {
         let search = use_state(String::new);
         let advanced_open = use_state(|| false);
         let toolbar_width = use_state(|| 0f32);
+        let minecraft_picker = use_minecraft_pick(cluster_id, content_type, noun_plural);
         let selection = use_selection::<String>();
         let mutation = use_cluster_mutation();
         let dispatch = use_dispatch();
@@ -1045,6 +1046,7 @@ impl Component for PackageManager {
                 .notices(notices),
             )
             .maybe_child(delete_dialog)
+            .maybe_child(minecraft_picker)
     }
 }
 

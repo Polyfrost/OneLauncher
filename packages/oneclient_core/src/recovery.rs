@@ -347,8 +347,6 @@ async fn relink_cluster_files(
                 }
             };
 
-            // `import_local_file` links under the artifact's own name which is
-            // the `.disabled` spelling for a file the user had switched off
             if !enabled {
                 artifact_dao::update_cluster_artifact(pool, cluster_id, &row.hash, &base_name, 0)
                     .await?;

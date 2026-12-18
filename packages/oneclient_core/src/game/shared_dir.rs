@@ -3196,22 +3196,12 @@ async fn adopt_file(
     let imported =
         PackageStore::import_local_file(path, hash, content_type, cluster.id, &services.content())
             .await;
-    match &imported {
-        Ok(row) => {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && row.file_name != name
-                && let Err(err) =
-                    artifact_dao::link_cluster_artifact(&services.db, cluster.id, &row.hash, name)
-                        .await
-            {
-                tracing::warn!(file = name, error = %err, "failed to keep the added file's name");
-            }
-        }
-        Err(err) => tracing::warn!(
+    if let Err(err) = &imported {
+        tracing::warn!(
             file = %path.display(),
             error = %err,
             "failed to register manually-added content"
-        ),
+        );
     }
     Some(imported)
 }

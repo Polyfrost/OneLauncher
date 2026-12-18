@@ -132,6 +132,7 @@ impl Component for EditInstanceModal {
                 name_problem,
                 name_limit(self.facts.modpack),
             ),
+            scroll_key: "edit".into(),
             scrolls_itself: false,
             note: t("oneclient.clusters.instance.edit.note").to_string(),
             secondary_label: t("oneclient.common.cancel").to_string(),

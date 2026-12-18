@@ -314,6 +314,12 @@ impl Component for CreateInstanceModal {
             eyebrow: None,
             title: title.to_string(),
             subtitle,
+            // Each target and its mod editor own their scroll position, even
+            // when the heading is identical across several instances.
+            scroll_key: match picks.step {
+                Step::Bundles => format!("bundles-{page}-{:?}", *wizard.editing.read()),
+                step => format!("{step:?}"),
+            },
             body: steps::body(wizard, &picks),
             scrolls_itself: matches!(picks.step, Step::Folder | Step::Version | Step::Import),
             note: if off_invite {

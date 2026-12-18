@@ -12,7 +12,8 @@ use crate::hooks::{
 use crate::i18n::t;
 use crate::theme::{colors, text_size};
 use crate::view::onboarding::{
-    default_selection, onboarding_step_index, onboarding_total, use_onboarding_flow,
+    default_selection, onboarding_dense, onboarding_step_index, onboarding_total,
+    use_onboarding_flow,
 };
 
 #[derive(PartialEq)]
@@ -88,6 +89,8 @@ impl Component for OnboardingShell {
         });
 
         let chrome = *chrome_opacity.read();
+        // Compact import pages put the step indicators in the bottom row.
+        let compact_import = matches!(route, Route::OnboardingImport {}) && onboarding_dense();
 
         rect()
             .background(colors::page())
@@ -125,7 +128,7 @@ impl Component for OnboardingShell {
                             .height(Size::flex(1.0))
                             .overflow(Overflow::Clip)
                             .child(Outlet::<Route>::new())
-                            .child(copyright(chrome)),
+                            .child(copyright(chrome, compact_import)),
                     ),
             )
     }
@@ -146,9 +149,13 @@ fn progress_bar(step_index: usize, total: usize) -> impl IntoElement {
         )
 }
 
-fn copyright(opacity: f32) -> impl IntoElement {
+fn copyright(opacity: f32, compact_import: bool) -> impl IntoElement {
     rect()
-        .position(Position::new_absolute().bottom(16.).left(24.))
+        .position(
+            Position::new_absolute()
+                .bottom(if compact_import { 5. } else { 16. })
+                .left(24.),
+        )
         .interactive(false)
         .opacity(opacity)
         .child(

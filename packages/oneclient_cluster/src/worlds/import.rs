@@ -35,13 +35,14 @@ fn world_root(entries: &[String]) -> Option<String> {
     let roots = world_roots(entries);
     let depth = roots.iter().map(|root| root.matches('/').count()).min()?;
     let mut shallowest = roots
-        .into_iter()
+        .iter()
         .filter(|root| root.matches('/').count() == depth)
+        .cloned()
         .collect::<HashSet<_>>()
         .into_iter();
 
     let root = shallowest.next()?;
-    if shallowest.next().is_some() {
+    if shallowest.next().is_some() || !roots.iter().all(|other| other.starts_with(&root)) {
         return None;
     }
 
@@ -124,7 +125,7 @@ fn unique_name(saves: &Path, name: &str) -> String {
     candidate
 }
 
-/// the worlds list never see a half-written world
+/// Unpacks into a scratch folder first so the worlds list never sees a half-written world
 async fn extract_world_zip(
     game_dir: &Path,
     staging_root: &Path,
@@ -234,6 +235,14 @@ mod tests {
             Some("Island/")
         );
         assert_eq!(world_root(&names(&["A/level.dat", "B/level.dat"])), None);
+        assert_eq!(
+            world_root(&names(&["Island/level.dat", "Backups/Castle/level.dat"])),
+            None
+        );
+        assert_eq!(
+            world_root(&names(&["Island/level.dat", "Island/backup/level.dat"])).as_deref(),
+            Some("Island/")
+        );
         assert_eq!(world_root(&names(&["pack.mcmeta", "old_level.dat"])), None);
         assert_eq!(world_root(&names(&["../level.dat"])), None);
     }

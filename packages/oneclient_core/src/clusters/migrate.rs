@@ -314,6 +314,10 @@ async fn migrate_cluster(
         }
     }
 
+    if let Some((old_dir, new_dir)) = &renamed {
+        crate::migration::rebase_moved_config_paths(old_dir, new_dir).await;
+    }
+
     if let Err(err) = state.clusters.refresh_identity(source.id).await {
         tracing::warn!(
             migration_id = %rule.id,

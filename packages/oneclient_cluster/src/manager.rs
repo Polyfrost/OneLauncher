@@ -1118,6 +1118,9 @@ mod tests {
         let dest_root = dunce::canonicalize(dest).unwrap();
 
         let data = "config/litematica/litematica_world.json";
+        polyio::create_dir_all(dest.join("schematics"))
+            .await
+            .unwrap();
         polyio::create_dir_all(shared.join(data).parent().unwrap())
             .await
             .unwrap();
@@ -1165,7 +1168,9 @@ mod tests {
             polyio::create_dir_all(path.parent().unwrap())
                 .await
                 .unwrap();
-            polyio::write(&path, body.as_bytes().to_vec()).await.unwrap();
+            polyio::write(&path, body.as_bytes().to_vec())
+                .await
+                .unwrap();
             set_read_only(&path, true);
         }
 

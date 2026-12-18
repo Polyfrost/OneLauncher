@@ -418,6 +418,7 @@ async fn populate(
         let source = instance.game_dir.as_path();
         if choices.move_files {
             move_tree(source, &game_dir, &mut report.files_skipped).await;
+            crate::migration::rebase_moved_config_paths(source, &game_dir).await;
         } else {
             copy_tree(
                 source,
@@ -439,7 +440,9 @@ async fn populate(
             .await;
         }
         report.mods_left_out = drop_skipped_nested_mods(source, &game_dir, &choices.skip).await;
-        crate::migration::rebase_config_paths(source, &game_dir).await;
+        if !choices.move_files {
+            crate::migration::rebase_config_paths(source, &game_dir).await;
+        }
     }
 
     status.stage(match scanned.files.len() {

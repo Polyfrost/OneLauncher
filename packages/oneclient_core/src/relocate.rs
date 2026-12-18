@@ -658,6 +658,8 @@ async fn write_everything(
         ));
     }
 
+    rebase_game_dir_configs(&plan.from, &plan.to).await;
+
     let database = snapshot_database(&state.services.db, &plan.to).await?;
 
     let rewritten = rewrite_java_paths(&database, &plan.from, &plan.to).await?;
@@ -669,6 +671,21 @@ async fn write_everything(
     }
 
     Ok(copied)
+}
+
+async fn rebase_game_dir_configs(from: &Path, to: &Path) {
+    let mut game_dirs = vec![PathBuf::from(".minecraft")];
+    for parent in ["clusters", "shared"] {
+        let Ok(mut entries) = polyio::read_dir(to.join(parent)).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            game_dirs.push(Path::new(parent).join(entry.file_name()));
+        }
+    }
+    for dir in game_dirs {
+        crate::migration::rebase_config_paths(&from.join(&dir), &to.join(&dir)).await;
+    }
 }
 
 async fn snapshot_database(pool: &DbPool, to: &Path) -> Result<PathBuf, String> {
@@ -848,6 +865,54 @@ async fn remove_children_except(dir: &Path, keep: &[OsString]) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_move_points_every_game_folder_config_at_the_new_folder() {
+        let from = polyio::tempdir().await.unwrap();
+        let to = polyio::tempdir().await.unwrap();
+        let (from, to) = (from.dir_path(), to.dir_path());
+        let mut expected = Vec::new();
+        for dir in [".minecraft", "clusters/a", "shared/group"] {
+            let old_dir = from.join(dir).join("schematics");
+            let json = serde_json::json!({ "dir": old_dir }).to_string();
+            for root in [from, to] {
+                polyio::create_dir_all(root.join(dir).join("config"))
+                    .await
+                    .unwrap();
+                polyio::create_dir_all(root.join(dir).join("schematics"))
+                    .await
+                    .unwrap();
+                polyio::write(root.join(dir).join("config/litematica.json"), &json)
+                    .await
+                    .unwrap();
+            }
+            expected.push((dir, json));
+        }
+
+        rebase_game_dir_configs(from, to).await;
+
+        for (dir, json) in expected {
+            let moved: serde_json::Value = serde_json::from_str(
+                &polyio::read_to_string(to.join(dir).join("config/litematica.json"))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                Path::new(moved["dir"].as_str().unwrap()),
+                dunce::canonicalize(to)
+                    .unwrap()
+                    .join(dir)
+                    .join("schematics")
+            );
+            assert_eq!(
+                polyio::read_to_string(from.join(dir).join("config/litematica.json"))
+                    .await
+                    .unwrap(),
+                json
+            );
+        }
+    }
 
     #[tokio::test]
     async fn a_shared_folder_nobody_uses_forgets_its_links_too() {

@@ -2,7 +2,7 @@ pub mod launchers;
 pub mod oneclient_v1;
 pub mod vanilla;
 
-pub use oneclient_cluster::rebase::rebase_config_paths;
+pub use oneclient_cluster::rebase::{rebase_config_paths, rebase_moved_config_paths};
 
 use std::path::PathBuf;
 

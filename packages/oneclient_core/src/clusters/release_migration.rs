@@ -266,8 +266,9 @@ pub async fn copy_configs(
     if target.missing_shared_group().is_some() {
         return Ok(0);
     }
-    let from = source.game_dir()?.join("config");
-    let to = target.game_dir()?.join("config");
+    let (source_dir, target_dir) = (source.game_dir()?, target.game_dir()?);
+    let from = source_dir.join("config");
+    let to = target_dir.join("config");
     if from == to || !polyio::try_exists(&from).await? {
         return Ok(0);
     }
@@ -278,7 +279,11 @@ pub async fn copy_configs(
         target.mc_loader,
     )
     .await?;
-    copy_missing(&from, &to, "config", &bundled).await
+    let copied = copy_missing(&from, &to, "config", &bundled).await?;
+    if copied > 0 {
+        crate::migration::rebase_config_paths(&source_dir, &target_dir).await;
+    }
+    Ok(copied)
 }
 
 async fn copy_missing(

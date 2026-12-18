@@ -231,7 +231,7 @@ pub async fn enable_with_progress(
                 .await?;
         }
         save_selection(&ctx, cluster_id, &archives, selection).await?;
-        bundles::install_feature_bundles(cluster_id, &archives, Some(progress), &ctx).await?;
+        bundles::install_feature_bundles(cluster_id, &state.bundles, &archives, Some(progress), &ctx).await?;
         let cluster = state.clusters.get(cluster_id).await?;
         super::java_override::apply_for_cluster(state, &cluster, true, true, Some(progress))
             .await?;

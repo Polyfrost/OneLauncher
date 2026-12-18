@@ -105,7 +105,7 @@ pub use disable_dependents_popup::DisableDependentsOverlay;
 pub use dropdown::Dropdown;
 pub use dynamic_art::{ART_PREVIEW_EDGE, DynamicArt};
 pub use essential_confirm::EssentialConfirmOverlay;
-pub use file_drop::{FileDropOverlay, accept_drop};
+pub use file_drop::{FileDropOverlay, accept_drop, dropped_skin};
 pub use filter_menu::{FilterMenu, FilterOption};
 pub use flagged_install_popup::FlaggedInstallPopup;
 pub use generic_prompt::GenericPromptOverlay;
@@ -143,8 +143,8 @@ pub(crate) use package_row::{
     CARD_GRID_H, CARD_H, CONTENT_GRID_MIN_W, CardTone, GRID_GAP, GRID_MIN_W, ROW_GAP, ROW_ICON,
     ROW_RADIUS, bundled_delete_action, card_description, card_surface, content_card_height,
     disable_request, grid_card, guard_disable, icon_box, joined_line, kebab_button, meta_size,
-    meta_text, on_secondary, package_icon, pill, remote_icon, row_line, row_surface, row_title,
-    run_guarded, set_enabled_action, toggle_action,
+    on_secondary, package_icon, pill, remote_icon, row_line, row_surface, row_title, run_guarded,
+    set_enabled_action, toggle_action,
 };
 pub use package_row::{
     CardLayout, CopyStatus, PackageEntry, PackageRow, github_badge, package_context_menu,

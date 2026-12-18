@@ -14,7 +14,7 @@ use crate::i18n::t;
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::utils::{builtin_oneclient_title, sort_clusters_for_home};
-use crate::view::app::{launch_button_state, launch_syncing, shared_dir_taken};
+use crate::view::app::{folder_in_use, launch_button_state, launch_syncing};
 
 const HOME_LAUNCH_WIDTH: f32 = 120.;
 const HOME_LAUNCH_INSET: f32 = 10.;
@@ -104,7 +104,7 @@ impl Component for ActiveClusterPanel {
         };
         let cluster_id = cluster.id;
         let syncing = launch_syncing(&launcher, cluster.uses_bundles());
-        let shared_dir_taken = shared_dir_taken(&game, &sorted, cluster_id);
+        let (shared_dir_taken, launch_tooltip) = folder_in_use(&game, &sorted, cluster_id);
 
         rect()
             .vertical()
@@ -129,6 +129,7 @@ impl Component for ActiveClusterPanel {
                         cluster_id,
                         dispatch,
                         launch_button_state(&game, cluster_id, syncing, shared_dir_taken),
+                        launch_tooltip,
                     ))
                     .child(cluster_settings_button(cluster_id)),
             )
@@ -176,22 +177,24 @@ fn launch_button(
     cluster_id: i64,
     dispatch: crate::Actions,
     state: (&'static str, bool),
+    tooltip: Option<String>,
 ) -> impl IntoElement {
     let (label, enabled) = state;
-    home_launch_control(label, enabled).on_press(move |_| {
+    home_launch_control(label, enabled, tooltip).on_press(move |_| {
         if enabled {
             dispatch.launch_cluster(cluster_id);
         }
     })
 }
 
-fn home_launch_control(text: &'static str, enabled: bool) -> Button {
+fn home_launch_control(text: &'static str, enabled: bool, tooltip: Option<String>) -> Button {
     let show_icon = text == t("oneclient.app.launch.launch");
     let icon_space = if show_icon {
         HOME_LAUNCH_ICON + HOME_LAUNCH_GAP
     } else {
         0.
     };
+    let tooltip = tooltip.filter(|_| !enabled).unwrap_or_else(|| text.to_string());
     Button::new()
         .primary()
         .medium()
@@ -199,7 +202,7 @@ fn home_launch_control(text: &'static str, enabled: bool) -> Button {
         .font_weight(FontWeight::from(450))
         .enabled(enabled)
         .alt(text)
-        .tooltip(text)
+        .tooltip(tooltip)
         .padding(Gaps::new_symmetric(6., HOME_LAUNCH_INSET))
         // Reserve the same space for every stage so the adjacent settings button stays put.
         .width(Size::px(HOME_LAUNCH_WIDTH))
@@ -261,6 +264,7 @@ mod tests {
                             .child(home_launch_control(
                                 stage,
                                 stage == t("oneclient.app.launch.launch"),
+                                None,
                             ))
                             .child(rect().width(Size::px(32.)).a11y_alt("Settings"))
                     }),

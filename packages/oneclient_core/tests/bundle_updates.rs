@@ -5,16 +5,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
+use oneclient_common::domain::{ContentType, GameLoader, PackageUpdateMode, ProviderId};
 use oneclient_content::ContentCtx;
 use oneclient_content::bundles::{
     BundleFile, BundleFileKind, BundleFileType, BundleManifest, check_bundle_updates,
     get_bundles_with_update_status, install_cluster_bundles, on_user_disable_artifact,
-    on_user_enable_artifact, on_user_remove_artifact, set_bundle_package_enabled,
-    set_bundle_package_removed, wanted_bundle_files,
+    on_user_enable_artifact, on_user_remove_artifact, remove_artifact_from_cluster,
+    set_bundle_package_enabled, set_bundle_package_removed, wanted_bundle_files,
 };
 use oneclient_core::LauncherState;
-use oneclient_core::clusters::CreateClusterOptions;
+use oneclient_core::clusters::{
+    ClusterUpdate, CreateClusterOptions, set_loader_update_policy, set_loader_version,
+};
 use oneclient_db::dao::cluster::ClusterMigration;
 use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bisect as bisect_dao,
@@ -79,12 +81,16 @@ fn manifest(files: Vec<BundleFile>) -> BundleManifest {
 }
 
 async fn cluster_with_tracked_mod(state: &LauncherState) -> i64 {
+    cluster_with_tracked_mod_on(state, GameLoader::Fabric).await
+}
+
+async fn cluster_with_tracked_mod_on(state: &LauncherState, loader: GameLoader) -> i64 {
     let global = state.settings.read().global_game_settings.clone();
     let cluster = state
         .clusters
         .create(
             &global,
-            CreateClusterOptions::new("Bundle Cluster", MC_VERSION, GameLoader::Fabric),
+            CreateClusterOptions::new("Bundle Cluster", MC_VERSION, loader),
         )
         .await
         .unwrap();
@@ -343,7 +349,10 @@ async fn deleted_mod_is_not_re_added_by_another_bundle() {
         .unwrap();
     oneclient_core::dev::seed_bundle_archive(
         &state,
-        named_manifest(SHARED_BUNDLE, vec![managed_file(true), newly_shipped_file()]),
+        named_manifest(
+            SHARED_BUNDLE,
+            vec![managed_file(true), newly_shipped_file()],
+        ),
     )
     .await
     .unwrap();
@@ -616,6 +625,11 @@ async fn seed_delisted_bundle(state: &LauncherState) {
 async fn delisted_bundle_content_is_removed() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     seed_delisted_bundle(&state).await;
+    let mut sibling = manifest(vec![]);
+    sibling.name = "Sibling Bundle".to_string();
+    oneclient_core::dev::seed_bundle_archive(&state, sibling)
+        .await
+        .unwrap();
     let cluster_id = cluster_with_tracked_mod(&state).await;
 
     let check = check_bundle_updates(
@@ -632,6 +646,27 @@ async fn delisted_bundle_content_is_removed() {
         "content exclusive to a bundle the catalog dropped should be removed"
     );
     assert_eq!(check.removals_available[0].package_id, PROJECT_ID);
+}
+
+#[tokio::test]
+async fn retired_version_keeps_its_bundle_content() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        check.removals_available.is_empty(),
+        "a catalog that dropped every bundle for the version must not strip the cluster: {:?}",
+        check.removals_available
+    );
 }
 
 #[tokio::test]
@@ -2926,6 +2961,50 @@ async fn launch_install_stops_waiting_at_the_deadline() {
 }
 
 #[tokio::test]
+async fn launch_install_starts_every_bundle_download_before_the_deadline_cuts_the_wait() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let stall = Some(std::time::Duration::from_millis(1500));
+    let mut servers = Vec::new();
+    for (name, modulo) in [("Bundle A", 233u32), ("Bundle B", 241)] {
+        let body: Vec<u8> = (0..64 * 1024).map(|i| (i % modulo) as u8).collect();
+        let sha1 = polyio::sha1_bytes(&body);
+        let size = body.len() as u64;
+        let (url, connections) = serve_jar(body, stall).await;
+        let mut file = github_mod_served(&url, &sha1, size);
+        file.path = format!("mods/{name}.jar");
+        if let BundleFileKind::External { file: ext, id, .. } = &mut file.kind {
+            ext.name = format!("{name}.jar");
+            *id = Some(format!("{GITHUB_MOD_ID}-{modulo}"));
+        }
+        seed_bundle_with_pack(&state, named_manifest(name, vec![file])).await;
+        servers.push(connections);
+    }
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+
+    let started = std::time::Instant::now();
+    let deadline = Some(started + std::time::Duration::from_millis(300));
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+
+    let requested = || servers.iter().all(|c| c.load(Ordering::SeqCst) == 1);
+    let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !requested() && std::time::Instant::now() < wait_until {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        requested(),
+        "a bundle reached after the deadline must still start its download"
+    );
+}
+
+#[tokio::test]
 async fn first_launch_install_waits_past_the_deadline() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 193) as u8).collect();
@@ -3199,7 +3278,11 @@ async fn an_offline_sync_stays_incomplete_until_the_server_answers() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let mut content = content_serving(
         &state,
-        vec![("fabric", "/reachable-once.mrpack", mrpack("reachable-once").await)],
+        vec![(
+            "fabric",
+            "/reachable-once.mrpack",
+            mrpack("reachable-once").await,
+        )],
     )
     .await;
     assert!(state.bundles.sync(&content).await.unwrap());
@@ -3985,14 +4068,22 @@ async fn update_switched_off_github_mod(
     )
     .await
     .unwrap();
-    bundle_dao::save_override(db, cluster_id, BUNDLE, GITHUB_MOD_ID, OverrideType::Disabled)
-        .await
-        .unwrap();
+    bundle_dao::save_override(
+        db,
+        cluster_id,
+        BUNDLE,
+        GITHUB_MOD_ID,
+        OverrideType::Disabled,
+    )
+    .await
+    .unwrap();
 
     if user_runs_new_file {
         let relative = format!("artifacts/own-github-mod-{case}.jar");
         let path = oneclient_common::paths::data_dir().unwrap().join(&relative);
-        tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
         tokio::fs::write(&path, &body).await.unwrap();
         artifact_dao::insert_artifact(
             db,
@@ -4179,4 +4270,285 @@ async fn the_running_copy_stays_on_through_a_second_bundle_update() {
         .enabled
         != 0;
     assert!(v3_enabled);
+}
+
+async fn loader_after_bundle_apply(
+    policy: Option<PackageUpdateMode>,
+    picked: bool,
+) -> Option<String> {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(true)]))
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    if picked {
+        set_loader_version(&state, cluster_id, "0.15.0".to_string())
+            .await
+            .unwrap();
+    } else {
+        state
+            .clusters
+            .update(
+                cluster_id,
+                ClusterUpdate::default().loader_version("0.15.0"),
+            )
+            .await
+            .unwrap();
+    }
+    if let Some(policy) = policy {
+        set_loader_update_policy(&state, cluster_id, policy)
+            .await
+            .unwrap();
+    }
+    loader_after_apply(&state, cluster_id).await
+}
+
+async fn loader_after_apply(state: &LauncherState, cluster_id: i64) -> Option<String> {
+    let result = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.failures().count(), 0);
+
+    state
+        .clusters
+        .get(cluster_id)
+        .await
+        .unwrap()
+        .mc_loader_version
+}
+
+fn forge_manifest(version_id: &str, loader_version: &str) -> BundleManifest {
+    BundleManifest {
+        version_id: version_id.to_string(),
+        loader: GameLoader::Forge,
+        loader_version: loader_version.to_string(),
+        ..manifest(vec![managed_file(true)])
+    }
+}
+
+#[tokio::test]
+async fn a_picked_older_loader_survives_a_bundle_apply() {
+    assert_eq!(
+        loader_after_bundle_apply(None, true).await.as_deref(),
+        Some("0.15.0")
+    );
+}
+
+#[tokio::test]
+async fn a_picked_loader_survives_a_bundle_apply_under_a_prompt_policy() {
+    assert_eq!(
+        loader_after_bundle_apply(Some(PackageUpdateMode::Prompt), true)
+            .await
+            .as_deref(),
+        Some("0.15.0")
+    );
+}
+
+#[tokio::test]
+async fn an_unpicked_loader_is_raised_to_the_bundle_loader_under_any_policy() {
+    for policy in [
+        None,
+        Some(PackageUpdateMode::Prompt),
+        Some(PackageUpdateMode::Skip),
+    ] {
+        assert_eq!(
+            loader_after_bundle_apply(policy, false).await.as_deref(),
+            Some("0.16.0")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_picked_forge_loader_survives_a_bundle_apply() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, forge_manifest("1", "47.3.0"))
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod_on(&state, GameLoader::Forge).await;
+    set_loader_version(&state, cluster_id, "47.2.0".to_string())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        loader_after_apply(&state, cluster_id).await.as_deref(),
+        Some("47.2.0")
+    );
+}
+
+#[tokio::test]
+async fn picking_the_bundle_loader_lets_it_follow_later_bundles() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, forge_manifest("1", "47.3.0"))
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod_on(&state, GameLoader::Forge).await;
+    set_loader_version(&state, cluster_id, "47.3.0".to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        loader_after_apply(&state, cluster_id).await.as_deref(),
+        Some("47.3.0")
+    );
+
+    oneclient_core::dev::seed_bundle_archive(&state, forge_manifest("2", "47.4.0"))
+        .await
+        .unwrap();
+    assert_eq!(
+        loader_after_apply(&state, cluster_id).await.as_deref(),
+        Some("47.4.0")
+    );
+}
+
+#[tokio::test]
+async fn migrated_cluster_updates_from_the_renamed_bundle() {
+    const RENAMED: &str = "Test Bundle 26.4.1";
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    let mut newer = managed_file(true);
+    if let BundleFileKind::Managed { version_id, .. } = &mut newer.kind {
+        *version_id = "v2".to_string();
+    }
+    let mut renamed = named_manifest(RENAMED, vec![newer]);
+    renamed.mc_version = "26.4.1".to_string();
+    oneclient_core::dev::seed_bundle_archive(&state, renamed)
+        .await
+        .unwrap();
+
+    let source = cluster_dao::get_by_id(db, cluster_id)
+        .await
+        .unwrap()
+        .unwrap();
+    cluster_dao::migrate_version_if_unchanged(
+        db,
+        &source,
+        ClusterMigration {
+            mc_version: "26.4.1",
+            mc_loader: source.mc_loader,
+            mc_loader_version: source.mc_loader_version.as_deref(),
+            stage: source.stage,
+            name: None,
+            folder_name: &source.folder_name,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(check.updates_available.len(), 1);
+    assert_eq!(check.updates_available[0].bundle_name, RENAMED);
+    assert_eq!(check.updates_available[0].new_version_id, "v2");
+    assert!(check.removals_available.is_empty());
+}
+
+#[tokio::test]
+async fn bundles_never_update_mods_from_an_imported_modpack() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let mut newer = managed_file(true);
+    if let BundleFileKind::Managed { version_id, .. } = &mut newer.kind {
+        *version_id = "v2".to_string();
+    }
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        named_manifest("Sibling Bundle", vec![newer]),
+    )
+    .await
+    .unwrap();
+
+    for (tracked_under, updates) in [
+        (BUNDLE, 1),
+        ("modpack", 0),
+        ("modpack:modrinth:pack", 0),
+        ("modpack:file:pack", 0),
+    ] {
+        sqlx::query("UPDATE cluster_artifacts SET bundle_name = ? WHERE cluster_id = ?")
+            .bind(tracked_under)
+            .bind(cluster_id)
+            .execute(&state.services.db)
+            .await
+            .unwrap();
+        let check = check_bundle_updates(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(check.updates_available.len(), updates, "{tracked_under}");
+        assert!(check.removals_available.is_empty(), "{tracked_under}");
+    }
+}
+
+#[tokio::test]
+async fn launch_refills_a_retired_version_from_its_last_bundles() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    let ctx = state.services.content();
+    let mut hashes = Vec::new();
+    for (name, id, synced_at) in [
+        (BUNDLE, "kept", "2026-12-17T04:46:04.845330+00:00"),
+        (SHARED_BUNDLE, "removed", "2026-12-17T04:46:04.845853+00:00"),
+        ("Dropped Earlier", "stale", "2026-12-09T21:15:02.948638+00:00"),
+    ] {
+        let body = id.repeat(64).into_bytes();
+        let sha1 = polyio::sha1_bytes(&body);
+        let size = body.len() as u64;
+        let (url, _) = serve_jar(body, None).await;
+        let mut file = github_mod_served(&url, &sha1, size);
+        file.path = format!("mods/{id}.jar");
+        if let BundleFileKind::External { file: ext, id: key, .. } = &mut file.kind {
+            ext.name = format!("{id}.jar");
+            *key = Some(id.to_string());
+        }
+        seed_bundle_with_pack(&state, named_manifest(name, vec![file])).await;
+        sqlx::query("UPDATE bundles SET hidden = 1, synced_at = ? WHERE name = ?")
+            .bind(synced_at)
+            .bind(name)
+            .execute(db)
+            .await
+            .unwrap();
+        hashes.push(sha1);
+    }
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    remove_artifact_from_cluster(cluster_id, HASH, false, &ctx)
+        .await
+        .unwrap();
+    bundle_dao::save_override(
+        db,
+        cluster_id,
+        SHARED_BUNDLE,
+        "removed",
+        OverrideType::Removed,
+    )
+    .await
+    .unwrap();
+
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+
+    assert!(linked(&state, cluster_id, &hashes[0]).await);
+    assert!(!linked(&state, cluster_id, &hashes[1]).await);
+    assert!(!linked(&state, cluster_id, &hashes[2]).await);
+
+    let check = check_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+    assert!(check.removals_available.is_empty());
 }

@@ -312,7 +312,7 @@ impl Component for OpenClusterMenu {
         let dispatch = use_dispatch();
         let game = use_game_snapshot();
         let launcher = use_launcher();
-        let dir_taken = use_shared_dir_taken(cluster_id);
+        let (dir_taken, _) = use_shared_dir_taken(cluster_id);
         let syncing = launch_syncing(&launcher, target.uses_bundles);
         let (_, can_launch) = launch_button_state(&game, cluster_id, syncing, dir_taken);
         let can_delete =

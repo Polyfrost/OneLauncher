@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use oneclient_common::domain::GameLoader;
 
-use oneclient_cluster::Cluster;
+use oneclient_cluster::{Cluster, SYNCED_SETTINGS};
 use oneclient_common::version::parse_mc_version;
 use oneclient_content::bundles::bundle_override_paths;
 use oneclient_content::packages::release_migration::{
@@ -269,9 +269,9 @@ pub async fn copy_configs(
     if target.missing_shared_group().is_some() {
         return Ok(0);
     }
-    let from = source.game_dir()?.join("config");
-    let to = target.game_dir()?.join("config");
-    if from == to || !polyio::try_exists(&from).await? {
+    let from = source.game_dir()?;
+    let to = target.game_dir()?;
+    if same_dir(&from, &to) {
         return Ok(0);
     }
     let bundled = bundle_override_paths(
@@ -281,7 +281,34 @@ pub async fn copy_configs(
         target.mc_loader,
     )
     .await?;
-    copy_missing(&from, &to, "config", &bundled).await
+    copy_settings(&from, &to, &bundled).await
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || polyio::canonicalize(a)
+            .ok()
+            .is_some_and(|a| polyio::canonicalize(b).ok().is_some_and(|b| a == b))
+}
+
+async fn copy_settings(from: &Path, to: &Path, bundled: &HashSet<String>) -> LauncherResult<usize> {
+    let skip: HashSet<String> = bundled.iter().map(|path| path.to_lowercase()).collect();
+    let mut copied = 0;
+    for name in SYNCED_SETTINGS {
+        let src = from.join(name);
+        let Ok(meta) = polyio::stat(&src).await else {
+            continue;
+        };
+        let dst = to.join(name);
+        if meta.is_dir() {
+            copied += copy_missing(&src, &dst, name, &skip).await?;
+        } else if meta.is_file() && !skip.contains(name) && !polyio::try_exists(&dst).await? {
+            polyio::create_dir_all(to).await?;
+            polyio::copy(&src, &dst).await?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 async fn copy_missing(
@@ -303,7 +330,7 @@ async fn copy_missing(
             if file_type.is_dir() {
                 stack.push((entry.path(), child, child_rel));
             } else if file_type.is_file()
-                && !skip.contains(&child_rel)
+                && !skip.contains(&child_rel.to_lowercase())
                 && !polyio::try_exists(&child).await?
             {
                 polyio::copy(entry.path(), &child).await?;
@@ -349,6 +376,114 @@ mod tests {
                 .unwrap(),
             "b"
         );
+    }
+
+    fn files_under(root: &Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy();
+                    out.push((
+                        rel.replace('\\', "/"),
+                        std::fs::read_to_string(&path).unwrap(),
+                    ));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn copy_settings_touches_only_missing_settings_files() {
+        let src = polyio::tempdir().await.expect("src dir");
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let (src, dst) = (src.dir_path(), dst.dir_path());
+
+        for (path, body) in [
+            ("options.txt", "src options"),
+            ("optionsof.txt", "src optionsof"),
+            ("optionsshaders.txt", "src shaders"),
+            ("servers.dat", "src servers"),
+            ("hotbar.nbt", "src hotbar"),
+            ("config/a.json", "src a"),
+            ("config/sub/b.json", "src b"),
+            ("config/bundled.json", "src bundled"),
+            ("saves/World/level.dat", "world"),
+            ("mods/x.jar", "jar"),
+            ("resourcepacks/p.zip", "pack"),
+            ("logs/latest.log", "log"),
+            ("options.txt.bak", "backup"),
+        ] {
+            let path = src.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        std::fs::create_dir_all(dst.join("config")).unwrap();
+        std::fs::write(dst.join("optionsshaders.txt"), "mine").unwrap();
+        std::fs::write(dst.join("config/a.json"), "mine").unwrap();
+
+        let bundled = HashSet::from(["Config/Bundled.json".to_string(), "hotbar.nbt".to_string()]);
+        assert_eq!(copy_settings(src, dst, &bundled).await.unwrap(), 4);
+        assert_eq!(
+            files_under(dst),
+            [
+                ("config/a.json", "mine"),
+                ("config/sub/b.json", "src b"),
+                ("options.txt", "src options"),
+                ("optionsof.txt", "src optionsof"),
+                ("optionsshaders.txt", "mine"),
+                ("servers.dat", "src servers"),
+            ]
+            .map(|(path, body)| (path.to_string(), body.to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_settings_keeps_a_differently_cased_file_on_case_insensitive_disks() {
+        let src = polyio::tempdir().await.expect("src dir");
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let (src, dst) = (src.dir_path(), dst.dir_path());
+
+        std::fs::write(src.join("options.txt"), "src").unwrap();
+        std::fs::write(dst.join("OPTIONS.TXT"), "mine").unwrap();
+        if !dst.join("options.txt").exists() {
+            return;
+        }
+
+        assert_eq!(copy_settings(src, dst, &HashSet::new()).await.unwrap(), 0);
+        assert_eq!(
+            files_under(dst),
+            [("OPTIONS.TXT".to_string(), "mine".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_settings_with_nothing_to_carry_creates_nothing() {
+        let src = polyio::tempdir().await.expect("src dir");
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let (src, dst) = (src.dir_path(), dst.dir_path());
+        std::fs::create_dir_all(src.join("saves/World")).unwrap();
+        std::fs::write(src.join("saves/World/level.dat"), "world").unwrap();
+
+        assert_eq!(copy_settings(src, dst, &HashSet::new()).await.unwrap(), 0);
+        assert_eq!(std::fs::read_dir(dst).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_same_folder_spelled_differently_is_one_folder() {
+        let dir = polyio::tempdir().await.expect("dir");
+        let dir = dir.dir_path();
+        let nested = dir.join("a");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(same_dir(&nested, &dir.join("a").join("..").join("a")));
+        assert!(!same_dir(&nested, dir));
+        assert!(!same_dir(&dir.join("missing"), &nested));
     }
 
     #[test]

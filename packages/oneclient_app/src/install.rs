@@ -403,6 +403,7 @@ pub const TEXT: InstallText = InstallText {
     },
     could_not_add: |missing| tf("oneclient.install.could_not_add", &[&missing]),
     live_deferred: || t("oneclient.install.live_deferred").to_string(),
+    resetting: || t("oneclient.mutations.blocked.reset_before_content").to_string(),
 };
 
 #[cfg(test)]

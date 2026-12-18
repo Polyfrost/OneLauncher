@@ -37,7 +37,7 @@ pub(crate) const ROW_GAP: f32 = 8.;
 pub(crate) const CARD_GRID_H: f32 = 112.;
 /// Grid card height when no card in its row has a description
 pub(crate) const CARD_GRID_MIN_H: f32 = 88.;
-pub(crate) const GRID_GAP: f32 = 12.;
+pub(crate) const GRID_GAP: f32 = 10.;
 pub(crate) const GRID_MIN_W: f32 = 290.;
 /// Narrowest grid column on the instance content pages
 pub(crate) const CONTENT_GRID_MIN_W: f32 = 280.;

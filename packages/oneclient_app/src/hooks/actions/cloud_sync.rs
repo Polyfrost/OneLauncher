@@ -111,6 +111,18 @@ impl Actions {
         }
     }
 
+    fn cloud_sync_on(&self) -> bool {
+        let chosen = launcher::state()
+            .ok()
+            .and_then(|state| state.settings.read().cloud_sync);
+        chosen.unwrap_or_else(|| !self.station.peek().cloud_sync.statuses.is_empty())
+    }
+
+    pub fn sync_everything_now(&self) {
+        let actions = self.clone();
+        spawn_global(async move { actions.full_cloud_sync().await });
+    }
+
     fn synced_clusters(&self) -> Vec<ClusterId> {
         self.station
             .peek()
@@ -131,6 +143,9 @@ impl Actions {
     }
 
     fn schedule_cloud_sync(&self, signal: CloudSignal, due: &mut HashMap<ClusterId, Instant>) {
+        if !self.cloud_sync_on() {
+            return;
+        }
         let now = Instant::now();
         match signal {
             CloudSignal::Changed(None) => {
@@ -215,6 +230,9 @@ impl Actions {
         let Some(engine) = cloud_engine() else { return };
         let Ok(state) = launcher::state() else { return };
         self.refresh_cloud_sync().await;
+        if !self.cloud_sync_on() {
+            return;
+        }
         let report = off_ui(async move {
             let account = sync::current_account(&state).await?;
             engine.sync_all(&state, &account).await
@@ -421,6 +439,9 @@ impl Actions {
     }
 
     pub fn set_cloud_sync(&self, cluster_id: ClusterId, enabled: bool) {
+        if enabled {
+            self.edit_settings(|settings| settings.cloud_sync = Some(true));
+        }
         let actions = self.clone();
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };

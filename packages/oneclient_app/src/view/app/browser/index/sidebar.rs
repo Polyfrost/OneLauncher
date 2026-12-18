@@ -72,7 +72,7 @@ impl Component for CategorySidebar {
                     .width(Size::fill())
                     .height(Size::px(PICKER_H))
                     .padding(Gaps::new(0., 0., 0., 11.))
-                    .cross_align(Alignment::Center)
+                    .main_align(Alignment::Center)
                     .child(
                         label()
                             .text(t("oneclient.browser.index.categories"))

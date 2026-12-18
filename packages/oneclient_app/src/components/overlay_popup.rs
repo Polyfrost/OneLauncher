@@ -297,6 +297,8 @@ fn top_escape_owner(window: u64, mounted: Option<MountedDialog>) -> Option<OpenL
 pub struct OverlayPopup {
     children: Vec<Element>,
     on_close: Option<EventHandler<()>>,
+    on_key_down: Option<EventHandler<Event<KeyboardEventData>>>,
+    a11y_label: Option<String>,
     position: Position,
     positioned: bool,
     backdrop: bool,
@@ -317,6 +319,8 @@ impl OverlayPopup {
         Self {
             children: Vec::new(),
             on_close: None,
+            on_key_down: None,
+            a11y_label: None,
             position: Position::new_global().top(0.).left(0.),
             positioned: false,
             backdrop: true,
@@ -360,6 +364,19 @@ impl OverlayPopup {
 
     pub fn on_close(mut self, on_close: impl Into<EventHandler<()>>) -> Self {
         self.on_close = Some(on_close.into());
+        self
+    }
+
+    pub fn on_key_down(
+        mut self,
+        handler: impl Into<EventHandler<Event<KeyboardEventData>>>,
+    ) -> Self {
+        self.on_key_down = Some(handler.into());
+        self
+    }
+
+    pub fn a11y_label(mut self, label: impl Into<String>) -> Self {
+        self.a11y_label = Some(label.into());
         self
     }
 }
@@ -450,6 +467,10 @@ impl Component for OverlayPopup {
                     .a11y_auto_focus(escape.mounted.is_none())
                     .a11y_role(AccessibilityRole::Dialog)
                     .a11y_builder(|node| node.set_modal())
+                    .map(self.a11y_label.clone(), |rect, label| rect.a11y_alt(label))
+                    .map(self.on_key_down.clone(), |rect, handler| {
+                        rect.on_key_down(move |event| handler.call(event))
+                    })
                     .layer(Layer::Relative(offset))
                     // The wrapper moves the surface and everything inside it together.
                     .offset_y(self.enter_shift * (1. - progress))

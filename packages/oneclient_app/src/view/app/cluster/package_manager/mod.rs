@@ -29,9 +29,7 @@ use views::{
     AdvancedSection, Bulk, ContentBox, ContentKind, EnabledFilter, HiddenFilter, Scope, SortMode,
     toolbar_bar,
 };
-pub(super) use views::{
-    copy_list_button, empty_hint, empty_shell, empty_title, instance_only_notice, notice_bar,
-};
+pub(super) use views::{copy_list_button, empty_hint, empty_shell, empty_title, notice_bar};
 
 const CARD_SPACING: f32 = 8.;
 pub(super) const GRID_MAX_COLS: usize = 5;
@@ -565,7 +563,7 @@ impl Tab {
 }
 
 fn query_score(p: &PackageEntry, query: &SearchQuery) -> Option<MatchScore> {
-    query.best_score([p.name.as_str(), p.file_name.as_str()])
+    query.best_score([p.name.as_str(), p.file_name.as_str(), p.author.as_str()])
 }
 
 fn search_hidden_filter(saved: HiddenFilter, query: &SearchQuery) -> HiddenFilter {
@@ -836,17 +834,9 @@ impl Component for PackageManager {
             }
         };
 
-        // Shared or instance-only is a standing fact, so it is a chip in the toolbar rather than a banner
         let scope = shares_content
             .filter(|_| content_type.is_global())
-            .map(|shared| Scope {
-                shared,
-                tip: if shared {
-                    views::global_notice(noun_plural)
-                } else {
-                    views::instance_only_notice(noun_plural)
-                },
-            });
+            .map(|shared| Scope { shared });
         let folder = cluster
             .as_ref()
             .and_then(|cluster| content_folder(cluster, content_type));
@@ -1426,6 +1416,34 @@ mod tests {
             bundled_delete_action(installed, 1),
             Some(ClusterAction::SetBundlePackageRemoved { removed: true, .. })
         ));
+    }
+
+    fn entry(name: &str, author: &str) -> PackageEntry {
+        let mut row = make_row(
+            name.to_string(),
+            None,
+            ProviderId::Modrinth,
+            0,
+            Vec::new(),
+            true,
+            false,
+            false,
+            None,
+            None,
+            name.to_string(),
+            false,
+            false,
+            true,
+        );
+        row.author = author.to_string();
+        row
+    }
+
+    #[test]
+    fn search_finds_a_mod_by_its_author() {
+        let query = SearchQuery::new("shedaniel");
+        assert!(query_score(&entry("Architectury API", "shedaniel"), &query).is_some());
+        assert!(query_score(&entry("Sodium", "jellysquid3"), &query).is_none());
     }
 
     #[test]

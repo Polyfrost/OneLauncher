@@ -8,10 +8,12 @@ use oneclient_db::dao::bundle as bundle_catalog_dao;
 use oneclient_db::dao::cluster as cluster_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
+use oneclient_db::dao::cluster_flag::{self as flag_dao, ClusterFlag};
 use oneclient_db::dao::cluster_optional_mod as optional_dao;
 use oneclient_db::models::ClusterPatch;
 use oneclient_db::models::{
-    BundleTrackedArtifactRow, ClusterBundleOverrideRow, OptionalModStatus, OverrideType, SeenStatus,
+    BundleTrackedArtifactRow, ClusterBundleOverrideRow, ClusterRow, OptionalModStatus,
+    OverrideType, SeenStatus,
 };
 use oneclient_events::GroupedProgressChild;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -35,7 +37,8 @@ use crate::bundles::types::{
 };
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::store::PackageStore;
+use crate::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
+use crate::packages::store::{DownloadMeta, PackageStore};
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 
@@ -75,6 +78,7 @@ fn prefetch_key(file: &BundleFile) -> String {
 
 fn shared_prefetch(
     file: &BundleFile,
+    meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> SharedPrefetch {
@@ -97,12 +101,13 @@ fn shared_prefetch(
     }
     let task = tokio::spawn({
         let file = file.clone();
+        let meta = meta.cloned();
         let source = source.clone();
         let ctx = ctx.clone();
         let key = key.clone();
         async move {
             let _permit = ctx.prefetches.permits.acquire().await;
-            let fetched = prefetch_bundle_file(&file, Some(&source), &ctx).await;
+            let fetched = prefetch_bundle_file(&file, meta.as_ref(), Some(&source), &ctx).await;
             ctx.prefetches
                 .running
                 .lock()
@@ -120,6 +125,7 @@ fn shared_prefetch(
 
 pub(crate) async fn prefetch_until(
     file: &BundleFile,
+    meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     deadline: Option<Instant>,
     ctx: &ContentCtx,
@@ -130,10 +136,10 @@ pub(crate) async fn prefetch_until(
         }
         None
     };
+    let task = shared_prefetch(file, meta, child, ctx);
     if past(deadline) {
         return skip();
     }
-    let task = shared_prefetch(file, child, ctx);
     match deadline {
         Some(deadline) => {
             match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task).await {
@@ -223,7 +229,8 @@ async fn check_bundle_updates_inner(
         .filter(|name| !loaded_bundle_names.contains(name))
         .collect();
 
-    let delisted_bundles: HashSet<String> = if unavailable_tracked.is_empty() {
+    let delisted_bundles: HashSet<String> = if unavailable_tracked.is_empty() || archives.is_empty()
+    {
         HashSet::new()
     } else {
         bundle_catalog_dao::list_delisted_names_for_version_loader(
@@ -353,7 +360,7 @@ async fn check_bundle_updates_inner(
         let Some(bundle_name) = &bundle_pkg.bundle_name else {
             continue;
         };
-        if unavailable_tracked.contains(bundle_name) && !delisted_bundles.contains(bundle_name) {
+        if bundle_name == MODPACK_BUNDLE_NAME || is_imported_bundle(bundle_name) {
             continue;
         }
 
@@ -412,6 +419,11 @@ async fn check_bundle_updates_inner(
                 });
             }
         } else {
+            if unavailable_tracked.contains(bundle_name) && !delisted_bundles.contains(bundle_name)
+            {
+                continue;
+            }
+
             let user_disabled = matches!(
                 overrides_map.get(&(bundle_name.clone(), pkg_id.clone())),
                 Some(OverrideType::Disabled | OverrideType::Removed)
@@ -595,9 +607,10 @@ pub async fn apply_bundle_updates_with(
     deadline: Option<Instant>,
 ) -> ContentResult<ApplyBundleUpdatesResult> {
     let _mutation = crate::packages::package_mutation_guard().await;
-    if bundle_cluster(cluster_id, ctx).await?.is_none() {
+    let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
         return Ok(ApplyBundleUpdatesResult::default());
-    }
+    };
+    let meta = &bundles.download_meta(&cluster).await;
 
     if bisect_dao::is_active(&ctx.db, cluster_id).await? {
         tracing::info!(
@@ -667,8 +680,7 @@ pub async fn apply_bundle_updates_with(
         .collect();
     // Largest first. Six fetches run at once and the phase waits for the last
     // one, so a large file that starts late becomes a tail the small ones have
-    // already finished in front of. Started first, it overlaps them instead,
-    // and it also gets in before `deadline` stops new fetches from starting.
+    // already finished in front of. Started first, it overlaps them instead.
     to_fetch.sort_by_key(|file| std::cmp::Reverse(file.size));
     let fetched = futures_util::stream::iter(to_fetch.into_iter().map(|file| async move {
         let child = session.map(|s| {
@@ -680,7 +692,8 @@ pub async fn apply_bundle_updates_with(
             c.set_phase(oneclient_events::TaskPhase::Downloading);
             c
         });
-        let Some(fetched) = prefetch_until(&file, child.as_ref(), deadline, ctx).await else {
+        let Some(fetched) = prefetch_until(&file, Some(meta), child.as_ref(), deadline, ctx).await
+        else {
             return (file, None);
         };
         if let Some(child) = child {
@@ -780,6 +793,7 @@ pub async fn apply_bundle_updates_with(
             &update.new_file,
             update.cluster_id,
             &update.bundle_name,
+            meta,
             Some(&update.installed_hash),
             feature_managed,
             ctx,
@@ -813,6 +827,7 @@ pub async fn apply_bundle_updates_with(
             &addition.new_file,
             addition.cluster_id,
             &addition.bundle_name,
+            meta,
             None,
             feature_managed,
             ctx,
@@ -886,19 +901,20 @@ async fn install_update_file(
     file: &BundleFile,
     cluster_id: i64,
     bundle: &str,
+    meta: &DownloadMeta,
     replacing: Option<&str>,
     feature_managed: bool,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<String>> {
     if !feature_managed {
-        return install_package_from_bundle(file, cluster_id, bundle, true, None, ctx)
+        return install_package_from_bundle(file, cluster_id, bundle, true, Some(meta), None, ctx)
             .await
             .map(Some);
     }
 
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     oneclient_db::dao::cluster_feature::record_bundle(&ctx.db, cluster_id, bundle).await?;
-    super::feature_install::link(&cluster, bundle, file, None, ctx, replacing).await
+    super::feature_install::link(&cluster, bundle, file, meta, None, ctx, replacing).await
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(cluster_id, offers = offers.len()))]
@@ -1078,11 +1094,19 @@ async fn sync_cluster_loader_version_from_bundles(
         return Ok(());
     };
 
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let kept = keeps_chosen_loader(&cluster, ctx).await?;
     if cluster
         .mc_loader_version
         .as_deref()
         .is_some_and(|current| compare_version_like(current, &target).is_ge())
     {
+        if kept {
+            flag_dao::clear(&ctx.db, cluster_id, ClusterFlag::LoaderPick).await?;
+        }
+        return Ok(());
+    }
+    if kept {
         return Ok(());
     }
 
@@ -1097,6 +1121,11 @@ async fn sync_cluster_loader_version_from_bundles(
     .await?;
 
     Ok(())
+}
+
+async fn keeps_chosen_loader(cluster: &ClusterRow, ctx: &ContentCtx) -> ContentResult<bool> {
+    let pick = flag_dao::get(&ctx.db, cluster.id, ClusterFlag::LoaderPick).await?;
+    Ok(pick.is_some() && pick == cluster.mc_loader_version)
 }
 
 #[tracing::instrument(level = "debug", skip(bundles, ctx))]
@@ -1324,7 +1353,7 @@ impl<'a> TypeOptOuts<'a> {
         let stray_overrides = overrides
             .iter()
             .filter(|o| !shipped.contains(&(o.bundle_name.as_str(), o.package_id.clone())))
-            .filter(|o| !crate::modpacks::is_imported_bundle(&o.bundle_name))
+            .filter(|o| !is_imported_bundle(&o.bundle_name))
             .cloned()
             .collect();
 
@@ -1769,7 +1798,11 @@ mod tests {
         let session = GroupedProgressSession::start(&events, "test");
         let child = session.child("unreachable.jar", 1, TaskCategory::Packages);
 
-        assert!(shared_prefetch(&file, Some(&child), &ctx).await.is_err());
+        assert!(
+            shared_prefetch(&file, None, Some(&child), &ctx)
+                .await
+                .is_err()
+        );
 
         while let Ok(event) = rx.try_recv() {
             assert!(
@@ -1790,10 +1823,10 @@ mod tests {
         let (ctx, _events, _rx) = test_ctx(dir.dir_path()).await;
         let file = unreachable_file();
 
-        assert!(shared_prefetch(&file, None, &ctx).await.is_err());
+        assert!(shared_prefetch(&file, None, None, &ctx).await.is_err());
         assert!(ctx.prefetches.running.lock().unwrap().is_empty());
 
-        let retry = shared_prefetch(&file, None, &ctx);
+        let retry = shared_prefetch(&file, None, None, &ctx);
         assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 1);
         assert!(retry.await.is_err());
     }
@@ -1848,7 +1881,7 @@ mod tests {
             unreachable_file(),
             external_revision,
         ] {
-            drop(shared_prefetch(&file, None, &ctx));
+            drop(shared_prefetch(&file, None, None, &ctx));
         }
 
         assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 7);
@@ -1862,8 +1895,8 @@ mod tests {
         let session = GroupedProgressSession::start(&events, "test");
         let joiner = session.child("joiner", 10, TaskCategory::Packages);
 
-        let _started = shared_prefetch(&file, None, &ctx);
-        let _joined = shared_prefetch(&file, Some(&joiner), &ctx);
+        let _started = shared_prefetch(&file, None, None, &ctx);
+        let _joined = shared_prefetch(&file, None, Some(&joiner), &ctx);
         let source = ctx.prefetches.running.lock().unwrap()[&prefetch_key(&file)]
             .1
             .clone();
@@ -1890,7 +1923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_download_starts_once_the_deadline_has_passed() {
+    async fn a_download_past_the_deadline_starts_without_waiting() {
         let dir = polyio::tempdir().await.unwrap();
         let (ctx, events, mut rx) = test_ctx(dir.dir_path()).await;
         let session = GroupedProgressSession::start(&events, "test");
@@ -1907,13 +1940,14 @@ mod tests {
             "Bundle",
             true,
             Some(&session),
+            None,
             &ctx,
             Some(Instant::now()),
         )
         .await;
 
         assert!(results.is_empty());
-        assert!(ctx.prefetches.running.lock().unwrap().is_empty());
+        assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 1);
         let finished = std::iter::from_fn(|| rx.try_recv().ok())
             .filter(|event| {
                 matches!(

@@ -62,6 +62,70 @@ fn settings_shortcut(dialog: Option<WorkspaceDialog>, overlay_open: bool) -> Opt
         .then_some(Route::SettingsLauncher {})
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BackTrail {
+    router: RouterContext,
+    trail: State<Vec<Route>>,
+    going_forward: State<bool>,
+    replacing: State<bool>,
+}
+
+impl BackTrail {
+    pub(crate) fn get() -> Self {
+        consume_context()
+    }
+
+    pub(crate) fn replace(mut self, route: Route) {
+        if self.router.current::<Route>() != route {
+            self.replacing.set(true);
+            let _ = self.router.replace(route);
+        }
+    }
+
+    fn go_forward(mut self) {
+        if self.router.can_go_forward() {
+            self.going_forward.set(true);
+            self.router.go_forward();
+        }
+    }
+}
+
+pub(crate) fn use_provide_back_trail() {
+    let trail = use_state(Vec::new);
+    let going_forward = use_state(|| false);
+    let replacing = use_state(|| false);
+    use_hook(|| {
+        provide_context(BackTrail {
+            router: RouterContext::get(),
+            trail,
+            going_forward,
+            replacing,
+        })
+    });
+}
+
+pub(crate) fn replace_route(route: Route) {
+    BackTrail::get().replace(route);
+}
+
+fn track_back_trail(
+    trail: &mut Vec<Route>,
+    from: &Route,
+    to: &Route,
+    can_go_forward: bool,
+    went_forward: bool,
+) {
+    let settings = |route| WorkspaceDialog::for_route(route) == Some(WorkspaceDialog::Settings);
+    if from == to || (settings(from) && settings(to)) {
+        return;
+    }
+    if !went_forward && can_go_forward && trail.last() == Some(to) {
+        trail.pop();
+    } else {
+        trail.push(from.clone());
+    }
+}
+
 fn enter_kind(from: &Route, to: &Route, fullscreen: bool) -> Enter {
     let workspace = WorkspaceDialog::for_route(to);
     if let Some(workspace) = workspace {
@@ -112,18 +176,41 @@ impl Component for AnimatedAppOutlet {
         let escape = escape_action(&route, fullscreen);
         let search_targets = use_search_targets();
 
-        let mut origin_route = use_state(|| page.clone());
+        let back_trail = use_hook(BackTrail::get);
         let mut last_route = use_state(|| page.clone());
 
         use_side_effect_with_deps(&page, move |current| {
-            let prev = last_route.peek().clone();
-            if prev != *current {
-                origin_route.set(prev);
-                last_route.set(current.clone());
+            let BackTrail {
+                router,
+                mut trail,
+                mut going_forward,
+                mut replacing,
+            } = back_trail;
+            let went_forward = *going_forward.peek();
+            let replaced = *replacing.peek();
+            if went_forward {
+                going_forward.set(false);
             }
+            if replaced {
+                replacing.set(false);
+            } else {
+                track_back_trail(
+                    &mut trail.write(),
+                    &last_route.peek(),
+                    current,
+                    router.can_go_forward(),
+                    went_forward,
+                );
+            }
+            last_route.set(current.clone());
         });
 
-        let back_title = origin_route.read().title();
+        let back_title = back_trail
+            .trail
+            .read()
+            .last()
+            .unwrap_or(&Route::Home {})
+            .title();
 
         let window = Platform::get().current_window();
         let focused_node = window.focused_accessibility_node;
@@ -205,12 +292,7 @@ impl Component for AnimatedAppOutlet {
                         navigate_back(at_home);
                     }
                 }
-                Some(MouseButton::Forward) => {
-                    let router = RouterContext::get();
-                    if router.can_go_forward() {
-                        router.go_forward();
-                    }
-                }
+                Some(MouseButton::Forward) => back_trail.go_forward(),
                 _ => {}
             }
         };
@@ -468,5 +550,57 @@ mod tests {
         assert!(!mouse_history_allowed(false, true, true, 0));
         assert!(mouse_history_allowed(false, false, true, 0));
         assert!(mouse_history_allowed(false, false, false, 0));
+    }
+
+    #[test]
+    fn going_back_names_the_page_before_not_the_one_just_left() {
+        let home = Route::Home {};
+        let overview = Route::ClusterOverview { cluster_id: 1 };
+        let mods = Route::ClusterMods { cluster_id: 1 };
+        let mut trail = Vec::new();
+
+        track_back_trail(&mut trail, &home, &overview, false, false);
+        track_back_trail(&mut trail, &overview, &mods, false, false);
+        assert_eq!(trail.last(), Some(&overview));
+
+        track_back_trail(&mut trail, &mods, &overview, true, false);
+        assert_eq!(trail.last(), Some(&home));
+
+        track_back_trail(&mut trail, &overview, &mods, false, true);
+        assert_eq!(trail.last(), Some(&overview));
+    }
+
+    #[test]
+    fn going_forward_onto_the_page_before_is_not_going_back() {
+        let overview = Route::ClusterOverview { cluster_id: 1 };
+        let mods = Route::ClusterMods { cluster_id: 1 };
+        let mut trail = vec![overview.clone()];
+
+        track_back_trail(&mut trail, &mods, &overview, true, true);
+        assert_eq!(trail, [overview, mods]);
+    }
+
+    #[test]
+    fn opening_the_previous_tab_is_not_going_back() {
+        let overview = Route::ClusterOverview { cluster_id: 1 };
+        let mods = Route::ClusterMods { cluster_id: 1 };
+        let mut trail = vec![overview.clone()];
+
+        track_back_trail(&mut trail, &mods, &overview, false, false);
+        assert_eq!(trail.last(), Some(&mods));
+    }
+
+    #[test]
+    fn settings_tabs_keep_the_page_settings_was_opened_from() {
+        let mut trail = vec![Route::Wardrobe {}];
+
+        track_back_trail(
+            &mut trail,
+            &Route::SettingsJava {},
+            &Route::SettingsLauncher {},
+            false,
+            false,
+        );
+        assert_eq!(trail, [Route::Wardrobe {}]);
     }
 }

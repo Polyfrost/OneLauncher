@@ -22,13 +22,11 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, columns_for, fmt_date};
 use crate::utils::{format_res, format_size};
 
-use super::package_manager::instance_only_notice;
-
 use super::cluster_not_found;
 use super::folder_list::{
     CONTROL_H, SELECTION_COUNT_W, compact_selection, content_area, content_empty, content_loading,
     content_scroll, content_toolbar, layout_toggle, matches_search, open_folder_action,
-    open_folder_button, scope_chip, selection_icon, toolbar_secondary, use_content_view,
+    open_folder_button, selection_icon, toolbar_secondary, use_content_view,
 };
 use crate::hooks::use_cluster;
 
@@ -78,9 +76,9 @@ impl Component for ClusterScreenshots {
         let mut grid_width = use_state(|| 0f32);
         let mut menu = use_state(|| None::<(f32, f32, PathBuf)>);
 
-        let Some(cluster) = cluster else {
+        if cluster.is_none() {
             return cluster_not_found();
-        };
+        }
 
         let needle = search.read().trim().to_lowercase();
         // Shared with every row and handler rather than copied into each
@@ -99,9 +97,7 @@ impl Component for ClusterScreenshots {
         }
 
         let actions = toolbar_actions(
-            self.cluster_id,
             order.clone(),
-            !cluster.uses_dedicated_dir(),
             folder.clone(),
             selection,
             selected.len(),
@@ -316,28 +312,17 @@ impl Component for ClusterScreenshots {
 }
 
 fn toolbar_actions(
-    cluster_id: i64,
     all_paths: Rc<[PathBuf]>,
-    shared: bool,
     folder: Option<PathBuf>,
     selection: Selection<PathBuf>,
     count: usize,
     mut confirm_delete: State<bool>,
 ) -> Vec<Element> {
     if !selection.is_active() {
-        let noun = t("oneclient.cluster.screenshots.title").to_lowercase();
-        let tip = if shared {
-            t("oneclient.cluster.folder.tip.shared").to_string()
-        } else {
-            instance_only_notice(&noun)
-        };
-        let mut actions = vec![
-            scope_chip(cluster_id, shared, tip),
-            open_folder_action(
-                folder,
-                t("oneclient.layout.cluster.screenshots_folder").to_string(),
-            ),
-        ];
+        let mut actions = vec![open_folder_action(
+            folder,
+            t("oneclient.layout.cluster.screenshots_folder").to_string(),
+        )];
         if !all_paths.is_empty() {
             actions.push(
                 toolbar_secondary(

@@ -133,6 +133,12 @@ impl ClusterShell {
         WorkspaceLayout::current().rail_width
     }
 
+    /// The space between the rail and the page
+    pub(crate) fn workspace_rail_gap() -> f32 {
+        let layout = WorkspaceLayout::current();
+        workspace_rail::rail_gap(layout) + workspace_rail::pane_slide_space(layout)
+    }
+
     /// The rail's row height and gap, for page columns that read as part of the rail
     pub(crate) fn workspace_rail_rows() -> (f32, f32) {
         let layout = WorkspaceLayout::current();
@@ -198,7 +204,7 @@ impl Component for ClusterShell {
             &hidden_tab.then_some(cluster_id),
             move |redirect: &Option<i64>| {
                 if let Some(cluster_id) = *redirect {
-                    let _ = RouterContext::get().replace(Route::ClusterOverview { cluster_id });
+                    super::replace_route(Route::ClusterOverview { cluster_id });
                 }
             },
         );
@@ -244,7 +250,7 @@ impl Component for ClusterShell {
                         },
                         game_folder,
                         WorkspaceLayout {
-                            padding: layout.padding - pane_left,
+                            padding: workspace_rail::rail_gap(layout),
                             ..layout
                         },
                     ))
@@ -334,7 +340,7 @@ impl Component for InstanceHeader {
         let launcher = use_launcher();
         let cluster = use_cluster(cluster_id);
         let syncing = launch_syncing(&launcher, cluster.as_ref().is_none_or(|c| c.uses_bundles()));
-        let shared_dir_taken = use_shared_dir_taken(cluster_id);
+        let (shared_dir_taken, folder_in_use_tooltip) = use_shared_dir_taken(cluster_id);
         let (launch_label, launch_enabled) =
             launch_button_state(&game, cluster_id, syncing, shared_dir_taken);
         let kill_dispatch = dispatch.clone();
@@ -467,6 +473,7 @@ impl Component for InstanceHeader {
                     // Wide enough for every launch stage, so Share doesn't shift as it changes
                     .width(Size::px(LAUNCH_WIDTH))
                     .enabled(launch_enabled)
+                    .map(folder_in_use_tooltip.filter(|_| !launch_enabled), Button::tooltip)
                     .on_press(move |_| {
                         if launch_enabled {
                             dispatch.launch_cluster(cluster_id);

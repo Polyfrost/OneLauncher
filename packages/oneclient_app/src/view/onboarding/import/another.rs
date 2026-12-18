@@ -484,7 +484,7 @@ impl DoneRow {
                                         Button::new()
                                             .secondary()
                                             .min_height(Size::px(36.))
-                                            .focus_id(cancel_id)
+                                            .a11y_id(cancel_id)
                                             .on_press(move |_| {
                                                 cancel.set(false);
                                                 x_id.request_focus();

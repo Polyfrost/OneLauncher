@@ -9,7 +9,7 @@ use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::read_jar_manifest;
 use crate::packages::store::{
-    PackageStore, artifact_absolute_path, download_external, drop_unmanaged_mod,
+    DownloadMeta, PackageStore, artifact_absolute_path, download_external, drop_unmanaged_mod,
     ensure_mods_unlocked, try_unlink_materialized,
 };
 
@@ -22,6 +22,7 @@ use super::{BundleArchive, BundleFile, BundleFileKind, overrides};
 
 async fn fetch(
     file: &BundleFile,
+    meta: &DownloadMeta,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<(ArtifactRow, String)> {
@@ -42,13 +43,13 @@ async fn fetch(
             let version =
                 resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
             let artifact =
-                PackageStore::download_and_cache(*provider, &project, &version, false, child, ctx)
+                PackageStore::download_and_cache(*provider, &project, &version, false, Some(meta), child, ctx)
                     .await?;
             let name = artifact.file_name.clone();
             Ok((artifact, name))
         }
         BundleFileKind::External { file, .. } => {
-            let artifact = download_external(file, false, child, ctx).await?;
+            let artifact = download_external(file, false, Some(meta), child, ctx).await?;
             Ok((artifact, file.name.clone()))
         }
     }
@@ -58,21 +59,24 @@ async fn fetch(
 /// Existing links are left alone even when they point to the exact artifact being installed.
 pub async fn install_feature_bundles(
     cluster_id: i64,
+    bundles: &super::manager::BundlesManager,
     archives: &[BundleArchive],
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
-    install(cluster_id, archives, progress, ctx, None).await
+    install(cluster_id, bundles, archives, progress, ctx, None).await
 }
 
 pub(super) async fn install(
     cluster_id: i64,
+    bundles: &super::manager::BundlesManager,
     archives: &[BundleArchive],
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
     deadline: Option<Instant>,
 ) -> ContentResult<()> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let meta = bundles.download_meta(&cluster).await;
     let accepted = accepted_bundles(cluster_id, ctx).await?;
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let suppressors =
@@ -111,7 +115,7 @@ pub(super) async fn install(
         }
         for file in files {
             let child = file_child(file, progress);
-            let download = fetch(file, child.as_ref(), ctx);
+            let download = fetch(file, &meta, child.as_ref(), ctx);
             let downloaded = match deadline {
                 Some(deadline) => match tokio::time::timeout_at(deadline.into(), download).await {
                     Ok(result) => result,
@@ -163,11 +167,12 @@ pub(super) async fn link(
     cluster: &ClusterRow,
     bundle: &str,
     file: &BundleFile,
+    meta: &DownloadMeta,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
     replacing: Option<&str>,
 ) -> ContentResult<Option<String>> {
-    let (artifact, name) = fetch(file, child, ctx).await?;
+    let (artifact, name) = fetch(file, meta, child, ctx).await?;
     link_prepared(cluster, bundle, file, artifact, name, ctx, replacing).await
 }
 

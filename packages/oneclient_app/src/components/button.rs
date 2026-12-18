@@ -51,7 +51,7 @@ pub struct Button {
 
     enabled: bool,
     focusable: bool,
-    focus_id: Option<AccessibilityId>,
+    a11y_id: Option<AccessibilityId>,
     foreground: Option<Color>,
     alt: Option<Box<str>>,
     tooltip: Option<Box<str>>,
@@ -114,7 +114,7 @@ impl Button {
             variant,
             enabled: true,
             focusable: true,
-            focus_id: None,
+            a11y_id: None,
             foreground: None,
             alt: None,
             tooltip: None,
@@ -197,14 +197,13 @@ impl Button {
         self
     }
 
-    /// Its accessibility id, for moving focus to it
-    pub fn focus_id(mut self, id: AccessibilityId) -> Self {
-        self.focus_id = Some(id);
+    pub fn focusable(mut self, focusable: impl Into<bool>) -> Self {
+        self.focusable = focusable.into();
         self
     }
 
-    pub fn focusable(mut self, focusable: impl Into<bool>) -> Self {
-        self.focusable = focusable.into();
+    pub fn a11y_id(mut self, id: AccessibilityId) -> Self {
+        self.a11y_id = Some(id);
         self
     }
 
@@ -285,8 +284,8 @@ impl Component for Button {
         let mut hovering = use_state(|| false);
         let mut pressing = use_state(|| false);
 
-        let own_id = use_a11y();
-        let a11y_id = self.focus_id.unwrap_or(own_id);
+        let default_a11y_id = use_a11y();
+        let a11y_id = self.a11y_id.unwrap_or(default_a11y_id);
         let focus = use_focus(a11y_id);
 
         let tooltip = use_tooltip_anchor(self.tooltip.clone(), self.tooltip_placement);
@@ -307,14 +306,8 @@ impl Component for Button {
             palette.background
         };
 
-        // Filled buttons pick their text against the fill they show right
-        // now: a pressed or hovered accent is a different colour than the
-        // resting one, and the label must read on each
         let foreground = if enabled() {
-            self.foreground.unwrap_or(match self.variant {
-                ButtonVariant::Primary | ButtonVariant::Danger => colors::on_color(background),
-                _ => palette.foreground,
-            })
+            self.foreground.unwrap_or(palette.foreground)
         } else {
             palette.disabled_foreground
         };

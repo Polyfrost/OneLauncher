@@ -32,7 +32,7 @@ use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
 use oneclient_cluster::{ClusterStage, GameSettingsProfile, ProfileUpdate};
 use oneclient_common::domain::{ContentType, GraphicsBackend, ProviderId};
-use oneclient_content::packages::{LiveSync, LocalImportReport};
+use oneclient_content::packages::{LiveSync, LocalImportReport, ModLookup};
 use oneclient_core::BUNDLE_APPLY_BUDGET;
 use oneclient_core::relocate::RelocationPlan;
 use oneclient_core::settings::LauncherSettings;
@@ -792,6 +792,9 @@ impl Actions {
     }
 
     pub fn close_notification_center(&self) {
+        if !self.station.peek().center_open {
+            return;
+        }
         self.with_engine(|state| state.center_open = false);
     }
 
@@ -1380,14 +1383,13 @@ impl Actions {
             })
             .await;
 
-            let project_id = found
-                .as_ref()
-                .ok()
-                .and_then(|target| target.as_ref())
-                .map(|target| target.project_id.clone());
+            let project_id = match &found {
+                Ok(ModLookup::Found(target)) => Some(target.project_id.clone()),
+                _ => None,
+            };
 
             match found {
-                Ok(Some(target)) => actions.start_install(
+                Ok(ModLookup::Found(target)) => actions.start_install(
                     cluster_id,
                     ProviderId::Modrinth,
                     target.project_id,
@@ -1396,14 +1398,15 @@ impl Actions {
                     false,
                     IncompatibleMode::Refuse,
                 ),
-                Ok(None) => state
+                Ok(lookup) => state
                     .services
                     .events
                     .notify(tf("oneclient.actions.missing_mod.title", &[&name]))
-                    .body(if range.is_some() {
-                        tf("oneclient.actions.missing_mod.no_match_range", &[&name])
-                    } else {
-                        tf("oneclient.actions.missing_mod.no_match", &[&name])
+                    .body(match lookup {
+                        ModLookup::NoVersion { ranged: true } => {
+                            tf("oneclient.actions.missing_mod.no_match_range", &[&name])
+                        }
+                        _ => tf("oneclient.actions.missing_mod.no_match", &[&name]),
                     })
                     .error()
                     .send(),

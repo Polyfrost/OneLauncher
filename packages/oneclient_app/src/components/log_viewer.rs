@@ -246,7 +246,7 @@ impl Component for LogViewer {
             .height(Size::fill())
             .overflow(Overflow::Clip)
             .background(colors::page_elevated())
-            .corner_radius(rounded(12.))
+            .corner_radius(CornerRadius::new_symmetric(theme::rounded_px(12.), 0.))
             .border(
                 crate::ui::border_all_color(1., colors::component_border())
                     .alignment(BorderAlignment::Inner),
@@ -311,7 +311,7 @@ fn toolbar(title: String, actions: Option<Element>) -> impl IntoElement {
         .cross_align(Alignment::Center)
         .content(Content::Flex)
         .padding(if has_actions {
-            Gaps::new(10., 14., 10., 20.)
+            Gaps::new(8., 12., 8., 20.)
         } else {
             Gaps::new(12., 20., 0., 20.)
         })

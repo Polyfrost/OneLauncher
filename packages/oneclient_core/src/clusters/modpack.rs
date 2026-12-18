@@ -7,7 +7,7 @@ use oneclient_cluster::{Cluster, ClusterKind, ClusterUpdate, CreateClusterOption
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_common::patch::Patch;
 use oneclient_content::modpacks::{self, ModpackInstallReport, ModpackManifest, ModpackRelease};
-use oneclient_content::packages::store::artifact_absolute_path;
+use oneclient_content::packages::store::{DownloadMeta, artifact_absolute_path};
 use oneclient_content::packages::{
     PackageStore, ProjectDetail, ResolvedAlternative, fetch_modpack_explanation, load_bad_modpacks,
 };
@@ -21,6 +21,7 @@ use super::share::{
     SharedCluster, install_shared_instance, planned_bundle_content, resolve_base_modpack,
     shared_options,
 };
+use super::{can_migrate_manually, loader_version_offered};
 use crate::LauncherResult;
 use crate::images::DEFAULT_IMAGE_EDGE;
 use crate::state::LauncherState;
@@ -103,8 +104,10 @@ pub async fn prepare_modpack(
             project_id,
             version_id,
         } => {
-            PackageStore::resolve_or_download(*provider, project_id, version_id, progress, &content)
-                .await?
+            PackageStore::resolve_or_download(
+                *provider, project_id, version_id, None, progress, &content,
+            )
+            .await?
         }
     };
     let archive_path = artifact_absolute_path(&artifact.path)?;
@@ -381,6 +384,7 @@ pub async fn install_modpack_instance(
     }
     let report = modpacks::install_modpack(
         &prepared.archive_path,
+        Some(&prepared.artifact_hash),
         &prepared.manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,
@@ -434,6 +438,7 @@ pub async fn update_modpack_cluster(
         current.provider,
         &current.project_id,
         version_id,
+        Some(&DownloadMeta::new(&cluster.mc_version, cluster.mc_loader)),
         progress,
         &content,
     )
@@ -441,7 +446,9 @@ pub async fn update_modpack_cluster(
     let archive_path = artifact_absolute_path(&artifact.path)?;
     let manifest = modpacks::read_modpack(&archive_path, &content).await?;
 
-    if manifest.mc_version != cluster.mc_version || manifest.loader != cluster.mc_loader {
+    if manifest.mc_version != cluster.mc_version
+        || !can_migrate_manually(manifest.loader, cluster.mc_loader)
+    {
         return Err(ContentError::InvalidData {
             reason: format!(
                 "This version needs Minecraft {} with {}. Install it as a new instance instead.",
@@ -453,6 +460,7 @@ pub async fn update_modpack_cluster(
 
     let report = modpacks::install_modpack(
         &archive_path,
+        Some(&artifact.hash),
         &manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,
@@ -461,14 +469,23 @@ pub async fn update_modpack_cluster(
     )
     .await?;
 
-    let keeps_newer_loader = match (&manifest.loader_version, &cluster.mc_loader_version) {
+    let offered_version = match &manifest.loader_version {
+        Some(version)
+            if loader_version_offered(state, &cluster.mc_version, cluster.mc_loader, version)
+                .await =>
+        {
+            Some(version.clone())
+        }
+        _ => None,
+    };
+    let keeps_newer_loader = match (&offered_version, &cluster.mc_loader_version) {
         (Some(version), Some(current)) => {
             modpacks::is_newer_version(current, version)
                 && super::modpack_import::has_imported_packs(&cluster).await
         }
         _ => false,
     };
-    let loader_version = match &manifest.loader_version {
+    let loader_version = match &offered_version {
         Some(version)
             if cluster.mc_loader_version.as_ref() != Some(version) && !keeps_newer_loader =>
         {
@@ -504,6 +521,7 @@ pub async fn repair_modpack_cluster(
 
     let report = modpacks::install_modpack(
         &archive_path,
+        cluster.linked_modpack_hash.as_deref(),
         &manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,

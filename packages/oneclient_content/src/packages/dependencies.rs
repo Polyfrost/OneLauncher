@@ -572,17 +572,6 @@ async fn installed_under_mod_id(
     let Some(project_id) = &dep.project_id else {
         return false;
     };
-    project_installed_under_mod_id(provider, project_id, cluster_id, installed, ctx).await
-}
-
-/// `installed` is filled on first use, since it opens every jar in the cluster
-pub(crate) async fn project_installed_under_mod_id(
-    provider: &dyn PackageProvider,
-    project_id: &str,
-    cluster_id: i64,
-    installed: &mut Option<HashSet<String>>,
-    ctx: &ContentCtx,
-) -> bool {
     let Ok(project) = provider.get_project(project_id, ctx).await else {
         return false;
     };

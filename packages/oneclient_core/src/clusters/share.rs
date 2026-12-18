@@ -785,12 +785,11 @@ async fn install_shared_bundles(
         tracing::warn!(cluster_id = cluster.id, error = %err, "could not record the shared bundle choices");
         problems.push("its bundle choices".to_string());
     }
-    if let Err(err) = oneclient_content::bundles::install_cluster_bundles(
+    if let Err(err) = oneclient_content::bundles::install_shared_cluster_bundles(
         cluster.id,
         state.bundles.as_ref(),
         progress,
         &content,
-        None,
     )
     .await
     {

@@ -626,7 +626,11 @@ impl Executor {
                 }
             }
             FileOp::AutoText { macros, .. } => {
-                let mut base = Self::read_object(&path).await.unwrap_or_default();
+                let mut base = match Self::read_object(&path).await {
+                    Some(base) => base,
+                    None if !polyio::try_exists(&path).await? => Map::new(),
+                    None => return Ok(()),
+                };
                 let before = base.clone();
                 add_auto_text(&mut base, macros, keys::to_glfw);
                 if base != before || !path.is_file() {
@@ -645,20 +649,31 @@ pub(super) fn add_auto_text(
     macros: &[AutoTextMacro],
     code: impl Fn(&str) -> Option<i64>,
 ) {
-    let mut payload: Map<String, Value> = config
-        .get("macrosJson")
-        .and_then(Value::as_str)
-        .and_then(|raw| serde_json::from_str(raw).ok())
-        .filter(|p: &Map<String, Value>| p.get("version").and_then(Value::as_i64) == Some(1))
-        .unwrap_or_default();
-    let mut list = payload
-        .remove("macros")
-        .and_then(|m| match m {
-            Value::Array(list) => Some(list),
-            _ => None,
-        })
-        .unwrap_or_default();
-    for (i, m) in macros.iter().enumerate() {
+    let mut payload = match config.get("macrosJson") {
+        None => Map::new(),
+        Some(Value::String(raw)) if raw.trim().is_empty() => Map::new(),
+        Some(Value::String(raw)) => {
+            let Ok(Value::Object(payload)) = serde_json::from_str(raw) else {
+                return;
+            };
+            if payload.get("version") != Some(&json!(1)) {
+                return;
+            }
+            payload
+        }
+        _ => return,
+    };
+    let mut list = match payload.remove("macros") {
+        Some(Value::Array(list)) => list,
+        None => Vec::new(),
+        _ => return,
+    };
+    let before = list.len();
+    let mut next_id = 1;
+    for m in macros {
+        if list.len() >= 100 {
+            break;
+        }
         if list
             .iter()
             .any(|e| e.get("text").and_then(Value::as_str) == Some(m.text.as_str()))
@@ -666,17 +681,34 @@ pub(super) fn add_auto_text(
             continue;
         }
         let keys: Vec<i64> = m.key.as_deref().and_then(&code).into_iter().collect();
+        let id = loop {
+            let id = format!("imported-{next_id}");
+            next_id += 1;
+            if !list
+                .iter()
+                .any(|entry| entry.get("id").and_then(Value::as_str) == Some(&id))
+            {
+                break id;
+            }
+        };
         list.push(json!({
-            "id": format!("imported-{}", i + 1),
+            "id": id,
             "text": m.text,
             "enabled": true,
             "delivery": "SEND",
             "binding": {"keys": keys, "mouseButtons": [], "modifiers": m.modifiers},
         }));
     }
-    let payload = json!({"version": 1, "macros": list});
+    if list.len() == before {
+        return;
+    }
+    payload.insert("version".into(), json!(1));
+    payload.insert("macros".into(), Value::Array(list));
     config.insert("enabled".into(), Value::Bool(true));
-    config.insert("macrosJson".into(), Value::String(payload.to_string()));
+    config.insert(
+        "macrosJson".into(),
+        Value::String(Value::Object(payload).to_string()),
+    );
 }
 
 /// Replaces each `key<sep>...` line, appending keys not there yet
@@ -857,6 +889,38 @@ mod tests {
             "version:3955\nkey_key.attack:key.mouse.left\ntoggleSprint:true\n"
         );
         assert_eq!(set_lines("", ":", &[("a".into(), "b".into())]), "a:b\n");
+    }
+
+    #[test]
+    fn auto_text_preserves_unknown_formats_and_allocates_only_free_slots() {
+        let macros: Vec<_> = (0..101)
+            .map(|n| AutoTextMacro {
+                text: format!("/test{n}"),
+                key: None,
+                modifiers: 0,
+            })
+            .collect();
+        for raw in [
+            "invalid",
+            r#"{"version":2,"macros":[]}"#,
+            r#"{"version":1,"macros":false}"#,
+        ] {
+            let mut config = Map::from_iter([("macrosJson".into(), json!(raw))]);
+            let before = config.clone();
+            add_auto_text(&mut config, &macros, keys::to_glfw);
+            assert_eq!(config, before);
+        }
+        let mut config = Map::new();
+        add_auto_text(&mut config, &macros[..1], keys::to_glfw);
+        add_auto_text(&mut config, &macros[1..], keys::to_glfw);
+        let saved = config.clone();
+        add_auto_text(&mut config, &macros, keys::to_glfw);
+        assert_eq!(config, saved);
+        let payload: Value = serde_json::from_str(config["macrosJson"].as_str().unwrap()).unwrap();
+        let entries = payload["macros"].as_array().unwrap();
+        assert_eq!(entries.len(), 100);
+        assert_eq!(entries[0]["id"], "imported-1");
+        assert_eq!(entries[1]["id"], "imported-2");
     }
 
     #[test]

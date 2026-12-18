@@ -16,6 +16,7 @@ use oneclient_content::packages::{
 };
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
+use oneclient_db::dao::cluster_bundle as bundle_dao;
 use oneclient_db::dao::cluster_bisect::BisectModState;
 use oneclient_db::models::BisectEdgeKind;
 pub use oneclient_db::models::BisectExit;
@@ -46,7 +47,7 @@ pub enum BisectError {
     #[error("No problem mod search is running for this cluster")]
     NotRunning,
 
-    #[error("At least two enabled mods are needed to search for a problem mod")]
+    #[error("At least two enabled user-added mods are needed to search for a problem mod")]
     TooFewMods,
 
     #[error("There is no earlier answer to undo")]
@@ -569,10 +570,6 @@ pub async fn start_bisect(
         .collect();
     all.sort_by(|a, b| a.hash.cmp(&b.hash));
     all.dedup_by(|a, b| a.hash == b.hash);
-    if all.iter().filter(|info| info.enabled).count() < 2 {
-        return Err(BisectError::TooFewMods.into());
-    }
-
     let total = all.len() as u64 + 2;
     for (read, info) in all.iter().enumerate() {
         progress("Reading mods", read as u64, total);
@@ -602,6 +599,24 @@ pub async fn start_bisect(
             flags.kept_off = true;
         }
     }
+
+    // Mods supplied by OneClient's selected bundles are the instance baseline.
+    // Keep enabled baseline mods on while bisecting so the search focuses on
+    // additional mods installed by the user.
+    let bundled: HashSet<String> = bundle_dao::list_bundle_tracked(db, cluster_id)
+        .await?
+        .into_iter()
+        .map(|row| row.hash)
+        .collect();
+    for info in all.iter().filter(|info| info.enabled && bundled.contains(&info.hash)) {
+        if let Some(flags) = saved.flags.get_mut(&info.hash) {
+            flags.required = true;
+        }
+    }
+    if saved.candidates().len() < 2 {
+        return Err(BisectError::TooFewMods.into());
+    }
+
     for loser in duplicate_losers(&all) {
         if let Some(flags) = saved.flags.get_mut(&loser) {
             flags.kept_off = true;

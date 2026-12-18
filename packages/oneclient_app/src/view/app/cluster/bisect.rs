@@ -1385,7 +1385,10 @@ impl Component for FindProblemModRow {
         let popup = confirm.read().then(|| {
             dialog(
                 t("oneclient.cluster.bisect.start.title").to_string(),
-                t("oneclient.cluster.bisect.start.body").to_string(),
+                format!(
+                    "{} OneClient's bundled mods will stay enabled, so diagnostics can focus on the extra mods you've added.",
+                    t("oneclient.cluster.bisect.start.body")
+                ),
                 Some(steps_list([
                     t("oneclient.cluster.bisect.start.step1").to_string(),
                     t("oneclient.cluster.bisect.start.step2").to_string(),

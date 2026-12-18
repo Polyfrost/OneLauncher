@@ -297,6 +297,7 @@ async fn remove_install_group(
     if !candidates.contains(target.hash.as_str()) {
         return Ok(());
     }
+    let undoable = candidates.clone();
 
     let missing = artifacts::list_releases_missing_dependencies(&content.db, cluster_id).await?;
     if missing
@@ -355,6 +356,7 @@ async fn remove_install_group(
             .collect();
         report.kept = keep
             .into_iter()
+            .filter(|package| undoable.contains(package.hash.as_str()))
             .map(|package| package.name.clone())
             .collect();
     }

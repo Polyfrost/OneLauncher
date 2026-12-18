@@ -9,11 +9,9 @@ use crate::components::{
     BundledInstallWarning, PendingBundledInstall, ScrollArea, use_shared_delete,
 };
 use crate::hooks::{
-    ALL_VERSIONS, VERSIONS_PAGE_SIZE, bundle_overrides_map, bundles_with_status_items,
-    cluster_content_items, content_type_for_slug, package_meta_batch, project_detail,
-    use_bundle_overrides, use_bundles_with_status, use_cluster_content, use_dispatch,
-    use_installs_snapshot, use_link_confirm, use_package_meta_batch, use_package_project,
-    use_package_versions_when, version_list, versions_total,
+    ALL_VERSIONS, VERSIONS_PAGE_SIZE, content_type_for_slug, package_meta_batch, project_detail,
+    use_dispatch, use_installs_snapshot, use_link_confirm, use_package_meta_batch,
+    use_package_project, use_package_versions_when, version_list, versions_total,
 };
 use crate::hooks::{
     query_error, query_is_busy, query_is_loading, settled_or_loading, use_cluster, use_clusters,
@@ -28,9 +26,9 @@ use super::install_target::{BrowseInstallPicker, InstallRequest};
 use super::{
     EnableButton, EnableVariant, Installed, InstalledVersion, ListStatus, ModpackInstancePrompt,
     ModpackLoaderPrompt, ModpackVersionPrompt, PackageBanner, Thumbnail, WorldInstallPrompt,
-    activity_badge, cluster_version, cluster_versions, installed_badge, installed_map,
-    instance_choices, loader_options, minecraft_choices, ownership_ready, preferred_version,
-    settled_page, use_saved_override, use_version_filter, uses_loader, versions_request,
+    activity_badge, cluster_version, cluster_versions, installed_badge, instance_choices,
+    loader_options, minecraft_choices, preferred_version, settled_page, use_ownership,
+    use_saved_override, use_version_filter, uses_loader, versions_request,
 };
 use crate::utils::abbreviate_number;
 
@@ -342,35 +340,12 @@ impl Component for BrowserPackage {
             &project_id,
         );
 
-        let content = use_cluster_content(cluster_id, content_type);
-        let bundles = use_bundles_with_status(cluster_id);
-        let overrides = use_bundle_overrides(cluster_id);
-        let needs_ownership = cluster_id != 0 && !is_datapack && !is_modpack;
-        let ownership_error = needs_ownership
-            .then(|| {
-                query_error(&content)
-                    .or_else(|| query_error(&bundles))
-                    .or_else(|| query_error(&overrides))
-            })
-            .flatten();
-        let ownership_ready = ownership_ready(
-            needs_ownership,
-            query_is_loading(&content)
-                || query_is_loading(&bundles)
-                || query_is_loading(&overrides),
-            ownership_error.is_some(),
-        );
+        let (ownership, retry_ownership) = use_ownership(cluster_id, content_type);
+        let ownership_error = ownership.error.clone();
+        let ownership_ready = ownership.ready;
         let installed = ownership_ready
-            .then(|| {
-                installed_map(
-                    cluster_content_items(&content),
-                    &bundles_with_status_items(&bundles),
-                    &bundle_overrides_map(&overrides),
-                )
-                .remove(&(provider, project_id.clone()))
-            })
-            .flatten()
-            .filter(|_| !is_datapack);
+            .then(|| ownership.installed.get(&(provider, project_id.clone())).cloned())
+            .flatten();
 
         let project = project_detail(&project_query);
 
@@ -491,17 +466,7 @@ impl Component for BrowserPackage {
         let latest = if ownership_error.is_some() {
             Err(super::load_failed(
                 t("oneclient.browser.package.load_failed"),
-                move |()| {
-                    if query_error(&content).is_some() {
-                        content.invalidate();
-                    }
-                    if query_error(&bundles).is_some() {
-                        bundles.invalidate();
-                    }
-                    if query_error(&overrides).is_some() {
-                        overrides.invalidate();
-                    }
-                },
+                move |()| retry_ownership.call(()),
             ))
         } else if !ownership_ready {
             Err(loading_body().into_element())

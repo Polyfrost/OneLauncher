@@ -314,7 +314,11 @@ impl Component for ClusterTabPane {
             motion,
             self.pane_left,
             self.pane_right,
-            Outlet::<Route>::new(),
+            rect()
+                .key(cluster_id)
+                .width(Size::fill())
+                .height(Size::fill())
+                .child(Outlet::<Route>::new()),
         )
     }
 }

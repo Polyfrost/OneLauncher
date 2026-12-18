@@ -208,3 +208,4 @@ pub fn push_from_global_task(router: &freya::router::RouterContext, route: &Rout
         let _ = router.push(freya::router::NavigationTarget::<String>::Internal(target));
     }
 }
+

@@ -16,6 +16,7 @@ const ENTER_SHIFT_PX: f32 = 32.;
 const FRAME_RADIUS: f32 = 16.;
 pub(super) const CONTENT_TOP: f32 = 16.;
 pub(super) const PAGE_BACK_HEIGHT: f32 = 30.;
+pub(super) const WORKSPACE_OVERLAY_LEVEL: u8 = 7;
 /// Statistics centers its body at this width
 const STATISTICS_MAX_WIDTH: f32 = 1060.;
 
@@ -481,7 +482,7 @@ impl Component for WorkspacePopup {
 
         // Menus and confirmation dialogs opened inside the workspace use the regular popup level.
         OverlayPopup::new()
-            .overlay_level(7)
+            .overlay_level(WORKSPACE_OVERLAY_LEVEL)
             .position(frame.position())
             .enter_shift(if progress.is_some() {
                 0.

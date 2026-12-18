@@ -1,8 +1,7 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::LauncherState;
+use oneclient_common::domain::GameLoader;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndoPackage {
@@ -57,82 +56,13 @@ impl InstallUndo {
     }
 }
 
-/// What a cluster held before an install ran
-pub(super) struct ClusterSnapshot {
-    hashes: HashSet<String>,
-    /// A project already present means the install replaced a version, which
-    /// Undo could not put back
-    projects: HashSet<(i64, String)>,
-}
-
-impl ClusterSnapshot {
-    pub(super) async fn take(cluster_id: i64, state: &LauncherState) -> Option<Self> {
-        let rows = oneclient_db::dao::artifact::list_cluster_artifacts_detailed(
-            &state.services.db,
-            cluster_id,
-        )
-        .await
-        .inspect_err(|err| tracing::warn!(cluster_id, %err, "cannot offer Undo without a baseline"))
-        .ok()?;
-
-        let identities = oneclient_db::dao::artifact::list_cluster_release_identities(
-            &state.services.db, cluster_id,
-        )
-        .await
-        .inspect_err(|err| tracing::warn!(cluster_id, %err, "cannot offer Undo without all existing release identities"))
-        .ok()?;
-
-        Some(Self::from_links(
-            rows.into_iter().map(|row| row.hash),
-            identities,
-        ))
-    }
-
-    fn from_links(
-        hashes: impl IntoIterator<Item = String>,
-        identities: Vec<oneclient_db::models::ClusterReleaseIdentityRow>,
-    ) -> Self {
-        Self {
-            hashes: hashes.into_iter().collect(),
-            projects: identities
-                .into_iter()
-                .map(|row| (row.provider, row.project_id))
-                .collect(),
-        }
-    }
-
-    fn is_new(&self, package: &UndoPackage) -> bool {
-        !self.hashes.contains(&package.hash)
-            && !self
-                .projects
-                .contains(&(package.provider as i64, package.project_id.clone()))
-    }
-}
-
-/// Undo is offered only when the install added something that was not in the
-/// instance before
-///
-/// A reinstall, or a new version that superseded an older one, changes content
-/// the user already had, so it gets no Undo rather than one that cannot restore it
-pub(super) fn plan_undo(
-    snapshot: Option<&ClusterSnapshot>,
-    cluster_id: i64,
-    target: UndoPackage,
-    dependencies: Vec<UndoPackage>,
-) -> Option<InstallUndo> {
-    let snapshot = snapshot?;
-    if !snapshot.is_new(&target) {
-        return None;
-    }
-
-    let mut packages = vec![target];
-    packages.extend(
-        dependencies
-            .into_iter()
-            .filter(|package| snapshot.is_new(package)),
-    );
-
-    Some(InstallUndo::new(cluster_id, packages))
+pub(super) fn can_offer_undo(loader: GameLoader, mc_version: &str) -> bool {
+    loader != GameLoader::Forge
+        || mc_version
+            .split('.')
+            .nth(1)
+            .and_then(|minor| minor.parse::<u32>().ok())
+            .is_some_and(|minor| minor >= 13)
 }
 
 #[cfg(test)]
@@ -151,90 +81,17 @@ mod tests {
         }
     }
 
-    fn snapshot(installed: &[(&str, &str)]) -> ClusterSnapshot {
-        ClusterSnapshot {
-            hashes: installed.iter().map(|(_, hash)| hash.to_string()).collect(),
-            projects: installed
-                .iter()
-                .map(|(project, _)| (ProviderId::Modrinth as i64, project.to_string()))
-                .collect(),
-        }
-    }
-
     #[test]
-    fn a_new_package_and_its_new_dependencies_can_be_undone() {
-        let before = snapshot(&[("fabric-api", "f1")]);
-
-        let undo = plan_undo(
-            Some(&before),
-            7,
-            package("sodium", "s1"),
-            vec![package("indium", "i1")],
-        )
-        .expect("a package the instance never had is undoable");
-
-        assert_eq!(undo.cluster_id, 7);
-        let hashes: Vec<_> = undo.packages.iter().map(|p| p.hash.as_str()).collect();
-        assert_eq!(hashes, ["s1", "i1"]);
-    }
-
-    #[test]
-    fn a_dependency_the_instance_already_had_is_never_undone() {
-        let before = snapshot(&[("fabric-api", "f1")]);
-
-        let undo = plan_undo(
-            Some(&before),
-            1,
-            package("sodium", "s1"),
-            vec![package("fabric-api", "f1"), package("indium", "i1")],
-        )
-        .unwrap();
-
-        let hashes: Vec<_> = undo.packages.iter().map(|p| p.hash.as_str()).collect();
-        assert_eq!(hashes, ["s1", "i1"]);
-    }
-
-    #[test]
-    fn an_update_or_reinstall_gets_no_undo() {
-        let before = snapshot(&[("sodium", "s1")]);
-
-        // Same file again
-        assert!(plan_undo(Some(&before), 1, package("sodium", "s1"), vec![]).is_none());
-        // A newer version replaced the old one, which Undo could not restore
-        assert!(plan_undo(Some(&before), 1, package("sodium", "s2"), vec![]).is_none());
-    }
-
-    #[test]
-    fn replacing_a_release_through_another_provider_alias_gets_no_undo() {
-        use oneclient_db::models::ClusterReleaseIdentityRow;
-
-        let identities = [
-            (ProviderId::Modrinth, "modrinth-project"),
-            (ProviderId::CurseForge, "curseforge-project"),
-        ]
-        .map(|(provider, project_id)| ClusterReleaseIdentityRow {
-            hash: "original-file".into(),
-            provider: provider as i64,
-            project_id: project_id.into(),
-            version_id: "original-release".into(),
-        });
-        let before = ClusterSnapshot::from_links(["original-file".into()], identities.into());
-        let update = UndoPackage {
-            provider: ProviderId::CurseForge,
-            ..package("curseforge-project", "new-file")
-        };
-
-        assert!(plan_undo(Some(&before), 1, update, vec![]).is_none());
-    }
-
-    #[test]
-    fn no_baseline_means_no_undo() {
-        assert!(plan_undo(None, 1, package("sodium", "s1"), vec![]).is_none());
+    fn legacy_forge_gets_no_undo() {
+        assert!(!can_offer_undo(GameLoader::Forge, "1.8.9"));
+        assert!(!can_offer_undo(GameLoader::Forge, "1.12.2"));
+        assert!(can_offer_undo(GameLoader::Forge, "1.20.1"));
+        assert!(can_offer_undo(GameLoader::Fabric, "1.8.9"));
     }
 
     #[test]
     fn an_undo_failure_releases_the_action_for_retry() {
-        let undo = plan_undo(Some(&snapshot(&[])), 1, package("sodium", "s1"), vec![]).unwrap();
+        let undo = InstallUndo::new(1, vec![package("sodium", "s1")]);
         assert!(undo.claim());
         undo.release();
 
@@ -245,7 +102,7 @@ mod tests {
 
     #[test]
     fn an_undo_can_only_be_claimed_once() {
-        let undo = plan_undo(Some(&snapshot(&[])), 1, package("sodium", "s1"), vec![]).unwrap();
+        let undo = InstallUndo::new(1, vec![package("sodium", "s1")]);
 
         assert!(undo.claim());
         assert!(!undo.claim());

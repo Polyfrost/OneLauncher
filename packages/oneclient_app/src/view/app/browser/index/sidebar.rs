@@ -25,6 +25,7 @@ impl Component for CategorySidebar {
                 name: t("oneclient.clusters.page.filter.all").to_string(),
                 selected: selected.read().is_empty(),
                 on_toggle: (move |()| selected.set(Vec::new())).into(),
+                solid: false,
                 key: DiffKey::None,
             }
             .key("all")
@@ -55,6 +56,7 @@ impl Component for CategorySidebar {
                     name: cat.clone(),
                     selected: is_selected,
                     on_toggle,
+                    solid: false,
                     key: DiffKey::None,
                 }
                 .key(cat)
@@ -99,6 +101,8 @@ pub(super) struct CategoryRow {
     pub(super) name: String,
     pub(super) selected: bool,
     pub(super) on_toggle: EventHandler<()>,
+    /// An accent fill and a full-contrast focus outline, for rows on an opaque dialog
+    pub(super) solid: bool,
     pub(super) key: DiffKey,
 }
 
@@ -119,7 +123,10 @@ impl Component for CategoryRow {
         let on_toggle = self.on_toggle.clone();
         let hovered = *hovering.read();
         let focused = focus().is_focused();
-        let color = if selected || hovered || focused {
+        let solid = self.solid;
+        let color = if solid && selected {
+            colors::on_brand_strong()
+        } else if solid || selected || hovered || focused {
             colors::fg_primary()
         } else {
             colors::fg_secondary()
@@ -133,11 +140,24 @@ impl Component for CategoryRow {
             .padding(Gaps::new_symmetric(0., 10.))
             .corner_radius(control_radius(29., 8.))
             .overflow(Overflow::Clip)
-            .maybe(selected, |el| {
+            .maybe(solid && selected, |el| {
+                el.background(if hovered {
+                    colors::brand_hover()
+                } else {
+                    colors::brand()
+                })
+            })
+            .maybe(solid && !selected && hovered, |el| {
+                el.background(colors::component_bg_pressed())
+            })
+            .maybe(solid && focused, |el| {
+                el.border(border_all_color(2., colors::fg_primary()))
+            })
+            .maybe(!solid && selected, |el| {
                 el.background(colors::brand().with_a(40))
                     .border(border_all_color(1., colors::brand().with_a(115)))
             })
-            .maybe(!selected && hovered, |el| {
+            .maybe(!solid && !selected && hovered, |el| {
                 el.background(colors::ghost_overlay())
             })
             .a11y_id(a11y_id)

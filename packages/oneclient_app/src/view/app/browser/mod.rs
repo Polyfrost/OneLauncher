@@ -43,6 +43,72 @@ fn ownership_ready(required: bool, busy: bool, failed: bool) -> bool {
     !required || (!busy && !failed)
 }
 
+/// What the instance already has
+#[derive(Clone, PartialEq)]
+struct Ownership {
+    ready: bool,
+    settled: bool,
+    error: Option<String>,
+    installed: Rc<HashMap<(ProviderId, String), Installed>>,
+}
+
+/// Memoized so the installed map is rebuilt only when a query changes: the page renders on every
+/// frame of the results slide. The handler refetches whichever of the queries failed
+fn use_ownership(cluster_id: i64, content_type: ContentType) -> (Ownership, EventHandler<()>) {
+    let content = use_cluster_content(cluster_id, content_type);
+    let bundles = use_bundles_with_status(cluster_id);
+    let overrides = use_bundle_overrides(cluster_id);
+
+    let ownership = use_memo(move || {
+        let tracked = !matches!(content_type, ContentType::DataPack | ContentType::Modpack);
+        let required = tracked && cluster_id != 0;
+        let error = required
+            .then(|| {
+                query_error(&content)
+                    .or_else(|| query_error(&bundles))
+                    .or_else(|| query_error(&overrides))
+            })
+            .flatten();
+        let linked = settled_or_loading(&content);
+        let bundled = settled_or_loading(&bundles);
+        let overridden = settled_or_loading(&overrides);
+        // A retry in flight reports no error and holds nothing yet, so it must not read as ready
+        let missing = linked.is_none() || bundled.is_none() || overridden.is_none();
+        let installed = if tracked {
+            installed_map(
+                linked.unwrap_or_default(),
+                &bundled.unwrap_or_default(),
+                &overridden.unwrap_or_default(),
+            )
+        } else {
+            HashMap::new()
+        };
+        Ownership {
+            ready: ownership_ready(required, missing, error.is_some()),
+            settled: !(query_is_busy(&content)
+                || query_is_busy(&bundles)
+                || query_is_busy(&overrides)),
+            error,
+            installed: Rc::new(installed),
+        }
+    });
+
+    let retry = EventHandler::new(move |()| {
+        if query_error(&content).is_some() {
+            content.invalidate();
+        }
+        if query_error(&bundles).is_some() {
+            bundles.invalidate();
+        }
+        if query_error(&overrides).is_some() {
+            overrides.invalidate();
+        }
+    });
+
+    let current = ownership.read().clone();
+    (current, retry)
+}
+
 fn settled_page(page: usize, total: usize, page_size: usize, settled: bool) -> usize {
     if settled {
         page.min(total.div_ceil(page_size).saturating_sub(1))
@@ -131,6 +197,7 @@ pub(crate) fn use_version_filter(
 }
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
@@ -144,8 +211,9 @@ use oneclient_db::models::OverrideType;
 use crate::components::{Button, Icon, IconType, set_enabled_action};
 use crate::hooks::{
     ALL_VERSIONS, ClusterAction, SearchOverride, VERSIONS_PAGE_SIZE, loaded_image,
-    mutation_is_running, use_browser_compat, use_browser_state_store, use_cached_image,
-    use_cluster, use_cluster_mutation,
+    mutation_is_running, query_error, query_is_busy, settled_or_loading, use_browser_compat,
+    use_browser_state_store, use_bundle_overrides, use_bundles_with_status, use_cached_image,
+    use_cluster, use_cluster_content, use_cluster_mutation,
 };
 use crate::i18n::t;
 use crate::install::IncompatibleMode;

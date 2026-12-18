@@ -1794,6 +1794,8 @@ impl Actions {
         self.with_engine(|app| {
             app.notifications
                 .finish_grouped_as_actions(&mut app.inbox, session_id, Some(spec));
+            app.notifications
+                .trim_cluster_undos(&mut app.inbox, cluster_id);
         });
 
         if install.result.is_ok() {
@@ -1877,10 +1879,6 @@ impl Actions {
     fn notify_undo(&self, report: &crate::install::UndoReport, undo: crate::install::InstallUndo) {
         if let Some(err) = &report.error {
             self.with_engine(|app| {
-                // The instance or notification may have been removed while Undo was running.
-                if !app.inbox.iter().any(|entry| entry.offers_undo(&undo)) {
-                    return;
-                }
                 undo.release();
                 app.notifications.push_custom(
                     &mut app.inbox,

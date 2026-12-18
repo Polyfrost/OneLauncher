@@ -7,7 +7,7 @@ use crate::LauncherState;
 
 mod undo_plan;
 
-use undo_plan::{ClusterSnapshot, plan_undo};
+use undo_plan::can_offer_undo;
 pub use undo_plan::{InstallUndo, UndoPackage};
 
 /// What an install says to the user, so each frontend can word it in its own language
@@ -309,13 +309,13 @@ pub async fn install_package_with(
         ));
     }
 
-    let baseline = if offer_undo
+    let undoable = offer_undo
         && project.content_type != oneclient_content::packages::ContentType::Modpack
-    {
-        ClusterSnapshot::take(cluster_id, state).await
-    } else {
-        None
-    };
+        && state
+            .clusters
+            .get(cluster_id)
+            .await
+            .is_ok_and(|cluster| can_offer_undo(cluster.mc_loader, &cluster.mc_version));
 
     let session = oneclient_events::GroupedProgressSession::start(
         &state.services.events,
@@ -368,8 +368,7 @@ pub async fn install_package_with(
             Ok((artifact, _, added_at)) => {
                 mark_new(cluster_id, &artifact.hash, state).await;
                 installed_dependencies.push(dependency.project.name.clone());
-                if baseline.is_some()
-                    && let Some(added_at) = added_at
+                if undoable && let Some(added_at) = added_at
                 {
                     undo_dependencies.push(UndoPackage {
                         provider,
@@ -433,7 +432,7 @@ pub async fn install_package_with(
     let mut undo = None;
     if let Ok((artifact, _, added_at)) = &result {
         mark_new(cluster_id, &artifact.hash, state).await;
-        if let Some(added_at) = added_at {
+        if undoable && let Some(added_at) = added_at {
             let target = UndoPackage {
                 provider,
                 project_id: project.id.clone(),
@@ -442,7 +441,9 @@ pub async fn install_package_with(
                 content_type: project.content_type,
                 added_at: added_at.clone(),
             };
-            undo = plan_undo(baseline.as_ref(), cluster_id, target, undo_dependencies);
+            let mut packages = vec![target];
+            packages.extend(undo_dependencies);
+            undo = Some(InstallUndo::new(cluster_id, packages));
         }
     }
 

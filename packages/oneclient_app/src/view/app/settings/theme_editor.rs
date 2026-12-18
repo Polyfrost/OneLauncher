@@ -162,8 +162,9 @@ impl Component for SettingsThemeEditor {
     fn render(&self) -> impl IntoElement {
         let dispatch = use_dispatch();
         let variants = use_hook(|| family_variants(&self.id));
+        let draft_key = variants[0].id.clone();
         let recovered =
-            use_hook(|| EDITOR_DRAFTS.with_borrow(|drafts| drafts.get(&self.id).cloned()));
+            use_hook(|| EDITOR_DRAFTS.with_borrow(|drafts| drafts.get(&draft_key).cloned()));
         // What the drafts are seeded from, so Discard only asks when something really changed
         let seed = use_hook(|| {
             recovered.as_ref().map_or_else(
@@ -211,9 +212,9 @@ impl Component for SettingsThemeEditor {
             editing_light: *editing_light.read(),
         };
         if !completed.get() {
-            store_draft(&self.id, snapshot.clone());
+            store_draft(&draft_key, snapshot.clone());
         }
-        let draft_id = self.id.clone();
+        let draft_id = draft_key.clone();
         let drop_seed = seed.clone();
         let drop_completed = completed.clone();
         use_drop(move || {
@@ -283,12 +284,12 @@ impl Component for SettingsThemeEditor {
         use_drop(|| colors::preview(None));
 
         let mut saving = use_state(|| false);
-        let discard_id = self.id.clone();
-        let confirm_id = self.id.clone();
+        let discard_id = draft_key.clone();
+        let confirm_id = draft_key.clone();
         let discard_completed = completed.clone();
         let save = {
             let completed = completed.clone();
-            let draft_id = self.id.clone();
+            let draft_id = draft_key.clone();
             move |_| {
                 let both = both.clone();
                 let family = ids[0].clone();

@@ -4,8 +4,9 @@ use freya::router::*;
 
 use super::app_shell::{appshell_overlay, back_button, hides_overlay, navigate_back};
 use super::workspace_dialog::{
-    PAGE_BACK_HEIGHT, RoutedPage, WorkspaceDialog, WorkspacePage, WorkspacePopup, dismiss,
-    full_page_frame, page_gutter, render_full_page, use_workspace_presentation_motion,
+    PAGE_BACK_HEIGHT, RoutedPage, WORKSPACE_OVERLAY_LEVEL, WorkspaceDialog, WorkspacePage,
+    WorkspacePopup, dismiss, full_page_frame, page_gutter, render_full_page,
+    use_workspace_presentation_motion,
 };
 use crate::Route;
 use crate::hooks::{use_fullscreen_workspaces, use_overlay_claims, use_search_targets};
@@ -179,7 +180,7 @@ impl Component for AnimatedAppOutlet {
         let back_trail = use_hook(BackTrail::get);
         let mut last_route = use_state(|| page.clone());
 
-        use_side_effect_with_deps(&page, move |current| {
+        use_side_effect_with_deps(&(route.clone(), page.clone()), move |(_, current)| {
             let BackTrail {
                 router,
                 mut trail,
@@ -193,7 +194,11 @@ impl Component for AnimatedAppOutlet {
             }
             if replaced {
                 replacing.set(false);
-            } else {
+            }
+            if *last_route.peek() == *current {
+                return;
+            }
+            if !replaced {
                 track_back_trail(
                     &mut trail.write(),
                     &last_route.peek(),
@@ -275,7 +280,7 @@ impl Component for AnimatedAppOutlet {
             if !mouse_history_allowed(
                 modal_workspace,
                 pointer_claims.any(),
-                modal_workspace && crate::components::overlay_is_topmost(7),
+                modal_workspace && crate::components::overlay_is_topmost(WORKSPACE_OVERLAY_LEVEL),
                 if modal_workspace {
                     crate::components::mounted_dialogs(window.id).len()
                 } else {

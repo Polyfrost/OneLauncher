@@ -1245,31 +1245,6 @@ impl Component for ContentBox {
     }
 }
 
-pub(crate) fn empty_shell(icon: IconType) -> Rect {
-    rect()
-        .vertical()
-        .width(Size::fill())
-        .height(Size::fill())
-        .center()
-        .padding(Gaps::new_all(48.))
-        .spacing(8.)
-        .child(Icon::new(icon).size(28.).color(colors::fg_secondary()))
-}
-
-pub(crate) fn empty_title(text: impl Into<String>) -> impl IntoElement {
-    label()
-        .text(text.into())
-        .font_size(text_size(14.))
-        .color(colors::fg_secondary())
-}
-
-pub(crate) fn empty_hint(text: impl Into<String>) -> impl IntoElement {
-    label()
-        .text(text.into())
-        .font_size(text_size(12.))
-        .color(colors::fg_secondary())
-}
-
 /// The page's own icon, the one its rail entry uses
 fn content_icon(content_type: ContentType) -> IconType {
     match content_type {

@@ -8,9 +8,9 @@ use crate::hooks::{SearchOverride, game_versions, use_game_versions};
 use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::utils::capitalize;
-use crate::view::app::browser::control_radius;
 use crate::view::app::browser::uses_loader;
+
+use super::sidebar::CategoryRow;
 
 const LOADERS: [GameLoader; 3] = [GameLoader::Fabric, GameLoader::Forge, GameLoader::NeoForge];
 const LIST_H: f32 = 260.;
@@ -115,10 +115,11 @@ impl Component for OverrideModal {
                 .chain(LOADERS.iter().map(|l| (Some(*l), l.to_string())))
                 .map(move |(value, name)| {
                     let mut draft = draft;
-                    OverrideRow {
+                    CategoryRow {
                         name: name.clone(),
                         selected: draft.read().loader == value,
                         on_toggle: (move |()| draft.write().loader = value).into(),
+                        solid: true,
                         key: DiffKey::None,
                     }
                     .key(name)
@@ -133,10 +134,11 @@ impl Component for OverrideModal {
         .map(move |(value, name)| {
             let mut draft = draft;
             let selected = draft.read().version == value;
-            OverrideRow {
+            CategoryRow {
                 name: name.clone(),
                 selected,
                 on_toggle: (move |()| draft.write().version = value.clone()).into(),
+                solid: true,
                 key: DiffKey::None,
             }
             .key(name)
@@ -342,75 +344,4 @@ fn override_dialog(
                 .child(card),
         )
         .into_element()
-}
-
-/// Filter choice row. Selected is a solid accent fill, hover a raised component tint and keyboard
-/// focus a full-contrast outline, so each state stays distinct on the solid panel.
-#[derive(PartialEq)]
-struct OverrideRow {
-    name: String,
-    selected: bool,
-    on_toggle: EventHandler<()>,
-    key: DiffKey,
-}
-
-impl KeyExt for OverrideRow {
-    fn key_mut(&mut self) -> &mut DiffKey {
-        &mut self.key
-    }
-}
-
-impl Component for OverrideRow {
-    fn render(&self) -> impl IntoElement {
-        let mut hovering = use_state(|| false);
-
-        let a11y_id = use_a11y();
-        let focus = use_focus(a11y_id);
-
-        let selected = self.selected;
-        let on_toggle = self.on_toggle.clone();
-        let hovered = *hovering.read();
-        let focused = focus().is_focused();
-
-        let (background, text) = match (selected, hovered) {
-            (true, true) => (Some(colors::brand_hover()), colors::on_brand_strong()),
-            (true, false) => (Some(colors::brand()), colors::on_brand_strong()),
-            (false, true) => (Some(colors::component_bg_pressed()), colors::fg_primary()),
-            (false, false) => (None, colors::fg_primary()),
-        };
-
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .height(Size::px(29.))
-            .cross_align(Alignment::Center)
-            .padding(Gaps::new_symmetric(0., 10.))
-            .corner_radius(control_radius(29., 8.))
-            .overflow(Overflow::Clip)
-            .map(background, |el, color| el.background(color))
-            .maybe(focused, |el| {
-                el.border(border_all_color(2., colors::fg_primary()))
-            })
-            .a11y_id(a11y_id)
-            .a11y_focusable(true)
-            .a11y_role(AccessibilityRole::Button)
-            .cursor(CursorIcon::Pointer)
-            .on_pointer_enter(move |_| hovering.set(true))
-            .on_pointer_leave(move |_| hovering.set(false))
-            .on_press(move |_| on_toggle.call(()))
-            .child(
-                label()
-                    .text(capitalize(&self.name))
-                    .font_size(text_size(12.))
-                    .width(Size::fill())
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis)
-                    .font_weight(if selected {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .color(text),
-            )
-    }
 }

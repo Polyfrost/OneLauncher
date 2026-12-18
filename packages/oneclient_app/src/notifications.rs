@@ -19,6 +19,7 @@ use crate::i18n::{t, tf};
 use crate::transfer::{TransferMeter, TransferStats};
 
 pub const MESSAGE_TOAST_TTL: Duration = Duration::from_secs(5);
+const MAX_UNDOS_PER_CLUSTER: usize = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NotificationAction {
@@ -998,6 +999,22 @@ impl NotificationState {
         self.consume_undos_where(inbox, |undo| undo.cluster_id == cluster_id);
     }
 
+    pub fn trim_cluster_undos(&mut self, inbox: &mut Vec<InboxEntry>, cluster_id: i64) {
+        let mut ids: Vec<u64> = inbox
+            .iter()
+            .filter(|entry| {
+                entry.actions.iter().any(
+                    |action| matches!(&action.kind, NotificationActionKind::UndoInstall(undo) if undo.cluster_id == cluster_id),
+                )
+            })
+            .map(|entry| entry.id)
+            .collect();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        for id in ids.into_iter().skip(MAX_UNDOS_PER_CLUSTER) {
+            self.forget_entry(inbox, id);
+        }
+    }
+
     fn consume_undos_where(
         &mut self,
         inbox: &mut Vec<InboxEntry>,
@@ -1866,6 +1883,34 @@ mod package_update_tests {
             }],
             ..spec("Installed")
         }
+    }
+
+    #[test]
+    fn only_the_newest_undos_of_an_instance_stay() {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+        let other = state.push_custom(
+            &mut inbox,
+            undo_spec(&crate::install::InstallUndo::new(2, Vec::new())),
+        );
+        let ids: Vec<u64> = (0..MAX_UNDOS_PER_CLUSTER + 2)
+            .map(|_| {
+                state.push_custom(
+                    &mut inbox,
+                    undo_spec(&crate::install::InstallUndo::new(1, Vec::new())),
+                )
+            })
+            .collect();
+        state.trim_cluster_undos(&mut inbox, 1);
+
+        let kept: Vec<u64> = inbox
+            .iter()
+            .map(|e| e.id)
+            .filter(|id| ids.contains(id))
+            .collect();
+        assert_eq!(kept.len(), MAX_UNDOS_PER_CLUSTER);
+        assert!(kept.iter().all(|id| *id >= ids[2]));
+        assert!(inbox.iter().any(|e| e.id == other));
     }
 
     #[test]

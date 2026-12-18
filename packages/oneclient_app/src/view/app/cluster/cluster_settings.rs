@@ -54,6 +54,15 @@ use file_dialogs::{GameOptionsRow, SyncFilesModal};
 const TAB_STRIP_HEIGHT: f32 = 34.;
 const TAB_STRIP_GAP: f32 = 16.;
 
+#[derive(Clone, Copy)]
+struct OpenGameSettings(State<Option<i64>>);
+
+pub fn open_game_settings() -> State<Option<i64>> {
+    GlobalContexts::get()
+        .get_context_or_insert(|| OpenGameSettings(State::create_global(None)))
+        .0
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum SettingsCategory {
     Instance,
@@ -86,9 +95,16 @@ pub struct ClusterSettings {
 
 impl Component for ClusterSettings {
     fn render(&self) -> impl IntoElement {
-        let category = use_state(|| SettingsCategory::Instance);
-        let active = category();
         let cluster_id = self.cluster_id;
+        let mut category = use_state(|| SettingsCategory::Instance);
+        let game_requested = *open_game_settings().read() == Some(cluster_id);
+        use_side_effect_with_deps(&game_requested, move |&game_requested| {
+            if game_requested {
+                open_game_settings().set(None);
+                category.set(SettingsCategory::Game);
+            }
+        });
+        let active = category();
         let global = use_settings_snapshot().settings.global_game_settings;
 
         let cluster = use_cluster(cluster_id);

@@ -7,9 +7,9 @@ use oneclient_core::ScreenshotInfo;
 use oneclient_core::settings::ViewLayout;
 
 use crate::components::{
-    Button, CARD_H as ROW_CARD_H, ContextMenu, GRID_GAP, Icon, IconType, LocalImage, OverlayPopup,
-    ROW_GAP, ROW_ICON, ROW_RADIUS, ScreenshotViewer, copy_screenshot, joined_line, meta_size,
-    row_line, row_surface, row_title, screenshot_context_menu,
+    Button, CARD_H as ROW_CARD_H, ContextMenu, GRID_GAP, Icon, IconType, LocalImage, ROW_GAP,
+    ROW_ICON, ROW_RADIUS, ScreenshotViewer, copy_screenshot, joined_line, meta_size, row_line,
+    row_surface, row_title, screenshot_context_menu,
 };
 use crate::hooks::{
     ScreenshotAction, Selection, query_is_loading, try_cluster_screenshots,
@@ -24,9 +24,9 @@ use crate::utils::{format_res, format_size};
 
 use super::cluster_not_found;
 use super::folder_list::{
-    CONTROL_H, SELECTION_COUNT_W, compact_selection, content_area, content_empty, content_loading,
-    content_scroll, content_toolbar, layout_toggle, matches_search, open_folder_action,
-    open_folder_button, selection_icon, toolbar_secondary, use_content_view,
+    CONTROL_H, SELECTION_COUNT_W, compact_selection, confirm_dialog, content_area, content_empty,
+    content_loading, content_scroll, content_toolbar, layout_toggle, matches_search,
+    open_folder_action, open_folder_button, selection_icon, toolbar_secondary, use_content_view,
 };
 use crate::hooks::use_cluster;
 
@@ -205,13 +205,24 @@ impl Component for ClusterScreenshots {
 
         let confirm_overlay = confirm_delete.read().then(|| {
             let paths = selected.clone();
-            confirm_panel(paths.len(), confirm_delete, move || {
-                for path in paths.iter().cloned() {
-                    action.mutate(ScreenshotAction::Delete { path });
-                }
-                selection.exit();
-                confirm_delete.clone().set(false);
-            })
+            let count = paths.len();
+            let title = if count == 1 {
+                tf("oneclient.cluster.screenshots.delete.title.one", &[&count])
+            } else {
+                tf("oneclient.cluster.screenshots.delete.title.other", &[&count])
+            };
+            confirm_dialog(
+                title,
+                t("oneclient.cluster.screenshots.delete.body").to_string(),
+                move || confirm_delete.clone().set(false),
+                move || {
+                    for path in paths.iter().cloned() {
+                        action.mutate(ScreenshotAction::Delete { path });
+                    }
+                    selection.exit();
+                    confirm_delete.clone().set(false);
+                },
+            )
         });
 
         let menu_overlay = menu.read().clone().map(|(x, y, path)| {
@@ -443,75 +454,6 @@ fn toolbar_actions(
             .into_element(),
     );
     actions
-}
-
-fn confirm_panel(
-    count: usize,
-    confirm: State<bool>,
-    mut on_confirm: impl FnMut() + 'static,
-) -> impl IntoElement {
-    let mut cancel = confirm;
-
-    OverlayPopup::new()
-        .on_close(move |_| confirm.clone().set(false))
-        .child(
-            rect()
-                .width(Size::window_percent(100.))
-                .height(Size::window_percent(100.))
-                .center()
-                .child(
-                    rect()
-                        .vertical()
-                        .width(Size::px(400.))
-                        .max_width(Size::window_percent(90.))
-                        .spacing(14.)
-                        .padding(Gaps::new_all(20.))
-                        .corner_radius(rounded(ROW_RADIUS))
-                        .background(colors::card())
-                        .border(border_all_color(1., colors::component_border()))
-                        .child(
-                            label()
-                                .text(if count == 1 {
-                                    tf("oneclient.cluster.screenshots.delete.title.one", &[&count])
-                                } else {
-                                    tf(
-                                        "oneclient.cluster.screenshots.delete.title.other",
-                                        &[&count],
-                                    )
-                                })
-                                .font_size(text_size(16.))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .color(colors::fg_primary()),
-                        )
-                        .child(
-                            label()
-                                .text(t("oneclient.cluster.screenshots.delete.body"))
-                                .font_size(text_size(12.))
-                                .color(colors::fg_secondary()),
-                        )
-                        .child(
-                            rect()
-                                .horizontal()
-                                .width(Size::fill())
-                                .main_align(Alignment::End)
-                                .spacing(8.)
-                                .child(
-                                    Button::new()
-                                        .secondary()
-                                        .on_press(move |_| cancel.set(false))
-                                        .text(t("oneclient.common.cancel")),
-                                )
-                                .child(
-                                    Button::new()
-                                        .danger()
-                                        .on_press(move |_| on_confirm())
-                                        .child(Icon::new(IconType::Trash01).size(14.))
-                                        .text(t("oneclient.common.delete")),
-                                ),
-                        ),
-                ),
-        )
-        .into_element()
 }
 
 fn res_badge(res: Option<(u32, u32)>) -> Option<Element> {

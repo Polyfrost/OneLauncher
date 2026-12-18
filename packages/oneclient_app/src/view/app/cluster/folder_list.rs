@@ -166,7 +166,7 @@ pub(super) fn open_folder_action(folder: Option<PathBuf>, tooltip: String) -> El
         .into_element()
 }
 
-fn open_folder(folder: Option<&PathBuf>) {
+pub(super) fn open_folder(folder: Option<&PathBuf>) {
     if let Some(folder) = folder {
         std::fs::create_dir_all(folder).ok();
         crate::platform::open_path(&folder.to_string_lossy());
@@ -188,11 +188,15 @@ pub(super) fn folder_button(folder: PathBuf, name: &'static str) -> Element {
         .into_element()
 }
 
-pub(super) fn layout_toggle(layout: State<ViewLayout>) -> Element {
+pub(crate) fn layout_toggle(layout: State<ViewLayout>) -> Element {
     SegmentedControl::new(layout)
         .static_indicator()
         .height(CONTROL_H)
-        .icon_size(15.)
+        .icon_size(if colors::active_theme().pixel_icons {
+            24.
+        } else {
+            15.
+        })
         .equal_width(CONTROL_H)
         .segment(
             Segment::new(ViewLayout::List)

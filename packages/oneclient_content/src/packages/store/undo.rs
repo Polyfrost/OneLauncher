@@ -46,6 +46,45 @@ async fn jar_cache_key(path: &Path, hash: &str) -> Option<JarDepsCacheKey> {
     })
 }
 
+type FileHashKey = (PathBuf, u64, u128);
+
+fn file_hash_cache() -> &'static Mutex<HashMap<FileHashKey, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<FileHashKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn file_hash_key(path: &Path) -> Option<FileHashKey> {
+    let meta = polyio::stat(path).await.ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((path.to_path_buf(), meta.len(), mtime_nanos))
+}
+
+async fn cached_file_hash(path: &Path) -> ContentResult<String> {
+    let key = file_hash_key(path).await;
+    if let Some(key) = &key
+        && let Ok(cache) = file_hash_cache().lock()
+        && let Some(hash) = cache.get(key)
+    {
+        return Ok(hash.clone());
+    }
+    let hash = polyio::normalize_hash(&polyio::sha1_file(path).await?);
+    if let Some(key) = key
+        && file_hash_key(path).await.as_ref() == Some(&key)
+        && let Ok(mut cache) = file_hash_cache().lock()
+    {
+        if cache.len() >= MAX_JAR_DEPS_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, hash.clone());
+    }
+    Ok(hash)
+}
+
 /// A mod's jar may declare requirements absent from its provider records.
 /// Check surviving mods and keep the candidates if their safety is unverified.
 pub async fn local_mods_may_need(
@@ -201,7 +240,7 @@ async fn has_unknown_jar(
                 continue;
             }
 
-            let hash = polyio::normalize_hash(&polyio::sha1_file(&path).await?);
+            let hash = cached_file_hash(&path).await?;
             if checked.contains(&hash) {
                 continue;
             }
@@ -263,7 +302,7 @@ async fn deployed_package_hashes(
                 _ => false,
             };
             if recognized {
-                let hash = polyio::normalize_hash(&polyio::sha1_file(&path).await?);
+                let hash = cached_file_hash(&path).await?;
                 files.insert(path, hash);
             }
         }
@@ -580,6 +619,20 @@ impl StagedUndoFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_rewritten_jar_is_hashed_again() {
+        let dir = polyio::testing::ScratchDir::new("undo_file_hash_cache");
+        let jar = dir.path().join("mod.jar");
+        polyio::write(&jar, b"first").await.unwrap();
+        let first = cached_file_hash(&jar).await.unwrap();
+        assert_eq!(cached_file_hash(&jar).await.unwrap(), first);
+
+        polyio::write(&jar, b"second release").await.unwrap();
+        let actual = polyio::normalize_hash(&polyio::sha1_file(&jar).await.unwrap());
+        assert_eq!(cached_file_hash(&jar).await.unwrap(), actual);
+        assert_ne!(actual, first);
+    }
 
     #[tokio::test]
     async fn undo_rejects_an_untracked_nested_jar_but_accepts_known_content() {

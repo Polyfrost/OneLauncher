@@ -729,6 +729,7 @@ pub async fn migrate_release_packages_with(
         on_validated,
     )
     .await?;
+    drop(mutation);
     let unavailable: Vec<_> = plan
         .into_iter()
         .flat_map(|plan| &plan.unavailable)
@@ -754,15 +755,17 @@ pub async fn migrate_release_packages_with(
             1,
             oneclient_events::TaskCategory::Packages,
         );
-        match apply_release_migration_dependency(
+        let mutation = oneclient_content::packages::package_mutation_guard().await;
+        let applied = apply_release_migration_dependency(
             target.id,
             dependency,
             enabled,
             Some(&child),
             &content,
         )
-        .await
-        {
+        .await;
+        drop(mutation);
+        match applied {
             Ok(_) => migrated += 1,
             Err(err) => {
                 tracing::warn!(
@@ -790,7 +793,11 @@ pub async fn migrate_release_packages_with(
             child.finish();
             continue;
         }
-        match apply_release_migration_package(target.id, package, Some(&child), &content).await {
+        let mutation = oneclient_content::packages::package_mutation_guard().await;
+        let applied =
+            apply_release_migration_package(target.id, package, Some(&child), &content).await;
+        drop(mutation);
+        match applied {
             Ok(_) => migrated += 1,
             Err(err) => tracing::warn!(
                 package = %package.display_name,
@@ -801,7 +808,6 @@ pub async fn migrate_release_packages_with(
         child.finish();
     }
 
-    drop(mutation);
     if let Some(source) = source
         && let Err(err) = inherit_after_migration(migrated, || {
             oneclient_content::bundles::inherit_bundle_choices(source.id, target.id, &content)

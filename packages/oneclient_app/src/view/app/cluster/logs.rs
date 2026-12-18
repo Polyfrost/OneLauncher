@@ -251,34 +251,26 @@ impl Component for ClusterLogs {
         });
 
         if !running && try_cluster_logs(&logs_query).is_some_and(|files| files.is_empty()) {
-            use super::folder_list::{folder_button, toolbar_secondary};
-            use super::package_manager::{empty_hint, empty_shell, empty_title};
+            use super::folder_list::{content_empty, folder_button, toolbar_secondary};
+            let refresh = toolbar_secondary(IconType::RefreshCw01, t("oneclient.common.refresh"))
+                .on_press(move |_| {
+                    spawn(async {
+                        invalidate_logs_queries().await;
+                    });
+                })
+                .into_element();
+            let actions = folder
+                .map(|folder| folder_button(folder, t("oneclient.layout.cluster.logs_folder")))
+                .into_iter()
+                .chain([refresh])
+                .collect();
             return cluster_content()
-                .child(
-                    empty_shell(IconType::Terminal)
-                        .child(empty_title(category.read().empty_label()))
-                        .child(empty_hint(category.read().empty_note()))
-                        .child(rect().height(Size::px(8.)))
-                        .child(
-                            rect()
-                                .horizontal()
-                                .spacing(8.)
-                                .maybe_child(folder.map(|folder| {
-                                    folder_button(folder, t("oneclient.layout.cluster.logs_folder"))
-                                }))
-                                .child(
-                                    toolbar_secondary(
-                                        IconType::RefreshCw01,
-                                        t("oneclient.common.refresh"),
-                                    )
-                                    .on_press(move |_| {
-                                        spawn(async {
-                                            invalidate_logs_queries().await;
-                                        });
-                                    }),
-                                ),
-                        ),
-                )
+                .child(content_empty(
+                    IconType::Terminal,
+                    category.read().empty_label(),
+                    Some(category.read().empty_note().into()),
+                    actions,
+                ))
                 .into_element();
         }
 
@@ -451,10 +443,9 @@ fn top_bar(
     );
     let folder = folder.map(|folder| {
         log_button(
-            Button::new().secondary().on_press(move |_| {
-                std::fs::create_dir_all(&folder).ok();
-                crate::platform::open_path(&folder.to_string_lossy());
-            }),
+            Button::new()
+                .secondary()
+                .on_press(move |_| super::folder_list::open_folder(Some(&folder))),
             IconType::Folder,
             t("oneclient.layout.cluster.logs_folder"),
             compact,

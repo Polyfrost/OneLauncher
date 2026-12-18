@@ -224,9 +224,10 @@ impl<T: Copy + PartialEq + 'static> Component for SegmentButton<T> {
         };
 
         // The label under a dragged lens takes the selected look as the lens arrives
-        let lit = self.pill.map_or(is_selected, |(track, index)| {
-            track.highlights(index, is_selected)
-        });
+        let lit = !disabled
+            && self.pill.map_or(is_selected, |(track, index)| {
+                track.highlights(index, is_selected)
+            });
 
         let content_color = if disabled {
             colors::fg_secondary().with_a(110)

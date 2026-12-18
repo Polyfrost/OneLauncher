@@ -29,7 +29,7 @@ use views::{
     AdvancedSection, Bulk, ContentBox, ContentKind, EnabledFilter, HiddenFilter, Scope, SortMode,
     toolbar_bar,
 };
-pub(super) use views::{copy_list_button, empty_hint, empty_shell, empty_title, notice_bar};
+pub(super) use views::{copy_list_button, notice_bar};
 
 const CARD_SPACING: f32 = 8.;
 pub(super) const GRID_MAX_COLS: usize = 5;

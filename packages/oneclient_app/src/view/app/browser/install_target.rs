@@ -4,11 +4,9 @@ use oneclient_core::clusters::Cluster;
 
 use crate::components::{BundledInstallWarning, Button, PendingBundledInstall, centered_spinner};
 use crate::hooks::{
-    ClusterAction, VERSIONS_PAGE_SIZE, bundle_overrides_map, bundles_with_status_items,
-    cluster_content_items, mutation_error, mutation_is_running, mutation_ok, query_error,
-    query_is_busy, settled_or_loading, use_bundle_overrides, use_bundles_with_status,
-    use_cluster_content, use_cluster_mutation, use_clusters, use_dispatch, use_installs_snapshot,
-    use_package_versions_when,
+    ClusterAction, mutation_error, mutation_is_running, mutation_ok,
+    query_error, settled_or_loading, use_cluster_mutation, use_clusters, use_dispatch,
+    use_installs_snapshot, use_package_versions_when,
 };
 use crate::i18n::{t, tf};
 use crate::install::IncompatibleMode;
@@ -17,8 +15,8 @@ use crate::view::app::ClusterPickerModal;
 use crate::view::app::cluster::dialog;
 
 use super::{
-    DATAPACK_VERSION_LIMIT, InstallSource, Installed, WorldInstallPrompt, installed_map,
-    ownership_ready, preferred_version,
+    InstallSource, Installed, WorldInstallPrompt, preferred_version, use_ownership, uses_loader,
+    versions_request,
 };
 
 #[derive(Clone, PartialEq)]
@@ -186,18 +184,21 @@ impl Component for SelectedInstall {
             waited.set(true);
         }
         let latest = self.install.version.is_none();
+        let (game_version, loader, limit) = versions_request(
+            kind,
+            provider,
+            Some(self.cluster.mc_version.clone()),
+            uses_loader(kind).then_some(self.cluster.mc_loader),
+            None,
+        );
         let versions = use_package_versions_when(
             latest,
             provider,
             project_id.clone(),
-            Some(self.cluster.mc_version.clone()),
-            (kind == ContentType::Mod).then_some(self.cluster.mc_loader),
+            game_version,
+            loader,
             0,
-            if kind == ContentType::DataPack {
-                DATAPACK_VERSION_LIMIT
-            } else {
-                VERSIONS_PAGE_SIZE
-            },
+            limit,
         );
         let result = self
             .install
@@ -215,32 +216,13 @@ impl Component for SelectedInstall {
                 })
             });
 
-        let content = use_cluster_content(cluster_id, kind);
-        let bundles = use_bundles_with_status(cluster_id);
-        let overrides = use_bundle_overrides(cluster_id);
         let datapack = kind == ContentType::DataPack;
-        let ownership_error = (!datapack)
-            .then(|| {
-                query_error(&content)
-                    .or_else(|| query_error(&bundles))
-                    .or_else(|| query_error(&overrides))
-            })
+        let (ownership, retry_ownership) = use_ownership(cluster_id, kind);
+        let ownership_error = ownership.error.clone();
+        let ownership_ready = ownership.ready && ownership.settled;
+        let installed = ownership_ready
+            .then(|| ownership.installed.get(&(provider, project_id.clone())).cloned())
             .flatten();
-        let ownership_ready = ownership_ready(
-            !datapack,
-            query_is_busy(&content) || query_is_busy(&bundles) || query_is_busy(&overrides),
-            ownership_error.is_some(),
-        );
-        let installed = if ownership_ready && !datapack {
-            installed_map(
-                cluster_content_items(&content),
-                &bundles_with_status_items(&bundles),
-                &bundle_overrides_map(&overrides),
-            )
-            .remove(&(provider, project_id.clone()))
-        } else {
-            None
-        };
         let intent = if busy {
             Some(TargetIntent::Busy)
         } else {
@@ -419,15 +401,7 @@ impl Component for SelectedInstall {
                         if latest {
                             versions.invalidate();
                         }
-                        if query_error(&content).is_some() {
-                            content.invalidate();
-                        }
-                        if query_error(&bundles).is_some() {
-                            bundles.invalidate();
-                        }
-                        if query_error(&overrides).is_some() {
-                            overrides.invalidate();
-                        }
+                        retry_ownership.call(());
                     });
                 let change = Button::new()
                     .ghost()

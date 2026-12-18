@@ -377,7 +377,10 @@ impl MutationCapability for ClusterMutation {
                 cluster_id,
                 removed: true,
                 ..
-            } => Some(oneclient_content::packages::instance_package_guard(*cluster_id).await),
+            }
+            | ClusterAction::DeleteInstance { cluster_id } => {
+                Some(oneclient_content::packages::instance_package_guard(*cluster_id).await)
+            }
             _ => None,
         };
         let _package_mutation = if matches!(
@@ -389,7 +392,6 @@ impl MutationCapability for ClusterMutation {
                 | ClusterAction::SetBundlePackageEnabled { .. }
                 | ClusterAction::SetDirTarget { .. }
                 | ClusterAction::DeleteSharedGroup { .. }
-                | ClusterAction::DeleteInstance { .. }
         ) {
             Some(oneclient_content::packages::package_mutation_guard().await)
         } else {

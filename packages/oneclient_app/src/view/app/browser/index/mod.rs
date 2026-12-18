@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::rc::Rc;
 use std::time::Duration;
 
 use freya::prelude::*;
@@ -21,8 +20,7 @@ use crate::components::{
 use crate::hooks::{
     BROWSE_PAGE_SIZE, BrowserUiState, category_list, content_type_for_slug, pick_version_metadata,
     query_error, query_is_busy, search_items, search_pending, search_total, settled_or_loading,
-    use_browser_compat, use_browser_state_store, use_browser_type, use_bundle_overrides,
-    use_bundles_with_status, use_cluster_content, use_clusters, use_debounced,
+    use_browser_compat, use_browser_state_store, use_browser_type, use_clusters, use_debounced,
     use_package_categories, use_package_search, use_versions, use_view_state, versions_metadata,
 };
 use crate::hooks::{SearchOverride, use_cluster};
@@ -37,8 +35,8 @@ use crate::view::app::clusters::ClusterPickerButton;
 use super::install_target::BrowseInstallPicker;
 use super::{
     EnableButton, EnableVariant, InstallSource, Installed, ListStatus, ModpackVersionPrompt,
-    Thumbnail, WorldInstallPrompt, control_radius, install_pick, installed_map, load_failed,
-    minecraft_choices, ownership_ready, preferred_version, settled_page, uses_loader,
+    Ownership, Thumbnail, WorldInstallPrompt, control_radius, install_pick, load_failed,
+    minecraft_choices, preferred_version, settled_page, use_ownership, uses_loader,
     versions_request,
 };
 use crate::utils::abbreviate_number;
@@ -448,11 +446,13 @@ impl Component for BrowserBody {
         let (
             Ownership {
                 ready: ownership_ready,
-                failed: ownership_failed,
+                error: ownership_error,
                 installed,
+                ..
             },
             retry_ownership,
         ) = use_ownership(cluster_id, content_type);
+        let ownership_failed = ownership_error.is_some();
 
         let packages = search_items(&search);
         let total = search_total(&search);
@@ -767,65 +767,6 @@ impl Component for BrowserBody {
     fn render_key(&self) -> DiffKey {
         self.key.clone().or(self.default_key())
     }
-}
-
-/// What the instance already has
-#[derive(Clone, PartialEq)]
-struct Ownership {
-    ready: bool,
-    failed: bool,
-    installed: Rc<HashMap<(ProviderId, String), Installed>>,
-}
-
-/// Memoized so the installed map is rebuilt only when a query changes: the page renders on every
-/// frame of the results slide. The handler refetches whichever of the queries failed
-fn use_ownership(cluster_id: i64, content_type: ContentType) -> (Ownership, EventHandler<()>) {
-    let content = use_cluster_content(cluster_id, content_type);
-    let bundles = use_bundles_with_status(cluster_id);
-    let overrides = use_bundle_overrides(cluster_id);
-
-    let ownership = use_memo(move || {
-        let tracked = !matches!(content_type, ContentType::DataPack | ContentType::Modpack);
-        let required = tracked && cluster_id != 0;
-        let failed = required
-            && (query_error(&content).is_some()
-                || query_error(&bundles).is_some()
-                || query_error(&overrides).is_some());
-        let linked = settled_or_loading(&content);
-        let bundled = settled_or_loading(&bundles);
-        let overridden = settled_or_loading(&overrides);
-        // A retry in flight reports no error and holds nothing yet, so it must not read as ready
-        let missing = linked.is_none() || bundled.is_none() || overridden.is_none();
-        let installed = if tracked {
-            installed_map(
-                linked.unwrap_or_default(),
-                &bundled.unwrap_or_default(),
-                &overridden.unwrap_or_default(),
-            )
-        } else {
-            HashMap::new()
-        };
-        Ownership {
-            ready: ownership_ready(required, missing, failed),
-            failed,
-            installed: Rc::new(installed),
-        }
-    });
-
-    let retry = EventHandler::new(move |()| {
-        if query_error(&content).is_some() {
-            content.invalidate();
-        }
-        if query_error(&bundles).is_some() {
-            bundles.invalidate();
-        }
-        if query_error(&overrides).is_some() {
-            overrides.invalidate();
-        }
-    });
-
-    let current = ownership.read().clone();
-    (current, retry)
 }
 
 #[allow(clippy::too_many_arguments)]

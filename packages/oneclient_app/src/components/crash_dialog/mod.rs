@@ -606,7 +606,10 @@ fn remedy_button(
                     dispatch.repair_cluster(cluster_id);
                     return;
                 }
-                CrashRemedy::RaiseMemory => Route::ClusterSettings { cluster_id },
+                CrashRemedy::RaiseMemory => {
+                    crate::view::app::cluster::open_game_settings().set(Some(cluster_id));
+                    Route::ClusterSettings { cluster_id }
+                }
                 CrashRemedy::OpenJavaSettings => Route::SettingsJava {},
                 CrashRemedy::OpenMods => Route::ClusterMods { cluster_id },
             };

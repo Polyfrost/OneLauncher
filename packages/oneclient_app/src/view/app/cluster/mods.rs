@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 
@@ -125,22 +125,23 @@ pub(super) fn fold_mod_copies(
     let identity = |item: &PackageEntry| {
         (!item.author.is_empty()).then(|| (item.name.to_lowercase(), item.author.to_lowercase()))
     };
+    let mut bundled: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (j, item) in items.iter().enumerate() {
+        if item.in_bundle()
+            && item.copies.is_empty()
+            && let Some(own) = identity(item)
+        {
+            bundled.entry(own).or_default().push(j);
+        }
+    }
     let mut folded = HashSet::new();
     for i in 0..items.len() {
         if items[i].in_bundle() {
             continue;
         }
-        let Some(own) = identity(&items[i]) else {
+        let Some(matches) = identity(&items[i]).and_then(|own| bundled.remove(&own)) else {
             continue;
         };
-        let matches: Vec<usize> = (0..items.len())
-            .filter(|&j| {
-                items[j].in_bundle()
-                    && items[j].copies.is_empty()
-                    && !folded.contains(&j)
-                    && identity(&items[j]).as_ref() == Some(&own)
-            })
-            .collect();
         for j in matches {
             folded.insert(j);
             let copy = items[j].clone();

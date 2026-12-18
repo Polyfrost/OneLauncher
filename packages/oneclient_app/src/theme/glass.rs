@@ -260,7 +260,16 @@ fn render_panel(
             let area = SkRect::from_wh(w, h);
             let radius = radius.min(w.min(h) * 0.5);
             let key = FilterKey::new(w, h, radius, tint, surface);
-            if let Some(filter) = cached_filter(key) {
+            let moving = matches!(
+                key.surface,
+                GlassSurface::Selector { lift, finger, .. } if lift > 0. || finger.is_some()
+            );
+            let filter = if moving {
+                lens(w, h, key.radius, Color4f::from(tint), key.surface)
+            } else {
+                cached_filter(key)
+            };
+            if let Some(filter) = filter {
                 let layer =
                     canvas.save_layer(&SaveLayerRec::default().bounds(&area).backdrop(&filter));
                 canvas.restore_to_count(layer);

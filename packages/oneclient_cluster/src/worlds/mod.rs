@@ -9,7 +9,7 @@ use crate::pack_meta::{parse_description, read_pack_meta, store_pack_icon};
 
 mod import;
 
-pub use import::{import_world_zip, is_world_zip};
+pub use import::{WORLD_STAGING_PREFIX, import_world_zip, is_world_zip, world_zip_size};
 
 pub(crate) const SAVES_DIR: &str = "saves";
 const DATAPACKS_DIR: &str = "datapacks";
@@ -26,7 +26,7 @@ pub enum WorldsError {
     NotFound(String),
     #[error("failed to move to trash: {0}")]
     Trash(String),
-    #[error("no world (level.dat) found in {0}")]
+    #[error("{0} must contain exactly one world (a folder with level.dat)")]
     NotAWorld(String),
 }
 

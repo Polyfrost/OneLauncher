@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 
 use crate::cluster::Cluster;
 use crate::error::ClusterResult;
+use crate::manager::rename_with_retry;
 
 use super::{LEVEL_DAT, SAVES_DIR, WorldsError};
 
 const FALLBACK_NAME: &str = "World";
+pub const WORLD_STAGING_PREFIX: &str = "oneclient-world-";
 
 /// Finder adds `__MACOSX/` resource fork copies to every zip it makes
 fn is_resource_fork(name: &str) -> bool {
@@ -14,13 +16,11 @@ fn is_resource_fork(name: &str) -> bool {
 }
 
 fn normalize(name: &str) -> String {
-    name.replace('\\', "/")
+    name.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
-/// Folder inside the archive that holds the shallowest `level.dat`, `""` when it
-/// sits at the top. `None` when the zip holds no world, or several side by side
-fn world_root(entries: &[String]) -> Option<String> {
-    let roots: Vec<String> = entries
+fn world_roots(entries: &[String]) -> Vec<String> {
+    entries
         .iter()
         .map(|name| normalize(name))
         .filter(|name| !is_resource_fork(name))
@@ -28,8 +28,11 @@ fn world_root(entries: &[String]) -> Option<String> {
             let root = name.strip_suffix(LEVEL_DAT)?;
             (root.is_empty() || root.ends_with('/')).then(|| root.to_string())
         })
-        .collect();
+        .collect()
+}
 
+fn world_root(entries: &[String]) -> Option<String> {
+    let roots = world_roots(entries);
     let depth = roots.iter().map(|root| root.matches('/').count()).min()?;
     let mut shallowest = roots
         .into_iter()
@@ -49,9 +52,29 @@ fn world_root(entries: &[String]) -> Option<String> {
     safe.then_some(root)
 }
 
+async fn find_world_root(zip: &Path) -> ClusterResult<String> {
+    let entries = polyio::zip_entry_names_lossy(zip).await?;
+    Ok(world_root(&entries).ok_or_else(|| WorldsError::NotAWorld(zip.display().to_string()))?)
+}
+
+fn in_world(root: String) -> impl Fn(&str) -> bool + Send + Sync + 'static {
+    move |name| {
+        if name.ends_with('\\') {
+            return false;
+        }
+        let name = normalize(name);
+        !is_resource_fork(&name) && name.starts_with(&root)
+    }
+}
+
+pub async fn world_zip_size(zip: &Path) -> ClusterResult<u64> {
+    let root = find_world_root(zip).await?;
+    Ok(polyio::zip_uncompressed_size(zip, in_world(root)).await?)
+}
+
 pub async fn is_world_zip(zip: &Path) -> bool {
-    match polyio::zip_entry_names(zip).await {
-        Ok(entries) => world_root(&entries).is_some(),
+    match polyio::zip_entry_names_lossy(zip).await {
+        Ok(entries) => !world_roots(&entries).is_empty(),
         Err(_) => false,
     }
 }
@@ -101,31 +124,26 @@ fn unique_name(saves: &Path, name: &str) -> String {
     candidate
 }
 
-/// Unpacks next to `saves` and moves the finished folder in, so the game and
 /// the worlds list never see a half-written world
-async fn extract_world_zip(game_dir: &Path, zip: &Path) -> ClusterResult<String> {
-    let entries = polyio::zip_entry_names(zip).await?;
-    let root =
-        world_root(&entries).ok_or_else(|| WorldsError::NotAWorld(zip.display().to_string()))?;
+async fn extract_world_zip(
+    game_dir: &Path,
+    staging_root: &Path,
+    zip: &Path,
+) -> ClusterResult<String> {
+    let root = find_world_root(zip).await?;
 
     let saves = game_dir.join(SAVES_DIR);
     polyio::create_dir_all(&saves).await?;
-    let staging = game_dir.join(format!(".world-import-{}", uuid::Uuid::new_v4()));
+    let staging = staging_root.join(format!("{WORLD_STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
 
     let result = async {
-        let wanted = {
-            let root = root.clone();
-            move |name: &str| {
-                let name = normalize(name);
-                !is_resource_fork(&name) && name.starts_with(&root)
-            }
-        };
+        let wanted = in_world(root.clone());
         let size = polyio::zip_uncompressed_size(zip, &wanted).await?;
         polyio::extract_zip_limited(zip, &staging, size, wanted).await?;
 
         let unpacked: PathBuf = staging.join(polyio::sanitize_path(&root));
         let name = unique_name(&saves, &world_name(&root, zip));
-        polyio::rename(&unpacked, saves.join(&name)).await?;
+        rename_with_retry(&unpacked, &saves.join(&name)).await?;
         Ok(name)
     }
     .await;
@@ -137,19 +155,21 @@ async fn extract_world_zip(game_dir: &Path, zip: &Path) -> ClusterResult<String>
 /// Returns the folder name the world got under `saves`
 #[tracing::instrument(level = "debug", skip(cluster), fields(cluster_id = cluster.id))]
 pub async fn import_world_zip(cluster: &Cluster, zip: &Path) -> ClusterResult<String> {
-    extract_world_zip(&cluster.game_dir()?, zip).await
+    let staging_root = oneclient_common::paths::import_staging_dir()?;
+    extract_world_zip(&cluster.game_dir()?, &staging_root, zip).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ClusterError;
 
     async fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let file = tokio::fs::File::create(path).await.unwrap();
         let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
         for (name, body) in entries {
             let builder = async_zip::ZipEntryBuilder::new(
-                (*name).to_string().into(),
+                async_zip::ZipString::new(name.as_bytes().to_vec(), async_zip::StringEncoding::Raw),
                 async_zip::Compression::Deflate,
             );
             writer.write_entry_whole(builder, body).await.unwrap();
@@ -165,6 +185,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("game")).unwrap();
         dir
+    }
+
+    async fn import_into(dir: &Path, zip: &Path) -> ClusterResult<String> {
+        extract_world_zip(&dir.join("game"), &dir.join("game/.import"), zip).await
     }
 
     fn files_under(dir: &Path) -> Vec<String> {
@@ -229,7 +253,8 @@ mod tests {
         )
         .await;
 
-        let name = extract_world_zip(&dir.join("game"), &zip).await.unwrap();
+        assert_eq!(world_zip_size(&zip).await.unwrap(), 11);
+        let name = import_into(&dir, &zip).await.unwrap();
         assert_eq!(name, "Island");
         assert_eq!(
             files_under(&dir.join("game")),
@@ -239,12 +264,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_zip_with_backslash_folders_unpacks() {
+        let dir = scratch("backslash");
+        let zip = dir.join("w.zip");
+        write_zip(
+            &zip,
+            &[
+                ("Island\\", b""),
+                ("Island\\region\\", b""),
+                ("Island\\level.dat", b"level"),
+                ("Island\\region\\r.0.0.mca", b"region"),
+            ],
+        )
+        .await;
+
+        assert_eq!(import_into(&dir, &zip).await.unwrap(), "Island");
+        assert_eq!(
+            files_under(&dir.join("game")),
+            vec!["saves/Island/level.dat", "saves/Island/region/r.0.0.mca"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_name_not_marked_as_utf8_is_still_found() {
+        let dir = scratch("unmarked");
+        let zip = dir.join("w.zip");
+        write_zip(&zip, &[("Château/level.dat", b"level")]).await;
+
+        assert!(polyio::zip_entry_names(&zip).await.unwrap().is_empty());
+        assert!(is_world_zip(&zip).await);
+        assert_eq!(import_into(&dir, &zip).await.unwrap(), "Château");
+        assert!(dir.join("game/saves/Château/level.dat").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_leading_dot_folder_is_ignored() {
+        let dir = scratch("dot");
+        let zip = dir.join("Skyblock.zip");
+        write_zip(
+            &zip,
+            &[
+                ("./", b""),
+                ("./level.dat", b"level"),
+                ("./data/raids.dat", b"r"),
+            ],
+        )
+        .await;
+
+        assert_eq!(import_into(&dir, &zip).await.unwrap(), "Skyblock");
+        assert_eq!(
+            files_under(&dir.join("game")),
+            vec!["saves/Skyblock/data/raids.dat", "saves/Skyblock/level.dat"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn several_worlds_are_recognised_but_refused() {
+        let dir = scratch("several");
+        let zip = dir.join("saves.zip");
+        write_zip(&zip, &[("A/level.dat", b"a"), ("B/level.dat", b"b")]).await;
+
+        assert!(is_world_zip(&zip).await);
+        assert!(matches!(
+            import_into(&dir, &zip).await,
+            Err(ClusterError::Worlds(WorldsError::NotAWorld(_)))
+        ));
+        assert!(files_under(&dir.join("game")).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_flat_world_is_named_after_the_zip() {
         let dir = scratch("flat");
         let zip = dir.join("Skyblock.zip");
         write_zip(&zip, &[("level.dat", b"level"), ("data/raids.dat", b"r")]).await;
 
-        let name = extract_world_zip(&dir.join("game"), &zip).await.unwrap();
+        let name = import_into(&dir, &zip).await.unwrap();
         assert_eq!(name, "Skyblock");
         assert_eq!(
             files_under(&dir.join("game")),
@@ -263,7 +361,7 @@ mod tests {
         let zip = dir.join("w.zip");
         write_zip(&zip, &[("Island/level.dat", b"theirs")]).await;
 
-        let name = extract_world_zip(&dir.join("game"), &zip).await.unwrap();
+        let name = import_into(&dir, &zip).await.unwrap();
         assert_eq!(name, "Island (3)");
         assert_eq!(
             std::fs::read(saves.join("island/level.dat")).unwrap(),
@@ -291,7 +389,7 @@ mod tests {
         )
         .await;
 
-        let name = extract_world_zip(&dir.join("game"), &zip).await.unwrap();
+        let name = import_into(&dir, &zip).await.unwrap();
         let world = dir.join("game/saves").join(&name);
         for file in files_under(&dir) {
             assert!(
@@ -310,7 +408,7 @@ mod tests {
         write_zip(&zip, &[("pack.mcmeta", b"{}")]).await;
 
         assert!(!is_world_zip(&zip).await);
-        assert!(extract_world_zip(&dir.join("game"), &zip).await.is_err());
+        assert!(import_into(&dir, &zip).await.is_err());
         assert!(files_under(&dir.join("game")).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

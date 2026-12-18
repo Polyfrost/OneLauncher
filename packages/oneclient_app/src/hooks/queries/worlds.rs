@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use freya::prelude::spawn_in_window;
+use freya::prelude::{spawn_global, spawn_in_window};
 use freya::query::{QueriesStorage, Query, QueryCapability, UseQuery, use_query};
 use notify::{Event, EventKind};
 use oneclient_core::{ClusterError, DataPackInfo, LEVEL_DAT, LauncherError, WORLD_ICON, WorldInfo};
@@ -150,7 +150,11 @@ pub fn spawn_world_task(
 }
 
 pub fn spawn_world_imports(dispatch: crate::Actions, cluster_id: i64, zips: Vec<PathBuf>) {
-    spawn_in_window(async move {
+    spawn_global(async move {
+        dispatch
+            .notify(crate::i18n::t("oneclient.cluster.worlds.import.busy"))
+            .toast_only()
+            .send();
         for zip in zips {
             match import_world_zip(cluster_id, zip).await {
                 Ok(name) => dispatch

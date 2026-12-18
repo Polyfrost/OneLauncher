@@ -468,6 +468,19 @@ pub async fn zip_entry_names(zip_path: impl AsRef<std::path::Path>) -> PolyIORes
         .collect())
 }
 
+pub async fn zip_entry_names_lossy(
+    zip_path: impl AsRef<std::path::Path>,
+) -> PolyIOResult<Vec<String>> {
+    let reader = open_zip_file(zip_path.as_ref()).await?;
+
+    Ok(reader
+        .file()
+        .entries()
+        .iter()
+        .map(|entry| entry_name(entry).into_owned())
+        .collect())
+}
+
 const ZIP_END_SIGNATURE: &[u8] = b"PK\x05\x06";
 const ZIP_END_MIN_LEN: u64 = 22;
 const ZIP_COMMENT_MAX_LEN: u64 = u16::MAX as u64;

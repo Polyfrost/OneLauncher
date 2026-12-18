@@ -1230,7 +1230,7 @@ async fn copy_from_shared(
     Ok(SyncReport { skipped, total })
 }
 
-async fn rename_with_retry(
+pub(crate) async fn rename_with_retry(
     from: &std::path::Path,
     to: &std::path::Path,
 ) -> Result<(), polyio::IOError> {

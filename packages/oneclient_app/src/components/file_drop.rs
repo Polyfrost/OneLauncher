@@ -31,7 +31,7 @@ const FILE_ROW_H: f32 = 34.;
 const FILE_LIST_MAX_ROWS: usize = 5;
 const TYPE_DROPDOWN_W: f32 = 108.;
 
-/// Worlds are directories and modpacks have no view so both are excluded
+/// Worlds are detected from the zip's contents and modpacks have no view so both are excluded
 const IMPORTABLE: [ContentType; 4] = [
     ContentType::Mod,
     ContentType::ResourcePack,
@@ -193,12 +193,15 @@ fn use_dropped_modpack_driver(pending: State<Vec<PathBuf>>, modpacks: State<Vec<
     });
 }
 
-fn route_target(route: &Route) -> Option<(ClusterId, ContentType)> {
+fn route_target(route: &Route) -> Option<(ClusterId, Option<ContentType>)> {
     match route {
-        Route::ClusterMods { cluster_id } => Some((*cluster_id, ContentType::Mod)),
-        Route::ClusterShaders { cluster_id } => Some((*cluster_id, ContentType::Shader)),
-        Route::ClusterTextures { cluster_id } => Some((*cluster_id, ContentType::ResourcePack)),
-        Route::ClusterDataPacks { cluster_id } => Some((*cluster_id, ContentType::DataPack)),
+        Route::ClusterMods { cluster_id } => Some((*cluster_id, Some(ContentType::Mod))),
+        Route::ClusterShaders { cluster_id } => Some((*cluster_id, Some(ContentType::Shader))),
+        Route::ClusterTextures { cluster_id } => {
+            Some((*cluster_id, Some(ContentType::ResourcePack)))
+        }
+        Route::ClusterDataPacks { cluster_id } => Some((*cluster_id, Some(ContentType::DataPack))),
+        Route::ClusterWorlds { cluster_id } => Some((*cluster_id, None)),
         _ => None,
     }
 }
@@ -346,7 +349,7 @@ impl Component for DropPrompt {
                 &files,
                 &clusters,
                 cluster_id,
-                target.map(|(_, ct)| ct),
+                target.and_then(|(_, ct)| ct),
                 selected_cluster,
                 &worlds,
                 remembered_world,

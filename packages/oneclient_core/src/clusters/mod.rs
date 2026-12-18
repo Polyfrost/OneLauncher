@@ -46,8 +46,9 @@ pub use prepare::{
 pub use provision::{ensure_from_bundles, ensure_from_versions};
 pub use release_migration::{
     MigrationOutcome, MigrationPartners, OfferLookup, ReleaseMigrationOffer, can_migrate_manually,
-    copy_configs, manual_migration_partners, migrate_release_packages, rank_migration_sources,
-    rank_migration_targets, record_new_versions, release_migration_offer,
+    copy_configs, manual_migration_partners, migrate_release_packages,
+    migrate_release_packages_with, rank_migration_sources, rank_migration_targets,
+    record_new_versions, release_migration_offer,
 };
 pub use reset::{ResetClaim, ResetReport, is_resetting, reset_cluster, reset_unfinished};
 pub use share::{

@@ -9,8 +9,7 @@ use crate::view::app::settings::appearance_picker::{section, style_picker, theme
 use crate::view::app::settings::settings_row;
 use crate::view::onboarding::parallax_grid::ParallaxGrid;
 use crate::view::onboarding::{
-    onboarding_compact, onboarding_dense, onboarding_illustration, onboarding_nav, onboarding_page,
-    step_heading,
+    onboarding_dense, onboarding_illustration, onboarding_nav, onboarding_page_capped, step_heading,
 };
 
 #[derive(PartialEq)]
@@ -77,7 +76,7 @@ impl Component for OnboardingPreferences {
             ))
             .child(section(
                 t("oneclient.onboarding.preferences.style"),
-                style_picker(&settings.theme, dense, false),
+                style_picker(&settings.theme, dense, None),
             ))
             .child(section(
                 t("oneclient.onboarding.preferences.motion"),
@@ -99,14 +98,7 @@ impl Component for OnboardingPreferences {
                     )),
             ));
 
-        // Capped beside the illustration so the previews keep their proportions when maximized;
-        // the narrow layout has no illustration, so there it spans the page like the nav does
-        let content = if onboarding_compact() {
-            content
-        } else {
-            content.max_width(Size::px(640.))
-        }
-        .into_element();
+        let content = content.into_element();
 
         // The dot field sits behind the illustration so the parallax toggle can be felt here
         let illustration = rect()
@@ -129,7 +121,9 @@ impl Component for OnboardingPreferences {
                     .child(onboarding_illustration(IconType::OnboardingPreferences)),
             );
 
-        onboarding_page(
+        // Capped beside the illustration so the previews keep their proportions when maximized;
+        // the narrow layout has no illustration, so there it spans the page like the nav does
+        onboarding_page_capped(
             illustration,
             content,
             onboarding_nav(
@@ -137,6 +131,7 @@ impl Component for OnboardingPreferences {
                 Route::OnboardingSummary {},
                 true,
             ),
+            Some(640.),
         )
     }
 }

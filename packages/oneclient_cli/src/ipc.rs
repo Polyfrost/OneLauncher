@@ -22,6 +22,8 @@ const BUSY: &str = "OneClient is busy running a command line task, try again onc
 pub enum IpcCommand {
     Launch(String),
     ImportShare(String),
+    /// Applies an installed launcher theme requested by the in-game client.
+    Theme(#[serde(deserialize_with = "theme_id")] String),
     Focus,
     Close,
     Logs,
@@ -38,6 +40,20 @@ pub enum Request {
     Start(IpcCommand),
     #[serde(serialize_with = "versioned", deserialize_with = "same_version")]
     Run(Command),
+}
+
+fn theme_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let id = String::deserialize(deserializer)?;
+    if !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b':')
+        })
+    {
+        Ok(id)
+    } else {
+        Err(D::Error::custom("invalid OneClient theme id"))
+    }
 }
 
 fn versioned<S: Serializer>(command: &Command, serializer: S) -> Result<S::Ok, S::Error> {
@@ -640,6 +656,16 @@ mod tests {
 
     fn round_trip(request: Request) -> Request {
         serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_valid_theme_uses_the_shared_window_protocol() {
+        let request = Request::Window(IpcCommand::Theme("system:polyglass-dark".into()));
+        assert!(
+            matches!(round_trip(request), Request::Window(IpcCommand::Theme(id)) if id == "system:polyglass-dark")
+        );
+        let bad = Request::Window(IpcCommand::Theme("../dark".into()));
+        assert!(serde_json::from_str::<Request>(&serde_json::to_string(&bad).unwrap()).is_err());
     }
 
     #[test]

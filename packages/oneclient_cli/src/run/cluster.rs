@@ -1339,7 +1339,7 @@ async fn migrate(
         configs,
         format!("Migrating to {}", target.name),
     )
-    .await;
+    .await?;
     clusters_changed(state);
 
     match outcome {

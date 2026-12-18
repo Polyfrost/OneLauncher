@@ -1212,6 +1212,7 @@ impl Component for WardrobeBody {
 
         let mut anchors_state = anchors;
         let grid = ScrollArea::new()
+            .primary_list(crate::components::PrimaryList::Wardrobe)
             .width(Size::fill())
             .height(Size::flex(1.0))
             .scroll_controller(scroll)

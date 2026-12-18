@@ -108,7 +108,7 @@ impl RequestClient {
     pub fn new(config: NetConfig) -> Result<Self, RequestError> {
         crate::install_crypto_provider();
         let builder = || {
-            ClientBuilder::new()
+            crate::with_fallback_roots(ClientBuilder::new())
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .read_timeout(std::time::Duration::from_secs(30))
                 .timeout(std::time::Duration::from_mins(10))

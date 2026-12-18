@@ -26,7 +26,6 @@ pub enum DbError {
 
 pub(crate) type DbResult<T> = Result<T, DbError>;
 
-const SQLITE_IOERR: i32 = 10;
 const SQLITE_FULL: i32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,16 +88,12 @@ impl Failure {
     }
 
     fn of_code(error: &dyn DatabaseError) -> Self {
-        let storage = error
+        let full = error
             .code()
             .and_then(|code| code.parse::<i32>().ok())
-            .is_some_and(|code| matches!(code & 0xff, SQLITE_IOERR | SQLITE_FULL));
+            .is_some_and(|code| code & 0xff == SQLITE_FULL);
 
-        if storage {
-            Self::Storage
-        } else {
-            Self::Database
-        }
+        if full { Self::Storage } else { Self::Database }
     }
 }
 
@@ -113,6 +108,7 @@ fn is_disk_full(error: &std::io::Error) -> bool {
 mod tests {
     use super::*;
     use sqlx::SqlitePool;
+    use std::borrow::Cow;
 
     fn classify(error: DbError) -> Option<Failure> {
         let error: Box<dyn StdError + 'static> = Box::new(error);
@@ -153,6 +149,46 @@ mod tests {
             .expect_err("no such table");
 
         assert_eq!(classify(error.into()), Some(Failure::Database));
+    }
+
+    #[derive(Debug, Error)]
+    #[error("sqlite error {0}")]
+    struct Coded(&'static str);
+
+    impl DatabaseError for Coded {
+        fn message(&self) -> &str {
+            "coded"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(self.0.into())
+        }
+
+        fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn StdError + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn only_sqlite_full_is_a_storage_failure() {
+        let failure = |code| Failure::of_code(&Coded(code));
+
+        assert_eq!(failure("13"), Failure::Storage);
+        for code in ["10", "1546", "4618", "4874", "5386"] {
+            assert_eq!(failure(code), Failure::Database, "code {code}");
+        }
     }
 
     #[test]

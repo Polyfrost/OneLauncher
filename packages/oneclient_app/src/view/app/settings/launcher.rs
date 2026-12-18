@@ -16,7 +16,7 @@ use crate::hooks::{
     use_discard_leftovers, use_dispatch, use_launcher, use_leftovers, use_settings_snapshot,
 };
 use crate::i18n::{t, tf};
-use crate::layout::SearchItem;
+use crate::layout::{SearchItem, replace_route};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, note, path_block};
 
@@ -499,7 +499,7 @@ fn confirm_move(
                         .on_press(move |_| {
                             actions.relocate(start.clone());
                             pending.set(None);
-                            let _ = RouterContext::get().replace(Route::Relocating {});
+                            replace_route(Route::Relocating {});
                         })
                         .text(t("oneclient.settings.launcher.move.confirm")),
                 ),

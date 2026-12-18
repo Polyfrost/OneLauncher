@@ -1,3 +1,9 @@
+use std::error::Error as StdError;
+use std::io::ErrorKind;
+
+use sqlx::error::DatabaseError;
+use sqlx::migrate::MigrateError;
+use sqlx::sqlite::SqliteError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -19,3 +25,146 @@ pub enum DbError {
 }
 
 pub(crate) type DbResult<T> = Result<T, DbError>;
+
+const SQLITE_IOERR: i32 = 10;
+const SQLITE_FULL: i32 = 13;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Storage,
+    Database,
+}
+
+impl Failure {
+    pub fn of<'a>(chain: impl IntoIterator<Item = &'a (dyn StdError + 'static)>) -> Option<Self> {
+        let mut found = None;
+        for error in chain {
+            let failure = if let Some(error) = error.downcast_ref::<DbError>() {
+                Self::of_db(error)
+            } else if let Some(error) = error.downcast_ref::<MigrateError>() {
+                Some(Self::of_migrate(error))
+            } else if let Some(error) = error.downcast_ref::<sqlx::Error>() {
+                Some(Self::of_sqlx(error))
+            } else if let Some(error) = error.downcast_ref::<SqliteError>() {
+                Some(Self::of_code(error))
+            } else if let Some(error) = error.downcast_ref::<std::io::Error>() {
+                is_disk_full(error).then_some(Self::Storage)
+            } else {
+                None
+            };
+
+            match failure {
+                Some(Self::Storage) => return Some(Self::Storage),
+                Some(Self::Database) => found = Some(Self::Database),
+                None => {}
+            }
+        }
+        found
+    }
+
+    fn of_db(error: &DbError) -> Option<Self> {
+        match error {
+            DbError::Io(error) => is_disk_full(error).then_some(Self::Storage),
+            DbError::Sqlx(error) => Some(Self::of_sqlx(error)),
+            DbError::Migrate(error) => Some(Self::of_migrate(error)),
+            DbError::NotFound | DbError::InvalidValue { .. } => None,
+        }
+    }
+
+    fn of_migrate(error: &MigrateError) -> Self {
+        match error {
+            MigrateError::Execute(error) | MigrateError::ExecuteMigration(error, _) => {
+                Self::of_sqlx(error)
+            }
+            _ => Self::Database,
+        }
+    }
+
+    fn of_sqlx(error: &sqlx::Error) -> Self {
+        match error {
+            sqlx::Error::Io(error) if is_disk_full(error) => Self::Storage,
+            sqlx::Error::Database(error) => Self::of_code(error.as_ref()),
+            _ => Self::Database,
+        }
+    }
+
+    fn of_code(error: &dyn DatabaseError) -> Self {
+        let storage = error
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| matches!(code & 0xff, SQLITE_IOERR | SQLITE_FULL));
+
+        if storage {
+            Self::Storage
+        } else {
+            Self::Database
+        }
+    }
+}
+
+fn is_disk_full(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::SqlitePool;
+
+    fn classify(error: DbError) -> Option<Failure> {
+        let error: Box<dyn StdError + 'static> = Box::new(error);
+        let mut chain = Vec::new();
+        let mut next: Option<&(dyn StdError + 'static)> = Some(&*error);
+        while let Some(error) = next {
+            chain.push(error);
+            next = error.source();
+        }
+        Failure::of(chain)
+    }
+
+    #[tokio::test]
+    async fn a_full_database_is_a_storage_failure() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.expect("open");
+        sqlx::query("CREATE TABLE demo (data BLOB)")
+            .execute(&pool)
+            .await
+            .expect("create");
+        sqlx::query("PRAGMA max_page_count = 2")
+            .execute(&pool)
+            .await
+            .expect("cap");
+        let error = sqlx::query("INSERT INTO demo VALUES (zeroblob(100000))")
+            .execute(&pool)
+            .await
+            .expect_err("the database is capped");
+
+        assert_eq!(classify(error.into()), Some(Failure::Storage));
+    }
+
+    #[tokio::test]
+    async fn a_broken_query_is_a_database_failure() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.expect("open");
+        let error = sqlx::query("SELECT * FROM missing")
+            .execute(&pool)
+            .await
+            .expect_err("no such table");
+
+        assert_eq!(classify(error.into()), Some(Failure::Database));
+    }
+
+    #[test]
+    fn a_full_disk_is_a_storage_failure() {
+        let error = std::io::Error::from(ErrorKind::StorageFull);
+        assert_eq!(classify(error.into()), Some(Failure::Storage));
+    }
+
+    #[test]
+    fn other_errors_are_not_database_failures() {
+        let error = std::io::Error::from(ErrorKind::PermissionDenied);
+        assert_eq!(classify(error.into()), None);
+        assert_eq!(Failure::of(std::iter::empty()), None);
+    }
+}

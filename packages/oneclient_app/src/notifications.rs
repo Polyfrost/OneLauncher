@@ -584,7 +584,12 @@ impl NotificationState {
             open_cluster: self.open_cluster,
             modpack_confirm: self.modpack_confirm.clone(),
             unpublished_import: self.unpublished_import.clone(),
-            active_toast_entry_ids: self.active_toasts.iter().map(|t| t.entry_id).collect(),
+            // Progress events can arrive after opening the center cleared the stack.
+            active_toast_entry_ids: if center_open {
+                Vec::new()
+            } else {
+                self.active_toast_entry_ids()
+            },
         }
     }
 
@@ -1731,6 +1736,19 @@ mod package_update_tests {
             toast_only: true,
             ..spec(title)
         }
+    }
+
+    #[test]
+    fn progress_arriving_while_the_center_is_open_only_shows_in_the_panel() {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+        let open = state.toggle_center(&mut inbox, false);
+        state.handle_progress(&mut inbox, Uuid::new_v4(), "Importing".into(), 1, 3);
+        let panel = state.snapshot(&inbox, open, None);
+        assert_eq!(panel.inbox.len(), 1);
+        assert!(panel.active_toast_entry_ids.is_empty());
+        let closed = state.snapshot(&inbox, false, None);
+        assert_eq!(closed.active_toast_entry_ids.len(), 1);
     }
 
     #[test]

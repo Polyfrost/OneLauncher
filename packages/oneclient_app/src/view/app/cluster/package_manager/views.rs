@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::PoisonError;
 
 use super::*;
@@ -11,7 +12,7 @@ use oneclient_core::settings::ViewLayout;
 use crate::components::{
     Button, CardLayout, ChevronToggle, ContextMenu, CopyStatus, FilterMenu, FilterOption, Icon,
     IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, PackageEntry, PackageRow, ScrollArea,
-    Segment, SegmentedControl, TextInput, bundled_delete_action, package_context_menu,
+    Segment, SegmentedControl, TextInput, bundled_delete_action, checkbox_with, package_context_menu,
     parse_folder_pack_id, run_guarded, use_shared_delete,
 };
 use crate::hooks::{ClusterAction, PackageCheck, Selection, use_cluster_mutation, use_dispatch};
@@ -469,10 +470,13 @@ pub(super) fn toolbar_bar(
     }
     if local_tab && imports_from_minecraft(content_type) {
         controls.push(
-            minecraft_import_button(cluster_id, content_type, noun_plural, dispatch.clone())
-                .height(Size::px(34.))
-                .font_size(text_size(12.))
-                .into_element(),
+            MinecraftImportButton {
+                cluster_id,
+                content_type,
+                noun_plural,
+                compact: true,
+            }
+            .into_element(),
         );
     }
     controls.push(
@@ -823,32 +827,64 @@ fn imports_from_minecraft(content_type: ContentType) -> bool {
     )
 }
 
-fn import_from_minecraft(
+#[derive(PartialEq)]
+struct MinecraftImportButton {
     cluster_id: i64,
     content_type: ContentType,
     noun_plural: &'static str,
+    compact: bool,
+}
+
+impl Component for MinecraftImportButton {
+    fn render(&self) -> impl IntoElement {
+        let dispatch = use_dispatch();
+        let mut found = use_state(|| None::<Vec<PathBuf>>);
+        let cluster_id = self.cluster_id;
+        let content_type = self.content_type;
+        let noun_plural = self.noun_plural;
+
+        let notify = dispatch.clone();
+        let button = Button::new()
+            .secondary()
+            .on_press(move |_| {
+                list_minecraft_packs(content_type, noun_plural, found, notify.clone());
+            })
+            .child(Icon::new(IconType::FolderDownload).size(14.))
+            .text(t("oneclient.cluster.package_manager.import_minecraft"));
+        let button = if self.compact {
+            button.height(Size::px(34.)).font_size(text_size(12.))
+        } else {
+            button
+        };
+
+        let picker = found.read().clone().map(|files| MinecraftPackPicker {
+            files,
+            noun_plural,
+            on_close: (move |()| found.set(None)).into(),
+            on_import: (move |files: Vec<PathBuf>| {
+                found.set(None);
+                dispatch.import_local_files(
+                    cluster_id,
+                    files.into_iter().map(|path| (path, content_type)).collect(),
+                );
+            })
+            .into(),
+        });
+
+        rect().child(button).maybe_child(picker)
+    }
+}
+
+fn list_minecraft_packs(
+    content_type: ContentType,
+    noun_plural: &'static str,
+    mut found: State<Option<Vec<PathBuf>>>,
     dispatch: Actions,
 ) {
     spawn(async move {
         let listed = off_ui(oneclient_core::vanilla_pack_files(content_type)).await;
         match listed {
-            Ok(Some((folder, files))) if !files.is_empty() => {
-                if let Some(handles) = rfd::AsyncFileDialog::new()
-                    .set_title(t("oneclient.cluster.package_manager.import.picker_title"))
-                    .set_directory(&folder)
-                    .add_filter("ZIP", &["zip"])
-                    .pick_files()
-                    .await
-                {
-                    dispatch.import_local_files(
-                        cluster_id,
-                        handles
-                            .iter()
-                            .map(|handle| (handle.path().to_path_buf(), content_type))
-                            .collect(),
-                    );
-                }
-            }
+            Ok(Some((_, files))) if !files.is_empty() => found.set(Some(files)),
             Ok(Some((folder, _))) => {
                 let folder = folder.display().to_string();
                 dispatch
@@ -880,19 +916,159 @@ fn import_from_minecraft(
     });
 }
 
-fn minecraft_import_button(
-    cluster_id: i64,
-    content_type: ContentType,
+#[derive(PartialEq)]
+struct MinecraftPackPicker {
+    files: Vec<PathBuf>,
     noun_plural: &'static str,
-    dispatch: Actions,
-) -> Button {
-    Button::new()
-        .secondary()
-        .on_press(move |_| {
-            import_from_minecraft(cluster_id, content_type, noun_plural, dispatch.clone());
+    on_close: EventHandler<()>,
+    on_import: EventHandler<Vec<PathBuf>>,
+}
+
+impl Component for MinecraftPackPicker {
+    fn render(&self) -> impl IntoElement {
+        let count = self.files.len();
+        let mut picked = use_state(|| vec![true; count]);
+        let mut generation = use_state(|| 0u32);
+
+        let chosen: Vec<PathBuf> = self
+            .files
+            .iter()
+            .zip(picked.read().iter())
+            .filter(|(_, on)| **on)
+            .map(|(path, _)| path.clone())
+            .collect();
+        let all = chosen.len() == count;
+        let round = *generation.read();
+
+        let mut list = rect().vertical().width(Size::fill()).spacing(10.);
+        for (index, path) in self.files.iter().enumerate() {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            list = list.child(rect().key(format!("{round}-{index}")).child(PackCheck {
+                index,
+                name,
+                picked,
+            }));
+        }
+
+        let close = self.on_close.clone();
+        let dismiss = self.on_close.clone();
+        let cancel = self.on_close.clone();
+        let import = self.on_import.clone();
+        let picked_count = chosen.len();
+
+        OverlayPopup::new()
+            .on_close(move |_| close.call(()))
+            .child(
+                rect()
+                    .width(Size::window_percent(100.))
+                    .height(Size::window_percent(100.))
+                    .on_pointer_press(move |_| dismiss.call(()))
+                    .center()
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::px(480.))
+                            .max_width(Size::window_percent(90.))
+                            .spacing(14.)
+                            .padding(Gaps::new_all(20.))
+                            .corner_radius(rounded(14.))
+                            .background(colors::page_elevated())
+                            .border(border_all_color(1., colors::component_border()))
+                            .on_pointer_press(|e: Event<PointerEventData>| e.stop_propagation())
+                            .child(
+                                rect()
+                                    .vertical()
+                                    .width(Size::fill())
+                                    .spacing(3.)
+                                    .child(
+                                        label()
+                                            .text(t(
+                                                "oneclient.cluster.package_manager.import_minecraft.pick.title",
+                                            ))
+                                            .font_size(text_size(16.))
+                                            .font_weight(FontWeight::SEMI_BOLD)
+                                            .color(colors::fg_primary()),
+                                    )
+                                    .child(
+                                        label()
+                                            .text(tf(
+                                                "oneclient.cluster.package_manager.import_minecraft.pick.body",
+                                                &[&self.noun_plural],
+                                            ))
+                                            .font_size(text_size(12.5))
+                                            .color(colors::fg_secondary()),
+                                    ),
+                            )
+                            .child(
+                                ScrollArea::new()
+                                    .width(Size::fill())
+                                    .height(Size::Inner)
+                                    .max_height(Size::px(320.))
+                                    .child(list),
+                            )
+                            .child(
+                                rect()
+                                    .horizontal()
+                                    .width(Size::fill())
+                                    .content(Content::Flex)
+                                    .cross_align(Alignment::Center)
+                                    .spacing(8.)
+                                    .child(
+                                        Button::new()
+                                            .ghost()
+                                            .on_press(move |_| {
+                                                picked.set(vec![!all; count]);
+                                                *generation.write() += 1;
+                                            })
+                                            .text(t(if all {
+                                                "oneclient.cluster.package_manager.import_minecraft.pick.select_none"
+                                            } else {
+                                                "oneclient.cluster.package_manager.import_minecraft.pick.select_all"
+                                            })),
+                                    )
+                                    .child(rect().width(Size::flex(1.)))
+                                    .child(
+                                        Button::new()
+                                            .ghost()
+                                            .on_press(move |_| cancel.call(()))
+                                            .text(t("oneclient.common.cancel")),
+                                    )
+                                    .child(
+                                        Button::new()
+                                            .primary()
+                                            .disabled(chosen.is_empty())
+                                            .on_press(move |_| import.call(chosen.clone()))
+                                            .text(tf(
+                                                "oneclient.cluster.package_manager.import_minecraft.pick.import",
+                                                &[&picked_count],
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[derive(PartialEq)]
+struct PackCheck {
+    index: usize,
+    name: String,
+    picked: State<Vec<bool>>,
+}
+
+impl Component for PackCheck {
+    fn render(&self) -> impl IntoElement {
+        let index = self.index;
+        let mut picked = self.picked;
+        let mut value = use_state(|| picked.read()[index]);
+        checkbox_with(value, self.name.clone(), move |()| {
+            value.toggle();
+            picked.write()[index] = *value.read();
         })
-        .child(Icon::new(IconType::FolderDownload).size(14.))
-        .text(t("oneclient.cluster.package_manager.import_minecraft"))
+    }
 }
 
 fn open_browser(cluster_id: i64, package_type: &'static str) {
@@ -1478,12 +1654,12 @@ fn local_empty(
                 .horizontal()
                 .spacing(8.)
                 .maybe(imports_from_minecraft(content_type), |row| {
-                    row.child(minecraft_import_button(
+                    row.child(MinecraftImportButton {
                         cluster_id,
                         content_type,
                         noun_plural,
-                        dispatch.clone(),
-                    ))
+                        compact: false,
+                    })
                 })
                 .child(add_from_file_button(cluster_id, content_type, dispatch)),
         )

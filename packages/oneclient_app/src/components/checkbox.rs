@@ -23,6 +23,19 @@ pub fn checkbox_labeled(value: State<bool>, text: impl Into<Box<str>>) -> impl I
     }
 }
 
+pub fn checkbox_with(
+    value: State<bool>,
+    text: impl Into<Box<str>>,
+    on_press: impl Into<EventHandler<()>>,
+) -> impl IntoElement {
+    Check {
+        value,
+        label: Some(text.into()),
+        on_press: on_press.into(),
+        disabled: false,
+    }
+}
+
 #[derive(PartialEq)]
 struct Check {
     value: State<bool>,

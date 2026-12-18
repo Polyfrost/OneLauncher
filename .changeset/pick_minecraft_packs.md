@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# "From Minecraft" lets you pick which packs to copy instead of copying all of them
+# "From Minecraft" shows the packs it found as a checklist so you can pick which ones to copy

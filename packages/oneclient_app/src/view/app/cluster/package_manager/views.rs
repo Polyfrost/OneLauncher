@@ -1062,7 +1062,7 @@ impl Component for ContentBox {
                     .chain(item.copies.iter().filter_map(|copy| copy.hash.as_ref()))
                     .cloned()
                     .collect();
-                (item.package_id.clone(), hashes)
+                (item.row_key(), hashes)
             })
             .collect();
         use_side_effect_with_deps(&copy_groups, move |groups| {
@@ -1112,7 +1112,7 @@ impl Component for ContentBox {
         let selecting = active || selection.modifier_held();
         let selected: Vec<bool> = items
             .iter()
-            .map(|p| selection.is_selected(&p.package_id))
+            .map(|p| selection.is_selected(&p.row_key()))
             .collect();
 
         let row = {
@@ -1120,7 +1120,7 @@ impl Component for ContentBox {
             let order = bulk.order.clone();
             move |i: usize| {
                 let item: PackageEntry = items[i].clone();
-                let key = item.package_id.clone();
+                let key = item.row_key();
                 let for_menu = item.clone();
                 let is_selected = selected[i];
                 let order = order.clone();
@@ -1185,7 +1185,7 @@ impl Component for ContentBox {
                 items
                     .iter()
                     .chain(self.advanced.iter())
-                    .find(|item| &item.package_id == key)
+                    .find(|item| &item.row_key() == key)
             })
             .filter(|item| !item.copies.is_empty())
             .cloned();
@@ -1199,7 +1199,7 @@ impl Component for ContentBox {
                 .chain(item.copies.iter().cloned())
                 .map(|entry| {
                     let for_menu = entry.clone();
-                    let key = entry.package_id.clone();
+                    let key = entry.row_key();
                     rect()
                         .width(Size::fill())
                         .height(Size::px(CARD_H))
@@ -1271,9 +1271,9 @@ impl Component for ContentBox {
 
         let menu_overlay = menu.read().clone().map(|(x, y, item)| {
             let menu_for = if bulk.active() {
-                bulk.menu(x, y, item.package_id.clone())
+                bulk.menu(x, y, item.row_key())
             } else {
-                let key = item.package_id.clone();
+                let key = item.row_key();
                 let on_bundled = (content_type == ContentType::Mod).then(|| {
                     let item = item.clone();
                     let warnings = disable_warnings(&warnings_query);

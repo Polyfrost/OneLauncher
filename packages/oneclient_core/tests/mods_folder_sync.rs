@@ -948,7 +948,6 @@ async fn neoforge_jar(path: &std::path::Path, mod_id: &str, extra: &str) -> Vec<
 
 enum BridgeJar {
     Kilt,
-    Connector,
 }
 
 impl BridgeJar {
@@ -963,11 +962,6 @@ impl BridgeJar {
                     std::fs::read(&scratch).unwrap(),
                 )
             }
-            Self::Connector => (
-                "connector-2.0.0.jar",
-                "u58R1TMW",
-                neoforge_jar(&scratch, "connectormod", "").await,
-            ),
         };
         std::fs::remove_file(&scratch).unwrap();
         out
@@ -995,7 +989,6 @@ async fn seed_bridge_cluster(
         .create(&global, CreateClusterOptions::new(name, "1.21.1", loader))
         .await
         .unwrap();
-    let game_dir = cluster.game_dir().unwrap();
     let cluster_dir = cluster.dir().unwrap();
     let ctx = state.services.content();
     let import = async |file_name: &str, bytes: Vec<u8>| {
@@ -1158,7 +1151,7 @@ async fn without_a_bridge_a_new_build_replaces_the_old_one() {
     let seeded = seed_bridge_cluster(&state, "Plain", GameLoader::Fabric, None).await;
 
     let after = install_keeping(&state, &seeded, &seeded.neoforge, GameLoader::NeoForge).await;
-    assert_eq!(after, [seeded.neoforge.clone()]);
+    assert_eq!(after, std::slice::from_ref(&seeded.neoforge));
 }
 #[tokio::test]
 async fn kilt_keeps_both_builds_of_a_mod_in_the_mods_folder() {
@@ -1174,30 +1167,87 @@ async fn kilt_keeps_both_builds_of_a_mod_in_the_mods_folder() {
 }
 
 #[tokio::test]
-async fn connector_keeps_both_builds_of_a_mod_in_the_mods_folder() {
-    let _shared_dir = SHARED_DIR.lock().await;
-    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-
-    let files = bridge_cluster(
-        &state,
-        "Connector",
-        GameLoader::NeoForge,
-        Some(BridgeJar::Connector),
-    )
-    .await;
-
-    assert_eq!(
-        files,
-        ["connector-2.0.0.jar", "rl-fabric.jar", "rl-neoforge.jar"]
-    );
-}
-
-#[tokio::test]
-async fn without_a_bridge_only_the_newest_build_of_a_mod_is_loaded() {
+async fn without_a_bridge_only_the_build_the_cluster_can_load_stays_on() {
     let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
 
     let files = bridge_cluster(&state, "Plain", GameLoader::Fabric, None).await;
 
-    assert_eq!(files, ["rl-neoforge.jar"]);
+    assert_eq!(files, ["rl-fabric.jar"]);
+}
+
+async fn mods_folder(state: &LauncherState, cluster: &Cluster) -> Vec<String> {
+    let game_dir = cluster.game_dir().unwrap();
+    materialize_content(&state.services, &state.bundles, cluster, &game_dir, true, false)
+        .await
+        .unwrap();
+    let mut files: Vec<String> = std::fs::read_dir(cluster.dir().unwrap().join("mods"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    dematerialize_content(&state.services, cluster, &game_dir)
+        .await
+        .unwrap();
+    files
+}
+
+#[tokio::test]
+async fn both_builds_land_in_the_mods_folder_when_they_share_a_file_name() {
+    use oneclient_db::dao::artifact as artifact_dao;
+
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let seeded =
+        seed_bridge_cluster(&state, "Kilt", GameLoader::Fabric, Some(BridgeJar::Kilt)).await;
+    let ctx = state.services.content();
+    let row = PackageStore::get_cluster(seeded.cluster.id, &ctx)
+        .await
+        .unwrap();
+    let neoforge = artifact_dao::get_artifact_by_hash(&state.services.db, &seeded.neoforge)
+        .await
+        .unwrap()
+        .unwrap();
+
+    PackageStore::link_artifact(&neoforge, &row, Some("RL-Fabric.jar"), &ctx)
+        .await
+        .unwrap();
+
+    let twin = format!("RL-Fabric-{}.jar", &seeded.neoforge[..8]);
+    assert_eq!(
+        mods_folder(&state, &seeded.cluster).await,
+        ["Kilt-21.1.21.jar".to_string(), twin, "rl-fabric.jar".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn removing_kilt_keeps_the_build_the_cluster_can_load() {
+    use oneclient_db::dao::artifact as artifact_dao;
+
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let seeded =
+        seed_bridge_cluster(&state, "Kilt", GameLoader::Fabric, Some(BridgeJar::Kilt)).await;
+    let ctx = state.services.content();
+    let kilt = PackageStore::list_linked_artifacts(seeded.cluster.id, &ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|link| link.project_id.as_deref() == Some("t87XZEqv"))
+        .unwrap();
+    artifact_dao::unlink_cluster_artifact(&state.services.db, seeded.cluster.id, &kilt.hash)
+        .await
+        .unwrap();
+
+    let switched_off =
+        oneclient_content::packages::reconcile_duplicate_activity(seeded.cluster.id, &ctx)
+            .await
+            .unwrap();
+
+    assert_eq!(
+        switched_off,
+        std::slice::from_ref(&seeded.neoforge),
+        "the newer NeoForge build only ran through Kilt"
+    );
+    assert_eq!(mods_folder(&state, &seeded.cluster).await, ["rl-fabric.jar"]);
 }

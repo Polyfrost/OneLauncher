@@ -2417,7 +2417,6 @@ mod tests {
     #[test]
     fn both_loader_builds_of_a_mod_under_kilt_are_not_duplicates() {
         use oneclient_common::domain::GameLoader;
-        use oneclient_content::packages::bridge::Bridge;
 
         let link = |hash: &str| LinkedArtifactInfo {
             hash: hash.into(),
@@ -2450,9 +2449,9 @@ mod tests {
             ("neoforge".to_string(), meta(GameLoader::NeoForge)),
         ]);
 
-        let kilt = Bridging::new(GameLoader::Fabric, "1.21.1", Bridge::Kilt.bit());
+        let kilt = Bridging::new(GameLoader::Fabric, "1.21.1", true);
         assert!(duplicate_losers(&all, &metas, &kilt).is_empty());
-        let plain = Bridging::new(GameLoader::Fabric, "1.21.1", 0);
+        let plain = Bridging::new(GameLoader::Fabric, "1.21.1", false);
         assert_eq!(duplicate_losers(&all, &metas, &plain).len(), 1);
     }
 

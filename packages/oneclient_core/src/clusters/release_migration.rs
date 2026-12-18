@@ -800,7 +800,11 @@ pub async fn migrate_release_packages(
     }
 
     let bridging = match PackageStore::get_cluster(target.id, &content).await {
-        Ok(cluster) => Bridging::of(&cluster),
+        Ok(cluster) => Bridging::load(&cluster, &content).await,
+        Err(err) => Err(err),
+    };
+    let bridging = match bridging {
+        Ok(bridging) => bridging,
         Err(err) => {
             tracing::warn!(error = %err, "could not read the target's bridges, leaving bridged builds out");
             Bridging::none()

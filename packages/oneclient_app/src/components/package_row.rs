@@ -115,6 +115,13 @@ pub fn parse_folder_pack_id(id: &str) -> Option<(&str, bool)> {
 }
 
 impl PackageEntry {
+    pub fn row_key(&self) -> String {
+        match self.bridged {
+            Some(loader) => format!("{}@{loader}", self.package_id),
+            None => self.package_id.clone(),
+        }
+    }
+
     pub fn folder_pack(&self) -> Option<(&str, bool)> {
         (self.package_id.starts_with("folder:") && self.hash.is_none() && !self.is_remote())
             .then_some((self.file_name.as_str(), self.enabled))

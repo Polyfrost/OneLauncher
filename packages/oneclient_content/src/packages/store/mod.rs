@@ -22,11 +22,11 @@ use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bundle as bundle_dao,
     package_metadata as meta_dao,
 };
-use oneclient_db::models::{ArtifactRow, ClusterRow, SeenStatus};
+use oneclient_db::models::{ArtifactRow, ClusterArtifactRow, ClusterRow, SeenStatus};
 
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 // `paths` alone is this module's own cache-path helpers
-use super::bridge::{Bridging, PackageKey};
+use super::bridge::{Bridge, Bridging, PackageKey};
 use super::error::PackageError;
 use super::file_identity::FileIdentity;
 use super::types::{
@@ -62,7 +62,8 @@ impl PackageStore {
     ) -> ContentResult<bool> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
         ensure_takes_mods(project.content_type, &cluster)?;
-        Ok(ensure_compatible(project, version, &cluster).is_ok())
+        let bridging = Bridging::load(&cluster, ctx).await?;
+        Ok(ensure_compatible(project, version, &cluster, bridging).is_ok())
     }
 
     #[tracing::instrument(level = "debug", skip(ctx))]
@@ -145,14 +146,15 @@ impl PackageStore {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
         if !skip_compatibility {
-            ensure_compatible(project, version, &cluster)?;
+            let bridging = Bridging::load(&cluster, ctx).await?;
+            ensure_compatible(project, version, &cluster, bridging)?;
         }
 
         let artifact =
             Self::download_and_cache(provider_id, project, version, force_download, child, ctx)
                 .await?;
 
-        let (enabled, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
+        let (link, added_at) = Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
         Self::replace_other_versions(
             &cluster,
@@ -163,8 +165,8 @@ impl PackageStore {
         )
         .await?;
 
-        let live = if enabled {
-            link::try_link_materialized(&cluster, &artifact, &artifact.file_name).await
+        let live = if link.enabled != 0 {
+            link::try_link_materialized(&cluster, &artifact, &link.cluster_file_name).await
         } else {
             LiveSync::Skipped
         };
@@ -192,7 +194,7 @@ impl PackageStore {
         )
         .await?;
 
-        let bridging = Bridging::of(cluster);
+        let bridging = Bridging::load(cluster, ctx).await?;
         let kept = PackageKey::new(
             provider,
             project_id,
@@ -293,7 +295,7 @@ impl PackageStore {
     ) -> ContentResult<bool> {
         Self::link_artifact_recording_addition(artifact, cluster, cluster_file_name, ctx)
             .await
-            .map(|(enabled, _)| enabled)
+            .map(|(link, _)| link.enabled != 0)
     }
 
     async fn link_artifact_recording_addition(
@@ -301,16 +303,49 @@ impl PackageStore {
         cluster: &ClusterRow,
         cluster_file_name: Option<&str>,
         ctx: &ContentCtx,
-    ) -> ContentResult<(bool, Option<String>)> {
+    ) -> ContentResult<(ClusterArtifactRow, Option<String>)> {
         let content_type = ContentType::from_repr(artifact.content_type as u8);
         ensure_mods_unlocked(cluster.id, content_type, ctx).await?;
 
         let name = cluster_file_name.unwrap_or(&artifact.file_name);
+        let name = Self::name_beside_bridged_twin(artifact, cluster, name, ctx).await?;
 
-        let (link, added_at) =
-            artifact_dao::link_cluster_artifact_recording_addition(&ctx.db, cluster.id, &artifact.hash, name).await?;
+        Ok(artifact_dao::link_cluster_artifact_recording_addition(&ctx.db, cluster.id, &artifact.hash, &name).await?)
+    }
 
-        Ok((link.enabled != 0, added_at))
+    async fn name_beside_bridged_twin(
+        artifact: &ArtifactRow,
+        cluster: &ClusterRow,
+        name: &str,
+        ctx: &ContentCtx,
+    ) -> ContentResult<String> {
+        if artifact.content_type != ContentType::Mod as i64 {
+            return Ok(name.to_string());
+        }
+        let bridging = Bridging::load(cluster, ctx).await?;
+        if !bridging.any() {
+            return Ok(name.to_string());
+        }
+        let side = |loaders: Option<&str>| {
+            bridging
+                .bridged_loader_of(ContentType::Mod, loaders)
+                .and_then(Bridge::carrying)
+        };
+        let own = artifact_dao::get_release_by_hash(&ctx.db, &artifact.hash).await?;
+        let own_side = side(own.as_ref().map(|release| release.mc_loaders.as_str()));
+        let taken = artifact_dao::list_cluster_artifacts_detailed(&ctx.db, cluster.id)
+            .await?
+            .into_iter()
+            .any(|row| {
+                row.hash != artifact.hash
+                    && row.cluster_file_name.eq_ignore_ascii_case(name)
+                    && side(row.mc_loaders.as_deref()) != own_side
+            });
+        Ok(if taken {
+            twin_file_name(name, &artifact.hash)
+        } else {
+            name.to_string()
+        })
     }
 
     #[tracing::instrument(level = "debug", skip(artifact, ctx), fields(hash = %artifact.hash))]
@@ -366,11 +401,18 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<(Bridging, Vec<LinkedArtifactInfo>)> {
         let rows = artifact_dao::list_cluster_artifacts_detailed(&ctx.db, cluster_id).await?;
+        let kilt = rows.iter().any(|row| {
+            row.provider
+                .and_then(|p| ProviderId::from_repr(p as u8))
+                .zip(row.project_id.as_deref())
+                .and_then(|(provider, project_id)| Bridge::of_project(provider, project_id))
+                .is_some()
+        });
         let bridging = rows.first().map_or_else(Bridging::none, |row| {
             Bridging::new(
                 GameLoader::from_repr(row.cluster_loader as u8).unwrap_or(GameLoader::Vanilla),
                 &row.cluster_version,
-                row.cluster_bridges,
+                kilt,
             )
         });
 
@@ -983,10 +1025,19 @@ async fn row_to_cached(row: ArtifactRow, ctx: &ContentCtx) -> ContentResult<Cach
     })
 }
 
+fn twin_file_name(name: &str, hash: &str) -> String {
+    let tag = hash.get(..8).unwrap_or(hash);
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem}-{tag}.{ext}"),
+        _ => format!("{name}-{tag}"),
+    }
+}
+
 fn ensure_compatible(
     project: &ProjectDetail,
     version: &VersionDetail,
     cluster: &ClusterRow,
+    bridging: Bridging,
 ) -> ContentResult<()> {
     ensure_takes_mods(project.content_type, cluster)?;
 
@@ -1003,7 +1054,7 @@ fn ensure_compatible(
                 .loaders
                 .iter()
                 .any(|l| cluster_loader.compatible_with(*l))
-            && Bridging::of(cluster)
+            && bridging
                 .bridged_loader(project.content_type, &version.loaders)
                 .is_none()
         {
@@ -1098,7 +1149,6 @@ mod tests {
             tags: "[]".into(),
             cover_path: None,
             takes_bundles: 0,
-            bridges: 0,
         }
     }
 
@@ -1108,6 +1158,7 @@ mod tests {
             &project(ContentType::ResourcePack),
             &version(vec![GameLoader::Vanilla], vec!["1.21.4"]),
             &cluster(GameLoader::Fabric, "1.21.4"),
+            Bridging::none(),
         );
 
         assert!(result.is_ok(), "resource packs are not bound to the loader");
@@ -1119,6 +1170,7 @@ mod tests {
             &project(ContentType::Mod),
             &version(vec![GameLoader::Forge], vec!["1.21.4"]),
             &cluster(GameLoader::Fabric, "1.21.4"),
+            Bridging::none(),
         );
 
         assert!(matches!(
@@ -1133,6 +1185,7 @@ mod tests {
             &project(ContentType::ResourcePack),
             &version(vec![GameLoader::Vanilla], vec!["1.7.10"]),
             &cluster(GameLoader::Fabric, "1.21.4"),
+            Bridging::none(),
         );
 
         assert!(matches!(

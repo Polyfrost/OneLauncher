@@ -429,7 +429,6 @@ fn screening_target(
         tags: String::new(),
         cover_path: None,
         takes_bundles: 0,
-        bridges: 0,
     }
 }
 

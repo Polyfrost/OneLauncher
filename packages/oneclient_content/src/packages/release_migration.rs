@@ -171,7 +171,7 @@ pub async fn migration_check(
         candidates,
         mc_version,
         loader,
-        Bridging::new(loader, mc_version, 0),
+        Bridging::new(loader, mc_version, false),
         ctx,
     )
     .await
@@ -324,7 +324,7 @@ pub async fn has_packages_to_migrate(
     }
     let target = PackageStore::get_cluster(target_cluster_id, ctx).await?;
     let present = target_projects(target_cluster_id, bundles, ctx).await?;
-    let bridging = Bridging::of(&target);
+    let bridging = Bridging::of(&target, present.kilt);
     Ok(candidates
         .iter()
         .any(|candidate| !present.holds(candidate, &bridging)))
@@ -333,6 +333,7 @@ pub async fn has_packages_to_migrate(
 struct Present {
     native: HashSet<String>,
     bridged: HashSet<String>,
+    kilt: bool,
 }
 
 impl Present {
@@ -380,6 +381,13 @@ async fn target_projects(
     ctx: &ContentCtx,
 ) -> ContentResult<Present> {
     let linked = PackageStore::list_linked_artifacts(target_cluster_id, ctx).await?;
+    let kilt = linked.iter().any(|linked| {
+        linked
+            .provider
+            .zip(linked.project_id.as_deref())
+            .and_then(|(provider, project_id)| Bridge::of_project(provider, project_id))
+            .is_some()
+    });
     let (bridged, native): (Vec<_>, Vec<_>) = linked
         .into_iter()
         .partition(|linked| linked.bridged.is_some());
@@ -408,6 +416,7 @@ async fn target_projects(
     Ok(Present {
         native: projects,
         bridged,
+        kilt,
     })
 }
 
@@ -590,7 +599,7 @@ async fn plan_release_migration_cached(
     let target = PackageStore::get_cluster(target_cluster_id, ctx).await?;
     let present = target_projects(target_cluster_id, bundles, ctx).await?;
 
-    let bridging = Bridging::of(&target);
+    let bridging = Bridging::of(&target, present.kilt);
     let candidates: Vec<Candidate> = migratable_candidates(source_cluster_id, ctx)
         .await?
         .into_iter()
@@ -643,7 +652,7 @@ async fn evaluate_candidates(
         candidates,
         &target.mc_version,
         target_loader,
-        Bridging::of(target),
+        Bridging::of(target, present.kilt),
         ctx,
     )
     .await
@@ -753,7 +762,7 @@ async fn resolve_migration_packages(
     ctx: &ContentCtx,
     mut evaluation: Evaluation,
 ) -> Evaluation {
-    let bridging = Bridging::of(target).with_bridges(
+    let bridging = Bridging::of(target, present.kilt).with_bridges(
         offered
             .iter()
             .filter_map(|package| Bridge::of_project(package.provider, &package.project_id)),
@@ -849,7 +858,7 @@ async fn resolve_migration_packages(
     }
     dependencies.retain(|dependency| !dependency.required_by.is_empty());
 
-    let carried = Bridging::of(target).with_bridges(
+    let carried = Bridging::of(target, present.kilt).with_bridges(
         evaluation
             .packages
             .iter()
@@ -1283,9 +1292,9 @@ mod tests {
             enabled: true,
             bridged: Some(GameLoader::NeoForge),
         };
-        let kilt = Bridging::new(GameLoader::Fabric, "1.21.1", Bridge::Kilt.bit());
-        let plain = Bridging::new(GameLoader::Fabric, "1.21.1", 0);
-        let neoforge = Bridging::new(GameLoader::NeoForge, "1.21.1", 0);
+        let kilt = Bridging::new(GameLoader::Fabric, "1.21.1", true);
+        let plain = Bridging::new(GameLoader::Fabric, "1.21.1", false);
+        let neoforge = Bridging::new(GameLoader::NeoForge, "1.21.1", false);
 
         assert_eq!(
             Side::of(&candidate, &kilt),
@@ -1304,8 +1313,6 @@ mod tests {
 
     #[test]
     fn a_bridged_build_is_present_only_as_a_bridged_build() {
-        use crate::packages::bridge::Bridge;
-
         let candidate = |bridged| Candidate {
             hash: "h".into(),
             provider: ProviderId::Modrinth,
@@ -1318,15 +1325,17 @@ mod tests {
             enabled: true,
             bridged,
         };
-        let kilt = Bridging::new(GameLoader::Fabric, "1.21.1", Bridge::Kilt.bit());
+        let kilt = Bridging::new(GameLoader::Fabric, "1.21.1", true);
         let project = HashSet::from(["p".to_string()]);
         let native_only = Present {
             native: project.clone(),
             bridged: HashSet::new(),
+            kilt: true,
         };
         let bridged_only = Present {
             native: HashSet::new(),
             bridged: project,
+            kilt: true,
         };
         let native = candidate(None);
         let bridged = candidate(Some(GameLoader::NeoForge));

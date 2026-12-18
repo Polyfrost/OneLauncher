@@ -828,10 +828,10 @@ impl Component for PackageManager {
             .iter()
             .chain(advanced.iter().filter(|_| section.expanded()))
             .collect();
-        let order: Vec<String> = shown.iter().map(|p| p.package_id.clone()).collect();
+        let order: Vec<String> = shown.iter().map(|p| p.row_key()).collect();
         let chosen: Vec<PackageEntry> = shown
             .into_iter()
-            .filter(|p| selection.is_selected(&p.package_id))
+            .filter(|p| selection.is_selected(&p.row_key()))
             .cloned()
             .collect();
         let deletable: Vec<String> = chosen
@@ -1332,6 +1332,7 @@ mod tests {
             [(Some("rl-fabric"), true), (Some("rl-neoforge"), false)]
         );
         assert_eq!(rows[1].bridged, Some(GameLoader::NeoForge));
+        assert_ne!(rows[0].row_key(), rows[1].row_key());
     }
 
     #[test]

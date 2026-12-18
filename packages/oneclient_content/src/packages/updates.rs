@@ -297,7 +297,7 @@ async fn latest_for(
     ctx: &ContentCtx,
 ) -> ContentResult<Option<(String, String)>> {
     let provider = ctx.providers.get(candidate.provider)?;
-    let bridging = Bridging::of(cluster);
+    let bridging = Bridging::load(cluster, ctx).await?;
     let Some(latest) = pick_version_where(
         provider,
         &candidate.project_id,

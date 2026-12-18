@@ -57,7 +57,7 @@ pub async fn resolve_required(
 
     let provider = ctx.providers.get(provider_id)?;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    let bridging = Bridging::of(&cluster);
+    let bridging = Bridging::load(&cluster, ctx).await?;
     let bridged = bridging.bridged_loader(ContentType::Mod, &root.loaders);
     let side = bridged.and_then(Bridge::carrying);
     let cluster = resolve_as(&cluster, bridged);
@@ -741,7 +741,6 @@ mod tests {
             tags: "[]".into(),
             cover_path: None,
             takes_bundles: 0,
-            bridges: 0,
         }
     }
 

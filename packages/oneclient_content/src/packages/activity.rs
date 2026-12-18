@@ -1,12 +1,16 @@
 //! `cluster_artifacts` is unique on `(cluster_id, hash)` so duplicate versions
 //! of one package are legal rows
-//! the newest stays enabled the rest are switched off rather than unlinked
+//! the newest copy the cluster can load stays enabled the rest are switched off
+//! rather than unlinked
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+use oneclient_common::domain::{ContentType, GameLoader};
+use oneclient_db::dao::artifact as artifact_dao;
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::bridge::PackageKey;
+use crate::packages::bridge::{Bridging, PackageKey};
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -21,10 +25,11 @@ pub async fn reconcile_duplicate_activity(
     cluster_id: i64,
     ctx: &ContentCtx,
 ) -> ContentResult<Vec<String>> {
-    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+    let (bridging, linked) = PackageStore::list_linked_with_bridging(cluster_id, ctx).await?;
+    let unloadable = unloadable_duplicates(cluster_id, bridging, &linked, ctx).await?;
     let mut switched_off = Vec::new();
 
-    for hash in duplicates_to_disable(&linked) {
+    for hash in duplicates_to_disable(&linked, &unloadable) {
         tracing::info!(
             cluster_id,
             %hash,
@@ -38,7 +43,56 @@ pub async fn reconcile_duplicate_activity(
     Ok(switched_off)
 }
 
-fn duplicates_to_disable(linked: &[LinkedArtifactInfo]) -> Vec<String> {
+async fn unloadable_duplicates(
+    cluster_id: i64,
+    bridging: Bridging,
+    linked: &[LinkedArtifactInfo],
+    ctx: &ContentCtx,
+) -> ContentResult<HashSet<String>> {
+    let contested: HashSet<String> = group_duplicates(linked)
+        .into_iter()
+        .filter(|(_, copies)| copies.iter().filter(|copy| copy.enabled).count() > 1)
+        .flat_map(|(_, copies)| copies.into_iter().map(|copy| copy.hash))
+        .collect();
+    let projects: HashSet<_> = linked
+        .iter()
+        .filter(|info| info.content_type == ContentType::Mod && contested.contains(&info.hash))
+        .filter_map(|info| Some((info.provider?, info.project_id.clone()?)))
+        .collect();
+
+    let mut unloadable = HashSet::new();
+    for (provider, project_id) in projects {
+        let builds = artifact_dao::list_cluster_project_loaders(
+            &ctx.db,
+            cluster_id,
+            provider as i64,
+            &project_id,
+        )
+        .await?
+        .into_iter()
+        .map(|(hash, loaders)| (hash, serde_json::from_str(&loaders).unwrap_or_default()))
+        .collect();
+        unloadable.extend(unloadable_builds(bridging, builds));
+    }
+    Ok(unloadable)
+}
+
+fn unloadable_builds(bridging: Bridging, builds: Vec<(String, Vec<GameLoader>)>) -> Vec<String> {
+    if builds.iter().all(|(_, loaders)| *loaders == builds[0].1) {
+        return Vec::new();
+    }
+    builds
+        .into_iter()
+        .filter(|(_, loaders)| {
+            !loaders.is_empty()
+                && !loaders.iter().any(|loader| bridging.loads_natively(*loader))
+                && bridging.bridged_loader(ContentType::Mod, loaders).is_none()
+        })
+        .map(|(hash, _)| hash)
+        .collect()
+}
+
+fn duplicates_to_disable(linked: &[LinkedArtifactInfo], unloadable: &HashSet<String>) -> Vec<String> {
     let mut out = Vec::new();
 
     for (_, copies) in group_duplicates(linked) {
@@ -47,7 +101,8 @@ fn duplicates_to_disable(linked: &[LinkedArtifactInfo]) -> Vec<String> {
             continue;
         }
 
-        let Some(winner) = newest(live.iter().copied()) else {
+        let loadable = live.iter().copied().filter(|copy| !unloadable.contains(&copy.hash));
+        let Some(winner) = newest(loadable).or_else(|| newest(live.iter().copied())) else {
             continue;
         };
 
@@ -95,7 +150,7 @@ fn newest<'a>(copies: impl IntoIterator<Item = &'a Copy>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
+    use oneclient_common::domain::ProviderId;
     use oneclient_db::models::SeenStatus;
 
     fn info(
@@ -184,21 +239,27 @@ mod tests {
 
     #[test]
     fn the_newest_live_copy_survives_and_the_rest_go_quiet() {
-        let mut disable = duplicates_to_disable(&[
+        let mut disable = duplicates_to_disable(
+            &[
             info(Some("sodium"), "old", true, Some("2026-01-01T00:00:00Z")),
             info(Some("sodium"), "new", true, Some("2026-06-01T00:00:00Z")),
             info(Some("sodium"), "middle", true, Some("2026-03-01T00:00:00Z")),
-        ]);
+            ],
+            &HashSet::new(),
+        );
         disable.sort();
         assert_eq!(disable, vec!["middle".to_string(), "old".to_string()]);
     }
 
     #[test]
     fn a_copy_that_is_already_off_is_not_counted_as_a_conflict() {
-        let disable = duplicates_to_disable(&[
+        let disable = duplicates_to_disable(
+            &[
             info(Some("sodium"), "live", true, Some("2026-01-01T00:00:00Z")),
             info(Some("sodium"), "off", false, Some("2026-06-01T00:00:00Z")),
-        ]);
+            ],
+            &HashSet::new(),
+        );
 
         assert!(
             disable.is_empty(),
@@ -208,7 +269,8 @@ mod tests {
 
     #[test]
     fn the_user_disabling_the_newest_copy_is_left_standing() {
-        let disable = duplicates_to_disable(&[
+        let disable = duplicates_to_disable(
+            &[
             info(Some("sodium"), "chosen", true, Some("2026-01-01T00:00:00Z")),
             info(
                 Some("sodium"),
@@ -216,7 +278,9 @@ mod tests {
                 false,
                 Some("2026-06-01T00:00:00Z"),
             ),
-        ]);
+            ],
+            &HashSet::new(),
+        );
 
         assert!(
             disable.is_empty(),
@@ -227,10 +291,13 @@ mod tests {
 
     #[test]
     fn a_project_with_no_live_copy_at_all_is_left_alone() {
-        let disable = duplicates_to_disable(&[
+        let disable = duplicates_to_disable(
+            &[
             info(Some("sodium"), "a", false, Some("2026-01-01T00:00:00Z")),
             info(Some("sodium"), "b", false, Some("2026-06-01T00:00:00Z")),
-        ]);
+            ],
+            &HashSet::new(),
+        );
 
         assert!(disable.is_empty());
     }
@@ -255,7 +322,8 @@ mod tests {
 
     #[test]
     fn a_bridged_build_is_its_own_package() {
-        let disable = duplicates_to_disable(&[
+        let disable = duplicates_to_disable(
+            &[
             info(Some("rl"), "rl-fabric", true, Some("2026-01-01T00:00:00Z")),
             bridged(
                 info(
@@ -266,7 +334,9 @@ mod tests {
                 ),
                 GameLoader::NeoForge,
             ),
-        ]);
+            ],
+            &HashSet::new(),
+        );
 
         assert!(
             disable.is_empty(),
@@ -276,7 +346,8 @@ mod tests {
 
     #[test]
     fn two_bridged_builds_still_resolve_to_the_newest() {
-        let mut disable = duplicates_to_disable(&[
+        let mut disable = duplicates_to_disable(
+            &[
             info(Some("rl"), "rl-fabric", true, Some("2026-01-01T00:00:00Z")),
             bridged(
                 info(
@@ -296,9 +367,51 @@ mod tests {
                 ),
                 GameLoader::Forge,
             ),
-        ]);
+            ],
+            &HashSet::new(),
+        );
         disable.sort();
 
         assert_eq!(disable, vec!["rl-forge-old".to_string()]);
+    }
+
+    #[test]
+    fn a_build_the_cluster_cannot_load_loses_to_an_older_one_it_can() {
+        let unloadable = HashSet::from(["rl-neoforge".to_string()]);
+        let disable = duplicates_to_disable(
+            &[
+                info(Some("rl"), "rl-fabric", true, Some("2026-01-01T00:00:00Z")),
+                info(Some("rl"), "rl-neoforge", true, Some("2026-06-01T00:00:00Z")),
+            ],
+            &unloadable,
+        );
+
+        assert_eq!(
+            disable,
+            vec!["rl-neoforge".to_string()],
+            "with Kilt gone the Fabric build must stay on"
+        );
+    }
+
+    #[test]
+    fn only_a_build_for_another_loader_counts_as_unloadable() {
+        let fabric = Bridging::new(GameLoader::Fabric, "1.21.1", false);
+        let builds = |a: &[GameLoader], b: &[GameLoader]| {
+            vec![("a".to_string(), a.to_vec()), ("b".to_string(), b.to_vec())]
+        };
+
+        assert_eq!(
+            unloadable_builds(fabric, builds(&[GameLoader::Fabric], &[GameLoader::NeoForge])),
+            ["b"]
+        );
+        assert!(
+            unloadable_builds(fabric, builds(&[GameLoader::NeoForge], &[GameLoader::NeoForge]))
+                .is_empty(),
+            "versions of one build keep newest-wins"
+        );
+        assert!(
+            unloadable_builds(fabric, builds(&[GameLoader::Fabric], &[])).is_empty(),
+            "a copy with no recorded loaders is not judged"
+        );
     }
 }

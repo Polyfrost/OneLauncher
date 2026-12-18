@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use freya::prelude::spawn_in_window;
+use freya::prelude::{spawn_global, spawn_in_window};
 use freya::query::{QueriesStorage, Query, QueryCapability, UseQuery, use_query};
 use notify::{Event, EventKind};
 use oneclient_core::{ClusterError, DataPackInfo, LEVEL_DAT, LauncherError, WORLD_ICON, WorldInfo};
@@ -149,6 +149,29 @@ pub fn spawn_world_task(
     });
 }
 
+pub fn spawn_world_imports(dispatch: crate::Actions, cluster_id: i64, zips: Vec<PathBuf>) {
+    spawn_global(async move {
+        dispatch
+            .notify(crate::i18n::t("oneclient.cluster.worlds.import.busy"))
+            .toast_only()
+            .send();
+        for zip in zips {
+            match import_world_zip(cluster_id, zip).await {
+                Ok(name) => dispatch
+                    .notify(crate::i18n::t("oneclient.cluster.worlds.import.done"))
+                    .body(name)
+                    .toast_only()
+                    .send(),
+                Err(err) => dispatch
+                    .notify(crate::i18n::t("oneclient.cluster.worlds.import.failed"))
+                    .body(err.to_string())
+                    .error()
+                    .send(),
+            }
+        }
+    });
+}
+
 pub async fn invalidate_world_contents(cluster_id: i64, world: String) {
     QueriesStorage::<WorldDataPacksQuery>::invalidate_all().await;
     QueriesStorage::<WorldSizeQuery>::invalidate_matching(WorldSizeKeys { cluster_id, world })
@@ -172,6 +195,18 @@ pub async fn add_world_datapacks(
     let cluster = state.clusters.get(cluster_id).await?;
     let result = oneclient_core::add_world_datapacks(&cluster, &world, &files).await;
     invalidate_world_contents(cluster_id, world).await;
+    Ok(result?)
+}
+
+pub async fn import_world_zip(cluster_id: i64, zip: PathBuf) -> Result<String, LauncherError> {
+    let _write = oneclient_core::busy::ClusterWrite::take(cluster_id);
+    let state = crate::launcher::state()?;
+    let cluster = state.clusters.get(cluster_id).await?;
+    let result =
+        tokio::spawn(async move { oneclient_core::import_world_zip(&cluster, &zip).await })
+            .await
+            .map_err(std::io::Error::other)?;
+    QueriesStorage::<ClusterWorldsQuery>::invalidate_all().await;
     Ok(result?)
 }
 

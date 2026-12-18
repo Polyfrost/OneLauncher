@@ -7,6 +7,10 @@ use crate::cluster::Cluster;
 use crate::error::ClusterResult;
 use crate::pack_meta::{parse_description, read_pack_meta, store_pack_icon};
 
+mod import;
+
+pub use import::{WORLD_STAGING_PREFIX, import_world_zip, is_world_zip, world_zip_size};
+
 pub(crate) const SAVES_DIR: &str = "saves";
 const DATAPACKS_DIR: &str = "datapacks";
 pub const LEVEL_DAT: &str = "level.dat";
@@ -22,6 +26,8 @@ pub enum WorldsError {
     NotFound(String),
     #[error("failed to move to trash: {0}")]
     Trash(String),
+    #[error("{0} must contain exactly one world (a folder with level.dat)")]
+    NotAWorld(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,4 +263,3 @@ async fn zip_meta(path: &Path) -> (Option<String>, Option<PackIcon>) {
     };
     (pack.description, icon)
 }
-

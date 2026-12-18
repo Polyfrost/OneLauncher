@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Instant;
 
 use chrono::DateTime;
@@ -20,8 +21,8 @@ use crate::error::ContentResult;
 use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
-    CachedCopy, DownloadMeta, LiveSync, PackageStore, cached_copy, drop_unmanaged_mod,
-    evict_if_unused, try_unlink_materialized,
+    CachedCopy, DownloadMeta, LiveSync, LocalImportReport, PackageStore, cached_copy,
+    drop_unmanaged_mod, evict_if_unused, try_unlink_materialized,
 };
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -1684,6 +1685,35 @@ pub async fn set_artifact_enabled_to(
     }
 
     Ok(live)
+}
+
+#[tracing::instrument(level = "debug", skip(files, ctx), fields(files = files.len()))]
+pub async fn import_local_files_enabled(
+    files: &[(PathBuf, ContentType)],
+    cluster_id: i64,
+    ctx: &ContentCtx,
+) -> ContentResult<(LocalImportReport, bool)> {
+    let report = PackageStore::import_local_files(files, cluster_id, ctx).await?;
+
+    let mut deferred = false;
+    for row in &report.imported {
+        let switched_off = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, &row.hash)
+            .await?
+            .is_some_and(|link| link.enabled == 0);
+        let live = if switched_off {
+            set_artifact_enabled_to(cluster_id, &row.hash, true, ctx).await
+        } else {
+            PackageStore::sync_live_content(cluster_id, row, ctx).await
+        };
+        match live {
+            Ok(live) => deferred |= live == LiveSync::Deferred,
+            Err(err) => {
+                tracing::warn!(hash = %row.hash, error = %format!("{err:#}"), "could not switch the imported file on");
+            }
+        }
+    }
+
+    Ok((report, deferred))
 }
 
 // which clusters have to record what the user just did

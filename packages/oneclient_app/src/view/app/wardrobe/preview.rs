@@ -606,6 +606,7 @@ impl Component for PreviewPanel {
                         match owned.filter(|group| group.kind == api::CosmeticType::Pet) {
                             Some(pet) => pet_thumbnail(data, data.pick_bundles(pet), true),
                             None => LookThumb {
+                                editor: None,
                                 solo: false,
                                 uuid: data.uuid.clone(),
                                 skin,
@@ -1651,6 +1652,7 @@ impl Component for AddSkinPanel {
                         path,
                         slim: *slim.read(),
                         name: custom_name,
+                        restore: None,
                     }
                 }
             };

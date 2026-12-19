@@ -1459,7 +1459,7 @@ fn ensure_idle(state: &Arc<LauncherState>, cluster_id: i64) -> Result<Switching,
         .unwrap_or_else(PoisonError::into_inner)
         .insert(cluster_id);
     let claim = Switching(cluster_id);
-    if state.games.is_active(cluster_id) {
+    if state.games.is_active(cluster_id) || crate::is_diagnostics_active_cluster(cluster_id) {
         Err(BisectError::GameRunning)
     } else {
         Ok(claim)

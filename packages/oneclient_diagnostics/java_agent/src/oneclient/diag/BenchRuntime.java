@@ -8,6 +8,7 @@ import java.lang.management.MemoryMXBean;
 import java.lang.management.MemoryUsage;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -23,19 +24,19 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.events.GuiEventListener;
-import net.minecraft.client.gui.screens.PauseScreen;
-import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.server.IntegratedServer;
-import net.minecraft.network.chat.Component;
 
+/**
+ * Namespace-agnostic in-game benchmark runtime supporting both Mojang unobfuscated builds
+ * (MC 26.1+) and Fabric Intermediary builds (MC 1.16 - 1.21.11) without hard compile-time
+ * references to {@code net.minecraft.*} classes.
+ */
 public final class BenchRuntime {
     private static volatile boolean initialized;
     private static volatile boolean active;
+    private static volatile boolean tickHookConfirmed;
     private static volatile String passId = "unknown";
     private static volatile int warmupSecs = 3;
     private static volatile int durationSecs = 30;
@@ -68,7 +69,25 @@ public final class BenchRuntime {
     private static long maxGcTickDeltaMs;
     private static boolean fallbackThreadStarted;
 
-    private static final Set<Screen> clickedScreens =
+    // Cached reflection handles resolved once for the runtime Minecraft class so CAPTURING ticks
+    // incur near-zero overhead and zero per-tick reflection scans.
+    private static volatile Class<?> cachedMcClass;
+    private static Field cachedLevelField;
+    private static Field cachedPlayerField;
+    private static Field cachedOptionsField;
+    private static Field cachedPauseOnLostFocusField;
+    private static Field cachedGuiField;
+    private static Method cachedGuiScreenMethod;
+    private static Method cachedGuiSetScreenMethod;
+    private static Field cachedDirectScreenField;
+    private static Method cachedDirectSetScreenMethod;
+    private static Field cachedGameDirField;
+    private static Method cachedGetServerMethod;
+    private static Field cachedServerField;
+    private static Method cachedServerAvgTickNanosMethod;
+    private static Method cachedServerAvgTickMsMethod;
+
+    private static final Set<Object> clickedScreens =
             Collections.newSetFromMap(new IdentityHashMap<>());
 
     private BenchRuntime() {}
@@ -91,10 +110,16 @@ public final class BenchRuntime {
                         + durationSecs
                         + "s");
 
-        if (fromJavaAgent
-                && BenchRuntime.class.getClassLoader().getResource("net/minecraft/client/Minecraft.class")
-                        == null) {
+        ClassLoader cl = BenchRuntime.class.getClassLoader();
+        boolean hasOfficialMc =
+                cl != null && cl.getResource("net/minecraft/client/Minecraft.class") != null;
+        boolean hasIntermediaryMc =
+                cl != null && cl.getResource("net/minecraft/class_310.class") != null;
+
+        if (!hasOfficialMc && !hasIntermediaryMc) {
             startLegacyTimingFallbackThread();
+        } else {
+            startHookVerificationWatchdog();
         }
     }
 
@@ -168,22 +193,22 @@ public final class BenchRuntime {
         lastFrameWallNs = nowNs;
     }
 
-    public static void onClientTick(Minecraft mc) {
+    public static void onClientTick(Object mc) {
         if (!isActive() || mc == null) {
             return;
         }
+        if (!tickHookConfirmed) {
+            tickHookConfirmed = true;
+        }
+        ensureMcReflectionInitialized(mc);
 
-        if (mc.level == null || mc.player == null) {
+        if (!isWorldAndPlayerReady(mc)) {
             tryAutoBypassConfirmationScreen(mc);
             return;
         }
 
-        if (mc.options != null && mc.options.pauseOnLostFocus) {
-            mc.options.pauseOnLostFocus = false;
-        }
-        if (mc.gui != null && mc.gui.screen() instanceof PauseScreen) {
-            mc.gui.setScreen(null);
-        }
+        disablePauseOnLostFocus(mc);
+        dismissPauseScreenIfOpen(mc);
 
         long now = System.nanoTime();
         switch (stage) {
@@ -265,6 +290,133 @@ public final class BenchRuntime {
         }
     }
 
+    private static void ensureMcReflectionInitialized(Object mc) {
+        Class<?> cls = mc.getClass();
+        if (cachedMcClass == cls) {
+            return;
+        }
+        synchronized (BenchRuntime.class) {
+            if (cachedMcClass == cls) {
+                return;
+            }
+            cachedLevelField = findAccessibleField(cls, "level", "field_1687");
+            cachedPlayerField = findAccessibleField(cls, "player", "field_1724");
+            cachedOptionsField = findAccessibleField(cls, "options", "field_1690");
+            if (cachedOptionsField != null) {
+                try {
+                    Object opts = cachedOptionsField.get(mc);
+                    if (opts != null) {
+                        cachedPauseOnLostFocusField =
+                                findAccessibleField(
+                                        opts.getClass(), "pauseOnLostFocus", "field_1837");
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+
+            cachedGuiField = findAccessibleField(cls, "gui");
+            if (cachedGuiField != null) {
+                try {
+                    Object gui = cachedGuiField.get(mc);
+                    if (gui != null) {
+                        cachedGuiScreenMethod = findZeroArgMethod(gui.getClass(), "screen");
+                        cachedGuiSetScreenMethod = findOneArgMethod(gui.getClass(), "setScreen");
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            cachedDirectScreenField = findAccessibleField(cls, "screen", "field_1755");
+            cachedDirectSetScreenMethod = findOneArgMethod(cls, "setScreen", "method_1507");
+            cachedGameDirField = findAccessibleField(cls, "gameDirectory", "field_1697");
+            cachedGetServerMethod =
+                    findZeroArgMethod(cls, "getSingleplayerServer", "method_1576");
+            cachedServerField = findAccessibleField(cls, "singleplayerServer", "field_1766");
+
+            cachedMcClass = cls;
+        }
+    }
+
+    private static boolean isWorldAndPlayerReady(Object mc) {
+        try {
+            Object level = cachedLevelField != null ? cachedLevelField.get(mc) : null;
+            Object player = cachedPlayerField != null ? cachedPlayerField.get(mc) : null;
+            return level != null && player != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void disablePauseOnLostFocus(Object mc) {
+        try {
+            if (cachedOptionsField == null) {
+                return;
+            }
+            Object opts = cachedOptionsField.get(mc);
+            if (opts == null) {
+                return;
+            }
+            Field pauseField = cachedPauseOnLostFocusField;
+            if (pauseField == null) {
+                pauseField = findAccessibleField(opts.getClass(), "pauseOnLostFocus", "field_1837");
+                cachedPauseOnLostFocusField = pauseField;
+            }
+            if (pauseField != null && pauseField.getBoolean(opts)) {
+                pauseField.setBoolean(opts, false);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Object getCurrentScreen(Object mc) {
+        try {
+            if (cachedGuiField != null) {
+                Object gui = cachedGuiField.get(mc);
+                if (gui != null) {
+                    if (cachedGuiScreenMethod == null) {
+                        cachedGuiScreenMethod = findZeroArgMethod(gui.getClass(), "screen");
+                    }
+                    if (cachedGuiScreenMethod != null) {
+                        return cachedGuiScreenMethod.invoke(gui);
+                    }
+                }
+            }
+            if (cachedDirectScreenField != null) {
+                return cachedDirectScreenField.get(mc);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void dismissPauseScreenIfOpen(Object mc) {
+        Object screen = getCurrentScreen(mc);
+        if (screen == null) {
+            return;
+        }
+        String simple = screen.getClass().getSimpleName();
+        if (!"PauseScreen".equals(simple) && !"class_433".equals(simple)) {
+            return;
+        }
+        try {
+            if (cachedGuiField != null) {
+                Object gui = cachedGuiField.get(mc);
+                if (gui != null) {
+                    if (cachedGuiSetScreenMethod == null) {
+                        cachedGuiSetScreenMethod = findOneArgMethod(gui.getClass(), "setScreen");
+                    }
+                    if (cachedGuiSetScreenMethod != null) {
+                        cachedGuiSetScreenMethod.invoke(gui, new Object[] {null});
+                        return;
+                    }
+                }
+            }
+            if (cachedDirectSetScreenMethod != null) {
+                cachedDirectSetScreenMethod.invoke(mc, new Object[] {null});
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void beginCaptureStage(long nowNs) {
         stage = Stage.CAPTURING;
         stageStartNs = nowNs;
@@ -286,7 +438,7 @@ public final class BenchRuntime {
                         + ")");
     }
 
-    private static void ensureWindowFullscreen(Minecraft mc) {
+    private static void ensureWindowFullscreen(Object mc) {
         if (mc == null) {
             return;
         }
@@ -314,9 +466,9 @@ public final class BenchRuntime {
         try {
             Object window = resolveWindow(mc);
             if (window != null) {
-                Object isFs = invokeZeroArg(window, "isFullscreen");
+                Object isFs = invokeZeroArgAny(window, "isFullscreen", "method_4498");
                 if (Boolean.FALSE.equals(isFs)) {
-                    invokeZeroArg(window, "toggleFullScreen");
+                    invokeZeroArgAny(window, "toggleFullScreen", "method_4500");
                     System.out.println("[OneClient-Diag] Enforced Window.toggleFullScreen() in-game");
                 }
             }
@@ -324,25 +476,27 @@ public final class BenchRuntime {
         }
     }
 
-    private static Object resolveWindow(Minecraft mc) {
-        Object direct = invokeZeroArg(mc, "getWindow");
+    private static Object resolveWindow(Object mc) {
+        Object direct = invokeZeroArgAny(mc, "getWindow", "method_22683");
         if (direct != null) {
             return direct;
         }
-        for (Method m : mc.getClass().getMethods()) {
-            if (m.getParameterCount() == 0
-                    && m.getReturnType().getName().endsWith("Window")) {
-                try {
-                    return m.invoke(mc);
-                } catch (Throwable ignored) {
+        Field wf = findAccessibleField(mc.getClass(), "window", "field_1704");
+        if (wf != null) {
+            try {
+                Object val = wf.get(mc);
+                if (val != null) {
+                    return val;
                 }
+            } catch (Throwable ignored) {
             }
         }
-        for (Field f : mc.getClass().getDeclaredFields()) {
-            if (f.getType().getName().endsWith("Window")) {
+        for (Method m : mc.getClass().getMethods()) {
+            if (m.getParameterCount() == 0
+                    && (m.getReturnType().getName().endsWith("Window")
+                            || m.getReturnType().getName().endsWith("class_1041"))) {
                 try {
-                    f.setAccessible(true);
-                    return f.get(mc);
+                    return m.invoke(mc);
                 } catch (Throwable ignored) {
                 }
             }
@@ -350,46 +504,184 @@ public final class BenchRuntime {
         return null;
     }
 
-    private static void tryAutoBypassConfirmationScreen(Minecraft mc) {
-        if (mc.gui == null) {
+    /**
+     * Schedules a known confirmation screen bypass on the Minecraft client thread (used by both
+     * unobfuscated and Intermediary screen mixins).
+     */
+    public static void scheduleKnownScreenBypass(final Object screen) {
+        if (screen == null || !isActive()) {
             return;
         }
-        Screen screen = mc.gui.screen();
+        Object mc = resolveMinecraftSingleton(screen.getClass().getClassLoader());
+        if (mc instanceof Executor) {
+            ((Executor) mc)
+                    .execute(
+                            () -> {
+                                tryBypassScreenDirectCallbacks(screen);
+                            });
+        } else {
+            tryBypassScreenDirectCallbacks(screen);
+        }
+    }
+
+    private static Object resolveMinecraftSingleton(ClassLoader cl) {
+        String[] candidates = {"net.minecraft.client.Minecraft", "net.minecraft.class_310"};
+        String[] methods = {"getInstance", "method_1551"};
+        for (String cn : candidates) {
+            try {
+                Class<?> mcCls = Class.forName(cn, false, cl);
+                for (String mn : methods) {
+                    try {
+                        Method m = mcCls.getMethod(mn);
+                        Object inst = m.invoke(null);
+                        if (inst != null) {
+                            return inst;
+                        }
+                    } catch (NoSuchMethodException ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static boolean tryBypassScreenDirectCallbacks(Object screen) {
+        if (screen == null || clickedScreens.contains(screen)) {
+            return false;
+        }
+        String clsName = screen.getClass().getName();
+        try {
+            // 1. BackupConfirmScreen / net.minecraft.class_405 -> listener.proceed(false, false)
+            if (clsName.endsWith("BackupConfirmScreen") || clsName.endsWith("class_405")) {
+                Field f = findAccessibleField(screen.getClass(), "onProceed", "field_46857", "field_2366");
+                Object listener = f != null ? f.get(screen) : null;
+                if (listener != null) {
+                    for (Method m : listener.getClass().getMethods()) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (pts.length == 2 && pts[0] == boolean.class && pts[1] == boolean.class) {
+                            clickedScreens.add(screen);
+                            m.setAccessible(true);
+                            System.out.println(
+                                    "[OneClient-Diag] Bypassing BackupConfirmScreen ("
+                                            + screen.getClass().getSimpleName()
+                                            + ") -> proceed(false, false)");
+                            m.invoke(listener, Boolean.FALSE, Boolean.FALSE);
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // 2. ConfirmExperimentalFeaturesScreen / net.minecraft.class_7745 -> callback.accept(true)
+            if (clsName.endsWith("ConfirmExperimentalFeaturesScreen")
+                    || clsName.endsWith("class_7745")) {
+                Field f = findAccessibleField(screen.getClass(), "callback", "field_40447");
+                Object cb = f != null ? f.get(screen) : null;
+                if (cb != null) {
+                    Method accept = cb.getClass().getMethod("accept", boolean.class);
+                    clickedScreens.add(screen);
+                    accept.setAccessible(true);
+                    System.out.println(
+                            "[OneClient-Diag] Bypassing ConfirmExperimentalFeaturesScreen ("
+                                    + screen.getClass().getSimpleName()
+                                    + ") -> accept(true)");
+                    accept.invoke(cb, Boolean.TRUE);
+                    return true;
+                }
+            }
+
+            // 3. DatapackLoadFailureScreen -> safeModeCallback.run()
+            if (clsName.endsWith("DatapackLoadFailureScreen")) {
+                Field f = findAccessibleField(screen.getClass(), "safeModeCallback");
+                Object cb = f != null ? f.get(screen) : null;
+                if (cb instanceof Runnable) {
+                    clickedScreens.add(screen);
+                    System.out.println(
+                            "[OneClient-Diag] Bypassing DatapackLoadFailureScreen -> Safe Mode");
+                    ((Runnable) cb).run();
+                    return true;
+                }
+            }
+        } catch (Throwable err) {
+            System.err.println("[OneClient-Diag] Direct screen callback bypass error: " + err);
+        }
+        return false;
+    }
+
+    private static void tryAutoBypassConfirmationScreen(Object mc) {
+        Object screen = getCurrentScreen(mc);
         if (screen == null || clickedScreens.contains(screen)) {
             return;
         }
-        List<? extends GuiEventListener> children = screen.children();
-        if (children == null || children.isEmpty()) {
+        if (tryBypassScreenDirectCallbacks(screen)) {
             return;
         }
 
-        for (GuiEventListener listener : children) {
-            if (!(listener instanceof Button)) {
+        Object rawChildren = invokeZeroArgAny(screen, "children", "method_25396");
+        if (!(rawChildren instanceof Collection<?>)) {
+            return;
+        }
+        Collection<?> children = (Collection<?>) rawChildren;
+        if (children.isEmpty()) {
+            return;
+        }
+
+        for (Object widget : children) {
+            if (widget == null) {
                 continue;
             }
-            Button btn = (Button) listener;
-            if (!btn.active || !btn.visible) {
+            Field onPressField = findAccessibleField(widget.getClass(), "onPress", "field_22767");
+            if (onPressField == null) {
                 continue;
             }
-            Component msg = btn.getMessage();
-            String label = msg != null ? msg.getString().trim().toLowerCase(Locale.ROOT) : "";
+            Field activeField = findAccessibleField(widget.getClass(), "active", "field_22763");
+            Field visibleField = findAccessibleField(widget.getClass(), "visible", "field_22764");
+            try {
+                if (activeField != null && !activeField.getBoolean(widget)) {
+                    continue;
+                }
+                if (visibleField != null && !visibleField.getBoolean(widget)) {
+                    continue;
+                }
+            } catch (Throwable ignored) {
+            }
+
+            Object msg = invokeZeroArgAny(widget, "getMessage", "method_25369");
+            if (msg == null) {
+                Field msgField = findAccessibleField(widget.getClass(), "message", "field_22754");
+                if (msgField != null) {
+                    try {
+                        msg = msgField.get(widget);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            Object rawText = msg != null ? invokeZeroArgAny(msg, "getString") : null;
+            String label =
+                    rawText instanceof String
+                            ? ((String) rawText).trim().toLowerCase(Locale.ROOT)
+                            : "";
             if (label.contains("i know what i'm doing")
                     || label.equals("proceed")
                     || label.equals("continue")
                     || label.contains("safe mode")) {
                 clickedScreens.add(screen);
                 try {
-                    Field onPressField = Button.class.getDeclaredField("onPress");
-                    onPressField.setAccessible(true);
-                    Button.OnPress onPress = (Button.OnPress) onPressField.get(btn);
+                    Object onPress = onPressField.get(widget);
                     if (onPress != null) {
-                        System.out.println(
-                                "[OneClient-Diag] Auto-clicking confirmation button '"
-                                        + label
-                                        + "' on "
-                                        + screen.getClass().getSimpleName());
-                        onPress.onPress(btn);
-                        return;
+                        for (Method pm : onPress.getClass().getMethods()) {
+                            if ("onPress".equals(pm.getName()) && pm.getParameterCount() == 1) {
+                                pm.setAccessible(true);
+                                System.out.println(
+                                        "[OneClient-Diag] Auto-clicking confirmation button '"
+                                                + label
+                                                + "' on "
+                                                + screen.getClass().getSimpleName());
+                                pm.invoke(onPress, widget);
+                                return;
+                            }
+                        }
                     }
                 } catch (Throwable err) {
                     System.err.println("[OneClient-Diag] Button auto-click failed: " + err);
@@ -398,39 +690,71 @@ public final class BenchRuntime {
         }
     }
 
-    private static boolean tryDispatchServerCommand(Minecraft mc, String command) {
+    private static Object resolveSingleplayerServer(Object mc) {
         try {
-            if (BenchRuntime.class
-                            .getClassLoader()
-                            .getResource("me/lucko/spark/common/SparkPlatform.class")
-                    == null) {
+            if (cachedGetServerMethod != null) {
+                Object srv = cachedGetServerMethod.invoke(mc);
+                if (srv != null) {
+                    return srv;
+                }
+            }
+            if (cachedServerField != null) {
+                return cachedServerField.get(mc);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean tryDispatchServerCommand(Object mc, final String command) {
+        try {
+            ClassLoader cl = mc.getClass().getClassLoader();
+            if (cl == null
+                    || cl.getResource("me/lucko/spark/common/SparkPlatform.class") == null) {
                 return false;
             }
-            IntegratedServer server = mc.getSingleplayerServer();
-            if (server == null) {
+            final Object server = resolveSingleplayerServer(mc);
+            if (!(server instanceof Executor)) {
                 return false;
             }
-            server.execute(
-                    () -> {
-                        try {
-                            server.getCommands()
-                                    .performPrefixedCommand(
-                                            server.createCommandSourceStack(), command);
-                        } catch (Throwable ignored) {
-                        }
-                    });
+            ((Executor) server)
+                    .execute(
+                            () -> {
+                                try {
+                                    Object commands =
+                                            invokeZeroArgAny(
+                                                    server, "getCommands", "method_3734");
+                                    Object sourceStack =
+                                            invokeZeroArgAny(
+                                                    server,
+                                                    "createCommandSourceStack",
+                                                    "method_3739");
+                                    if (commands == null || sourceStack == null) {
+                                        return;
+                                    }
+                                    Method perform =
+                                            findTwoArgStringSecondMethod(
+                                                    commands.getClass(),
+                                                    "performPrefixedCommand",
+                                                    "method_44252");
+                                    if (perform != null) {
+                                        perform.invoke(commands, sourceStack, command);
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            });
             return true;
         } catch (Throwable ignored) {
             return false;
         }
     }
 
-    private static void sampleTickMetrics(Minecraft mc) {
+    private static void sampleTickMetrics(Object mc) {
         try {
-            IntegratedServer server = mc.getSingleplayerServer();
+            Object server = resolveSingleplayerServer(mc);
             if (server != null) {
-                double mspt = server.getAverageTickTimeNanos() / 1_000_000.0;
-                if (mspt >= 0.0 && mspt < 10_000.0) {
+                Double mspt = readServerMspt(server);
+                if (mspt != null && mspt >= 0.0 && mspt < 10_000.0) {
                     msptSum += mspt;
                     msptCount++;
                 }
@@ -457,6 +781,41 @@ public final class BenchRuntime {
         lastTotalGcMs = currentGc;
     }
 
+    private static Double readServerMspt(Object server) {
+        try {
+            Method nanosMethod = cachedServerAvgTickNanosMethod;
+            if (nanosMethod == null && cachedServerAvgTickMsMethod == null) {
+                nanosMethod =
+                        findZeroArgMethod(
+                                server.getClass(), "getAverageTickTimeNanos", "method_54834");
+                if (nanosMethod != null) {
+                    cachedServerAvgTickNanosMethod = nanosMethod;
+                } else {
+                    cachedServerAvgTickMsMethod =
+                            findZeroArgMethod(
+                                    server.getClass(),
+                                    "getCurrentSmoothedTickTime",
+                                    "getAverageTickTime",
+                                    "method_54832");
+                }
+            }
+            if (cachedServerAvgTickNanosMethod != null) {
+                Object val = cachedServerAvgTickNanosMethod.invoke(server);
+                if (val instanceof Number) {
+                    return Double.valueOf(((Number) val).longValue() / 1_000_000.0);
+                }
+            }
+            if (cachedServerAvgTickMsMethod != null) {
+                Object val = cachedServerAvgTickMsMethod.invoke(server);
+                if (val instanceof Number) {
+                    return Double.valueOf(((Number) val).doubleValue());
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     private static long readTotalGcMillis() {
         long sum = 0;
         try {
@@ -471,9 +830,46 @@ public final class BenchRuntime {
         return sum;
     }
 
-    private static void writeTelemetryFile(Minecraft mc, double elapsedSecs) {
+    private static File resolveGameDirectory(Object mc) {
+        if (mc != null && cachedGameDirField != null) {
+            try {
+                Object val = cachedGameDirField.get(mc);
+                if (val instanceof File) {
+                    return (File) val;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return new File(".");
+    }
+
+    private static int resolveReportedFps(Object mc) {
+        if (mc == null) {
+            return 0;
+        }
+        Object res = invokeZeroArgAny(mc, "getFps", "method_47599");
+        if (res instanceof Number) {
+            return ((Number) res).intValue();
+        }
+        Field staticFps = findAccessibleField(mc.getClass(), "fps", "field_1738");
+        if (staticFps != null) {
+            try {
+                Object val =
+                        Modifier.isStatic(staticFps.getModifiers())
+                                ? staticFps.get(null)
+                                : staticFps.get(mc);
+                if (val instanceof Number) {
+                    return ((Number) val).intValue();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return 0;
+    }
+
+    private static void writeTelemetryFile(Object mc, double elapsedSecs) {
         try {
-            File baseDir = mc.gameDirectory != null ? mc.gameDirectory : new File(".");
+            File baseDir = resolveGameDirectory(mc);
             Path outPath = baseDir.toPath().resolve("oneclient_diag_telemetry.json");
 
             Double avgFps = null;
@@ -490,7 +886,7 @@ public final class BenchRuntime {
             } else if (captureFrameCount > 0 && elapsedSecs > 0.5) {
                 avgFps = captureFrameCount / elapsedSecs;
             } else {
-                int reportedFps = mc.getFps();
+                int reportedFps = resolveReportedFps(mc);
                 if (reportedFps > 0) {
                     avgFps = (double) reportedFps;
                 }
@@ -498,7 +894,8 @@ public final class BenchRuntime {
 
             Double msptAvg = msptCount > 0 ? (msptSum / msptCount) : null;
             Double gcMax = Double.valueOf(maxGcTickDeltaMs);
-            Long peakHeapMb = peakHeapBytes > 0 ? Long.valueOf(peakHeapBytes / (1024L * 1024L)) : null;
+            Long peakHeapMb =
+                    peakHeapBytes > 0 ? Long.valueOf(peakHeapBytes / (1024L * 1024L)) : null;
             List<String> f3Lines = captureF3DebugLines(mc, avgFps, msptAvg);
 
             StringBuilder sb = new StringBuilder();
@@ -509,7 +906,9 @@ public final class BenchRuntime {
             sb.append("  \"one_percent_low_fps\": ").append(fmtOpt(onePercentLow)).append(",\n");
             sb.append("  \"mspt_avg\": ").append(fmtOpt(msptAvg)).append(",\n");
             sb.append("  \"gc_pause_ms_max\": ").append(fmtOpt(gcMax)).append(",\n");
-            sb.append("  \"peak_heap_mb\": ").append(peakHeapMb == null ? "null" : peakHeapMb).append(",\n");
+            sb.append("  \"peak_heap_mb\": ")
+                    .append(peakHeapMb == null ? "null" : peakHeapMb)
+                    .append(",\n");
             sb.append("  \"f3_debug_lines\": [\n");
             for (int i = 0; i < f3Lines.size(); i++) {
                 sb.append("    \"").append(escapeJson(f3Lines.get(i))).append("\"");
@@ -582,7 +981,7 @@ public final class BenchRuntime {
         return Double.valueOf(Math.min(avgFps, lowFps));
     }
 
-    private static void triggerCleanStop(Minecraft mc) {
+    private static void triggerCleanStop(Object mc) {
         if (stage == Stage.STOPPING) {
             return;
         }
@@ -594,7 +993,8 @@ public final class BenchRuntime {
                         () -> {
                             try {
                                 Thread.sleep(15_000L);
-                                System.out.println("[OneClient-Diag] Forcing clean JVM exit after timeout.");
+                                System.out.println(
+                                        "[OneClient-Diag] Forcing clean JVM exit after timeout.");
                                 Runtime.getRuntime().halt(0);
                             } catch (InterruptedException ignored) {
                             }
@@ -603,10 +1003,41 @@ public final class BenchRuntime {
         watchdog.setDaemon(true);
         watchdog.start();
 
-        mc.stop();
+        if (mc != null) {
+            Method stopMethod =
+                    findZeroArgMethod(
+                            mc.getClass(), "scheduleStop", "method_1592", "stop", "method_1490");
+            if (stopMethod != null) {
+                try {
+                    stopMethod.invoke(mc);
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        System.exit(0);
     }
 
-    private static void startLegacyTimingFallbackThread() {
+    private static void startHookVerificationWatchdog() {
+        Thread verifier =
+                new Thread(
+                        () -> {
+                            try {
+                                Thread.sleep(75_000L);
+                                if (!tickHookConfirmed && stage == Stage.WAITING_FOR_WORLD) {
+                                    System.out.println(
+                                            "[OneClient-Diag] No client tick hook observed after 75s; activating fallback timer.");
+                                    startLegacyTimingFallbackThread();
+                                }
+                            } catch (InterruptedException ignored) {
+                            }
+                        },
+                        "oneclient-diag-hook-verifier");
+        verifier.setDaemon(true);
+        verifier.start();
+    }
+
+    private static synchronized void startLegacyTimingFallbackThread() {
         if (fallbackThreadStarted) {
             return;
         }
@@ -616,7 +1047,11 @@ public final class BenchRuntime {
                         () -> {
                             try {
                                 Thread.sleep((long) (warmupSecs + durationSecs + 15) * 1000L);
-                                System.out.println("[OneClient-Diag] Fallback timer halting process.");
+                                if (tickHookConfirmed) {
+                                    return;
+                                }
+                                System.out.println(
+                                        "[OneClient-Diag] Fallback timer halting process.");
                                 System.exit(0);
                             } catch (InterruptedException ignored) {
                             }
@@ -658,20 +1093,25 @@ public final class BenchRuntime {
     }
 
     private static List<String> captureF3DebugLines(
-            Minecraft mc, Double avgFps, Double msptAvg) {
+            Object mc, Double avgFps, Double msptAvg) {
         Set<String> collected = new LinkedHashSet<>();
 
         try {
             Object overlay = resolveDebugOverlay(mc);
             if (overlay != null) {
-                // Attempt 1: MC 1.20 - 1.21 / modded methods on DebugScreenOverlay
-                appendStringCollection(collected, invokeZeroArg(overlay, "getDebugInfo"));
-                appendStringCollection(collected, invokeZeroArg(overlay, "getGameInformation"));
-                appendStringCollection(collected, invokeZeroArg(overlay, "getSystemInformation"));
+                // Attempt 1: MC 1.20 - 1.21.10 DebugScreenOverlay / DebugHud list getters
+                appendStringCollection(
+                        collected, invokeZeroArgAny(overlay, "getDebugInfo"));
+                appendStringCollection(
+                        collected,
+                        invokeZeroArgAny(overlay, "getGameInformation", "method_1835"));
+                appendStringCollection(
+                        collected,
+                        invokeZeroArgAny(overlay, "getSystemInformation", "method_1839"));
 
-                // Attempt 2: MC 26.x DebugScreenEntries + DebugScreenDisplayer
+                // Attempt 2: MC 1.21.11 (Intermediary) & MC 26.x (Unobfuscated) DebugScreenEntries
                 if (collected.isEmpty()) {
-                    collectModern26DebugEntries(mc, overlay, collected);
+                    collectModernDebugEntries(mc, overlay, collected);
                 }
             }
         } catch (Throwable err) {
@@ -679,11 +1119,11 @@ public final class BenchRuntime {
         }
 
         // Guarantee key runtime F3 diagnostics if overlay extraction was minimal or stripped
-        if (collected.size() < 4) {
+        if (collected.size() < 4 && mc != null) {
             try {
-                Field fpsStringField = findFieldByName(mc.getClass(), "fpsString");
+                Field fpsStringField =
+                        findAccessibleField(mc.getClass(), "fpsString", "field_1730");
                 if (fpsStringField != null) {
-                    fpsStringField.setAccessible(true);
                     Object val = fpsStringField.get(mc);
                     if (val instanceof String && !((String) val).trim().isEmpty()) {
                         collected.add((String) val);
@@ -693,10 +1133,16 @@ public final class BenchRuntime {
             }
             if (avgFps != null) {
                 collected.add(
-                        String.format(Locale.ROOT, "Benchmark Avg FPS: %.1f (mc.getFps=%d)", avgFps, mc.getFps()));
+                        String.format(
+                                Locale.ROOT,
+                                "Benchmark Avg FPS: %.1f (mc.getFps=%d)",
+                                avgFps,
+                                resolveReportedFps(mc)));
             }
             if (msptAvg != null) {
-                collected.add(String.format(Locale.ROOT, "Integrated Server Avg MSPT: %.2f ms", msptAvg));
+                collected.add(
+                        String.format(
+                                Locale.ROOT, "Integrated Server Avg MSPT: %.2f ms", msptAvg));
             }
             try {
                 MemoryUsage heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
@@ -732,25 +1178,30 @@ public final class BenchRuntime {
         return out;
     }
 
-    private static Object resolveDebugOverlay(Minecraft mc) {
-        Object direct = invokeZeroArg(mc, "getDebugOverlay");
+    private static Object resolveDebugOverlay(Object mc) {
+        if (mc == null) {
+            return null;
+        }
+        Object direct = invokeZeroArgAny(mc, "getDebugOverlay", "method_53526");
         if (direct != null) {
             return direct;
         }
-        for (Method m : mc.getClass().getMethods()) {
-            if (m.getParameterCount() == 0
-                    && m.getReturnType().getName().contains("DebugScreenOverlay")) {
-                try {
-                    return m.invoke(mc);
-                } catch (Throwable ignored) {
+        Field f = findAccessibleField(mc.getClass(), "debugOverlay", "field_1703");
+        if (f != null) {
+            try {
+                Object val = f.get(mc);
+                if (val != null) {
+                    return val;
                 }
+            } catch (Throwable ignored) {
             }
         }
-        for (Field f : mc.getClass().getDeclaredFields()) {
-            if (f.getType().getName().contains("DebugScreenOverlay")) {
+        for (Method m : mc.getClass().getMethods()) {
+            if (m.getParameterCount() == 0
+                    && (m.getReturnType().getName().contains("DebugScreenOverlay")
+                            || m.getReturnType().getName().endsWith("class_340"))) {
                 try {
-                    f.setAccessible(true);
-                    return f.get(mc);
+                    return m.invoke(mc);
                 } catch (Throwable ignored) {
                 }
             }
@@ -758,35 +1209,52 @@ public final class BenchRuntime {
         return null;
     }
 
-    private static void collectModern26DebugEntries(
-            Minecraft mc, Object overlay, Set<String> collected) {
+    private static void collectModernDebugEntries(
+            Object mc, Object overlay, Set<String> collected) {
         try {
             ClassLoader cl = mc.getClass().getClassLoader();
-            Class<?> entriesClass =
-                    Class.forName("net.minecraft.client.gui.components.debug.DebugScreenEntries", false, cl);
-            Class<?> displayerClass =
-                    Class.forName("net.minecraft.client.gui.components.debug.DebugScreenDisplayer", false, cl);
-            Class<?> entryClass =
-                    Class.forName("net.minecraft.client.gui.components.debug.DebugScreenEntry", false, cl);
+            Class<?> entriesClass;
+            Class<?> displayerClass;
+            Class<?> entryClass;
+            boolean intermediary = false;
+            try {
+                entriesClass =
+                        Class.forName(
+                                "net.minecraft.client.gui.components.debug.DebugScreenEntries",
+                                false,
+                                cl);
+                displayerClass =
+                        Class.forName(
+                                "net.minecraft.client.gui.components.debug.DebugScreenDisplayer",
+                                false,
+                                cl);
+                entryClass =
+                        Class.forName(
+                                "net.minecraft.client.gui.components.debug.DebugScreenEntry",
+                                false,
+                                cl);
+            } catch (ClassNotFoundException e) {
+                entriesClass = Class.forName("net.minecraft.class_11631", false, cl);
+                displayerClass = Class.forName("net.minecraft.class_11630", false, cl);
+                entryClass = Class.forName("net.minecraft.class_11632", false, cl);
+                intermediary = true;
+            }
 
-            Object allEntriesObj = entriesClass.getMethod("allEntries").invoke(null);
+            Method allEntriesMethod =
+                    findZeroArgMethod(entriesClass, "allEntries", "method_72761");
+            if (allEntriesMethod == null) {
+                return;
+            }
+            Object allEntriesObj = allEntriesMethod.invoke(null);
             if (!(allEntriesObj instanceof Map<?, ?>)) {
                 return;
             }
             @SuppressWarnings("unchecked")
             Map<Object, Object> allEntries = (Map<Object, Object>) allEntriesObj;
 
-            Object level = null;
-            try {
-                Field levelField = findFieldByName(mc.getClass(), "level");
-                if (levelField != null) {
-                    levelField.setAccessible(true);
-                    level = levelField.get(mc);
-                }
-            } catch (Throwable ignored) {
-            }
-            Object clientChunk = invokeZeroArg(overlay, "getClientChunk");
-            Object serverChunk = invokeZeroArg(overlay, "getServerChunk");
+            Object level = cachedLevelField != null ? cachedLevelField.get(mc) : null;
+            Object clientChunk = invokeZeroArgAny(overlay, "getClientChunk", "method_1834");
+            Object serverChunk = invokeZeroArgAny(overlay, "getServerChunk", "method_1836");
 
             final List<String> priorityLines = new ArrayList<>();
             final List<String> regularLines = new ArrayList<>();
@@ -799,11 +1267,14 @@ public final class BenchRuntime {
                             (proxy, method, args) -> {
                                 String name = method.getName();
                                 if (args != null) {
-                                    if ("addPriorityLine".equals(name) && args.length == 1 && args[0] instanceof String) {
-                                        priorityLines.add((String) args[0]);
-                                    } else if ("addLine".equals(name) && args.length == 1 && args[0] instanceof String) {
-                                        regularLines.add((String) args[0]);
-                                    } else if ("addToGroup".equals(name) && args.length == 2) {
+                                    if (args.length == 1 && args[0] instanceof String) {
+                                        if ("addPriorityLine".equals(name)
+                                                || "method_72745".equals(name)) {
+                                            priorityLines.add((String) args[0]);
+                                        } else {
+                                            regularLines.add((String) args[0]);
+                                        }
+                                    } else if (args.length == 2) {
                                         if (args[1] instanceof String) {
                                             groupLines.add((String) args[1]);
                                         } else if (args[1] instanceof Collection<?>) {
@@ -819,8 +1290,12 @@ public final class BenchRuntime {
                             });
 
             Method displayMethod = null;
+            String expectedDisplay = intermediary ? "method_72751" : "display";
             for (Method m : entryClass.getMethods()) {
-                if ("display".equals(m.getName()) && m.getParameterCount() == 4) {
+                if (m.getParameterCount() == 4
+                        && (expectedDisplay.equals(m.getName())
+                                || "display".equals(m.getName())
+                                || "method_72751".equals(m.getName()))) {
                     displayMethod = m;
                     break;
                 }
@@ -831,11 +1306,12 @@ public final class BenchRuntime {
 
             List<Object> orderedEntries = new ArrayList<>();
             try {
-                Field debugEntriesField = findFieldByName(mc.getClass(), "debugEntries");
+                Field debugEntriesField =
+                        findAccessibleField(mc.getClass(), "debugEntries", "field_61504");
                 if (debugEntriesField != null) {
-                    debugEntriesField.setAccessible(true);
                     Object entryList = debugEntriesField.get(mc);
-                    Object enabledIds = invokeZeroArg(entryList, "getCurrentlyEnabled");
+                    Object enabledIds =
+                            invokeZeroArgAny(entryList, "getCurrentlyEnabled", "method_72771");
                     if (enabledIds instanceof Collection<?>) {
                         for (Object id : (Collection<?>) enabledIds) {
                             Object entry = allEntries.get(id);
@@ -865,32 +1341,99 @@ public final class BenchRuntime {
         }
     }
 
-    private static Object invokeZeroArg(Object target, String methodName) {
+    private static Object invokeZeroArgAny(Object target, String... methodNames) {
         if (target == null) {
             return null;
         }
-        Class<?> cls = target.getClass();
-        while (cls != null) {
+        Method m = findZeroArgMethod(target.getClass(), methodNames);
+        if (m == null) {
+            return null;
+        }
+        try {
+            return m.invoke(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Method findZeroArgMethod(Class<?> startCls, String... methodNames) {
+        for (String methodName : methodNames) {
+            Class<?> cls = startCls;
+            while (cls != null) {
+                try {
+                    Method m = cls.getDeclaredMethod(methodName);
+                    m.setAccessible(true);
+                    return m;
+                } catch (NoSuchMethodException ignored) {
+                    cls = cls.getSuperclass();
+                } catch (Throwable ignored) {
+                    break;
+                }
+            }
             try {
-                Method m = cls.getDeclaredMethod(methodName);
-                m.setAccessible(true);
-                return m.invoke(target);
-            } catch (NoSuchMethodException ignored) {
-                cls = cls.getSuperclass();
+                Method pub = startCls.getMethod(methodName);
+                pub.setAccessible(true);
+                return pub;
             } catch (Throwable ignored) {
-                return null;
             }
         }
         return null;
     }
 
-    private static Field findFieldByName(Class<?> cls, String name) {
-        Class<?> cur = cls;
-        while (cur != null) {
-            try {
-                return cur.getDeclaredField(name);
-            } catch (NoSuchFieldException ignored) {
-                cur = cur.getSuperclass();
+    private static Method findOneArgMethod(Class<?> startCls, String... methodNames) {
+        for (String methodName : methodNames) {
+            Class<?> cls = startCls;
+            while (cls != null) {
+                for (Method m : cls.getDeclaredMethods()) {
+                    if (methodName.equals(m.getName()) && m.getParameterCount() == 1) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static Method findTwoArgStringSecondMethod(Class<?> startCls, String... methodNames) {
+        for (String methodName : methodNames) {
+            Class<?> cls = startCls;
+            while (cls != null) {
+                for (Method m : cls.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (methodName.equals(m.getName())
+                            && pts.length == 2
+                            && pts[1] == String.class) {
+                        try {
+                            m.setAccessible(true);
+                            return m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static Field findAccessibleField(Class<?> cls, String... names) {
+        for (String name : names) {
+            Class<?> cur = cls;
+            while (cur != null) {
+                try {
+                    Field f = cur.getDeclaredField(name);
+                    f.setAccessible(true);
+                    return f;
+                } catch (NoSuchFieldException ignored) {
+                    cur = cur.getSuperclass();
+                } catch (Throwable ignored) {
+                    break;
+                }
             }
         }
         return null;
@@ -924,9 +1467,9 @@ public final class BenchRuntime {
         return val == null ? "null" : String.format(Locale.ROOT, "%.2f", val);
     }
 
-    private static long getLatestLogSize(Minecraft mc) {
+    private static long getLatestLogSize(Object mc) {
         try {
-            File baseDir = mc.gameDirectory != null ? mc.gameDirectory : new File(".");
+            File baseDir = resolveGameDirectory(mc);
             Path logPath = baseDir.toPath().resolve("logs").resolve("latest.log");
             if (Files.isRegularFile(logPath)) {
                 return Files.size(logPath);
@@ -936,9 +1479,9 @@ public final class BenchRuntime {
         return 0L;
     }
 
-    private static boolean hasNewSparkUploadUrl(Minecraft mc, long offset) {
+    private static boolean hasNewSparkUploadUrl(Object mc, long offset) {
         try {
-            File baseDir = mc.gameDirectory != null ? mc.gameDirectory : new File(".");
+            File baseDir = resolveGameDirectory(mc);
             Path logPath = baseDir.toPath().resolve("logs").resolve("latest.log");
             if (!Files.isRegularFile(logPath)) {
                 return false;

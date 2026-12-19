@@ -14,13 +14,11 @@ public abstract class MinecraftBenchMixin {
         if (!renderLevel) {
             return;
         }
-        Minecraft mc = (Minecraft) (Object) this;
-        BenchRuntime.onRenderFrame(mc.getFrameTimeNs());
+        BenchRuntime.onRenderFrame(0L);
     }
 
     @Inject(method = "tick", at = @At("TAIL"))
     private void oneclient$onClientTick(CallbackInfo ci) {
-        Minecraft mc = (Minecraft) (Object) this;
-        BenchRuntime.onClientTick(mc);
+        BenchRuntime.onClientTick(this);
     }
 }

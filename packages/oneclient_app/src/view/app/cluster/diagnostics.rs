@@ -137,13 +137,16 @@ impl Component for DiagnosticsModal {
         let mut copied_again = use_state(|| false);
         let mut stopping = use_state(|| false);
         let mut run_seq = use_state(|| 0u64);
+        let mut preflight_seq = use_state(|| 0u64);
         let mut watcher_task = use_state(|| None::<TaskHandle>);
 
-        use_hook(move || {
+        let preflight_deps = (cluster_id, *preflight_seq.read());
+        use_side_effect_with_deps(&preflight_deps, move |&(cid, _)| {
+            preflight.set(None);
             spawn(async move {
                 let res = match launcher::state() {
                     Ok(state) => off_ui(async move {
-                        preflight_cluster_diagnostics(&state, cluster_id)
+                        preflight_cluster_diagnostics(&state, cid)
                             .await
                             .map_err(|err| format!("{err:#}"))
                     })
@@ -266,7 +269,7 @@ impl Component for DiagnosticsModal {
             let selected_api = if *graphics_api_testing.read() {
                 GraphicsApiTestToggle::ForceEnableVulkanComparison
             } else {
-                GraphicsApiTestToggle::ForceOpenGlOnly
+                GraphicsApiTestToggle::KeepDefault
             };
             let selected_audit_processes = *audit_processes.read();
             let selected_include_external = *include_external_configs.read();
@@ -486,6 +489,11 @@ impl Component for DiagnosticsModal {
                     },
                     move |_| {
                         clear_active_run(cluster_id);
+                        progress.set(None);
+                        *preflight_seq.write() += 1;
+                    },
+                    move |_| {
+                        clear_active_run(cluster_id);
                         open.set(false);
                     },
                 )
@@ -495,6 +503,7 @@ impl Component for DiagnosticsModal {
                 move |_| {
                     clear_active_run(cluster_id);
                     progress.set(None);
+                    *preflight_seq.write() += 1;
                 },
                 move |_| {
                     clear_active_run(cluster_id);
@@ -1133,6 +1142,7 @@ fn render_completed_view(
     copied_again: bool,
     on_copy: impl FnMut(Event<PressEventData>) + 'static,
     on_open_url: impl FnMut(Event<PressEventData>) + 'static,
+    on_reconfigure: impl FnMut(Event<PressEventData>) + 'static,
     on_done: impl FnMut(Event<PressEventData>) + 'static,
 ) -> (Element, Element) {
     let outcome = p.publish_outcome.as_ref();
@@ -1255,6 +1265,12 @@ fn render_completed_view(
                     .text("Open"),
             )
         })
+        .child(
+            Button::new()
+                .secondary()
+                .on_press(on_reconfigure)
+                .text("Configure Again"),
+        )
         .child(Button::new().primary().on_press(on_done).text("Done"))
         .into_element();
 

@@ -64,6 +64,41 @@ pub fn is_oneclient_base_or_spark_mod(name_or_id: &str) -> bool {
         .any(|token| lower.contains(token))
 }
 
+/// Detects `VulkanMod` even when `m.id` is an opaque content-store key such as `artifact:<sha1>`.
+#[must_use]
+pub fn is_vulkanmod_entry(m: &ModEntry) -> bool {
+    [m.id.as_str(), m.name.as_str(), m.file_name.as_str()]
+        .into_iter()
+        .chain(m.provided_mod_ids.iter().map(String::as_str))
+        .any(|raw| normalize_mod_token(raw).contains("vulkanmod"))
+}
+
+/// Detects OpenGL-specific renderer mods that conflict with `VulkanMod` on Minecraft `< 26.2`.
+#[must_use]
+pub fn conflicts_with_vulkanmod(m: &ModEntry) -> bool {
+    if is_vulkanmod_entry(m) {
+        return false;
+    }
+    const OPENGL_RENDER_CONFLICTS: &[&str] = &[
+        "sodium",
+        "polydium",
+        "iris",
+        "indium",
+        "immediatelyfast",
+        "reesessodiumoptions",
+        "sodiumextra",
+        "continuity",
+        "nvidium",
+    ];
+    [m.id.as_str(), m.name.as_str(), m.file_name.as_str()]
+        .into_iter()
+        .chain(m.provided_mod_ids.iter().map(String::as_str))
+        .any(|raw| {
+            let norm = normalize_mod_token(raw);
+            OPENGL_RENDER_CONFLICTS.iter().any(|tok| norm.contains(tok))
+        })
+}
+
 #[must_use]
 pub fn classify_mod(name_or_id: &str, bundle_category: Option<&str>) -> ModCategory {
     if let Some(cat) = bundle_category {
@@ -355,5 +390,36 @@ mod tests {
             classify_mod("custom-sync-mod", Some("External/Online")),
             ModCategory::ExternalOnline
         );
+    }
+
+    #[test]
+    fn detects_vulkanmod_on_hashed_artifact_entries_and_opengl_conflicts() {
+        let vk = ModEntry {
+            id: "artifact:9a8b7c6d5e".to_string(),
+            name: "VulkanMod".to_string(),
+            file_name: "VulkanMod_1.21.1-0.5.0.jar".to_string(),
+            enabled: true,
+            category: ModCategory::CorePerformance,
+            pinned_for_benchmark: false,
+            is_external: true,
+            provided_mod_ids: vec!["vulkanmod".to_string()],
+            required_dependencies: Vec::new(),
+        };
+        assert!(is_vulkanmod_entry(&vk));
+        assert!(!conflicts_with_vulkanmod(&vk));
+
+        let sodium = ModEntry {
+            id: "artifact:1122334455".to_string(),
+            name: "Sodium".to_string(),
+            file_name: "sodium-fabric-0.6.5.jar".to_string(),
+            enabled: true,
+            category: ModCategory::CorePerformance,
+            pinned_for_benchmark: false,
+            is_external: false,
+            provided_mod_ids: vec!["sodium".to_string()],
+            required_dependencies: Vec::new(),
+        };
+        assert!(!is_vulkanmod_entry(&sodium));
+        assert!(conflicts_with_vulkanmod(&sodium));
     }
 }

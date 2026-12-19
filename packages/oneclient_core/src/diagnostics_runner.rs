@@ -10,7 +10,9 @@ use oneclient_common::domain::{ContentType, GameLoader, GraphicsBackend};
 use oneclient_common::paths;
 use oneclient_content::packages::store::artifact_absolute_path;
 use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
-use oneclient_db::dao::{artifact as artifact_dao, cluster_bundle as cluster_bundle_dao};
+use oneclient_db::dao::{
+    artifact as artifact_dao, cluster_bisect as bisect_dao, cluster_bundle as cluster_bundle_dao,
+};
 use oneclient_diagnostics::{
     ApiComparisonScope, AutoLoadRoute, AutoLoadStrategy, BENCHMARK_WORLD_FOLDER, BenchmarkMode,
     BenchmarkPass, BenchmarkPassKind, BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig,
@@ -20,12 +22,14 @@ use oneclient_diagnostics::{
     WorldInjectionSource, apply_fabric_dependency_overrides, build_benchmark_plan, classify_mod,
     cleanup_benchmark_agent, cleanup_legacy_autojoin, copy_to_clipboard, discover_mods_in_dir,
     force_remove_injected_world_dir, inject_benchmark_world_with_versions_dir,
-    inspect_mod_jars_parallel, is_benchmark_pinned_mod, prepare_legacy_autojoin,
-    prepare_pass_benchmark_agent_with_spark, read_pass_telemetry, redact_sensitive_paths,
-    refresh_environment_audit_opt_in, resolve_auto_load_route, resolve_graphics_api_plan,
-    run_environment_audit_opt_in, scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
+    inspect_mod_jars_parallel, is_benchmark_pinned_mod, is_vulkanmod_entry,
+    prepare_legacy_autojoin, prepare_pass_benchmark_agent_with_spark, read_pass_telemetry,
+    redact_sensitive_paths, refresh_environment_audit_opt_in, resolve_auto_load_route,
+    resolve_graphics_api_plan, run_environment_audit_opt_in, scan_standard_launchers,
+    scrape_instance_dir, upload_to_mclogs,
 };
 use oneclient_events::Signal;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::clusters::Cluster;
@@ -40,6 +44,10 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 const GPU_DRIVER_COOLDOWN: Duration = Duration::from_millis(1500);
 const SHADOW_CLUSTER_MARKER: &str = ".oneclient_diag_shadow";
+const DIAGNOSTICS_RESTORE_JOURNAL_FILE: &str = ".oneclient_diag_restore_journal.json";
+const DIAGNOSTICS_RESTORE_JOURNAL_VERSION: u32 = 1;
+const PASS_STARTUP_AND_EXIT_SLACK_SECS: u64 = 210;
+const MANUAL_PASS_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(300);
 
 static ACTIVE_SHADOW_CLUSTERS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
 static ACTIVE_DIAGNOSTICS_CLUSTERS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
@@ -167,7 +175,7 @@ impl Default for DiagnosticsRunOptions {
         Self {
             mode: BenchmarkMode::Standard,
             custom_passes: Vec::new(),
-            api_toggle: GraphicsApiTestToggle::ForceOpenGlOnly,
+            api_toggle: GraphicsApiTestToggle::KeepDefault,
             api_scope: ApiComparisonScope::BaselineOnly,
             payload_format: PayloadFormat::Markdown,
             auto_upload: true,
@@ -320,11 +328,11 @@ pub async fn preflight_cluster_diagnostics(
         }
     };
 
-    let ((mods, _, _), environment_audit, external_targets, _) = tokio::join!(
+    let ((mods, _, _), environment_audit, external_targets, ()) = tokio::join!(
         collect_cluster_mods(state, &cluster, &mods_dir),
         audit_fut,
         detect_external_targets(&cluster.mc_version, cluster.mc_loader),
-        sweep_orphaned_shadow_cluster_dirs(state),
+        recover_interrupted_diagnostics(state),
     );
 
     let enabled_count = mods.iter().filter(|m| m.enabled).count();
@@ -333,9 +341,7 @@ pub async fn preflight_cluster_diagnostics(
         cluster.mc_loader,
         BENCHMARK_WORLD_FOLDER,
     );
-    let vulkanmod_available = mods
-        .iter()
-        .any(|m| m.enabled && m.id.to_ascii_lowercase().contains("vulkanmod"));
+    let vulkanmod_available = mods.iter().any(|m| m.enabled && is_vulkanmod_entry(m));
     let default_api_plan = resolve_graphics_api_plan(
         &environment_audit.hardware,
         Some(&cluster.mc_version),
@@ -359,12 +365,122 @@ pub async fn preflight_cluster_diagnostics(
 struct ModRestoreState {
     linked_artifacts: Vec<(String, String, bool)>,
     unmanaged_files: Vec<(String, PathBuf, bool)>,
-    original_graphics_backend: Option<GraphicsBackend>,
-    original_fullscreen: Option<bool>,
+    original_options_txt: Option<Vec<u8>>,
+    options_txt_existed: bool,
     original_cwb_configs: Vec<(PathBuf, Vec<u8>)>,
     original_spark_config: Option<Vec<u8>>,
     spark_config_existed: bool,
     game_dir: PathBuf,
+    journal_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiagnosticsRestoreJournal {
+    version: u32,
+    cluster_id: i64,
+    game_dir: PathBuf,
+    linked_artifacts: Vec<(String, String, bool)>,
+    unmanaged_files: Vec<(String, PathBuf, bool)>,
+    original_options_txt: Option<Vec<u8>>,
+    options_txt_existed: bool,
+    original_cwb_configs: Vec<(PathBuf, Vec<u8>)>,
+    original_spark_config: Option<Vec<u8>>,
+    spark_config_existed: bool,
+    #[serde(default)]
+    active_shadow_cluster_id: Option<i64>,
+    #[serde(default)]
+    active_shadow_profile_name: Option<String>,
+}
+
+/// Automatically recovers any cluster whose previous Performance Diagnostics run was interrupted
+/// by a launcher crash, forced termination, or power loss. Safe to invoke on startup and preflight
+/// (skips any cluster currently executing diagnostics).
+pub async fn recover_interrupted_diagnostics(state: &Arc<LauncherState>) {
+    let clusters = state.clusters.list().await.unwrap_or_default();
+    for cluster in clusters {
+        if is_diagnostics_active_cluster(cluster.id) {
+            continue;
+        }
+        let cluster_dir_opt = cluster.dir().ok();
+        let game_dir_opt = cluster.game_dir().ok();
+
+        // 1. Delete any orphaned temporary cross-client shadow cluster row left in SQLite.
+        let is_orphan_shadow = cluster.name.starts_with("Diag Shadow ")
+            && cluster_dir_opt
+                .as_ref()
+                .is_some_and(|dir| dir.join(SHADOW_CLUSTER_MARKER).is_file());
+        if is_orphan_shadow {
+            tracing::warn!(
+                shadow_id = cluster.id,
+                name = %cluster.name,
+                "cleaning up orphaned diagnostics shadow cluster from previous interrupted session"
+            );
+            let profile_name = format!("__oneclient_diag_shadow_{}", cluster.id);
+            cleanup_shadow_cluster(state, cluster.id, Some(&profile_name)).await;
+            continue;
+        }
+
+        // 2. Replay any crash-recovery restore journal persisted for this cluster.
+        let mut candidate_journals = Vec::new();
+        if let Some(ref cdir) = cluster_dir_opt {
+            candidate_journals.push(cdir.join(DIAGNOSTICS_RESTORE_JOURNAL_FILE));
+        }
+        if let Some(ref gdir) = game_dir_opt {
+            let gpath = gdir.join(DIAGNOSTICS_RESTORE_JOURNAL_FILE);
+            if !candidate_journals.contains(&gpath) {
+                candidate_journals.push(gpath);
+            }
+        }
+
+        for journal_path in candidate_journals {
+            if !journal_path.is_file() {
+                continue;
+            }
+            let Ok(bytes) = tokio::fs::read(&journal_path).await else {
+                continue;
+            };
+            let Ok(journal) = serde_json::from_slice::<DiagnosticsRestoreJournal>(&bytes) else {
+                tracing::warn!(
+                    cluster_id = cluster.id,
+                    path = %journal_path.display(),
+                    "corrupt diagnostics restore journal found; removing file"
+                );
+                let _ = tokio::fs::remove_file(&journal_path).await;
+                continue;
+            };
+
+            tracing::warn!(
+                cluster_id = journal.cluster_id,
+                path = %journal_path.display(),
+                "recovering cluster mods, options.txt, and saves from interrupted diagnostics journal"
+            );
+            if let Some(shadow_id) = journal.active_shadow_cluster_id
+                && !is_diagnostics_shadow_cluster(shadow_id)
+            {
+                let fallback_prof = format!("__oneclient_diag_shadow_{shadow_id}");
+                let prof = journal
+                    .active_shadow_profile_name
+                    .as_deref()
+                    .unwrap_or(&fallback_prof);
+                cleanup_shadow_cluster(state, shadow_id, Some(prof)).await;
+            }
+
+            let restore = ModRestoreState {
+                linked_artifacts: journal.linked_artifacts,
+                unmanaged_files: journal.unmanaged_files,
+                original_options_txt: journal.original_options_txt,
+                options_txt_existed: journal.options_txt_existed,
+                original_cwb_configs: journal.original_cwb_configs,
+                original_spark_config: journal.original_spark_config,
+                spark_config_existed: journal.spark_config_existed,
+                game_dir: journal.game_dir,
+                journal_path: Some(journal_path),
+            };
+            restore_cluster_state(state, journal.cluster_id, &restore).await;
+        }
+    }
+
+    sweep_orphaned_shadow_cluster_dirs(state).await;
 }
 
 #[tracing::instrument(skip(state, account, progress_tx, cancel_rx))]
@@ -379,6 +495,21 @@ pub async fn run_cluster_diagnostics(
     let mut progress = DiagnosticsProgress::initial(cluster_id, format!("Cluster {cluster_id}"));
     let _ = progress_tx.send(progress.clone());
 
+    if is_diagnostics_active_cluster(cluster_id) {
+        progress.phase = DiagnosticsPhase::Failed;
+        progress.error = Some(
+            "Performance Diagnostics is already running on this instance.".to_string(),
+        );
+        progress.status_message =
+            "Performance Diagnostics is already running on this instance.".to_string();
+        let _ = progress_tx.send(progress);
+        return;
+    }
+
+    recover_interrupted_diagnostics(&state).await;
+
+    let _active_guard = ActiveDiagnosticsGuard::enter(cluster_id);
+
     if state.games.is_active(cluster_id) {
         progress.phase = DiagnosticsPhase::Failed;
         progress.error = Some(
@@ -390,7 +521,33 @@ pub async fn run_cluster_diagnostics(
         return;
     }
 
-    let _active_guard = ActiveDiagnosticsGuard::enter(cluster_id);
+    if crate::clusters::is_resetting(cluster_id) {
+        progress.phase = DiagnosticsPhase::Failed;
+        progress.error = Some(
+            "This instance is currently being reset. Wait for the reset to finish before running Performance Diagnostics."
+                .to_string(),
+        );
+        progress.status_message =
+            "Cannot start diagnostics while the instance is resetting.".to_string();
+        let _ = progress_tx.send(progress);
+        return;
+    }
+
+    if crate::bisect::is_switching(cluster_id)
+        || bisect_dao::is_active(&state.services.db, cluster_id)
+            .await
+            .unwrap_or(false)
+    {
+        progress.phase = DiagnosticsPhase::Failed;
+        progress.error = Some(
+            "Finish or reset the active Problem Mod Search (Bisect) on this instance before running Performance Diagnostics."
+                .to_string(),
+        );
+        progress.status_message =
+            "Cannot start diagnostics while Problem Mod Search is active.".to_string();
+        let _ = progress_tx.send(progress);
+        return;
+    }
 
     let setup: LauncherResult<(Cluster, u32, PathBuf, PathBuf)> = async {
         let cluster = state.clusters.get(cluster_id).await?;
@@ -506,8 +663,6 @@ pub async fn run_cluster_diagnostics(
 
     let (mods, linked_artifacts, unmanaged_files) =
         collect_cluster_mods(&state, &cluster, &mods_dir).await;
-    let original_graphics_backend = read_graphics_backend(&game_dir).await;
-    let original_fullscreen = read_options_fullscreen(&game_dir).await;
 
     if is_cancelled(&cancel_rx) {
         progress.phase = DiagnosticsPhase::Cancelled;
@@ -577,6 +732,9 @@ pub async fn run_cluster_diagnostics(
                 .collect()
         });
 
+        let external_backend = read_graphics_backend(&target.game_dir)
+            .await
+            .unwrap_or(GraphicsBackend::Default);
         let next_idx = plan.passes.len() + 1;
         plan.passes.push(BenchmarkPass {
             index: next_idx,
@@ -589,7 +747,7 @@ pub async fn run_cluster_diagnostics(
                 launcher: target.launcher_name.clone(),
                 instance_name: target.name.clone(),
             },
-            graphics_backend: GraphicsBackend::OpenGl,
+            graphics_backend: external_backend,
             excluded_categories: Vec::new(),
             enabled_mods: external_mod_names,
             disabled_mods: Vec::new(),
@@ -605,27 +763,35 @@ pub async fn run_cluster_diagnostics(
         return;
     }
 
-    // Mutate `cwb.json` / `spark/config.json` only after all pre-run cancellation/empty checks
-    // succeed so every code path below reaches `restore_cluster_state`.
+    // Persist the atomic crash-recovery journal BEFORE mutating `options.txt`, `cwb.json`,
+    // `spark/config.json`, or any mod states so interrupted runs always self-heal on startup.
+    let journal_base_dir = cluster.dir().unwrap_or_else(|_| game_dir.clone());
+    let journal_path = journal_base_dir.join(DIAGNOSTICS_RESTORE_JOURNAL_FILE);
     let game_dir_patch = game_dir.clone();
-    let (original_cwb_configs, (original_spark_config, spark_config_existed)) =
-        tokio::task::spawn_blocking(move || {
-            let cwb = patch_cwb_fullscreen(&game_dir_patch);
-            let spark = patch_spark_background_profiler_false(&game_dir_patch);
-            (cwb, spark)
-        })
-        .await
-        .unwrap_or((Vec::new(), (None, false)));
-    let restore_state = ModRestoreState {
+    let journal_path_patch = journal_path.clone();
+    let linked_for_journal = linked_artifacts.clone();
+    let unmanaged_for_journal = unmanaged_files.clone();
+    let restore_state = tokio::task::spawn_blocking(move || {
+        prepare_restore_state_and_journal_sync(
+            cluster_id,
+            &game_dir_patch,
+            Some(&journal_path_patch),
+            linked_for_journal,
+            unmanaged_for_journal,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| ModRestoreState {
         linked_artifacts,
         unmanaged_files,
-        original_graphics_backend,
-        original_fullscreen,
-        original_cwb_configs,
-        original_spark_config,
-        spark_config_existed,
+        original_options_txt: None,
+        options_txt_existed: false,
+        original_cwb_configs: Vec::new(),
+        original_spark_config: None,
+        spark_config_existed: false,
         game_dir: game_dir.clone(),
-    };
+        journal_path: Some(journal_path),
+    });
 
     let route = resolve_auto_load_route(
         &cluster.mc_version,
@@ -711,6 +877,7 @@ pub async fn run_cluster_diagnostics(
                 options.benchmark_world_template.as_deref(),
                 versions_dir.as_deref(),
                 cluster_spark_jar.as_deref(),
+                restore_state.journal_path.as_deref(),
                 &mut progress,
                 &progress_tx,
                 &mut cancel_rx,
@@ -831,7 +998,8 @@ pub async fn run_cluster_diagnostics(
             break;
         }
 
-        if plan.api_plan.mechanism == VulkanToggleMechanism::NativeOptionsTxt
+        if plan.api_plan.vulkan_enabled
+            && plan.api_plan.mechanism == VulkanToggleMechanism::NativeOptionsTxt
             && let Err(err) = write_graphics_backend(&game_dir, pass.graphics_backend).await
         {
             tracing::debug!(
@@ -954,20 +1122,37 @@ pub async fn run_cluster_diagnostics(
         );
         let _ = progress_tx.send(progress.clone());
 
-        let aborted = wait_for_game_exit(&state, cluster_id, &mut cancel_rx).await;
+        let wait_outcome = wait_for_game_exit(
+            &state,
+            cluster_id,
+            &pass.label,
+            idx,
+            pass_span,
+            plan.warmup_secs,
+            plan.sample_duration_secs,
+            &route,
+            &mut progress,
+            &progress_tx,
+            &mut cancel_rx,
+        )
+        .await;
 
         if let Some(ref hook) = legacy_hook {
             cleanup_legacy_autojoin(hook);
         }
 
-        if aborted {
-            cancelled = true;
-            if let Some(entry) = progress.pass_statuses.get_mut(idx) {
-                entry.state = PassExecutionState::Skipped;
-                entry.note = Some("Cancelled by user".to_string());
+        let timed_out_secs = match wait_outcome {
+            GameWaitOutcome::Cancelled => {
+                cancelled = true;
+                if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+                    entry.state = PassExecutionState::Skipped;
+                    entry.note = Some("Cancelled by user".to_string());
+                }
+                break;
             }
-            break;
-        }
+            GameWaitOutcome::Exited => None,
+            GameWaitOutcome::TimedOut(secs) => Some(secs),
+        };
 
         if idx + 1 < plan.passes.len() && wait_gpu_driver_cooldown(&mut cancel_rx).await {
             cancelled = true;
@@ -975,7 +1160,7 @@ pub async fn run_cluster_diagnostics(
         }
 
         let elapsed_secs = pass_start.elapsed().as_secs();
-        let (pass_result, primary_spark, isolated_log_url, recorded_avg_fps) =
+        let (mut pass_result, primary_spark, isolated_log_url, recorded_avg_fps) =
             collect_finished_pass_result(
                 &game_dir,
                 &cluster,
@@ -988,6 +1173,16 @@ pub async fn run_cluster_diagnostics(
             )
             .await;
 
+        if let Some(timeout_secs) = timed_out_secs {
+            pass_result.succeeded = false;
+            pass_result.notes.insert(
+                0,
+                format!(
+                    "Pass timed out after {timeout_secs}s (game hung during startup, capture, or shutdown) and was terminated automatically."
+                ),
+            );
+        }
+
         let pass_succeeded = pass_result.succeeded;
         let pass_failure_note = if pass_succeeded {
             None
@@ -995,7 +1190,7 @@ pub async fn run_cluster_diagnostics(
             pass_result
                 .notes
                 .iter()
-                .find(|n| n.contains("exited before"))
+                .find(|n| n.contains("timed out") || n.contains("exited before"))
                 .cloned()
                 .or_else(|| pass_result.notes.last().cloned())
         };
@@ -1143,6 +1338,7 @@ async fn execute_external_shadow_pass(
     benchmark_world_template: Option<&Path>,
     versions_dir: Option<&Path>,
     cluster_spark_jar: Option<&Path>,
+    journal_path: Option<&Path>,
     progress: &mut DiagnosticsProgress,
     progress_tx: &watch::Sender<DiagnosticsProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -1210,6 +1406,14 @@ async fn execute_external_shadow_pass(
         let _ = std::fs::write(shadow_dir.join(SHADOW_CLUSTER_MARKER), b"shadow\n");
     }
     let temp_profile_name = format!("__oneclient_diag_shadow_{shadow_id}");
+    if let Some(jpath) = journal_path {
+        let jp = jpath.to_path_buf();
+        let tp = temp_profile_name.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            update_journal_shadow_state_sync(&jp, Some(shadow_id), Some(tp));
+        })
+        .await;
+    }
 
     // Pin a dedicated temporary profile with fullscreen=true and all settings copied verbatim
     // from the external instance (RAM, Java runtime, JVM flags, environment variables).
@@ -1318,6 +1522,13 @@ async fn execute_external_shadow_pass(
     .await;
 
     cleanup_shadow_cluster(state, shadow_id, Some(&temp_profile_name)).await;
+    if let Some(jpath) = journal_path {
+        let jp = jpath.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            update_journal_shadow_state_sync(&jp, None, None);
+        })
+        .await;
+    }
     drop(_shadow_guard);
     inner_outcome
 }
@@ -1626,13 +1837,28 @@ async fn run_external_shadow_pass_inner(
     );
     let _ = progress_tx.send(progress.clone());
 
-    let aborted = wait_for_game_exit(state, shadow_cluster.id, cancel_rx).await;
+    let wait_outcome = wait_for_game_exit(
+        state,
+        shadow_cluster.id,
+        &pass.label,
+        idx,
+        pass_span,
+        warmup_secs,
+        sample_duration_secs,
+        &route,
+        progress,
+        progress_tx,
+        cancel_rx,
+    )
+    .await;
     if let Some(ref hook) = legacy_hook {
         cleanup_legacy_autojoin(hook);
     }
-    if aborted {
-        return ExternalShadowOutcome::Cancelled;
-    }
+    let timed_out_secs = match wait_outcome {
+        GameWaitOutcome::Cancelled => return ExternalShadowOutcome::Cancelled,
+        GameWaitOutcome::Exited => None,
+        GameWaitOutcome::TimedOut(secs) => Some(secs),
+    };
 
     if wait_gpu_driver_cooldown(cancel_rx).await {
         return ExternalShadowOutcome::Cancelled;
@@ -1650,6 +1876,15 @@ async fn run_external_shadow_pass_inner(
         cancel_rx,
     )
     .await;
+    if let Some(timeout_secs) = timed_out_secs {
+        pass_result.succeeded = false;
+        copied_runtime_notes.insert(
+            0,
+            format!(
+                "Cross-client pass timed out after {timeout_secs}s (game hung during startup, capture, or shutdown) and was terminated automatically."
+            ),
+        );
+    }
     copied_runtime_notes.extend(pass_result.notes);
     pass_result.notes = copied_runtime_notes;
 
@@ -2153,24 +2388,109 @@ async fn kill_cluster_game(state: &Arc<LauncherState>, cluster_id: i64) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GameWaitOutcome {
+    Exited,
+    Cancelled,
+    TimedOut(u64),
+}
+
+fn pass_watchdog_timeout(
+    route: &AutoLoadRoute,
+    warmup_secs: u32,
+    sample_duration_secs: u32,
+) -> Duration {
+    if matches!(route.strategy, AutoLoadStrategy::ManualFallback { .. }) {
+        MANUAL_PASS_WATCHDOG_TIMEOUT
+    } else {
+        Duration::from_secs(
+            u64::from(warmup_secs)
+                .saturating_add(u64::from(sample_duration_secs))
+                .saturating_add(PASS_STARTUP_AND_EXIT_SLACK_SECS),
+        )
+    }
+}
+
+fn interpolate_pass_running_progress(
+    idx: usize,
+    pass_span: f32,
+    elapsed_secs: u64,
+    warmup_secs: u32,
+    sample_duration_secs: u32,
+) -> f32 {
+    let expected_secs = (f32::from(warmup_secs as u16) + f32::from(sample_duration_secs as u16) + 35.0)
+        .max(10.0);
+    let ratio = (elapsed_secs as f32 / expected_secs).clamp(0.0, 1.0);
+    let sub_span = 0.35 + 0.55 * ratio;
+    20.0 + (idx as f32 + sub_span) * pass_span
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn wait_for_game_exit(
     state: &Arc<LauncherState>,
     cluster_id: i64,
+    pass_label: &str,
+    idx: usize,
+    pass_span: f32,
+    warmup_secs: u32,
+    sample_duration_secs: u32,
+    route: &AutoLoadRoute,
+    progress: &mut DiagnosticsProgress,
+    progress_tx: &watch::Sender<DiagnosticsProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> bool {
+) -> GameWaitOutcome {
+    let started = Instant::now();
+    let mut last_ui_tick = Instant::now();
+    let watchdog_timeout = pass_watchdog_timeout(route, warmup_secs, sample_duration_secs);
+    let is_manual = matches!(route.strategy, AutoLoadStrategy::ManualFallback { .. });
+
     loop {
         if *cancel_rx.borrow() {
             kill_cluster_game(state, cluster_id).await;
-            return true;
+            return GameWaitOutcome::Cancelled;
         }
         if !state.games.is_active(cluster_id) {
-            return false;
+            return GameWaitOutcome::Exited;
         }
+        let elapsed = started.elapsed();
+        if elapsed >= watchdog_timeout {
+            tracing::warn!(
+                cluster_id,
+                pass = pass_label,
+                timeout_secs = watchdog_timeout.as_secs(),
+                "benchmark pass exceeded watchdog timeout; terminating hung game process"
+            );
+            kill_cluster_game(state, cluster_id).await;
+            return GameWaitOutcome::TimedOut(elapsed.as_secs());
+        }
+
+        if last_ui_tick.elapsed() >= Duration::from_secs(1) {
+            last_ui_tick = Instant::now();
+            let secs = elapsed.as_secs();
+            progress.progress_pct = interpolate_pass_running_progress(
+                idx,
+                pass_span,
+                secs,
+                warmup_secs,
+                sample_duration_secs,
+            );
+            progress.status_message = if is_manual {
+                format!(
+                    "{pass_label} is running ({secs}s elapsed) — close Minecraft when ready to continue."
+                )
+            } else {
+                format!(
+                    "{pass_label} — running automated {sample_duration_secs}s telemetry capture ({secs}s elapsed)..."
+                )
+            };
+            let _ = progress_tx.send(progress.clone());
+        }
+
         tokio::select! {
             biased;
             () = wait_for_cancel(cancel_rx) => {
                 kill_cluster_game(state, cluster_id).await;
-                return true;
+                return GameWaitOutcome::Cancelled;
             }
             _ = tokio::time::sleep(EXIT_POLL_INTERVAL) => {}
         }
@@ -2426,29 +2746,23 @@ async fn restore_cluster_state(
         }
     }
 
-    if let Some(backend) = restore.original_graphics_backend
-        && let Err(err) = write_graphics_backend(&restore.game_dir, backend).await
-    {
-        tracing::warn!(cluster_id, error = %err, "failed to restore graphics backend");
-    }
-
-    if let Some(fullscreen) = restore.original_fullscreen
-        && let Err(err) = write_options_fullscreen(&restore.game_dir, fullscreen).await
-    {
-        tracing::warn!(cluster_id, error = %err, "failed to restore fullscreen option");
-    }
-
     let game_dir_cleanup = restore.game_dir.clone();
+    let options_backup = restore.original_options_txt.clone();
+    let options_existed = restore.options_txt_existed;
     let cwb_backups = restore.original_cwb_configs.clone();
     let spark_backup = restore.original_spark_config.clone();
     let spark_existed = restore.spark_config_existed;
+    let journal_path = restore.journal_path.clone();
     if let Err(err) = tokio::task::spawn_blocking(move || {
-        restore_cwb_config(&cwb_backups);
-        restore_spark_config(&game_dir_cleanup, spark_backup.as_deref(), spark_existed);
-        cleanup_benchmark_agent(&game_dir_cleanup);
-        if let Err(err) = force_remove_injected_world_dir(&game_dir_cleanup) {
-            tracing::warn!(cluster_id, error = %err, "failed to clean up injected benchmark world");
-        }
+        restore_filesystem_state_sync(
+            &game_dir_cleanup,
+            options_backup.as_deref(),
+            options_existed,
+            &cwb_backups,
+            spark_backup.as_deref(),
+            spark_existed,
+            journal_path.as_deref(),
+        );
     })
     .await
     {
@@ -2457,6 +2771,169 @@ async fn restore_cluster_state(
 
     if changed_any {
         state.services.events.signal(Signal::ClustersChanged);
+    }
+}
+
+fn snapshot_cwb_configs(game_dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let candidates = [
+        game_dir.join("config").join("cwb.json"),
+        game_dir
+            .join("config")
+            .join("modpack_defaults")
+            .join("config")
+            .join("cwb.json"),
+    ];
+    let mut backups = Vec::new();
+    for path in candidates {
+        if path.is_file()
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            backups.push((path, bytes));
+        }
+    }
+    backups
+}
+
+fn snapshot_options_txt(game_dir: &Path) -> (Option<Vec<u8>>, bool) {
+    let options_path = game_dir.join("options.txt");
+    if options_path.is_file() {
+        match std::fs::read(&options_path) {
+            Ok(bytes) => (Some(bytes), true),
+            Err(_) => (None, true),
+        }
+    } else {
+        (None, false)
+    }
+}
+
+fn snapshot_spark_config(game_dir: &Path) -> (Option<Vec<u8>>, bool) {
+    let spark_cfg = game_dir.join("config").join("spark").join("config.json");
+    if spark_cfg.is_file() {
+        (std::fs::read(&spark_cfg).ok(), true)
+    } else {
+        (None, false)
+    }
+}
+
+fn write_restore_journal_sync(
+    journal_path: &Path,
+    journal: &DiagnosticsRestoreJournal,
+) -> std::io::Result<()> {
+    if let Some(parent) = journal_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let encoded = serde_json::to_vec_pretty(journal).map_err(std::io::Error::other)?;
+    let tmp_path = PathBuf::from(format!("{}.tmp", journal_path.display()));
+    if std::fs::write(&tmp_path, &encoded).is_ok() {
+        if std::fs::rename(&tmp_path, journal_path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    std::fs::write(journal_path, encoded)
+}
+
+fn update_journal_shadow_state_sync(
+    journal_path: &Path,
+    shadow_id: Option<i64>,
+    profile_name: Option<String>,
+) {
+    let Ok(bytes) = std::fs::read(journal_path) else {
+        return;
+    };
+    let Ok(mut journal) = serde_json::from_slice::<DiagnosticsRestoreJournal>(&bytes) else {
+        return;
+    };
+    journal.active_shadow_cluster_id = shadow_id;
+    journal.active_shadow_profile_name = profile_name;
+    let _ = write_restore_journal_sync(journal_path, &journal);
+}
+
+fn prepare_restore_state_and_journal_sync(
+    cluster_id: i64,
+    game_dir: &Path,
+    journal_path: Option<&Path>,
+    linked_artifacts: Vec<(String, String, bool)>,
+    unmanaged_files: Vec<(String, PathBuf, bool)>,
+) -> ModRestoreState {
+    let (original_options_txt, options_txt_existed) = snapshot_options_txt(game_dir);
+    let pre_cwb = snapshot_cwb_configs(game_dir);
+    let (pre_spark_bytes, pre_spark_existed) = snapshot_spark_config(game_dir);
+
+    if let Some(jpath) = journal_path {
+        let journal = DiagnosticsRestoreJournal {
+            version: DIAGNOSTICS_RESTORE_JOURNAL_VERSION,
+            cluster_id,
+            game_dir: game_dir.to_path_buf(),
+            linked_artifacts: linked_artifacts.clone(),
+            unmanaged_files: unmanaged_files.clone(),
+            original_options_txt: original_options_txt.clone(),
+            options_txt_existed,
+            original_cwb_configs: pre_cwb.clone(),
+            original_spark_config: pre_spark_bytes.clone(),
+            spark_config_existed: pre_spark_existed,
+            active_shadow_cluster_id: None,
+            active_shadow_profile_name: None,
+        };
+        if let Err(err) = write_restore_journal_sync(jpath, &journal) {
+            tracing::warn!(
+                cluster_id,
+                path = %jpath.display(),
+                error = %err,
+                "failed to write diagnostics crash-recovery journal"
+            );
+        }
+    }
+
+    let patched_cwb = patch_cwb_fullscreen(game_dir);
+    let (patched_spark, patched_spark_existed) = patch_spark_background_profiler_false(game_dir);
+
+    ModRestoreState {
+        linked_artifacts,
+        unmanaged_files,
+        original_options_txt,
+        options_txt_existed,
+        original_cwb_configs: if patched_cwb.is_empty() { pre_cwb } else { patched_cwb },
+        original_spark_config: patched_spark.or(pre_spark_bytes),
+        spark_config_existed: patched_spark_existed || pre_spark_existed,
+        game_dir: game_dir.to_path_buf(),
+        journal_path: journal_path.map(Path::to_path_buf),
+    }
+}
+
+fn restore_options_txt_sync(game_dir: &Path, original: Option<&[u8]>, existed: bool) {
+    let options_path = game_dir.join("options.txt");
+    if existed {
+        if let Some(bytes) = original {
+            let _ = std::fs::write(&options_path, bytes);
+        }
+    } else {
+        let _ = std::fs::remove_file(&options_path);
+    }
+}
+
+fn restore_filesystem_state_sync(
+    game_dir: &Path,
+    original_options_txt: Option<&[u8]>,
+    options_txt_existed: bool,
+    cwb_backups: &[(PathBuf, Vec<u8>)],
+    spark_backup: Option<&[u8]>,
+    spark_existed: bool,
+    journal_path: Option<&Path>,
+) {
+    restore_options_txt_sync(game_dir, original_options_txt, options_txt_existed);
+    restore_cwb_config(cwb_backups);
+    restore_spark_config(game_dir, spark_backup, spark_existed);
+    cleanup_benchmark_agent(game_dir);
+    if let Err(err) = force_remove_injected_world_dir(game_dir) {
+        tracing::warn!(
+            path = %game_dir.display(),
+            error = %err,
+            "failed to clean up injected benchmark world"
+        );
+    }
+    if let Some(jpath) = journal_path {
+        let _ = std::fs::remove_file(jpath);
     }
 }
 
@@ -2597,6 +3074,7 @@ fn ensure_fullscreen_game_arg(game_args: &mut Vec<String>) {
     }
 }
 
+#[cfg(test)]
 async fn read_options_fullscreen(game_dir: &Path) -> Option<bool> {
     let options_path = game_dir.join("options.txt");
     let content = tokio::fs::read_to_string(options_path).await.ok()?;
@@ -3031,5 +3509,98 @@ mod tests {
         let past_launch = SystemTime::now() - Duration::from_secs(1);
         assert!(is_log_fresh_since_launch(&log_path, Some(past_launch)));
         assert!(is_log_fresh_since_launch(&log_path, None));
+    }
+
+    #[tokio::test]
+    async fn restore_journal_and_byte_exact_options_txt_roundtrip() {
+        let dir = polyio::tempdir().await.unwrap();
+        let game_dir = dir.dir_path();
+        let journal_path = game_dir.join(DIAGNOSTICS_RESTORE_JOURNAL_FILE);
+        let mods_dir = game_dir.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let orig_options = b"fov:0.25\r\npauseOnLostFocus:true\r\npreferredGraphicsBackend:\"default\"\r\n";
+        std::fs::write(game_dir.join("options.txt"), orig_options).unwrap();
+        let unmanaged_mod = mods_dir.join("custom-hud.jar");
+        std::fs::write(&unmanaged_mod, b"jar").unwrap();
+
+        let restore = prepare_restore_state_and_journal_sync(
+            777,
+            game_dir,
+            Some(&journal_path),
+            vec![("artifact:abc".to_string(), "abc".to_string(), true)],
+            vec![("file:custom-hud.jar".to_string(), unmanaged_mod.clone(), true)],
+        );
+        assert!(journal_path.is_file(), "journal must be persisted before mutations");
+
+        // Simulate active pass mutations: shadow cluster registration, fullscreen:true,
+        // pauseOnLostFocus:false, disabled unmanaged mod, injected world & benchmark agent.
+        update_journal_shadow_state_sync(&journal_path, Some(888), Some("__oneclient_diag_shadow_888".to_string()));
+        let persisted: DiagnosticsRestoreJournal =
+            serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+        assert_eq!(persisted.active_shadow_cluster_id, Some(888));
+
+        write_options_fullscreen(game_dir, true).await.unwrap();
+        std::fs::write(
+            game_dir.join("options.txt"),
+            b"fov:0.25\r\npauseOnLostFocus:false\r\nfullscreen:true\r\npreferredGraphicsBackend:\"vulkan\"\r\n",
+        )
+        .unwrap();
+        set_unmanaged_jar_enabled(&unmanaged_mod, false).await.unwrap();
+        assert!(!unmanaged_mod.exists());
+        let _ = oneclient_diagnostics::prepare_pass_benchmark_agent(
+            game_dir,
+            GameLoader::Fabric,
+            "standard_pass_3_safe_mode",
+            3,
+            30,
+        )
+        .unwrap();
+        let _ = inject_benchmark_world_with_versions_dir(game_dir, None, "26.3", None).unwrap();
+
+        // Restore unmanaged jar + filesystem state + journal cleanup
+        set_unmanaged_jar_enabled(&unmanaged_mod, true).await.unwrap();
+        restore_filesystem_state_sync(
+            game_dir,
+            restore.original_options_txt.as_deref(),
+            restore.options_txt_existed,
+            &restore.original_cwb_configs,
+            restore.original_spark_config.as_deref(),
+            restore.spark_config_existed,
+            restore.journal_path.as_deref(),
+        );
+
+        assert_eq!(
+            std::fs::read(game_dir.join("options.txt")).unwrap(),
+            orig_options,
+            "options.txt must be restored byte-for-byte (including pauseOnLostFocus and absence of injected fullscreen:true)"
+        );
+        assert!(unmanaged_mod.is_file());
+        assert!(!journal_path.exists());
+        assert!(!game_dir.join(oneclient_diagnostics::BENCHMARK_AGENT_DIR_NAME).exists());
+        assert!(!game_dir.join("saves").join(BENCHMARK_WORLD_FOLDER).exists());
+        assert!(!game_dir.join("config").join("spark").join("config.json").exists());
+    }
+
+    #[test]
+    fn pass_watchdog_timeout_and_live_progress_interpolation_are_bounded() {
+        let auto_route = resolve_auto_load_route("26.3", GameLoader::Fabric, BENCHMARK_WORLD_FOLDER);
+        assert_eq!(
+            pass_watchdog_timeout(&auto_route, 3, 30),
+            Duration::from_secs(243)
+        );
+
+        let manual_route = resolve_auto_load_route("1.19.4", GameLoader::Vanilla, BENCHMARK_WORLD_FOLDER);
+        assert_eq!(
+            pass_watchdog_timeout(&manual_route, 3, 30),
+            MANUAL_PASS_WATCHDOG_TIMEOUT
+        );
+
+        let p0 = interpolate_pass_running_progress(0, 22.0, 0, 3, 30);
+        let p_mid = interpolate_pass_running_progress(0, 22.0, 34, 3, 30);
+        let p_cap = interpolate_pass_running_progress(0, 22.0, 500, 3, 30);
+        assert!((p0 - (20.0 + 0.35 * 22.0)).abs() < 0.01);
+        assert!(p_mid > p0 && p_mid < p_cap);
+        assert!((p_cap - (20.0 + 0.90 * 22.0)).abs() < 0.01);
     }
 }

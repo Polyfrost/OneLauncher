@@ -21,7 +21,7 @@ pub use benchmark::{
     inject_benchmark_world, inject_benchmark_world_with_versions_dir,
     inspect_embedded_agent_entries, inspect_mod_jar, inspect_mod_jar_bytes,
     inspect_mod_jars_parallel, is_benchmark_pinned_mod, is_implicit_mod_dependency,
-    is_oneclient_base_or_spark_mod,
+    is_oneclient_base_or_spark_mod, is_vulkanmod_entry, conflicts_with_vulkanmod,
     parse_fabric_mod_json, parse_forge_mods_toml, parse_legacy_mcmod_info, parse_quilt_mod_json,
     prepare_legacy_autojoin, prepare_pass_benchmark_agent,
     prepare_pass_benchmark_agent_with_spark, prepare_spark_javaagent_from_jar,

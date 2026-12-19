@@ -71,6 +71,7 @@ pub async fn launch_cluster_with(
         &[],
         bundle_budget,
         false,
+        false,
     )
     .await
 }
@@ -96,6 +97,7 @@ pub async fn launch_cluster_with_extra_args(
         extra_game_args,
         bundle_budget,
         skip_bundle_sync,
+        true,
     )
     .await
 }
@@ -110,8 +112,17 @@ async fn launch_cluster_with_options(
     extra_game_args: &[String],
     bundle_budget: Option<Duration>,
     skip_bundle_sync: bool,
+    from_diagnostics: bool,
 ) -> LauncherResult<LaunchedGame> {
     tracing::info!(cluster_id, search_for_java, "launching cluster");
+
+    if !from_diagnostics && crate::is_diagnostics_active_cluster(cluster_id) {
+        tracing::warn!(
+            cluster_id,
+            "cluster is actively running performance diagnostics; refusing concurrent launch"
+        );
+        return Err(GameError::Diagnosing.into());
+    }
 
     // Parallel clusters or not a cluster runs only once a second game would
     // share its directory and its slot in the process manager
@@ -132,6 +143,7 @@ async fn launch_cluster_with_options(
         extra_game_args,
         bundle_budget,
         skip_bundle_sync,
+        from_diagnostics,
     )
     .await;
 
@@ -164,6 +176,7 @@ async fn start(
     extra_game_args: &[String],
     bundle_budget: Option<Duration>,
     skip_bundle_sync: bool,
+    from_diagnostics: bool,
 ) -> LauncherResult<LaunchedGame> {
     let events = state.services.events.clone();
     let stage = |s: LaunchStage| {
@@ -528,6 +541,13 @@ async fn start(
 
     oneclient_cluster::logs::censor_username(&account.username);
 
+    let is_diag_active = from_diagnostics || crate::is_diagnostics_active_cluster(cluster_id);
+    let effective_resolution = if is_diag_active {
+        Default::default()
+    } else {
+        profile.resolution.unwrap_or_default()
+    };
+
     let mut mc_args = arguments::minecraft_arguments(
         arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
         version_info.minecraft_arguments.as_deref(),
@@ -539,7 +559,7 @@ async fn start(
         &cwd,
         &assets,
         version.type_,
-        profile.resolution.unwrap_or_default(),
+        effective_resolution,
         &java.os_arch,
     )?;
     arguments::append_profile_game_arguments(

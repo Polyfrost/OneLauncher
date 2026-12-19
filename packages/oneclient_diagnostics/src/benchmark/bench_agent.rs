@@ -310,7 +310,9 @@ mod tests {
         assert!(entries.contains(&"oneclient/diag/BenchModInit.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/BenchRuntime.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/mixin/BackupConfirmScreenMixin.class".to_string()));
+        assert!(entries.contains(&"oneclient/diag/mixin/BackupConfirmIntermediaryMixin.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/mixin/MinecraftBenchMixin.class".to_string()));
+        assert!(entries.contains(&"oneclient/diag/mixin/MinecraftIntermediaryBenchMixin.class".to_string()));
 
         let manifest: String = futures_lite::future::block_on(async {
             let mut reader = ZipFileReader::new(futures_lite::io::Cursor::new(BENCHMARK_AGENT_JAR_BYTES))

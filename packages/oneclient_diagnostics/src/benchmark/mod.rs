@@ -21,8 +21,9 @@ pub use bench_agent::{
     prepare_pass_benchmark_agent_with_spark, prepare_spark_javaagent_from_jar, read_pass_telemetry,
 };
 pub use categories::{
-    ModCategory, ModEntry, classify_mod, discover_mods_in_dir, is_benchmark_pinned_mod,
-    is_oneclient_base_or_spark_mod, sample_diagnostic_mod_set,
+    ModCategory, ModEntry, classify_mod, conflicts_with_vulkanmod, discover_mods_in_dir,
+    is_benchmark_pinned_mod, is_oneclient_base_or_spark_mod, is_vulkanmod_entry,
+    sample_diagnostic_mod_set,
 };
 pub use graphics_api::{
     ApiComparisonScope, GraphicsApiPlan, GraphicsApiTestToggle, VulkanToggleMechanism,
@@ -386,9 +387,7 @@ pub fn build_benchmark_plan(
     mods: &[ModEntry],
     config: &BenchmarkRunConfig,
 ) -> BenchmarkPlan {
-    let vulkanmod_available = mods.iter().any(|m| {
-        m.enabled && m.id.to_ascii_lowercase().contains("vulkanmod")
-    });
+    let vulkanmod_available = mods.iter().any(|m| m.enabled && is_vulkanmod_entry(m));
     let api_plan = resolve_graphics_api_plan(
         hardware,
         config.mc_version.as_deref(),
@@ -402,6 +401,17 @@ pub fn build_benchmark_plan(
         BenchmarkMode::AdvancedDiagnostics => build_advanced_passes(&active_mods),
         BenchmarkMode::Custom => build_custom_passes(&active_mods, &config.custom_passes),
     };
+
+    if api_plan.toggle == GraphicsApiTestToggle::KeepDefault {
+        for pass in &mut base_passes {
+            pass.graphics_backend = GraphicsBackend::Default;
+        }
+    } else if api_plan.vulkan_enabled && api_plan.mechanism == VulkanToggleMechanism::VulkanModToggle {
+        // On MC < 26.2, ensure OpenGL baseline passes disable VulkanMod so they actually render via OpenGL.
+        for pass in &mut base_passes {
+            strip_vulkanmod_from_opengl_pass(pass, &active_mods);
+        }
+    }
 
     let mut skipped_pass_notes = Vec::new();
     let before_len = base_passes.len();
@@ -420,14 +430,16 @@ pub fn build_benchmark_plan(
     }
 
     if api_plan.vulkan_enabled {
+        let mechanism = api_plan.mechanism;
         let extra = match config.api_scope {
             ApiComparisonScope::BaselineOnly => base_passes
                 .first()
-                .map(|first| vec![make_vulkan_mirror(first)])
+                .map(|first| vec![make_vulkan_mirror(first, &active_mods, mechanism)])
                 .unwrap_or_default(),
-            ApiComparisonScope::MirrorAllPasses => {
-                base_passes.iter().map(make_vulkan_mirror).collect()
-            }
+            ApiComparisonScope::MirrorAllPasses => base_passes
+                .iter()
+                .map(|p| make_vulkan_mirror(p, &active_mods, mechanism))
+                .collect(),
         };
         base_passes.extend(extra);
     }
@@ -672,7 +684,72 @@ fn renumber_pass_label(index: usize, raw_label: &str) -> String {
     format!("Pass {index}: {raw_label}")
 }
 
-fn make_vulkan_mirror(base: &BenchmarkPass) -> BenchmarkPass {
+fn strip_vulkanmod_from_opengl_pass(pass: &mut BenchmarkPass, active_mods: &[&ModEntry]) {
+    let non_vk: Vec<&ModEntry> = active_mods
+        .iter()
+        .copied()
+        .filter(|m| !is_vulkanmod_entry(m))
+        .collect();
+    if non_vk.len() == active_mods.len() {
+        return;
+    }
+    let seeds: HashSet<String> = pass
+        .enabled_mods
+        .iter()
+        .filter(|id| non_vk.iter().any(|m| &m.id == *id))
+        .cloned()
+        .collect();
+    let kept: HashSet<String> = resolve_required_dependency_closure(&non_vk, &seeds);
+    let mut enabled_mods = Vec::new();
+    let mut disabled_mods = Vec::new();
+    for m in active_mods {
+        if kept.contains(&m.id) {
+            enabled_mods.push(m.id.clone());
+        } else {
+            disabled_mods.push(m.id.clone());
+        }
+    }
+    pass.enabled_mods = enabled_mods;
+    pass.disabled_mods = disabled_mods;
+}
+
+fn make_vulkan_mirror(
+    base: &BenchmarkPass,
+    active_mods: &[&ModEntry],
+    mechanism: VulkanToggleMechanism,
+) -> BenchmarkPass {
+    let (enabled_mods, disabled_mods) = if mechanism == VulkanToggleMechanism::VulkanModToggle {
+        let vk_compatible: Vec<&ModEntry> = active_mods
+            .iter()
+            .copied()
+            .filter(|m| !conflicts_with_vulkanmod(m))
+            .collect();
+        let mut seeds: HashSet<String> = base
+            .enabled_mods
+            .iter()
+            .filter(|id| vk_compatible.iter().any(|m| &m.id == *id))
+            .cloned()
+            .collect();
+        for m in active_mods {
+            if is_vulkanmod_entry(m) {
+                seeds.insert(m.id.clone());
+            }
+        }
+        let kept = resolve_required_dependency_closure(&vk_compatible, &seeds);
+        let mut enabled = Vec::new();
+        let mut disabled = Vec::new();
+        for m in active_mods {
+            if kept.contains(&m.id) {
+                enabled.push(m.id.clone());
+            } else {
+                disabled.push(m.id.clone());
+            }
+        }
+        (enabled, disabled)
+    } else {
+        (base.enabled_mods.clone(), base.disabled_mods.clone())
+    };
+
     BenchmarkPass {
         index: 0,
         id: format!("{}_vulkan", base.id),
@@ -682,8 +759,8 @@ fn make_vulkan_mirror(base: &BenchmarkPass) -> BenchmarkPass {
         },
         graphics_backend: GraphicsBackend::Vulkan,
         excluded_categories: base.excluded_categories.clone(),
-        enabled_mods: base.enabled_mods.clone(),
-        disabled_mods: base.disabled_mods.clone(),
+        enabled_mods,
+        disabled_mods,
         safe_mode_only: base.safe_mode_only,
     }
 }
@@ -1045,5 +1122,112 @@ mod tests {
         assert!(plan.passes[2].enabled_mods.contains(&"artifact:flk".to_string()));
         assert!(plan.passes[2].enabled_mods.contains(&"artifact:spark".to_string()));
         assert!(plan.passes[2].disabled_mods.contains(&"artifact:jade".to_string()));
+    }
+
+    #[test]
+    fn keep_default_preserves_default_backend_and_vulkanmod_toggle_partitions_renderers() {
+        let discrete = hardware(GpuTopology::DiscreteOnly);
+        let mods = vec![
+            ModEntry {
+                id: "artifact:aaaa1111".to_string(),
+                name: "VulkanMod".to_string(),
+                file_name: "VulkanMod-1.21.1-0.5.0.jar".to_string(),
+                enabled: true,
+                category: ModCategory::CorePerformance,
+                pinned_for_benchmark: false,
+                is_external: true,
+                provided_mod_ids: vec!["vulkanmod".to_string()],
+                required_dependencies: Vec::new(),
+            },
+            ModEntry {
+                id: "artifact:bbbb2222".to_string(),
+                name: "Sodium".to_string(),
+                file_name: "sodium-fabric-0.6.5.jar".to_string(),
+                enabled: true,
+                category: ModCategory::CorePerformance,
+                pinned_for_benchmark: false,
+                is_external: false,
+                provided_mod_ids: vec!["sodium".to_string()],
+                required_dependencies: Vec::new(),
+            },
+            ModEntry {
+                id: "artifact:cccc3333".to_string(),
+                name: "Iris Shaders".to_string(),
+                file_name: "iris-fabric-1.8.0.jar".to_string(),
+                enabled: true,
+                category: ModCategory::Qol,
+                pinned_for_benchmark: false,
+                is_external: false,
+                provided_mod_ids: vec!["iris".to_string()],
+                required_dependencies: vec!["sodium".to_string()],
+            },
+            ModEntry {
+                id: "artifact:dddd4444".to_string(),
+                name: "Lithium".to_string(),
+                file_name: "lithium-fabric-0.14.3.jar".to_string(),
+                enabled: true,
+                category: ModCategory::CorePerformance,
+                pinned_for_benchmark: false,
+                is_external: false,
+                provided_mod_ids: vec!["lithium".to_string()],
+                required_dependencies: Vec::new(),
+            },
+        ];
+
+        // 1. KeepDefault (Graphics API Testing = Off) keeps GraphicsBackend::Default and no Vulkan pass
+        let keep_default_plan = build_benchmark_plan(
+            &discrete,
+            &mods,
+            &BenchmarkRunConfig {
+                mode: BenchmarkMode::Standard,
+                api_toggle: GraphicsApiTestToggle::KeepDefault,
+                mc_version: Some("26.3".to_string()),
+                ..BenchmarkRunConfig::default()
+            },
+        );
+        assert!(!keep_default_plan.api_plan.vulkan_enabled);
+        assert!(
+            keep_default_plan
+                .passes
+                .iter()
+                .all(|p| p.graphics_backend == GraphicsBackend::Default)
+        );
+
+        // 2. VulkanModToggle on MC < 26.2 detects artifact:<sha1> VulkanMod, disables VulkanMod on
+        //    OpenGL passes, and disables Sodium/Iris while enabling VulkanMod on the Vulkan mirror pass.
+        let vk_plan = build_benchmark_plan(
+            &discrete,
+            &mods,
+            &BenchmarkRunConfig {
+                mode: BenchmarkMode::Custom,
+                api_toggle: GraphicsApiTestToggle::ForceEnableVulkanComparison,
+                api_scope: ApiComparisonScope::BaselineOnly,
+                mc_version: Some("1.21.11".to_string()),
+                custom_passes: vec![CustomPassSpec::BuiltIn {
+                    pass: BuiltInPassId::CurrentProfile,
+                }],
+                ..BenchmarkRunConfig::default()
+            },
+        );
+        assert!(vk_plan.api_plan.vulkan_enabled);
+        assert_eq!(
+            vk_plan.api_plan.mechanism,
+            VulkanToggleMechanism::VulkanModToggle
+        );
+        assert_eq!(vk_plan.passes.len(), 2);
+
+        let ogl_pass = &vk_plan.passes[0];
+        assert_eq!(ogl_pass.graphics_backend, GraphicsBackend::OpenGl);
+        assert!(!ogl_pass.enabled_mods.contains(&"artifact:aaaa1111".to_string()));
+        assert!(ogl_pass.disabled_mods.contains(&"artifact:aaaa1111".to_string()));
+        assert!(ogl_pass.enabled_mods.contains(&"artifact:bbbb2222".to_string()));
+        assert!(ogl_pass.enabled_mods.contains(&"artifact:cccc3333".to_string()));
+
+        let vk_pass = &vk_plan.passes[1];
+        assert_eq!(vk_pass.graphics_backend, GraphicsBackend::Vulkan);
+        assert!(vk_pass.enabled_mods.contains(&"artifact:aaaa1111".to_string()));
+        assert!(vk_pass.enabled_mods.contains(&"artifact:dddd4444".to_string()));
+        assert!(vk_pass.disabled_mods.contains(&"artifact:bbbb2222".to_string()));
+        assert!(vk_pass.disabled_mods.contains(&"artifact:cccc3333".to_string()));
     }
 }

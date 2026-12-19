@@ -14,6 +14,9 @@ pub enum GraphicsApiTestToggle {
     Auto,
     /// Restricts benchmark passes to OpenGL only.
     ForceOpenGlOnly,
+    /// Preserves the instance's existing graphics API (`options.txt` default) without overriding
+    /// `preferredGraphicsBackend` or adding Vulkan comparison passes.
+    KeepDefault,
     /// Explicitly opts into Vulkan vs. OpenGL testing even on integrated GPUs.
     ForceEnableVulkanComparison,
 }
@@ -73,6 +76,15 @@ pub fn resolve_graphics_api_plan(
             vulkan_disabled_by_igpu_default: false,
             mechanism,
             reason: "OpenGL-only benchmark requested by caller.".to_string(),
+            advisory: None,
+        },
+        GraphicsApiTestToggle::KeepDefault => GraphicsApiPlan {
+            toggle,
+            backends_to_test: vec![GraphicsBackend::Default],
+            vulkan_enabled: false,
+            vulkan_disabled_by_igpu_default: false,
+            mechanism,
+            reason: "Graphics API testing is Off — keeping the instance's configured default graphics backend.".to_string(),
             advisory: None,
         },
         GraphicsApiTestToggle::Auto => {

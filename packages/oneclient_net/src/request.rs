@@ -18,6 +18,8 @@ pub struct RequestOptions {
     pub use_semaphore: bool,
     pub max_retries: usize,
     pub own_connection: bool,
+    /// Never reuses a pooled connection
+    pub fresh_connection: bool,
 }
 
 impl Default for RequestOptions {
@@ -26,6 +28,7 @@ impl Default for RequestOptions {
             use_semaphore: true,
             max_retries: 1,
             own_connection: false,
+            fresh_connection: false,
         }
     }
 }
@@ -43,6 +46,11 @@ impl RequestOptions {
 
     pub fn own_connection(mut self, own: bool) -> Self {
         self.own_connection = own;
+        self
+    }
+
+    pub fn fresh_connection(mut self, fresh: bool) -> Self {
+        self.fresh_connection = fresh;
         self
     }
 }

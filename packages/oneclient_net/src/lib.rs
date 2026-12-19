@@ -4,6 +4,7 @@ mod download;
 mod error;
 mod request;
 mod response;
+mod resume;
 mod service;
 
 pub mod status;

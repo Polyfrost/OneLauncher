@@ -26,6 +26,11 @@ pub fn copy_screenshot(dispatch: &Actions, path: PathBuf) {
         .send();
 }
 
+const SPACING: f32 = 12.;
+const HEADER_HEIGHT: f32 = 40.;
+const FOOTER_HEIGHT: f32 = 36.;
+const CHROME_HEIGHT: f32 = HEADER_HEIGHT + FOOTER_HEIGHT + SPACING * 2.;
+
 #[derive(PartialEq)]
 pub struct ScreenshotViewer {
     shots: Vec<ScreenshotInfo>,
@@ -73,12 +78,13 @@ impl Component for ScreenshotViewer {
         let menu_delete_close = self.on_close.clone();
         let backdrop_close = self.on_close.clone();
         let image_close = self.on_close.clone();
-        let (image_w, image_h) = match info.resolution {
+        let (image_w, image_h, column_h) = match info.resolution {
             Some(res) => {
-                let (w, h) = fitted_size(*stage.read(), res);
-                (Size::px(w), Size::px(h))
+                let (stage_w, stage_h) = *stage.read();
+                let (w, h) = fitted_size((stage_w, (stage_h - CHROME_HEIGHT).max(0.)), res);
+                (Size::px(w), Size::px(h), Size::auto())
             }
-            None => (Size::fill(), Size::fill()),
+            None => (Size::fill(), Size::flex(1.0), Size::fill()),
         };
 
         let has_prev = idx > 0;
@@ -116,6 +122,7 @@ impl Component for ScreenshotViewer {
                     .width(Size::window_percent(100.))
                     .height(Size::window_percent(100.))
                     .center()
+                    .background(Color::from_argb(210, 0, 0, 0))
                     .on_press(move |_| backdrop_close.call(()))
                     .on_global_key_down(move |e: Event<KeyboardEventData>| {
                         if !overlay_is_topmost(OVERLAY_BASE_LEVEL) {
@@ -129,47 +136,48 @@ impl Component for ScreenshotViewer {
                     })
                     .child(
                         rect()
-                            .vertical()
+                            .horizontal()
                             .width(Size::window_percent(88.))
                             .height(Size::window_percent(90.))
+                            .cross_align(Alignment::Center)
+                            .content(Content::Flex)
                             .spacing(12.)
                             .padding(Gaps::new_all(16.))
-                            .content(Content::Flex)
                             .on_press(|e: Event<PressEventData>| e.stop_propagation())
-                            .child(header_row(&info, idx, len, move |_| close.call(())))
+                            .child(chevron_btn(IconType::ArrowLeft, has_prev, move |_| {
+                                if idx > 0 {
+                                    index.set(idx - 1);
+                                }
+                            }))
                             .child(
                                 rect()
-                                    .width(Size::fill())
-                                    .height(Size::flex(1.0))
-                                    .horizontal()
-                                    .cross_align(Alignment::Center)
-                                    .content(Content::Flex)
-                                    .spacing(12.)
-                                    .overflow(Overflow::Clip)
-                                    .child(chevron_btn(IconType::ArrowLeft, has_prev, move |_| {
-                                        if idx > 0 {
-                                            index.set(idx - 1);
+                                    .width(Size::flex(1.0))
+                                    .height(Size::fill())
+                                    .on_sized(move |e: Event<SizedEventData>| {
+                                        let size = (e.area.width(), e.area.height());
+                                        if *stage.read() != size {
+                                            stage.set(size);
                                         }
-                                    }))
+                                    })
+                                    .center()
+                                    .on_press(move |_| image_close.call(()))
                                     .child(
                                         rect()
-                                            .width(Size::flex(1.0))
-                                            .height(Size::fill())
-                                            .on_sized(move |e: Event<SizedEventData>| {
-                                                let size = (e.area.width(), e.area.height());
-                                                if *stage.read() != size {
-                                                    stage.set(size);
-                                                }
+                                            .vertical()
+                                            .width(image_w)
+                                            .height(column_h)
+                                            .content(Content::Flex)
+                                            .spacing(SPACING)
+                                            .on_press(|e: Event<PressEventData>| {
+                                                e.stop_propagation()
                                             })
-                                            .center()
-                                            .on_press(move |_| image_close.call(()))
+                                            .child(header_row(&info, idx, len, move |_| {
+                                                close.call(())
+                                            }))
                                             .child(
                                                 rect()
-                                                    .width(image_w)
+                                                    .width(Size::fill())
                                                     .height(image_h)
-                                                    .on_press(|e: Event<PressEventData>| {
-                                                        e.stop_propagation()
-                                                    })
                                                     .on_secondary_down(
                                                         move |e: Event<PressEventData>| {
                                                             if let PressEventData::Mouse(m) =
@@ -183,61 +191,78 @@ impl Component for ScreenshotViewer {
                                                         },
                                                     )
                                                     .child(preview),
+                                            )
+                                            .child(
+                                                rect()
+                                                    .horizontal()
+                                                    .width(Size::fill())
+                                                    .height(Size::px(FOOTER_HEIGHT))
+                                                    .cross_align(Alignment::Center)
+                                                    .main_align(Alignment::SpaceBetween)
+                                                    .child(
+                                                        rect()
+                                                            .horizontal()
+                                                            .spacing(8.)
+                                                            .child(
+                                                                Button::new()
+                                                                    .secondary()
+                                                                    .on_press(move |_| {
+                                                                        if let Some(dir) =
+                                                                            open_path.parent()
+                                                                        {
+                                                                            crate::platform::open_path(
+                                                                                &dir.to_string_lossy(),
+                                                                            );
+                                                                        }
+                                                                    })
+                                                                    .child(
+                                                                        Icon::new(IconType::Folder)
+                                                                            .size(14.),
+                                                                    )
+                                                                    .text(t(
+                                                                        "oneclient.components.screenshot_viewer.open_in_folder",
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new()
+                                                                    .secondary()
+                                                                    .on_press(move |_| {
+                                                                        copy_screenshot(
+                                                                            &copy_dispatch,
+                                                                            copy_path.clone(),
+                                                                        );
+                                                                    })
+                                                                    .child(
+                                                                        Icon::new(IconType::Copy01)
+                                                                            .size(14.),
+                                                                    )
+                                                                    .text(t("oneclient.common.copy")),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new()
+                                                            .danger()
+                                                            .on_press(move |_| {
+                                                                action.mutate(
+                                                                    ScreenshotAction::Delete {
+                                                                        path: delete_path.clone(),
+                                                                    },
+                                                                );
+                                                                delete_close.call(());
+                                                            })
+                                                            .child(
+                                                                Icon::new(IconType::Trash01).size(14.),
+                                                            )
+                                                            .text(t("oneclient.common.delete")),
+                                                    ),
                                             ),
-                                    )
-                                    .child(chevron_btn(
-                                        IconType::ArrowRight,
-                                        has_next,
-                                        move |_| {
-                                            if idx + 1 < len {
-                                                index.set(idx + 1);
-                                            }
-                                        },
-                                    )),
-                            )
-                            .child(
-                                rect()
-                                    .horizontal()
-                                    .width(Size::fill())
-                                    .main_align(Alignment::End)
-                                    .spacing(8.)
-                                    .child(
-                                        Button::new()
-                                            .secondary()
-                                            .on_press(move |_| {
-                                                if let Some(dir) = open_path.parent() {
-                                                    crate::platform::open_path(
-                                                        &dir.to_string_lossy(),
-                                                    );
-                                                }
-                                            })
-                                            .child(Icon::new(IconType::Folder).size(14.))
-                                            .text(t(
-                                                "oneclient.components.screenshot_viewer.open_in_folder",
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new()
-                                            .secondary()
-                                            .on_press(move |_| {
-                                                copy_screenshot(&copy_dispatch, copy_path.clone());
-                                            })
-                                            .child(Icon::new(IconType::Copy01).size(14.))
-                                            .text(t("oneclient.common.copy")),
-                                    )
-                                    .child(
-                                        Button::new()
-                                            .danger()
-                                            .on_press(move |_| {
-                                                action.mutate(ScreenshotAction::Delete {
-                                                    path: delete_path.clone(),
-                                                });
-                                                delete_close.call(());
-                                            })
-                                            .child(Icon::new(IconType::Trash01).size(14.))
-                                            .text(t("oneclient.common.delete")),
                                     ),
-                            ),
+                            )
+                            .child(chevron_btn(IconType::ArrowRight, has_next, move |_| {
+                                if idx + 1 < len {
+                                    index.set(idx + 1);
+                                }
+                            })),
                     ),
             )
             .maybe_child(menu_overlay)
@@ -369,6 +394,7 @@ fn header_row(
     rect()
         .horizontal()
         .width(Size::fill())
+        .height(Size::px(HEADER_HEIGHT))
         .content(Content::Flex)
         .cross_align(Alignment::Center)
         .child(

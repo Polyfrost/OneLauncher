@@ -224,16 +224,22 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
 
             let file = tokio::fs::File::create(&path).await?;
             let writer = tokio::io::BufWriter::new(file);
-            let entry_reader = reader.reader_without_entry(index).await?;
+            let mut entry_reader = reader.reader_without_entry(index).await?;
 
             match max_bytes {
                 Some(max) => {
                     let remaining = max.saturating_sub(written);
-                    let limited = futures_lite::AsyncReadExt::take(entry_reader, remaining + 1);
+                    let limited =
+                        futures_lite::AsyncReadExt::take(&mut entry_reader, remaining + 1);
                     written += futures_lite::io::copy(limited, &mut writer.compat_write()).await?;
                     if written > max {
                         return Err(IOError::IOError(std::io::Error::other(format!(
                             "the archive unpacks to more than the {max} bytes it declares"
+                        ))));
+                    }
+                    if entry_reader.compute_hash() != entry.crc32() {
+                        return Err(IOError::IOError(std::io::Error::other(format!(
+                            "the archive is damaged: '{old_name}' doesn't match its checksum"
                         ))));
                     }
                 }
@@ -705,6 +711,37 @@ mod limit_tests {
             .unwrap();
         assert!(dir.join("only-a/a.bin").is_file());
         assert!(!dir.join("only-a/b.bin").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_damaged_entry_fails_the_extraction() {
+        let dir = std::env::temp_dir().join(format!("polyio-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("archive.zip");
+
+        let file = tokio::fs::File::create(&zip).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        let entry = async_zip::ZipEntryBuilder::new(
+            "region.mca".to_string().into(),
+            async_zip::Compression::Stored,
+        );
+        writer.write_entry_whole(entry, b"chunks").await.unwrap();
+        writer.close().await.unwrap();
+        extract_zip_limited(&zip, dir.join("whole"), 6, |_| true)
+            .await
+            .unwrap();
+
+        let mut bytes = std::fs::read(&zip).unwrap();
+        let at = bytes.windows(6).position(|w| w == b"chunks").unwrap();
+        bytes[at] ^= 1;
+        std::fs::write(&zip, &bytes).unwrap();
+        assert!(
+            extract_zip_limited(&zip, dir.join("damaged"), 6, |_| true)
+                .await
+                .is_err()
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -1,5 +1,8 @@
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+
+use polyio::IOError;
 
 use crate::cluster::Cluster;
 use crate::error::ClusterResult;
@@ -64,7 +67,10 @@ fn in_world(root: String) -> impl Fn(&str) -> bool + Send + Sync + 'static {
             return false;
         }
         let name = normalize(name);
-        !is_resource_fork(&name) && name.starts_with(&root)
+        !is_resource_fork(&name)
+            && name
+                .strip_prefix(&root)
+                .is_some_and(|rest| rest != "session.lock")
     }
 }
 
@@ -125,6 +131,29 @@ fn unique_name(saves: &Path, name: &str) -> String {
     candidate
 }
 
+async fn publish(unpacked: &Path, target: &Path) -> Result<(), IOError> {
+    match rename_with_retry(unpacked, target).await {
+        Err(IOError::PathIOError { source, .. }) if source.kind() == ErrorKind::CrossesDevices => {
+            copy_world(unpacked, target).await
+        }
+        result => result,
+    }
+}
+
+async fn copy_world(unpacked: &Path, target: &Path) -> Result<(), IOError> {
+    tokio::fs::create_dir(target).await?;
+    let copied = async {
+        polyio::copy_dir(unpacked, target, &[LEVEL_DAT]).await?;
+        polyio::copy(unpacked.join(LEVEL_DAT), target.join(LEVEL_DAT)).await
+    }
+    .await;
+    if let Err(err) = copied {
+        let _ = polyio::remove_dir_all(target).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Unpacks into a scratch folder first so the worlds list never sees a half-written world
 async fn extract_world_zip(
     game_dir: &Path,
@@ -144,7 +173,7 @@ async fn extract_world_zip(
 
         let unpacked: PathBuf = staging.join(polyio::sanitize_path(&root));
         let name = unique_name(&saves, &world_name(&root, zip));
-        rename_with_retry(&unpacked, &saves.join(&name)).await?;
+        publish(&unpacked, &saves.join(&name)).await?;
         Ok(name)
     }
     .await;
@@ -256,6 +285,7 @@ mod tests {
             &[
                 ("Island/level.dat", b"level"),
                 ("Island/region/r.0.0.mca", b"region"),
+                ("Island/session.lock", b"lock"),
                 ("__MACOSX/Island/._level.dat", b"fork"),
                 ("readme.txt", b"hi"),
             ],
@@ -357,6 +387,23 @@ mod tests {
             files_under(&dir.join("game")),
             vec!["saves/Skyblock/data/raids.dat", "saves/Skyblock/level.dat"]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_world_copied_across_drives_is_whole_and_never_replaces_one() {
+        let dir = scratch("drives");
+        let unpacked = dir.join("unpacked");
+        std::fs::create_dir_all(unpacked.join("region")).unwrap();
+        std::fs::write(unpacked.join("level.dat"), b"level").unwrap();
+        std::fs::write(unpacked.join("region/r.0.0.mca"), b"region").unwrap();
+        let target = dir.join("game/Island");
+
+        copy_world(&unpacked, &target).await.unwrap();
+        std::fs::write(target.join("level.dat"), b"mine").unwrap();
+        assert!(copy_world(&unpacked, &target).await.is_err());
+        assert_eq!(std::fs::read(target.join("level.dat")).unwrap(), b"mine");
+        assert_eq!(files_under(&target), vec!["level.dat", "region/r.0.0.mca"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -156,14 +156,13 @@ pub fn accept_drop(
                         }
                     })
                     .await;
-                    if matches!(kind, ZipKind::World) {
-                        dropped_worlds().write().insert(path.clone());
-                    } else {
-                        dropped_worlds().write().remove(&path);
-                    }
                     match kind {
                         ZipKind::Modpack => modpacks.write().push(path),
-                        ZipKind::World | ZipKind::Other => pending.write().push(path),
+                        ZipKind::World => {
+                            dropped_worlds().write().insert(path.clone());
+                            pending.write().push(path);
+                        }
+                        ZipKind::Other => pending.write().push(path),
                     }
                 });
             }
@@ -327,6 +326,7 @@ impl Component for DropPrompt {
         let remembered_world = use_datapack_world();
         // Absent entries fall back to the inferred type covering drops landing mid-prompt
         let overrides = use_state(HashMap::<PathBuf, ContentType>::new);
+        use_drop(|| dropped_worlds().write().clear());
 
         let clusters: Vec<Cluster> = settled_or_loading(&clusters_query).unwrap_or_default();
 
@@ -519,8 +519,6 @@ fn prompt_body(
         dispatch.import_local_files(cluster_id, packages);
         if !world_zips.is_empty() {
             let zips: Vec<PathBuf> = world_zips.into_iter().map(|(path, _)| path).collect();
-            let mut dropped = dropped_worlds();
-            dropped.write().retain(|path| !zips.contains(path));
             spawn_world_imports(dispatch.clone(), cluster_id, zips);
         }
         if let Some(world) = import_world.clone()

@@ -202,6 +202,12 @@ pub async fn import_world_zip(cluster_id: i64, zip: PathBuf) -> Result<String, L
     let _write = oneclient_core::busy::ClusterWrite::take(cluster_id);
     let state = crate::launcher::state()?;
     let cluster = state.clusters.get(cluster_id).await?;
+    if let Some(busy) = oneclient_core::busy::cluster_write_block(&state.games, cluster_id) {
+        return Err(oneclient_content::ContentError::InvalidData {
+            reason: format!("{}: {busy}", cluster.name),
+        }
+        .into());
+    }
     let result =
         tokio::spawn(async move { oneclient_core::import_world_zip(&cluster, &zip).await })
             .await

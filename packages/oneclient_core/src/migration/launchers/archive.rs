@@ -114,6 +114,7 @@ fn space_problem(bytes: u64, staging: &Path) -> Option<String> {
 }
 
 pub async fn import_world_zip(cluster: &Cluster, zip: &Path) -> LauncherResult<String> {
+    let _unpacking = UNPACKING.lock().await;
     let staging = oneclient_common::paths::import_staging_dir()?;
     polyio::create_dir_all(&staging).await?;
     let unpacked = worlds::world_zip_size(zip).await?;

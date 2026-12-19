@@ -48,6 +48,7 @@ pub struct DownloadPlan {
     pub asset_bytes: u64,
     pub libraries: Vec<PlannedLibrary>,
     pub library_bytes: u64,
+    pub native_bytes: u64,
     pub client: bool,
     pub client_bytes: u64,
 }
@@ -55,7 +56,7 @@ pub struct DownloadPlan {
 impl DownloadPlan {
     #[must_use]
     pub fn total_bytes(&self) -> u64 {
-        self.asset_bytes + self.library_bytes + self.client_bytes
+        self.asset_bytes + self.library_bytes + self.native_bytes + self.client_bytes
     }
 }
 
@@ -363,7 +364,7 @@ pub async fn plan_downloads(
                 plan.library_bytes += library_artifact_size(&lib);
             }
             if natives {
-                plan.library_bytes += native_download_size(&lib, &java_arch);
+                plan.native_bytes += native_download_size(&lib, &java_arch);
             }
             plan.libraries.push(PlannedLibrary {
                 library: lib,
@@ -766,7 +767,7 @@ pub async fn download_minecraft(
     );
     progress.expect(
         TaskCategory::Libraries,
-        plan.libraries.len() as u64,
+        plan.libraries.iter().filter(|lib| lib.artifact).count() as u64,
         plan.library_bytes,
     );
     progress.expect(

@@ -9,6 +9,10 @@ pub(crate) static EN_US: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../lang/en_us.json")).expect("lang/en_us.json is valid")
 });
 
+pub(crate) static PT_BR: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../lang/pt_br.json")).expect("lang/pt_br.json is valid")
+});
+
 static ACTIVE: RwLock<Option<&'static HashMap<String, String>>> = RwLock::new(None);
 
 thread_local! {
@@ -21,6 +25,10 @@ pub fn bind_revision(revision: State<u32>) {
 
 pub fn source() -> &'static HashMap<String, String> {
     &EN_US
+}
+
+pub fn source_pt_br() -> &'static HashMap<String, String> {
+    &PT_BR
 }
 
 pub fn install(table: Option<HashMap<String, String>>) {

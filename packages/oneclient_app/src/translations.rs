@@ -77,7 +77,11 @@ pub fn subscribe() -> watch::Receiver<u64> {
 }
 
 pub fn available() -> Vec<String> {
-    AVAILABLE.read().unwrap_or_else(|e| e.into_inner()).clone()
+    let mut langs = AVAILABLE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if !langs.iter().any(|l| l.eq_ignore_ascii_case("pt_BR")) {
+        langs.push("pt_BR".to_string());
+    }
+    langs
 }
 
 pub fn names(code: Option<&str>) -> (String, String) {
@@ -101,6 +105,7 @@ pub fn choices() -> Vec<Option<String>> {
 pub fn coverage(code: Option<&str>) -> Option<u32> {
     match code {
         None => Some(100),
+        Some(code) if code.eq_ignore_ascii_case("pt_BR") => Some(100),
         Some(code) if WANTED.read().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(code) => {
             i18n::coverage()
         }
@@ -110,8 +115,13 @@ pub fn coverage(code: Option<&str>) -> Option<u32> {
 
 pub fn init(language: Option<String>) {
     if let Some(manifest) = cached_manifest() {
-        *AVAILABLE.write().unwrap_or_else(|e| e.into_inner()) =
-            manifest.0.files.into_keys().collect();
+        let mut langs = manifest.0.files.into_keys().collect::<Vec<_>>();
+        if !langs.iter().any(|l| l.eq_ignore_ascii_case("pt_BR")) {
+            langs.push("pt_BR".to_string());
+        }
+        *AVAILABLE.write().unwrap_or_else(|e| e.into_inner()) = langs;
+    } else {
+        *AVAILABLE.write().unwrap_or_else(|e| e.into_inner()) = vec!["pt_BR".to_string()];
     }
     select(language);
 }
@@ -224,9 +234,17 @@ fn notify_changed() {
 
 fn install_cached(code: Option<&str>) {
     let table = code
-        .and_then(newest_cached)
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| parse_translations(&bytes));
+        .and_then(|code| {
+            if code.eq_ignore_ascii_case("pt_BR") {
+                return Some(i18n::source_pt_br().clone());
+            }
+            None
+        })
+        .or_else(|| {
+            code.and_then(newest_cached)
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|bytes| parse_translations(&bytes))
+        });
     i18n::install(table);
     notify_changed();
     sync_discord_strings();

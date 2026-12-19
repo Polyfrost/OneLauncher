@@ -273,6 +273,7 @@ pub async fn import_modpack_into_cluster(
     let install = || {
         modpacks::install_modpack(
             &import.prepared.archive_path,
+            Some(&import.prepared.artifact_hash),
             manifest,
             cluster_id,
             bundle_name,

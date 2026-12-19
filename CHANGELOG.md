@@ -1,3 +1,53 @@
+## 2.16.0 (2026-12-17)
+
+### Features
+
+- Dropping a skin PNG on the launcher opens Wardrobe -> Skins -> Add skin with the file filled in, instead of importing it as a resource pack. by [simply-sunny](https://github.com/simply-sunny)
+
+### Fixes
+
+- Fixed bundle mods missing after a slow first download by [Wyvest](https://github.com/Wyvest)
+- Bundle updates no longer raise a loader version you picked by [Wyvest](https://github.com/Wyvest)
+- Signed-out, offline and disconnected Poly+ chat states no longer send crash reports by [Wyvest](https://github.com/Wyvest)
+- Offer Verify Files when the game reads a damaged class, and have it clear the remapped game jar cache by [Wyvest](https://github.com/Wyvest)
+- Fixed garbled characters in the warning shown when disabling a needed mod by [simply-sunny](https://github.com/simply-sunny)
+- Added duplicating instances in cluster settings by [rozwader](https://github.com/rozwader)
+- Write a crash report when the launcher fails before logging starts by [Wyvest](https://github.com/Wyvest)
+- The "Folder in use" button now says which instance is using the shared game folder by [Wyvest](https://github.com/Wyvest)
+- Clicking beside an image in the mod gallery viewer closes it by [notzorba](https://github.com/notzorba)
+- Pinned Mojang and Corretto Java 25 builds with known GC bugs are now replaced by a fixed build by [Wyvest](https://github.com/Wyvest)
+- Start maximized now works on Linux X11 window managers by [Wyvest](https://github.com/Wyvest)
+- Thread dump button on the Live Log by [oiupoyt](https://github.com/oiupoyt)
+- Lowered the default game memory to 1.5 GB on machines with about 4 GB of RAM by [Wyvest](https://github.com/Wyvest)
+- Show a confirmation dialog after uploading logs to mclo.gs by [k0shir0](https://github.com/k0shir0)
+- Send the game version and loader with mod downloads from Modrinth by [Wyvest](https://github.com/Wyvest)
+- The Java download from Mojang uses the same servers as the game files, so networks that block the legacy host no longer stop Java from installing by [Wyvest](https://github.com/Wyvest)
+- Mods a .mrpack lists as .disabled are installed switched off instead of enabled by [notzorba](https://github.com/notzorba)
+- Show native out of memory crashes as the PC running out of memory. by [Wyvest](https://github.com/Wyvest)
+- Fixed the launcher not opening when the OPENSSL_ia32cap environment variable is set by [Wyvest](https://github.com/Wyvest)
+- Find OSL modules on Modrinth when installing a missing mod by [Wyvest](https://github.com/Wyvest)
+- The description on a playtime badge lines up with its title on scaled displays by [notzorba](https://github.com/notzorba)
+- Replace a damaged cached copy when the same file is imported or downloaded again by [Wyvest](https://github.com/Wyvest)
+- Retry version and asset metadata cut off mid-download instead of failing the launch by [Wyvest](https://github.com/Wyvest)
+- Search installed mods by their author by [oiupoyt](https://github.com/oiupoyt)
+- Stopped the launcher from retrying a failed sign-in renewal on every request, which got accounts rate limited until a restart by [Wyvest](https://github.com/Wyvest)
+- The Play button on a theme card stays readable when the theme has a light accent color by [notzorba](https://github.com/notzorba)
+- Overview badges can be translated, and the Sessions and Days played cards can take a unit by [notzorba](https://github.com/notzorba)
+- Long mod names in the Updates available popup are cut off with an ellipsis instead of running over the buttons by [notzorba](https://github.com/notzorba)
+- Outfits and Skins no longer leave an empty gap under the tabs by [simply-sunny](https://github.com/simply-sunny)
+- Fixed a sign-in error after wearing or adding a skin by URL in the wardrobe by [Wyvest](https://github.com/Wyvest)
+- Let the game save before Stop kills it on Windows by [Wyvest](https://github.com/Wyvest)
+
+- Make curseforge blocked modpacks be downloadable manually. by [rozwader](https://github.com/rozwader)
+
+## 2.15.1 (2026-12-17)
+
+### Fixes
+
+- Keep updating bundle mods after an instance moves to a new game version
+- Bring back bundle mods removed from instances on a retired game version
+- Keep a cluster's mods when its game version stops getting bundles
+
 ## 2.15.0 (2026-12-13)
 
 ### Features

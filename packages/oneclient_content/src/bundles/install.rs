@@ -20,8 +20,8 @@ use crate::error::ContentResult;
 use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
-    LiveSync, PackageStore, artifact_absolute_path, drop_unmanaged_mod, evict_if_unused,
-    try_unlink_materialized,
+    CachedCopy, DownloadMeta, LiveSync, PackageStore, cached_copy, drop_unmanaged_mod,
+    evict_if_unused, try_unlink_materialized,
 };
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -337,16 +337,20 @@ async fn restore_opt_ins(cluster_id: i64, package_id: &str, ctx: &ContentCtx) ->
     Ok(())
 }
 
-#[tracing::instrument(level = "debug", skip(file, child, ctx), fields(package = %file.display_name()))]
+#[tracing::instrument(level = "debug", skip(file, meta, child, ctx), fields(package = %file.display_name()))]
 pub async fn install_package_from_bundle(
     file: &BundleFile,
     cluster_id: i64,
     bundle_name: &str,
     skip_compatibility: bool,
+    meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let meta = meta
+        .cloned()
+        .unwrap_or_else(|| DownloadMeta::for_cluster(&cluster));
     let hash = match &file.kind {
         BundleFileKind::Managed {
             provider,
@@ -364,13 +368,14 @@ pub async fn install_package_from_bundle(
             let version =
                 resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
 
-            let (artifact, _) = PackageStore::install_to_cluster(
+            let (artifact, _, _) = PackageStore::install_to_cluster_recording_link(
                 *provider,
                 &project,
                 &version,
                 cluster_id,
                 skip_compatibility,
                 false,
+                Some(&meta),
                 child,
                 ctx,
             )
@@ -378,7 +383,7 @@ pub async fn install_package_from_bundle(
             artifact.hash
         }
         BundleFileKind::External { file: ext, .. } => {
-            install_external(ext, &cluster, skip_compatibility, child, ctx).await?
+            install_external(ext, &cluster, skip_compatibility, &meta, child, ctx).await?
         }
     };
 
@@ -415,7 +420,10 @@ async fn resolve_bundle_version(
         && (version
             .primary_file()
             .is_some_and(|file| !file.url.is_empty())
-            || cached_copy_intact(&release.hash, ctx).await)
+            || matches!(
+                cached_copy(&release.hash, ctx).await,
+                Ok(CachedCopy::Intact(_))
+            ))
     {
         return Ok(version);
     }
@@ -425,21 +433,12 @@ async fn resolve_bundle_version(
     crate::packages::get_version_cached(ctx, provider, project_id, version_id).await
 }
 
-async fn cached_copy_intact(hash: &str, ctx: &ContentCtx) -> bool {
-    let Ok(Some(artifact)) = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await else {
-        return false;
-    };
-    let Ok(path) = artifact_absolute_path(&artifact.path) else {
-        return false;
-    };
-    oneclient_net::matches_on_disk(&path, hash).await
-}
-
 /// Puts the file in the package cache without linking it to any cluster
 /// `install_package_from_bundle` then finds it there and needs no network
 #[tracing::instrument(level = "debug", skip_all, fields(package_id = %file.kind.package_id()))]
 pub(crate) async fn prefetch_bundle_file(
     file: &BundleFile,
+    meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
@@ -459,25 +458,29 @@ pub(crate) async fn prefetch_bundle_file(
             .await;
             let version =
                 resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
-            PackageStore::download_and_cache(*provider, &project, &version, false, child, ctx)
-                .await?;
+            PackageStore::download_and_cache(
+                *provider, &project, &version, false, meta, child, ctx,
+            )
+            .await?;
         }
         BundleFileKind::External { file: ext, .. } => {
-            crate::packages::store::download_external(ext, false, child, ctx).await?;
+            crate::packages::store::download_external(ext, false, meta, child, ctx).await?;
         }
     }
     Ok(())
 }
 
-#[tracing::instrument(level = "debug", skip(ext, cluster, child, ctx), fields(file = %ext.name))]
+#[tracing::instrument(level = "debug", skip(ext, cluster, meta, child, ctx), fields(file = %ext.name))]
 pub(crate) async fn install_external(
     ext: &ExternalFile,
     cluster: &ClusterRow,
     skip_compatibility: bool,
+    meta: &DownloadMeta,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
-    let artifact = crate::packages::store::download_external(ext, false, child, ctx).await?;
+    let artifact =
+        crate::packages::store::download_external(ext, false, Some(meta), child, ctx).await?;
     PackageStore::link_artifact(&artifact, cluster, Some(&ext.name), ctx).await?;
 
     let _ = skip_compatibility;
@@ -522,6 +525,7 @@ pub async fn install_bundle(
         .find(|a| a.manifest.name == bundle_name)
         .ok_or(BundleError::NotFound(bundle_name.to_string()))?;
 
+    let meta = bundles.download_meta(&cluster).await;
     let installed = install_enabled_bundle_files(
         archive,
         &archives,
@@ -529,6 +533,7 @@ pub async fn install_bundle(
         true,
         skip_compatibility,
         None,
+        Some(&meta),
         ctx,
         None,
     )
@@ -1049,7 +1054,7 @@ pub(crate) fn heal_restores<'a>(
     ))
 }
 
-#[tracing::instrument(level = "debug", skip(archive, all_archives, progress, ctx), fields(bundle = %archive.manifest.name))]
+#[tracing::instrument(level = "debug", skip(archive, all_archives, progress, meta, ctx), fields(bundle = %archive.manifest.name))]
 #[allow(clippy::too_many_arguments)]
 pub async fn install_enabled_bundle_files(
     archive: &BundleArchive,
@@ -1058,6 +1063,7 @@ pub async fn install_enabled_bundle_files(
     taken: bool,
     skip_compatibility: bool,
     progress: Option<&GroupedProgressSession>,
+    meta: Option<&DownloadMeta>,
     ctx: &ContentCtx,
     deadline: Option<Instant>,
 ) -> ContentResult<Vec<String>> {
@@ -1108,6 +1114,7 @@ pub async fn install_enabled_bundle_files(
         &bundle_name,
         skip_compatibility,
         progress,
+        meta,
         ctx,
         deadline,
     )
@@ -1125,12 +1132,14 @@ pub async fn install_enabled_bundle_files(
     Ok(installed)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn install_bundle_files(
     to_install: Vec<BundleFile>,
     cluster_id: i64,
     bundle_name: &str,
     skip_compatibility: bool,
     progress: Option<&GroupedProgressSession>,
+    meta: Option<&DownloadMeta>,
     ctx: &ContentCtx,
     deadline: Option<Instant>,
 ) -> Vec<(BundleFile, ContentResult<String>)> {
@@ -1146,12 +1155,13 @@ pub(crate) async fn install_bundle_files(
     let Some(deadline) = deadline else {
         return futures_util::stream::iter(to_install.into_iter().map(|file| async move {
             let child = file_child(&file, progress);
-            prefetch_until(&file, child.as_ref(), None, ctx).await;
+            prefetch_until(&file, meta, child.as_ref(), None, ctx).await;
             let result = link_file(
                 &file,
                 cluster_id,
                 bundle_name,
                 skip_compatibility,
+                meta,
                 child,
                 ctx,
             )
@@ -1165,7 +1175,7 @@ pub(crate) async fn install_bundle_files(
 
     let fetched = futures_util::future::join_all(to_install.into_iter().map(|file| async move {
         let child = file_child(&file, progress);
-        let fetched = prefetch_until(&file, child.as_ref(), Some(deadline), ctx).await;
+        let fetched = prefetch_until(&file, meta, child.as_ref(), Some(deadline), ctx).await;
         (file, child, fetched)
     }))
     .await;
@@ -1195,7 +1205,7 @@ pub(crate) async fn install_bundle_files(
     }))
     .map(|(file, child)| async move {
         let result =
-            link_file(&file, cluster_id, bundle_name, skip_compatibility, child, ctx).await;
+            link_file(&file, cluster_id, bundle_name, skip_compatibility, meta, child, ctx).await;
         (file, result)
     })
     .buffer_unordered(BUNDLE_INSTALL_CONCURRENCY)
@@ -1223,6 +1233,7 @@ async fn link_file(
     cluster_id: i64,
     bundle_name: &str,
     skip_compatibility: bool,
+    meta: Option<&DownloadMeta>,
     child: Option<GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
@@ -1231,6 +1242,7 @@ async fn link_file(
         cluster_id,
         bundle_name,
         skip_compatibility,
+        meta,
         child.as_ref(),
         ctx,
     )
@@ -1586,9 +1598,14 @@ pub async fn install_cluster_bundles(
         }
     })?;
 
-    let archives = bundles
+    let mut archives = bundles
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
+    if archives.is_empty() {
+        archives = bundles
+            .retired_archives_for(ctx, &cluster.mc_version, loader)
+            .await?;
+    }
     tracing::info!(
         cluster_id,
         mc_version = %cluster.mc_version,
@@ -1606,10 +1623,19 @@ pub async fn install_cluster_bundles(
         deadline => deadline,
     };
     let accepted = accepted_bundles(cluster_id, ctx).await?;
+    let meta = bundles.download_meta(&cluster).await;
     for archive in &archives {
         let taken = takes_bundle(archive, &accepted);
         let installed = install_enabled_bundle_files(
-            archive, &archives, cluster_id, taken, true, progress, ctx, deadline,
+            archive,
+            &archives,
+            cluster_id,
+            taken,
+            true,
+            progress,
+            Some(&meta),
+            ctx,
+            deadline,
         )
         .await?;
         tracing::info!(

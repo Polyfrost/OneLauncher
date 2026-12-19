@@ -5,10 +5,10 @@ use freya::router::RouterContext;
 use notify::{Event, EventKind};
 use oneclient_content::modpacks::BlockedFile;
 
-use crate::components::{Button, Icon, IconType, OverlayPopup, ScrollArea};
+use crate::components::{Button, Icon, IconType, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea};
 use crate::hooks::{use_dispatch, use_folder_watch, use_notifications_snapshot};
 use crate::i18n::{t, tf};
-use crate::notifications::BlockedDownloads;
+use crate::notifications::{BlockedDownloads, BlockedTarget};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -51,7 +51,7 @@ fn touches_file(_root: &Path, event: &Event) -> bool {
     matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_))
 }
 
-type ExtraFolder = State<Option<(i64, PathBuf)>>;
+type ExtraFolder = State<Option<(BlockedTarget, PathBuf)>>;
 
 fn bump(mut tick: State<u64>) {
     let next = *tick.peek() + 1;
@@ -99,42 +99,37 @@ impl Component for BlockedDownloadsDialog {
 
         use_folder_watch(downloads.clone(), false, touches_file, move || bump(tick));
 
-        let cluster_id = self.blocked.cluster_id;
+        let target = self.blocked.target.clone();
         let chosen = extra
             .read()
             .as_ref()
-            .filter(|(owner, _)| *owner == cluster_id)
+            .filter(|(owner, _)| *owner == target)
             .map(|(_, folder)| folder.clone());
 
         let deps = (
             *tick.read(),
-            cluster_id,
+            target,
             self.blocked.remaining(),
             chosen.clone(),
-            self.blocked.bundle_name.clone(),
         );
         {
             let dispatch = dispatch.clone();
             let downloads = downloads.clone();
-            use_side_effect_with_deps(&deps, move |(_, cluster_id, files, chosen, bundle_name)| {
+            use_side_effect_with_deps(&deps, move |(_, target, files, chosen)| {
                 if files.is_empty() {
                     return;
                 }
                 let locations: Vec<PathBuf> =
                     downloads.iter().chain(chosen.iter()).cloned().collect();
                 if !locations.is_empty() {
-                    dispatch.scan_blocked_downloads(
-                        *cluster_id,
-                        bundle_name.clone(),
-                        locations,
-                        files.clone(),
-                    );
+                    dispatch.scan_blocked_downloads(target.clone(), locations, files.clone());
                 }
             });
         }
 
         let close = dispatch.clone();
         OverlayPopup::new()
+            .overlay_level(OVERLAY_BASE_LEVEL + 3)
             .on_close(move |_| close.close_blocked_downloads())
             .child(
                 rect()
@@ -181,7 +176,7 @@ fn watched_text(downloads: Option<&Path>, chosen: Option<&Path>) -> String {
     }
 }
 
-fn pick_extra_folder(cluster_id: i64, start: Option<PathBuf>, mut extra: ExtraFolder) {
+fn pick_extra_folder(target: BlockedTarget, start: Option<PathBuf>, mut extra: ExtraFolder) {
     spawn(async move {
         let mut picker = rfd::AsyncFileDialog::new().set_title(t(
             "oneclient.components.blocked_downloads.folder_picker_title",
@@ -190,13 +185,13 @@ fn pick_extra_folder(cluster_id: i64, start: Option<PathBuf>, mut extra: ExtraFo
             picker = picker.set_directory(start);
         }
         if let Some(handle) = picker.pick_folder().await {
-            extra.set(Some((cluster_id, handle.path().to_path_buf())));
+            extra.set(Some((target, handle.path().to_path_buf())));
         }
     });
 }
 
 fn folder_row(
-    cluster_id: i64,
+    target: BlockedTarget,
     downloads: Option<&Path>,
     chosen: Option<&Path>,
     extra: ExtraFolder,
@@ -249,7 +244,9 @@ fn folder_row(
                     Button::new()
                         .secondary()
                         .small()
-                        .on_press(move |_| pick_extra_folder(cluster_id, start.clone(), extra))
+                        .on_press(move |_| {
+                            pick_extra_folder(target.clone(), start.clone(), extra)
+                        })
                         .text(if has_extra {
                             t("oneclient.components.blocked_downloads.change_folder")
                         } else {
@@ -327,8 +324,7 @@ fn dialog(
         t("oneclient.components.blocked_downloads.title").to_string()
     };
 
-    let cluster_id = blocked.cluster_id;
-    let bundle_name = blocked.bundle_name.clone();
+    let target = blocked.target.clone();
     let files = blocked.remaining();
     let browse = dispatch.clone();
     let close = dispatch.clone();
@@ -380,10 +376,9 @@ fn dialog(
                                 .color(colors::fg_secondary()),
                         ),
                 )
-                .maybe_child(
-                    (!done)
-                        .then(|| folder_row(cluster_id, downloads, chosen, extra).into_element()),
-                )
+                .maybe_child((!done).then(|| {
+                    folder_row(target.clone(), downloads, chosen, extra).into_element()
+                }))
                 .child(file_list(blocked))
                 .child(if done {
                     let close = close.clone();
@@ -400,15 +395,14 @@ fn dialog(
                         )
                         .into_element()
                 } else {
-                    footer(cluster_id, bundle_name, files, browse_start, browse, close)
+                    footer(target, files, browse_start, browse, close)
                         .into_element()
                 }),
         )
 }
 
 fn footer(
-    cluster_id: i64,
-    bundle_name: String,
+    target: BlockedTarget,
     files: Vec<BlockedFile>,
     browse_start: Option<PathBuf>,
     browse: crate::Actions,
@@ -431,7 +425,7 @@ fn footer(
                 .primary()
                 .on_press(move |_| {
                     let dispatch = browse.clone();
-                    let bundle_name = bundle_name.clone();
+                    let target = target.clone();
                     let files = files.clone();
                     let start = browse_start.clone();
                     spawn(async move {
@@ -446,7 +440,7 @@ fn footer(
                                 .iter()
                                 .map(|handle| handle.path().to_path_buf())
                                 .collect();
-                            dispatch.scan_blocked_downloads(cluster_id, bundle_name, picked, files);
+                            dispatch.scan_blocked_downloads(target, picked, files);
                         }
                     });
                 })

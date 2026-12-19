@@ -1,5 +1,4 @@
 use freya::prelude::*;
-use freya::router::RouterContext;
 use oneclient_core::relocate::{RelocationOutcome, RelocationPlan};
 use oneclient_core::storage::format_bytes;
 
@@ -7,6 +6,7 @@ use crate::Route;
 use crate::components::{Button, Icon, IconType, progress_track};
 use crate::hooks::{Actions, use_dispatch, use_relocation};
 use crate::i18n::{t, tf};
+use crate::layout::replace_route;
 use crate::theme::{colors, text_size};
 use crate::ui::{note, path_block};
 
@@ -20,7 +20,7 @@ impl Component for Relocating {
 
         let Some(plan) = relocation.plan.clone() else {
             // Landed here without a move in flight
-            let _ = RouterContext::get().replace(Route::SettingsLauncher {});
+            replace_route(Route::SettingsLauncher {});
             return rect().into_element();
         };
 
@@ -145,7 +145,7 @@ fn back_button(actions: Actions) -> Button {
         .secondary()
         .on_press(move |_| {
             actions.end_relocation();
-            let _ = RouterContext::get().replace(Route::SettingsLauncher {});
+            replace_route(Route::SettingsLauncher {});
         })
         .text(t("oneclient.relocating.back_to_settings"))
 }

@@ -108,6 +108,26 @@ pub async fn list_visible_for_version_loader(
     .await
 }
 
+pub async fn list_retired_for_version_loader(
+    pool: &SqlitePool,
+    mc_version: &str,
+    mc_loader: i64,
+) -> Result<Vec<BundleRow>, sqlx::Error> {
+    sqlx::query_as::<_, BundleRow>(
+        "SELECT * FROM bundles \
+         WHERE mc_version = ?1 AND mc_loader = ?2 AND hidden = 1 \
+         AND julianday(synced_at) >= ( \
+             SELECT MAX(julianday(synced_at)) FROM bundles \
+             WHERE mc_version = ?1 AND mc_loader = ?2 \
+         ) - 1.0 / 1440 \
+         ORDER BY name, file_name",
+    )
+    .bind(mc_version)
+    .bind(mc_loader)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn get_by_remote_path(
     pool: &SqlitePool,
     remote_path: &str,

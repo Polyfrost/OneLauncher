@@ -79,12 +79,16 @@ struct InstallContext<'a> {
     bundle_name: &'a str,
     cluster: &'a ClusterRow,
     present: &'a PresentContent,
+    meta: &'a store::DownloadMeta,
     ctx: &'a ContentCtx,
 }
 
+/// `pack_hash` is the archive's hash, which names the pack on Modrinth when it
+/// was downloaded from there
 #[tracing::instrument(skip(manifest, progress, ctx), fields(pack = %manifest.name))]
 pub async fn install_modpack(
     archive_path: &Path,
+    pack_hash: Option<&str>,
     manifest: &ModpackManifest,
     cluster_id: i64,
     bundle_name: &str,
@@ -95,6 +99,7 @@ pub async fn install_modpack(
     let contents = &manifest.contents;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let root = paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated())?;
+    let meta = &modpack_download_meta(&cluster, pack_hash, ctx).await;
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let present = PresentContent::load(cluster_id, ctx).await?;
@@ -155,6 +160,7 @@ pub async fn install_modpack(
         bundle_name,
         cluster: &cluster,
         present: &present,
+        meta,
         ctx,
     };
 
@@ -164,6 +170,7 @@ pub async fn install_modpack(
         bundle_name,
         true,
         progress,
+        Some(meta),
         ctx,
         None,
     )
@@ -229,7 +236,7 @@ pub async fn install_modpack(
 
     let game_dir = root.as_path();
     let loose = futures_util::stream::iter(to_write.into_iter().map(|file| async move {
-        let result = install_loose_file(&file, game_dir, progress, ctx).await;
+        let result = install_loose_file(&file, game_dir, Some(meta), progress, ctx).await;
         (file, result)
     }))
     .buffer_unordered(LOOSE_CONCURRENCY)
@@ -490,7 +497,7 @@ async fn install_direct(
     direct: &ExternalFile,
 ) -> ContentResult<String> {
     let ctx = install.ctx;
-    let hash = install_external(direct, install.cluster, true, None, ctx).await?;
+    let hash = install_external(direct, install.cluster, true, install.meta, None, ctx).await?;
     bundle_dao::track_bundle_artifact(
         &ctx.db,
         install.cluster.id,
@@ -600,9 +607,31 @@ async fn import_override_content(
     Ok(hashes)
 }
 
+async fn modpack_download_meta(
+    cluster: &ClusterRow,
+    pack_hash: Option<&str>,
+    ctx: &ContentCtx,
+) -> store::DownloadMeta {
+    let release = match pack_hash {
+        Some(hash) => artifact_dao::get_release_by_hash(&ctx.db, hash)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    store::DownloadMeta {
+        reason: Some(store::DownloadReason::Modpack),
+        dependent_on: release
+            .filter(|release| release.provider == ProviderId::Modrinth as i64)
+            .map(|release| release.version_id),
+        ..store::DownloadMeta::for_cluster(cluster)
+    }
+}
+
 pub(super) async fn install_loose_file(
     file: &LooseFile,
     root: &Path,
+    meta: Option<&store::DownloadMeta>,
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
@@ -613,9 +642,10 @@ pub(super) async fn install_loose_file(
         child
     });
 
-    let result = store::ensure_artifact_file(&file.sha1, &file.url, &dest, child.as_ref(), ctx)
-        .await
-        .map(|_| ());
+    let result =
+        store::ensure_artifact_file(&file.sha1, &file.url, &dest, meta, child.as_ref(), ctx)
+            .await
+            .map(|_| ());
 
     if let Some(child) = child {
         child.finish();
@@ -671,12 +701,24 @@ async fn candidate_files(locations: &[PathBuf]) -> Vec<PathBuf> {
             continue;
         };
         while let Ok(Some(entry)) = entries.next_entry().await {
-            if entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
+            if entry.file_type().await.is_ok_and(|kind| kind.is_file())
+                && !is_partial_download(&entry.path())
+            {
                 files.push(entry.path());
             }
         }
     }
     files
+}
+
+fn is_partial_download(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["crdownload", "part", "partial", "download", "opdownload", "tmp"]
+                .iter()
+                .any(|partial| extension.eq_ignore_ascii_case(partial))
+        })
 }
 
 #[tracing::instrument(level = "debug", skip(found, ctx), fields(files = found.len()))]
@@ -757,20 +799,70 @@ async fn link_blocked_file(
 }
 
 async fn cached_blocked_file(file: &BlockedFile, ctx: &ContentCtx) -> Option<ArtifactRow> {
-    let row = artifact_dao::get_artifact_by_hash(&ctx.db, &file.sha1)
-        .await
-        .ok()
-        .flatten()?;
-    let path = store::artifact_absolute_path(&row.path).ok()?;
-    polyio::try_exists(&path)
-        .await
-        .unwrap_or(false)
-        .then_some(row)
+    match store::cached_copy(&file.sha1, ctx).await.ok()? {
+        store::CachedCopy::Intact(row) => Some(row),
+        store::CachedCopy::Damaged(_) | store::CachedCopy::Missing => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_modrinth_packs_are_credited() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ContentCtx::new(
+            oneclient_db::connect(dir.dir_path().join("test.db"))
+                .await
+                .unwrap(),
+            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+            oneclient_events::EventBus::new(tx),
+            crate::packages::provider::PackageProviderRegistry::new(),
+            Default::default(),
+        );
+        for (provider, version_id, hash) in [
+            (ProviderId::Modrinth, "zSLSxmnP", "aaaa"),
+            (ProviderId::CurseForge, "123456", "bbbb"),
+        ] {
+            artifact_dao::insert_artifact(
+                &ctx.db,
+                hash,
+                ContentType::Modpack as i64,
+                hash,
+                "pack.mrpack",
+                None,
+            )
+            .await
+            .unwrap();
+            artifact_dao::upsert_provider_release(
+                &ctx.db,
+                provider as i64,
+                "pack",
+                version_id,
+                hash,
+                "Pack",
+                "1.0",
+                None,
+                "[]",
+                "[]",
+            )
+            .await
+            .unwrap();
+        }
+        let cluster = store::tests::cluster(oneclient_common::domain::GameLoader::Fabric, "1.21.11");
+        let dependent_on = async |hash| {
+            modpack_download_meta(&cluster, hash, &ctx)
+                .await
+                .dependent_on
+        };
+
+        assert_eq!(dependent_on(Some("aaaa")).await.as_deref(), Some("zSLSxmnP"));
+        assert_eq!(dependent_on(Some("bbbb")).await, None);
+        assert_eq!(dependent_on(Some("cccc")).await, None);
+        assert_eq!(dependent_on(None).await, None);
+    }
 
     fn blocked(sha1: &str, size: u64) -> BlockedFile {
         BlockedFile {
@@ -810,5 +902,58 @@ mod tests {
             find_blocked_downloads(std::slice::from_ref(&renamed), &[blocked(&sha1, wanted.len() as u64)])
                 .await;
         assert_eq!(picked.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_cached_manual_download_is_not_reused() {
+        let dir = polyio::testing::ScratchDir::new("damaged-blocked-cache");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ContentCtx::new(
+            oneclient_db::connect(dir.path().join("test.db"))
+                .await
+                .unwrap(),
+            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+            oneclient_events::EventBus::new(tx),
+            crate::packages::provider::PackageProviderRegistry::new(),
+            Default::default(),
+        );
+        let wanted = b"the real jar";
+        let sha1 = polyio::sha1_bytes(wanted);
+        let cached = dir.path().join("thing.jar");
+        tokio::fs::write(&cached, b"PK").await.unwrap();
+        artifact_dao::insert_artifact(
+            &ctx.db,
+            &sha1,
+            ContentType::Mod as i64,
+            cached.to_str().unwrap(),
+            "thing.jar",
+            Some(wanted.len() as i64),
+        )
+        .await
+        .unwrap();
+        let file = blocked(&sha1, wanted.len() as u64);
+
+        assert!(cached_blocked_file(&file, &ctx).await.is_none());
+
+        tokio::fs::write(&cached, wanted).await.unwrap();
+        assert!(cached_blocked_file(&file, &ctx).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_browser_download_is_not_picked_up() {
+        let dir = polyio::testing::ScratchDir::new("partial-downloads");
+        let wanted = b"the real zip";
+        tokio::fs::write(dir.path().join("Unconfirmed 221510.crdownload"), wanted)
+            .await
+            .unwrap();
+
+        let sha1 = polyio::sha1_bytes(wanted);
+        let found = find_blocked_downloads(
+            &[dir.path().to_path_buf()],
+            &[blocked(&sha1, wanted.len() as u64)],
+        )
+        .await;
+
+        assert!(found.is_empty());
     }
 }

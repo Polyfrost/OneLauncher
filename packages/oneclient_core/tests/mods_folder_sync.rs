@@ -2,6 +2,10 @@ mod common;
 use oneclient_cluster::Cluster;
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::store::manifest::{self, ManifestEntry, MaterializedManifest};
+use oneclient_content::packages::store::{
+    artifact_absolute_path, cache_local_file, download_external,
+};
+use oneclient_content::packages::types::ExternalFile;
 use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::CreateClusterOptions;
@@ -932,4 +936,116 @@ async fn hidden_libraries_switched_off_by_a_missing_file_come_back_when_a_mod_ne
         "nothing enabled needs it, so the disable may have been the user's"
     );
     assert_eq!(override_ids(&state, cluster.id).await, vec!["orphan"]);
+}
+
+#[tokio::test]
+async fn importing_a_file_again_replaces_a_damaged_cached_copy() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let source = scratch.dir_path().join("pack.zip");
+    std::fs::write(&source, jar("modpack")).unwrap();
+
+    let row = cache_local_file(&source, ContentType::Modpack, &ctx)
+        .await
+        .unwrap();
+    let cached = artifact_absolute_path(&row.path).unwrap();
+    std::fs::write(&cached, b"PK").unwrap();
+
+    let again = cache_local_file(&source, ContentType::Modpack, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(again.hash, row.hash);
+    assert_eq!(
+        std::fs::read(artifact_absolute_path(&again.path).unwrap()).unwrap(),
+        jar("modpack")
+    );
+}
+
+#[tokio::test]
+async fn importing_a_file_again_under_another_name_removes_the_damaged_copy() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let source = scratch.dir_path().join("pack.zip");
+    std::fs::write(&source, jar("modpack")).unwrap();
+    let row = cache_local_file(&source, ContentType::Modpack, &ctx)
+        .await
+        .unwrap();
+    let damaged = artifact_absolute_path(&row.path).unwrap();
+    std::fs::write(&damaged, b"PK").unwrap();
+
+    let renamed = scratch.dir_path().join("renamed.zip");
+    std::fs::write(&renamed, jar("modpack")).unwrap();
+    let again = cache_local_file(&renamed, ContentType::Modpack, &ctx)
+        .await
+        .unwrap();
+
+    let replacement = artifact_absolute_path(&again.path).unwrap();
+    assert_ne!(replacement, damaged);
+    assert!(!damaged.exists());
+    assert_eq!(std::fs::read(replacement).unwrap(), jar("modpack"));
+}
+
+#[tokio::test]
+async fn importing_a_file_again_with_only_its_case_changed_keeps_the_new_copy() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let source = scratch.dir_path().join("pack.zip");
+    std::fs::write(&source, jar("modpack")).unwrap();
+    let row = cache_local_file(&source, ContentType::Modpack, &ctx)
+        .await
+        .unwrap();
+    std::fs::write(artifact_absolute_path(&row.path).unwrap(), b"PK").unwrap();
+
+    let other = polyio::tempdir().await.unwrap();
+    let recased = other.dir_path().join("Pack.zip");
+    std::fs::write(&recased, jar("modpack")).unwrap();
+    let again = cache_local_file(&recased, ContentType::Modpack, &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(again.hash, row.hash);
+    assert_eq!(
+        std::fs::read(artifact_absolute_path(&again.path).unwrap()).unwrap(),
+        jar("modpack")
+    );
+}
+
+#[tokio::test]
+async fn downloading_an_external_file_replaces_a_damaged_cached_copy() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let source = scratch.dir_path().join("extra.jar");
+    std::fs::write(&source, jar("extra")).unwrap();
+    let row = cache_local_file(&source, ContentType::Mod, &ctx)
+        .await
+        .unwrap();
+    let damaged = artifact_absolute_path(&row.path).unwrap();
+    std::fs::write(&damaged, b"PK").unwrap();
+
+    let file = ExternalFile {
+        name: "extra.jar".into(),
+        url: common::serve(jar("extra"), jar("extra").len()).await,
+        sha1: row.hash.clone(),
+        size: jar("extra").len() as u64,
+        content_type: ContentType::Mod,
+    };
+    let downloaded = download_external(&file, false, None, None, &ctx).await.unwrap();
+
+    let replacement = artifact_absolute_path(&downloaded.path).unwrap();
+    assert_eq!(downloaded.hash, row.hash);
+    assert_ne!(replacement, damaged);
+    assert!(!damaged.exists());
+    assert_eq!(std::fs::read(replacement).unwrap(), jar("extra"));
 }

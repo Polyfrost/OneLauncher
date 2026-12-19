@@ -1798,6 +1798,7 @@
   "oneclient.components.modpack_confirm.version_unknown": "Not stated by the pack",
   "oneclient.components.navbar.browse": "Browse",
   "oneclient.components.navbar.control_center": "Control Center",
+  "oneclient.components.navbar.fullscreen": "Toggle full screen",
   "oneclient.components.navbar.home": "Home",
   "oneclient.components.navbar.maximize": "Maximize",
   "oneclient.components.navbar.minimize": "Minimize",

@@ -5,6 +5,9 @@ pub use app_navbar::Navbar as AppNavbar;
 pub use onboarding_navbar::OnboardingNavbar;
 
 use freya::prelude::*;
+#[cfg(target_os = "macos")]
+use freya::winit::window::Fullscreen;
+use freya::winit::window::Window;
 
 use crate::components::{Button, Icon, IconType};
 use crate::i18n::t;
@@ -27,6 +30,24 @@ pub(crate) fn close_launcher() {
     crate::platform::close();
 }
 
+#[cfg(target_os = "macos")]
+const EXPAND_TOOLTIP: &str = "oneclient.components.navbar.fullscreen";
+#[cfg(not(target_os = "macos"))]
+const EXPAND_TOOLTIP: &str = "oneclient.components.navbar.maximize";
+
+#[cfg(target_os = "macos")]
+fn toggle_expanded(window: &Window) {
+    window.set_fullscreen(match window.fullscreen() {
+        Some(_) => None,
+        None => Some(Fullscreen::Borderless(None)),
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn toggle_expanded(window: &Window) {
+    window.set_maximized(!window.is_maximized());
+}
+
 pub fn window_controls_with(foreground: Option<Color>, on_close: fn()) -> impl IntoElement {
     let minimize = |_| {
         Platform::get().with_window(Platform::window_id(), |win| {
@@ -35,9 +56,7 @@ pub fn window_controls_with(foreground: Option<Color>, on_close: fn()) -> impl I
     };
 
     let maximize = |_| {
-        Platform::get().with_window(Platform::window_id(), |win| {
-            win.set_maximized(!win.is_maximized());
-        });
+        Platform::get().with_window(Platform::window_id(), |win| toggle_expanded(win));
     };
 
     let close = move |_| on_close();
@@ -56,7 +75,7 @@ pub fn window_controls_with(foreground: Option<Color>, on_close: fn()) -> impl I
         )
         .child(
             navbar_button(foreground)
-                .tooltip(t("oneclient.components.navbar.maximize"))
+                .tooltip(t(EXPAND_TOOLTIP))
                 .child(Icon::new(IconType::Maximize01).size(20.))
                 .on_press(maximize),
         )

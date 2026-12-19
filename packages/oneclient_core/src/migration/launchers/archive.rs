@@ -144,7 +144,7 @@ pub async fn open_instance_archive(path: &Path) -> LauncherResult<InstanceArchiv
     let workdir = staging.join(format!("{WORKDIR_PREFIX}{}", uuid::Uuid::new_v4()));
     let opened = async {
         let wanted = prefixes.clone();
-        polyio::extract_zip_limited(path, &workdir, unpacked, move |name| {
+        polyio::extract_zip_limited(path, &workdir, unpacked, false, move |name| {
             belongs_to(&wanted, name)
         })
         .await?;

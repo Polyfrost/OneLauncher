@@ -169,7 +169,7 @@ async fn extract_world_zip(
     let result = async {
         let wanted = in_world(root.clone());
         let size = polyio::zip_uncompressed_size(zip, &wanted).await?;
-        polyio::extract_zip_limited(zip, &staging, size, wanted).await?;
+        polyio::extract_zip_limited(zip, &staging, size, true, wanted).await?;
 
         let unpacked: PathBuf = staging.join(polyio::sanitize_path(&root));
         let name = unique_name(&saves, &world_name(&root, zip));

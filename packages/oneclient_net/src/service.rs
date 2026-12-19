@@ -1,7 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use futures_util::TryStreamExt;
 use oneclient_events::EventBus;
 use reqwest::header::HeaderMap;
 use reqwest::{ClientBuilder, Response, StatusCode};
@@ -12,6 +13,7 @@ use crate::config::NetConfig;
 use crate::error::{RequestError, body_snippet};
 use crate::request::HttpRequest;
 use crate::response::{ResponseExt, ResponseOptions};
+use crate::resume::resumable_body;
 
 const MAX_THROTTLE_RETRIES: u32 = 6;
 
@@ -80,10 +82,26 @@ fn apply_curseforge_auth(
     Ok(())
 }
 
+fn client_builder() -> ClientBuilder {
+    ClientBuilder::new()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_mins(10))
+        .tls_backend_rustls()
+        .user_agent(format!(
+            "OneClient {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_HOMEPAGE")
+        ))
+        .no_hickory_dns()
+}
+
 #[derive(Clone)]
 pub struct RequestClient {
     client: reqwest::Client,
     http1: reqwest::Client,
+    /// Built on first use, as only a stalled connection needs it
+    unpooled: Arc<OnceLock<reqwest::Client>>,
     semaphore: Arc<Semaphore>,
     /// Shared across every clone so a settings save is visible to in-flight
     /// handles
@@ -107,26 +125,13 @@ impl RequestClient {
 
     pub fn new(config: NetConfig) -> Result<Self, RequestError> {
         crate::install_crypto_provider();
-        let builder = || {
-            ClientBuilder::new()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .read_timeout(std::time::Duration::from_secs(30))
-                .timeout(std::time::Duration::from_mins(10))
-                .tls_backend_rustls()
-                .user_agent(format!(
-                    "OneClient {} ({})",
-                    env!("CARGO_PKG_VERSION"),
-                    env!("CARGO_PKG_HOMEPAGE")
-                ))
-                .no_hickory_dns()
-        };
-
-        let client = builder().build()?;
-        let http1 = builder().http1_only().build()?;
+        let client = client_builder().build()?;
+        let http1 = client_builder().http1_only().build()?;
 
         Ok(Self {
             client,
             http1,
+            unpooled: Arc::default(),
             semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS)),
             config: Arc::new(ArcSwap::from_pointee(config)),
         })
@@ -134,6 +139,17 @@ impl RequestClient {
 }
 
 impl RequestClient {
+    fn unpooled(&self) -> Result<&reqwest::Client, RequestError> {
+        if let Some(client) = self.unpooled.get() {
+            return Ok(client);
+        }
+        let client = client_builder()
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .build()?;
+        Ok(self.unpooled.get_or_init(|| client))
+    }
+
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn send(&self, request: impl Into<HttpRequest>) -> Result<Response, RequestError> {
         let mut request: HttpRequest = request.into();
@@ -172,7 +188,9 @@ impl RequestClient {
                 None
             };
 
-            let http = if request.options.own_connection {
+            let http = if request.options.fresh_connection {
+                self.unpooled()?
+            } else if request.options.own_connection {
                 &self.http1
             } else {
                 &self.client
@@ -203,6 +221,7 @@ impl RequestClient {
                 }
                 Err(err) => {
                     if request.options.own_connection
+                        && !request.options.fresh_connection
                         && cloneable
                         && err.is_connect()
                         && !err.is_timeout()
@@ -214,6 +233,8 @@ impl RequestClient {
 
                     if retries < max_retries {
                         retries += 1;
+                        // A pooled connection that went silent would swallow the retry too
+                        request.options.fresh_connection |= err.is_timeout() && !err.is_connect();
 
                         let current_backup = cloned_backup.as_ref().unwrap();
 
@@ -311,18 +332,30 @@ impl RequestClient {
                 None
             };
 
+            let resume = next.as_ref().and_then(|next| {
+                Some(HttpRequest {
+                    request: next.request.try_clone()?,
+                    options: next.options.clone(),
+                })
+            });
             let res = self.send(request).await?;
             let status = res.status();
             let headers = res.headers().clone();
             let url = res.url().to_string();
-            match res.bytes().await {
-                Ok(bytes) => return Ok((status, headers, url, bytes)),
+            let body = resumable_body(self, resume, res, false)
+                .try_fold(BytesMut::new(), |mut body, chunk| async move {
+                    body.extend_from_slice(&chunk);
+                    Ok(body)
+                })
+                .await;
+            match body {
+                Ok(bytes) => return Ok((status, headers, url, bytes.freeze())),
                 Err(_) if !status.is_success() => {
                     return Ok((status, headers, url, Bytes::new()));
                 }
                 Err(err) => {
                     let Some(next) = next else {
-                        return Err(err.into());
+                        return Err(err);
                     };
                     tracing::warn!(attempt, %url, "response body cut off, retrying: {err}");
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))

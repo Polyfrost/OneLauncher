@@ -14,11 +14,11 @@ const ROLLOVER_SLACK_SECS: i64 = 12 * 60 * 60;
 /// so a missing marker costs accuracy never correctness
 const LEAVE_MARKERS: &[&str] = &[
     "Stopping!",
-    "Stopping worker threads",
     "Connection lost",
     "Lost connection to server",
     "Client disconnected with reason",
     "Disconnected from server",
+    "Starting integrated minecraft server",
 ];
 
 /// Clean-shutdown marker its timestamp is the truest exit time available
@@ -243,6 +243,29 @@ mod tests {
         assert_eq!(span.disconnected_at, Some(local_at(12, 45, 0)));
         assert_eq!(out.stopped_at, Some(local_at(12, 45, 0)));
         assert_eq!(out.last_activity, Some(local_at(12, 45, 0)));
+    }
+
+    #[test]
+    fn renderer_reload_keeps_span_open() {
+        let log = "\
+[13:04:56] [Render thread/INFO]: Connecting to a.example.com, 25565
+[13:05:01] [Render thread/INFO]: Stopping worker threads
+[13:05:02] [Render thread/INFO]: Started 2 worker threads
+[13:40:00] [Render thread/WARN]: Client disconnected with reason: Disconnected
+";
+        let out = replay(log, anchor());
+        assert_eq!(out.servers.len(), 1);
+        assert_eq!(out.servers[0].disconnected_at, Some(local_at(13, 40, 0)));
+    }
+
+    #[test]
+    fn singleplayer_closes_server_span() {
+        let log = "\
+[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
+[12:40:00] [Server thread/INFO]: Starting integrated minecraft server version 26.3
+";
+        let out = replay(log, anchor());
+        assert_eq!(out.servers[0].disconnected_at, Some(local_at(12, 40, 0)));
     }
 
     #[test]

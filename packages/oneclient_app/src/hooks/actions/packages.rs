@@ -522,6 +522,9 @@ impl Actions {
 
             let result = {
                 match oneclient_content::packages::idle_instance_package_guard(cluster_id).await {
+                    Some(_) if oneclient_core::clusters::is_resetting(cluster_id) => {
+                        Err(t("oneclient.mutations.blocked.reset_before_content").to_string())
+                    }
                     Some(_instance) => {
                         let _mutation = oneclient_content::packages::package_mutation_guard().await;
                         oneclient_core::delete_artifact(

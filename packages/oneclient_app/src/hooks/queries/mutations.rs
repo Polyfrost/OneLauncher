@@ -895,7 +895,9 @@ impl ClusterMutation {
                         reason: t("oneclient.mutations.blocked.modpack_before_duplicate")
                             .to_string(),
                     })
-                } else if state.games.is_active(*cluster_id) {
+                } else if state.games.is_active(*cluster_id)
+                    || oneclient_core::busy::is_launching(*cluster_id)
+                {
                     Err(oneclient_content::ContentError::InvalidData {
                         reason: t("oneclient.mutations.blocked.game_before_duplicate").to_string(),
                     })
@@ -919,6 +921,15 @@ impl ClusterMutation {
                     Err(oneclient_content::ContentError::InvalidData {
                         reason: t("oneclient.mutations.blocked.bisect_before_duplicate")
                             .to_string(),
+                    })
+                } else if oneclient_content::packages::idle_instance_package_guard(*cluster_id)
+                    .await
+                    .is_none()
+                {
+                    // Waits out an install or Undo already changing the files. The claim above
+                    // turns away later ones, so the guard isn't held for the whole copy.
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.actions.remove_busy").to_string(),
                     })
                 } else {
                     let progress_id = uuid::Uuid::new_v4();

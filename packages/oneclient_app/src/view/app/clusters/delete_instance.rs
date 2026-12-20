@@ -43,7 +43,7 @@ impl Component for DeleteInstanceModal {
         let game = use_game_snapshot();
         let cluster_id = self.cluster_id;
         let stay = self.stay;
-        let running = game.is_running(cluster_id);
+        let in_use = game.is_in_use(cluster_id);
         let cluster = use_cluster(cluster_id);
         let dedicated = cluster.as_ref().is_none_or(|c| c.uses_dedicated_dir());
         let provisioned = cluster.as_ref().is_some_and(|c| !c.user_created);
@@ -94,7 +94,7 @@ impl Component for DeleteInstanceModal {
                                     .color(colors::fg_secondary())
                                     .into_element()
                             }))
-                            .maybe_child(running.then(|| {
+                            .maybe_child(in_use.then(|| {
                                 label()
                                     .text(t("oneclient.clusters.delete.running"))
                                     .font_size(text_size(12.))
@@ -116,7 +116,7 @@ impl Component for DeleteInstanceModal {
                                     .child(
                                         Button::new()
                                             .danger()
-                                            .enabled(!running)
+                                            .enabled(!in_use)
                                             .on_press(move |_| {
                                                 mutation.mutate(ClusterAction::DeleteInstance {
                                                     cluster_id,

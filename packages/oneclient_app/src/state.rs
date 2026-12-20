@@ -645,6 +645,12 @@ impl GameState {
         self.pending.contains(&cluster_id)
     }
 
+    /// Running, or anywhere between pressing Launch and that
+    #[must_use]
+    pub fn is_in_use(&self, cluster_id: i64) -> bool {
+        self.block_for(cluster_id).is_some()
+    }
+
     #[must_use]
     pub fn is_busy(&self, cluster_id: i64) -> bool {
         self.stage(cluster_id).is_some_and(LaunchStage::is_busy)
@@ -720,6 +726,21 @@ mod tests {
         assert!(game.begin_launch(1));
         assert!(!game.begin_launch(1));
         assert!(game.begin_launch(2));
+    }
+
+    #[test]
+    fn an_instance_is_in_use_from_the_press_until_the_game_exits() {
+        let mut game = GameState::default();
+        assert!(!game.is_in_use(1));
+        assert!(game.begin_launch(1));
+        assert!(game.is_in_use(1));
+        game.finish_launch(1);
+        for stage in [LaunchStage::Downloading, LaunchStage::Running] {
+            game.stages.insert(1, stage);
+            assert!(game.is_in_use(1));
+        }
+        game.stages.insert(1, LaunchStage::Exited);
+        assert!(!game.is_in_use(1));
     }
 
     #[test]

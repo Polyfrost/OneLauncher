@@ -321,7 +321,7 @@ impl Component for OpenClusterMenu {
         let syncing = launch_syncing(&launcher, target.uses_bundles);
         let (_, can_launch) = launch_button_state(&game, cluster_id, syncing, dir_taken);
         let can_delete =
-            target.deletable && !game.is_running(cluster_id) && !modpack_job_running(cluster_id);
+            target.deletable && !game.is_in_use(cluster_id) && !modpack_job_running(cluster_id);
 
         let mut context = ContextMenu::new(self.x, self.y)
             .title(target.title.clone())

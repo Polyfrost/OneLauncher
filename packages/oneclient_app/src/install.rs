@@ -209,6 +209,23 @@ pub async fn pending_optional_group(
     })
 }
 
+/// The instance's name, with its version and unique folder when another has the same name
+async fn undo_destination(cluster: &oneclient_cluster::Cluster, state: &LauncherState) -> String {
+    let name = cluster.display_name();
+    let shared = state.clusters.list().await.is_ok_and(|all| {
+        all.iter()
+            .any(|other| other.id != cluster.id && other.display_name() == name)
+    });
+    if shared {
+        format!(
+            "{name} ({} {}, {})",
+            cluster.mc_version, cluster.mc_loader, cluster.folder_name
+        )
+    } else {
+        name
+    }
+}
+
 /// Persistent Undo entries must distinguish the same package in different instances.
 pub(crate) async fn install_notification(
     install: &PackageInstall,
@@ -217,7 +234,7 @@ pub(crate) async fn install_notification(
 ) -> NotificationSpec {
     let destination = if install.undo.is_some() {
         match state.clusters.get(cluster_id).await {
-            Ok(cluster) => Some(cluster.display_name()),
+            Ok(cluster) => Some(undo_destination(&cluster, state).await),
             Err(oneclient_cluster::ClusterError::NotFound(_)) => None,
             Err(err) => {
                 tracing::warn!(cluster_id, %err, "could not read install destination");
@@ -342,6 +359,10 @@ async fn remove_install_group(
     let Some(_instance) = packages::idle_instance_package_guard(cluster_id).await else {
         anyhow::bail!(t("oneclient.actions.undo.busy"));
     };
+    // Checked with the guard held: a copy claims the instance, then waits for this guard
+    if oneclient_core::clusters::is_resetting(cluster_id) {
+        anyhow::bail!(t("oneclient.mutations.blocked.reset_before_content"));
+    }
     // Provider requests can be slow. Backfill before taking the global guard, then
     // verify that every currently linked remote package can be checked.
     // Whatever an unreachable provider leaves missing is refused below.

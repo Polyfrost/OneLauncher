@@ -2839,5 +2839,9 @@
   "oneclient.wardrobe.wear.not_saved": "Wearing %s, but it couldn't be saved to your library. %s",
   "oneclient.wardrobe.wear.wearing": "Wearing %s",
   "oneclient.wardrobe.wear.wearing_done": "Wearing %s.",
-  "oneclient.actions.update_check.bundles_updated.named": "Updated: %s"
+  "oneclient.actions.update_check.bundles_updated.named": "Updated: %s",
+  "oneclient.actions.package_updates.updating_mods": "Updating mods",
+  "oneclient.actions.package_updates.updated_mods.title": "Mods updated",
+  "oneclient.actions.package_updates.updated_mods.body.one": "%s mod updated",
+  "oneclient.actions.package_updates.updated_mods.body.other": "%s mods updated"
 }

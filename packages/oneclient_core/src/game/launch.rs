@@ -1382,6 +1382,7 @@ fn shell_quote(arg: &str) -> String {
 fn apply_env(command: &mut Command, profile: &GameSettingsProfile) {
     command.env_remove("_JAVA_OPTIONS");
     oneclient_common::process::strip_appimage_env(command.as_std_mut());
+    oneclient_common::process::strip_steam_runtime_env(command.as_std_mut());
     #[cfg(all(unix, not(target_os = "macos")))]
     command.env("LC_ALL", "C.UTF-8");
 

@@ -255,3 +255,98 @@ async fn a_first_round_that_cannot_be_saved_puts_the_mods_back() {
             .is_none()
     );
 }
+
+const BINDS: &str = "fov:0.0\nkey_key.jump:key.keyboard.space\nkey_mod.zoom:key.keyboard.c\n";
+const SAVED_WITHOUT_MOD: &str = "fov:0.0\nkey_key.jump:key.keyboard.j\n";
+const RESTORED: &str = "fov:0.0\nkey_key.jump:key.keyboard.j\nkey_mod.zoom:key.keyboard.c\n";
+
+async fn options_file(state: &LauncherState, cluster_id: i64) -> std::path::PathBuf {
+    let game_dir = state
+        .clusters
+        .get(cluster_id)
+        .await
+        .unwrap()
+        .game_dir()
+        .unwrap();
+    std::fs::create_dir_all(&game_dir).unwrap();
+    game_dir.join("options.txt")
+}
+
+#[tokio::test]
+async fn keybinds_the_game_dropped_come_back_after_each_round_and_finishing() {
+    let _ops = TEST_OPS.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster_id = cluster_with_mods(&state, "Keybind Cluster").await;
+    let options = options_file(&state, cluster_id).await;
+    std::fs::write(&options, BINDS).unwrap();
+
+    oneclient_core::start_bisect(&state, cluster_id, |_, _, _| {})
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&options).unwrap(), BINDS);
+
+    std::fs::write(&options, SAVED_WITHOUT_MOD).unwrap();
+    oneclient_core::answer_bisect(&state, cluster_id, BisectAnswer::Broken)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&options).unwrap(), RESTORED);
+
+    std::fs::write(&options, SAVED_WITHOUT_MOD).unwrap();
+    oneclient_core::finish_bisect(&state, cluster_id, &[])
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&options).unwrap(), RESTORED);
+}
+
+#[tokio::test]
+async fn a_game_running_in_the_shared_folder_blocks_switching_mods() {
+    let _ops = TEST_OPS.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster_id = cluster_with_mods(&state, "Searching Pack").await;
+    let other = cluster_with_mods(&state, "Running Pack").await;
+    let options = options_file(&state, cluster_id).await;
+    std::fs::write(&options, BINDS).unwrap();
+    oneclient_core::start_bisect(&state, cluster_id, |_, _, _| {})
+        .await
+        .unwrap();
+
+    std::fs::write(&options, SAVED_WITHOUT_MOD).unwrap();
+    let mut was = Vec::new();
+    for hash in [FOUND, KEPT, WAS_OFF] {
+        was.push(enabled(&state, cluster_id, hash).await);
+    }
+    state
+        .games
+        .set_dir(other, options.parent().unwrap().to_path_buf());
+
+    let err = oneclient_core::answer_bisect(&state, cluster_id, BisectAnswer::Broken)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Running Pack"), "{err}");
+    let err = oneclient_core::finish_bisect(&state, cluster_id, &[])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Running Pack"), "{err}");
+    assert_eq!(
+        std::fs::read(&options).unwrap(),
+        SAVED_WITHOUT_MOD.as_bytes()
+    );
+    let mut now = Vec::new();
+    for hash in [FOUND, KEPT, WAS_OFF] {
+        now.push(enabled(&state, cluster_id, hash).await);
+    }
+    assert_eq!(now, was, "no mod was switched");
+    assert!(
+        oneclient_core::bisect_status(&state, cluster_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the search is still running"
+    );
+
+    state.games.remove(other);
+    oneclient_core::finish_bisect(&state, cluster_id, &[])
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&options).unwrap(), RESTORED);
+}

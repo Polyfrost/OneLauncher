@@ -1,7 +1,7 @@
 //! The game's own `options.txt` is the source of truth for the settings the
 //! launcher exposes, so the game's crash fallback can still rewrite them
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use oneclient_common::domain::GraphicsBackend;
@@ -12,6 +12,7 @@ use crate::state::LauncherState;
 
 const OPTIONS_NAME: &str = "options.txt";
 const GRAPHICS_BACKEND_KEY: &str = "preferredGraphicsBackend:";
+const KEYBIND_PREFIX: &str = "key_";
 const NOT_ONLY_BOOLEAN: &[&str] = &["renderClouds", "chatPreview", "ao"];
 
 /// `None` until a game that has the option saves the file
@@ -84,6 +85,28 @@ pub async fn export_options(
     Ok(())
 }
 
+pub(crate) async fn keep_keybinds(
+    state: &LauncherState,
+    game_dir: &Path,
+    keybinds: &mut BTreeMap<String, String>,
+) -> LauncherResult<()> {
+    if let Some(running) = state.games.dir_in_use_by(game_dir, None) {
+        return Err(GameError::AlreadyRunning(running).into());
+    }
+    let path = game_dir.join(OPTIONS_NAME);
+    if !polyio::try_exists(&path).await? {
+        return Ok(());
+    }
+    let Ok(options) = String::from_utf8(polyio::read(&path).await?) else {
+        tracing::warn!(path = %path.display(), "options.txt is not UTF-8, its keybinds are left alone");
+        return Ok(());
+    };
+    if let Some(restored) = restore_keybinds(&options, keybinds) {
+        polyio::write_atomic(&path, restored).await?;
+    }
+    Ok(())
+}
+
 pub fn changed_options(
     entries: &[(String, String)],
     edits: &HashMap<String, String>,
@@ -122,6 +145,32 @@ fn apply_options(options: &str, edits: &HashMap<String, String>) -> String {
         .collect()
 }
 
+fn restore_keybinds(options: &str, keybinds: &mut BTreeMap<String, String>) -> Option<String> {
+    if options.trim().is_empty() {
+        return None;
+    }
+    let current: BTreeMap<String, String> = parse_options(options)
+        .into_iter()
+        .filter(|(key, _)| key.starts_with(KEYBIND_PREFIX))
+        .collect();
+    let newline = if options.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let missing: String = keybinds
+        .iter()
+        .filter(|(key, _)| !current.contains_key(*key))
+        .map(|(key, value)| format!("{key}:{value}{newline}"))
+        .collect();
+    keybinds.extend(current);
+    if missing.is_empty() {
+        return None;
+    }
+    let separator = if options.ends_with('\n') { "" } else { newline };
+    Some(format!("{options}{separator}{missing}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +186,74 @@ mod tests {
             changed_options(&entries, &edits),
             HashMap::from([("fov".to_string(), "1.0".to_string())])
         );
+    }
+
+    #[test]
+    fn keybinds_of_mods_that_were_off_come_back() {
+        let mut keybinds = BTreeMap::new();
+        let before =
+            "fov:0.0\r\nkey_key.jump:key.keyboard.space\r\nkey_mod.zoom:key.keyboard.c\r\n";
+        assert_eq!(restore_keybinds(before, &mut keybinds), None);
+
+        let without_mod = "fov:1.0\r\nkey_key.jump:key.keyboard.j\r\n";
+        let restored = restore_keybinds(without_mod, &mut keybinds).unwrap();
+        assert_eq!(
+            restored,
+            "fov:1.0\r\nkey_key.jump:key.keyboard.j\r\nkey_mod.zoom:key.keyboard.c\r\n"
+        );
+
+        assert_eq!(restore_keybinds(&restored, &mut keybinds), None);
+        assert_eq!(keybinds["key_key.jump"], "key.keyboard.j");
+        assert_eq!(
+            restore_keybinds("fov:1.0", &mut keybinds).unwrap(),
+            "fov:1.0\nkey_key.jump:key.keyboard.j\nkey_mod.zoom:key.keyboard.c\n"
+        );
+        assert_eq!(restore_keybinds("", &mut keybinds), None);
+    }
+
+    #[tokio::test]
+    async fn keeping_keybinds_only_touches_options_txt() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let dir = polyio::testing::ScratchDir::new("keep_keybinds");
+        let options = dir.join(OPTIONS_NAME);
+        let other = dir.join("optionsof.txt");
+        let mut keybinds =
+            BTreeMap::from([("key_mod.zoom".to_string(), "key.keyboard.c".to_string())]);
+
+        keep_keybinds(&state, dir.path(), &mut keybinds)
+            .await
+            .unwrap();
+        assert!(!polyio::try_exists(&options).await.unwrap());
+
+        polyio::write(&options, "").await.unwrap();
+        keep_keybinds(&state, dir.path(), &mut keybinds)
+            .await
+            .unwrap();
+        assert_eq!(polyio::read_to_string(&options).await.unwrap(), "");
+
+        polyio::write(&options, "fov:0.0\nkey_key.jump:key.keyboard.j\n")
+            .await
+            .unwrap();
+        polyio::write(&other, "key_key.jump:key.keyboard.space\n")
+            .await
+            .unwrap();
+        keep_keybinds(&state, dir.path(), &mut keybinds)
+            .await
+            .unwrap();
+        assert_eq!(
+            polyio::read_to_string(&options).await.unwrap(),
+            "fov:0.0\nkey_key.jump:key.keyboard.j\nkey_mod.zoom:key.keyboard.c\n"
+        );
+        assert_eq!(
+            polyio::read_to_string(&other).await.unwrap(),
+            "key_key.jump:key.keyboard.space\n"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, [OPTIONS_NAME, "optionsof.txt"]);
     }
 
     #[test]

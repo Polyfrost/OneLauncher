@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 
 pub use gpu::{GpuInfo, GpuKind, GpuTopology, GpuVendor};
 pub use hardware::{CpuInfo, HardwareProfile, MemoryInfo, refresh_hardware_memory};
-pub use processes::{BackgroundProcessAlert, ProcessAlertReason, ProcessThresholds};
+pub use processes::{
+    BackgroundProcessAlert, ProcessAlertReason, ProcessThresholds, detect_screen_recorder_label,
+};
 pub use ram_advisor::{
     RamAllocationAdvice, RamAllocationStatus, RamBudgetBreakdown, evaluate_ram_allocation,
 };
@@ -174,15 +176,20 @@ impl EnvironmentAudit {
                     } else {
                         String::new()
                     };
+                    let recorder_note = proc_alert
+                        .recorder_label
+                        .as_deref()
+                        .map_or_else(String::new, |lbl| format!(" — {lbl}"));
                     let _ = writeln!(
                         out,
-                        "  - {}{}: {:.1}% CPU, {} MiB RAM ({:.1}% of usable) [{:?}]",
+                        "  - {}{}: {:.1}% CPU, {} MiB RAM ({:.1}% of usable) [{:?}]{}",
                         proc_alert.name,
                         instances,
                         proc_alert.cpu_percent,
                         proc_alert.memory_mb,
                         proc_alert.memory_percent,
-                        proc_alert.reasons
+                        proc_alert.reasons,
+                        recorder_note
                     );
                 }
             }
@@ -259,22 +266,6 @@ pub fn run_environment_audit_with(config: &AuditConfig) -> EnvironmentAudit {
         ram_advice,
         warnings,
     }
-}
-
-/// Re-runs the live RAM and optional background-process/startup audit using an already-collected
-/// [`HardwareProfile`], avoiding redundant OS/WMI GPU adapter probes when launching from the UI.
-#[must_use]
-pub fn refresh_environment_audit(
-    base_hardware: &HardwareProfile,
-    configured_mc_ram_mb: Option<u32>,
-) -> EnvironmentAudit {
-    refresh_environment_audit_with(
-        base_hardware,
-        &AuditConfig {
-            configured_mc_ram_mb,
-            ..AuditConfig::default()
-        },
-    )
 }
 
 #[must_use]
@@ -378,13 +369,38 @@ fn build_warnings(
         });
     }
 
-    if !background_processes.is_empty() {
+    let resource_hogs_count = background_processes
+        .iter()
+        .filter(|p| {
+            p.reasons.contains(&ProcessAlertReason::HighCpu)
+                || p.reasons.contains(&ProcessAlertReason::HighMemory)
+        })
+        .count();
+    if resource_hogs_count > 0 {
         warnings.push(AuditWarning {
             code: "BACKGROUND_RESOURCE_HOGS".to_string(),
             severity: WarningSeverity::Warning,
             message: format!(
-                "Detected {} background application(s) consuming elevated CPU or RAM; consider closing them before benchmarking.",
-                background_processes.len()
+                "Detected {resource_hogs_count} background application(s) consuming elevated CPU or RAM; consider closing them before benchmarking."
+            ),
+        });
+    }
+
+    let active_recorders: Vec<String> = background_processes
+        .iter()
+        .filter(|p| p.reasons.contains(&ProcessAlertReason::ScreenRecorderOrClipping))
+        .map(|p| match p.recorder_label.as_deref() {
+            Some(lbl) => format!("{} ({lbl})", p.name),
+            None => p.name.clone(),
+        })
+        .collect();
+    if !active_recorders.is_empty() {
+        warnings.push(AuditWarning {
+            code: "ACTIVE_SCREEN_RECORDER_DETECTED".to_string(),
+            severity: WarningSeverity::Warning,
+            message: format!(
+                "Detected active screen-recording / replay-buffer software: {}. Even at low CPU/RAM settings, swapchain capture hooks and continuous hardware encoding can degrade 1% low FPS and reserve VRAM/shared memory.",
+                active_recorders.join(", ")
             ),
         });
     }
@@ -455,16 +471,30 @@ mod tests {
             gpu_topology: GpuTopology::IntegratedOnly,
         };
 
-        let processes = vec![BackgroundProcessAlert {
-            name: "chrome.exe".to_string(),
-            pids: vec![101, 102],
-            instance_count: 2,
-            cpu_percent: 14.2,
-            memory_bytes: 1500 * 1024 * 1024,
-            memory_mb: 1500,
-            memory_percent: 10.9,
-            reasons: vec![ProcessAlertReason::HighCpu, ProcessAlertReason::HighMemory],
-        }];
+        let processes = vec![
+            BackgroundProcessAlert {
+                name: "chrome.exe".to_string(),
+                pids: vec![101, 102],
+                instance_count: 2,
+                cpu_percent: 14.2,
+                memory_bytes: 1500 * 1024 * 1024,
+                memory_mb: 1500,
+                memory_percent: 10.9,
+                reasons: vec![ProcessAlertReason::HighCpu, ProcessAlertReason::HighMemory],
+                recorder_label: None,
+            },
+            BackgroundProcessAlert {
+                name: "obs64.exe".to_string(),
+                pids: vec![305],
+                instance_count: 1,
+                cpu_percent: 1.8,
+                memory_bytes: 220 * 1024 * 1024,
+                memory_mb: 220,
+                memory_percent: 1.6,
+                reasons: vec![ProcessAlertReason::ScreenRecorderOrClipping],
+                recorder_label: Some("OBS Studio (Recording / Replay Buffer)".to_string()),
+            },
+        ];
 
         let ram_advice = evaluate_ram_allocation(&hardware, Some(8192));
         let startup_apps = Vec::new();
@@ -487,9 +517,11 @@ mod tests {
         let json = serde_json::to_string_pretty(&audit).expect("serialize audit");
         assert!(json.contains("AMD Ryzen 5 8600G"));
         assert!(json.contains("RAM_EXCESSIVE"));
+        assert!(json.contains("ACTIVE_SCREEN_RECORDER_DETECTED"));
 
         let summary = audit.format_summary();
         assert!(summary.contains("Safe Cap: 6144 MiB"));
         assert!(summary.contains("chrome.exe (2 processes)"));
+        assert!(summary.contains("OBS Studio (Recording / Replay Buffer)"));
     }
 }

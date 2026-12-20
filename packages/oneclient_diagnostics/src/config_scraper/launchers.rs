@@ -10,7 +10,8 @@ use super::mod_configs::{
     parse_vulkanmod_settings_json,
 };
 use super::options::{VideoOptions, merge_optifine_options_txt, parse_options_txt};
-use super::{ScrapedInstanceConfig, evaluate_config_findings};
+use super::{ScrapedInstanceConfig, evaluate_config_findings, sanitize_profile_jvm_args};
+use crate::report::redact_sensitive_paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,8 +152,9 @@ pub fn scan_prism_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
         }
 
         let instance_root = entry.path();
-        let (cfg_name, allocated_ram_mb) = read_prism_instance_cfg(&instance_root.join("instance.cfg"));
-        let (mc_version, loader) = read_prism_mmc_pack(&instance_root.join("mmc-pack.json"));
+        let prism_cfg = read_prism_instance_cfg(&instance_root.join("instance.cfg"));
+        let (mc_version, loader, loader_version) =
+            read_prism_mmc_pack(&instance_root.join("mmc-pack.json"));
 
         let game_dir = if instance_root.join("minecraft").is_dir() {
             instance_root.join("minecraft")
@@ -164,12 +166,16 @@ pub fn scan_prism_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
 
         let mut scraped = scrape_instance_dir(
             LauncherSource::Prism,
-            cfg_name.unwrap_or(folder),
+            prism_cfg.name.unwrap_or(folder),
             &game_dir,
         );
         scraped.mc_version = mc_version;
         scraped.loader = loader;
-        scraped.allocated_ram_mb = allocated_ram_mb;
+        scraped.loader_version = loader_version;
+        scraped.allocated_ram_mb = prism_cfg.allocated_ram_mb;
+        scraped.java_path = prism_cfg.java_path;
+        scraped.jvm_args = prism_cfg.jvm_args;
+        scraped.window_resolution = prism_cfg.window_resolution;
 
         if !scraped.scraped_files.is_empty() {
             results.push(scraped);
@@ -260,16 +266,19 @@ pub fn scan_modrinth_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
             continue;
         }
 
-        let (meta_name, mc_version, loader, ram_mb) =
-            read_modrinth_profile_json(&path.join("profile.json"));
+        let modrinth_meta = read_modrinth_profile_json(&path.join("profile.json"));
         let mut scraped = scrape_instance_dir(
             LauncherSource::ModrinthApp,
-            meta_name.unwrap_or(folder),
+            modrinth_meta.name.unwrap_or(folder),
             &path,
         );
-        scraped.mc_version = mc_version;
-        scraped.loader = loader;
-        scraped.allocated_ram_mb = ram_mb;
+        scraped.mc_version = modrinth_meta.mc_version;
+        scraped.loader = modrinth_meta.loader;
+        scraped.loader_version = modrinth_meta.loader_version;
+        scraped.allocated_ram_mb = modrinth_meta.allocated_ram_mb;
+        scraped.java_path = modrinth_meta.java_path;
+        scraped.jvm_args = modrinth_meta.jvm_args;
+        scraped.window_resolution = modrinth_meta.window_resolution;
 
         if !scraped.scraped_files.is_empty() {
             results.push(scraped);
@@ -302,7 +311,7 @@ pub fn scan_pandora_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
         if !info_path.is_file() {
             continue;
         }
-        let (meta_name, mc_version, loader, ram_mb) = read_pandora_info_json(&info_path);
+        let pandora_meta = read_pandora_info_json(&info_path);
         let game_dir = if path.join(".minecraft").is_dir() {
             path.join(".minecraft")
         } else {
@@ -310,12 +319,15 @@ pub fn scan_pandora_root(root: &Path) -> Vec<ScrapedInstanceConfig> {
         };
         let mut scraped = scrape_instance_dir(
             LauncherSource::Pandora,
-            meta_name.unwrap_or(folder),
+            pandora_meta.name.unwrap_or(folder),
             &game_dir,
         );
-        scraped.mc_version = mc_version;
-        scraped.loader = loader;
-        scraped.allocated_ram_mb = ram_mb;
+        scraped.mc_version = pandora_meta.mc_version;
+        scraped.loader = pandora_meta.loader;
+        scraped.loader_version = pandora_meta.loader_version;
+        scraped.allocated_ram_mb = pandora_meta.allocated_ram_mb;
+        scraped.java_path = pandora_meta.java_path;
+        scraped.jvm_args = pandora_meta.jvm_args;
 
         if !scraped.scraped_files.is_empty() {
             results.push(scraped);
@@ -409,6 +421,7 @@ pub fn scrape_instance_dir(
     }
 
     let findings = evaluate_config_findings(&video, &mod_options);
+    let enabled_mod_count = count_enabled_jars_in_mods_dir(&game_dir.join("mods"));
 
     ScrapedInstanceConfig {
         source,
@@ -416,12 +429,33 @@ pub fn scrape_instance_dir(
         instance_dir: game_dir.to_path_buf(),
         mc_version: None,
         loader: None,
+        loader_version: None,
         allocated_ram_mb: None,
+        java_path: None,
+        jvm_args: None,
+        window_resolution: None,
+        enabled_mod_count,
         video,
         mod_options,
         scraped_files,
         findings,
     }
+}
+
+fn count_enabled_jars_in_mods_dir(mods_dir: &Path) -> Option<usize> {
+    let entries = std::fs::read_dir(mods_dir).ok()?;
+    let count = entries
+        .flatten()
+        .filter(|entry| {
+            entry.path().is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(".jar")
+        })
+        .count();
+    Some(count)
 }
 
 fn scrape_lunar_settings_dir(profile_name: &str, dir: &Path) -> ScrapedInstanceConfig {
@@ -455,14 +489,33 @@ fn scrape_lunar_json_files(
     }
 }
 
-fn read_prism_instance_cfg(path: &Path) -> (Option<String>, Option<u32>) {
+#[derive(Default)]
+struct ExtractedProfileMeta {
+    name: Option<String>,
+    mc_version: Option<String>,
+    loader: Option<String>,
+    loader_version: Option<String>,
+    allocated_ram_mb: Option<u32>,
+    java_path: Option<String>,
+    jvm_args: Option<String>,
+    window_resolution: Option<(u32, u32)>,
+}
+
+fn read_prism_instance_cfg(path: &Path) -> ExtractedProfileMeta {
     let Ok(contents) = std::fs::read_to_string(path) else {
-        return (None, None);
+        return ExtractedProfileMeta::default();
     };
 
-    let mut name = None;
+    let mut meta = ExtractedProfileMeta::default();
     let mut override_memory = false;
     let mut max_mem_alloc = None;
+    let mut override_java_loc = false;
+    let mut raw_java_path = None;
+    let mut override_java_args = false;
+    let mut raw_jvm_args = None;
+    let mut override_window = false;
+    let mut win_w = None;
+    let mut win_h = None;
 
     for line in contents.lines() {
         let trimmed = line.trim();
@@ -471,15 +524,37 @@ fn read_prism_instance_cfg(path: &Path) -> (Option<String>, Option<u32>) {
         };
         let value = value.trim();
         match key.trim() {
-            "name" if !value.is_empty() => name = Some(value.to_string()),
+            "name" if !value.is_empty() => meta.name = Some(value.to_string()),
             "OverrideMemory" => override_memory = value.eq_ignore_ascii_case("true"),
             "MaxMemAlloc" => max_mem_alloc = value.parse::<u32>().ok(),
+            "OverrideJavaLocation" => override_java_loc = value.eq_ignore_ascii_case("true"),
+            "JavaPath" if !value.is_empty() => raw_java_path = Some(value.to_string()),
+            "OverrideJavaArgs" => override_java_args = value.eq_ignore_ascii_case("true"),
+            "JvmArgs" if !value.is_empty() => raw_jvm_args = Some(value.to_string()),
+            "OverrideWindow" => override_window = value.eq_ignore_ascii_case("true"),
+            "WindowWidth" => win_w = value.parse::<u32>().ok().filter(|&v| v > 0),
+            "WindowHeight" => win_h = value.parse::<u32>().ok().filter(|&v| v > 0),
             _ => {}
         }
     }
 
-    let allocated = if override_memory { max_mem_alloc } else { None };
-    (name, allocated)
+    if override_memory {
+        meta.allocated_ram_mb = max_mem_alloc;
+    }
+    if override_java_loc || raw_java_path.is_some() {
+        meta.java_path = raw_java_path.map(|p| redact_sensitive_paths(&p));
+    }
+    if override_java_args
+        && let Some(raw) = raw_jvm_args
+    {
+        meta.jvm_args = sanitize_profile_jvm_args(&raw);
+    }
+    if override_window
+        && let (Some(w), Some(h)) = (win_w, win_h)
+    {
+        meta.window_resolution = Some((w, h));
+    }
+    meta
 }
 
 #[derive(Debug, Deserialize)]
@@ -496,40 +571,51 @@ struct MmcComponent {
     cached_version: Option<String>,
 }
 
-fn read_prism_mmc_pack(path: &Path) -> (Option<String>, Option<String>) {
+fn read_prism_mmc_pack(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
     let Ok(contents) = std::fs::read_to_string(path) else {
-        return (None, None);
+        return (None, None, None);
     };
     let Ok(pack) = serde_json::from_str::<MmcPack>(&contents) else {
-        return (None, None);
+        return (None, None, None);
     };
 
     let mut mc_version = None;
     let mut loader = None;
+    let mut loader_version = None;
 
     for component in pack.components {
         let version = component.version.or(component.cached_version);
         match component.uid.as_str() {
             "net.minecraft" => mc_version = version,
-            "net.fabricmc.fabric-loader" => loader = Some("Fabric".to_string()),
-            "org.quiltmc.quilt-loader" => loader = Some("Quilt".to_string()),
-            "net.minecraftforge" => loader = Some("Forge".to_string()),
-            "net.neoforged" => loader = Some("NeoForge".to_string()),
+            "net.fabricmc.fabric-loader" => {
+                loader = Some("Fabric".to_string());
+                loader_version = version;
+            }
+            "org.quiltmc.quilt-loader" => {
+                loader = Some("Quilt".to_string());
+                loader_version = version;
+            }
+            "net.minecraftforge" => {
+                loader = Some("Forge".to_string());
+                loader_version = version;
+            }
+            "net.neoforged" => {
+                loader = Some("NeoForge".to_string());
+                loader_version = version;
+            }
             _ => {}
         }
     }
 
-    (mc_version, loader)
+    (mc_version, loader, loader_version)
 }
 
-fn read_modrinth_profile_json(
-    path: &Path,
-) -> (Option<String>, Option<String>, Option<String>, Option<u32>) {
+fn read_modrinth_profile_json(path: &Path) -> ExtractedProfileMeta {
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return (None, None, None, None);
+        return ExtractedProfileMeta::default();
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return (None, None, None, None);
+        return ExtractedProfileMeta::default();
     };
     let metadata = json.get("metadata");
     let name = metadata
@@ -559,23 +645,89 @@ fn read_modrinth_profile_json(
             "quilt" => "Quilt".to_string(),
             _ => s.to_string(),
         });
-    let ram_mb = json
+    let loader_version = metadata
+        .and_then(|m| m.get("loader_version"))
+        .or_else(|| json.get("loader_version"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let allocated_ram_mb = json
         .get("memory")
         .and_then(|m| m.get("maximum"))
         .or_else(|| json.get("allocatedMemory"))
         .and_then(serde_json::Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
-    (name, mc_version, loader, ram_mb)
+    let java_path = json
+        .get("java")
+        .and_then(|j| j.get("override_path").or_else(|| j.get("path")))
+        .or_else(|| json.get("java_path"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_sensitive_paths);
+    let jvm_args = json
+        .get("extra_launch_args")
+        .and_then(|v| {
+            if let Some(arr) = v.as_array() {
+                let joined = arr
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(joined)
+            } else {
+                v.as_str().map(str::to_string)
+            }
+        })
+        .or_else(|| {
+            json.get("custom_jvm_args")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .and_then(|s| sanitize_profile_jvm_args(&s));
+    let window_resolution = json
+        .get("game_resolution")
+        .or_else(|| json.get("resolution"))
+        .and_then(|res| {
+            if let Some(arr) = res.as_array()
+                && arr.len() == 2
+            {
+                let w = u32::try_from(arr[0].as_u64()?).ok().filter(|&v| v > 0)?;
+                let h = u32::try_from(arr[1].as_u64()?).ok().filter(|&v| v > 0)?;
+                Some((w, h))
+            } else {
+                let w = u32::try_from(res.get("width")?.as_u64()?)
+                    .ok()
+                    .filter(|&v| v > 0)?;
+                let h = u32::try_from(res.get("height")?.as_u64()?)
+                    .ok()
+                    .filter(|&v| v > 0)?;
+                Some((w, h))
+            }
+        });
+
+    ExtractedProfileMeta {
+        name,
+        mc_version,
+        loader,
+        loader_version,
+        allocated_ram_mb,
+        java_path,
+        jvm_args,
+        window_resolution,
+    }
 }
 
-fn read_pandora_info_json(
-    path: &Path,
-) -> (Option<String>, Option<String>, Option<String>, Option<u32>) {
+fn read_pandora_info_json(path: &Path) -> ExtractedProfileMeta {
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return (None, None, None, None);
+        return ExtractedProfileMeta::default();
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return (None, None, None, None);
+        return ExtractedProfileMeta::default();
     };
     let name = json
         .get("name")
@@ -604,11 +756,50 @@ fn read_pandora_info_json(
             "quilt" => "Quilt".to_string(),
             _ => s.to_string(),
         });
-    let ram_mb = json
+    let loader_version = json
+        .get("loader_version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let allocated_ram_mb = json
         .get("max_memory")
         .or_else(|| json.get("memory").and_then(|m| m.get("max")))
         .or_else(|| json.get("memory"))
         .and_then(serde_json::Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
-    (name, mc_version, loader, ram_mb)
+    let java_path = json
+        .get("java_path")
+        .or_else(|| json.get("java").and_then(|j| j.get("path")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_sensitive_paths);
+    let jvm_args = json
+        .get("jvm_args")
+        .or_else(|| json.get("extra_jvm_args"))
+        .and_then(|v| {
+            if let Some(arr) = v.as_array() {
+                Some(
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+            } else {
+                v.as_str().map(str::to_string)
+            }
+        })
+        .and_then(|s| sanitize_profile_jvm_args(&s));
+
+    ExtractedProfileMeta {
+        name,
+        mc_version,
+        loader,
+        loader_version,
+        allocated_ram_mb,
+        java_path,
+        jvm_args,
+        window_resolution: None,
+    }
 }

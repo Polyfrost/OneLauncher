@@ -31,11 +31,65 @@ pub struct ScrapedInstanceConfig {
     pub instance_dir: PathBuf,
     pub mc_version: Option<String>,
     pub loader: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_version: Option<String>,
     pub allocated_ram_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jvm_args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_resolution: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_mod_count: Option<usize>,
     pub video: VideoOptions,
     pub mod_options: PerformanceModOptions,
     pub scraped_files: Vec<PathBuf>,
     pub findings: Vec<ConfigFinding>,
+}
+
+/// Redacts user home paths and censors sensitive `-D...token...` / `--accessToken` arguments
+/// inside scraped launcher JVM or launch argument strings before storing or publishing.
+#[must_use]
+pub fn sanitize_profile_jvm_args(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_redacted = crate::report::redact_sensitive_paths(trimmed);
+    let mut sanitized_tokens = Vec::new();
+    let mut redact_next = false;
+
+    for tok in path_redacted.split_whitespace() {
+        if redact_next {
+            sanitized_tokens.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "--accesstoken" | "--clientid" | "--xuid" | "--uuid"
+        ) {
+            sanitized_tokens.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some((k, _)) = tok.split_once('=') {
+            let k_lower = k.to_ascii_lowercase();
+            if k_lower.contains("token")
+                || k_lower.contains("secret")
+                || k_lower.contains("password")
+                || k_lower.contains("apikey")
+            {
+                sanitized_tokens.push(format!("{k}=[REDACTED]"));
+                continue;
+            }
+        }
+        sanitized_tokens.push(tok.to_string());
+    }
+
+    Some(sanitized_tokens.join(" "))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -70,10 +124,16 @@ impl ConfigScanReport {
                 meta_parts.push(format!("MC {ver}"));
             }
             if let Some(loader) = &inst.loader {
-                meta_parts.push(loader.clone());
+                match &inst.loader_version {
+                    Some(lv) => meta_parts.push(format!("{loader} {lv}")),
+                    None => meta_parts.push(loader.clone()),
+                }
             }
             if let Some(ram) = inst.allocated_ram_mb {
                 meta_parts.push(format!("{ram} MiB override"));
+            }
+            if let Some(mods) = inst.enabled_mod_count {
+                meta_parts.push(format!("{mods} mods"));
             }
             let meta = if meta_parts.is_empty() {
                 String::new()
@@ -83,6 +143,19 @@ impl ConfigScanReport {
 
             let _ = writeln!(out, "\n[{}] {}{}", inst.source, inst.instance_name, meta);
             let _ = writeln!(out, "  Path: {}", inst.instance_dir.display());
+            if inst.java_path.is_some()
+                || inst.jvm_args.is_some()
+                || inst.window_resolution.is_some()
+            {
+                let res_label = inst
+                    .window_resolution
+                    .map_or_else(|| "None".to_string(), |(w, h)| format!("{w}x{h}"));
+                let _ = writeln!(
+                    out,
+                    "  Profile: java={:?}, jvmArgs={:?}, windowResolution={res_label}",
+                    inst.java_path, inst.jvm_args
+                );
+            }
             let _ = writeln!(
                 out,
                 "  Video: renderDistance={:?}, simulationDistance={:?}, maxFps={:?}, vsync={:?}, preferredBackend={:?}",
@@ -175,7 +248,7 @@ pub fn evaluate_config_findings(
     let shader_pack_active = perf
         .shader_pack
         .as_deref()
-        .map_or(true, |p| !mod_configs::is_disabled_shader_pack(p));
+        .is_none_or(|p| !mod_configs::is_disabled_shader_pack(p));
     if perf.shaders_enabled == Some(true) && shader_pack_active {
         findings.push(ConfigFinding {
             code: "SHADERS_ACTIVE".to_string(),
@@ -301,7 +374,7 @@ mod tests {
         let inst = root.join("instances").join("Fabric121");
         write_file(
             &inst.join("instance.cfg"),
-            "name=OneClient Test\nOverrideMemory=true\nMaxMemAlloc=6144\n",
+            "name=OneClient Test\nOverrideMemory=true\nMaxMemAlloc=6144\nOverrideJavaLocation=true\nJavaPath=C:/Users/alice/jdk-21/bin/javaw.exe\nOverrideJavaArgs=true\nJvmArgs=-XX:+UseZGC -Dpolyplus.token=secret123\nOverrideWindow=true\nWindowWidth=1920\nWindowHeight=1080\n",
         );
         write_file(
             &inst.join("mmc-pack.json"),
@@ -332,7 +405,17 @@ mod tests {
         assert_eq!(entry.instance_name, "OneClient Test");
         assert_eq!(entry.mc_version.as_deref(), Some("1.21.1"));
         assert_eq!(entry.loader.as_deref(), Some("Fabric"));
+        assert_eq!(entry.loader_version.as_deref(), Some("0.16.9"));
         assert_eq!(entry.allocated_ram_mb, Some(6144));
+        assert_eq!(
+            entry.java_path.as_deref(),
+            Some("C:/Users/<USER>/jdk-21/bin/javaw.exe")
+        );
+        assert_eq!(
+            entry.jvm_args.as_deref(),
+            Some("-XX:+UseZGC -Dpolyplus.token=[REDACTED]")
+        );
+        assert_eq!(entry.window_resolution, Some((1920, 1080)));
         assert_eq!(entry.video.render_distance, Some(20));
         assert_eq!(entry.mod_options.sodium_entity_culling, Some(false));
         assert_eq!(entry.mod_options.shaders_enabled, Some(true));

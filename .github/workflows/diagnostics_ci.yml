@@ -1,0 +1,60 @@
+name: Performance Diagnostics CI
+
+on:
+  push:
+    branches:
+      - main
+      - feature/diagnostic-suite
+    paths:
+      - 'packages/oneclient_diagnostics/**'
+      - 'packages/oneclient_core/src/diagnostics_*.rs'
+      - '.github/workflows/diagnostics_ci.yml'
+  pull_request:
+    paths:
+      - 'packages/oneclient_diagnostics/**'
+      - 'packages/oneclient_core/src/diagnostics_*.rs'
+      - 'packages/oneclient_app/src/view/app/cluster/diagnostics.rs'
+      - '.github/workflows/diagnostics_ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: diagnostics-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  diagnostics-suite:
+    name: Diagnostics (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+          - macos-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: (Linux) Install clipboard & D-Bus headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          save-cache: true
+          restore-cache: true
+          cache-namespace: diagnostics-test-cache
+
+      - name: Clippy (oneclient_diagnostics)
+        run: cargo clippy -p oneclient_diagnostics --all-targets --no-deps -- -D warnings
+
+      - name: Unit & Integration Tests (oneclient_diagnostics)
+        run: cargo test -p oneclient_diagnostics --all-targets

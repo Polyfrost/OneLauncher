@@ -110,13 +110,16 @@ impl Component for DiagnosticsModal {
         let mut preflight = use_state(|| None::<Result<DiagnosticsPreflight, String>>);
         let mode = use_state(|| BenchmarkMode::Standard);
         // Selectable built-in passes when BenchmarkMode::Custom is active
-        let custom_current = use_state(|| true);
-        let custom_external_disabled = use_state(|| true);
-        let custom_safe_mode = use_state(|| true);
-        let custom_no_external = use_state(|| false);
-        let custom_no_hud = use_state(|| false);
-        let custom_no_qol = use_state(|| false);
-        let custom_no_utility = use_state(|| false);
+        let defaults = BuiltInPassId::default_custom_selection();
+        let custom_current = use_state(|| defaults.contains(&BuiltInPassId::CurrentProfile));
+        let custom_external_disabled =
+            use_state(|| defaults.contains(&BuiltInPassId::ExternalModsDisabled));
+        let custom_safe_mode = use_state(|| defaults.contains(&BuiltInPassId::SafeMode));
+        let custom_no_external =
+            use_state(|| defaults.contains(&BuiltInPassId::NoExternalOnline));
+        let custom_no_hud = use_state(|| defaults.contains(&BuiltInPassId::NoHud));
+        let custom_no_qol = use_state(|| defaults.contains(&BuiltInPassId::NoQol));
+        let custom_no_utility = use_state(|| defaults.contains(&BuiltInPassId::NoUtility));
         // Graphics API testing: false = Off (keep default), true = On (test OpenGL + Vulkan)
         let graphics_api_testing = use_state(|| false);
         // Opt-in privacy & cross-client toggles — all unchecked by default
@@ -244,25 +247,22 @@ impl Component for DiagnosticsModal {
             crate::platform::maximize_and_focus_window();
 
             let selected_mode = *mode.read();
+            let custom_states = [
+                custom_current,
+                custom_external_disabled,
+                custom_safe_mode,
+                custom_no_external,
+                custom_no_hud,
+                custom_no_qol,
+                custom_no_utility,
+            ];
             let custom_passes: Vec<CustomPassSpec> = if selected_mode == BenchmarkMode::Custom {
-                [
-                    (BuiltInPassId::CurrentProfile, *custom_current.read()),
-                    (
-                        BuiltInPassId::ExternalModsDisabled,
-                        *custom_external_disabled.read(),
-                    ),
-                    (BuiltInPassId::SafeMode, *custom_safe_mode.read()),
-                    (
-                        BuiltInPassId::NoExternalOnline,
-                        *custom_no_external.read(),
-                    ),
-                    (BuiltInPassId::NoHud, *custom_no_hud.read()),
-                    (BuiltInPassId::NoQol, *custom_no_qol.read()),
-                    (BuiltInPassId::NoUtility, *custom_no_utility.read()),
-                ]
-                .into_iter()
-                .filter_map(|(pass, checked)| checked.then_some(CustomPassSpec::BuiltIn { pass }))
-                .collect()
+                BuiltInPassId::all()
+                    .iter()
+                    .copied()
+                    .zip(custom_states)
+                    .filter_map(|(pass, st)| (*st.read()).then_some(CustomPassSpec::BuiltIn { pass }))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -659,15 +659,6 @@ fn render_idle_view(
     on_start: impl FnMut(Event<PressEventData>) + 'static,
     on_cancel: impl FnMut(Event<PressEventData>) + 'static,
 ) -> (Element, Element) {
-    let custom_pass_defs = [
-        (BuiltInPassId::CurrentProfile, custom_pass_states[0]),
-        (BuiltInPassId::ExternalModsDisabled, custom_pass_states[1]),
-        (BuiltInPassId::SafeMode, custom_pass_states[2]),
-        (BuiltInPassId::NoExternalOnline, custom_pass_states[3]),
-        (BuiltInPassId::NoHud, custom_pass_states[4]),
-        (BuiltInPassId::NoQol, custom_pass_states[5]),
-        (BuiltInPassId::NoUtility, custom_pass_states[6]),
-    ];
     let selected_custom_count = custom_pass_states.iter().filter(|s| *s.read()).count();
     let is_custom_mode = *mode.read() == BenchmarkMode::Custom;
     let manual_list_len = manual_external_targets.read().len();
@@ -816,7 +807,9 @@ fn render_idle_view(
                                 .width(Size::fill())
                                 .padding(Gaps::new(6., 0., 2., 0.))
                                 .spacing(6.);
-                            for (pass_id, state) in custom_pass_defs {
+                            for (pass_id, state) in
+                                BuiltInPassId::all().iter().copied().zip(custom_pass_states)
+                            {
                                 pass_list = pass_list.child(checkbox_labeled(
                                     state,
                                     format!("{} — {}", pass_id.label(), pass_id.description()),
@@ -1159,10 +1152,10 @@ fn render_completed_view(
 
     let banner_subtitle = if copied {
         "Diagnostic report uploaded to mclo.gs and the share URL is in your clipboard for Support Ops."
-    } else if let Some(err) = outcome.and_then(|o| o.clipboard_error.as_deref()) {
-        err
     } else {
-        "Diagnostic report uploaded successfully."
+        outcome
+            .and_then(|o| o.clipboard_error.as_deref())
+            .unwrap_or("Diagnostic report uploaded successfully.")
     };
 
     let mut passes_col = rect().vertical().width(Size::fill()).spacing(8.);

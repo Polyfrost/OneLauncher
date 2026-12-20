@@ -25,8 +25,8 @@ use oneclient_diagnostics::{
     inspect_mod_jars_parallel, is_benchmark_pinned_mod, is_vulkanmod_entry,
     prepare_legacy_autojoin, prepare_pass_benchmark_agent_with_spark, read_pass_telemetry,
     redact_sensitive_paths, refresh_environment_audit_opt_in, resolve_auto_load_route,
-    resolve_graphics_api_plan, run_environment_audit_opt_in, scan_standard_launchers,
-    scrape_instance_dir, upload_to_mclogs,
+    resolve_graphics_api_plan, run_environment_audit_opt_in, sanitize_profile_jvm_args,
+    scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
 };
 use oneclient_events::Signal;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,7 @@ use crate::game::{
     launch_cluster_with_extra_args, read_graphics_backend, uses_cluster_mods_folder,
     write_graphics_backend,
 };
+use crate::settings::GameSettingsProfile;
 use crate::state::LauncherState;
 use crate::LauncherResult;
 
@@ -549,7 +550,7 @@ pub async fn run_cluster_diagnostics(
         return;
     }
 
-    let setup: LauncherResult<(Cluster, u32, PathBuf, PathBuf)> = async {
+    let setup: LauncherResult<(Cluster, GameSettingsProfile, u32, PathBuf, PathBuf)> = async {
         let cluster = state.clusters.get(cluster_id).await?;
         let global = state.settings.read().global_game_settings.clone();
         let profile = state.clusters.resolve_settings(&global, &cluster).await?;
@@ -559,11 +560,11 @@ pub async fn run_cluster_diagnostics(
         let game_dir = cluster.game_dir()?;
         let custom_args = profile.launch_args.clone().unwrap_or_default();
         let mods_dir = resolve_active_mods_dir(&cluster, &game_dir, &custom_args)?;
-        Ok((cluster, configured_ram_mb, game_dir, mods_dir))
+        Ok((cluster, profile, configured_ram_mb, game_dir, mods_dir))
     }
     .await;
 
-    let (cluster, configured_ram_mb, game_dir, mods_dir) = match setup {
+    let (cluster, resolved_profile, configured_ram_mb, game_dir, mods_dir) = match setup {
         Ok(tuple) => tuple,
         Err(err) => {
             progress.phase = DiagnosticsPhase::Failed;
@@ -628,6 +629,20 @@ pub async fn run_cluster_diagnostics(
     // 2. Config Scraping + Mod Discovery + Plan Building (Module 2)
     let game_dir_scrape = game_dir.clone();
     let cluster_name_scrape = cluster.name.clone();
+    let active_mc_ver = cluster.mc_version.clone();
+    let active_loader = cluster.mc_loader.to_string();
+    let active_loader_ver = cluster.mc_loader_version.clone();
+    let active_java_path = resolved_profile
+        .java_path
+        .as_deref()
+        .map(redact_sensitive_paths);
+    let active_jvm_args = resolved_profile
+        .launch_args
+        .as_deref()
+        .and_then(sanitize_profile_jvm_args);
+    let active_resolution = resolved_profile
+        .resolution
+        .and_then(|res| (res.width > 0 && res.height > 0).then_some((res.width, res.height)));
     let include_external_configs = options.include_external_launcher_configs;
     let mut config_report = match spawn_blocking_cancellable(&mut cancel_rx, move || {
         let mut report = if include_external_configs {
@@ -635,16 +650,26 @@ pub async fn run_cluster_diagnostics(
         } else {
             ConfigScanReport::default()
         };
-        let active_scraped = scrape_instance_dir(
+        let mut active_scraped = scrape_instance_dir(
             LauncherSource::OneClient,
             cluster_name_scrape,
             &game_dir_scrape,
         );
-        if !report
+        active_scraped.mc_version = Some(active_mc_ver);
+        active_scraped.loader = Some(active_loader);
+        active_scraped.loader_version = active_loader_ver;
+        active_scraped.allocated_ram_mb = Some(configured_ram_mb);
+        active_scraped.java_path = active_java_path;
+        active_scraped.jvm_args = active_jvm_args;
+        active_scraped.window_resolution = active_resolution;
+
+        if let Some(existing) = report
             .instances
-            .iter()
-            .any(|inst| inst.instance_dir == active_scraped.instance_dir)
+            .iter_mut()
+            .find(|inst| inst.instance_dir == active_scraped.instance_dir)
         {
+            *existing = active_scraped;
+        } else {
             report.instances.insert(0, active_scraped);
         }
         report
@@ -663,6 +688,14 @@ pub async fn run_cluster_diagnostics(
 
     let (mods, linked_artifacts, unmanaged_files) =
         collect_cluster_mods(&state, &cluster, &mods_dir).await;
+    let active_enabled_mod_count = mods.iter().filter(|m| m.enabled).count();
+    if let Some(active_inst) = config_report
+        .instances
+        .iter_mut()
+        .find(|inst| inst.instance_dir == game_dir)
+    {
+        active_inst.enabled_mod_count = Some(active_enabled_mod_count);
+    }
 
     if is_cancelled(&cancel_rx) {
         progress.phase = DiagnosticsPhase::Cancelled;
@@ -703,11 +736,25 @@ pub async fn run_cluster_diagnostics(
                 .iter()
                 .any(|inst| inst.instance_dir == target.game_dir)
         {
-            let scraped = scrape_instance_dir(
+            let mut scraped = scrape_instance_dir(
                 LauncherSource::Custom,
                 format!("{} — {}", target.launcher_name, target.name),
                 &target.game_dir,
             );
+            scraped.mc_version = Some(target.mc_version.clone());
+            scraped.loader = Some(target.loader.to_string());
+            scraped.loader_version = target.loader_version.clone();
+            scraped.allocated_ram_mb = target.mem_max;
+            scraped.java_path = target
+                .java_path
+                .as_ref()
+                .map(|p| redact_sensitive_paths(&p.to_string_lossy()));
+            scraped.jvm_args = target
+                .jvm_args
+                .as_deref()
+                .and_then(sanitize_profile_jvm_args);
+            scraped.window_resolution = target.resolution;
+            scraped.enabled_mod_count = Some(target.mod_count);
             config_report.instances.push(scraped);
         }
 
@@ -1162,13 +1209,15 @@ pub async fn run_cluster_diagnostics(
         let elapsed_secs = pass_start.elapsed().as_secs();
         let (mut pass_result, primary_spark, isolated_log_url, recorded_avg_fps) =
             collect_finished_pass_result(
-                &game_dir,
-                &cluster,
-                &pass,
-                &route,
-                elapsed_secs,
-                launch_wall_time,
-                options.auto_upload,
+                PassCollectionParams {
+                    game_dir: &game_dir,
+                    cluster: &cluster,
+                    pass: &pass,
+                    route: &route,
+                    elapsed_secs,
+                    launch_wall_time,
+                    auto_upload: options.auto_upload,
+                },
                 &mut cancel_rx,
             )
             .await;
@@ -1866,13 +1915,15 @@ async fn run_external_shadow_pass_inner(
 
     let elapsed_secs = pass_start.elapsed().as_secs();
     let (mut pass_result, _, _, _) = collect_finished_pass_result(
-        &shadow_game_dir,
-        shadow_cluster,
-        pass,
-        &route,
-        elapsed_secs,
-        launch_wall_time,
-        auto_upload,
+        PassCollectionParams {
+            game_dir: &shadow_game_dir,
+            cluster: shadow_cluster,
+            pass,
+            route: &route,
+            elapsed_secs,
+            launch_wall_time,
+            auto_upload,
+        },
         cancel_rx,
     )
     .await;
@@ -2102,16 +2153,29 @@ async fn find_cluster_spark_jar(
     None
 }
 
-async fn collect_finished_pass_result(
-    game_dir: &Path,
-    cluster: &Cluster,
-    pass: &BenchmarkPass,
-    route: &AutoLoadRoute,
+struct PassCollectionParams<'a> {
+    game_dir: &'a Path,
+    cluster: &'a Cluster,
+    pass: &'a BenchmarkPass,
+    route: &'a AutoLoadRoute,
     elapsed_secs: u64,
     launch_wall_time: SystemTime,
     auto_upload: bool,
+}
+
+async fn collect_finished_pass_result(
+    params: PassCollectionParams<'_>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> (BenchmarkPassResult, Option<String>, Option<String>, Option<f32>) {
+    let PassCollectionParams {
+        game_dir,
+        cluster,
+        pass,
+        route,
+        elapsed_secs,
+        launch_wall_time,
+        auto_upload,
+    } = params;
     let gd_tel = game_dir.to_path_buf();
     let recorded = tokio::task::spawn_blocking(move || {
         let metrics = read_pass_telemetry(&gd_tel);

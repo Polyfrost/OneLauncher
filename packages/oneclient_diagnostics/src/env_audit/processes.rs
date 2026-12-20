@@ -37,6 +37,7 @@ impl Default for ProcessThresholds {
 pub enum ProcessAlertReason {
     HighCpu,
     HighMemory,
+    ScreenRecorderOrClipping,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,6 +50,43 @@ pub struct BackgroundProcessAlert {
     pub memory_mb: u64,
     pub memory_percent: f32,
     pub reasons: Vec<ProcessAlertReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorder_label: Option<String>,
+}
+
+/// Identifies active screen-recording, instant-replay, or clipping tools that hook graphics
+/// swapchains (`OpenGL` / `Vulkan` / `DXGI`) and consume hardware encoder / shared iGPU memory
+/// even when their CPU % and resident RAM sit well below generic resource-hog thresholds.
+#[must_use]
+pub fn detect_screen_recorder_label(process_name: &str) -> Option<&'static str> {
+    let trimmed = process_name.trim().to_ascii_lowercase();
+    let stem = trimmed
+        .strip_suffix(".exe")
+        .or_else(|| trimmed.strip_suffix(".app"))
+        .unwrap_or(&trimmed);
+
+    match stem {
+        "obs64" | "obs32" | "obs" | "obs-ffmpeg-mux" => {
+            Some("OBS Studio (Recording / Replay Buffer)")
+        }
+        "streamlabs obs" | "streamlabs" => Some("Streamlabs Desktop"),
+        "medal" | "medalencoder" => Some("Medal.tv Clipping"),
+        "outplayed" => Some("Overwolf Outplayed Clipping"),
+        "nvidia share" | "nvsphelper64" | "nvidia overlay" | "shadowplay" => {
+            Some("NVIDIA ShadowPlay / Instant Replay")
+        }
+        "amddvr" | "amdow" => Some("AMD Radeon ReLive / Overlay"),
+        "bcastdvr" | "broadcastdvrserver" | "gamebarftserver" => {
+            Some("Windows Xbox Game Bar / DVR Capture")
+        }
+        "steelseriesggclient" | "steelseriesmoments" => Some("SteelSeries Moments Clipping"),
+        "bandicam" | "bdcam" | "bdcam64" => Some("Bandicam Screen Recorder"),
+        "fraps" | "fraps64" => Some("Fraps Capture"),
+        "sharex" => Some("ShareX Screen Recorder"),
+        "powder" => Some("Powder PC Gaming Clipping"),
+        "action_svc" | "mirillis" => Some("Mirillis Action! Recorder"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +185,10 @@ pub(crate) fn analyze_process_samples(
         {
             reasons.push(ProcessAlertReason::HighMemory);
         }
+        let recorder_label = detect_screen_recorder_label(&group.display_name).map(str::to_string);
+        if recorder_label.is_some() {
+            reasons.push(ProcessAlertReason::ScreenRecorderOrClipping);
+        }
 
         if reasons.is_empty() {
             continue;
@@ -161,6 +203,7 @@ pub(crate) fn analyze_process_samples(
             memory_mb,
             memory_percent: round_one_decimal(memory_percent),
             reasons,
+            recorder_label,
         });
     }
 
@@ -287,20 +330,69 @@ mod tests {
         let alerts = analyze_process_samples(&samples, 1, SIXTEEN_GIB, &ProcessThresholds::default());
         assert_eq!(alerts.len(), 3);
 
-        // Dual reason (HighCpu + HighMemory) ranks first
-        assert_eq!(alerts[0].name, "chrome.exe");
-        assert_eq!(alerts[0].instance_count, 4);
-        assert_eq!(alerts[0].pids, vec![201, 202, 203, 204]);
-        assert_eq!(alerts[0].memory_mb, 1400);
-        assert_eq!(alerts[0].cpu_percent, 12.0);
+        // Dual reason ranks above single-reason entries: obs64.exe also gets ScreenRecorderOrClipping!
+        assert_eq!(alerts[0].name, "obs64.exe");
         assert_eq!(
             alerts[0].reasons,
+            vec![
+                ProcessAlertReason::HighCpu,
+                ProcessAlertReason::ScreenRecorderOrClipping
+            ]
+        );
+        assert_eq!(
+            alerts[0].recorder_label.as_deref(),
+            Some("OBS Studio (Recording / Replay Buffer)")
+        );
+
+        assert_eq!(alerts[1].name, "chrome.exe");
+        assert_eq!(alerts[1].instance_count, 4);
+        assert_eq!(alerts[1].pids, vec![201, 202, 203, 204]);
+        assert_eq!(alerts[1].memory_mb, 1400);
+        assert_eq!(alerts[1].cpu_percent, 12.0);
+        assert_eq!(
+            alerts[1].reasons,
             vec![ProcessAlertReason::HighCpu, ProcessAlertReason::HighMemory]
         );
 
-        // Single reason sorted by CPU then RAM
-        assert_eq!(alerts[1].name, "obs64.exe");
         assert_eq!(alerts[2].name, "discord.exe");
+    }
+
+    #[test]
+    fn detects_low_cpu_low_ram_screen_recorders_and_replay_buffers() {
+        let samples = vec![
+            ProcessSample {
+                pid: 501,
+                name: "obs64.exe".to_string(),
+                cpu_percent: 2.1,
+                memory_bytes: 240 * MIB,
+            },
+            ProcessSample {
+                pid: 502,
+                name: "MedalEncoder.exe".to_string(),
+                cpu_percent: 1.4,
+                memory_bytes: 180 * MIB,
+            },
+            ProcessSample {
+                pid: 503,
+                name: "notepad.exe".to_string(),
+                cpu_percent: 0.1,
+                memory_bytes: 25 * MIB,
+            },
+        ];
+
+        let alerts =
+            analyze_process_samples(&samples, 1, SIXTEEN_GIB, &ProcessThresholds::default());
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[0].name, "obs64.exe");
+        assert_eq!(
+            alerts[0].reasons,
+            vec![ProcessAlertReason::ScreenRecorderOrClipping]
+        );
+        assert_eq!(alerts[1].name, "MedalEncoder.exe");
+        assert_eq!(
+            alerts[1].recorder_label.as_deref(),
+            Some("Medal.tv Clipping")
+        );
     }
 
     #[test]

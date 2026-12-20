@@ -213,44 +213,6 @@ pub async fn upload_to_mclogs_endpoint(
     Ok(result)
 }
 
-pub async fn publish_diagnostic_report(
-    payload: &DiagnosticPayload,
-    format: PayloadFormat,
-    copy_url: bool,
-) -> Result<PublishOutcome, UploadError> {
-    let rendered = payload.render(format)?;
-    let payload_bytes = rendered.len();
-    let upload = upload_to_mclogs(&rendered).await?;
-
-    let (copied_to_clipboard, clipboard_error) = if copy_url {
-        match copy_to_clipboard(&upload.url) {
-            Ok(()) => (true, None),
-            Err(err) => {
-                tracing::warn!(error = %err, url = %upload.url, "failed to copy mclo.gs URL to clipboard");
-                (false, Some(err.to_string()))
-            }
-        }
-    } else {
-        (false, None)
-    };
-
-    Ok(PublishOutcome {
-        upload,
-        copied_to_clipboard,
-        clipboard_error,
-        format,
-        payload_bytes,
-    })
-}
-
-pub fn upload_to_mclogs_blocking(content: &str) -> Result<MclogsUploadResult, UploadError> {
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(REQUEST_TIMEOUT)
-        .build()?;
-    upload_to_mclogs_endpoint_blocking(&client, DEFAULT_MCLOGS_ENDPOINT, content)
-}
-
 pub fn upload_to_mclogs_endpoint_blocking(
     client: &reqwest::blocking::Client,
     endpoint: &str,

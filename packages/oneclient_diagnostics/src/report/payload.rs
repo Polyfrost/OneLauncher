@@ -228,15 +228,19 @@ impl DiagnosticPayload {
                 );
                 let _ = writeln!(out, "| --- | ---: | ---: | ---: | ---: | --- |");
                 for proc_alert in &self.environment.background_processes {
+                    let flags = match proc_alert.recorder_label.as_deref() {
+                        Some(lbl) => format!("{:?} ({lbl})", proc_alert.reasons),
+                        None => format!("{:?}", proc_alert.reasons),
+                    };
                     let _ = writeln!(
                         out,
-                        "| {} | {} | {:.1}% | {} | {:.1}% | {:?} |",
+                        "| {} | {} | {:.1}% | {} | {:.1}% | {} |",
                         proc_alert.name,
                         proc_alert.instance_count,
                         proc_alert.cpu_percent,
                         proc_alert.memory_mb,
                         proc_alert.memory_percent,
-                        proc_alert.reasons
+                        flags
                     );
                 }
             }
@@ -295,10 +299,16 @@ impl DiagnosticPayload {
                     tags.push(format!("MC {ver}"));
                 }
                 if let Some(loader) = &inst.loader {
-                    tags.push(loader.clone());
+                    match &inst.loader_version {
+                        Some(lv) => tags.push(format!("{loader} {lv}")),
+                        None => tags.push(loader.clone()),
+                    }
                 }
                 if let Some(ram_mb) = inst.allocated_ram_mb {
                     tags.push(format!("{ram_mb} MiB override"));
+                }
+                if let Some(mods) = inst.enabled_mod_count {
+                    tags.push(format!("{mods} mods"));
                 }
                 let meta = if tags.is_empty() {
                     String::new()
@@ -308,6 +318,19 @@ impl DiagnosticPayload {
 
                 let _ = writeln!(out, "### [{}] {}{}", inst.source, inst.instance_name, meta);
                 let _ = writeln!(out, "- **Directory:** `{}`", inst.instance_dir.display());
+                if inst.java_path.is_some()
+                    || inst.jvm_args.is_some()
+                    || inst.window_resolution.is_some()
+                {
+                    let res_str = inst
+                        .window_resolution
+                        .map_or_else(|| "Default".to_string(), |(w, h)| format!("{w}x{h}"));
+                    let _ = writeln!(
+                        out,
+                        "- **Profile:** `java={:?}`, `jvmArgs={:?}`, `windowResolution={res_str}`",
+                        inst.java_path, inst.jvm_args
+                    );
+                }
                 let _ = writeln!(
                     out,
                     "- **Video:** `renderDistance={:?}`, `simulationDistance={:?}`, `maxFps={:?}`, `vsync={:?}`, `preferredBackend={:?}`",
@@ -681,7 +704,12 @@ mod tests {
                 ),
                 mc_version: Some("26.2".to_string()),
                 loader: Some("Fabric".to_string()),
+                loader_version: Some("0.19.5".to_string()),
                 allocated_ram_mb: Some(6144),
+                java_path: Some(r"C:\Users\<USER>\jdk-25\bin\javaw.exe".to_string()),
+                jvm_args: Some("-XX:+UseZGC".to_string()),
+                window_resolution: Some((1920, 1080)),
+                enabled_mod_count: Some(14),
                 video,
                 mod_options: perf,
                 scraped_files: vec![],

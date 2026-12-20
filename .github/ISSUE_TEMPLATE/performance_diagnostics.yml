@@ -1,0 +1,58 @@
+name: Performance Diagnostics Report
+description: Report a performance regression, low FPS / stutter issue, or benchmark suite bug using a generated mclo.gs diagnostic URL.
+labels: [bug, diagnostics]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run **Settings -> Performance Diagnostics** on the affected instance in OneClient and paste the generated `mclo.gs` report URL below.
+        *(All optional scopes — background processes, external launcher configs, and cross-client comparison — are opt-in and automatically redact OS usernames).*
+  - type: input
+    id: report_url
+    attributes:
+      label: Diagnostic Report URL (mclo.gs)
+      description: Paste the main `https://mclo.gs/...` URL copied to your clipboard when Performance Diagnostics finishes.
+      placeholder: https://mclo.gs/...
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Benchmark Sequence Mode
+      options:
+        - Standard (3-Pass)
+        - Advanced (5-Pass)
+        - Custom
+        - Cross-Client Comparison Enabled
+        - Graphics API A/B (OpenGL + Vulkan)
+      multiple: true
+    validations:
+      required: false
+  - type: dropdown
+    id: gpu_topology
+    attributes:
+      label: GPU Topology
+      options:
+        - Discrete GPU Only (NVIDIA / AMD RX / Intel Arc)
+        - Integrated GPU Only (Shared System RAM / Apple Silicon / AMD APU / Intel iGPU)
+        - Hybrid Laptop (Integrated + Discrete GPU)
+        - Unknown
+    validations:
+      required: false
+  - type: textarea
+    id: summary
+    attributes:
+      label: What performance issue or unexpected result did you observe?
+      description: Describe FPS differences between Pass 1 (Current), Pass 2 (External mods disabled), Pass 3 (Safe Mode), or Cross-Client passes, or any issue with the diagnostic harness itself.
+      placeholder: |
+        - Minecraft Version & Loader:
+        - Observed behavior (e.g. Pass 1 vs Safe Mode FPS / 1% Low / stutter):
+    validations:
+      required: true
+  - type: textarea
+    id: additional_links
+    attributes:
+      label: Additional Spark / Isolated Log Links or Screenshots
+      description: Optional extra Spark profiles, isolated `latest.log` URLs, or screenshots.
+    validations:
+      required: false

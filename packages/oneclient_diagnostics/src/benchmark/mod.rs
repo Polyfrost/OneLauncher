@@ -22,8 +22,7 @@ pub use bench_agent::{
 };
 pub use categories::{
     ModCategory, ModEntry, classify_mod, conflicts_with_vulkanmod, discover_mods_in_dir,
-    is_benchmark_pinned_mod, is_oneclient_base_or_spark_mod, is_vulkanmod_entry,
-    sample_diagnostic_mod_set,
+    is_benchmark_pinned_mod, is_vulkanmod_entry, sample_diagnostic_mod_set,
 };
 pub use graphics_api::{
     ApiComparisonScope, GraphicsApiPlan, GraphicsApiTestToggle, VulkanToggleMechanism,
@@ -341,11 +340,6 @@ impl BenchmarkSequencer {
     #[must_use]
     pub fn current_pass(&self) -> Option<&BenchmarkPass> {
         self.plan.passes.get(self.results.len())
-    }
-
-    #[must_use]
-    pub fn completed_results(&self) -> &[BenchmarkPassResult] {
-        &self.results
     }
 
     #[must_use]

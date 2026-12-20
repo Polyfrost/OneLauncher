@@ -2693,6 +2693,54 @@ async fn a_failed_download_applies_nothing() {
 }
 
 #[tokio::test]
+async fn updates_for_the_last_played_instance_download_before_launch() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 199) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let (url, connections) = serve_jar(body, None).await;
+
+    let served = github_mod_served(&url, &sha1, 64 * 1024);
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![served]))
+        .await
+        .unwrap();
+    clusters_numbered_from(&state, 11000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    oneclient_core::game::prefetch_bundle_updates_for_last_played(&state).await;
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "an instance that was never played is not downloaded ahead"
+    );
+
+    cluster_dao::touch_last_played(&state.services.db, cluster_id)
+        .await
+        .unwrap();
+    oneclient_core::game::prefetch_bundle_updates_for_last_played(&state).await;
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert!(
+        !linked(&state, cluster_id, &sha1).await,
+        "downloading ahead must not change the instance"
+    );
+
+    let result = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!result.stopped_early, "{:?}", result.downloads_failed);
+    assert!(linked(&state, cluster_id, &sha1).await);
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "the launch uses the file already downloaded"
+    );
+}
+
+#[tokio::test]
 async fn the_deadline_bounds_downloads_already_running() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
@@ -2726,6 +2774,7 @@ async fn the_deadline_bounds_downloads_already_running() {
         assert!(result.stopped_early);
         assert_eq!(result.downloads_failed.len(), 1);
         assert!(result.downloads_failed[0].contains("ran out of time"));
+        assert!(result.timed_out);
     }
 
     let result = oneclient_content::bundles::apply_bundle_updates(

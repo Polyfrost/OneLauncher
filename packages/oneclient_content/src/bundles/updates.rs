@@ -49,6 +49,9 @@ type SharedPrefetch = Shared<BoxFuture<'static, Result<(), String>>>;
 pub struct Prefetches {
     running: Mutex<HashMap<String, (SharedPrefetch, GroupedProgressChild)>>,
     permits: Semaphore,
+    /// Half of `permits` across every background prefetch, so a launch of
+    /// another instance can still download
+    background: Semaphore,
 }
 
 impl Default for Prefetches {
@@ -56,6 +59,7 @@ impl Default for Prefetches {
         Self {
             running: Mutex::default(),
             permits: Semaphore::new(BUNDLE_INSTALL_CONCURRENCY),
+            background: Semaphore::new(BUNDLE_INSTALL_CONCURRENCY / 2),
         }
     }
 }
@@ -592,6 +596,62 @@ pub async fn apply_bundle_updates(
     result
 }
 
+/// Downloads the cluster's pending bundle files into the package cache without
+/// installing them, so the apply at launch finds them there
+#[tracing::instrument(level = "debug", skip(bundles, ctx))]
+pub async fn prefetch_bundle_updates(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
+        return Ok(());
+    };
+    if !cluster_has_bundle_content(cluster_id, ctx).await?
+        || bisect_dao::is_active(&ctx.db, cluster_id).await?
+    {
+        return Ok(());
+    }
+
+    let check = check_bundle_updates(cluster_id, bundles, ctx).await?;
+    let mut files: Vec<BundleFile> = check
+        .updates_available
+        .into_iter()
+        .map(|update| update.new_file)
+        .chain(
+            check
+                .additions_available
+                .into_iter()
+                .map(|addition| addition.new_file),
+        )
+        .collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    files.sort_by_key(|file| std::cmp::Reverse(file.size));
+
+    tracing::info!(
+        cluster_id,
+        files = files.len(),
+        "downloading bundle updates ahead of the next launch"
+    );
+    let meta = &bundles.download_meta(&cluster).await;
+    futures_util::stream::iter(files)
+        .for_each_concurrent(None, |file| async move {
+            let _slot = ctx.prefetches.background.acquire().await;
+            if let Err(err) = shared_prefetch(&file, Some(meta), None, ctx).await {
+                tracing::debug!(
+                    cluster_id,
+                    package_id = %file.kind.package_id(),
+                    error = %err,
+                    "background bundle download failed"
+                );
+            }
+        })
+        .await;
+    Ok(())
+}
+
 pub(crate) fn past(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
@@ -724,6 +784,7 @@ pub async fn apply_bundle_updates_with(
                     .downloads_failed
                     .push(format!("{}: ran out of time", file.display_name()));
                 result.stopped_early = true;
+                result.timed_out = true;
             }
         }
     }

@@ -48,8 +48,11 @@ impl Component for OnboardingTerms {
         } else {
             Route::OnboardingLanguage {}
         };
+        // The selection hook runs on every render: calling it inside the closure
+        // would grow hook slots when `returning` flips from true to false
+        let onboarding_selection = use_onboarding_selection();
         let back = (!returning).then(|| {
-            if *use_onboarding_selection().picks_location.read() {
+            if *onboarding_selection.picks_location.read() {
                 Route::OnboardingLocation {}
             } else {
                 Route::OnboardingWelcome {}

@@ -18,6 +18,7 @@ const LEAVE_MARKERS: &[&str] = &[
     "Lost connection to server",
     "Client disconnected with reason",
     "Disconnected from server",
+    "Couldn't connect to server",
     "Starting integrated minecraft server",
 ];
 

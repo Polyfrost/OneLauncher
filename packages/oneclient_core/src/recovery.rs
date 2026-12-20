@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use oneclient_db::DbPool;
 use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bundle as cluster_bundle_dao,
 };
-use oneclient_db::models::{ArtifactRow, ClusterKind, NewCluster};
+use oneclient_db::models::{ClusterKind, NewCluster};
 use strum::IntoEnumIterator;
 
 use crate::LauncherResult;
@@ -16,10 +17,8 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_common::version::parse_mc_version;
 use oneclient_content::packages::PackageStore;
-use oneclient_content::packages::store::{
-    artifact_absolute_path, index_artifact, inside_cache, link_or_copy,
-};
-use polyio::sha1_file;
+use oneclient_content::packages::store::inside_cache;
+use polyio::{normalize_hash, sha1_file};
 
 const FILE_CONTENT_TYPES: [ContentType; 4] = [
     ContentType::Mod,
@@ -39,6 +38,16 @@ impl RecoveryReport {
     pub fn did_recover(&self) -> bool {
         self.adopted_clusters > 0
     }
+}
+
+type CacheIndex = HashMap<String, Vec<CachedFile>>;
+
+struct CachedFile {
+    content_type: ContentType,
+    provider: ProviderId,
+    project_id: String,
+    version_id: String,
+    path: PathBuf,
 }
 
 #[tracing::instrument(skip(state))]
@@ -64,10 +73,11 @@ pub async fn reconstruct_from_disk(state: &LauncherState) -> LauncherResult<Reco
         tracing::warn!("java rescan during recovery failed: {err:#}");
     }
 
-    report.indexed_artifacts = rebuild_artifact_cache(&state.services.db).await?;
+    let cache = scan_artifact_cache().await?;
+    report.indexed_artifacts = cache.values().map(Vec::len).sum();
 
     for folder in orphans {
-        match adopt_cluster(state, &folder, &mut report).await {
+        match adopt_cluster(state, &folder, &cache, &mut report).await {
             Ok(()) => {}
             Err(err) => {
                 tracing::warn!(folder = %folder, "failed to adopt cluster folder: {err:#}");
@@ -99,15 +109,13 @@ async fn orphan_cluster_folders(pool: &DbPool, clusters_dir: &Path) -> LauncherR
     Ok(orphans)
 }
 
-#[tracing::instrument(level = "debug", skip(pool))]
-async fn rebuild_artifact_cache(pool: &DbPool) -> LauncherResult<usize> {
+#[tracing::instrument(level = "debug")]
+async fn scan_artifact_cache() -> LauncherResult<CacheIndex> {
+    let mut cache = CacheIndex::new();
     let cache_root = paths::packages_cache_dir()?;
     if !cache_root.exists() {
-        return Ok(0);
+        return Ok(cache);
     }
-
-    let launcher_dir = paths::data_dir()?;
-    let mut indexed = 0;
 
     for content_name in list_dir_names(&cache_root).await? {
         let Some(content_type) = ContentType::from_folder_name(&content_name) else {
@@ -127,61 +135,59 @@ async fn rebuild_artifact_cache(pool: &DbPool) -> LauncherResult<usize> {
                 for version_id in list_dir_names(&project_dir).await? {
                     let version_dir = project_dir.join(&version_id);
 
-                    for file in list_files(&version_dir, false).await? {
-                        if let Err(err) = index_cache_file(
-                            pool,
-                            launcher_dir,
+                    for path in list_files(&version_dir, false).await? {
+                        let hash = match sha1_file(&path).await {
+                            Ok(hash) => normalize_hash(&hash),
+                            Err(err) => {
+                                tracing::warn!(path = %path.display(), "failed to index cached file: {err:#}");
+                                continue;
+                            }
+                        };
+                        cache.entry(hash).or_default().push(CachedFile {
                             content_type,
                             provider,
-                            &project_id,
-                            &version_id,
-                            &file,
-                        )
-                        .await
-                        {
-                            tracing::warn!(path = %file.display(), "failed to index cached file: {err:#}");
-                            continue;
-                        }
-                        indexed += 1;
+                            project_id: project_id.clone(),
+                            version_id: version_id.clone(),
+                            path,
+                        });
                     }
                 }
             }
         }
     }
 
-    Ok(indexed)
+    Ok(cache)
 }
 
-#[allow(clippy::too_many_arguments)]
-#[tracing::instrument(level = "debug", skip(pool, launcher_dir, file))]
-async fn index_cache_file(
-    pool: &DbPool,
-    launcher_dir: &Path,
-    content_type: ContentType,
-    provider: ProviderId,
-    project_id: &str,
-    version_id: &str,
-    file: &Path,
-) -> LauncherResult<()> {
-    let hash = sha1_file(file).await?;
-    let stored_path = relative_launcher_path(launcher_dir, file);
+#[tracing::instrument(level = "debug", skip(pool, file))]
+async fn index_cache_file(pool: &DbPool, hash: &str, file: &CachedFile) -> LauncherResult<()> {
+    let stored_path = relative_launcher_path(paths::data_dir()?, &file.path);
     let file_name = file
+        .path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let size = polyio::stat(file).await.ok().map(|m| m.len() as i64);
+    let size = polyio::stat(&file.path).await.ok().map(|m| m.len() as i64);
 
-    index_artifact(pool, &hash, content_type, &stored_path, &file_name, size).await?;
+    artifact_dao::insert_artifact(
+        pool,
+        hash,
+        file.content_type as i64,
+        &stored_path,
+        &file_name,
+        size,
+    )
+    .await?;
 
-    if matches!(provider, ProviderId::Modrinth | ProviderId::CurseForge) {
+    if matches!(file.provider, ProviderId::Modrinth | ProviderId::CurseForge) {
         artifact_dao::upsert_provider_release(
             pool,
-            provider as i64,
-            project_id,
-            version_id,
-            &hash,
+            file.provider as i64,
+            &file.project_id,
+            &file.version_id,
+            hash,
             &file_name,
-            version_id,
+            &file.version_id,
             None,
             "[]",
             "[]",
@@ -192,10 +198,11 @@ async fn index_cache_file(
     Ok(())
 }
 
-#[tracing::instrument(level = "debug", skip(state, report))]
+#[tracing::instrument(level = "debug", skip(state, cache, report))]
 async fn adopt_cluster(
     state: &LauncherState,
     folder_name: &str,
+    cache: &CacheIndex,
     report: &mut RecoveryReport,
 ) -> LauncherResult<()> {
     let recorded = match oneclient_common::paths::cluster_dir(folder_name) {
@@ -286,17 +293,18 @@ async fn adopt_cluster(
         state.clusters.ensure_dedicated_marker(&cluster).await.ok();
     }
 
-    relink_cluster_files(state, row.id, folder_name, report).await?;
+    relink_cluster_files(state, row.id, folder_name, cache, report).await?;
     Ok(())
 }
 
 /// Files are taken into the artifact cache not indexed in place the cache is
 /// the only place content is materialized from so in-place rows break on tidy-up
-#[tracing::instrument(level = "debug", skip(state, report))]
+#[tracing::instrument(level = "debug", skip(state, cache, report))]
 async fn relink_cluster_files(
     state: &LauncherState,
     cluster_id: i64,
     folder_name: &str,
+    cache: &CacheIndex,
     report: &mut RecoveryReport,
 ) -> LauncherResult<()> {
     let pool = &state.services.db;
@@ -325,8 +333,7 @@ async fn relink_cluster_files(
             .map(|file| (file.clone(), file))
             .chain(moved);
         for (file, source) in sources {
-            let linked = is_link(&file).await;
-            if linked && !inside_cache(&source) {
+            if is_link(&file).await && !inside_cache(&source) {
                 continue;
             }
             let file_name = file
@@ -336,9 +343,22 @@ async fn relink_cluster_files(
             let enabled = !file_name.ends_with(".disabled");
             let base_name = file_name.trim_end_matches(".disabled").to_string();
 
+            let hash = match sha1_file(&source).await {
+                Ok(hash) => normalize_hash(&hash),
+                Err(err) => {
+                    tracing::warn!(path = %file.display(), "failed to adopt cluster file: {err:#}");
+                    continue;
+                }
+            };
+            for cached in cache.get(&hash).into_iter().flatten() {
+                if let Err(err) = index_cache_file(pool, &hash, cached).await {
+                    tracing::warn!(path = %cached.path.display(), "failed to index cached file: {err:#}");
+                }
+            }
+
             let row = match PackageStore::import_local_file(
                 &source,
-                None,
+                Some(&hash),
                 content_type,
                 cluster_id,
                 &content,
@@ -348,13 +368,10 @@ async fn relink_cluster_files(
                 Ok(row) => row,
                 Err(err) => {
                     tracing::warn!(path = %file.display(), "failed to adopt cluster file: {err:#}");
+                    artifact_dao::delete_artifact_if_unused(pool, &hash).await?;
                     continue;
                 }
             };
-
-            if linked && file == source {
-                repoint_link(&file, &row).await;
-            }
 
             // `import_local_file` links under the artifact's own name which is
             // the `.disabled` spelling for a file the user had switched off
@@ -649,24 +666,6 @@ async fn is_link(path: &Path) -> bool {
     polyio::symlink_metadata(path)
         .await
         .is_ok_and(|meta| meta.file_type().is_symlink())
-}
-
-/// Cleanup only keeps the copy the row names, so a link to another copy with the
-/// same bytes must move over to it
-async fn repoint_link(link: &Path, row: &ArtifactRow) {
-    let Ok(indexed) = artifact_absolute_path(&row.path) else {
-        return;
-    };
-    let (Ok(current), Ok(wanted)) = (polyio::file_id(link).await, polyio::file_id(&indexed).await)
-    else {
-        return;
-    };
-    if current == wanted {
-        return;
-    }
-    if let Err(err) = link_or_copy(&indexed, link).await {
-        tracing::warn!(path = %link.display(), "failed to repoint cluster link: {err:#}");
-    }
 }
 
 async fn list_files(dir: &Path, follow_links: bool) -> LauncherResult<Vec<PathBuf>> {

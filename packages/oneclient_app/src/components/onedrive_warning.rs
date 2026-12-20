@@ -4,7 +4,7 @@ use freya::prelude::*;
 
 use crate::components::{Button, Icon, IconType, OVERLAY_BASE_LEVEL, OverlayPopup};
 use crate::i18n::t;
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, text_size};
 use crate::ui::{border_all_color, path_block};
 
 /// Asked before the data folder goes into OneDrive, which syncs every file the launcher writes.
@@ -19,14 +19,12 @@ pub fn onedrive_warning(
     let on_continue = on_continue.into();
     let close = on_dismiss.into();
 
-    let card = rect()
+    let card = crate::theme::glass::popup_panel(rect(), 14., colors::card())
         .vertical()
         .width(Size::px(460.))
         .max_width(Size::window_percent(90.))
         .spacing(14.)
         .padding(Gaps::new_all(20.))
-        .corner_radius(rounded(14.))
-        .background(colors::card())
         .border(border_all_color(1., colors::component_border()))
         .child(
             rect()

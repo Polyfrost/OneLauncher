@@ -7,8 +7,9 @@ use crate::components::{Button, Icon, IconType, OverlayPopup};
 use crate::i18n::t;
 use crate::theme::{NAVBAR_HEIGHT_PX, colors, glass, rounded, rounded_px, text_size};
 
-use super::cluster_shell::InstanceHeader;
-use crate::ui::border_all_color;
+use super::cluster_shell::{InstanceHeader, route_cluster};
+use super::settings_shell::route_tab;
+use crate::ui::{border_all_color, divider};
 
 // The navbar controls extend 68 px from the top of the window.
 const NAVBAR_CLEARANCE: f32 = 68.;
@@ -250,13 +251,6 @@ pub(crate) fn page_gutter(width: f32) -> f32 {
     (width * 0.03).clamp(24., 40.)
 }
 
-pub(super) fn header_divider() -> Rect {
-    rect()
-        .width(Size::fill())
-        .height(Size::px(1.))
-        .background(colors::component_border())
-}
-
 pub(super) fn close_button() -> Button {
     let origin = use_app_page();
     Button::new()
@@ -280,35 +274,15 @@ pub(super) enum WorkspaceDialog {
 impl WorkspaceDialog {
     pub(super) fn for_route(route: &Route) -> Option<Self> {
         Some(match route {
-            Route::ClusterOverview { .. }
-            | Route::ClusterLogs { .. }
-            | Route::ProcessLogs { .. }
-            | Route::ClusterScreenshots { .. }
-            | Route::ClusterMods { .. }
-            | Route::ClusterShaders { .. }
-            | Route::ClusterTextures { .. }
-            | Route::ClusterWorlds { .. }
-            | Route::ClusterDataPacks { .. }
-            | Route::ClusterLitematica { .. }
-            | Route::ClusterSettings { .. }
-            | Route::Browser {
+            Route::Browser {
                 in_instance: true, ..
             }
             | Route::BrowserPackage {
                 in_instance: true, ..
             } => Self::Instance,
-            Route::SettingsAppearance {}
-            | Route::SettingsThemeEditor { .. }
-            | Route::SettingsMinecraft {}
-            | Route::SettingsAccounts {}
-            | Route::SettingsLauncher {}
-            | Route::SettingsJava {}
-            | Route::SettingsStorage {}
-            | Route::SettingsApis {}
-            | Route::SettingsLanguage {}
-            | Route::SettingsDeveloper {}
-            | Route::SettingsChangelog {} => Self::Settings,
             Route::Stats {} => Self::Statistics,
+            route if route_cluster(route).is_some() => Self::Instance,
+            route if route_tab(route).is_some() => Self::Settings,
             _ => return None,
         })
     }
@@ -380,12 +354,31 @@ pub(super) struct WorkspaceSurface {
     pub(super) content_opacity: f32,
 }
 
+/// Where toasts start: below the open workspace's header, so they never cover Close or Launch
+pub(crate) fn use_toast_top() -> f32 {
+    const GAP: f32 = 12.;
+    let fullscreen = crate::hooks::use_fullscreen_workspaces();
+    if WorkspaceDialog::for_route(&use_route::<Route>()).is_none() {
+        return NAVBAR_HEIGHT_PX + GAP;
+    }
+    let window = *Platform::get().current_window().root_size.read();
+    let layout = WorkspaceLayout::for_size(window.width, window.height, fullscreen);
+    layout.top + layout.header_height + GAP
+}
+
 pub(crate) fn dismiss(origin: &Route) {
     let router = RouterContext::get();
+    let kind = || WorkspaceDialog::for_route(&router.current::<Route>());
+    let over_instance = kind() != Some(WorkspaceDialog::Instance);
     let mut steps = 0;
-    while WorkspaceDialog::for_route(&router.current::<Route>()).is_some() && router.can_go_back() {
+    while kind().is_some() && router.can_go_back() {
         router.go_back();
         steps += 1;
+        // Settings or Stats opened over an instance closes back onto that instance
+        if over_instance && kind() == Some(WorkspaceDialog::Instance) {
+            super::BackTrail::get().returned_to(&router.current::<Route>());
+            return;
+        }
     }
     if router.current::<Route>() != *origin {
         // A shortcut replaced the origin. Replace the oldest workspace entry
@@ -396,6 +389,14 @@ pub(crate) fn dismiss(origin: &Route) {
         super::replace_route(origin.clone());
     }
     super::BackTrail::get().dismissed(origin);
+}
+
+/// [`dismiss`] for leaving to another page, which also closes an instance underneath
+pub(crate) fn dismiss_all(origin: &Route) {
+    dismiss(origin);
+    if WorkspaceDialog::for_route(&RouterContext::get().current::<Route>()).is_some() {
+        dismiss(origin);
+    }
 }
 
 #[derive(PartialEq)]
@@ -435,9 +436,13 @@ impl Component for WorkspacePage {
                 .height(Size::fill())
                 .child(InstanceHeader {
                     cluster_id: *cluster_id,
-                    show_back: RouterContext::get().can_go_back(),
+                    // A full page already has a labelled Back that closes it
+                    show_back: RouterContext::get().can_go_back()
+                        && (!self.fullscreen || super::BackTrail::get().previous_is_workspace()),
                 })
-                .child(header_divider())
+                .child(divider().maybe(layout.fullscreen, |divider| {
+                    divider.margin(Gaps::new_symmetric(0., layout.padding))
+                }))
                 .child(
                     rect()
                         .width(Size::fill())
@@ -483,7 +488,8 @@ impl Component for WorkspaceSurface {
                     .opacity(header_opacity(amount))
                     .horizontal()
                     .cross_align(Alignment::Center)
-                    .padding(Gaps::new_symmetric(0., page_gutter(window.width)))
+                    // The button's own padding puts its arrow on the page's left edge
+                    .padding(Gaps::new(0., 0., 0., page_gutter(window.width) - 8.))
                     .maybe_child(self.fullscreen.then(|| {
                         super::app_shell::back_button(&self.back_title, move || dismiss(&back))
                     })),
@@ -509,7 +515,7 @@ impl Component for WorkspaceSurface {
             );
         OverlayPopup::new()
             .page_mode(self.fullscreen)
-            .under_navbar(NAVBAR_HEIGHT_PX)
+            .under_navbar(frame.top.min(NAVBAR_HEIGHT_PX))
             .overlay_level(7)
             .position(backing.position())
             .enter_shift(if progress.is_some() {
@@ -556,7 +562,7 @@ fn statistics(layout: WorkspaceLayout, page: RoutedPage) -> Rect {
                 )
                 .child(close_button()),
         )
-        .child(header_divider())
+        .child(divider())
         .child(
             rect()
                 .vertical()

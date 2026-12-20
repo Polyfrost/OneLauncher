@@ -9,6 +9,7 @@ use std::time::Duration;
 use freya::animation::*;
 use freya::prelude::*;
 use freya::query::{MutationStateData, QueryCapability, UseQuery};
+use freya::router::RouterContext;
 use oneclient_mc::{MojangCape, MojangFullPlayerProfile};
 use oneclient_polyplus::api::{
     self, BodySlot, BundleInfo, CosmeticGroup, CosmeticType, CosmeticVariant, EmoteInfo, GroupKey,
@@ -26,8 +27,8 @@ use super::parts::{
 };
 use super::preview::{HistoryList, RightColumn};
 use crate::components::{
-    Button, Dropdown, Icon, IconType, ScrollArea, ScrollAreaCtx, Spinner, TextInput,
-    centered_spinner, dropped_skin,
+    Button, Dropdown, Icon, IconType, SCROLLBAR_GUTTER, ScrollArea, ScrollAreaCtx, Spinner,
+    TextInput, centered_spinner, dropped_skin,
 };
 use crate::hooks::wardrobe::{
     CosmeticBundleKeys as BundleKeys, MojangLookQuery, OutfitsQuery, PlusCosmeticsQuery,
@@ -40,8 +41,9 @@ use crate::hooks::{
     use_current_account, use_debounced, use_overlay_claim_when,
 };
 use crate::i18n::{t, tf};
+use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
-use crate::ui::{border_all_color, centered_note};
+use crate::ui::border_all_color;
 use crate::view::app::cluster::{confirm_dialog, dialog};
 
 const RIGHT_COLUMN_MIN_WIDTH: f32 = 320.;
@@ -969,15 +971,38 @@ impl Component for Wardrobe {
                 account: account.id,
             }
             .into_element(),
-            Some(_) => centered_note(t("oneclient.wardrobe.account.not_microsoft")),
+            Some(_) => account_needed(t("oneclient.wardrobe.account.not_microsoft")),
             None if query_is_loading(&current) => {
                 centered_spinner(t("oneclient.wardrobe.account.loading"))
             }
-            None => centered_note(t("oneclient.wardrobe.account.signed_out")),
+            None => account_needed(t("oneclient.wardrobe.account.signed_out")),
         };
 
         rect().width(Size::fill()).height(Size::fill()).child(body)
     }
+}
+
+/// Says which account the wardrobe needs, with a way to the page that adds or switches one
+fn account_needed(text: &'static str) -> Element {
+    rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .center()
+        .padding(Gaps::new(8., 40., 32., 40.))
+        .child(crate::view::app::settings::status_card(
+            IconType::Users01,
+            colors::brand(),
+            t("oneclient.wardrobe.title"),
+            text,
+            Button::new()
+                .primary()
+                .on_press(|_| {
+                    let _ = RouterContext::get().push(Route::SettingsAccounts {});
+                })
+                .text(t("oneclient.routes.settings_accounts"))
+                .into_element(),
+        ))
+        .into_element()
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -1232,7 +1257,7 @@ impl Component for WardrobeBody {
                 }
             });
         let measured = move |event: Event<SizedEventData>| {
-            let width = event.data().area.width() - 8.;
+            let width = event.data().area.width() - SCROLLBAR_GUTTER;
             if (width - *grid_width.peek()).abs() > 0.5 {
                 grid_width.set(width);
             }
@@ -1241,7 +1266,7 @@ impl Component for WardrobeBody {
             grid.child(
                 rect()
                     .width(Size::fill())
-                    .padding(Gaps::new(0., 8., 12., 0.))
+                    .padding(Gaps::new(0., SCROLLBAR_GUTTER, 12., 0.))
                     .on_sized(measured)
                     .child(HistoryList { account }),
             )
@@ -1254,7 +1279,7 @@ impl Component for WardrobeBody {
                 };
                 rect()
                     .width(Size::fill())
-                    .padding(Gaps::new(0., 8., 12., 0.))
+                    .padding(Gaps::new(0., SCROLLBAR_GUTTER, 12., 0.))
                     .on_sized(measured)
                     .child(visible_slots(&ctx, &layout, &view))
                     .into_element()
@@ -1584,7 +1609,8 @@ impl Header {
             )
             .maybe_child(store_enabled.then(|| {
                 Button::new()
-                    .primary()
+                    .maybe(cart_size > 0, |el| el.primary())
+                    .maybe(cart_size == 0, |el| el.secondary())
                     .on_press(move |_| {
                         let open = !*show_cart.read();
                         show_cart.set(open);

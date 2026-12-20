@@ -235,6 +235,7 @@ pub(crate) fn onboarding_page_capped(
             rect()
                 .width(Size::fill())
                 .height(Size::px(1.))
+                .margin(Gaps::new(0., 0., 12., 0.))
                 .background(colors::component_border())
                 .into_element()
         }))

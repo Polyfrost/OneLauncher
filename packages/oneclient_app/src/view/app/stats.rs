@@ -38,6 +38,7 @@ impl Component for Stats {
             ScrollArea::new()
                 .width(Size::fill())
                 .height(Size::fill())
+                .scrollbar_gutter(true)
                 .auto_hide_scrollbar()
                 .child(analytics_body(analytics))
                 .into_element(),

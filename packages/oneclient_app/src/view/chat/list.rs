@@ -854,6 +854,8 @@ fn chats_tab(pane: &ListPane, query: &str) -> Element {
     let expanded = pane.expanded;
     let active = pane.active;
     let view = pane.view;
+    // Read here: the list keeps rendered rows until this view renders again
+    let selected = active.filter(|_| expanded && *view.read() == PanelView::Chat);
     let more_at = pane.more_at();
 
     ScrollArea::new()
@@ -865,9 +867,7 @@ fn chats_tab(pane: &ListPane, query: &str) -> Element {
             paged_row(
                 conversation.id,
                 ChatRow {
-                    selected: expanded
-                        && *view.read() == PanelView::Chat
-                        && active == Some(conversation.id),
+                    selected: selected == Some(conversation.id),
                     conversation,
                     own_id,
                     view,
@@ -1657,6 +1657,8 @@ fn special_tab(pane: &ListPane, query: &str, filter: State<SpecialFilter>) -> El
     let expanded = pane.expanded;
     let active = pane.active;
     let view = pane.view;
+    // Read here: the list keeps rendered rows until this view renders again
+    let selected = active.filter(|_| expanded && *view.read() == PanelView::Chat);
     let more_at = pane.more_at();
     // An empty filtered view may just not have reached its matches yet
     let more_if_empty = more_at(0, 0).filter(|_| count == 0);
@@ -1673,9 +1675,7 @@ fn special_tab(pane: &ListPane, query: &str, filter: State<SpecialFilter>) -> El
                 paged_row(
                     conversation.id,
                     ChatRow {
-                        selected: expanded
-                            && *view.read() == PanelView::Chat
-                            && active == Some(conversation.id),
+                        selected: selected == Some(conversation.id),
                         conversation,
                         own_id,
                         view,

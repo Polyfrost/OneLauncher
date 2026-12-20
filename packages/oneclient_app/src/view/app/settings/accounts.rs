@@ -151,7 +151,6 @@ impl Component for SettingsAccounts {
                     tf("oneclient.settings.accounts.remove_confirm.title", &[&name]),
                     t("oneclient.settings.accounts.remove_confirm.body"),
                     t("oneclient.settings.accounts.remove"),
-                    true,
                     (move |()| removing.set(None)).into(),
                     (move |()| {
                         remove.mutate(RemoveAccountKeys { id });

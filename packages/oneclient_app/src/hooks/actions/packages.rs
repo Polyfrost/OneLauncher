@@ -250,7 +250,8 @@ impl Actions {
             .clone()
             .write_channel(AppChannel::Installs)
             .installs
-            .incompatible = None;
+            .incompatible
+            .pop_front();
     }
 
     pub fn dismiss_flagged_install(&self) {
@@ -258,7 +259,8 @@ impl Actions {
             .clone()
             .write_channel(AppChannel::Installs)
             .installs
-            .flagged = None;
+            .flagged
+            .pop_front();
     }
 
     /// Installs started by the launcher itself, never offered an Undo
@@ -363,23 +365,25 @@ impl Actions {
                 Err(crate::install::InstallBlocked::Incompatible { name }) => {
                     let mut station = actions.station;
                     let mut app = station.write_channel(AppChannel::Installs);
-                    app.installs.incompatible = Some(IncompatibleInstallPrompt {
-                        offer_undo,
-                        cluster_id,
-                        provider,
-                        project_id: project_id.clone(),
-                        version_id: version_id.clone(),
-                        name,
-                        allow_flagged,
-                        world: world.clone(),
-                    });
+                    app.installs
+                        .incompatible
+                        .push_back(IncompatibleInstallPrompt {
+                            offer_undo,
+                            cluster_id,
+                            provider,
+                            project_id: project_id.clone(),
+                            version_id: version_id.clone(),
+                            name,
+                            allow_flagged,
+                            world: world.clone(),
+                        });
                     app.installs.finish_package_request(&request);
                     return;
                 }
                 Err(crate::install::InstallBlocked::Flagged(flagged)) => {
                     let mut station = actions.station;
                     let mut app = station.write_channel(AppChannel::Installs);
-                    app.installs.flagged = Some(FlaggedInstallPrompt {
+                    app.installs.flagged.push_back(FlaggedInstallPrompt {
                         offer_undo,
                         cluster_id,
                         provider,
@@ -460,10 +464,18 @@ impl Actions {
         }
     }
 
-    pub(in crate::hooks) fn consume_cluster_undos(&self, cluster_id: ClusterId) {
+    pub(in crate::hooks) fn consume_cluster_undos(&self, cluster_id: ClusterId, keep_packs: bool) {
         self.with_engine(|app| {
             app.notifications
-                .consume_cluster_undos(&mut app.inbox, cluster_id);
+                .consume_cluster_undos(&mut app.inbox, cluster_id, keep_packs);
+        });
+    }
+
+    /// What was removed by hand can't be undone any more
+    pub(in crate::hooks) fn consume_removed_undo(&self, cluster_id: ClusterId, hash: &str) {
+        self.with_engine(|app| {
+            app.notifications
+                .consume_shared_undos(&mut app.inbox, hash, &[cluster_id]);
         });
     }
 
@@ -509,14 +521,24 @@ impl Actions {
             };
 
             let result = {
-                let _instance =
-                    oneclient_content::packages::instance_package_guard(cluster_id).await;
-                let _mutation = oneclient_content::packages::package_mutation_guard().await;
-                oneclient_core::delete_artifact(cluster_id, &hash, &state.services.content()).await
+                match oneclient_content::packages::idle_instance_package_guard(cluster_id).await {
+                    Some(_instance) => {
+                        let _mutation = oneclient_content::packages::package_mutation_guard().await;
+                        oneclient_core::delete_artifact(
+                            cluster_id,
+                            &hash,
+                            &state.services.content(),
+                        )
+                        .await
+                        .map_err(|err| err.to_string())
+                    }
+                    None => Err(t("oneclient.actions.remove_busy").to_string()),
+                }
             };
             let events = state.services.events.clone();
             match result {
                 Ok(()) => {
+                    actions.consume_removed_undo(cluster_id, &hash);
                     events
                         .notify(t("oneclient.actions.removed"))
                         .body(display_name)
@@ -529,7 +551,7 @@ impl Actions {
                 }
                 Err(err) => events
                     .notify(t("oneclient.actions.remove_failed"))
-                    .body(err.to_string())
+                    .body(err)
                     .error()
                     .send(),
             }

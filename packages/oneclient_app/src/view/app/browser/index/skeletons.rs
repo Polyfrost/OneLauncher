@@ -10,7 +10,7 @@ fn skeleton_block(width: Size, height: f32) -> impl IntoElement {
         .width(width)
         .height(Size::px(height))
         .corner_radius(rounded(6.))
-        .background(colors::component_bg())
+        .background(colors::with_alpha(colors::fg_primary(), 30))
         .into_element()
 }
 

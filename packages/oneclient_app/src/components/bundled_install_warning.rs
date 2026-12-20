@@ -5,7 +5,7 @@ use crate::components::{Button, Icon, IconType, OverlayPopup};
 use crate::hooks::use_dispatch;
 use crate::i18n::{t, tf};
 use crate::install::IncompatibleMode;
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, text_size};
 use crate::ui::border_all_color;
 
 #[derive(Clone, PartialEq)]
@@ -60,14 +60,12 @@ impl Component for BundledInstallWarning {
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
-                        rect()
+                        crate::theme::glass::popup_panel(rect(), 14., colors::card())
                             .vertical()
                             .width(Size::px(440.))
                             .max_width(Size::window_percent(90.))
                             .spacing(14.)
                             .padding(Gaps::new_all(20.))
-                            .corner_radius(rounded(14.))
-                            .background(colors::card())
                             .border(border_all_color(1., colors::component_border()))
                             .child(
                                 rect()

@@ -12,6 +12,7 @@ impl Actions {
         if !undo.claim() {
             return;
         }
+        let write = ClusterWrite::take(cluster_id);
         let actions = self.clone();
         // Off screen while it runs; the center entry stays until the undo succeeds
         self.with_engine(|app| app.notifications.hide_undo_toasts(&mut app.inbox, &undo));
@@ -26,6 +27,7 @@ impl Actions {
         }
 
         spawn_global(async move {
+            let _write = write;
             let finish = |actions: &Actions| {
                 let mut channel = actions.station.clone().write_channel(AppChannel::Installs);
                 for package in &undo.packages {

@@ -420,6 +420,8 @@ impl NotificationSnapshot {
 pub struct NotificationState {
     next_id: u64,
     active_toasts: Vec<ActiveToast>,
+    /// Running downloads whose toast was closed. Only their result shows again
+    closed_progress: HashSet<u64>,
     progress_entries: HashMap<Uuid, u64>,
     grouped_entries: HashMap<Uuid, u64>,
     grouped_tasks: HashMap<Uuid, GroupedTasks>,
@@ -611,6 +613,10 @@ impl NotificationState {
     pub fn open_cluster_update(&mut self, summaries: Vec<ClusterUpdateSummary>, from_toast: bool) {
         if summaries.is_empty() {
             return;
+        }
+        // The toast would cover the details it just opened. The entry stays in the list
+        if from_toast {
+            self.active_toasts.clear();
         }
         let generation = self
             .cluster_update
@@ -950,6 +956,8 @@ impl NotificationState {
         };
         let entry = inbox.iter().find(|e| e.id == entry_id);
         if entry.is_some_and(|e| !e.dismissable()) {
+            self.active_toasts.remove(pos);
+            self.closed_progress.insert(entry_id);
             return;
         }
         let has_progress = entry.is_some_and(|e| e.progress.is_some());
@@ -994,8 +1002,22 @@ impl NotificationState {
         self.consume_undos_where(inbox, |candidate| candidate == undo);
     }
 
-    pub fn consume_cluster_undos(&mut self, inbox: &mut Vec<InboxEntry>, cluster_id: i64) {
-        self.consume_undos_where(inbox, |undo| undo.cluster_id == cluster_id);
+    /// `keep_packs` after a reset that leaves the shared resource packs and shaders installed
+    pub fn consume_cluster_undos(
+        &mut self,
+        inbox: &mut Vec<InboxEntry>,
+        cluster_id: i64,
+        keep_packs: bool,
+    ) {
+        use oneclient_content::packages::ContentType::{ResourcePack, Shader};
+        self.consume_undos_where(inbox, |undo| {
+            undo.cluster_id == cluster_id
+                && !(keep_packs
+                    && undo
+                        .packages
+                        .first()
+                        .is_some_and(|p| matches!(p.content_type, ResourcePack | Shader)))
+        });
     }
 
     pub(crate) fn consume_shared_undos(
@@ -1075,6 +1097,7 @@ impl NotificationState {
     fn forget_entry(&mut self, inbox: &mut Vec<InboxEntry>, entry_id: u64) {
         inbox.retain(|e| e.id != entry_id);
         self.active_toasts.retain(|t| t.entry_id != entry_id);
+        self.closed_progress.remove(&entry_id);
         self.progress_entries.retain(|_, &mut v| v != entry_id);
         self.grouped_entries.retain(|_, &mut v| v != entry_id);
     }
@@ -1183,10 +1206,11 @@ impl NotificationState {
     }
 
     fn ensure_progress_toast(&mut self, entry_id: u64) {
-        if self
-            .active_toasts
-            .iter()
-            .any(|toast| toast.entry_id == entry_id)
+        if self.closed_progress.contains(&entry_id)
+            || self
+                .active_toasts
+                .iter()
+                .any(|toast| toast.entry_id == entry_id)
         {
             return;
         }
@@ -1247,6 +1271,7 @@ impl NotificationState {
             }
             // Progress ticks leave a hovered card read but its outcome is news
             self.mark_unread(inbox, entry_id);
+            self.closed_progress.remove(&entry_id);
             self.ensure_progress_toast(entry_id);
         } else {
             let entry_id = self.push_inbox(inbox, title, body, level, None, false);
@@ -1432,6 +1457,7 @@ impl NotificationState {
                 entry.toast_only = toast_only;
                 // Keeping it in `active_toasts` lets the loop arm a dismiss timer
                 // now that the entry is no longer loading
+                self.closed_progress.remove(&entry.id);
                 self.ensure_progress_toast(entry.id);
             }
             None => {
@@ -1641,6 +1667,29 @@ mod grouped_body_tests {
 #[cfg(test)]
 mod grouped_abort_tests {
     use super::*;
+
+    #[test]
+    fn a_closed_download_toast_stays_closed_until_the_result() {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+        let id = Uuid::new_v4();
+        state.handle_progress(&mut inbox, id, "Sodium".into(), 1, 10);
+        let entry = inbox[0].id;
+
+        state.dismiss_toast(&mut inbox, entry);
+        state.handle_progress(&mut inbox, id, "Sodium".into(), 2, 10);
+        assert!(state.active_toast_entry_ids().is_empty());
+        assert_eq!(inbox.len(), 1);
+
+        state.handle_progress_complete(
+            &mut inbox,
+            id,
+            "Installed".into(),
+            String::new(),
+            Level::Info,
+        );
+        assert_eq!(state.active_toast_entry_ids(), vec![entry]);
+    }
 
     fn run(finish: GroupedProgressEvent) -> Vec<InboxEntry> {
         let mut state = NotificationState::default();

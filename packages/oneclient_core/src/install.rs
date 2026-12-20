@@ -203,10 +203,11 @@ pub async fn install_package_with(
     text: &InstallText,
 ) -> Result<PackageInstall, InstallBlocked> {
     let _write = crate::busy::ClusterWrite::take(cluster_id);
+    let _instance = oneclient_content::packages::instance_install_guard(cluster_id).await;
+    // Checked last: a reset may have started while this waited for the instance
     if crate::clusters::is_resetting(cluster_id) {
         return Ok(PackageInstall::failed(anyhow::anyhow!((text.resetting)())));
     }
-    let _instance = oneclient_content::packages::instance_package_guard(cluster_id).await;
     let lookup = async {
         let provider_impl = state.services.packages.get(provider)?;
         let project = provider_impl
@@ -314,6 +315,7 @@ pub async fn install_package_with(
 
     let baseline = if offer_undo
         && project.content_type != oneclient_content::packages::ContentType::Modpack
+        && undo_plan::can_verify(&project.content_type, cluster_id, state).await
     {
         ClusterSnapshot::take(cluster_id, state).await
     } else {

@@ -2125,8 +2125,7 @@ async fn skip_shadowed_bundle_mods(
         .map(|item| (item.hash.clone(), item.src.clone()))
         .collect();
     let shadowed = shadowed_bundle_hashes(
-        services,
-        cluster.id,
+        &bundle_hashes(services, cluster.id).await,
         matches!(cluster.mc_loader, GameLoader::Fabric | GameLoader::Ornithe),
         &mods,
     )
@@ -2253,6 +2252,11 @@ pub async fn shadowed_bundle_mods(state: &LauncherState, cluster_id: i64) -> Dup
     else {
         return DuplicateMods::default();
     };
+    // Without bundle mods there is nothing to compare, so don't look up every jar first
+    let bundled = bundle_hashes(services, cluster_id).await;
+    if bundled.is_empty() {
+        return DuplicateMods::default();
+    }
 
     let mut mods = Vec::new();
     for link in linked
@@ -2274,24 +2278,24 @@ pub async fn shadowed_bundle_mods(state: &LauncherState, cluster_id: i64) -> Dup
         .and_then(|row| GameLoader::from_repr(row.mc_loader as u8))
         .is_some_and(|loader| matches!(loader, GameLoader::Fabric | GameLoader::Ornithe));
 
-    shadowed_bundle_hashes(services, cluster_id, loader_picks_newer, &mods).await
+    shadowed_bundle_hashes(&bundled, loader_picks_newer, &mods).await
 }
 
-async fn shadowed_bundle_hashes(
-    services: &LauncherServices,
-    cluster_id: i64,
-    loader_picks_newer: bool,
-    mods: &[(String, PathBuf)],
-) -> DuplicateMods {
-    let bundled: HashSet<String> = match bundle_dao::list_bundle_tracked(&services.db, cluster_id)
-        .await
-    {
+async fn bundle_hashes(services: &LauncherServices, cluster_id: i64) -> HashSet<String> {
+    match bundle_dao::list_bundle_tracked(&services.db, cluster_id).await {
         Ok(rows) => rows.into_iter().map(|row| row.hash).collect(),
         Err(err) => {
             tracing::warn!(error = %err, "cannot list bundle mods; not checking for duplicates");
-            return DuplicateMods::default();
+            HashSet::new()
         }
-    };
+    }
+}
+
+async fn shadowed_bundle_hashes(
+    bundled: &HashSet<String>,
+    loader_picks_newer: bool,
+    mods: &[(String, PathBuf)],
+) -> DuplicateMods {
     if bundled.is_empty() {
         return DuplicateMods::default();
     }

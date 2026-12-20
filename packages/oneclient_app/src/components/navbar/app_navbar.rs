@@ -553,7 +553,7 @@ enum NavTarget {
 impl NavTarget {
     fn activate(&self, active: bool, stack: Option<HomeStack>, page: &Route, full_page_menu: bool) {
         if full_page_menu {
-            crate::layout::dismiss_workspace(page);
+            crate::layout::dismiss_workspaces(page);
         }
         let router = RouterContext::get();
         let at_home = matches!(router.current::<Route>(), Route::Home {});

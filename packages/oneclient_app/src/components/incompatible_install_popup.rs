@@ -13,7 +13,7 @@ impl Component for IncompatibleInstallPopup {
         let installs = use_installs_snapshot();
         let dispatch = use_dispatch();
 
-        let Some(prompt) = installs.incompatible.clone() else {
+        let Some(prompt) = installs.incompatible.front().cloned() else {
             return rect().into_element();
         };
 

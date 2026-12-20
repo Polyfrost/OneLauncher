@@ -10,7 +10,7 @@ use crate::utils::format_duration;
 
 use super::card;
 
-pub(super) fn tiles_row(analytics: &Analytics, _force_all: bool) -> Element {
+pub(super) fn tiles_row(analytics: &Analytics) -> Element {
     TilesRow {
         analytics: analytics.clone(),
     }

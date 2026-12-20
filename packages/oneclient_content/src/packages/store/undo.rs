@@ -136,6 +136,11 @@ async fn cached_jar_dependencies(
     Ok(deps)
 }
 
+/// A jar that only wraps other mods has no ID of its own
+fn has_mod_ids(metadata: &JarDependencies) -> bool {
+    !metadata.provides.is_empty() || !metadata.bundled.is_empty()
+}
+
 #[derive(Default)]
 struct LocalDependencyCheck {
     required: HashSet<String>,
@@ -144,8 +149,13 @@ struct LocalDependencyCheck {
 
 impl LocalDependencyCheck {
     fn record(&mut self, metadata: Option<JarDependencies>) {
-        if let Some(metadata) = metadata.filter(|m| !m.provides.is_empty()) {
-            self.required.extend(metadata.requires);
+        if let Some(metadata) = metadata.filter(has_mod_ids) {
+            // A jar that ships a library can't lose it to the removal of another jar
+            self.required
+                .extend(metadata.requires.into_iter().filter(|id| {
+                    metadata.provides.binary_search(id).is_err()
+                        && metadata.bundled.binary_search(id).is_err()
+                }));
         } else {
             self.unknown = true;
         }
@@ -155,7 +165,7 @@ impl LocalDependencyCheck {
         if self.unknown {
             return true;
         }
-        if let Some(m) = candidate.filter(|m| !m.provides.is_empty()) {
+        if let Some(m) = candidate.filter(|m| has_mod_ids(m)) {
             return m
                 .provides
                 .iter()
@@ -370,7 +380,8 @@ async fn recover_staged_in(dir: &Path, linked: &HashSet<(String, String)>) {
                 continue;
             }
         };
-        let survives = linked.contains(&(name.to_owned(), hash));
+        let link = name.strip_suffix(".disabled").unwrap_or(name);
+        let survives = linked.contains(&(link.to_owned(), hash));
         let result = match (survives, polyio::try_exists(&original).await) {
             (true, Ok(false)) => polyio::rename(&staged, &original).await,
             // Rollback keeps these on purpose when the original path was taken
@@ -443,8 +454,18 @@ impl StagedUndoFiles {
             if !seen_locations.insert(location.clone()) {
                 continue;
             }
-            let original = location.join(&relative);
             let owner = manifest::load(&location, manifest_name).await;
+            let mut relative = relative.clone();
+            let mut original = location.join(&relative);
+            // A launch leaves a mod that is turned off in the folder under this name
+            let parked = format!("{relative}.disabled");
+            if content_type == ContentType::Mod
+                && recorded_link(owner.as_ref(), &parked, &link.hash) == Some(cluster.id)
+                && !polyio::try_exists(&original).await?
+            {
+                original = location.join(&parked);
+                relative = parked;
+            }
             let another_session = owner.as_ref().filter(|value| {
                 !globally_shared
                     && manifest_name == manifest::MANIFEST_NAME
@@ -479,18 +500,27 @@ impl StagedUndoFiles {
                     continue;
                 }
             }
+            let owned = recorded_link(owner.as_ref(), &relative, &link.hash)
+                .is_some_and(|id| id == cluster.id || (location == root && globally_shared));
             let file = polyio::stat(&original).await?;
             if !file.is_file()
                 || polyio::normalize_hash(&polyio::sha1_file(&original).await?) != link.hash
             {
+                // The next launch clears every recorded file nothing links to, whatever it holds
+                if owned {
+                    return Err(ContentError::InvalidData {
+                        reason: format!(
+                            "{} was replaced in the game folder since it was installed",
+                            link.cluster_file_name
+                        ),
+                    });
+                }
                 continue;
             }
             if recorded_link(another_session, &relative, &link.hash).is_some() {
                 continue;
             }
 
-            let owned = recorded_link(owner.as_ref(), &relative, &link.hash)
-                .is_some_and(|id| id == cluster.id || (location == root && globally_shared));
             if active || !owned {
                 return Err(ContentError::InvalidData {
                     reason: format!(
@@ -506,7 +536,7 @@ impl StagedUndoFiles {
                 MaterializedFile {
                     root: location,
                     manifest: manifest_name,
-                    relative: relative.clone(),
+                    relative,
                 },
             )
             .await?;
@@ -799,6 +829,24 @@ mod tests {
         assert!(check.could_need(Some(&JarDependencies::default())));
     }
 
+    #[test]
+    fn a_library_both_mods_bundle_does_not_block_undo() {
+        let bundling = |id: &str| JarDependencies {
+            provides: vec![id.into()],
+            bundled: vec!["fabric-api-base".into()],
+            requires: vec!["fabric-api-base".into()],
+        };
+        let mut check = LocalDependencyCheck::default();
+        check.record(Some(bundling("fabric-api")));
+        assert!(!check.could_need(Some(&bundling("sodium"))));
+        check.record(Some(JarDependencies {
+            provides: vec!["addon".into()],
+            requires: vec!["fabric-api-base".into()],
+            ..Default::default()
+        }));
+        assert!(check.could_need(Some(&bundling("sodium"))));
+    }
+
     #[tokio::test]
     async fn a_renamed_copy_blocks_staging_unless_owned_by_the_other_session() {
         let dir = polyio::testing::ScratchDir::new("undo_renamed_copy");
@@ -920,7 +968,8 @@ mod tests {
         let kept = dir.path().join("kept.jar");
         let undone = dir.path().join("undone.jar");
         let taken = dir.path().join("taken.jar");
-        for path in [&kept, &undone, &taken] {
+        let parked = dir.path().join("kept.jar.disabled");
+        for path in [&kept, &undone, &taken, &parked] {
             polyio::write(staging_path(path), b"package").await.unwrap();
         }
         polyio::write(&taken, b"other").await.unwrap();
@@ -935,6 +984,7 @@ mod tests {
 
         assert!(polyio::try_exists(staging_path(&taken)).await.unwrap());
         assert!(polyio::try_exists(&kept).await.unwrap());
+        assert!(polyio::try_exists(&parked).await.unwrap());
         assert!(!polyio::try_exists(&undone).await.unwrap());
         assert!(!polyio::try_exists(staging_path(&kept)).await.unwrap());
         assert!(!polyio::try_exists(staging_path(&undone)).await.unwrap());

@@ -15,10 +15,10 @@ use crate::hooks::{latest_changelog_version, use_changelog, use_settings_snapsho
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, glass, rounded, text_size};
+use crate::ui::divider;
 
 use super::workspace_dialog::{
-    CONTENT_TOP, PAGE_BACK_HEIGHT, WorkspaceLayout, WorkspaceProgress, close_button,
-    header_divider, header_opacity,
+    CONTENT_TOP, PAGE_BACK_HEIGHT, WorkspaceLayout, WorkspaceProgress, close_button, header_opacity,
 };
 use super::workspace_rail;
 use crate::use_dispatch;
@@ -185,8 +185,9 @@ fn groups() -> [SettingsGroup; 3] {
 #[derive(PartialEq)]
 pub struct SettingsShell;
 
-fn route_tab(route: &Route) -> SettingsTab {
-    match route {
+pub(super) fn route_tab(route: &Route) -> Option<SettingsTab> {
+    Some(match route {
+        Route::SettingsAppearance {} | Route::SettingsThemeEditor { .. } => SettingsTab::Appearance,
         Route::SettingsMinecraft {} => SettingsTab::MinecraftSettings,
         Route::SettingsAccounts {} => SettingsTab::Accounts,
         Route::SettingsLauncher {} => SettingsTab::LauncherSettings,
@@ -196,14 +197,14 @@ fn route_tab(route: &Route) -> SettingsTab {
         Route::SettingsLanguage {} => SettingsTab::Language,
         Route::SettingsDeveloper {} => SettingsTab::DeveloperOptions,
         Route::SettingsChangelog {} => SettingsTab::Changelog,
-        _ => SettingsTab::Appearance,
-    }
+        _ => return None,
+    })
 }
 
 impl Component for SettingsShell {
     fn render(&self) -> impl IntoElement {
         let route = use_route::<Route>();
-        let active = route_tab(&route);
+        let active = route_tab(&route).unwrap_or(SettingsTab::Appearance);
         let amount = *consume_context::<WorkspaceProgress>().0.read();
         let window = *Platform::get().current_window().root_size.read();
         let layout = settings_layout(
@@ -276,7 +277,7 @@ impl Component for SettingsShell {
             let popup = WorkspaceLayout::for_size(window.width, window.height, false);
             let page = WorkspaceLayout::for_size(window.width, window.height, true);
             pane = pane.viewport_transition(
-                popup.height - popup.header_height - 1. - CONTENT_TOP - 2. * popup.padding,
+                popup.height - popup.header_height - 1. - CONTENT_TOP - popup.padding,
                 page.height - PAGE_TOP - SEARCH_HEIGHT - TITLE_GAP - page.padding - 8.,
                 amount,
             );
@@ -335,7 +336,7 @@ impl Component for SettingsShell {
             .overflow(Overflow::Clip)
             .child(header)
             .child(
-                header_divider()
+                divider()
                     .position(Position::new_absolute().top(rail_top - 1.))
                     .opacity(if layout.fullscreen { 0. } else { header_alpha }),
             )
@@ -351,12 +352,7 @@ impl Component for SettingsShell {
                         rect()
                             .width(Size::flex(1.))
                             .height(Size::fill())
-                            .padding(Gaps::new(
-                                pane_inset,
-                                scrollbar_inset,
-                                layout.padding * popup,
-                                0.,
-                            ))
+                            .padding(Gaps::new(pane_inset, scrollbar_inset, 0., 0.))
                             .overflow(Overflow::Clip)
                             .child(SettingsTabPane {
                                 route,
@@ -579,7 +575,12 @@ fn sidebar(
         .collect();
     let track = glass::use_vertical_pill_track(tabs.len());
     let lens = colors::active_theme().liquid_glass.then_some(track);
-    let selected = tabs.iter().position(|tab| *tab == active);
+    // Search results come from every tab, so none of them is the open one
+    let searching = !SearchQuery::new(&search.read()).is_empty();
+    let selected = tabs
+        .iter()
+        .position(|tab| *tab == active)
+        .filter(|_| !searching);
     let mut available = use_state(|| 0f32);
     let sections: Vec<_> = groups.iter().map(|group| group.tabs.len()).collect();
     let measured = *available.read();
@@ -622,7 +623,7 @@ fn sidebar(
                     label: tab.label(),
                     icon: tab.icon(),
                     route,
-                    active: *tab == active,
+                    active: !searching && *tab == active,
                     has_dot: *tab == SettingsTab::Changelog && changelog_unread,
                     height: layout.row_height,
                     lens: lens.map(|track| (track, *index)),

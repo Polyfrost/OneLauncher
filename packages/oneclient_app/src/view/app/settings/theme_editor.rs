@@ -78,6 +78,11 @@ thread_local! {
     static EDITOR_DRAFTS: RefCell<HashMap<String, EditorDraft>> = RefCell::new(HashMap::new());
 }
 
+/// The editor opens from whichever variant the picker shows, and both share one draft
+fn draft_key(variants: &[Rc<Theme>]) -> String {
+    variants[0].id.clone()
+}
+
 fn store_draft(id: &str, draft: EditorDraft) {
     EDITOR_DRAFTS.with_borrow_mut(|drafts| {
         if draft.dirty() {
@@ -162,8 +167,9 @@ impl Component for SettingsThemeEditor {
     fn render(&self) -> impl IntoElement {
         let dispatch = use_dispatch();
         let variants = use_hook(|| family_variants(&self.id));
+        let draft_key = draft_key(&variants);
         let recovered =
-            use_hook(|| EDITOR_DRAFTS.with_borrow(|drafts| drafts.get(&self.id).cloned()));
+            use_hook(|| EDITOR_DRAFTS.with_borrow(|drafts| drafts.get(&draft_key).cloned()));
         // What the drafts are seeded from, so Discard only asks when something really changed
         let seed = use_hook(|| {
             recovered.as_ref().map_or_else(
@@ -211,9 +217,9 @@ impl Component for SettingsThemeEditor {
             editing_light: *editing_light.read(),
         };
         if !completed.get() {
-            store_draft(&self.id, snapshot.clone());
+            store_draft(&draft_key, snapshot.clone());
         }
-        let draft_id = self.id.clone();
+        let draft_id = draft_key.clone();
         let drop_seed = seed.clone();
         let drop_completed = completed.clone();
         use_drop(move || {
@@ -283,12 +289,12 @@ impl Component for SettingsThemeEditor {
         use_drop(|| colors::preview(None));
 
         let mut saving = use_state(|| false);
-        let discard_id = self.id.clone();
-        let confirm_id = self.id.clone();
+        let discard_id = draft_key.clone();
+        let confirm_id = draft_key.clone();
         let discard_completed = completed.clone();
         let save = {
             let completed = completed.clone();
-            let draft_id = self.id.clone();
+            let draft_id = draft_key.clone();
             move |_| {
                 let both = both.clone();
                 let family = ids[0].clone();
@@ -408,7 +414,13 @@ impl Component for SettingsThemeEditor {
             .child(section_header(t(
                 "oneclient.settings.theme_editor.section.borders",
             )))
-            .child(border_color_row(draft))
+            .child(color_row(
+                draft,
+                IconType::Square,
+                t("oneclient.settings.theme_editor.border_color.title"),
+                t("oneclient.settings.theme_editor.border_color.description"),
+                |palette| &mut palette.border,
+            ))
             .child(border_opacity_row(draft))
             .child(settings_row(
                 IconType::Square,
@@ -512,7 +524,6 @@ impl Component for SettingsThemeEditor {
                     t("oneclient.settings.theme_editor.discard_confirm.title"),
                     t("oneclient.settings.theme_editor.discard_confirm.body"),
                     t("oneclient.settings.theme_editor.discard"),
-                    true,
                     (move |()| confirming_discard.set(false)).into(),
                     (move |()| {
                         confirming_discard.set(false);
@@ -528,7 +539,7 @@ impl Component for SettingsThemeEditor {
 }
 
 /// The picker shows and picks the opaque color; a translucent field (the Cards fill of the
-/// glass themes, for one) keeps its alpha, as the border row does
+/// glass themes, for one) keeps its alpha
 fn color_row(
     draft: State<Theme>,
     icon: IconType,
@@ -544,31 +555,14 @@ fn color_row(
         description,
         ColorPicker::new(colors::with_alpha(value, 255), move |picked: Color| {
             let mut draft = draft;
-            let mut palette = draft.peek().colors;
-            let alpha = field(&mut palette).0.a();
-            *field(&mut draft.write().colors) = Hex(keep_alpha(picked, alpha));
+            pick_color(field(&mut draft.write().colors), picked);
         })
         .into_element(),
     )
 }
 
-fn keep_alpha(picked: Color, alpha: u8) -> Color {
-    colors::with_alpha(picked, alpha)
-}
-
-fn border_color_row(draft: State<Theme>) -> impl IntoElement {
-    let border = draft.read().colors.border.0;
-    settings_row(
-        IconType::Square,
-        t("oneclient.settings.theme_editor.border_color.title"),
-        t("oneclient.settings.theme_editor.border_color.description"),
-        ColorPicker::new(colors::with_alpha(border, 255), move |picked: Color| {
-            let mut draft = draft;
-            let alpha = draft.peek().colors.border.0.a();
-            draft.write().colors.border = Hex(colors::with_alpha(picked, alpha));
-        })
-        .into_element(),
-    )
+fn pick_color(field: &mut Hex, picked: Color) {
+    *field = Hex(colors::with_alpha(picked, field.0.a()));
 }
 
 fn border_opacity_row(draft: State<Theme>) -> impl IntoElement {
@@ -626,13 +620,9 @@ mod tests {
 
     #[test]
     fn a_picked_color_keeps_the_fields_alpha() {
-        let picked = Color::from_rgb(0x12, 0x34, 0x56);
-        let kept = keep_alpha(picked, 128);
-        assert_eq!(
-            (kept.r(), kept.g(), kept.b(), kept.a()),
-            (0x12, 0x34, 0x56, 128)
-        );
-        assert_eq!(keep_alpha(picked, 255).a(), 255);
+        let mut field = Hex(Color::from_argb(128, 1, 2, 3));
+        pick_color(&mut field, Color::from_rgb(0x12, 0x34, 0x56));
+        assert_eq!(field.0, Color::from_argb(128, 0x12, 0x34, 0x56));
     }
 
     #[test]
@@ -647,6 +637,14 @@ mod tests {
         let mut tinted = (*dark).clone();
         tinted.colors.card = Hex(Color::from_rgb(1, 2, 3));
         assert!(seed.differs(&tinted, &light, &family, seed.radius, seed.pixel_icons));
+    }
+
+    #[test]
+    fn both_variants_of_a_theme_share_one_draft() {
+        assert_eq!(
+            draft_key(&family_variants("dark")),
+            draft_key(&family_variants("light"))
+        );
     }
 
     #[test]

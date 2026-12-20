@@ -15,7 +15,7 @@ pub(crate) struct WorldInstallPrompt {
     pub cluster_id: i64,
     pub provider: ProviderId,
     pub project_id: String,
-    pub pending: State<Option<(String, IncompatibleMode)>>,
+    pub pending: State<Option<String>>,
 }
 
 impl Component for WorldInstallPrompt {
@@ -72,8 +72,7 @@ impl Component for WorldInstallPrompt {
 
         let install_world = world.clone();
         let install = move |_| {
-            let (Some(world), Some((version_id, incompatible))) =
-                (install_world.clone(), pending.read().clone())
+            let (Some(world), Some(version_id)) = (install_world.clone(), pending.read().clone())
             else {
                 return;
             };
@@ -84,7 +83,7 @@ impl Component for WorldInstallPrompt {
                 project_id.clone(),
                 version_id,
                 Some(world),
-                incompatible,
+                IncompatibleMode::Ask,
             );
             pending.set(None);
         };

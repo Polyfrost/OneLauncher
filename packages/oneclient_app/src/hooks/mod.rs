@@ -21,7 +21,7 @@ pub use debounce::use_debounced;
 pub use hold_countdown::use_hold_countdown;
 pub use overlay_claims::{
     EnclosingOverlays, OverlayClaims, use_enclosing_overlays, use_overlay_claim,
-    use_overlay_claim_when, use_overlay_claims, use_provide_overlay_claims,
+    use_overlay_claim_when, use_overlay_claims, use_popup_claim_when, use_provide_overlay_claims,
 };
 pub use search_targets::{
     SearchTargets, use_provide_search_targets, use_search_target, use_search_targets,
@@ -111,7 +111,9 @@ pub use queries::{
     BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation,
 };
 pub use queries::{GraphicsBackendQuery, use_graphics_backend, use_has_game_options};
-pub use queries::ClusterSchematicsQuery;
+pub use queries::{
+    BundleOverridesQuery, BundlesWithStatusQuery, ClusterContentQuery, ClusterSchematicsQuery,
+};
 pub(crate) use queries::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,
 };

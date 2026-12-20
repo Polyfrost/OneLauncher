@@ -264,7 +264,7 @@ impl Actions {
             let mut names = Vec::new();
             for id in ids {
                 if let Ok(cluster) = state.clusters.get(*id).await {
-                    names.push(cluster.name);
+                    names.push(cluster.display_name());
                 }
             }
             names
@@ -322,13 +322,13 @@ impl Actions {
             .clusters
             .get(new)
             .await
-            .map(|cluster| cluster.name)
+            .map(|cluster| cluster.display_name())
             .unwrap_or_else(|_| t("oneclient.actions.cloud_sync.replaced.unknown_new").into());
         let old_name = state
             .clusters
             .get(old)
             .await
-            .map(|cluster| cluster.name)
+            .map(|cluster| cluster.display_name())
             .unwrap_or_else(|_| t("oneclient.actions.cloud_sync.replaced.unknown_old").into());
         self.notify(t("oneclient.actions.cloud_sync.replaced.title"))
             .body(tf(
@@ -397,7 +397,7 @@ impl Actions {
             .clusters
             .get(cluster_id)
             .await
-            .map(|cluster| cluster.name)
+            .map(|cluster| cluster.display_name())
             .unwrap_or_else(|_| t("oneclient.actions.cloud_sync.this_instance").into());
         match outcome {
             Ok(SyncOutcome::Pulled { .. } | SyncOutcome::Copied { .. }) => {

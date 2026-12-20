@@ -246,7 +246,7 @@ impl Component for LogViewer {
             .height(Size::fill())
             .overflow(Overflow::Clip)
             .background(colors::page_elevated())
-            .corner_radius(CornerRadius::new_symmetric(theme::rounded_px(12.), 0.))
+            .corner_radius(theme::rounded(12.))
             .border(
                 crate::ui::border_all_color(1., colors::component_border())
                     .alignment(BorderAlignment::Inner),
@@ -481,6 +481,10 @@ fn scroll_body(args: BodyArgs) -> Element {
 
     let lines_down = lines.clone();
     let on_body_down = move |e: Event<PointerEventData>| {
+        // Middle-button scrolling must not lose the selected text
+        if !e.data().is_primary() {
+            return;
+        }
         let pos = pos_at_screen(
             &lines_down,
             geom,

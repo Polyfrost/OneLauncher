@@ -7,7 +7,7 @@ use super::page::{
 };
 use crate::components::{
     Button, Dropdown, Icon, IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea,
-    TabItem, VersionCard, centered_spinner,
+    TabItem, VersionCard, centered_spinner, reset_key_for,
 };
 use crate::hooks::{query_error, settled_or_loading, use_clusters};
 use crate::i18n::t;
@@ -224,6 +224,7 @@ impl Component for ClusterPickerModal {
                 .child(
                     label()
                         .text(text)
+                        .width(Size::fill())
                         .text_align(TextAlign::Center)
                         .font_size(text_size(13.))
                         .color(colors::fg_secondary()),
@@ -241,6 +242,7 @@ impl Component for ClusterPickerModal {
                 .child(
                     label()
                         .text(t("oneclient.clusters.picker.load_failed"))
+                        .width(Size::fill())
                         .text_align(TextAlign::Center)
                         .font_size(text_size(13.))
                         .color(colors::fg_primary()),
@@ -262,8 +264,10 @@ impl Component for ClusterPickerModal {
             }
             PickerState::NoMatches => notice(t("oneclient.clusters.picker.empty")),
             PickerState::Cards => ScrollArea::new()
+                .reset_key(reset_key_for(&needle))
                 .width(Size::fill())
                 .height(Size::fill())
+                .auto_hide_scrollbar()
                 .lazy_sections(
                     sections,
                     card_height,

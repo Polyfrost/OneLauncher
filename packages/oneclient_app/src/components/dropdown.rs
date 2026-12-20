@@ -233,7 +233,7 @@ impl Component for Dropdown {
                                 selected,
                                 leading,
                                 hovering(),
-                                focus().is_focused(),
+                                focus() == Focus::Keyboard,
                             ))
                             .a11y_id(a11y_id)
                             .a11y_focusable(true)

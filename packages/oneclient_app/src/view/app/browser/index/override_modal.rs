@@ -73,7 +73,8 @@ impl Component for OverrideButton {
             .child(button)
             .maybe_child(open.read().then(|| OverrideModal {
                 uses_loader,
-                global: self.cluster.is_none(),
+                // A modpack becomes its own instance, so there is none to choose
+                global: self.cluster.is_none() && self.content_type != ContentType::Modpack,
                 search_override: self.search_override,
                 initial,
                 open,

@@ -1,13 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use freya::prelude::*;
-use oneclient_content::packages::{CachedPackageMeta, ContentType, ProviderId};
+use oneclient_content::packages::ContentType;
 use oneclient_core::clusters::Cluster;
 use oneclient_core::game::DuplicateMods;
-use oneclient_core::{
-    BundleFileKind, BundleWithUpdateStatus, FileUpdateStatus, LinkedArtifactInfo,
-};
-use oneclient_db::models::OverrideType;
+use oneclient_core::{BundleWithUpdateStatus, LinkedArtifactInfo};
 
 use crate::components::{Icon, IconType};
 use crate::hooks::{
@@ -21,7 +18,8 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, columns_for, last_played_label};
 
 use super::cluster_not_found;
-use super::package_manager::{PackageMetaMap, use_content_meta};
+use super::mods::{ModsFolderSync, fold_mod_copies};
+use super::package_manager::{PackageMetaMap, bundle_packages, use_content_meta};
 
 const FACT_MIN_W: f32 = 160.;
 const FACT_MAX_COLS: usize = 3;
@@ -67,11 +65,16 @@ impl Component for ClusterOverview {
             }
             .into_element()
         } else {
-            ModdedOverview {
-                cluster_id: self.cluster_id,
-                facts,
-            }
-            .into_element()
+            rect()
+                .width(Size::fill())
+                .height(Size::fill())
+                // Picks up jars copied in by hand, as Mods does, so the count is right
+                .child(ModsFolderSync::new(&cluster))
+                .child(ModdedOverview {
+                    cluster_id: self.cluster_id,
+                    facts,
+                })
+                .into_element()
         }
     }
 }
@@ -122,7 +125,7 @@ impl Component for ModdedOverview {
                 let reader = overrides.read();
                 let state = reader.state();
                 let empty = HashMap::new();
-                indexed_mod_count(
+                enabled_mod_count(
                     content,
                     bundle_items,
                     state.ok().unwrap_or(&empty),
@@ -242,185 +245,29 @@ fn mod_count_state(failed: bool, loading: bool) -> ModCountState {
     }
 }
 
-struct CountedMod<'a> {
-    hash: Option<&'a str>,
-    identity: Option<(String, String)>,
-    bundled: bool,
-    visible_and_enabled: bool,
-}
-
-fn mod_identity(
-    meta: Option<&CachedPackageMeta>,
-    fallback_name: impl FnOnce() -> String,
-) -> Option<(String, String)> {
-    let meta = meta.filter(|meta| !meta.author.is_empty())?;
-    let name = if meta.name.is_empty() {
-        fallback_name()
-    } else {
-        meta.name.clone()
-    };
-    Some((
-        oneclient_common::strip_formatting(&name).to_lowercase(),
-        meta.author.to_lowercase(),
-    ))
-}
-
-/// Match the Mods list's bundle ownership and enabled state, keeping only the data used to count.
-fn indexed_mod_count(
+/// The same rows as the Mods list, so both always show the same number
+fn enabled_mod_count(
     content: &[LinkedArtifactInfo],
     bundles: &[BundleWithUpdateStatus],
     overrides: &HashMap<(String, String), String>,
     meta: &PackageMetaMap,
     shadowed: &DuplicateMods,
 ) -> usize {
-    let by_hash: HashMap<_, _> = content
+    let rows = bundle_packages(
+        content.to_vec(),
+        bundles,
+        overrides,
+        meta,
+        &HashSet::new(),
+        ContentType::Mod,
+    );
+    fold_mod_copies(rows, shadowed)
         .iter()
-        .map(|info| (info.hash.as_str(), info))
-        .collect();
-    let by_project: HashMap<_, _> = content
-        .iter()
-        .filter_map(|info| Some((info.project_id.as_deref()?, info)))
-        .collect();
-    let public: HashSet<_> = bundles
-        .iter()
-        .flat_map(|b| &b.files)
-        .filter(|(f, _)| !f.hidden && f.content_type() == ContentType::Mod)
-        .map(|(f, _)| f.kind.package_id())
-        .collect();
-    let declined: HashSet<_> = bundles
-        .iter()
-        .filter(|b| !b.taken)
-        .map(|b| b.archive.manifest.name.as_str())
-        .collect();
-    // Both disabled and removed prevent a default install when the file moved to another bundle.
-    let suppressed: HashSet<_> = overrides
-        .iter()
-        .filter(|((name, _), value)| {
-            !declined.contains(name.as_str())
-                && matches!(
-                    OverrideType::parse(value),
-                    Some(OverrideType::Disabled | OverrideType::Removed)
-                )
-        })
-        .map(|((_, pid), _)| pid.as_str())
-        .collect();
-    let mut ordered: Vec<_> = bundles.iter().collect();
-    ordered.sort_by_key(|bundle| {
-        (
-            !bundle.opted_in_types.contains(&ContentType::Mod),
-            !bundle.taken,
-        )
-    });
-
-    let mut seen = HashSet::new();
-    let mut mods = Vec::new();
-    for bundle in ordered {
-        let opted_in = bundle.opted_in_types.contains(&ContentType::Mod);
-        for (file, status) in &bundle.files {
-            if file.content_type() != ContentType::Mod {
-                continue;
-            }
-            let pid = file.kind.package_id();
-            if (file.hidden && public.contains(&pid)) || !seen.insert(pid.clone()) {
-                continue;
-            }
-            let installed = match &file.kind {
-                BundleFileKind::Managed { .. } => by_project
-                    .get(pid.as_str())
-                    .or_else(|| by_hash.get(pid.as_str())),
-                BundleFileKind::External { file, .. } => {
-                    let hash = match status {
-                        FileUpdateStatus::UpdateAvailable {
-                            installed_version_id,
-                            ..
-                        } => installed_version_id,
-                        _ => &file.sha1,
-                    };
-                    seen.insert(hash.clone());
-                    by_hash.get(hash.as_str())
-                }
-            }
-            .copied();
-            let enabled = installed.map_or_else(
-                || {
-                    let setting = overrides
-                        .get(&(bundle.archive.manifest.name.clone(), pid.clone()))
-                        .and_then(|value| OverrideType::parse(value))
-                        .or_else(|| {
-                            suppressed
-                                .contains(pid.as_str())
-                                .then_some(OverrideType::Disabled)
-                        });
-                    opted_in && oneclient_core::effective_enabled(file, setting)
-                },
-                |info| info.enabled,
-            );
-            mods.push(CountedMod {
-                hash: installed.map(|info| info.hash.as_str()),
-                identity: mod_identity(
-                    meta.get(&(file.kind.metadata_provider(), file.kind.metadata_id())),
-                    || file.display_name(),
-                ),
-                bundled: true,
-                visible_and_enabled: !file.hidden && enabled,
-            });
-        }
-    }
-
-    for info in content {
-        if seen.contains(&info.hash)
-            || info
-                .project_id
-                .as_ref()
-                .is_some_and(|pid| seen.contains(pid))
-        {
-            continue;
-        }
-        let key = (
-            info.provider.unwrap_or(ProviderId::Local),
-            info.project_id.as_ref().unwrap_or(&info.hash).clone(),
-        );
-        mods.push(CountedMod {
-            hash: Some(&info.hash),
-            identity: mod_identity(meta.get(&key), || {
-                info.display_name
-                    .as_ref()
-                    .unwrap_or(&info.file_name)
-                    .clone()
-            }),
-            bundled: false,
-            visible_and_enabled: info.enabled,
-        });
-    }
-
-    let present: HashSet<_> = mods.iter().filter_map(|item| item.hash).collect();
-    let mut ignored = HashSet::new();
-    let mut owns_copies = HashSet::new();
-    for (used, copies) in &shadowed.copies {
-        if present.contains(used.as_str()) {
-            for copy in copies.iter().filter(|hash| present.contains(hash.as_str())) {
-                ignored.insert(copy.as_str());
-                owns_copies.insert(used.as_str());
-            }
-        }
-    }
-    mods.retain(|item| !item.hash.is_some_and(|hash| ignored.contains(hash)));
-    // Hand-installed matches remain separate unless the loader explicitly skipped them.
-    // A bundle winner with actual copies also keeps its own row.
-    let hand_installed: HashSet<_> = mods
-        .iter()
-        .filter(|item| !item.bundled)
-        .filter_map(|item| item.identity.as_ref())
-        .collect();
-    mods.iter()
-        .filter(|item| {
-            item.visible_and_enabled
-                && (!item.bundled
-                    || item.hash.is_some_and(|hash| owns_copies.contains(hash))
-                    || !item
-                        .identity
-                        .as_ref()
-                        .is_some_and(|id| hand_installed.contains(id)))
+        .filter(|row| {
+            // A bundled copy still loads when the hand-installed one it sits under is off
+            std::iter::once(*row)
+                .chain(&row.copies)
+                .any(|row| row.opted_in && !row.deleted && !row.hidden && row.enabled)
         })
         .count()
 }
@@ -444,7 +291,9 @@ fn instance_facts(cluster: &Cluster) -> Vec<(&'static str, String)> {
                 .to_string()
         },
     );
-    let folder = if cluster.uses_dedicated_dir() {
+    let folder = if cluster.missing_shared_group().is_some() {
+        t("oneclient.cluster.settings.dedicated_dir.missing")
+    } else if cluster.uses_dedicated_dir() {
         t("oneclient.cluster.overview.facts.folder.dedicated")
     } else {
         t("oneclient.cluster.overview.facts.folder.shared")
@@ -547,11 +396,10 @@ mod tests {
     }
 
     #[test]
-    fn indexed_count_matches_mods_for_hand_installed_copies_and_bundle_overrides() {
-        use crate::view::app::cluster::mods::fold_mod_copies;
-        use crate::view::app::cluster::package_manager::bundle_packages;
+    fn mod_count_folds_hand_installed_copies_and_bundle_overrides() {
         use crate::view::onboarding::test_support::{archive, file};
-        use oneclient_core::SeenStatus;
+        use oneclient_content::packages::{CachedPackageMeta, ProviderId};
+        use oneclient_core::{FileUpdateStatus, SeenStatus};
 
         let linked = |hash: &str| LinkedArtifactInfo {
             hash: hash.into(),
@@ -624,24 +472,30 @@ mod tests {
             })
             .collect();
 
-        let check = |shadowed: &DuplicateMods, expected: usize| {
-            let rows = bundle_packages(
-                content.to_vec(),
+        let mut off = linked("hand-one");
+        off.enabled = false;
+        assert_eq!(
+            enabled_mod_count(
+                &[off],
                 &bundles,
                 &overrides,
                 &meta,
-                &HashSet::new(),
-                ContentType::Mod,
-            );
-            let folded = fold_mod_copies(rows, shadowed);
-            let list_count = folded
-                .iter()
-                .filter(|row| row.opted_in && !row.deleted && !row.hidden && row.enabled)
-                .count();
-            assert_eq!(list_count, expected);
+                &DuplicateMods::default()
+            ),
+            enabled_mod_count(
+                &[linked("hand-one")],
+                &bundles,
+                &overrides,
+                &meta,
+                &DuplicateMods::default()
+            ),
+            "the bundled copy still loads while the hand-installed one is off"
+        );
+
+        let check = |shadowed: &DuplicateMods, expected: usize| {
             assert_eq!(
-                indexed_mod_count(&content, &bundles, &overrides, &meta, shadowed),
-                list_count
+                enabled_mod_count(&content, &bundles, &overrides, &meta, shadowed),
+                expected
             );
         };
         let mut shadowed = DuplicateMods::default();

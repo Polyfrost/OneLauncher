@@ -293,7 +293,7 @@ impl PillTrack {
             let delta = along - held.start;
             let lateral = (cross - held.pointer_cross).abs();
             if held.delta.is_none() && lateral > 4. && lateral > delta.abs() {
-                drag.set(None);
+                // Not a drag along the track, but still a click if it ends on the same option
                 return;
             }
             if held.delta.is_some() || delta.abs() >= 4. {
@@ -343,7 +343,8 @@ impl PillTrack {
             if viewport.is_some_and(|(top, bottom)| along < top || along > bottom) {
                 return;
             }
-            if held.delta.is_some() {
+            // With one option every release is nearest to it, so it has to end on it
+            if held.delta.is_some() && slots.len() > 1 {
                 if let Some(index) = nearest(slots, start.center() + along - held.start, viewport) {
                     select(index);
                 }
@@ -789,6 +790,84 @@ mod tests {
         let (resized_revision, resized, _) = snapshot();
         assert!(resized_revision > revision);
         assert_eq!(resized.end - resized.start, 30.);
+    }
+
+    #[test]
+    fn a_small_sideways_slip_still_clicks() {
+        use freya_testing::TestingRunner;
+        use std::{cell::Cell, rc::Rc, time::Duration};
+
+        let selected = Rc::new(Cell::new(None));
+        let sample = selected.clone();
+        let (mut runner, ()) = TestingRunner::new(
+            move || {
+                crate::hooks::use_provide_station(crate::state::AppState::default);
+                let track = use_vertical_pill_track(2);
+                let sample = sample.clone();
+                track
+                    .events(rect().width(Size::px(100.)), move |index| {
+                        sample.set(Some(index));
+                    })
+                    .children((0..2).map(|index| {
+                        let option = rect().width(Size::fill()).height(Size::px(20.));
+                        track.option(option, index, true).into_element()
+                    }))
+            },
+            (220., 180.).into(),
+            |_| (),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 8);
+
+        for (release, expected) in [((58., 31.), Some(1)), ((160., 31.), None)] {
+            selected.set(None);
+            runner.move_cursor((50., 30.));
+            runner.press_cursor((50., 30.));
+            runner.move_cursor(release);
+            runner.release_cursor(release);
+            runner.poll_n(Duration::ZERO, 2);
+            assert_eq!(selected.get(), expected);
+        }
+    }
+
+    #[test]
+    fn dragging_off_a_lone_option_does_not_click_it() {
+        use freya_testing::TestingRunner;
+        use std::{cell::Cell, rc::Rc, time::Duration};
+
+        let clicks = Rc::new(Cell::new(0));
+        let sample = clicks.clone();
+        let (mut runner, ()) = TestingRunner::new(
+            move || {
+                crate::hooks::use_provide_station(crate::state::AppState::default);
+                let track = use_vertical_pill_track(1);
+                let sample = sample.clone();
+                rect().padding(Gaps::new(100., 0., 0., 0.)).child(
+                    track
+                        .events(rect().width(Size::px(100.)), move |_| {
+                            sample.set(sample.get() + 1);
+                        })
+                        .child(track.option(
+                            rect().width(Size::fill()).height(Size::px(30.)),
+                            0,
+                            true,
+                        )),
+                )
+            },
+            (220., 180.).into(),
+            |_| (),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 8);
+
+        for (release, expected) in [((50., 20.), 0), ((50., 125.), 1)] {
+            runner.move_cursor((50., 115.));
+            runner.press_cursor((50., 115.));
+            runner.move_cursor(release);
+            runner.release_cursor(release);
+            runner.poll_n(Duration::ZERO, 2);
+            assert_eq!(clicks.get(), expected);
+        }
     }
 
     #[test]

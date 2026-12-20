@@ -202,14 +202,7 @@ pub(crate) fn section_with_action(
                 .width(Size::fill())
                 .content(Content::Flex)
                 .cross_align(Alignment::Center)
-                .child(
-                    label()
-                        .text(title.to_string())
-                        .width(Size::flex(1.))
-                        .font_size(text_size(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .color(colors::fg_primary()),
-                )
+                .child(super::section_text(title).width(Size::flex(1.)))
                 .maybe_child(action),
         )
         .child(body)
@@ -713,46 +706,47 @@ fn miniature(theme: &Theme, pixel: bool, dense: bool, manage: bool) -> Element {
             }),
         );
 
-    let instance =
-        glass::panel(
-            rect().corner_radius(radius(8.)),
-            theme,
-            8. * theme.radius_scale,
-            palette.card.0,
-        )
-        .horizontal()
-        .width(Size::fill())
-        .height(Size::flex(1.))
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(6.)
-        // Keeps the labels and the Play button off the panel's rounded edge
-        .padding(Gaps::new_symmetric(0., if dense { 7. } else { 9. }))
-        .maybe(!theme.liquid_glass, |el| {
-            el.border(border_all_color(1., palette.border.0))
-        })
-        .maybe_child((!dense).then(|| {
-            rect()
-                .width(Size::px(30.))
-                .height(Size::px(30.))
-                .center()
-                .corner_radius(radius(6.))
-                .background(colors::brand_for(theme).with_a(60))
-                .child(theme_icon(theme, "cube-01", 16., colors::brand_for(theme)))
-                .into_element()
-        }))
-        .child(
-            rect()
-                .vertical()
-                .width(Size::flex(1.))
-                .overflow(Overflow::Clip)
-                .spacing(if pixel { 1. } else { 2. })
-                .child(text("Survival", body_size, palette.text.0))
-                .maybe_child((!dense).then(|| {
-                    text("26.1 Fabric", meta_size, palette.text_secondary.0).into_element()
-                })),
-        )
-        .child(play_button(theme, pixel, dense));
+    let instance = glass::panel(
+        rect().corner_radius(radius(8.)),
+        theme,
+        8. * theme.radius_scale,
+        palette.card.0,
+    )
+    .horizontal()
+    .width(Size::fill())
+    .height(Size::flex(1.))
+    .content(Content::Flex)
+    .cross_align(Alignment::Center)
+    .spacing(6.)
+    // Keeps the labels and the Play button off the panel's rounded edge
+    .padding(Gaps::new_symmetric(0., if dense { 7. } else { 9. }))
+    .maybe(!theme.liquid_glass, |el| {
+        el.border(border_all_color(1., palette.border.0))
+    })
+    // Setup's cards can be half as wide as the ones in Settings, leaving no room for an icon
+    .maybe_child((manage && !dense).then(|| {
+        rect()
+            .width(Size::px(30.))
+            .height(Size::px(30.))
+            .center()
+            .corner_radius(radius(6.))
+            .background(colors::brand_for(theme).with_a(60))
+            .child(theme_icon(theme, "cube-01", 16., colors::brand_for(theme)))
+            .into_element()
+    }))
+    .child(
+        rect()
+            .vertical()
+            .width(Size::flex(1.))
+            .overflow(Overflow::Clip)
+            .spacing(if pixel { 1. } else { 2. })
+            .child(text("Modded", body_size, palette.text.0))
+            .maybe_child(
+                (!dense)
+                    .then(|| text("Fabric", meta_size, palette.text_secondary.0).into_element()),
+            ),
+    )
+    .child(play_button(theme, pixel, dense));
 
     rect()
         .background(palette.page.0)

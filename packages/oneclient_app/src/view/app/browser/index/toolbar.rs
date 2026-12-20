@@ -327,10 +327,6 @@ mod toolbar_tests {
             || {
                 crate::hooks::use_provide_station(crate::state::AppState::default);
                 results_toolbar(
-                    10,
-                    1,
-                    Some(1),
-                    false,
                     use_state(|| SearchSort::Relevance),
                     Some(use_state(|| None)),
                     Some(use_state(|| None)),

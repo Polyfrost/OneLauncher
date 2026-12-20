@@ -25,8 +25,8 @@ use crate::{Actions, utils};
 
 use super::super::folder_list::{
     CONTROL_H, SELECTION_COUNT_W, content_area, content_empty, content_grid, content_loading,
-    content_scroll, content_toolbar, layout_toggle, open_folder_action, open_folder_button,
-    selection_action, toolbar_action, toolbar_secondary,
+    content_scroll, content_toolbar, folder_hint, layout_toggle, open_folder_action,
+    open_folder_button, selection_action, toolbar_action, toolbar_secondary,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -232,6 +232,7 @@ impl Bulk {
                 .color(colors::fg_secondary())
                 .into_element(),
             selection_action(toggle_icon, toggle_label.to_string(), Some(122.))
+                .enabled(!self.order.is_empty())
                 .on_press(move |_| selection.toggle_all(&order))
                 .into_element(),
             selection_action(
@@ -356,11 +357,7 @@ fn folder_tip(content_type: ContentType, shared: bool) -> String {
         ContentType::ResourcePack => "oneclient.cluster.folder.tip.textures",
         _ => "oneclient.cluster.folder.tip.mods",
     });
-    if shared {
-        format!("{scope} {}", t("oneclient.cluster.folder.tip.shared"))
-    } else {
-        scope.to_string()
-    }
+    folder_hint(scope, shared)
 }
 
 pub(super) struct Scope {
@@ -465,7 +462,7 @@ fn add_button(
     dispatch: Actions,
 ) -> Element {
     if local_tab {
-        import_button(cluster_id, content_type, dispatch, true).into_element()
+        import_button(cluster_id, content_type, dispatch).into_element()
     } else {
         toolbar_action(
             IconType::Plus,
@@ -476,20 +473,12 @@ fn add_button(
     }
 }
 
-fn import_button(
-    cluster_id: i64,
-    content_type: ContentType,
-    dispatch: Actions,
-    primary: bool,
-) -> Button {
-    let icon = IconType::FilePlus02;
-    let text = t("oneclient.cluster.package_manager.add_from_file");
-    let button = if primary {
-        toolbar_action(icon, text)
-    } else {
-        toolbar_secondary(icon, text)
-    };
-    button.on_press(move |_| import_from_file(cluster_id, content_type, dispatch.clone()))
+fn import_button(cluster_id: i64, content_type: ContentType, dispatch: Actions) -> Button {
+    toolbar_action(
+        IconType::FilePlus02,
+        t("oneclient.cluster.package_manager.add_from_file"),
+    )
+    .on_press(move |_| import_from_file(cluster_id, content_type, dispatch.clone()))
 }
 
 pub(crate) fn copy_list_button(
@@ -837,6 +826,7 @@ pub(super) struct ContentBox {
     notices: Vec<String>,
     loading: bool,
     folder: Option<PathBuf>,
+    reset_key: u64,
 }
 
 impl ContentBox {
@@ -867,7 +857,14 @@ impl ContentBox {
             notices: Vec::new(),
             loading: false,
             folder: None,
+            reset_key: 0,
         }
+    }
+
+    /// The list returns to its top when this changes
+    pub(super) fn reset_key(mut self, key: u64) -> Self {
+        self.reset_key = key;
+        self
     }
 
     pub(super) fn notices(mut self, notices: Vec<String>) -> Self {
@@ -1049,6 +1046,7 @@ impl Component for ContentBox {
                     header,
                 ),
             }
+            .reset_key(self.reset_key)
             .initial_viewport(initial_viewport)
             .into_element()
         });
@@ -1245,31 +1243,6 @@ impl Component for ContentBox {
     }
 }
 
-pub(crate) fn empty_shell(icon: IconType) -> Rect {
-    rect()
-        .vertical()
-        .width(Size::fill())
-        .height(Size::fill())
-        .center()
-        .padding(Gaps::new_all(48.))
-        .spacing(8.)
-        .child(Icon::new(icon).size(28.).color(colors::fg_secondary()))
-}
-
-pub(crate) fn empty_title(text: impl Into<String>) -> impl IntoElement {
-    label()
-        .text(text.into())
-        .font_size(text_size(14.))
-        .color(colors::fg_secondary())
-}
-
-pub(crate) fn empty_hint(text: impl Into<String>) -> impl IntoElement {
-    label()
-        .text(text.into())
-        .font_size(text_size(12.))
-        .color(colors::fg_secondary())
-}
-
 /// The page's own icon, the one its rail entry uses
 fn content_icon(content_type: ContentType) -> IconType {
     match content_type {
@@ -1384,7 +1357,7 @@ fn local_empty(
                 .into_element(),
         );
     }
-    actions.push(import_button(cluster_id, content_type, dispatch, true).into_element());
+    actions.push(import_button(cluster_id, content_type, dispatch).into_element());
     actions.push(open_folder_button(folder));
 
     content_empty(

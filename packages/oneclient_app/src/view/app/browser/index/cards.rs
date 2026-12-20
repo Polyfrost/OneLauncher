@@ -683,7 +683,7 @@ impl Component for InstallButton {
         }
         .map(|v| v.version_id.clone());
         let is_datapack = self.content_type == ContentType::DataPack;
-        let mut world_prompt = use_state(|| None::<(String, crate::install::IncompatibleMode)>);
+        let mut world_prompt = use_state(|| None::<String>);
         let mut modpack_prompt = use_state(|| false);
         let mut choices = use_state(Vec::new);
         let mut install_target = use_consume::<State<Option<BrowseInstallPicker>>>();
@@ -754,6 +754,7 @@ impl Component for InstallButton {
                                 project_id: project_id.clone(),
                                 project_name: self.project_name.clone(),
                                 version: None,
+                                keep_installed: true,
                             },
                             on_close: (move |()| install_target.set(None)).into(),
                         };
@@ -775,8 +776,7 @@ impl Component for InstallButton {
                                     },
                                 );
                             } else if is_datapack {
-                                world_prompt
-                                    .set(Some((version_id, crate::install::IncompatibleMode::Ask)));
+                                world_prompt.set(Some(version_id));
                             } else if is_modpack {
                                 let picks = minecraft_choices(&versions, target_version.as_deref());
                                 if picks.len() > 1 {
@@ -898,19 +898,6 @@ pub(super) fn ownership_banner(on_retry: EventHandler<()>) -> Element {
         .into_element()
 }
 
-pub(super) fn empty_state() -> impl IntoElement {
-    rect()
-        .width(Size::fill())
-        .height(Size::fill())
-        .center()
-        .child(
-            label()
-                .text(t("oneclient.browser.index.no_results"))
-                .font_size(text_size(14.))
-                .color(colors::fg_secondary()),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,7 +921,6 @@ mod tests {
                     removed: false,
                 }),
             }],
-            unversioned_enabled: None,
         };
         let waiting = card_installed(&installed, 7);
         assert_eq!(waiting.source, InstallSource::Bundled);

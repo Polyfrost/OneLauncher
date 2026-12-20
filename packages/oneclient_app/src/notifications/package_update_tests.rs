@@ -394,6 +394,35 @@ fn a_toast_only_notice_is_dropped_when_its_toast_is_dismissed() {
 }
 
 #[test]
+fn a_reset_keeps_the_undo_of_packs_it_leaves_installed() {
+    use oneclient_content::packages::{ContentType, ProviderId};
+    let undo = |content_type| {
+        crate::install::InstallUndo::new(
+            3,
+            vec![oneclient_core::install::UndoPackage {
+                provider: ProviderId::Modrinth,
+                project_id: "project".into(),
+                hash: "hash".into(),
+                name: "Package".into(),
+                content_type,
+                added_at: "now".into(),
+            }],
+        )
+    };
+    for keep_packs in [true, false] {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+        let removed = state.push_custom(&mut inbox, undo_spec(&undo(ContentType::Mod)));
+        let shader = state.push_custom(&mut inbox, undo_spec(&undo(ContentType::Shader)));
+
+        state.consume_cluster_undos(&mut inbox, 3, keep_packs);
+
+        assert!(!inbox.iter().any(|entry| entry.id == removed));
+        assert_eq!(inbox.iter().any(|entry| entry.id == shader), keep_packs);
+    }
+}
+
+#[test]
 fn deleting_an_instance_consumes_only_its_undos() {
     let mut state = NotificationState::default();
     let mut inbox = Vec::new();
@@ -404,7 +433,7 @@ fn deleting_an_instance_consumes_only_its_undos() {
     let kept = state.push_custom(&mut inbox, undo_spec(&other));
     let regular = state.push_custom(&mut inbox, spec("Regular notice"));
 
-    state.consume_cluster_undos(&mut inbox, 3);
+    state.consume_cluster_undos(&mut inbox, 3, false);
 
     for id in [original, retry] {
         assert!(!inbox.iter().any(|entry| entry.id == id));

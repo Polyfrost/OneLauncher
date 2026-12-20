@@ -8,7 +8,7 @@ use freya::{
     prelude::*,
 };
 
-use crate::hooks::use_overlay_claim_when;
+use crate::hooks::use_popup_claim_when;
 use crate::theme::{colors, rounded};
 
 const SCRIM_ALPHA: f32 = 90.;
@@ -121,8 +121,6 @@ pub(super) fn popup_animations_enabled() -> bool {
 /// Chrome shared by the panels anchored inside an [`OverlayPopup`]. The caller
 /// owns the size, padding and children.
 pub fn popup_surface() -> Rect {
-    let theme = colors::active_theme();
-    let radius = crate::theme::rounded_px(PANEL_RADIUS_PX);
     let rect = rect()
         .vertical()
         .corner_radius(rounded(PANEL_RADIUS_PX))
@@ -133,9 +131,8 @@ pub fn popup_surface() -> Rect {
             0.,
             Color::from_argb(120, 0, 0, 0),
         )));
-    if theme.liquid_glass {
-        let tint = colors::card().with_a(if theme.colors.light { 178 } else { 163 });
-        crate::theme::glass::panel(rect, &theme, radius, tint)
+    if colors::active_theme().liquid_glass {
+        crate::theme::glass::popup_panel(rect, PANEL_RADIUS_PX, colors::card())
     } else {
         rect.border(
             Border::new()
@@ -418,7 +415,7 @@ impl Component for OverlayPopup {
     }
 
     fn render(&self) -> impl IntoElement {
-        use_overlay_claim_when(!self.page);
+        use_popup_claim_when(!self.page, !self.positioned);
 
         let a11y_id = use_a11y();
         let window = Platform::get().current_window();

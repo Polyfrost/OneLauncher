@@ -9,7 +9,7 @@ use oneclient_core::clusters::Cluster;
 use freya::elements::image::{AspectRatio, ImageCover, ImageHandle, image};
 
 use super::cluster_menu::{
-    InstanceOverviewButton, InstanceOverviewSurface, cluster_title, use_instance_menu_trigger,
+    InstanceOverviewButton, InstanceOverviewSurface, use_instance_menu_trigger,
 };
 use super::dynamic_art::use_art_bytes;
 use super::local_image::decode;
@@ -28,7 +28,7 @@ use crate::utils::{builtin_oneclient_title, sort_clusters_for_home};
 const ROW_HEIGHT_PX: f32 = 208.0;
 const CARD_GAP_PX: f32 = 24.0;
 const MORE_TILE_WIDTH_PX: f32 = 96.0;
-const MIN_CARD_WIDTH_PX: f32 = 300.0;
+const MIN_CARD_WIDTH_PX: f32 = 280.0;
 const MAX_CARD_WIDTH_PX: f32 = 480.0;
 const CARD_MS: u64 = 460;
 const STAGGER_MS: u64 = 85;
@@ -185,7 +185,7 @@ impl Component for ClusterCard {
 
         let branded_title = builtin_oneclient_title(&self.cluster);
         let branded = branded_title.is_some();
-        let title = branded_title.unwrap_or_else(|| cluster_title(&self.cluster));
+        let title = branded_title.unwrap_or_else(|| self.cluster.display_name());
 
         let cluster_id = self.cluster.id;
         let mut target = ClusterMenuTarget::for_cluster(&self.cluster, true);

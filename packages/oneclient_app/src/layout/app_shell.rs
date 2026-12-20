@@ -103,10 +103,23 @@ impl Component for AppShell {
             .find(|(_, s)| **s == LaunchStage::Running)
             .map(|(id, _)| *id);
 
+        // A page that opens by itself, such as the game log, would take the keyboard and
+        // clicks from an open navbar panel and leave it stuck on top
+        let panels = dispatch.clone();
+        use_side_effect_with_deps(&route, move |_| {
+            panels.close_notification_center();
+            panels.close_control_center();
+            panels.close_account_switcher();
+        });
+
         // Peeked so turning the setting back on mid-game doesn't yank the view
         let station = use_dispatch().station();
+        let dialog_claims = wheel_claims.clone();
         use_side_effect_with_deps(&running_cluster, move |running| {
-            let open_log = station.peek().settings.settings.open_game_log_on_launch;
+            let app = station.peek();
+            // A dialog, such as New Instance, keeps the page under it
+            let open_log =
+                app.settings.settings.open_game_log_on_launch && !dialog_claims.any_dialog();
             if let Some(cluster_id) = *running
                 && open_log
             {

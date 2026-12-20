@@ -6,7 +6,7 @@ use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_core::{DataPackInfo, PackIcon};
 
-use crate::components::{CardLayout, ContextMenu, Dropdown, Icon, IconType};
+use crate::components::{CardLayout, ContextMenu, Dropdown, Icon, IconType, reset_key_for};
 use crate::hooks::{
     add_world_datapacks, delete_world_datapack, query_is_loading, spawn_world_task,
     try_cluster_worlds, try_world_datapacks, use_cluster, use_cluster_worlds, use_datapack_world,
@@ -138,6 +138,7 @@ impl Component for ClusterDataPacks {
                     |_| rect().into_element(),
                     Some(empty),
                     Vec::new(),
+                    0,
                 ))
                 .into_element();
         };
@@ -317,6 +318,7 @@ impl Component for ClusterDataPacks {
                 row,
                 Some(empty),
                 Vec::new(),
+                reset_key_for((&world, &needle)),
             ))
             .maybe_child(menu_overlay)
             .maybe_child(confirm_overlay)

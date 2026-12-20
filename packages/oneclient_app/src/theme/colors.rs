@@ -16,6 +16,8 @@ thread_local! {
     static ACTIVE: RefCell<Option<Rc<Theme>>> = const { RefCell::new(None) };
     static PREVIEW: RefCell<Option<Rc<Theme>>> = const { RefCell::new(None) };
     static ACCENT: Cell<Option<Rgb>> = const { Cell::new(None) };
+    /// The other variant's text once looked up, until the theme changes
+    static OTHER_TEXT: Cell<Option<Option<Rgb>>> = const { Cell::new(None) };
 }
 
 type Rgb = (u8, u8, u8);
@@ -127,16 +129,19 @@ fn bump_revision() {
 
 pub fn apply(theme: &str, accent: Option<&str>) {
     ACTIVE.set(Some(resolve_theme(theme)));
+    OTHER_TEXT.set(None);
     ACCENT.set(accent.and_then(parse_hex));
 }
 
 pub(super) fn refresh_active() {
     ACTIVE.set(ACTIVE.with_borrow(|theme| theme.as_ref().map(|theme| resolve_theme(&theme.id))));
+    OTHER_TEXT.set(None);
     bump_revision();
 }
 
 pub fn preview(theme: Option<Theme>) {
     PREVIEW.set(theme.map(Rc::new));
+    OTHER_TEXT.set(None);
     bump_revision();
 }
 
@@ -220,10 +225,17 @@ fn variant_text(light: bool, fallback: Rgb) -> Rgb {
     if theme.colors.light == light {
         return theme.colors.text.rgb();
     }
-    counterpart(&theme.id)
-        .map(|id| resolve_theme(&id))
-        .filter(|other| other.colors.light == light)
-        .map_or(fallback, |other| other.colors.text.rgb())
+    OTHER_TEXT
+        .get()
+        .unwrap_or_else(|| {
+            let text = counterpart(&theme.id)
+                .map(|id| resolve_theme(&id))
+                .filter(|other| other.colors.light == light)
+                .map(|other| other.colors.text.rgb());
+            OTHER_TEXT.set(Some(text));
+            text
+        })
+        .unwrap_or(fallback)
 }
 
 /// Light text for dark backgrounds

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -79,6 +80,11 @@ impl SettingsCategory {
     }
 }
 
+thread_local! {
+    /// Java and Browse open from a tab here, and Back should return to it
+    static LAST_CATEGORY: Cell<Option<(i64, SettingsCategory)>> = const { Cell::new(None) };
+}
+
 #[derive(PartialEq)]
 pub struct ClusterSettings {
     pub cluster_id: i64,
@@ -86,9 +92,15 @@ pub struct ClusterSettings {
 
 impl Component for ClusterSettings {
     fn render(&self) -> impl IntoElement {
-        let category = use_state(|| SettingsCategory::Instance);
-        let active = category();
         let cluster_id = self.cluster_id;
+        let category = use_state(|| {
+            LAST_CATEGORY
+                .get()
+                .filter(|(id, _)| *id == cluster_id)
+                .map_or(SettingsCategory::Instance, |(_, category)| category)
+        });
+        let active = category();
+        LAST_CATEGORY.set(Some((cluster_id, active)));
         let global = use_settings_snapshot().settings.global_game_settings;
 
         let cluster = use_cluster(cluster_id);
@@ -150,7 +162,7 @@ impl Component for ClusterSettings {
 
         let instance_row = {
             InstanceRow {
-                display_name: crate::utils::instance_display_name(&cluster),
+                display_name: cluster.display_name(),
                 facts: InstanceFacts {
                     cluster_id,
                     name: cluster.name.clone(),
@@ -777,7 +789,7 @@ impl Component for ExportRow {
             .vertical()
             .width(Size::fill())
             .child(settings_row(
-                IconType::Users01,
+                IconType::Share01,
                 t("oneclient.cluster.settings.export.title"),
                 t("oneclient.cluster.settings.export.description"),
                 button,
@@ -1146,7 +1158,7 @@ impl Component for DirTargetRow {
             t("oneclient.cluster.settings.dedicated_dir.title"),
             match &self.target {
                 DirTarget::Shared(Some(group)) if missing => tf(
-                    "oneclient.cluster.settings.dedicated_dir.missing_hint",
+                    "oneclient.cluster.settings.dedicated_dir.missing_here",
                     &[group],
                 ),
                 _ => t("oneclient.cluster.settings.dedicated_dir.description").to_string(),

@@ -22,7 +22,7 @@ pub async fn cluster_display_name(
     oneclient_core::clusters::ClusterManager::new(services.db.clone())
         .get(cluster_id)
         .await
-        .map(|cluster| crate::utils::instance_display_name(&cluster))
+        .map(|cluster| cluster.display_name())
         .unwrap_or_else(|_| instance_fallback(cluster_id))
 }
 
@@ -217,7 +217,7 @@ pub(crate) async fn install_notification(
 ) -> NotificationSpec {
     let destination = if install.undo.is_some() {
         match state.clusters.get(cluster_id).await {
-            Ok(cluster) => Some(crate::utils::instance_display_name(&cluster)),
+            Ok(cluster) => Some(cluster.display_name()),
             Err(oneclient_cluster::ClusterError::NotFound(_)) => None,
             Err(err) => {
                 tracing::warn!(cluster_id, %err, "could not read install destination");
@@ -273,7 +273,7 @@ pub struct UndoReport {
     pub target_removed: bool,
     /// Names, in the order they were taken out
     pub removed: Vec<String>,
-    /// Dependencies something else now needs or that changed since the install
+    /// Dependencies something else now needs
     pub kept: Vec<String>,
     pub error: Option<String>,
 }
@@ -285,7 +285,7 @@ pub async fn undo_install(state: &LauncherState, undo: &InstallUndo) -> UndoRepo
         target: undo.target_name().to_string(),
         ..UndoReport::default()
     };
-    let result = remove_install_group(undo, &content, &mut report).await;
+    let result = remove_install_group(undo, &content, &state.games, &mut report).await;
     if let Err(err) = &result {
         tracing::warn!(cluster_id = undo.cluster_id, %err, "failed to undo a package install");
     }
@@ -324,6 +324,7 @@ fn undo_failure_message(result: anyhow::Result<()>, link: anyhow::Result<bool>) 
 async fn remove_install_group(
     undo: &InstallUndo,
     content: &oneclient_content::ContentCtx,
+    games: &oneclient_core::game::GameProcessManager,
     report: &mut UndoReport,
 ) -> anyhow::Result<()> {
     use oneclient_content::{bundles, packages};
@@ -338,11 +339,27 @@ async fn remove_install_group(
     }
 
     // Don't undo a dependency between resolution and linking in this instance.
-    let _instance = oneclient_content::packages::instance_package_guard(cluster_id).await;
+    let Some(_instance) = packages::idle_instance_package_guard(cluster_id).await else {
+        anyhow::bail!(t("oneclient.actions.undo.busy"));
+    };
     // Provider requests can be slow. Backfill before taking the global guard, then
     // verify that every currently linked remote package can be checked.
-    packages::ensure_cluster_dependencies(cluster_id, content).await?;
-    let _exclusive = packages::exclusive_package_mutation_guard().await;
+    // Whatever an unreachable provider leaves missing is refused below.
+    if let Ok(checked) = tokio::time::timeout(
+        packages::dependents::BACKFILL_BUDGET,
+        packages::ensure_cluster_dependencies(cluster_id, content),
+    )
+    .await
+    {
+        checked?;
+    }
+    let Some(_exclusive) = packages::try_exclusive_package_mutation_guard() else {
+        anyhow::bail!(t("oneclient.actions.undo.busy"));
+    };
+    // A starting game has its folder filled before its session is on record
+    if games.is_active(cluster_id) && !games.is_running(cluster_id) {
+        anyhow::bail!(t("oneclient.actions.undo.starting"));
+    }
 
     let mut candidates = HashSet::new();
     for package in &undo.packages {
@@ -363,6 +380,7 @@ async fn remove_install_group(
         anyhow::bail!(t("oneclient.actions.undo.dependencies_unverified"));
     }
 
+    let removable = candidates.clone();
     // Each retained library can itself have both provider and local requirements.
     let mut local = None;
     let blocked = loop {
@@ -422,8 +440,10 @@ async fn remove_install_group(
             .into_iter()
             .map(|package| package.name.clone())
             .collect();
+        // One that was removed or changed since the install was not kept for anything
         report.kept = keep
             .into_iter()
+            .filter(|package| removable.contains(package.hash.as_str()))
             .map(|package| package.name.clone())
             .collect();
     }

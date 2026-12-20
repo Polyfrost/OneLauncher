@@ -12,6 +12,15 @@ use freya::torin::geometry::Point2D;
 use super::home_stack::{EDGE_SETTLE, WheelEdgeChain, page_key_is_down};
 use crate::theme::{colors, rounded};
 
+/// A [`ScrollArea::reset_key`] that starts a list over when its search or filter changes
+pub fn reset_key_for(shown: impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    shown.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum PrimaryList {
     Browse,

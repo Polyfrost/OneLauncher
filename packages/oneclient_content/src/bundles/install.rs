@@ -6,8 +6,8 @@ use oneclient_db::dao::applied_migration as migration_dao;
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
-use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 use oneclient_db::models::OverrideType;
+use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 
 use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
@@ -368,7 +368,7 @@ pub async fn install_package_from_bundle(
             let version =
                 resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
 
-            let (artifact, _, _) = PackageStore::install_to_cluster_recording_link(
+            let (artifact, _, _) = PackageStore::install_to_cluster_inner(
                 *provider,
                 &project,
                 &version,
@@ -376,6 +376,7 @@ pub async fn install_package_from_bundle(
                 skip_compatibility,
                 false,
                 Some(&meta),
+                false,
                 child,
                 ctx,
             )
@@ -1569,6 +1570,25 @@ pub async fn enabled_bundle_projects(
     Ok(projects)
 }
 
+/// The content type of a package the cluster's bundles offer
+pub async fn bundle_package_type(
+    cluster_id: i64,
+    package_id: &str,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<ContentType>> {
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
+    let archives = bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    Ok(archives
+        .iter()
+        .flat_map(|archive| &archive.manifest.files)
+        .find(|file| file.kind.package_id() == package_id)
+        .map(BundleFile::content_type))
+}
+
 pub(crate) async fn bundle_cluster(
     cluster_id: i64,
     ctx: &ContentCtx,
@@ -1819,10 +1839,12 @@ pub async fn can_undo_artifact(
     added_at: &str,
     ctx: &ContentCtx,
 ) -> ContentResult<bool> {
-    Ok(artifact_dao::matches_manual_artifact_link(&ctx.db, cluster_id, hash, added_at).await?
-        && clusters_sharing_artifact(cluster_id, hash, ctx)
-            .await?
-            .is_none_or(|count| count <= 1))
+    Ok(
+        artifact_dao::matches_manual_artifact_link(&ctx.db, cluster_id, hash, added_at).await?
+            && clusters_sharing_artifact(cluster_id, hash, ctx)
+                .await?
+                .is_none_or(|count| count <= 1),
+    )
 }
 
 /// The caller holds the exclusive package mutation guard through planning and
@@ -1846,7 +1868,8 @@ pub async fn detach_undo_artifacts(
                 staged.stage(&cluster, &link, content_type, ctx).await?;
             }
             ContentResult::Ok(())
-        }.await;
+        }
+        .await;
         if let Err(err) = prepared {
             staged.rollback().await;
             return Err(err);

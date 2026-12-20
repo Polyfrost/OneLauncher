@@ -96,9 +96,10 @@ async fn undo_removes_unused_mods_and_keeps_the_local_dependency_chain() {
         });
     }
     let undo = InstallUndo::new(id, packages);
+    let games = oneclient_core::game::GameProcessManager::new();
     // Identical bytes without an ownership record are still user files.
     assert!(
-        remove_install_group(&undo, &ctx, &mut UndoReport::default())
+        remove_install_group(&undo, &ctx, &games, &mut UndoReport::default())
             .await
             .is_err()
     );
@@ -119,7 +120,15 @@ async fn undo_removes_unused_mods_and_keeps_the_local_dependency_chain() {
     )
     .await;
     let mut report = UndoReport::default();
-    remove_install_group(&undo, &ctx, &mut report)
+    games.set_stage(id, oneclient_events::LaunchStage::Checking);
+    assert!(
+        remove_install_group(&undo, &ctx, &games, &mut report)
+            .await
+            .is_err(),
+        "the starting game has already been given its mods"
+    );
+    games.remove(id);
+    remove_install_group(&undo, &ctx, &games, &mut report)
         .await
         .unwrap();
     assert_eq!(report.removed, ["target", "unused"]);

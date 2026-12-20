@@ -241,6 +241,11 @@ impl Component for ContextMenu {
                             }
                             Key::Named(NamedKey::Home) => 0,
                             Key::Named(NamedKey::End) => count - 1,
+                            // Moves focus itself. The row it lands on takes over from there
+                            Key::Named(NamedKey::Tab) => {
+                                keyboard.set_if_modified(None);
+                                return;
+                            }
                             _ => return,
                         };
                         event.prevent_default();
@@ -306,24 +311,32 @@ impl Component for ContextMenuRow {
                 id.request_focus();
             }
         });
+        let mut keyboard = self.keyboard;
+        let index = self.index;
+        let focused = focus() == Focus::Keyboard;
+        use_side_effect_with_deps(&focused, move |focused| {
+            if *focused && keyboard.peek().is_none() {
+                keyboard.set(Some(index));
+            }
+        });
         let on_select = self.on_select.clone();
         let on_close = self.on_close.clone();
 
-        let color = if self.danger {
-            colors::danger()
-        } else {
-            colors::fg_primary()
-        };
         let highlight = if self.danger {
             colors::danger()
         } else {
             colors::brand()
         };
-        let mut keyboard = self.keyboard;
         let highlighted = if keyboard.read().is_some() {
             is_key_target
         } else {
-            hovered() || focus() == Focus::Keyboard
+            hovered() || focused
+        };
+        // Red on the red highlight is too faint to read on dark themes
+        let color = if self.danger && (colors::is_light() || !highlighted) {
+            colors::danger()
+        } else {
+            colors::fg_primary()
         };
 
         let mut root = rect();

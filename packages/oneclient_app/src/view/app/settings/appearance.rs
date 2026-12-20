@@ -379,7 +379,6 @@ impl Component for ThemeFileMenu {
                     ),
                     t("oneclient.settings.appearance.theme.delete_confirm.body"),
                     t("oneclient.common.delete"),
-                    true,
                     (move |()| deleting.set(false)).into(),
                     (move |()| {
                         deleting.set(false);

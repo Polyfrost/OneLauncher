@@ -158,6 +158,15 @@ fn open_folder(folder: Option<&PathBuf>) {
     }
 }
 
+/// A folder button's hint, saying so when the folder is shared with other instances
+pub(super) fn folder_hint(hint: &str, shared: bool) -> String {
+    if shared {
+        format!("{hint}. {}", t("oneclient.cluster.folder.tip.shared"))
+    } else {
+        hint.to_string()
+    }
+}
+
 /// "Open folder" with its label, for the empty states
 pub(super) fn open_folder_button(folder: Option<PathBuf>) -> Element {
     toolbar_secondary(IconType::Folder, t("oneclient.cluster.folder.open"))
@@ -247,7 +256,7 @@ pub(super) fn toolbar_secondary(icon: IconType, text: &str) -> Button {
 
 /// The surface the empty, loading and no-results states share: it takes the list's place and puts
 /// its message about 30% of the way down
-fn state_panel(body: Rect) -> Element {
+pub(crate) fn state_panel(body: Rect) -> Element {
     rect()
         .vertical()
         .width(Size::fill())
@@ -475,6 +484,7 @@ pub(super) fn content_box(
     row: impl Fn(usize) -> Element + 'static,
     empty: Option<Element>,
     notices: Vec<String>,
+    reset_key: u64,
 ) -> Element {
     let initial_viewport = ClusterShell::workspace_pane_size();
     let scroll = (count > 0).then(|| {
@@ -491,6 +501,7 @@ pub(super) fn content_box(
                 |_| rect().into_element(),
             ),
         }
+        .reset_key(reset_key)
         .initial_viewport(initial_viewport)
         .into_element()
     });

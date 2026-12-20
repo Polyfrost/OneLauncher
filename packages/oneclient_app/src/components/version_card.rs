@@ -26,6 +26,8 @@ pub struct VersionCard {
     pub caption: String,
     pub count: usize,
     play_id: i64,
+    /// The instance Play starts, which a group title does not say
+    play_name: String,
     show_play: bool,
     uses_bundles: bool,
     pub selected: bool,
@@ -42,8 +44,13 @@ impl VersionCard {
 
     pub fn selection_only(mut self, cluster: &Cluster) -> Self {
         self.show_play = false;
-        self.title = cluster.name.clone();
-        self.caption = cluster.mc_loader.to_string();
+        self.title = cluster.display_name();
+        // A built-in instance is named after its version, so only other names need it here
+        self.caption = [cluster.mc_version.clone(), cluster.mc_loader.to_string()]
+            .into_iter()
+            .filter(|word| !name_says(&self.title, word))
+            .collect::<Vec<_>>()
+            .join(" ");
         self
     }
 
@@ -68,12 +75,15 @@ impl VersionCard {
     }
 
     pub(super) fn instance_caption(cluster: &Cluster) -> String {
-        if !cluster.is_isolated() {
-            "OneClient".into()
-        } else if cluster.linked_modpack_hash.is_some() {
-            t("oneclient.clusters.page.type.modpack").into()
+        let kind = if cluster.linked_modpack_hash.is_some() {
+            t("oneclient.clusters.page.type.modpack").to_string()
         } else {
             cluster.mc_loader.to_string()
+        };
+        if name_says(&cluster.name, &cluster.mc_version) {
+            kind
+        } else {
+            format!("{} {kind}", cluster.mc_version)
         }
     }
 
@@ -92,6 +102,7 @@ impl VersionCard {
             caption: "OneClient".into(),
             count: clusters.len(),
             play_id: target.id,
+            play_name: target.display_name(),
             show_play: true,
             uses_bundles: target.uses_bundles(),
             selected,
@@ -109,14 +120,11 @@ impl VersionCard {
         Self {
             key: GridSelection::Instance(cluster.id),
             art: DynamicArt::for_cluster(cluster).max_edge(ART_PREVIEW_EDGE),
-            title: if cluster.is_isolated() {
-                cluster.name.clone()
-            } else {
-                cluster.mc_version.clone()
-            },
+            title: cluster.name.clone(),
             caption: Self::instance_caption(cluster),
             count: 1,
             play_id: cluster.id,
+            play_name: cluster.display_name(),
             show_play: true,
             uses_bundles: cluster.uses_bundles(),
             selected,
@@ -127,6 +135,12 @@ impl VersionCard {
     }
 }
 
+/// Whole words only: neither `1.21.1` nor `1.21-rc1` says `1.21`, nor does NeoForge say Forge
+fn name_says(name: &str, word: &str) -> bool {
+    name.split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '-'))
+        .any(|part| part.trim_matches(['.', '-']).eq_ignore_ascii_case(word))
+}
+
 impl PartialEq for VersionCard {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key
@@ -135,6 +149,7 @@ impl PartialEq for VersionCard {
             && self.caption == other.caption
             && self.count == other.count
             && self.play_id == other.play_id
+            && self.play_name == other.play_name
             && self.show_play == other.show_play
             && self.uses_bundles == other.uses_bundles
             && self.selected == other.selected
@@ -237,7 +252,7 @@ impl Component for VersionCard {
                                                 surface: InstanceOverviewSurface::Artwork {
                                                     reveal: hovered || keyboard,
                                                 },
-                                                name: self.title.clone(),
+                                                name: self.play_name.clone(),
                                             })
                                     }))
                                     .maybe_child(self.show_play.then(|| {
@@ -247,7 +262,7 @@ impl Component for VersionCard {
                                             .child(super::InstancePlay {
                                                 cluster_id: self.play_id,
                                                 uses_bundles: self.uses_bundles,
-                                                name: self.title.clone(),
+                                                name: self.play_name.clone(),
                                                 list: false,
                                                 reveal: true,
                                             })
@@ -330,35 +345,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loader_is_only_used_as_the_custom_instance_caption() {
+    fn a_name_says_a_version_or_loader_only_as_a_whole_word() {
+        assert!(name_says("Skyblock (1.21) fabric", "1.21"));
+        assert!(name_says("Skyblock (1.21) fabric", "Fabric"));
+        assert!(name_says("Survival 1.21.11-rc1", "1.21.11-rc1"));
+        assert!(!name_says("Survival 1.21.11-rc1", "1.21.11"));
+        assert!(!name_says("Skyblock 1.21.1", "1.21"));
+        assert!(!name_says("1.20.1 NeoForge", "Forge"));
+    }
+
+    #[test]
+    fn custom_instance_captions_add_the_version_their_name_leaves_out() {
         use oneclient_db::models::ClusterKind;
         let mut cluster = crate::view::onboarding::test_support::cluster(1);
-        assert_eq!(VersionCard::instance_caption(&cluster), "OneClient");
         cluster.kind = ClusterKind::Modded;
+        cluster.name.clone_from(&cluster.mc_version);
         assert_eq!(
             VersionCard::instance_caption(&cluster),
             cluster.mc_loader.to_string()
         );
+        cluster.name = "Survival".into();
+        assert_eq!(
+            VersionCard::instance_caption(&cluster),
+            format!("{} {}", cluster.mc_version, cluster.mc_loader)
+        );
         cluster.linked_modpack_hash = Some("test-pack".into());
         assert_eq!(
             VersionCard::instance_caption(&cluster),
-            t("oneclient.clusters.page.type.modpack")
+            format!(
+                "{} {}",
+                cluster.mc_version,
+                t("oneclient.clusters.page.type.modpack")
+            )
         );
     }
 
     #[test]
-    fn picker_cards_keep_instance_names_and_show_the_loader() {
-        let first = crate::view::onboarding::test_support::cluster(1);
-        let mut second = first.clone();
-        second.id = 2;
-        second.name = "My second instance".into();
-        let first_card = VersionCard::for_instance(&first, false, |_| {}).selection_only(&first);
-        let second_card = VersionCard::for_instance(&second, false, |_| {}).selection_only(&second);
-        assert_eq!(first_card.title, first.name);
-        assert_eq!(second_card.title, second.name);
-        assert_ne!(first_card.title, second_card.title);
-        assert_eq!(first_card.caption, first.mc_loader.to_string());
-        assert_eq!(second_card.caption, second.mc_loader.to_string());
+    fn picker_cards_keep_instance_names_and_add_only_what_they_leave_out() {
+        let mut cluster = crate::view::onboarding::test_support::cluster(1);
+        let (version, loader) = (cluster.mc_version.clone(), cluster.mc_loader.to_string());
+        for (name, caption) in [
+            ("My instance".to_string(), format!("{version} {loader}")),
+            (version.clone(), loader.clone()),
+            (format!("My {loader}"), version.clone()),
+            (format!("{version} {loader}"), String::new()),
+        ] {
+            cluster.name.clone_from(&name);
+            let card = VersionCard::for_instance(&cluster, false, |_| {}).selection_only(&cluster);
+            assert_eq!(
+                (card.title, card.caption),
+                (cluster.display_name(), caption)
+            );
+        }
     }
 
     #[test]

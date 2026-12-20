@@ -11,8 +11,8 @@ use oneclient_content::packages::release_migration::{
     ReleaseMigrationSkip, SkipReason, WAITLIST_DAYS,
 };
 use oneclient_content::packages::{CachedPackageMeta, ProviderId};
+use oneclient_core::clusters::Cluster;
 
-use crate::components::cluster_menu::cluster_title;
 use crate::components::{
     Button, Dropdown, DynamicArt, Icon, IconType, OverlayPopup, ScrollArea, checkbox_labeled,
 };
@@ -177,7 +177,7 @@ impl Component for ReleaseMigrationPopup {
             .into_iter()
             .chain(prompt.target())
             .find(|cluster| game.is_running(cluster.id))
-            .map(cluster_title);
+            .map(Cluster::display_name);
         let close = dispatch.clone();
         let panel_dispatch = dispatch.clone();
 
@@ -309,7 +309,7 @@ fn art_panel(
                         .width(Size::fill())
                         .child(
                             label()
-                                .text(cluster_title(target))
+                                .text(target.display_name())
                                 .font_size(text_size(32.))
                                 .font_weight(FontWeight::BOLD)
                                 .max_lines(1)
@@ -444,7 +444,7 @@ fn content_panel(
         .map(|(source, target)| {
             tf(
                 "oneclient.components.release_migration.subtitle",
-                &[&cluster_title(target), &cluster_title(source)],
+                &[&target.display_name(), &source.display_name()],
             )
         })
         .unwrap_or_default();
@@ -523,7 +523,7 @@ fn direction_toggle(prompt: &ReleaseMigrationPrompt, dispatch: &crate::Actions) 
     if prompt.inbound.is_empty() || prompt.outbound.is_empty() {
         return None;
     }
-    let home = cluster_title(&prompt.home);
+    let home = prompt.home.display_name();
     let mut pills = rect()
         .horizontal()
         .spacing(8.)
@@ -551,8 +551,11 @@ fn direction_toggle(prompt: &ReleaseMigrationPrompt, dispatch: &crate::Actions) 
 fn partner_picker(prompt: &ReleaseMigrationPrompt, dispatch: crate::Actions) -> impl IntoElement {
     let others = prompt.others();
     let ids: Vec<i64> = others.iter().map(|cluster| cluster.id).collect();
-    let options: Vec<String> = others.iter().map(cluster_title).collect();
-    let selected = prompt.other().map(cluster_title).unwrap_or_default();
+    let options: Vec<String> = others.iter().map(Cluster::display_name).collect();
+    let selected = prompt
+        .other()
+        .map(Cluster::display_name)
+        .unwrap_or_default();
 
     let picker = Dropdown::new(selected, options)
         .width(Size::px(212.))
@@ -564,7 +567,7 @@ fn partner_picker(prompt: &ReleaseMigrationPrompt, dispatch: crate::Actions) -> 
         })
         .into_element();
     let home = label()
-        .text(cluster_title(&prompt.home))
+        .text(prompt.home.display_name())
         .font_size(text_size(14.))
         .font_weight(FontWeight::MEDIUM)
         .max_lines(1)
@@ -703,7 +706,10 @@ fn package_list(
     wont_open: State<bool>,
     deps_open: State<bool>,
 ) -> impl IntoElement {
-    let source_title = prompt.source().map(cluster_title).unwrap_or_default();
+    let source_title = prompt
+        .source()
+        .map(Cluster::display_name)
+        .unwrap_or_default();
     let target_version = prompt
         .target()
         .map(|target| target.mc_version.clone())
@@ -1249,7 +1255,10 @@ fn footer(
         &[&count, &total, &format_size(bytes)],
     );
 
-    let target_name = prompt.target().map(cluster_title).unwrap_or_default();
+    let target_name = prompt
+        .target()
+        .map(Cluster::display_name)
+        .unwrap_or_default();
     let enabled = count > 0 && running.is_none();
     let mut migrate = Button::new()
         .primary()

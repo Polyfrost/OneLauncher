@@ -48,22 +48,8 @@ pub type ClusterGroups = BTreeMap<ReleaseLine, Vec<Cluster>>;
 
 /// Default display title for built-in OneClient versions that have not been renamed.
 pub fn builtin_oneclient_title(cluster: &Cluster) -> Option<String> {
-    if cluster.has_own_name() {
-        return None;
-    }
-    builtin_version_title(&cluster.mc_version, cluster.kind, cluster.user_created)
-}
-
-pub fn builtin_version_title(
-    version: &str,
-    kind: ClusterKind,
-    user_created: bool,
-) -> Option<String> {
-    (kind == ClusterKind::OneClient && !user_created).then(|| format!("{version} OneClient"))
-}
-
-pub fn instance_display_name(cluster: &Cluster) -> String {
-    cluster.display_name()
+    (cluster.kind == ClusterKind::OneClient && !cluster.has_own_name())
+        .then(|| format!("{} OneClient", cluster.mc_version))
 }
 
 /// The modern scheme puts a full release in the first two components (`26.1`) so each
@@ -497,20 +483,20 @@ mod tests {
             name: "26.3 Fabric".into(),
             ..versioned(1, "26.3")
         };
-        assert_eq!(instance_display_name(&builtin), "26.3 OneClient Fabric");
+        assert_eq!(builtin.display_name(), "26.3 OneClient Fabric");
 
         let renamed_builtin = Cluster {
             name: "Builder's world".into(),
             ..builtin.clone()
         };
-        assert_eq!(instance_display_name(&renamed_builtin), "Builder's world");
+        assert_eq!(renamed_builtin.display_name(), "Builder's world");
 
         let custom = Cluster {
             user_created: true,
             name: "Survival Fabric".into(),
             ..builtin
         };
-        assert_eq!(instance_display_name(&custom), "Survival Fabric");
+        assert_eq!(custom.display_name(), "Survival Fabric");
     }
 
     #[test]

@@ -785,7 +785,7 @@ impl Component for SectionChip {
         let focus = use_focus(id);
         let mut hovered = use_state(|| false);
         let color = if self.selected {
-            colors::on_brand()
+            colors::fg_primary()
         } else {
             colors::fg_secondary()
         };
@@ -806,12 +806,13 @@ impl Component for SectionChip {
             .cross_align(Alignment::Center)
             .spacing(8.)
             .corner_radius(rounded(8.))
+            // The tint the side rails use, so only real actions are solid blue
             .background(if self.selected {
-                colors::brand()
+                colors::brand().with_a(if colors::is_light() { 34 } else { 67 })
             } else {
                 colors::component_bg()
             })
-            .border(hairline(if focus().is_focused() {
+            .border(hairline(if focus() == Focus::Keyboard {
                 colors::fg_strong()
             } else if *hovered.read() && !self.selected {
                 colors::component_border_hover()

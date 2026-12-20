@@ -13,7 +13,7 @@ use oneclient_db::models::OverrideType;
 
 use crate::components::{
     CARD_H, CardLayout, PackageEntry, bundled_delete_action, disable_request, guard_disable,
-    run_guarded, toggle_action,
+    reset_key_for, run_guarded, toggle_action,
 };
 use crate::hooks::{
     ClusterAction, EssentialGuardKind, PackageCheck, disable_warnings, package_meta_batch,
@@ -29,7 +29,7 @@ use views::{
     AdvancedSection, Bulk, ContentBox, ContentKind, EnabledFilter, HiddenFilter, Scope, SortMode,
     toolbar_bar,
 };
-pub(super) use views::{copy_list_button, empty_hint, empty_shell, empty_title, notice_bar};
+pub(super) use views::{copy_list_button, notice_bar};
 
 const CARD_SPACING: f32 = 8.;
 pub(super) const GRID_MAX_COLS: usize = 5;
@@ -147,24 +147,7 @@ pub fn bundle_packages(
         }
     }
 
-    let declined: HashSet<&str> = bundles
-        .iter()
-        .filter(|b| !b.taken)
-        .map(|b| b.archive.manifest.name.as_str())
-        .collect();
-    let pids_with = |wanted: OverrideType| -> HashSet<&str> {
-        overrides
-            .iter()
-            .filter(|((bundle, _), _)| !declined.contains(bundle.as_str()))
-            .filter(|(_, ty)| OverrideType::parse(ty) == Some(wanted))
-            .map(|((_, pid), _)| pid.as_str())
-            .collect()
-    };
-    let disabled = pids_with(OverrideType::Disabled);
-    let removed: HashSet<&str> = pids_with(OverrideType::Removed)
-        .into_iter()
-        .filter(|pid| !disabled.contains(pid))
-        .collect();
+    let elsewhere = crate::view::app::browser::package_overrides(bundles, overrides);
 
     let mut ordered: Vec<&BundleWithUpdateStatus> = bundles.iter().collect();
     ordered.sort_by_key(|b| (!b.opted_in_types.contains(&content_type), !b.taken));
@@ -206,18 +189,11 @@ pub fn bundle_packages(
                 }
             }
             .copied();
+            let others = elsewhere.get(pid.as_str()).copied();
             let ov = overrides
                 .get(&(bundle_name.clone(), pid.clone()))
                 .and_then(|ty| OverrideType::parse(ty))
-                .or_else(|| {
-                    if removed.contains(pid.as_str()) {
-                        Some(OverrideType::Removed)
-                    } else if disabled.contains(pid.as_str()) {
-                        Some(OverrideType::Disabled)
-                    } else {
-                        None
-                    }
-                });
+                .or(others);
             let enabled = match installed_info {
                 Some(info) => info.enabled,
                 None => {
@@ -260,8 +236,8 @@ pub fn bundle_packages(
             row.advanced = advanced;
             row.deleted = opted_in
                 && !enabled
-                && (ov == Some(OverrideType::Removed) || removed.contains(row.package_id.as_str()))
-                && !disabled.contains(row.package_id.as_str());
+                && others != Some(OverrideType::Disabled)
+                && [ov, others].contains(&Some(OverrideType::Removed));
             row.github_url = file.github_repo_url();
             rows.push(row);
         }
@@ -413,12 +389,20 @@ pub(crate) fn make_row(
 
 /// The folder the toolbar's "Open folder" opens for this content type
 ///
-/// Mods live in the instance's own mods folder; shader and resource packs are read from the game folder.
+/// Shader and resource packs are read from the game folder, and so are mods unless the loader can
+/// be pointed at the instance's own mods folder.
 fn content_folder(cluster: &Cluster, content_type: ContentType) -> Option<PathBuf> {
-    match content_type {
-        ContentType::Mod => oneclient_common::paths::cluster_mods_dir(&cluster.folder_name).ok(),
-        _ => super::available_game_dir(cluster).map(|dir| dir.join(content_type.folder_name())),
+    if content_type == ContentType::Mod && loads_own_mods_folder(cluster) {
+        return oneclient_common::paths::cluster_mods_dir(&cluster.folder_name).ok();
     }
+    super::available_game_dir(cluster).map(|dir| dir.join(content_type.folder_name()))
+}
+
+fn loads_own_mods_folder(cluster: &Cluster) -> bool {
+    // An unset loader version means the newest. Launch arguments that move the folder are rare
+    // enough to leave to whoever set them
+    let version = cluster.mc_loader_version.as_deref().unwrap_or("999.0.0");
+    oneclient_core::game::uses_cluster_mods_folder(cluster.mc_loader, Some(version), "")
 }
 
 pub(super) fn noun_one(content_type: ContentType) -> &'static str {
@@ -525,7 +509,7 @@ fn package_list_text(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Tab {
     All,
     Category(String),
@@ -831,9 +815,13 @@ impl Component for PackageManager {
             }
         };
 
-        let scope = shares_content
-            .filter(|_| content_type.is_global())
-            .map(|shared| Scope { shared });
+        let scope = cluster.as_ref().map(|cluster| Scope {
+            shared: if content_type == ContentType::Mod {
+                !cluster.uses_dedicated_dir() && !loads_own_mods_folder(cluster)
+            } else {
+                cluster.shares_content(content_type)
+            },
+        });
         let folder = cluster
             .as_ref()
             .and_then(|cluster| content_folder(cluster, content_type));
@@ -1079,6 +1067,7 @@ impl Component for PackageManager {
                     bulk,
                 )
                 .notices(notices)
+                .reset_key(reset_key_for((search.read().trim(), tab_filter)))
                 .loading(self.loading && self.items.is_empty())
                 .folder(folder),
             )
@@ -1089,6 +1078,21 @@ impl Component for PackageManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_loaders_that_can_be_pointed_there_use_the_instance_mods_folder() {
+        use oneclient_common::domain::GameLoader;
+        let mut cluster = crate::view::onboarding::test_support::cluster(1);
+        for (loader, version, own) in [
+            (GameLoader::Fabric, None, true),
+            (GameLoader::Fabric, Some("0.14.0"), false),
+            (GameLoader::Forge, None, false),
+        ] {
+            cluster.mc_loader = loader;
+            cluster.mc_loader_version = version.map(String::from);
+            assert_eq!(loads_own_mods_folder(&cluster), own, "{loader} {version:?}");
+        }
+    }
 
     #[test]
     fn package_preferences_keep_mods_storage_and_are_isolated_from_layout() {

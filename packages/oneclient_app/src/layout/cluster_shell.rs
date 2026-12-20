@@ -4,8 +4,7 @@ use freya::router::*;
 use oneclient_content::packages::ContentType;
 
 use crate::components::{
-    ART_PREVIEW_EDGE, Button, DynamicArt, Icon, IconType, TooltipPlacement,
-    sized_open_folder_button, use_tooltip_anchor,
+    ART_PREVIEW_EDGE, Button, DynamicArt, Icon, IconType, TooltipPlacement, use_tooltip_anchor,
 };
 use crate::hooks::{
     cluster_content_items, query_is_loading, use_bisect, use_cluster, use_cluster_content,
@@ -15,8 +14,9 @@ use crate::i18n::t;
 use crate::routes::Route;
 use crate::theme::{colors, glass, rounded, text_size};
 
-use super::workspace_dialog::{CONTENT_TOP, WorkspaceLayout, close_button, header_divider};
+use super::workspace_dialog::{CONTENT_TOP, WorkspaceLayout, close_button};
 use super::workspace_rail;
+use crate::ui::divider;
 use crate::view::app::ExportInstanceModal;
 use crate::view::app::cluster::is_litematica;
 use crate::view::app::{
@@ -99,7 +99,7 @@ pub fn cluster_content() -> Rect {
     rect().vertical().width(Size::fill()).height(Size::fill())
 }
 
-fn route_cluster(route: &Route) -> Option<(i64, ClusterViewShellTab)> {
+pub(super) fn route_cluster(route: &Route) -> Option<(i64, ClusterViewShellTab)> {
     Some(match route {
         Route::ClusterOverview { cluster_id } => (*cluster_id, ClusterViewShellTab::Overview),
         Route::ClusterLogs { cluster_id } => (*cluster_id, ClusterViewShellTab::Logs),
@@ -228,7 +228,7 @@ impl Component for ClusterShell {
                 cluster_id,
                 show_back: false,
             })
-            .child(header_divider().maybe(layout.fullscreen, |divider| {
+            .child(divider().maybe(layout.fullscreen, |divider| {
                 divider.margin(Gaps::new_symmetric(0., layout.padding))
             }))
             .child(
@@ -400,7 +400,7 @@ impl Component for InstanceHeader {
                     format!("{} · {}", cluster.mc_version, cluster.mc_loader)
                 }
             });
-        let title = branded.unwrap_or_else(|| crate::utils::instance_display_name(cluster));
+        let title = branded.unwrap_or_else(|| cluster.display_name());
 
         header
             .child(
@@ -434,11 +434,6 @@ impl Component for InstanceHeader {
                             .color(colors::fg_secondary()),
                     ),
             )
-            .maybe_child(cluster.dir().ok().map(|folder| {
-                sized_open_folder_button(folder, ACTION_ICON_SIZE)
-                    .width(Size::px(ACTION_HEIGHT))
-                    .height(Size::px(ACTION_HEIGHT))
-            }))
             .child(
                 Button::new()
                     .secondary()
@@ -488,11 +483,9 @@ impl Component for InstanceHeader {
             }))
             .maybe_child(close)
             .maybe_child((*sharing.read()).then(|| {
-                ExportInstanceModal::new(
-                    cluster_id,
-                    crate::utils::instance_display_name(cluster),
-                    move |()| sharing.set(false),
-                )
+                ExportInstanceModal::new(cluster_id, cluster.display_name(), move |()| {
+                    sharing.set(false)
+                })
                 .into_element()
             }))
     }

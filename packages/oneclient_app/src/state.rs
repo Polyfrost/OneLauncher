@@ -1,7 +1,7 @@
 //! [`AppChannel`] gives per-concern subscription a single `watch` channel woke every
 //! consumer and deep-cloned the inbox on every event
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use freya::radio::RadioChannel;
@@ -290,8 +290,9 @@ pub struct InstallState {
     package_requests: HashSet<PackageInstallKey>,
     missing_lookups: HashSet<(i64, String)>,
     missing_found: HashMap<(i64, String), String>,
-    pub flagged: Option<FlaggedInstallPrompt>,
-    pub incompatible: Option<IncompatibleInstallPrompt>,
+    /// Installs waiting for an answer, oldest first, so a second one never replaces the first
+    pub flagged: VecDeque<FlaggedInstallPrompt>,
+    pub incompatible: VecDeque<IncompatibleInstallPrompt>,
     pub modpack_busy: bool,
     pub modpack_project: Option<(ProviderId, String)>,
     pub modpack_cluster: Option<i64>,

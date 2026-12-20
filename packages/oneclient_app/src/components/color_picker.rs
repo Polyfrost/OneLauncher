@@ -2,7 +2,7 @@ use freya::prelude::*;
 
 use crate::components::{Button, Icon, IconType, OverlayPopup, TextInput};
 use crate::i18n::t;
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{NAVBAR_HEIGHT_PX, colors, rounded, text_size};
 use crate::ui::{EDGE_MARGIN, border_all_color, clamp_to_window, window_logical_size};
 
 const POPUP_WIDTH: f32 = 280.;
@@ -169,7 +169,7 @@ impl Component for ColorPicker {
             let right = anchor.max_x() as f32 + TRIGGER_GAP;
             let (left, top) = if below + POPUP_HEIGHT <= window.height - EDGE_MARGIN {
                 (anchor.max_x() as f32 - POPUP_WIDTH, below)
-            } else if above >= EDGE_MARGIN {
+            } else if above >= NAVBAR_HEIGHT_PX {
                 (anchor.max_x() as f32 - POPUP_WIDTH, above)
             } else if right + POPUP_WIDTH <= window.width - EDGE_MARGIN {
                 (right, anchor.min_y() as f32)

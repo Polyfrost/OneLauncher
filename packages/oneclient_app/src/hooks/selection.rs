@@ -108,6 +108,10 @@ impl<K: Clone + Eq + Hash + 'static> Selection<K> {
     }
 
     pub fn toggle_all(mut self, order: &[K]) {
+        // A search without matches must not drop what was picked before it
+        if order.is_empty() {
+            return;
+        }
         let all = order.iter().all(|k| self.keys.peek().contains(k));
         if all {
             self.clear();
@@ -124,5 +128,35 @@ impl<K: Clone + Eq + Hash + 'static> Selection<K> {
     pub fn exit(mut self) {
         self.clear();
         self.active.set_if_modified(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_all_without_matches_keeps_the_earlier_picks() {
+        use freya_testing::TestingRunner;
+
+        fn app() -> impl IntoElement {
+            let selection = use_selection::<i32>();
+            let mut result = use_consume::<State<(usize, usize)>>();
+            use_hook(move || {
+                selection.toggle_all(&[1, 2]);
+                selection.toggle_all(&[]);
+                let kept = selection.keys.peek().len();
+                selection.toggle_all(&[1, 2]);
+                result.set((kept, selection.keys.peek().len()));
+            });
+            rect()
+        }
+        let (_runner, result) = TestingRunner::new(
+            app,
+            (100., 100.).into(),
+            |runner| runner.provide_root_context(|| State::create((0usize, 0usize))),
+            1.,
+        );
+        assert_eq!(*result.peek(), (2, 0));
     }
 }

@@ -9,11 +9,9 @@ use oneclient_content::packages::types::ProjectSummary;
 use super::cards::instance_row;
 use super::skeletons::InstanceSkeletonRow;
 use super::*;
-use crate::components::{CARD_H as ROW_H, ROW_GAP, ROW_RADIUS};
+use crate::components::{CARD_H as ROW_H, ROW_GAP, pager_width};
 use crate::hooks::SearchOverride;
 use crate::layout::ClusterShell;
-use crate::theme::rounded;
-use crate::ui::border_all_color;
 
 /// The instance shell's space between the header divider and every page
 const CONTENT_TOP: f32 = 16.;
@@ -24,11 +22,9 @@ const SUMMARY_W: f32 = 190.;
 
 type InstalledMap = HashMap<(ProviderId, String), Installed>;
 
-/// Whether the result count fits beside a pager of `window` pages centered in `width`
-fn summary_fits(width: f32, window: usize) -> bool {
-    // first, previous, the window, both ends with their gaps, next and last
-    let pager = (window + 6) as f32 * 32. + 40. + (window + 9) as f32 * 6.;
-    (width - pager) / 2. >= SUMMARY_W
+/// Whether the result count fits beside the page buttons centered in `width`
+fn summary_fits(width: f32, page: usize, pages: usize, window: usize) -> bool {
+    (width - pager_width(page, pages, window)) / 2. >= SUMMARY_W
 }
 
 pub(super) struct InstanceBrowse {
@@ -74,7 +70,6 @@ impl InstanceBrowse {
 
         let width = *pane_width.read();
         let compact = width > 0. && width < COMPACT_W;
-        let current_page = *self.page.read();
         let cluster_id = self.cluster_id;
         let package_type = self.package_type.clone();
         let add_to_cluster = self.add_to_cluster;
@@ -110,51 +105,17 @@ impl InstanceBrowse {
             .into_element()
         } else if self.failed {
             let on_retry = self.on_retry.clone();
-            result_surface(super::load_failed(
+            state_panel(rect().child(super::load_failed(
                 t("oneclient.browser.index.load_failed"),
                 move |()| on_retry.call(()),
-            ))
+            )))
         } else {
             empty_panel()
         };
 
-        let window = if compact { 3 } else { 5 };
-        let summary = self
+        let pager = self
             .pages
-            .filter(|_| !self.pending && summary_fits(width, window))
-            .map(|pages| {
-                tf(
-                    "oneclient.browser.index.summary",
-                    &[
-                        &abbreviate_number(self.total as u64),
-                        &(current_page + 1),
-                        &pages,
-                    ],
-                )
-            });
-        let pager = self.pages.map(|pages| {
-            rect()
-                .width(Size::fill())
-                .height(Size::px(32.))
-                .child(
-                    Pagination::new(self.page, pages)
-                        .window(window)
-                        .enabled(!self.pending),
-                )
-                .maybe_child(summary.map(|summary| {
-                    rect()
-                        .position(Position::new_absolute().left(0.).top(0.))
-                        .height(Size::px(32.))
-                        .main_align(Alignment::Center)
-                        .child(
-                            label()
-                                .text(summary)
-                                .max_lines(1)
-                                .font_size(text_size(12.))
-                                .color(colors::fg_secondary()),
-                        )
-                }))
-        });
+            .map(|pages| pager(self.page, pages, self.total, self.pending, width));
 
         let toolbar = Toolbar {
             placeholder: tf(
@@ -187,6 +148,11 @@ impl InstanceBrowse {
                 gap: ClusterShell::workspace_rail_gap(),
                 row_height,
                 row_gap,
+                fade_surface: if crate::hooks::use_fullscreen_workspaces() {
+                    colors::page()
+                } else {
+                    colors::page_elevated()
+                },
             })
             .child(
                 rect()
@@ -215,13 +181,60 @@ impl InstanceBrowse {
     }
 }
 
-fn empty_panel() -> Element {
-    result_surface(
+/// The page buttons, with the result count on their left where it fits
+pub(super) fn pager(
+    page: State<usize>,
+    pages: usize,
+    total: usize,
+    pending: bool,
+    width: f32,
+) -> Element {
+    let window = if width > 0. && width < COMPACT_W {
+        3
+    } else {
+        5
+    };
+    let summary = (!pending && summary_fits(width, *page.read(), pages, window)).then(|| {
+        tf(
+            if total == 1 {
+                "oneclient.browser.index.summary.one"
+            } else {
+                "oneclient.browser.index.summary"
+            },
+            &[
+                &abbreviate_number(total as u64),
+                &(*page.read() + 1),
+                &pages,
+            ],
+        )
+    });
+    rect()
+        .width(Size::fill())
+        .height(Size::px(32.))
+        .child(
+            Pagination::new(page, pages)
+                .window(window)
+                .enabled(!pending),
+        )
+        .maybe_child(summary.map(|summary| {
+            rect()
+                .position(Position::new_absolute().left(0.).top(0.))
+                .height(Size::px(32.))
+                .main_align(Alignment::Center)
+                .child(
+                    label()
+                        .text(summary)
+                        .max_lines(1)
+                        .font_size(text_size(12.))
+                        .color(colors::fg_secondary()),
+                )
+        }))
+        .into_element()
+}
+
+pub(super) fn empty_panel() -> Element {
+    state_panel(
         rect()
-            .vertical()
-            .width(Size::fill())
-            .cross_align(Alignment::Center)
-            .spacing(8.)
             .child(
                 Icon::new(IconType::SearchMd)
                     .size(28.)
@@ -230,30 +243,13 @@ fn empty_panel() -> Element {
             .child(
                 label()
                     .text(t("oneclient.browser.index.no_results"))
+                    .width(Size::fill())
                     .text_align(TextAlign::Center)
                     .font_size(text_size(14.))
                     .font_weight(FontWeight::SEMI_BOLD)
                     .color(colors::fg_primary()),
-            )
-            .into_element(),
+            ),
     )
-}
-
-/// The content pages' empty surface with `message` about 30% down
-fn result_surface(message: Element) -> Element {
-    rect()
-        .vertical()
-        .content(Content::Flex)
-        .width(Size::fill())
-        .height(Size::fill())
-        .padding(Gaps::new_all(32.))
-        .corner_radius(rounded(ROW_RADIUS))
-        .background(colors::card())
-        .border(border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner))
-        .child(rect().width(Size::fill()).height(Size::flex(3.)))
-        .child(message)
-        .child(rect().width(Size::fill()).height(Size::flex(7.)))
-        .into_element()
 }
 
 /// The categories as a second rail: the rail's width, rows and heading, scrolling on its own with
@@ -267,6 +263,7 @@ struct CategoryRail {
     gap: f32,
     row_height: f32,
     row_gap: f32,
+    fade_surface: Color,
 }
 
 impl Component for CategoryRail {
@@ -275,6 +272,10 @@ impl Component for CategoryRail {
             .width(Size::fill())
             .height(Size::flex(1.))
             .auto_hide_scrollbar()
+            // Glass dialogs have no solid surface to fade into
+            .maybe(!colors::active_theme().liquid_glass, |el| {
+                el.bottom_fade(self.fade_surface)
+            })
             // Provider category counts differ. Reserve the same track even when the list fits.
             .padding(Gaps::new(
                 0.,
@@ -307,8 +308,11 @@ mod tests {
 
     #[test]
     fn the_result_count_only_shows_with_room_beside_the_pager() {
-        assert!(!summary_fits(508., 3));
-        assert!(summary_fits(1000., 5));
+        assert!(!summary_fits(508., 50, 100, 3));
+        assert!(summary_fits(1000., 50, 100, 5));
+        // Four digit pages take wider buttons
+        assert!(summary_fits(858., 50, 100, 5));
+        assert!(!summary_fits(858., 1495, 1500, 5));
     }
 }
 
@@ -329,6 +333,7 @@ mod category_tests {
                 gap: 16.,
                 row_height: 32.,
                 row_gap: 2.,
+                fade_surface: colors::page(),
             }
         }
         let (mut runner, mut count) = TestingRunner::new(

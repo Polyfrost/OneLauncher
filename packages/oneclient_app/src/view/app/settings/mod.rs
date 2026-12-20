@@ -83,15 +83,6 @@ pub(crate) fn set_pending_setting_focus(
     description: &'static str,
     route: Route,
 ) {
-    store_pending_focus(id, title, description, route);
-}
-
-fn store_pending_focus(
-    id: &'static str,
-    title: &'static str,
-    description: &'static str,
-    route: Route,
-) {
     let pending = PendingFocus {
         id,
         title,
@@ -194,6 +185,7 @@ struct FocusAnchor {
 impl Component for FocusAnchor {
     fn render(&self) -> impl IntoElement {
         let flash = use_state(|| false);
+        let mut control_height = use_state(|| 0f32);
         let id = self.id;
         // Scroll the heading into view, but flash only the control. Paint the ring last
         // so a control with an opaque background cannot cover it.
@@ -203,12 +195,16 @@ impl Component for FocusAnchor {
             } else {
                 Size::fill()
             })
+            .on_sized(move |event: Event<SizedEventData>| {
+                control_height.set_if_modified(event.area.height());
+            })
             .child(self.child.clone())
             .maybe_child((*flash.read()).then(|| {
                 rect()
                     .position(Position::new_absolute().top(0.).left(0.))
                     .width(Size::percent(100.))
-                    .height(Size::percent(100.))
+                    // A percentage would resolve against the page and run past the control
+                    .height(Size::px(*control_height.read()))
                     .interactive(false)
                     .corner_radius(rounded(12.))
                     .border(border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner))
@@ -455,15 +451,9 @@ pub(crate) fn confirm_dialog(
     title: impl Into<String>,
     body: impl Into<String>,
     confirm: &'static str,
-    danger: bool,
     on_cancel: EventHandler<()>,
     on_confirm: EventHandler<()>,
 ) -> Element {
-    let confirm_button = if danger {
-        Button::new().danger()
-    } else {
-        Button::new().primary()
-    };
     let cancel = on_cancel.clone();
     crate::view::app::cluster::dialog(
         title.into(),
@@ -476,7 +466,8 @@ pub(crate) fn confirm_dialog(
                 .on_press(move |_| cancel.call(()))
                 .text(t("oneclient.common.cancel"))
                 .into_element(),
-            confirm_button
+            Button::new()
+                .danger()
                 .on_press(move |_| on_confirm.call(()))
                 .text(confirm)
                 .into_element(),
@@ -775,7 +766,7 @@ mod tests {
 
     #[test]
     fn a_search_result_focuses_its_row_once() {
-        store_pending_focus(
+        set_pending_setting_focus(
             "x.row",
             "Search title",
             "The row's description.",
@@ -794,14 +785,14 @@ mod tests {
             "The row's description."
         ));
 
-        store_pending_focus("y.row", "Discord RPC", "", Route::SettingsJava {});
+        set_pending_setting_focus("y.row", "Discord RPC", "", Route::SettingsJava {});
         assert!(!take_pending_setting_focus("Other", ""));
         assert!(take_pending_setting_focus("Discord RPC", "Enable it."));
     }
 
     #[test]
     fn a_section_or_action_target_takes_the_focus_by_id() {
-        store_pending_focus(
+        set_pending_setting_focus(
             "storage.cleanup",
             "Free up space",
             "Remove unused files.",
@@ -818,7 +809,7 @@ mod tests {
     #[test]
     fn pending_focus_survives_loading_but_is_cleared_when_abandoned_or_failed() {
         let storage = Route::SettingsStorage {};
-        store_pending_focus(
+        set_pending_setting_focus(
             "storage.cleanup",
             "Free up space",
             "Remove unused files.",
@@ -827,7 +818,7 @@ mod tests {
         retain_pending_setting_focus_for(&storage);
         assert!(take_pending_focus_id("storage.cleanup"));
 
-        store_pending_focus(
+        set_pending_setting_focus(
             "storage.cleanup",
             "Free up space",
             "Remove unused files.",
@@ -836,7 +827,7 @@ mod tests {
         retain_pending_setting_focus_for(&Route::SettingsJava {});
         assert!(!take_pending_focus_id("storage.cleanup"));
 
-        store_pending_focus(
+        set_pending_setting_focus(
             "storage.cleanup",
             "Free up space",
             "Remove unused files.",

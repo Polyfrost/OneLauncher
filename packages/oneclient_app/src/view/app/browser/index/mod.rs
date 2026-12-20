@@ -21,8 +21,7 @@ use crate::components::{
 use crate::hooks::{
     BROWSE_PAGE_SIZE, BrowserUiState, category_list, content_type_for_slug, pick_version_metadata,
     query_error, query_is_busy, search_items, search_pending, search_total, settled_or_loading,
-    use_browser_compat, use_browser_state_store, use_browser_type, use_bundle_overrides,
-    use_bundles_with_status, use_cluster_content, use_clusters, use_debounced,
+    use_browser_compat, use_browser_state_store, use_browser_type, use_clusters, use_debounced,
     use_package_categories, use_package_search, use_versions, use_view_state, versions_metadata,
 };
 use crate::hooks::{SearchOverride, use_cluster};
@@ -31,15 +30,15 @@ use crate::layout::{ClusterShell, replace_route};
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::ui::{Edge, edge_line, grid_columns_for_width};
-use crate::view::app::cluster::supports_datapacks;
+use crate::view::app::cluster::{state_panel, supports_datapacks};
 use crate::view::app::clusters::ClusterPickerButton;
 
 use super::install_target::BrowseInstallPicker;
 use super::{
     EnableButton, EnableVariant, InstallSource, Installed, ListStatus, ModpackVersionPrompt,
     Thumbnail, WorldInstallPrompt, control_radius, install_pick, installed_map, load_failed,
-    minecraft_choices, ownership_ready, preferred_version, settled_page, uses_loader,
-    versions_request,
+    minecraft_choices, ownership_ready, preferred_version, settled_page, use_ownership_queries,
+    uses_loader, versions_request,
 };
 use crate::utils::abbreviate_number;
 
@@ -50,7 +49,7 @@ mod sidebar;
 mod toolbar;
 use toolbar::{CONTROL_GAP, CONTROL_H, GROUP_GAP, TARGET_W, Toolbar, Trailing, track_width};
 mod skeletons;
-use cards::{empty_state, grid_row, list_row, ownership_banner};
+use cards::{grid_row, list_row, ownership_banner};
 use override_modal::OverrideButton;
 pub(super) use override_modal::summary as override_summary;
 use sidebar::CategorySidebar;
@@ -73,9 +72,6 @@ const COMPACT_RESULTS_W: f32 = 620.;
 const SCROLL_END_INSET: f32 = 20.;
 const PAGER_BOTTOM_INSET: f32 = 10.;
 
-const VIEW_TOGGLE_W: f32 = 68.;
-/// Below this the result count would only ever show as a stub
-const SUMMARY_MIN_W: f32 = 150.;
 /// A picker trigger around its label: padding, the chevron and its gap, and a hair of slack
 const PICKER_CHROME_W: f32 = 12. + 6. + 14. + 12. + 2.;
 /// The sort trigger's leading icon and its gap
@@ -412,6 +408,8 @@ impl Component for BrowserBody {
         }
         let categories_query = use_package_categories(provider_id, content_type);
         let all_categories = category_list(&categories_query);
+        // Hold the column while the list loads, give its space to the results if it never arrives
+        let category_column = !all_categories.is_empty() || query_is_busy(&categories_query);
         let cats = known_categories(&selected_categories.read(), &all_categories);
         let side_filterable =
             content_type == ContentType::Mod && provider_id == ProviderId::Modrinth;
@@ -633,6 +631,7 @@ impl Component for BrowserBody {
                     .into_element()
                 }),
             }
+            .into_element()
         } else if pending {
             match mode {
                 ViewLayout::Grid => {
@@ -645,12 +644,22 @@ impl Component for BrowserBody {
                     SkeletonListRow.into_element()
                 }),
             }
-        } else if status == ListStatus::Failed {
-            sa.children([load_failed(t("oneclient.browser.index.load_failed"), retry)])
+            .into_element()
         } else {
-            sa.children([empty_state().into_element()])
-        }
-        .into_element();
+            let message = if status == ListStatus::Failed {
+                state_panel(
+                    rect().child(load_failed(t("oneclient.browser.index.load_failed"), retry)),
+                )
+            } else {
+                instance::empty_panel()
+            };
+            rect()
+                .width(Size::fill())
+                .height(Size::fill())
+                .padding(Gaps::new(0., SCROLLBAR_GUTTER, SCROLL_END_INSET, 0.))
+                .child(message)
+                .into_element()
+        };
 
         rect()
             .vertical()
@@ -692,19 +701,17 @@ impl Component for BrowserBody {
                     .width(Size::fill())
                     .height(Size::flex(1.0))
                     .spacing(12.)
-                    .child(
+                    .maybe_child(category_column.then(|| {
                         rect()
                             .vertical()
                             .width(Size::px(CATEGORY_SIDEBAR_W))
                             .height(Size::fill())
-                            .maybe(!all_categories.is_empty(), |el| {
-                                el.child(CategorySidebar {
-                                    categories: all_categories,
-                                    selected: selected_categories,
-                                    fade_surface,
-                                })
-                            }),
-                    )
+                            .child(CategorySidebar {
+                                categories: all_categories,
+                                selected: selected_categories,
+                                fade_surface,
+                            })
+                    }))
                     .child(
                         rect()
                             .vertical()
@@ -713,10 +720,6 @@ impl Component for BrowserBody {
                             .height(Size::fill())
                             .spacing(12.)
                             .child(results_toolbar(
-                                total,
-                                current_page,
-                                pages,
-                                pending,
                                 sort,
                                 loader_filterable.then_some(loader),
                                 side_filterable.then_some(side),
@@ -752,18 +755,19 @@ impl Component for BrowserBody {
                             .maybe_child(pages.map(|pages| {
                                 rect()
                                     .width(Size::fill())
-                                    .main_align(Alignment::Center)
                                     .padding(Gaps::new(
                                         0.,
                                         SCROLLBAR_GUTTER,
                                         PAGER_BOTTOM_INSET,
                                         0.,
                                     ))
-                                    .child(
-                                        Pagination::new(page, pages)
-                                            .window(if compact { 3 } else { 5 })
-                                            .enabled(!pending),
-                                    )
+                                    .child(instance::pager(
+                                        page,
+                                        pages,
+                                        total,
+                                        pending,
+                                        results_width - SCROLLBAR_GUTTER,
+                                    ))
                             })),
                     ),
             )
@@ -787,20 +791,15 @@ struct Ownership {
 /// Memoized so the installed map is rebuilt only when a query changes: the page renders on every
 /// frame of the results slide. The handler refetches whichever of the queries failed
 fn use_ownership(cluster_id: i64, content_type: ContentType) -> (Ownership, EventHandler<()>) {
-    let content = use_cluster_content(cluster_id, content_type);
-    let bundles = use_bundles_with_status(cluster_id);
-    let overrides = use_bundle_overrides(cluster_id);
+    let queries = use_ownership_queries(cluster_id, content_type);
 
     let ownership = use_memo(move || {
         let tracked = !matches!(content_type, ContentType::DataPack | ContentType::Modpack);
         let required = tracked && cluster_id != 0;
-        let failed = required
-            && (query_error(&content).is_some()
-                || query_error(&bundles).is_some()
-                || query_error(&overrides).is_some());
-        let linked = settled_or_loading(&content);
-        let bundled = settled_or_loading(&bundles);
-        let overridden = settled_or_loading(&overrides);
+        let failed = required && queries.error().is_some();
+        let linked = settled_or_loading(&queries.content);
+        let bundled = settled_or_loading(&queries.bundles);
+        let overridden = settled_or_loading(&queries.overrides);
         // A retry in flight reports no error and holds nothing yet, so it must not read as ready
         let missing = linked.is_none() || bundled.is_none() || overridden.is_none();
         let installed = if tracked {
@@ -819,17 +818,7 @@ fn use_ownership(cluster_id: i64, content_type: ContentType) -> (Ownership, Even
         }
     });
 
-    let retry = EventHandler::new(move |()| {
-        if query_error(&content).is_some() {
-            content.invalidate();
-        }
-        if query_error(&bundles).is_some() {
-            bundles.invalidate();
-        }
-        if query_error(&overrides).is_some() {
-            overrides.invalidate();
-        }
-    });
+    let retry = EventHandler::new(move |()| queries.retry());
 
     let current = ownership.read().clone();
     (current, retry)
@@ -887,10 +876,6 @@ fn target_pill(verb: &'static str, name: &str) -> impl IntoElement {
 
 #[allow(clippy::too_many_arguments)]
 fn results_toolbar(
-    total: usize,
-    current_page: usize,
-    pages: Option<usize>,
-    pending: bool,
     sort: State<SearchSort>,
     loader: Option<State<Option<GameLoader>>>,
     side: Option<State<Option<SearchSide>>>,
@@ -900,35 +885,10 @@ fn results_toolbar(
 ) -> impl IntoElement {
     let compact = width > 0. && width < COMPACT_RESULTS_W;
     let filter_w = if compact { 108. } else { 132. };
-    // The result count gives way before the pickers run out of room for their options
     let [side_label_w, loader_label_w, sort_label_w] = *label_widths.read();
     let side_w = picker_width(side_label_w, PICKER_CHROME_W, filter_w);
     let loader_w = picker_width(loader_label_w, PICKER_CHROME_W, filter_w);
     let sort_w = picker_width(sort_label_w, PICKER_CHROME_W + SORT_ICON_W, 132.);
-    let controls = VIEW_TOGGLE_W
-        + CONTROL_GAP
-        + sort_w
-        + side.map_or(0., |_| side_w + CONTROL_GAP)
-        + loader.map_or(0., |_| loader_w + CONTROL_GAP);
-    // A count squeezed to a few letters is worse than none, the pager still says where you are
-    let room_for_summary = width <= 0. || width - controls - CONTROL_GAP >= SUMMARY_MIN_W;
-
-    // Blank rather than a stale count while a page is in flight
-    let summary = match (pending, pages) {
-        (false, Some(pages)) if room_for_summary => tf(
-            if total == 1 {
-                "oneclient.browser.index.summary.one"
-            } else {
-                "oneclient.browser.index.summary"
-            },
-            &[
-                &abbreviate_number(total as u64),
-                &(current_page + 1),
-                &pages,
-            ],
-        ),
-        _ => String::new(),
-    };
 
     rect()
         .horizontal()
@@ -949,7 +909,7 @@ fn results_toolbar(
                 .icon_size(15.)
                 .segment(
                     Segment::new(ViewLayout::List)
-                        .icon(IconType::LayoutTop)
+                        .icon(IconType::ParagraphWrap)
                         .tooltip(t("oneclient.clusters.page.layout.list")),
                 )
                 .segment(
@@ -973,16 +933,6 @@ fn results_toolbar(
             width: side_w,
             height: CONTROL_H,
         }))
-        .child(
-            // Owns the flexible space so it truncates instead of sliding under the pickers
-            label()
-                .text(summary)
-                .width(Size::flex(1.0))
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .font_size(text_size(12.))
-                .color(colors::fg_primary().with_a(140)),
-        )
 }
 
 fn side_label(current: Option<SearchSide>) -> &'static str {

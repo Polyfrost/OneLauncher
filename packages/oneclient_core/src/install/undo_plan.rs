@@ -57,6 +57,31 @@ impl InstallUndo {
     }
 }
 
+/// Forge mods up to 1.12.2 declare dependencies in code, so nothing can tell whether another mod
+/// needs this one and Undo would always refuse
+pub(super) async fn can_verify(
+    content_type: &oneclient_content::packages::ContentType,
+    cluster_id: i64,
+    state: &LauncherState,
+) -> bool {
+    if *content_type != oneclient_content::packages::ContentType::Mod {
+        return true;
+    }
+    state
+        .clusters
+        .get(cluster_id)
+        .await
+        .is_ok_and(|cluster| !has_undeclared_dependencies(cluster.mc_loader, &cluster.mc_version))
+}
+
+fn has_undeclared_dependencies(
+    loader: oneclient_content::packages::GameLoader,
+    mc_version: &str,
+) -> bool {
+    matches!(loader, oneclient_content::packages::GameLoader::Forge)
+        && oneclient_common::parse_mc_version(mc_version).is_some_and(|version| version.major <= 12)
+}
+
 /// What a cluster held before an install ran
 pub(super) struct ClusterSnapshot {
     hashes: HashSet<String>,

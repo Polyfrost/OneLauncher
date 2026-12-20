@@ -757,7 +757,7 @@ impl Actions {
         spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
-            let target_title = crate::utils::instance_display_name(&target);
+            let target_title = target.display_name();
             let title = tf(
                 "oneclient.actions.release_migration.migrating",
                 &[&target_title],
@@ -781,12 +781,18 @@ impl Actions {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => return,
                 Err(err) => {
-                    tracing::warn!(target_cluster_id = target.id, %err, "could not revalidate migration dependencies");
+                    tracing::warn!(target_cluster_id = target.id, %err, "could not migrate packages");
+                    let body = if state.games.is_active(target.id) {
+                        tf(
+                            "oneclient.components.release_migration.close_target",
+                            &[&target_title],
+                        )
+                    } else {
+                        t("oneclient.actions.release_migration.check_failed.body").to_string()
+                    };
                     actions
                         .notify(t("oneclient.actions.release_migration.check_failed.title"))
-                        .body(t(
-                            "oneclient.actions.release_migration.dependencies_changed",
-                        ))
+                        .body(body)
                         .error()
                         .send();
                     return;

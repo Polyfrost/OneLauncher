@@ -24,7 +24,7 @@ use crate::utils::format_size;
 
 use super::cluster_not_found;
 use crate::hooks::use_cluster;
-const PICKER_ROW_H: f32 = 44.;
+const PICKER_ROW_H: f32 = 48.;
 const PICKER_ROW_SPACING: f32 = 2.;
 const PICKER_LIST_MAX_H: f32 = 300.;
 const LOG_ACTION_SIZE: f32 = super::folder_list::CONTROL_H;
@@ -109,6 +109,13 @@ impl Category {
         match self {
             Self::Logs => t("oneclient.cluster.logs.category.logs.empty"),
             Self::CrashReports => t("oneclient.cluster.logs.category.crash_reports.empty"),
+        }
+    }
+
+    fn empty_icon(self) -> IconType {
+        match self {
+            Self::Logs => IconType::Terminal,
+            Self::CrashReports => IconType::AlertTriangle,
         }
     }
 
@@ -261,34 +268,24 @@ impl Component for ClusterLogs {
         });
 
         if !running && empty {
-            use super::folder_list::{folder_button, toolbar_secondary};
-            use super::package_manager::{empty_hint, empty_shell, empty_title};
+            use super::folder_list::{content_empty, folder_button, toolbar_secondary};
+            let refresh = toolbar_secondary(IconType::RefreshCw01, t("oneclient.common.refresh"))
+                .on_press(move |_| {
+                    spawn(async {
+                        invalidate_logs_queries().await;
+                    });
+                });
             return cluster_content()
-                .child(
-                    empty_shell(IconType::Terminal)
-                        .child(empty_title(category.read().empty_label()))
-                        .child(empty_hint(category.read().empty_note()))
-                        .child(rect().height(Size::px(8.)))
-                        .child(
-                            rect()
-                                .horizontal()
-                                .spacing(8.)
-                                .maybe_child(
-                                    folder.map(|folder| folder_button(folder, folder_label)),
-                                )
-                                .child(
-                                    toolbar_secondary(
-                                        IconType::RefreshCw01,
-                                        t("oneclient.common.refresh"),
-                                    )
-                                    .on_press(move |_| {
-                                        spawn(async {
-                                            invalidate_logs_queries().await;
-                                        });
-                                    }),
-                                ),
-                        ),
-                )
+                .child(content_empty(
+                    category.read().empty_icon(),
+                    category.read().empty_label(),
+                    Some(category.read().empty_note().to_string()),
+                    folder
+                        .map(|folder| folder_button(folder, folder_label).into_element())
+                        .into_iter()
+                        .chain([refresh.into_element()])
+                        .collect(),
+                ))
                 .into_element();
         }
 
@@ -314,7 +311,7 @@ impl Component for ClusterLogs {
             .child(rect().width(Size::fill()).height(Size::flex(1.0)).child(
                 if !has_log && loaded {
                     super::folder_list::content_empty(
-                        IconType::Terminal,
+                        category.read().empty_icon(),
                         category.read().empty_label(),
                         Some(category.read().empty_note().to_string()),
                         Vec::new(),
@@ -500,7 +497,7 @@ fn top_bar(
         t("oneclient.cluster.logs.clear"),
         compact,
     );
-    let controls = rect()
+    rect()
         .horizontal()
         .cross_align(Alignment::Center)
         .width(Size::fill())
@@ -508,18 +505,12 @@ fn top_bar(
         .spacing(8.)
         .child(picker)
         .child(open)
-        .maybe_child((!compact && has_log).then(|| summary.clone()))
+        .maybe_child((!compact && has_log).then_some(summary))
         .maybe_child((!compact).then(|| rect().width(Size::flex(1.))))
         .maybe_child(folder)
         .maybe_child(dump_button)
         .child(refresh)
-        .child(clear);
-    rect()
-        .vertical()
-        .width(Size::fill())
-        .spacing(4.)
-        .child(controls)
-        .maybe_child((compact && has_log).then_some(summary))
+        .child(clear)
 }
 
 fn log_button(button: Button, icon: IconType, title: &'static str, compact: bool) -> Element {
@@ -878,7 +869,7 @@ impl Component for LogPicker {
                             .maybe_child(rows.is_empty().then(|| {
                                 label()
                                     .text(if no_files {
-                                        category.read().empty_note()
+                                        category.read().empty_label()
                                     } else {
                                         t("oneclient.cluster.logs.picker.no_matches")
                                     })
@@ -921,11 +912,12 @@ impl Component for PickerRow {
 
         rect()
             .width(Size::fill())
+            .height(Size::px(PICKER_ROW_H))
             .horizontal()
             .cross_align(Alignment::Center)
             .content(Content::Flex)
             .spacing(8.)
-            .padding(Gaps::new_symmetric(6., 8.))
+            .padding(Gaps::new_symmetric(0., 8.))
             .corner_radius(rounded(7.))
             .a11y_id(a11y_id)
             .a11y_focusable(true)
@@ -1058,14 +1050,12 @@ pub fn confirm_overlay(
                 .height(Size::window_percent(100.))
                 .center()
                 .child(
-                    rect()
+                    crate::theme::glass::popup_panel(rect(), 14., colors::card())
                         .vertical()
                         .width(Size::px(440.))
                         .max_width(Size::window_percent(90.))
                         .spacing(14.)
                         .padding(Gaps::new_all(20.))
-                        .corner_radius(rounded(14.))
-                        .background(colors::card())
                         .border(ui::border_all_color(1., colors::component_border()))
                         .child(
                             rect()

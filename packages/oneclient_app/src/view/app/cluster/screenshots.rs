@@ -7,9 +7,9 @@ use oneclient_core::ScreenshotInfo;
 use oneclient_core::settings::ViewLayout;
 
 use crate::components::{
-    Button, CARD_H as ROW_CARD_H, ContextMenu, GRID_GAP, Icon, IconType, LocalImage, OverlayPopup,
-    ROW_GAP, ROW_ICON, ROW_RADIUS, ScreenshotViewer, copy_screenshot, joined_line, meta_size,
-    row_line, row_surface, row_title, screenshot_context_menu,
+    CARD_H as ROW_CARD_H, ContextMenu, GRID_GAP, Icon, IconType, LocalImage, ROW_GAP, ROW_ICON,
+    ROW_RADIUS, ScreenshotViewer, copy_screenshot, joined_line, meta_size, reset_key_for, row_line,
+    row_surface, row_title, screenshot_context_menu,
 };
 use crate::hooks::{
     ScreenshotAction, Selection, query_is_loading, try_cluster_screenshots,
@@ -24,9 +24,9 @@ use crate::utils::{format_res, format_size};
 
 use super::cluster_not_found;
 use super::folder_list::{
-    CONTROL_H, SELECTION_COUNT_W, compact_selection, content_area, content_empty, content_loading,
+    SELECTION_COUNT_W, confirm_dialog, content_area, content_empty, content_loading,
     content_scroll, content_toolbar, layout_toggle, matches_search, open_folder_action,
-    open_folder_button, selection_icon, toolbar_secondary, use_content_view,
+    selection_action, toolbar_secondary, use_content_view,
 };
 use crate::hooks::use_cluster;
 
@@ -113,7 +113,7 @@ impl Component for ClusterScreenshots {
                     IconType::Eye,
                     t("oneclient.cluster.screenshots.no_images"),
                     Some(t("oneclient.cluster.screenshots.empty").to_string()),
-                    vec![open_folder_button(folder)],
+                    Vec::new(),
                 )
             } else {
                 content_empty(
@@ -155,7 +155,9 @@ impl Component for ClusterScreenshots {
                 });
                 (on_activate, on_context)
             };
-            let list = content_scroll().initial_viewport(pane);
+            let list = content_scroll()
+                .reset_key(reset_key_for(&needle))
+                .initial_viewport(pane);
 
             let list = if grid {
                 let cols = columns_for(width, TILE_MIN_W, TILE_MAX_COLS, GRID_GAP);
@@ -205,13 +207,26 @@ impl Component for ClusterScreenshots {
 
         let confirm_overlay = confirm_delete.read().then(|| {
             let paths = selected.clone();
-            confirm_panel(paths.len(), confirm_delete, move || {
-                for path in paths.iter().cloned() {
-                    action.mutate(ScreenshotAction::Delete { path });
-                }
-                selection.exit();
-                confirm_delete.clone().set(false);
-            })
+            let count = paths.len();
+            confirm_dialog(
+                tf(
+                    if count == 1 {
+                        "oneclient.cluster.screenshots.delete.title.one"
+                    } else {
+                        "oneclient.cluster.screenshots.delete.title.other"
+                    },
+                    &[&count],
+                ),
+                t("oneclient.cluster.screenshots.delete.body").to_string(),
+                move || confirm_delete.clone().set(false),
+                move || {
+                    for path in paths.iter().cloned() {
+                        action.mutate(ScreenshotAction::Delete { path });
+                    }
+                    selection.exit();
+                    confirm_delete.clone().set(false);
+                },
+            )
         });
 
         let menu_overlay = menu.read().clone().map(|(x, y, path)| {
@@ -337,181 +352,53 @@ fn toolbar_actions(
     }
 
     let every = count > 0 && count == all_paths.len();
-    if compact_selection() {
-        return vec![
-            label()
-                .text(tf(
-                    "oneclient.cluster.package_manager.select.count",
-                    &[&count],
-                ))
-                .width(Size::px(SELECTION_COUNT_W))
-                .font_size(text_size(12.))
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .color(colors::fg_secondary())
-                .into_element(),
-            selection_icon(
-                if every {
-                    IconType::XClose
-                } else {
-                    IconType::Check
-                },
-                if every {
-                    t("oneclient.cluster.package_manager.select.unselect_all")
-                } else {
-                    t("oneclient.cluster.package_manager.select.select_all")
-                },
-            )
-            .on_press(move |_| selection.toggle_all(&all_paths))
-            .into_element(),
-            selection_icon(
-                IconType::Minus,
-                t("oneclient.cluster.screenshots.deselect_all"),
-            )
-            .ghost()
-            .enabled(count > 0 && !every)
-            .on_press(move |_| selection.clear())
-            .into_element(),
-            selection_icon(
-                IconType::Trash01,
-                tf("oneclient.cluster.package_manager.select.delete", &[&count]),
-            )
-            .danger()
-            .enabled(count > 0)
-            .on_press(move |_| confirm_delete.set(true))
-            .into_element(),
-            selection_icon(IconType::XClose, t("oneclient.common.cancel"))
-                .ghost()
-                .on_press(move |_| selection.exit())
-                .into_element(),
-        ];
-    }
-    let ghost = |text: &'static str| {
-        Button::new()
-            .ghost()
-            .height(Size::px(CONTROL_H))
-            .font_size(text_size(12.))
-            .text(text)
-    };
-    let mut actions = vec![
+    vec![
         label()
             .text(tf(
                 "oneclient.cluster.package_manager.select.count",
                 &[&count],
             ))
-            .width(Size::px(90.))
+            .width(Size::px(SELECTION_COUNT_W))
             .font_size(text_size(12.))
             .max_lines(1)
             .text_overflow(TextOverflow::Ellipsis)
             .color(colors::fg_secondary())
             .into_element(),
-        Button::new()
-            .secondary()
-            .height(Size::px(CONTROL_H))
-            .width(Size::px(103.))
-            .font_size(text_size(12.))
-            .on_press(move |_| selection.toggle_all(&all_paths))
-            .text(if every {
-                t("oneclient.cluster.package_manager.select.unselect_all")
-            } else {
-                t("oneclient.cluster.package_manager.select.select_all")
-            })
-            .into_element(),
-        ghost(t("oneclient.cluster.screenshots.deselect_all"))
-            .enabled(count > 0 && !every)
-            .on_press(move |_| selection.clear())
-            .into_element(),
-    ];
-    actions.push(
-        Button::new()
-            .danger()
-            .height(Size::px(CONTROL_H))
-            .width(Size::px(114.))
-            .font_size(text_size(12.))
-            .enabled(count > 0)
-            .on_press(move |_| confirm_delete.set(true))
-            .child(Icon::new(IconType::Trash01).size(15.))
-            .text(tf(
-                "oneclient.cluster.package_manager.select.delete",
-                &[&count],
-            ))
-            .into_element(),
-    );
-    actions.push(
-        ghost(t("oneclient.common.cancel"))
-            .on_press(move |_| selection.exit())
-            .into_element(),
-    );
-    actions
-}
-
-fn confirm_panel(
-    count: usize,
-    confirm: State<bool>,
-    mut on_confirm: impl FnMut() + 'static,
-) -> impl IntoElement {
-    let mut cancel = confirm;
-
-    OverlayPopup::new()
-        .on_close(move |_| confirm.clone().set(false))
-        .child(
-            rect()
-                .width(Size::window_percent(100.))
-                .height(Size::window_percent(100.))
-                .center()
-                .child(
-                    rect()
-                        .vertical()
-                        .width(Size::px(400.))
-                        .max_width(Size::window_percent(90.))
-                        .spacing(14.)
-                        .padding(Gaps::new_all(20.))
-                        .corner_radius(rounded(ROW_RADIUS))
-                        .background(colors::card())
-                        .border(border_all_color(1., colors::component_border()))
-                        .child(
-                            label()
-                                .text(if count == 1 {
-                                    tf("oneclient.cluster.screenshots.delete.title.one", &[&count])
-                                } else {
-                                    tf(
-                                        "oneclient.cluster.screenshots.delete.title.other",
-                                        &[&count],
-                                    )
-                                })
-                                .font_size(text_size(16.))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .color(colors::fg_primary()),
-                        )
-                        .child(
-                            label()
-                                .text(t("oneclient.cluster.screenshots.delete.body"))
-                                .font_size(text_size(12.))
-                                .color(colors::fg_secondary()),
-                        )
-                        .child(
-                            rect()
-                                .horizontal()
-                                .width(Size::fill())
-                                .main_align(Alignment::End)
-                                .spacing(8.)
-                                .child(
-                                    Button::new()
-                                        .secondary()
-                                        .on_press(move |_| cancel.set(false))
-                                        .text(t("oneclient.common.cancel")),
-                                )
-                                .child(
-                                    Button::new()
-                                        .danger()
-                                        .on_press(move |_| on_confirm())
-                                        .child(Icon::new(IconType::Trash01).size(14.))
-                                        .text(t("oneclient.common.delete")),
-                                ),
-                        ),
-                ),
+        selection_action(
+            IconType::Check,
+            t("oneclient.cluster.package_manager.select.select_all").to_string(),
+            None,
         )
-        .into_element()
+        .enabled(!every && !all_paths.is_empty())
+        .on_press(move |_| selection.toggle_all(&all_paths))
+        .into_element(),
+        selection_action(
+            IconType::Minus,
+            t("oneclient.cluster.package_manager.select.unselect_all").to_string(),
+            None,
+        )
+        .ghost()
+        .enabled(count > 0)
+        .on_press(move |_| selection.clear())
+        .into_element(),
+        selection_action(
+            IconType::Trash01,
+            tf("oneclient.cluster.package_manager.select.delete", &[&count]),
+            Some(114.),
+        )
+        .danger()
+        .enabled(count > 0)
+        .on_press(move |_| confirm_delete.set(true))
+        .into_element(),
+        selection_action(
+            IconType::XClose,
+            t("oneclient.common.cancel").to_string(),
+            None,
+        )
+        .ghost()
+        .on_press(move |_| selection.exit())
+        .into_element(),
+    ]
 }
 
 fn res_badge(res: Option<(u32, u32)>) -> Option<Element> {
@@ -553,6 +440,8 @@ fn selection_outline(radius: f32) -> Element {
         .width(Size::percent(100.))
         .height(Size::percent(100.))
         .layer(Layer::Relative(4))
+        // It covers the row, whose presses have to reach the surface beneath
+        .interactive(false)
         .corner_radius(rounded(radius))
         .background(colors::brand().with_a(28))
         .border(border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner))

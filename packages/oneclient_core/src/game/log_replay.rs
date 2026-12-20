@@ -14,7 +14,6 @@ const ROLLOVER_SLACK_SECS: i64 = 12 * 60 * 60;
 /// so a missing marker costs accuracy never correctness
 const LEAVE_MARKERS: &[&str] = &[
     "Stopping!",
-    "Stopping worker threads",
     "Connection lost",
     "Lost connection to server",
     "Client disconnected with reason",
@@ -44,7 +43,7 @@ pub(crate) fn parse_log_time(line: &str) -> Option<NaiveTime> {
 }
 
 pub(crate) fn is_leave_marker(line: &str) -> bool {
-    LEAVE_MARKERS.iter().any(|marker| line.contains(marker))
+    !line.contains("[CHAT]") && LEAVE_MARKERS.iter().any(|marker| line.contains(marker))
 }
 
 fn local_to_utc(date: NaiveDate, time: NaiveTime) -> DateTime<Utc> {
@@ -136,7 +135,7 @@ pub(crate) fn replay(content: &str, started_at: DateTime<Utc>) -> LogReplay {
             close_open_span(&mut out, now);
         }
 
-        if line.contains(STOP_MARKER) {
+        if line.contains(STOP_MARKER) && !line.contains("[CHAT]") {
             out.stopped_at = Some(now);
         }
     }
@@ -231,7 +230,7 @@ mod tests {
     fn replays_server_span_closed_by_quit() {
         let log = "\
 [12:29:00] [Client thread/INFO]: Setting user: Lynith
-[12:30:00] [Render thread/INFO]: Connecting to mc.hypixel.net, 25565
+[12:30:00] [Render thread/INFO]: Joined multiplayer server mc.hypixel.net, 25565
 [12:45:00] [Client thread/INFO]: Stopping!
 ";
         let out = replay(log, anchor());
@@ -246,10 +245,32 @@ mod tests {
     }
 
     #[test]
+    fn connecting_line_and_renderer_reload_do_not_touch_span() {
+        let log = "\
+[12:30:00] [Render thread/INFO]: Joined multiplayer server a.example.com, 25565
+[12:30:05] [Render thread/INFO]: Connecting to b.example.com, 25565
+[12:30:06] [Render thread/INFO]: Stopping worker threads
+[12:30:07] [Render thread/INFO]: Started 2 worker threads
+[12:40:00] [Render thread/INFO]: Disconnected from server
+";
+        let out = replay(log, anchor());
+        assert_eq!(out.servers.len(), 1);
+        assert_eq!(out.servers[0].host, "a.example.com");
+        assert_eq!(out.servers[0].disconnected_at, Some(local_at(12, 40, 0)));
+    }
+
+    #[test]
+    fn chat_cannot_end_a_span() {
+        assert!(!is_leave_marker(
+            "[12:40:00] [Render thread/INFO]: [CHAT] <Bob> Connection lost"
+        ));
+    }
+
+    #[test]
     fn consecutive_joins_close_previous_span() {
         let log = "\
-[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
-[12:40:00] [Render thread/INFO]: Connecting to b.example.com, 25566
+[12:30:00] [Render thread/INFO]: Joined multiplayer server a.example.com, 25565
+[12:40:00] [Render thread/INFO]: Joined multiplayer server b.example.com, 25566
 ";
         let out = replay(log, anchor());
         assert_eq!(out.servers.len(), 2);
@@ -259,7 +280,8 @@ mod tests {
 
     #[test]
     fn span_left_open_when_log_just_stops() {
-        let log = "[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565\n";
+        let log =
+            "[12:30:00] [Render thread/INFO]: Joined multiplayer server a.example.com, 25565\n";
         let out = replay(log, anchor());
         assert_eq!(out.servers[0].disconnected_at, None);
         assert_eq!(out.stopped_at, None);
@@ -269,7 +291,7 @@ mod tests {
     #[test]
     fn crash_without_stop_marker_reports_last_activity() {
         let log = "\
-[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
+[12:30:00] [Render thread/INFO]: Joined multiplayer server a.example.com, 25565
 [12:31:00] [Render thread/ERROR]: Encountered an unexpected exception
 \tat net.minecraft.Foo.bar(Foo.java:12)
 ";

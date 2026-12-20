@@ -19,7 +19,10 @@ pub(crate) struct ServerJoin {
 pub(crate) type SessionId = String;
 
 pub(crate) fn parse_server_join(line: &str) -> Option<ServerJoin> {
-    const MARKER: &str = "Connecting to ";
+    const MARKER: &str = "Joined multiplayer server ";
+    if line.contains("[CHAT]") {
+        return None;
+    }
     let idx = line.find(MARKER)?;
     let rest = line[idx + MARKER.len()..].trim();
     if rest.is_empty() {
@@ -206,7 +209,7 @@ mod tests {
     #[test]
     fn parses_host_and_port() {
         let join = parse_server_join(
-            "[12:00:00] [Render thread/INFO]: Connecting to mc.hypixel.net, 25565",
+            "[12:00:00] [Render thread/INFO]: Joined multiplayer server mc.hypixel.net, 25565",
         )
         .expect("should parse");
         assert_eq!(join.host, "mc.hypixel.net");
@@ -215,15 +218,18 @@ mod tests {
 
     #[test]
     fn parses_ip_and_port() {
-        let join = parse_server_join("[Render thread/INFO]: Connecting to 192.168.1.10, 25577")
-            .expect("should parse");
+        let join = parse_server_join(
+            "[Render thread/INFO]: Joined multiplayer server 192.168.1.10, 25577",
+        )
+        .expect("should parse");
         assert_eq!(join.host, "192.168.1.10");
         assert_eq!(join.port, Some(25577));
     }
 
     #[test]
     fn parses_host_without_port() {
-        let join = parse_server_join("Connecting to play.example.com").expect("should parse");
+        let join =
+            parse_server_join("Joined multiplayer server play.example.com").expect("should parse");
         assert_eq!(join.host, "play.example.com");
         assert_eq!(join.port, None);
     }
@@ -231,14 +237,26 @@ mod tests {
     #[test]
     fn ignores_unrelated_lines() {
         assert!(parse_server_join("[Render thread/INFO]: Loading world").is_none());
-        assert!(parse_server_join("Connecting to ").is_none());
+        assert!(parse_server_join("Joined multiplayer server ").is_none());
+    }
+
+    #[test]
+    fn ignores_chat_lines() {
+        assert!(
+            parse_server_join(
+                "[12:00:00] [Render thread/INFO]: [CHAT] <Bob> Joined multiplayer server evil.com, 25565"
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn rejects_addresses_with_spaces() {
         assert!(
-            parse_server_join("[INFO]: Connecting to voice chat server: 'vc.example.com:24454'")
-                .is_none()
+            parse_server_join(
+                "[INFO]: Joined multiplayer server voice chat: 'vc.example.com:24454'"
+            )
+            .is_none()
         );
     }
 }

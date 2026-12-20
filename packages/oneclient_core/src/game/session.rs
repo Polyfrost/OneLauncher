@@ -19,7 +19,10 @@ pub(crate) struct ServerJoin {
 pub(crate) type SessionId = String;
 
 pub(crate) fn parse_server_join(line: &str) -> Option<ServerJoin> {
-    const MARKER: &str = "Connecting to ";
+    const MARKER: &str = "Joined multiplayer server ";
+    if line.contains("[CHAT]") {
+        return None;
+    }
     let idx = line.find(MARKER)?;
     let rest = line[idx + MARKER.len()..].trim();
     if rest.is_empty() {
@@ -53,9 +56,6 @@ pub(crate) struct SessionRecorder {
     session_started_at: String,
     db: DbPool,
     open_server: Arc<Mutex<Option<String>>>,
-    /// Time of a `Stopping worker threads` line not yet followed by
-    /// `Started N worker threads`, the likely moment the player left
-    pending_leave: Arc<Mutex<Option<String>>>,
 }
 
 impl SessionRecorder {
@@ -95,7 +95,6 @@ impl SessionRecorder {
             session_started_at: session.started_at,
             db: state.services.db.clone(),
             open_server: Arc::new(Mutex::new(None)),
-            pending_leave: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -110,7 +109,6 @@ impl SessionRecorder {
             session_started_at,
             db,
             open_server: Arc::new(Mutex::new(open_server)),
-            pending_leave: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -143,29 +141,13 @@ impl SessionRecorder {
             self.open(join).await;
         } else if super::log_replay::is_leave_marker(line) {
             self.close_open().await;
-        } else if super::log_replay::is_worker_stop(line) {
-            if self.open_server.lock().await.is_some() {
-                self.pending_leave
-                    .lock()
-                    .await
-                    .get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
-            }
-        } else if super::log_replay::is_worker_start(line) {
-            *self.pending_leave.lock().await = None;
         }
     }
 
-    /// When the open span ended: the pending worker stop if no restart followed
-    /// it, else `fallback`
-    async fn leave_time(&self, fallback: String) -> String {
-        self.pending_leave.lock().await.take().unwrap_or(fallback)
-    }
-
     async fn open(&self, join: ServerJoin) {
-        let left_at = self.leave_time(chrono::Utc::now().to_rfc3339()).await;
         let mut open = self.open_server.lock().await;
         if let Some(prev) = open.take()
-            && let Err(err) = session_dao::finish_server_at(&self.db, &prev, &left_at).await
+            && let Err(err) = session_dao::finish_server(&self.db, &prev).await
         {
             tracing::warn!(error = %err, "failed to close previous server row");
         }
@@ -180,9 +162,8 @@ impl SessionRecorder {
     }
 
     async fn close_open(&self) {
-        let left_at = self.leave_time(chrono::Utc::now().to_rfc3339()).await;
         if let Some(prev) = self.open_server.lock().await.take()
-            && let Err(err) = session_dao::finish_server_at(&self.db, &prev, &left_at).await
+            && let Err(err) = session_dao::finish_server(&self.db, &prev).await
         {
             tracing::warn!(error = %err, "failed to close server row");
         }
@@ -192,9 +173,8 @@ impl SessionRecorder {
     /// one recovered from a log ended in the past
     #[tracing::instrument(skip(self), fields(exit_code), level = "debug")]
     pub(crate) async fn finish_at(self, ended_at: &str, exit_code: Option<i64>) {
-        let left_at = self.leave_time(ended_at.to_string()).await;
         if let Some(open) = self.open_server.lock().await.take()
-            && let Err(err) = session_dao::finish_server_at(&self.db, &open, &left_at).await
+            && let Err(err) = session_dao::finish_server_at(&self.db, &open, ended_at).await
         {
             tracing::warn!(error = %err, "failed to close open server on exit");
         }
@@ -229,7 +209,7 @@ mod tests {
     #[test]
     fn parses_host_and_port() {
         let join = parse_server_join(
-            "[12:00:00] [Render thread/INFO]: Connecting to mc.hypixel.net, 25565",
+            "[12:00:00] [Render thread/INFO]: Joined multiplayer server mc.hypixel.net, 25565",
         )
         .expect("should parse");
         assert_eq!(join.host, "mc.hypixel.net");
@@ -238,15 +218,18 @@ mod tests {
 
     #[test]
     fn parses_ip_and_port() {
-        let join = parse_server_join("[Render thread/INFO]: Connecting to 192.168.1.10, 25577")
-            .expect("should parse");
+        let join = parse_server_join(
+            "[Render thread/INFO]: Joined multiplayer server 192.168.1.10, 25577",
+        )
+        .expect("should parse");
         assert_eq!(join.host, "192.168.1.10");
         assert_eq!(join.port, Some(25577));
     }
 
     #[test]
     fn parses_host_without_port() {
-        let join = parse_server_join("Connecting to play.example.com").expect("should parse");
+        let join =
+            parse_server_join("Joined multiplayer server play.example.com").expect("should parse");
         assert_eq!(join.host, "play.example.com");
         assert_eq!(join.port, None);
     }
@@ -254,14 +237,26 @@ mod tests {
     #[test]
     fn ignores_unrelated_lines() {
         assert!(parse_server_join("[Render thread/INFO]: Loading world").is_none());
-        assert!(parse_server_join("Connecting to ").is_none());
+        assert!(parse_server_join("Joined multiplayer server ").is_none());
+    }
+
+    #[test]
+    fn ignores_chat_lines() {
+        assert!(
+            parse_server_join(
+                "[12:00:00] [Render thread/INFO]: [CHAT] <Bob> Joined multiplayer server evil.com, 25565"
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn rejects_addresses_with_spaces() {
         assert!(
-            parse_server_join("[INFO]: Connecting to voice chat server: 'vc.example.com:24454'")
-                .is_none()
+            parse_server_join(
+                "[INFO]: Joined multiplayer server voice chat: 'vc.example.com:24454'"
+            )
+            .is_none()
         );
     }
 }

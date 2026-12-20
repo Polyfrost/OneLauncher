@@ -20,11 +20,6 @@ const LEAVE_MARKERS: &[&str] = &[
     "Disconnected from server",
 ];
 
-/// Logged on every renderer reload as well as on leaving a server, so on its own
-/// it only marks a possible leave that a following `Started N worker threads`
-/// cancels
-const WORKER_STOP_MARKER: &str = "Stopping worker threads";
-
 /// Clean-shutdown marker its timestamp is the truest exit time available
 const STOP_MARKER: &str = "Stopping!";
 
@@ -47,25 +42,8 @@ pub(crate) fn parse_log_time(line: &str) -> Option<NaiveTime> {
     None
 }
 
-pub(crate) fn is_worker_stop(line: &str) -> bool {
-    line.contains(WORKER_STOP_MARKER)
-}
-
-pub(crate) fn is_worker_start(line: &str) -> bool {
-    line.contains("Started ") && line.contains(" worker threads")
-}
-
 pub(crate) fn is_leave_marker(line: &str) -> bool {
-    LEAVE_MARKERS.iter().any(|marker| line.contains(marker)) || is_integrated_server_start(line)
-}
-
-fn is_integrated_server_start(line: &str) -> bool {
-    line.split_once("Starting integrated minecraft server")
-        .is_some_and(|(prefix, _)| {
-            prefix.starts_with('[')
-                && prefix.contains("] [Server thread")
-                && (prefix.ends_with("]: ") || prefix.ends_with("] (Minecraft) "))
-        })
+    !line.contains("[CHAT]") && LEAVE_MARKERS.iter().any(|marker| line.contains(marker))
 }
 
 fn local_to_utc(date: NaiveDate, time: NaiveTime) -> DateTime<Utc> {
@@ -135,7 +113,6 @@ pub(crate) fn replay(content: &str, started_at: DateTime<Utc>) -> LogReplay {
     // Timestamps appear only on the first line of a multi-line entry so carry
     // the last one forward
     let mut now = started_at;
-    let mut pending_leave: Option<DateTime<Utc>> = None;
 
     for line in content.lines() {
         if let Some(time) = parse_log_time(line) {
@@ -144,7 +121,7 @@ pub(crate) fn replay(content: &str, started_at: DateTime<Utc>) -> LogReplay {
         }
 
         if let Some(ServerJoin { host, port }) = parse_server_join(line) {
-            close_open_span(&mut out, pending_leave.take().unwrap_or(now));
+            close_open_span(&mut out, now);
             out.servers.push(ServerSpan {
                 host,
                 port,
@@ -155,20 +132,12 @@ pub(crate) fn replay(content: &str, started_at: DateTime<Utc>) -> LogReplay {
         }
 
         if is_leave_marker(line) {
-            close_open_span(&mut out, pending_leave.take().unwrap_or(now));
-        } else if is_worker_stop(line) {
-            pending_leave.get_or_insert(now);
-        } else if is_worker_start(line) {
-            pending_leave = None;
+            close_open_span(&mut out, now);
         }
 
-        if line.contains(STOP_MARKER) {
+        if line.contains(STOP_MARKER) && !line.contains("[CHAT]") {
             out.stopped_at = Some(now);
         }
-    }
-
-    if let Some(at) = pending_leave {
-        close_open_span(&mut out, at);
     }
 
     out
@@ -261,7 +230,7 @@ mod tests {
     fn replays_server_span_closed_by_quit() {
         let log = "\
 [12:29:00] [Client thread/INFO]: Setting user: Lynith
-[12:30:00] [Render thread/INFO]: Connecting to mc.hypixel.net, 25565
+[12:30:00] [Render thread/INFO]: Joined multiplayer server mc.hypixel.net, 25565
 [12:45:00] [Client thread/INFO]: Stopping!
 ";
         let out = replay(log, anchor());
@@ -276,82 +245,32 @@ mod tests {
     }
 
     #[test]
-    fn renderer_reload_keeps_span_open() {
+    fn connecting_line_and_renderer_reload_do_not_touch_span() {
         let log = "\
-[13:04:56] [Render thread/INFO]: Connecting to a.example.com, 25565
-[13:05:01] [Render thread/INFO]: Stopping worker threads
-[13:05:02] [Render thread/INFO]: Started 2 worker threads
-[13:40:00] [Render thread/WARN]: Client disconnected with reason: Disconnected
+[12:30:00] [Render thread/INFO]: Joined multiplayer server a.example.com, 25565
+[12:30:05] [Render thread/INFO]: Connecting to b.example.com, 25565
+[12:30:06] [Render thread/INFO]: Stopping worker threads
+[12:30:07] [Render thread/INFO]: Started 2 worker threads
+[12:40:00] [Render thread/INFO]: Disconnected from server
 ";
         let out = replay(log, anchor());
         assert_eq!(out.servers.len(), 1);
-        assert_eq!(out.servers[0].disconnected_at, Some(local_at(13, 40, 0)));
-    }
-
-    #[test]
-    fn unpaired_worker_stop_ends_span_at_the_stop() {
-        let log = "\
-[13:04:56] [Render thread/INFO]: Connecting to a.example.com, 25565
-[13:05:01] [Render thread/INFO]: Stopping worker threads
-[13:05:02] [Render thread/INFO]: Started 2 worker threads
-[13:40:00] [Render thread/INFO]: Stopping worker threads
-[13:55:00] [Render thread/INFO]: Connecting to b.example.com, 25565
-";
-        let out = replay(log, anchor());
-        assert_eq!(out.servers[0].disconnected_at, Some(local_at(13, 40, 0)));
-    }
-
-    #[test]
-    fn singleplayer_closes_server_span() {
-        let log = "\
-[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
-[12:40:00] [Server thread/INFO]: Starting integrated minecraft server version 26.3
-";
-        let out = replay(log, anchor());
+        assert_eq!(out.servers[0].host, "a.example.com");
         assert_eq!(out.servers[0].disconnected_at, Some(local_at(12, 40, 0)));
     }
 
     #[test]
-    fn fabric_singleplayer_closes_server_span() {
-        let log = "\
-[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
-[12:40:00] [Server thread/INFO] (Minecraft) Starting integrated minecraft server version 1.21.11
-[12:40:01] [Render thread/INFO]: Started 2 worker threads
-";
-        let out = replay(log, anchor());
-        assert_eq!(out.servers[0].disconnected_at, Some(local_at(12, 40, 0)));
-    }
-
-    #[test]
-    fn modern_singleplayer_closes_server_span_at_pending_leave() {
-        let log = "\
-[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
-[12:35:00] [Render thread/INFO]: Stopping worker threads
-[12:40:00] [Server thread] [net.minecraft.client.server.IntegratedServer/INFO]: Starting integrated minecraft server version 26.3
-[12:40:01] [Render thread/INFO]: Started 2 worker threads
-";
-        let out = replay(log, anchor());
-        assert_eq!(out.servers[0].disconnected_at, Some(local_at(12, 35, 0)));
-    }
-
-    #[test]
-    fn neoforge_singleplayer_and_chat() {
-        assert!(is_leave_marker(
-            "[12:40:00] [Server thread/INFO] [minecraft/IntegratedServer]: Starting integrated minecraft server version 1.21.1"
-        ));
+    fn chat_cannot_end_a_span() {
         assert!(!is_leave_marker(
-            "[12:40:00] [Render thread/INFO]: [CHAT] <Bob> Starting integrated minecraft server"
-        ));
-        assert!(!is_leave_marker(
-            "[12:40:00] [Render thread/INFO]: [CHAT] [Log]: Starting integrated minecraft server"
+            "[12:40:00] [Render thread/INFO]: [CHAT] <Bob> Connection lost"
         ));
     }
 
     #[test]
     fn consecutive_joins_close_previous_span() {
         let log = "\
-[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
-[12:40:00] [Render thread/INFO]: Connecting to b.example.com, 25566
+[12:30:00] [Render thread/INFO]: Joined multiplayer server a.example.com, 25565
+[12:40:00] [Render thread/INFO]: Joined multiplayer server b.example.com, 25566
 ";
         let out = replay(log, anchor());
         assert_eq!(out.servers.len(), 2);
@@ -361,7 +280,8 @@ mod tests {
 
     #[test]
     fn span_left_open_when_log_just_stops() {
-        let log = "[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565\n";
+        let log =
+            "[12:30:00] [Render thread/INFO]: Joined multiplayer server a.example.com, 25565\n";
         let out = replay(log, anchor());
         assert_eq!(out.servers[0].disconnected_at, None);
         assert_eq!(out.stopped_at, None);
@@ -371,7 +291,7 @@ mod tests {
     #[test]
     fn crash_without_stop_marker_reports_last_activity() {
         let log = "\
-[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
+[12:30:00] [Render thread/INFO]: Joined multiplayer server a.example.com, 25565
 [12:31:00] [Render thread/ERROR]: Encountered an unexpected exception
 \tat net.minecraft.Foo.bar(Foo.java:12)
 ";

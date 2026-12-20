@@ -133,7 +133,7 @@ async fn emit(
     let raw = line.trim_end_matches(['\n', '\r']);
     let text = oneclient_cluster::logs::censor(raw).into_owned();
     if let Some(recorder) = recorder {
-        recorder.observe(&text).await;
+        recorder.observe(raw).await;
     }
     // Read on the way past rather than re-opening the log afterwards a crash
     // can take the log with it

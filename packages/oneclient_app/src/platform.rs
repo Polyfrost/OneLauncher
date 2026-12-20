@@ -537,13 +537,15 @@ pub mod frame {
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GWL_STYLE, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT, IsZoomed, MINMAXINFO,
-        STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
-        WM_NCLBUTTONDOWN, WM_STYLECHANGING, WS_CAPTION, WS_THICKFRAME,
+        DefWindowProcW, GWL_STYLE, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT, IsIconic, IsZoomed,
+        MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DPICHANGED, WM_GETMINMAXINFO,
+        WM_NCCALCSIZE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
+        WS_CAPTION, WS_THICKFRAME,
     };
 
     static RESIZING: AtomicBool = AtomicBool::new(false);
+    static MINIMIZED_DPI_CHANGE: AtomicBool = AtomicBool::new(false);
 
     /// `Some` overrides the GPU detection, from `window_frame_fix` in settings.json
     pub struct FramePlugin(pub Option<bool>);
@@ -564,12 +566,13 @@ pub mod frame {
                 return;
             };
 
-            if window.is_decorated() {
-                return;
-            }
             let Some(hwnd) = hwnd(window) else {
                 return;
             };
+            keep_minimized_on_dpi_change(hwnd);
+            if window.is_decorated() {
+                return;
+            }
 
             let gpu = gpu_name.unwrap_or("an unknown GPU");
             let composes_frame = *graphics_driver != "OpenGL"
@@ -614,6 +617,44 @@ pub mod frame {
         }
         restyle(hwnd);
         tracing::info!("dropped the window frame styles for {gpu} on OpenGL");
+    }
+
+    fn keep_minimized_on_dpi_change(hwnd: HWND) {
+        if !unsafe { SetWindowSubclass(hwnd, Some(minimized_dpi_subclass), 2, 0) }.as_bool() {
+            tracing::warn!("failed to subclass the window to keep it minimized on DPI changes");
+        }
+    }
+
+    unsafe extern "system" fn minimized_dpi_subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_DPICHANGED if IsIconic(hwnd).as_bool() => {
+                    MINIMIZED_DPI_CHANGE.store(true, Ordering::Relaxed);
+                    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    MINIMIZED_DPI_CHANGE.store(false, Ordering::Relaxed);
+                    result
+                }
+                WM_WINDOWPOSCHANGING
+                    if MINIMIZED_DPI_CHANGE.load(Ordering::Relaxed) && IsIconic(hwnd).as_bool() =>
+                {
+                    let pos = &mut *(lparam.0 as *mut WINDOWPOS);
+                    pos.flags |= SWP_NOMOVE | SWP_NOSIZE;
+                    DefSubclassProc(hwnd, msg, wparam, lparam)
+                }
+                WM_NCDESTROY => {
+                    let _ = RemoveWindowSubclass(hwnd, Some(minimized_dpi_subclass), 2);
+                    DefSubclassProc(hwnd, msg, wparam, lparam)
+                }
+                _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+            }
+        }
     }
 
     fn frame_styles(style: u32) -> u32 {

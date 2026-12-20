@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oneclient_common::domain::{ContentType, GameLoader, PackageUpdateMode, ProviderId};
 use oneclient_content::ContentCtx;
@@ -2738,6 +2738,539 @@ async fn updates_for_the_last_played_instance_download_before_launch() {
         1,
         "the launch uses the file already downloaded"
     );
+}
+
+async fn cache_lithium(state: &LauncherState, version_id: &str, published_at: &str) -> String {
+    cache_lithium_as(state, ContentType::Mod, version_id, published_at).await
+}
+
+async fn cache_lithium_as(
+    state: &LauncherState,
+    content_type: ContentType,
+    version_id: &str,
+    published_at: &str,
+) -> String {
+    use oneclient_content::packages::store::{cache_file_path, relative_cache_path};
+
+    // The tests run together and share one cache folder
+    static COPIES: AtomicUsize = AtomicUsize::new(0);
+    let copy = COPIES.fetch_add(1, Ordering::SeqCst);
+    let file_name = format!("lithium-{version_id}-{copy}.jar");
+    let path = cache_file_path(
+        content_type,
+        ProviderId::Modrinth,
+        "lithium",
+        version_id,
+        &file_name,
+    )
+    .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &file_name).unwrap();
+    let hash = polyio::sha1_bytes(file_name.as_bytes());
+
+    artifact_dao::insert_artifact(
+        &state.services.db,
+        &hash,
+        content_type as i64,
+        &relative_cache_path(&path).unwrap(),
+        &file_name,
+        Some(file_name.len() as i64),
+    )
+    .await
+    .unwrap();
+    artifact_dao::upsert_provider_release(
+        &state.services.db,
+        ProviderId::Modrinth as i64,
+        "lithium",
+        version_id,
+        &hash,
+        "Lithium",
+        version_id,
+        Some(published_at),
+        "[]",
+        "[]",
+    )
+    .await
+    .unwrap();
+    hash
+}
+
+fn lithium_file(version_id: &str, sha1: &str) -> BundleFile {
+    let mut file = managed_file(true);
+    file.path = "mods/lithium.jar".to_string();
+    file.kind = BundleFileKind::Managed {
+        provider: ProviderId::Modrinth,
+        project_id: "lithium".to_string(),
+        version_id: version_id.to_string(),
+        sha1: sha1.to_string(),
+    };
+    file
+}
+
+async fn link_lithium(state: &LauncherState, cluster_id: i64, hash: &str) {
+    artifact_dao::link_cluster_artifact(&state.services.db, cluster_id, hash, "lithium.jar")
+        .await
+        .unwrap();
+}
+
+async fn enabled_link(state: &LauncherState, cluster_id: i64, hash: &str) -> Option<bool> {
+    artifact_dao::get_cluster_artifact(&state.services.db, cluster_id, hash)
+        .await
+        .unwrap()
+        .map(|link| link.enabled != 0)
+}
+
+async fn apply_and_install(state: &LauncherState, cluster_id: i64) {
+    let ctx = state.services.content();
+    oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &ctx,
+        None,
+    )
+    .await
+    .unwrap();
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn replacing_a_shared_pack_switches_the_old_one_off_everywhere() {
+    assert_eq!(replace_shared_pack(13000, false).await, Some(false));
+}
+
+#[tokio::test]
+async fn a_modpack_leaves_the_packs_of_other_instances_alone() {
+    assert_eq!(replace_shared_pack(19000, true).await, Some(true));
+}
+
+#[tokio::test]
+async fn updating_a_switched_off_bundle_mod_keeps_the_users_own_version() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let mine = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let shipped = cache_lithium(&state, "shippedlithium", "2022-01-01T00:00:00Z").await;
+    let new = cache_lithium(&state, "newlithium", "2024-01-01T00:00:00Z").await;
+    let file = lithium_file("newlithium", &new);
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), file])).await;
+    clusters_numbered_from(&state, 21000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let db = &state.services.db;
+    link_lithium(&state, cluster_id, &mine).await;
+    link_lithium(&state, cluster_id, &shipped).await;
+    bundle_dao::track_bundle_artifact(
+        db,
+        cluster_id,
+        &shipped,
+        BUNDLE,
+        "shippedlithium",
+        "lithium",
+    )
+    .await
+    .unwrap();
+    artifact_dao::update_cluster_artifact(db, cluster_id, &shipped, "lithium.jar", 0)
+        .await
+        .unwrap();
+    bundle_dao::save_override(db, cluster_id, BUNDLE, "lithium", OverrideType::Disabled)
+        .await
+        .unwrap();
+
+    apply_and_install(&state, cluster_id).await;
+
+    assert_eq!(enabled_link(&state, cluster_id, &mine).await, Some(true));
+    assert_eq!(enabled_link(&state, cluster_id, &new).await, Some(false));
+    assert_eq!(enabled_link(&state, cluster_id, &shipped).await, None);
+}
+
+#[tokio::test]
+async fn adding_an_older_pack_leaves_a_newer_one_on_in_other_instances() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let shader = ContentType::Shader;
+    let shipped = cache_lithium_as(&state, shader, "oldshader", "2020-01-01T00:00:00Z").await;
+    let newer = cache_lithium_as(&state, shader, "newshader", "2024-01-01T00:00:00Z").await;
+    let mut file = lithium_file("oldshader", &shipped);
+    file.path = "shaderpacks/lithium.zip".to_string();
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), file])).await;
+    clusters_numbered_from(&state, 22000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let global = state.settings.read().global_game_settings.clone();
+    let sibling = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Sibling", MC_VERSION, GameLoader::Fabric),
+        )
+        .await
+        .unwrap()
+        .id;
+    let db = &state.services.db;
+    link_lithium(&state, cluster_id, &newer).await;
+    artifact_dao::update_cluster_artifact(db, cluster_id, &newer, "lithium.jar", 0)
+        .await
+        .unwrap();
+    link_lithium(&state, sibling, &newer).await;
+
+    apply_and_install(&state, cluster_id).await;
+
+    assert_eq!(enabled_link(&state, sibling, &newer).await, Some(true));
+}
+
+#[tokio::test]
+async fn an_outdated_copy_still_counts_as_the_same_file_listed_by_link() {
+    replace_a_copy_also_listed_by_link(23000, false).await;
+    replace_a_copy_also_listed_by_link(24000, true).await;
+}
+
+async fn replace_a_copy_also_listed_by_link(first_cluster: i64, at_launch: bool) {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let old = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let new = cache_lithium(&state, "newlithium", "2024-01-01T00:00:00Z").await;
+    let by_link = github_mod_served("http://127.0.0.1:9/lithium.jar", &old, 1);
+    let files = vec![
+        managed_file(true),
+        by_link,
+        lithium_file("newlithium", &new),
+    ];
+    seed_bundle_with_pack(&state, manifest(files)).await;
+    clusters_numbered_from(&state, first_cluster).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    link_lithium(&state, cluster_id, &old).await;
+
+    let ctx = state.services.content();
+    if at_launch {
+        apply_and_install(&state, cluster_id).await;
+    } else {
+        install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(enabled_link(&state, cluster_id, &new).await, Some(true));
+    assert_eq!(enabled_link(&state, cluster_id, &old).await, None);
+}
+
+#[tokio::test]
+async fn a_file_the_user_already_has_joins_the_bundle_that_lists_it_by_link() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let mine = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let by_link = github_mod_served("http://127.0.0.1:9/lithium.jar", &mine, 1);
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), by_link])).await;
+    clusters_numbered_from(&state, 25000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    link_lithium(&state, cluster_id, &mine).await;
+
+    let ctx = state.services.content();
+    let check = check_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(check.additions_available.len(), 1);
+}
+
+#[tokio::test]
+async fn every_older_copy_the_user_has_is_replaced() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let oldest = cache_lithium(&state, "oldestlithium", "2019-01-01T00:00:00Z").await;
+    let old = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let new = cache_lithium(&state, "newlithium", "2024-01-01T00:00:00Z").await;
+    let file = lithium_file("newlithium", &new);
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), file])).await;
+    clusters_numbered_from(&state, 26000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    link_lithium(&state, cluster_id, &oldest).await;
+    link_lithium(&state, cluster_id, &old).await;
+
+    apply_and_install(&state, cluster_id).await;
+
+    assert_eq!(enabled_link(&state, cluster_id, &new).await, Some(true));
+    assert_eq!(enabled_link(&state, cluster_id, &oldest).await, None);
+    assert_eq!(enabled_link(&state, cluster_id, &old).await, None);
+}
+
+#[tokio::test]
+async fn a_file_listed_by_link_is_offered_when_its_replacement_is_not() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let old = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let new = cache_lithium(&state, "newlithium", "2024-01-01T00:00:00Z").await;
+    let by_link = github_mod_served("http://127.0.0.1:9/lithium.jar", &old, 1);
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), by_link])).await;
+    let mut hidden = lithium_file("newlithium", &new);
+    hidden.hidden = true;
+    seed_bundle_with_pack(&state, named_manifest("Unfollowed Bundle", vec![hidden])).await;
+    clusters_numbered_from(&state, 27000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    link_lithium(&state, cluster_id, &old).await;
+
+    let ctx = state.services.content();
+    let check = check_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+
+    let [addition] = check.additions_available.as_slice() else {
+        panic!("{:?}", check.additions_available);
+    };
+    assert!(matches!(
+        addition.new_file.kind,
+        BundleFileKind::External { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_replacement_enabled_in_its_bundle_stays_on_when_another_disables_it() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let old = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let new = cache_lithium(&state, "newlithium", "2024-01-01T00:00:00Z").await;
+    let file = lithium_file("newlithium", &new);
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), file])).await;
+    clusters_numbered_from(&state, 20000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    link_lithium(&state, cluster_id, &old).await;
+    for (bundle, choice) in [
+        (BUNDLE, OverrideType::Enabled),
+        ("Other Bundle", OverrideType::Disabled),
+    ] {
+        bundle_dao::save_override(&state.services.db, cluster_id, bundle, "lithium", choice)
+            .await
+            .unwrap();
+    }
+
+    apply_and_install(&state, cluster_id).await;
+
+    assert_eq!(enabled_link(&state, cluster_id, &new).await, Some(true));
+    assert_eq!(enabled_link(&state, cluster_id, &old).await, None);
+}
+
+async fn replace_shared_pack(first_cluster: i64, modpack: bool) -> Option<bool> {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let shader = ContentType::Shader;
+    let old = cache_lithium_as(&state, shader, "oldshader", "2020-01-01T00:00:00Z").await;
+    let new = cache_lithium_as(&state, shader, "newshader", "2024-01-01T00:00:00Z").await;
+    let mut file = lithium_file("newshader", &new);
+    file.path = "shaderpacks/lithium.zip".to_string();
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), file.clone()])).await;
+    clusters_numbered_from(&state, first_cluster).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let global = state.settings.read().global_game_settings.clone();
+    let sibling = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Sibling", MC_VERSION, GameLoader::Fabric),
+        )
+        .await
+        .unwrap()
+        .id;
+    link_lithium(&state, cluster_id, &old).await;
+    link_lithium(&state, sibling, &old).await;
+
+    if modpack {
+        oneclient_content::bundles::install_package_from_bundle(
+            &file,
+            cluster_id,
+            oneclient_content::modpacks::MODPACK_BUNDLE_NAME,
+            true,
+            oneclient_content::packages::store::OldVersions::Drop,
+            None,
+            None,
+            &state.services.content(),
+        )
+        .await
+        .unwrap();
+    } else {
+        apply_and_install(&state, cluster_id).await;
+    }
+
+    assert_eq!(enabled_link(&state, cluster_id, &new).await, Some(true));
+    assert_eq!(enabled_link(&state, cluster_id, &old).await, None);
+    enabled_link(&state, sibling, &old).await
+}
+
+#[tokio::test]
+async fn an_outdated_copy_still_shows_which_bundle_the_cluster_follows() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let old = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let new = cache_lithium(&state, "newlithium", "2024-01-01T00:00:00Z").await;
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 191) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let (url, connections) = serve_jar(body, None).await;
+    let files = vec![
+        lithium_file("newlithium", &new),
+        managed_file(true),
+        github_mod_served(&url, &sha1, 64 * 1024),
+    ];
+    seed_bundle_with_pack(&state, manifest(files)).await;
+    clusters_numbered_from(&state, 16000).await;
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster_id = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Untracked", MC_VERSION, GameLoader::Fabric),
+        )
+        .await
+        .unwrap()
+        .id;
+    link_lithium(&state, cluster_id, &old).await;
+
+    let ctx = state.services.content();
+    let check = check_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(check.additions_available.len(), 3);
+
+    oneclient_content::bundles::prefetch_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert_eq!(enabled_link(&state, cluster_id, &old).await, Some(true));
+}
+
+#[tokio::test]
+async fn installing_an_unchosen_bundle_replaces_the_users_older_copy() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let old = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let new = cache_lithium(&state, "newlithium", "2024-01-01T00:00:00Z").await;
+    let mut opt_in = manifest(vec![lithium_file("newlithium", &new)]);
+    opt_in.enabled = false;
+    seed_bundle_with_pack(&state, opt_in).await;
+    clusters_numbered_from(&state, 17000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    link_lithium(&state, cluster_id, &old).await;
+
+    let ctx = state.services.content();
+    oneclient_content::bundles::install_bundle(
+        cluster_id,
+        BUNDLE,
+        true,
+        state.bundles.as_ref(),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(enabled_link(&state, cluster_id, &new).await, Some(true));
+    assert_eq!(enabled_link(&state, cluster_id, &old).await, None);
+}
+
+#[tokio::test]
+async fn the_users_copy_stays_when_they_switched_the_newer_one_off() {
+    keeps_the_older_copy_on(14000, None).await;
+}
+
+#[tokio::test]
+async fn a_switched_off_release_counts_whichever_of_its_files_the_bundle_names() {
+    keeps_the_older_copy_on(18000, Some(&"ab".repeat(20))).await;
+}
+
+async fn keeps_the_older_copy_on(first_cluster: i64, shipped_sha1: Option<&str>) {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let old = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let new = cache_lithium(&state, "newlithium", "2024-01-01T00:00:00Z").await;
+    let file = lithium_file("newlithium", shipped_sha1.unwrap_or(&new));
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), file])).await;
+    clusters_numbered_from(&state, first_cluster).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    link_lithium(&state, cluster_id, &old).await;
+    link_lithium(&state, cluster_id, &new).await;
+    artifact_dao::update_cluster_artifact(&state.services.db, cluster_id, &new, "lithium.jar", 0)
+        .await
+        .unwrap();
+
+    apply_and_install(&state, cluster_id).await;
+
+    assert_eq!(enabled_link(&state, cluster_id, &old).await, Some(true));
+}
+
+#[tokio::test]
+async fn an_older_version_in_another_bundle_never_replaces_the_users_copy() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let oldest = cache_lithium(&state, "oldestlithium", "2019-01-01T00:00:00Z").await;
+    let mine = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let newest = cache_lithium(&state, "newlithium", "2024-01-01T00:00:00Z").await;
+    let older = lithium_file("oldestlithium", &oldest);
+    let newer = lithium_file("newlithium", &newest);
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), older])).await;
+    seed_bundle_with_pack(
+        &state,
+        named_manifest(SHARED_BUNDLE, vec![managed_file(true), newer]),
+    )
+    .await;
+    clusters_numbered_from(&state, 15000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    link_lithium(&state, cluster_id, &mine).await;
+
+    apply_and_install(&state, cluster_id).await;
+
+    assert_eq!(enabled_link(&state, cluster_id, &oldest).await, None);
+    assert_eq!(enabled_link(&state, cluster_id, &newest).await, Some(true));
+    assert_eq!(enabled_link(&state, cluster_id, &mine).await, None);
+}
+
+#[tokio::test]
+async fn the_users_older_copy_stays_on_until_its_replacement_is_linked() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 197) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let (url, _) = serve_jar(body, Some(std::time::Duration::from_millis(1500))).await;
+
+    let old = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let new = cache_lithium(&state, "newlithium", "2024-01-01T00:00:00Z").await;
+    let lithium = lithium_file("newlithium", &new);
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![
+            managed_file(true),
+            lithium,
+            github_mod_served(&url, &sha1, 64 * 1024),
+        ]),
+    )
+    .await;
+    clusters_numbered_from(&state, 12000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    artifact_dao::link_cluster_artifact(&state.services.db, cluster_id, &old, "lithium.jar")
+        .await
+        .unwrap();
+    let ctx = state.services.content();
+    let soon = || Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+
+    let late = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &ctx,
+        soon(),
+    )
+    .await
+    .unwrap();
+    assert!(late.timed_out);
+    let pending = check_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(pending.additions_available.len(), 2);
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, soon())
+        .await
+        .unwrap();
+    let kept = artifact_dao::get_cluster_artifact(&state.services.db, cluster_id, &old)
+        .await
+        .unwrap()
+        .expect("the user's copy is still installed");
+    assert_eq!(kept.enabled, 1, "nothing replaced it yet");
+    assert!(!linked(&state, cluster_id, &new).await);
+
+    let applied = oneclient_content::bundles::apply_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &ctx,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(applied.settled(), "{applied:?}");
+    let replacement = artifact_dao::get_cluster_artifact(&state.services.db, cluster_id, &new)
+        .await
+        .unwrap()
+        .expect("the bundle's version is installed");
+    assert_eq!(replacement.enabled, 1);
+    assert!(!linked(&state, cluster_id, &old).await);
 }
 
 #[tokio::test]

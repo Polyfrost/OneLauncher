@@ -555,7 +555,6 @@ fn partner_picker(prompt: &ReleaseMigrationPrompt, dispatch: crate::Actions) -> 
     let selected = prompt.other().map(cluster_title).unwrap_or_default();
 
     let picker = Dropdown::new(selected, options)
-        .outlined()
         .width(Size::px(212.))
         .height(Size::px(32.))
         .on_select(move |index: usize| {

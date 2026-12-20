@@ -417,10 +417,7 @@ pub(crate) fn make_row(
 fn content_folder(cluster: &Cluster, content_type: ContentType) -> Option<PathBuf> {
     match content_type {
         ContentType::Mod => oneclient_common::paths::cluster_mods_dir(&cluster.folder_name).ok(),
-        _ => cluster
-            .game_dir()
-            .ok()
-            .map(|dir| dir.join(content_type.folder_name())),
+        _ => super::available_game_dir(cluster).map(|dir| dir.join(content_type.folder_name())),
     }
 }
 
@@ -721,7 +718,7 @@ fn package_preferences_key(content_type: ContentType) -> &'static str {
     match content_type {
         ContentType::Shader => "cluster.shaders",
         ContentType::ResourcePack => "cluster.textures",
-        _ => "cluster.packages",
+        _ => "cluster.mods",
     }
 }
 
@@ -1095,10 +1092,7 @@ mod tests {
 
     #[test]
     fn package_preferences_keep_mods_storage_and_are_isolated_from_layout() {
-        assert_eq!(
-            package_preferences_key(ContentType::Mod),
-            "cluster.packages"
-        );
+        assert_eq!(package_preferences_key(ContentType::Mod), "cluster.mods");
         assert_eq!(
             package_preferences_key(ContentType::Shader),
             "cluster.shaders"

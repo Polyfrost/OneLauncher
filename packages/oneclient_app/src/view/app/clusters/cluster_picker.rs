@@ -6,12 +6,12 @@ use super::page::{
     search_input, section_header, shown, toolbar,
 };
 use crate::components::{
-    Button, Icon, IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea, TabItem,
-    VersionCard, centered_spinner,
+    Button, Dropdown, Icon, IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea,
+    TabItem, VersionCard, centered_spinner,
 };
 use crate::hooks::{query_error, settled_or_loading, use_clusters};
 use crate::i18n::t;
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, text_size};
 use crate::ui::border_all_color;
 use crate::utils::{ReleaseLine, sort_clusters_for_home, split_clusters};
 
@@ -84,51 +84,28 @@ impl Component for ClusterPickerButton {
         rect()
             .width(self.width.clone())
             .child(
-                rect()
-                    .horizontal()
-                    .width(Size::fill())
-                    .content(Content::Flex)
-                    .cross_align(Alignment::Center)
-                    .height(Size::px(self.height))
-                    .spacing(8.)
-                    .padding(Gaps::new_symmetric(0., 10.))
-                    .corner_radius(rounded(6.))
-                    .background(if *hovered.read() {
-                        colors::ghost_overlay_hover()
-                    } else {
-                        colors::ghost_overlay()
-                    })
-                    .maybe(focus().is_focused(), |el| {
-                        el.border(border_all_color(1., colors::brand()))
-                    })
-                    .cursor(if disabled {
-                        CursorIcon::NotAllowed
-                    } else {
-                        CursorIcon::Pointer
-                    })
-                    .a11y_id(a11y_id)
-                    .a11y_focusable(!disabled)
-                    .a11y_role(AccessibilityRole::Button)
-                    .maybe(disabled, |el| el.opacity(colors::disabled_opacity()))
-                    .maybe(!disabled, |el| {
-                        el.on_pointer_enter(move |_| hovered.set(true))
-                            .on_pointer_leave(move |_| hovered.set(false))
-                            .on_press(move |_| open.set(true))
-                    })
-                    .child(
-                        label()
-                            .text(self.label.clone())
-                            .font_size(text_size(12.))
-                            .width(Size::flex(1.))
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .color(colors::fg_primary()),
-                    )
-                    .child(
-                        Icon::new(IconType::ChevronDown)
-                            .size(13.)
-                            .color(colors::fg_secondary()),
-                    ),
+                Dropdown::trigger(
+                    Size::px(self.height),
+                    self.label.clone(),
+                    None,
+                    hovered(),
+                    focus().is_focused(),
+                )
+                .a11y_alt(self.label.clone())
+                .cursor(if disabled {
+                    CursorIcon::NotAllowed
+                } else {
+                    CursorIcon::Pointer
+                })
+                .a11y_id(a11y_id)
+                .a11y_focusable(!disabled)
+                .a11y_role(AccessibilityRole::Button)
+                .maybe(disabled, |el| el.opacity(colors::disabled_opacity()))
+                .maybe(!disabled, |el| {
+                    el.on_pointer_enter(move |_| hovered.set(true))
+                        .on_pointer_leave(move |_| hovered.set(false))
+                        .on_press(move |_| open.set(true))
+                }),
             )
             .maybe_child(open.read().then(|| {
                 ClusterPickerModal {

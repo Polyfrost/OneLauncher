@@ -335,12 +335,14 @@ fn reconcile_focus(
     });
     collapse_closed_origins(&mut window.origins, registered);
 
-    if active.is_some_and(|id| !window.dialogs.contains(&id)) {
+    // A mounted workspace can gain or lose modal scope around a focused control.
+    // Only restore the opener when focus actually left the new scope.
+    if current != ACCESSIBILITY_ROOT_ID && is_focus_in_scope(tree, current, active) {
+        current
+    } else if active.is_some_and(|id| !window.dialogs.contains(&id)) {
         active.unwrap_or(current)
     } else if let Some(restore) = restore {
         restore
-    } else if is_focus_in_scope(tree, current, active) {
-        current
     } else {
         active.unwrap_or(ACCESSIBILITY_ROOT_ID)
     }

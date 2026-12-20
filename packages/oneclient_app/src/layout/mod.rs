@@ -19,10 +19,10 @@ pub use pending_launch::PendingLaunchDriver;
 pub use root_layout::RootLayout;
 pub(crate) use settings_shell::SearchItem;
 pub use settings_shell::SettingsShell;
-pub(crate) use settings_shell::settings_content_width;
+pub(crate) use settings_shell::{SettingsPaneWidths, settings_content_widths};
 mod dialog_focus;
 mod workspace_dialog;
-pub(crate) use workspace_dialog::{CoveredPage, page_gutter};
+pub(crate) use workspace_dialog::{CoveredPage, DisplayedWorkspace, page_gutter};
 mod workspace_rail;
 pub(crate) use workspace_dialog::{dismiss as dismiss_workspace, use_app_page};
 

@@ -147,7 +147,7 @@ impl PackageStore {
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync)> {
-        Self::install_to_cluster_inner(
+        Self::install_to_cluster_recording_link(
             provider_id,
             project,
             version,
@@ -155,8 +155,6 @@ impl PackageStore {
             skip_compatibility,
             force_download,
             None,
-            false,
-            false,
             child,
             ctx,
         )
@@ -165,8 +163,8 @@ impl PackageStore {
     }
 
     /// Returns the new link's timestamp when this install created it. Upserts of
-    /// existing links return no timestamp. Callers that already hold the guard
-    /// use `install_to_cluster`.
+    /// existing links return no timestamp. Bundle and update callers already
+    /// hold the mutation guard. A second read would deadlock behind a queued Undo.
     #[allow(clippy::too_many_arguments)]
     pub async fn install_to_cluster_recording_link(
         provider_id: ProviderId,
@@ -187,7 +185,6 @@ impl PackageStore {
             skip_compatibility,
             force_download,
             meta,
-            true,
             false,
             child,
             ctx,
@@ -217,7 +214,6 @@ impl PackageStore {
             force_download,
             None,
             true,
-            true,
             child,
             ctx,
         )
@@ -234,7 +230,6 @@ impl PackageStore {
         skip_compatibility: bool,
         force_download: bool,
         meta: Option<&DownloadMeta>,
-        guard_link: bool,
         record_undo: bool,
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
@@ -263,7 +258,7 @@ impl PackageStore {
 
         // Another release may have been linked during the download. This one then replaces it,
         // and undoing it would leave neither.
-        let _mutation = if guard_link {
+        let _mutation = if record_undo {
             Some(crate::packages::package_mutation_guard().await)
         } else {
             None

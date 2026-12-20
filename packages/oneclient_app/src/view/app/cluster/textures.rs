@@ -85,12 +85,7 @@ impl PacksFolderWatch {
             .flatten()
             .map(|dir| dir.join(folder));
         Self {
-            game_folder: cluster
-                .missing_shared_group()
-                .is_none()
-                .then(|| cluster.game_dir().ok())
-                .flatten()
-                .map(|dir| dir.join(folder)),
+            game_folder: super::available_game_dir(cluster).map(|dir| dir.join(folder)),
             cluster_folder,
         }
     }

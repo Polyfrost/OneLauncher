@@ -171,11 +171,6 @@ pub fn panel(rect: Rect, theme: &Theme, radius: f32, tint: Color) -> Rect {
     panel_with_blur(rect, theme, radius, tint, BACKDROP_BLUR)
 }
 
-/// A reading surface over detailed artwork or moving list text needs more diffusion.
-pub fn frosted_panel(rect: Rect, theme: &Theme, radius: f32, tint: Color) -> Rect {
-    panel_with_blur(rect, theme, radius, tint, 3.)
-}
-
 /// Blur under the large workspace dialogs
 const WORKSPACE_BLUR: f32 = 8.;
 /// Blur under small dialogs and menus

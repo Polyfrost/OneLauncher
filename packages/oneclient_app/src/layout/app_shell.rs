@@ -49,7 +49,9 @@ impl Component for AppShell {
         super::ArtworkBrand::provide();
         let list_wheel = crate::components::PageWheelInput::provide();
         let route = use_route::<Route>();
-        let page = super::workspace_dialog::provide_app_page(&route);
+        let page = super::workspace_dialog::use_page_for_route(&route);
+        let fullscreen = use_state(|| 0f32);
+        use_provide_context(|| super::DisplayedWorkspace(fullscreen));
         let primary_list = match &route {
             Route::Browser {
                 in_instance: false, ..

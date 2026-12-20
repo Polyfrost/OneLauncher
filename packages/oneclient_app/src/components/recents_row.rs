@@ -53,27 +53,27 @@ impl Component for RecentsRow {
         let clusters_query = use_clusters();
         let root_size = Platform::get().current_window().root_size;
 
-        let reader = clusters_query.read();
-        let state = reader.state();
-        let clusters = state.ok().cloned().unwrap_or_default();
-        // A refresh can restore a missing icon at the same path.
-        let refreshed = match &*state {
-            QueryStateData::Settled {
-                settlement_instant, ..
-            } => Some(*settlement_instant),
-            _ => None,
-        };
-
-        let sorted: Vec<Cluster> = sort_clusters_for_home(clusters);
-
+        // The intro animates every frame. Sort only when the query changes.
+        let recent = use_memo(move || {
+            let reader = clusters_query.read();
+            let state = reader.state();
+            // Cluster equality only compares IDs. A refresh can change names or restore art.
+            let refreshed = match &*state {
+                QueryStateData::Settled {
+                    settlement_instant, ..
+                } => Some(*settlement_instant),
+                _ => None,
+            };
+            let sorted = sort_clusters_for_home(state.ok().cloned().unwrap_or_default());
+            (sorted, refreshed)
+        });
+        let (sorted, refreshed) = &*recent.read();
         let slots =
             recent_card_slots_for_width(root_size.read().width - theme::HOME_PADDING_PX * 2.);
 
         // Budget off cluster count not slot count an offset-only change makes the layout
         // engine reuse a card's cached area freezing survivors at pre-resize widths
         let items = intro_items(sorted.len());
-
-        let display = sorted.into_iter().take(slots).collect::<Vec<_>>();
 
         let intro = use_animation_with_dependencies(&items, |conf, items| {
             conf.on_creation(OnCreation::Run);
@@ -90,18 +90,24 @@ impl Component for RecentsRow {
             .content(Content::Flex)
             .horizontal()
             .spacing(CARD_GAP_PX)
-            .children(display.iter().enumerate().map(|(index, cluster)| {
-                ClusterCard {
-                    cluster: cluster.clone(),
-                    refreshed,
-                    index,
-                    items,
-                    progress,
-                    key: DiffKey::None,
-                }
-                .key(cluster.id)
-                .into_element()
-            }))
+            .children(
+                sorted
+                    .iter()
+                    .take(slots)
+                    .enumerate()
+                    .map(|(index, cluster)| {
+                        ClusterCard {
+                            cluster: cluster.clone(),
+                            refreshed: *refreshed,
+                            index,
+                            items,
+                            progress,
+                            key: DiffKey::None,
+                        }
+                        .key(cluster.id)
+                        .into_element()
+                    }),
+            )
             .child(OtherVersionsTile {
                 index: items.saturating_sub(1),
                 items,
@@ -173,6 +179,7 @@ impl Component for ClusterCard {
         let focused = focus().is_focused();
         let hovered = *hovering.read();
 
+        let reveal_actions = hovered || focus() == Focus::Keyboard || (active && opened_by_touch());
         let eased = stagger_eased(self.progress, self.index, self.items);
         let rise = (1.0 - eased) * CARD_RISE_PX;
 
@@ -287,7 +294,7 @@ impl Component for ClusterCard {
                                     .child(InstanceOverviewButton {
                                         cluster_id,
                                         surface: InstanceOverviewSurface::Artwork {
-                                            reveal: hovered || focus() == Focus::Keyboard,
+                                            reveal: reveal_actions,
                                         },
                                         name: title.clone(),
                                     }),
@@ -301,9 +308,7 @@ impl Component for ClusterCard {
                                         uses_bundles: self.cluster.uses_bundles(),
                                         name: title,
                                         list: false,
-                                        reveal: hovered
-                                            || focus() == Focus::Keyboard
-                                            || (active && opened_by_touch()),
+                                        reveal: reveal_actions,
                                     }),
                             ),
                     ),

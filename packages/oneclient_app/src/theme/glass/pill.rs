@@ -358,15 +358,17 @@ impl PillTrack {
             track: self,
             active,
             snap_on_layout_change: false,
+            opacity: 1.,
         }
         .into_element()
     }
 
-    pub(crate) fn indicator_following_layout(self, active: Option<usize>) -> Element {
+    pub(crate) fn indicator_following_layout(self, active: Option<usize>, opacity: f32) -> Element {
         PillIndicator {
             track: self,
             active,
             snap_on_layout_change: true,
+            opacity,
         }
         .into_element()
     }
@@ -383,6 +385,7 @@ struct PillIndicator {
     track: PillTrack,
     active: Option<usize>,
     snap_on_layout_change: bool,
+    opacity: f32,
 }
 
 impl Component for PillIndicator {
@@ -418,6 +421,7 @@ impl Component for PillIndicator {
             }
         });
         let container = rect()
+            .opacity(self.opacity)
             .position(Position::new_absolute().left(0.).top(0.))
             // Keep the lens in the same paint layer after introducing the origin wrapper.
             .layer(Layer::Relative(-1))

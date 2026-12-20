@@ -40,7 +40,9 @@ impl WorkspaceLayout {
             window.width,
             window.height,
             try_consume_context::<WorkspacePresentationMode>()
-                .map_or_else(crate::hooks::use_fullscreen_workspaces, |mode| mode.0),
+                .map_or_else(crate::hooks::use_fullscreen_workspaces, |mode| {
+                    *mode.0.read()
+                }),
         )
     }
 
@@ -82,9 +84,13 @@ impl WorkspaceLayout {
         }
     }
 
-    /// The page area right of the rail: P left of the rail, the rail, P between, P on the right
+    pub(super) fn pane_gap(self) -> f32 {
+        super::workspace_rail::rail_gap(self) + super::workspace_rail::pane_slide_space(self)
+    }
+
+    /// The page keeps both outer gutters and shares the inner gap with the rail scrollbar.
     pub fn pane_width(self) -> f32 {
-        (self.width - 3. * self.padding - self.rail_width).max(0.)
+        (self.width - 2. * self.padding - self.rail_width - self.pane_gap()).max(0.)
     }
 
     /// The page area below the header: CONTENT_TOP above, P below
@@ -128,8 +134,7 @@ impl WorkspaceFrame {
     fn with_navbar(self) -> Self {
         // Extend the glass itself to the top of the window. A separate tint above
         // the frame leaves the lens's top contour visible across the navbar seam.
-        let share = ((self.fullscreen_amount - 0.5) * 2.).clamp(0., 1.);
-        let extension = self.top * smoothstep(share);
+        let extension = self.top * self.fullscreen_amount;
         Self {
             top: self.top - extension,
             height: self.height + extension,
@@ -155,15 +160,7 @@ impl WorkspaceFrame {
         } else {
             colors::page_elevated()
         };
-        let blend = |from: u8, to: u8| {
-            (f32::from(from) * popup_amount + f32::from(to) * self.fullscreen_amount).round() as u8
-        };
-        let fill = Color::from_argb(
-            blend(popup.a(), page.a()),
-            blend(popup.r(), page.r()),
-            blend(popup.g(), page.g()),
-            blend(popup.b(), page.b()),
-        );
+        let fill = colors::interpolate(popup, page, self.fullscreen_amount);
         let surface = rect()
             .width(Size::px(self.width))
             .height(Size::px(self.height))
@@ -185,8 +182,11 @@ impl WorkspaceFrame {
                     Color::from_argb((110. * popup_amount) as u8, 0, 0, 0),
                 )))
                 .border(
-                    border_all_color(1., border.with_a(blend(border.a(), 0)))
-                        .alignment(BorderAlignment::Inner),
+                    border_all_color(
+                        1.,
+                        border.with_a((f32::from(border.a()) * popup_amount).round() as u8),
+                    )
+                    .alignment(BorderAlignment::Inner),
                 )
         })
     }
@@ -196,58 +196,22 @@ fn smoothstep(value: f32) -> f32 {
     value * value * (3. - 2. * value)
 }
 
-/// Keep each layout at its settled size and center it in the frame when there is
-/// spare room. A centered popup should never appear stuck to one side of the crop.
-fn fixed_workspace_content(
-    frame: WorkspaceFrame,
-    width: f32,
-    height: f32,
-    child: impl IntoElement,
-) -> Rect {
-    let distance = ((frame.fullscreen_amount - 0.5).abs() / 0.20).min(1.);
-    rect()
-        .position(
-            Position::new_absolute()
-                .left((frame.width - width).max(0.) * 0.5)
-                .top((frame.height - height).max(0.) * 0.5),
-        )
-        .width(Size::px(width))
-        .height(Size::px(height))
-        // The layouts have different chrome. Soften the handoff while leaving the
-        // moving glass and the page behind it continuously visible.
-        .opacity(0.3 + 0.7 * smoothstep(distance))
-        .child(child)
+// Only the header changes structure. The rail and settings stay visible as
+// the panel resizes, including while the search field moves to the other side.
+pub(super) fn header_opacity(amount: f32) -> f32 {
+    smoothstep((amount - 0.5).abs() * 2.)
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct WorkspaceProgress(pub State<f32>);
+
+// The navbar is a sibling of the outlet. Follow the displayed layout, since
+// the saved preference changes before the panel reaches the navbar.
+#[derive(Clone, Copy)]
+pub(crate) struct DisplayedWorkspace(pub State<f32>);
 
 pub(super) fn render_full_page(preferred: bool, presentation: Option<f32>) -> bool {
     presentation.map_or(preferred, |amount| amount >= 0.5)
-}
-
-pub(super) fn full_page_frame(
-    width: f32,
-    height: f32,
-    fullscreen_amount: f32,
-    content: impl IntoElement,
-) -> Rect {
-    let frame = WorkspaceFrame::at(width, height, fullscreen_amount);
-    let backing = frame.with_navbar();
-    backing
-        .surface()
-        .position(backing.position())
-        .layer(Layer::OverlayLevel(1))
-        .child(
-            rect()
-                .position(Position::new_absolute().top(frame.top - backing.top))
-                .width(Size::px(frame.width))
-                .height(Size::px(frame.height))
-                .overflow(Overflow::Clip)
-                .child(fixed_workspace_content(
-                    frame,
-                    width,
-                    (height - NAVBAR_HEIGHT_PX).max(0.),
-                    content,
-                )),
-        )
 }
 
 pub(super) fn use_workspace_presentation_motion(
@@ -255,7 +219,7 @@ pub(super) fn use_workspace_presentation_motion(
     fullscreen: bool,
     enabled: bool,
 ) -> Option<f32> {
-    let target = if fullscreen { 1. } else { 0. };
+    let target: f32 = if fullscreen { 1. } else { 0. };
     let previous = use_hook(|| Rc::new(RefCell::new((route.clone(), target))));
     let previous_frame = previous.clone();
     let motion = use_animation_with_dependencies(
@@ -269,15 +233,17 @@ pub(super) fn use_workspace_presentation_motion(
             } else {
                 OnChange::Finish
             });
-            AnimNum::new(if interpolate { previous.1 } else { *target }, *target)
-                .time(340)
-                .ease(Ease::InOut)
-                .function(Function::Cubic)
+            let start = if interpolate { previous.1 } else { *target };
+            AnimNum::new(start, *target)
+                .time((340. * (start - target).abs()).round().max(1.) as u64)
+                .function(Function::Linear)
         },
     );
-    let amount = motion.read().value();
-    *previous.borrow_mut() = (route.clone(), amount);
-    (enabled && amount != target).then_some(amount)
+    // Keep time linear so a reversal retraces the same path at the same speed.
+    // Ease geometry once, without compressing the layout swap into a single frame.
+    let progress = motion.read().value().clamp(0., 1.);
+    *previous.borrow_mut() = (route.clone(), progress);
+    (enabled && progress != target).then(|| smoothstep(progress))
 }
 
 pub(crate) fn page_gutter(width: f32) -> f32 {
@@ -349,23 +315,37 @@ impl WorkspaceDialog {
 }
 
 #[derive(Clone, Copy)]
-struct AppPage(State<Route>);
+struct AppPage(State<Option<Route>>);
 
-pub(super) fn provide_app_page(route: &Route) -> Route {
-    let mut page = use_state(|| match WorkspaceDialog::for_route(route) {
-        Some(WorkspaceDialog::Instance) => Route::Clusters {},
-        Some(_) => Route::Home {},
+// Review Terms temporarily unmounts AppShell. Keep the opener alongside
+// BackTrail so returning to Settings still dismisses to the same page.
+pub(super) fn use_provide_app_page() {
+    use_provide_context(|| AppPage(State::create(None)));
+}
+
+fn page_for_route(route: &Route, previous: Option<&Route>) -> Route {
+    match WorkspaceDialog::for_route(route) {
         None => route.clone(),
-    });
-    use_hook(move || provide_context(AppPage(page)));
-    if WorkspaceDialog::for_route(route).is_none() && &*page.peek() != route {
-        page.set(route.clone());
+        Some(workspace) => previous.cloned().unwrap_or(match workspace {
+            WorkspaceDialog::Instance => Route::Clusters {},
+            _ => Route::Home {},
+        }),
     }
-    page.read().clone()
+}
+
+pub(super) fn use_page_for_route(route: &Route) -> Route {
+    let AppPage(mut page) = consume_context();
+    let origin = page_for_route(route, page.peek().as_ref());
+    page.set_if_modified(Some(origin.clone()));
+    origin
 }
 
 pub(crate) fn use_app_page() -> Route {
-    consume_context::<AppPage>().0.read().clone()
+    consume_context::<AppPage>()
+        .0
+        .read()
+        .clone()
+        .unwrap_or(Route::Home {})
 }
 
 /// Render a specific route at this outlet level so a dialog can leave its originating page mounted.
@@ -390,10 +370,14 @@ impl Component for RoutedPage {
 pub(crate) struct CoveredPage(pub State<bool>);
 
 #[derive(PartialEq)]
-pub(super) struct WorkspacePopup {
+pub(super) struct WorkspaceSurface {
     pub(super) route: Route,
     pub(super) origin: Route,
     pub(super) presentation: Option<f32>,
+    pub(super) fullscreen: bool,
+    pub(super) back_title: String,
+    pub(super) content_dy: f32,
+    pub(super) content_opacity: f32,
 }
 
 pub(crate) fn dismiss(origin: &Route) {
@@ -404,13 +388,14 @@ pub(crate) fn dismiss(origin: &Route) {
         steps += 1;
     }
     if router.current::<Route>() != *origin {
-        // Some entry points replace a route (for example a system shortcut).
-        // Keep their existing history and restore the visible page.
-        for _ in 0..steps {
+        // A shortcut replaced the origin. Replace the oldest workspace entry
+        // so Back cannot reopen a nested Browse or package page.
+        if steps > 0 && WorkspaceDialog::for_route(&router.current::<Route>()).is_none() {
             router.go_forward();
         }
-        let _ = router.replace(origin.clone());
+        super::replace_route(origin.clone());
     }
+    super::BackTrail::get().dismissed(origin);
 }
 
 #[derive(PartialEq)]
@@ -420,11 +405,13 @@ pub(super) struct WorkspacePage {
 }
 
 #[derive(Clone, Copy)]
-struct WorkspacePresentationMode(bool);
+struct WorkspacePresentationMode(State<bool>);
 
 impl Component for WorkspacePage {
     fn render(&self) -> impl IntoElement {
-        use_provide_context(|| WorkspacePresentationMode(self.fullscreen));
+        let mut mode = use_state(|| self.fullscreen);
+        mode.set_if_modified(self.fullscreen);
+        use_provide_context(|| WorkspacePresentationMode(mode));
         let window = *Platform::get().current_window().root_size.read();
         let layout = WorkspaceLayout::for_size(window.width, window.height, self.fullscreen);
         let page = RoutedPage {
@@ -464,25 +451,67 @@ impl Component for WorkspacePage {
     }
 }
 
-impl Component for WorkspacePopup {
+impl Component for WorkspaceSurface {
     fn render(&self) -> impl IntoElement {
         let window = *Platform::get().current_window().root_size.read();
-        let layout = WorkspaceLayout::for_size(window.width, window.height, false);
-        let frame =
-            WorkspaceFrame::at(window.width, window.height, self.presentation.unwrap_or(0.));
-        let close = self.origin.clone();
-        // A popup created halfway through a crop has already entered. Keep the
-        // regular intro from briefly taking over when the crop reaches its end.
-        let arrived_by_crop = use_hook(|| self.presentation.is_some());
-        let progress = self
+        let amount = self
             .presentation
-            .map(|amount| 1. - amount)
-            .or(arrived_by_crop.then_some(1.));
-
-        // Menus and confirmation dialogs opened inside the workspace use the regular popup level.
+            .unwrap_or(if self.fullscreen { 1. } else { 0. });
+        let frame = WorkspaceFrame::at(window.width, window.height, amount);
+        let backing = frame.with_navbar();
+        let close = self.origin.clone();
+        let back = close.clone();
+        // An ordinary popup plays its entrance once. A page returning to popup
+        // mode already has a visible surface and must never replay that entrance.
+        let mut entered = use_state(|| false);
+        if self.fullscreen || self.presentation.is_some() {
+            entered.set_if_modified(true);
+        }
+        let progress = (*entered.peek()).then(|| header_opacity(amount));
+        let body = rect()
+            .position(Position::new_absolute().top(frame.top - backing.top))
+            .width(Size::px(frame.width))
+            .height(Size::px(frame.height))
+            .vertical()
+            .content(Content::Flex)
+            .overflow(Overflow::Clip)
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .height(Size::px(PAGE_BACK_HEIGHT * amount))
+                    .overflow(Overflow::Clip)
+                    .opacity(header_opacity(amount))
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .padding(Gaps::new_symmetric(0., page_gutter(window.width)))
+                    .maybe_child(self.fullscreen.then(|| {
+                        super::app_shell::back_button(&self.back_title, move || dismiss(&back))
+                    })),
+            )
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .height(Size::flex(1.))
+                    .overflow(Overflow::Clip)
+                    .child(crate::ui::entrance_motion_layer(
+                        0.,
+                        if self.fullscreen { self.content_dy } else { 0. },
+                        if self.fullscreen {
+                            self.content_opacity
+                        } else {
+                            1.
+                        },
+                        WorkspacePage {
+                            route: self.route.clone(),
+                            fullscreen: self.fullscreen,
+                        },
+                    )),
+            );
         OverlayPopup::new()
+            .page_mode(self.fullscreen)
+            .under_navbar(NAVBAR_HEIGHT_PX)
             .overlay_level(7)
-            .position(frame.position())
+            .position(backing.position())
             .enter_shift(if progress.is_some() {
                 0.
             } else {
@@ -491,18 +520,10 @@ impl Component for WorkspacePopup {
             .intro_progress(progress)
             .on_close(move |()| dismiss(&close))
             .child(
-                frame
+                backing
                     .surface()
                     .on_all_press(|event: Event<PressEventData>| event.stop_propagation())
-                    .child(fixed_workspace_content(
-                        frame,
-                        layout.width,
-                        layout.height,
-                        WorkspacePage {
-                            route: self.route.clone(),
-                            fullscreen: false,
-                        },
-                    )),
+                    .child(body),
             )
     }
 }
@@ -563,6 +584,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn returning_to_settings_keeps_the_opener_and_direct_entries_have_a_fallback() {
+        let origin = Route::Wardrobe {};
+        let settings = Route::SettingsLauncher {};
+        assert_eq!(page_for_route(&settings, Some(&origin)), origin);
+        assert_eq!(page_for_route(&settings, None), Route::Home {});
+        assert_eq!(
+            page_for_route(&Route::ClusterMods { cluster_id: 1 }, None),
+            Route::Clusters {}
+        );
+        assert_eq!(
+            page_for_route(&Route::Home {}, Some(&origin)),
+            Route::Home {}
+        );
+    }
+
+    #[test]
+    fn header_handoff_is_hidden_and_symmetric_on_reversal() {
+        assert_eq!(header_opacity(0.), 1.);
+        assert_eq!(header_opacity(0.5), 0.);
+        assert_eq!(header_opacity(1.), 1.);
+        let mut previous = 1.;
+        for tick in 0..=50 {
+            let amount = smoothstep(tick as f32 / 100.);
+            let opacity = header_opacity(amount);
+            assert!(opacity <= previous);
+            assert!((opacity - header_opacity(1. - amount)).abs() < 0.00001);
+            previous = opacity;
+        }
+    }
+
+    #[test]
     fn the_layout_only_changes_once_the_crop_is_halfway_there() {
         assert!(!render_full_page(true, Some(0.)));
         assert!(!render_full_page(true, Some(0.49)));
@@ -577,7 +629,9 @@ mod tests {
     #[test]
     fn full_page_glass_covers_the_navbar_without_moving_the_content_viewport() {
         let halfway = WorkspaceFrame::at(1600., 900., 0.5);
-        assert_eq!(halfway.with_navbar().top, halfway.top);
+        let backing = halfway.with_navbar();
+        assert_eq!(backing.top, halfway.top * 0.5);
+        assert_eq!(backing.top + backing.height, halfway.top + halfway.height);
         let full = WorkspaceFrame::at(1600., 900., 1.);
         assert_eq!(full.top, NAVBAR_HEIGHT_PX);
         assert_eq!(full.with_navbar().top, 0.);
@@ -666,12 +720,12 @@ mod tests {
     #[test]
     fn pane_follows_the_frame() {
         let small = WorkspaceLayout::for_size(800., 600., false);
-        // 768 wide: P 16 three times and a 196 rail; 464 tall: a 64 header, its divider,
-        // 16 above the page and P below
-        assert_eq!(small.pane_width(), 524.);
+        // 768 wide with two 16 px gutters, a 196 px rail and a 10 + 3 px gap.
+        // 464 tall with a 64 px header, a divider and 16 px above and below the page.
+        assert_eq!(small.pane_width(), 527.);
         assert_eq!(small.pane_height(), 367.);
         let full = WorkspaceLayout::for_size(2048., 1104., false);
-        assert_eq!(full.pane_width(), 1064.);
+        assert_eq!(full.pane_width(), 1071.);
     }
 
     #[test]

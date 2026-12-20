@@ -374,9 +374,27 @@ mod tests {
             settings.view_state("cluster.shaders").sort.as_deref(),
             Some("name")
         );
+        let mods = settings.view_state("cluster.mods");
+        assert_eq!(mods.sort.as_deref(), Some("added"));
+        assert_eq!(mods.filters["enabled"], "disabled");
         let textures = settings.view_state("cluster.textures");
         assert_eq!(textures.sort.as_deref(), Some("added"));
         assert!(textures.filters.is_empty());
+    }
+
+    #[test]
+    fn mods_sort_alone_does_not_change_layout_or_other_tabs_on_reload() {
+        let mut fresh = salvage(r#"{"view_states":{"cluster.mods":{"sort":"name"}}}"#);
+        fresh.migrate();
+        let mut saved = salvage(&serde_json::to_string(&fresh).unwrap());
+        saved.migrate();
+        assert_eq!(
+            saved.view_state("cluster.mods").sort.as_deref(),
+            Some("name")
+        );
+        assert!(!saved.view_states.contains_key("cluster.content"));
+        assert!(saved.view_state("cluster.shaders").sort.is_none());
+        assert!(saved.view_state("cluster.textures").sort.is_none());
     }
 
     #[test]

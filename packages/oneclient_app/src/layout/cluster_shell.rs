@@ -131,8 +131,7 @@ impl ClusterShell {
 
     /// The space between the rail and the page
     pub(crate) fn workspace_rail_gap() -> f32 {
-        let layout = WorkspaceLayout::current();
-        workspace_rail::rail_gap(layout) + workspace_rail::pane_slide_space(layout)
+        WorkspaceLayout::current().pane_gap()
     }
 
     /// The rail's row height and gap, for page columns that read as part of the rail
@@ -206,12 +205,18 @@ impl Component for ClusterShell {
         );
 
         // Scoped to the whole instance, unlike the per-tab folder actions in each toolbar
-        let game_folder = cluster.as_ref().and_then(|cluster| {
-            Some(GameFolder {
-                path: cluster.game_dir().ok()?,
-                shared: !cluster.uses_dedicated_dir(),
-            })
-        });
+        let missing_group = cluster
+            .as_ref()
+            .and_then(|cluster| cluster.missing_shared_group());
+        let game_folder = cluster
+            .as_ref()
+            .filter(|_| missing_group.is_none())
+            .and_then(|cluster| {
+                Some(GameFolder {
+                    path: cluster.game_dir().ok()?,
+                    shared: !cluster.uses_dedicated_dir(),
+                })
+            });
 
         rect()
             .vertical()
@@ -268,6 +273,7 @@ impl Component for ClusterShell {
                                 ClusterTabPane {
                                     cluster_id,
                                     active_tab,
+                                    missing_group,
                                     pane_left,
                                     pane_right,
                                 },
@@ -288,6 +294,7 @@ impl Component for ClusterShell {
 struct ClusterTabPane {
     cluster_id: i64,
     active_tab: ClusterViewShellTab,
+    missing_group: Option<String>,
     pane_left: f32,
     pane_right: f32,
 }
@@ -314,7 +321,18 @@ impl Component for ClusterTabPane {
             motion,
             self.pane_left,
             self.pane_right,
-            Outlet::<Route>::new(),
+            match (&self.missing_group, active_tab) {
+                (
+                    Some(group),
+                    ClusterViewShellTab::Textures
+                    | ClusterViewShellTab::Shaders
+                    | ClusterViewShellTab::DataPacks
+                    | ClusterViewShellTab::Worlds
+                    | ClusterViewShellTab::Screenshots
+                    | ClusterViewShellTab::Litematica,
+                ) => crate::view::app::cluster::missing_group_panel(cluster_id, group),
+                _ => Outlet::<Route>::new().into_element(),
+            },
         )
     }
 }
@@ -451,7 +469,10 @@ impl Component for InstanceHeader {
                     // Wide enough for every launch stage, so Share doesn't shift as it changes
                     .width(Size::px(LAUNCH_WIDTH))
                     .enabled(launch_enabled)
-                    .map(folder_in_use_tooltip.filter(|_| !launch_enabled), Button::tooltip)
+                    .map(
+                        folder_in_use_tooltip.filter(|_| !launch_enabled),
+                        Button::tooltip,
+                    )
                     .on_press(move |_| {
                         if launch_enabled {
                             dispatch.launch_cluster(cluster_id);
@@ -579,9 +600,7 @@ fn cluster_tabs(
     workspace_rail::column(layout)
         .map(lens, |el, track| {
             track.events(el, move |index| {
-                if Some(index) != selected {
-                    workspace_rail::select(&tabs[index].route(cluster_id));
-                }
+                workspace_rail::select(&tabs[index].route(cluster_id));
             })
         })
         // Measured on a wrapper: the glass track's viewport needs the scroll rect's own on_sized
@@ -631,9 +650,7 @@ fn cluster_tabs(
             workspace_rail::footer(layout)
                 .map(pinned_lens, |el, track| {
                     track.events(el, move |_| {
-                        if active != Settings {
-                            workspace_rail::select(&Settings.route(cluster_id));
-                        }
+                        workspace_rail::select(&Settings.route(cluster_id));
                     })
                 })
                 .maybe_child(pinned_lens.map(|track| track.indicator(settings_selected)))
@@ -708,8 +725,9 @@ impl Component for ClusterFolderRow {
             .on_pointer_over(move |_| hover.set_if_modified(true))
             .on_pointer_out(move |_| hover.set_if_modified(false))
             .on_press(move |_| {
-                std::fs::create_dir_all(&path).ok();
-                crate::platform::open_path(&path.to_string_lossy());
+                if crate::utils::create_content_dir(&path).is_ok() {
+                    crate::platform::open_path(&path.to_string_lossy());
+                }
             })
             .child(Icon::new(IconType::Folder).size(16.).color(ink))
             .child(

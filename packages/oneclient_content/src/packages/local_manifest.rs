@@ -859,7 +859,9 @@ fn quilt_id(value: &serde_json::Value) -> Option<String> {
 fn forge_required(dep: &toml::Value) -> bool {
     match dep.get("type").and_then(|v| v.as_str()) {
         Some(kind) => kind.eq_ignore_ascii_case("required"),
-        None => dep.get("mandatory").and_then(|v| v.as_bool()) == Some(true),
+        // NeoForge allows the type to be omitted. Only an explicit opt-out
+        // lets Undo treat an untyped dependency as optional.
+        None => dep.get("mandatory").and_then(|v| v.as_bool()) != Some(false),
     }
 }
 
@@ -1282,6 +1284,24 @@ credits="Thanks to everyone"
         .unwrap();
         assert_eq!(parsed.provides, ["a"]);
         assert_eq!(parsed.requires, ["b", "c"]);
+    }
+
+    #[test]
+    fn implicit_neoforge_dependency_is_required_unless_marked_optional() {
+        let parsed = parse_dependencies(
+            NEOFORGE,
+            r#"
+            [[mods]]
+            modId = "dependent"
+            [[dependencies.dependent]]
+            modId = "library"
+            [[dependencies.dependent]]
+            modId = "extra"
+            type = "optional"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.requires, ["library"]);
     }
 
     #[test]

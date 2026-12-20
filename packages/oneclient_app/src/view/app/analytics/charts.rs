@@ -265,10 +265,14 @@ impl Component for DailyChart {
             t("oneclient.analytics.daily.title"),
             subtitle,
             Some(nav),
-            BarChart::new(values, labels)
-                .unit(ValueUnit::Duration)
-                .gap(3.)
-                .into_element(),
+            if win_total == 0 {
+                crate::ui::centered_note(t("oneclient.analytics.daily.empty_range"))
+            } else {
+                BarChart::new(values, labels)
+                    .unit(ValueUnit::Duration)
+                    .gap(3.)
+                    .into_element()
+            },
         )
     }
 }

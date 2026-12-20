@@ -33,9 +33,40 @@ pub use textures::ClusterTextures;
 pub use worlds::ClusterWorlds;
 
 use freya::prelude::*;
+use oneclient_core::clusters::Cluster;
 
 use crate::i18n::t;
 use crate::theme::{colors, text_size};
+
+/// A missing named group must remain missing so launch can offer recovery.
+pub(crate) fn available_game_dir(cluster: &Cluster) -> Option<std::path::PathBuf> {
+    if cluster.missing_shared_group().is_some() {
+        return None;
+    }
+    cluster.game_dir().ok()
+}
+
+pub(crate) fn missing_group_panel(cluster_id: i64, group: &str) -> Element {
+    use crate::components::IconType;
+    folder_list::content_empty(
+        IconType::Folder,
+        t("oneclient.cluster.settings.dedicated_dir.missing_title"),
+        Some(crate::i18n::tf(
+            "oneclient.cluster.settings.dedicated_dir.missing_hint",
+            &[&group],
+        )),
+        vec![
+            folder_list::toolbar_action(
+                IconType::Settings01,
+                t("oneclient.routes.cluster_settings"),
+            )
+            .on_press(move |_| {
+                crate::layout::replace_route(crate::routes::Route::ClusterSettings { cluster_id })
+            })
+            .into_element(),
+        ],
+    )
+}
 
 pub(crate) fn cluster_not_found() -> Element {
     rect()

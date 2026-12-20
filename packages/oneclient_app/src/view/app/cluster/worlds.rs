@@ -38,7 +38,7 @@ impl Component for ClusterWorlds {
         let cluster = use_cluster(cluster_id);
         let saves = cluster
             .as_ref()
-            .and_then(|c| c.game_dir().ok())
+            .and_then(super::available_game_dir)
             .map(|d| d.join("saves"));
 
         let query = use_cluster_worlds(cluster_id);

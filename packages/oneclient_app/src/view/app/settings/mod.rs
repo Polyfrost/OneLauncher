@@ -12,7 +12,7 @@ mod minecraft;
 mod storage;
 mod theme_editor;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use freya::prelude::*;
 
@@ -57,7 +57,6 @@ const FOCUS_FLASH: std::time::Duration = std::time::Duration::from_millis(1600);
 thread_local! {
     static SETTINGS_SCROLL_CTX: RefCell<Option<ScrollAreaCtx>> = const { RefCell::new(None) };
     static SETTINGS_SCROLL_CONTROLLER: RefCell<Option<ScrollController>> = const { RefCell::new(None) };
-    static PRESENTATION_SCROLL: Cell<Option<i32>> = const { Cell::new(None) };
     static PENDING_SETTING_FOCUS: RefCell<Option<PendingFocus>> = const { RefCell::new(None) };
 }
 
@@ -167,6 +166,7 @@ pub(crate) fn focus_anchor(id: &'static str, child: impl IntoElement) -> Element
     FocusAnchor {
         id,
         inline: false,
+        heading: None,
         child: child.into_element(),
     }
     .into_element()
@@ -177,6 +177,7 @@ pub(crate) fn inline_focus_anchor(id: &'static str, child: impl IntoElement) -> 
     FocusAnchor {
         id,
         inline: true,
+        heading: None,
         child: child.into_element(),
     }
     .into_element()
@@ -186,6 +187,7 @@ pub(crate) fn inline_focus_anchor(id: &'static str, child: impl IntoElement) -> 
 struct FocusAnchor {
     id: &'static str,
     inline: bool,
+    heading: Option<&'static str>,
     child: Element,
 }
 
@@ -193,23 +195,41 @@ impl Component for FocusAnchor {
     fn render(&self) -> impl IntoElement {
         let flash = use_state(|| false);
         let id = self.id;
+        // Scroll the heading into view, but flash only the control. Paint the ring last
+        // so a control with an opaque background cannot cover it.
+        let control = rect()
+            .width(if self.inline {
+                Size::auto()
+            } else {
+                Size::fill()
+            })
+            .child(self.child.clone())
+            .maybe_child((*flash.read()).then(|| {
+                rect()
+                    .position(Position::new_absolute().top(0.).left(0.))
+                    .width(Size::percent(100.))
+                    .height(Size::percent(100.))
+                    .interactive(false)
+                    .corner_radius(rounded(12.))
+                    .border(border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner))
+            }));
+        let content = match self.heading {
+            Some(title) => appearance_picker::section(title, control).into_element(),
+            None => control.into_element(),
+        };
         rect()
             .width(if self.inline {
                 Size::auto()
             } else {
                 Size::fill()
             })
-            .corner_radius(rounded(12.))
             .on_sized(move |event: Event<SizedEventData>| {
                 if take_pending_focus_id(id) {
                     scroll_settings_to(event.area.min_y());
                     flash_for(flash);
                 }
             })
-            .maybe(*flash.read(), |el| {
-                el.border(border_all_color(2., colors::brand()).alignment(BorderAlignment::Outer))
-            })
-            .child(self.child.clone())
+            .child(content)
     }
 }
 
@@ -245,18 +265,6 @@ fn settings_focus_offset(row_top: f32, viewport_top: f32, scrolled: f32) -> i32 
 
 pub(crate) fn provide_settings_scroll(controller: ScrollController) {
     SETTINGS_SCROLL_CONTROLLER.with(|cell| *cell.borrow_mut() = Some(controller));
-}
-
-pub(crate) fn preserve_settings_scroll_for_presentation() {
-    PRESENTATION_SCROLL.set(
-        SETTINGS_SCROLL_CTX.with(|ctx| ctx.borrow().map(|ctx| ctx.corrected_y.round() as i32)),
-    );
-}
-
-pub(crate) fn restore_settings_scroll_for_presentation(mut controller: ScrollController) {
-    if let Some(y) = PRESENTATION_SCROLL.take() {
-        controller.scroll_to_y(y);
-    }
 }
 
 pub(crate) fn provide_settings_scroll_ctx(ctx: ScrollAreaCtx) {

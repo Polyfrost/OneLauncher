@@ -568,22 +568,24 @@ mod tests {
 
     #[test]
     fn disabled_bundled_version_can_be_enabled_for_latest_or_exact_requests() {
+        let mut installed = bundled(true);
+        installed.versions[0].enabled = false;
         for version in [None, Some("1")] {
             assert!(matches!(
                 target_intent(
                     &request(version),
                     ProviderId::Modrinth,
                     3,
-                    Some(&bundled(false)),
+                    Some(&installed),
                     version
                 ),
                 Some(TargetIntent::Enable(
-                    ClusterAction::SetBundlePackageRemoved {
+                    ClusterAction::SetArtifactEnabled {
                         cluster_id: 3,
-                        removed: false,
-                        ..
+                        enabled: true,
+                        ref hash
                     }
-                ))
+                )) if hash == "one"
             ));
         }
     }

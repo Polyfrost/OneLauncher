@@ -26,6 +26,57 @@ pub struct Dropdown {
 }
 
 impl Dropdown {
+    /// Shared face for a dropdown and the instance picker that opens a dialog.
+    pub(crate) fn trigger(
+        height: Size,
+        selected: String,
+        leading: Option<Element>,
+        hovered: bool,
+        focused: bool,
+    ) -> Rect {
+        let compact = matches!(&height, Size::Pixels(height) if height.get() < COMPACT_BELOW);
+        // One style everywhere: an outlined control on the component fill, label on the left
+        let trigger_bg = if hovered {
+            colors::component_bg_hover()
+        } else {
+            colors::component_bg()
+        };
+        let trigger_border = if focused {
+            colors::brand()
+        } else if hovered {
+            colors::component_border_hover()
+        } else {
+            colors::component_border()
+        };
+
+        rect()
+            .width(Size::fill())
+            .height(height)
+            .horizontal()
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(6.)
+            .padding(Gaps::new_symmetric(0., if compact { 8. } else { 12. }))
+            .corner_radius(glass::control_radius(if compact { 6. } else { 8. }))
+            .background(trigger_bg)
+            .border(border_all_color(1., trigger_border).alignment(BorderAlignment::Inner))
+            .maybe_child(leading)
+            .child(
+                label()
+                    .text(selected)
+                    .width(Size::flex(1.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .font_size(text_size(if compact { 12. } else { 13. }))
+                    .color(colors::fg_primary()),
+            )
+            .child(
+                Icon::new(IconType::ChevronDown)
+                    .size(14.)
+                    .color(colors::fg_secondary()),
+            )
+    }
+
     pub fn new(selected: impl Into<String>, options: Vec<String>) -> Self {
         Self {
             selected: selected.into(),
@@ -50,11 +101,6 @@ impl Dropdown {
     #[allow(dead_code)]
     pub fn height(mut self, height: impl Into<Size>) -> Self {
         self.height = height.into();
-        self
-    }
-
-    /// Every dropdown is outlined now; kept so existing call sites read the same
-    pub fn outlined(self) -> Self {
         self
     }
 
@@ -106,7 +152,6 @@ impl Component for Dropdown {
         let leading = self.leading.clone();
         let options = self.options.clone();
         let on_select = self.on_select.clone();
-        let compact = matches!(&self.height, Size::Pixels(height) if height.get() < COMPACT_BELOW);
         let checked = self.checked.clone();
         let multi = checked.is_some();
         let requested_open = open();
@@ -138,20 +183,6 @@ impl Component for Dropdown {
         if !is_open && list_area().is_some() {
             let _ = list_area.take();
         }
-
-        // One style everywhere: an outlined control on the component fill, label on the left
-        let trigger_bg = if hovering() {
-            colors::component_bg_hover()
-        } else {
-            colors::component_bg()
-        };
-        let trigger_border = if focus().is_focused() {
-            colors::brand()
-        } else if hovering() {
-            colors::component_border_hover()
-        } else {
-            colors::component_border()
-        };
 
         let visible = options.len().min(MAX_VISIBLE_OPTIONS);
         let list_h =
@@ -197,20 +228,13 @@ impl Component for Dropdown {
                     })
                     .child(
                         tooltip
-                            .attach(rect())
-                            .width(Size::fill())
-                            .height(self.height.clone())
-                            .horizontal()
-                            .content(Content::Flex)
-                            .cross_align(Alignment::Center)
-                            .spacing(6.)
-                            .padding(Gaps::new_symmetric(0., if compact { 8. } else { 12. }))
-                            .corner_radius(glass::control_radius(if compact { 6. } else { 8. }))
-                            .background(trigger_bg)
-                            .border(
-                                border_all_color(1., trigger_border)
-                                    .alignment(BorderAlignment::Inner),
-                            )
+                            .attach(Self::trigger(
+                                self.height.clone(),
+                                selected,
+                                leading,
+                                hovering(),
+                                focus().is_focused(),
+                            ))
                             .a11y_id(a11y_id)
                             .a11y_focusable(true)
                             .a11y_role(AccessibilityRole::Button)
@@ -221,22 +245,7 @@ impl Component for Dropdown {
                                 e.prevent_default();
                                 e.stop_propagation();
                                 open.toggle();
-                            })
-                            .maybe_child(leading)
-                            .child(
-                                label()
-                                    .text(selected)
-                                    .width(Size::flex(1.))
-                                    .max_lines(1)
-                                    .text_overflow(TextOverflow::Ellipsis)
-                                    .font_size(text_size(if compact { 12. } else { 13. }))
-                                    .color(colors::fg_primary()),
-                            )
-                            .child(
-                                Icon::new(IconType::ChevronDown)
-                                    .size(14.)
-                                    .color(colors::fg_secondary()),
-                            ),
+                            }),
                     ),
             )
             .maybe_child(is_open.then(|| {

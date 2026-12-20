@@ -6,7 +6,6 @@ pub struct TabItem {
     label: String,
     active: bool,
     count: Option<String>,
-    accent: Option<Color>,
     on_press: Option<EventHandler<Event<PressEventData>>>,
 }
 
@@ -16,7 +15,6 @@ impl TabItem {
             label: label.into(),
             active,
             count: None,
-            accent: None,
             on_press: None,
         }
     }
@@ -84,7 +82,7 @@ impl TabBar {
     }
 }
 
-fn tab_label(text: &str, font_size: f32, active: bool, accent: Option<Color>) -> impl IntoElement {
+fn tab_label(text: &str, font_size: f32, active: bool) -> impl IntoElement {
     const ACTIVE_WEIGHT: FontWeight = FontWeight::MEDIUM;
 
     rect()
@@ -119,11 +117,11 @@ fn tab_label(text: &str, font_size: f32, active: bool, accent: Option<Color>) ->
                             FontWeight::NORMAL
                         })
                         .max_lines(1)
-                        .color(accent.unwrap_or(if active {
+                        .color(if active {
                             colors::fg_primary()
                         } else {
                             colors::fg_secondary()
-                        }))
+                        })
                         .text_align(TextAlign::Center),
                 ),
         )
@@ -171,7 +169,6 @@ impl IntoElement for TabBar {
                     label: tab.label,
                     active: tab.active,
                     count: tab.count,
-                    accent: tab.accent,
                     font_size,
                     min_width,
                     on_press: tab.on_press,
@@ -187,7 +184,6 @@ struct TabButton {
     label: String,
     active: bool,
     count: Option<String>,
-    accent: Option<Color>,
     font_size: f32,
     min_width: Option<f32>,
     on_press: Option<EventHandler<Event<PressEventData>>>,
@@ -226,7 +222,7 @@ impl Component for TabButton {
                     rect()
                         .vertical()
                         .content(Content::Fit)
-                        .child(tab_label(&self.label, font_size, active, self.accent))
+                        .child(tab_label(&self.label, font_size, active))
                         .child(
                             rect()
                                 .height(Size::px(2.))
@@ -234,7 +230,7 @@ impl Component for TabButton {
                                 .margin(Gaps::new_symmetric(0., 4.0))
                                 .corner_radius(rounded(2.))
                                 .background(if underline_on {
-                                    self.accent.unwrap_or_else(colors::fg_primary)
+                                    colors::fg_primary()
                                 } else {
                                     Color::TRANSPARENT
                                 }),

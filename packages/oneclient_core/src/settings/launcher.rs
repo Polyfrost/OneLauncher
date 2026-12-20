@@ -158,11 +158,15 @@ impl LauncherSettings {
             );
         }
 
-        if let Some(sort) = self
-            .view_states
-            .get("cluster.packages")
-            .and_then(|view| view.sort.clone())
-        {
+        // New Mods edits must never count as a legacy shared preference.
+        let Some(packages) = self.view_states.get("cluster.packages").cloned() else {
+            return;
+        };
+        let sort = packages.sort.clone();
+        self.view_states
+            .entry("cluster.mods".into())
+            .or_insert(packages);
+        if let Some(sort) = sort {
             for key in ["cluster.shaders", "cluster.textures"] {
                 self.view_states
                     .entry(key.to_string())

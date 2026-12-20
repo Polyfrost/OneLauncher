@@ -150,8 +150,9 @@ impl Component for ToastCard {
         });
 
         let animations = use_animations_enabled();
-        let paused = *self.hovering.read() > 0;
-        let mut was_paused = use_state(|| false);
+        // Progress reuses its card for the result. Start the expiry bar only then.
+        let paused = variant == Variant::Progress || *self.hovering.read() > 0;
+        let mut was_paused = use_state(move || paused);
         let mut from_pct = use_state(|| 100.);
         let mut run_start = use_state(Instant::now);
         let mut wall_pct = use_state(|| 100.);
@@ -176,8 +177,12 @@ impl Component for ToastCard {
             let handle = spawn(async move {
                 let window = Platform::get().current_window();
                 loop {
-                    wall_pct.set(remaining_pct(*from_pct.peek(), *run_start.peek()));
+                    let remaining = remaining_pct(*from_pct.peek(), *run_start.peek());
+                    wall_pct.set(remaining);
                     window.request_redraw();
+                    if remaining == 0. {
+                        break;
+                    }
                     tokio::time::sleep(TTL_STEP).await;
                 }
             });
@@ -424,7 +429,7 @@ fn action_row(
     let review_icon = match review_kind {
         Some(NotificationActionKind::OpenUrl(_)) => IconType::LinkExternal01,
         Some(NotificationActionKind::OpenChat(_)) => IconType::MessageTextSquare01,
-        Some(NotificationActionKind::UndoInstall(_)) => IconType::RefreshCcw02,
+        Some(NotificationActionKind::UndoInstall(..)) => IconType::RefreshCcw02,
         _ => IconType::Eye,
     };
     rect()
@@ -448,9 +453,6 @@ fn action_row(
                 .primary()
                 .width(Size::flex(1.0))
                 .on_press(move |_| match &review_kind {
-                    Some(NotificationActionKind::UndoInstall(undo)) => {
-                        dispatch.undo_install(undo.clone(), Some(id));
-                    }
                     Some(kind) => {
                         super::notifications::run_action(&dispatch, confirm_link, kind, true)
                     }

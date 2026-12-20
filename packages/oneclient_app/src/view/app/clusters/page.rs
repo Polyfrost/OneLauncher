@@ -777,7 +777,6 @@ fn line_picker(
             )
             .child(
                 Dropdown::new(picker_caption(cluster), options)
-                    .outlined()
                     .width(Size::fill())
                     .height(Size::px(40.))
                     .on_select(move |idx: usize| {

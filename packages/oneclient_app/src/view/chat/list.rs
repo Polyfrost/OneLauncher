@@ -146,10 +146,16 @@ impl Component for ListPane {
                     ),
             )
             .child(InvitesCard { view: self.view })
-            .child(tab_strip(active_tab, unread, incoming, special_unread, move |next| {
-                let mut tab = tab;
-                tab.set(next);
-            }))
+            .child(tab_strip(
+                active_tab,
+                unread,
+                incoming,
+                special_unread,
+                move |next| {
+                    let mut tab = tab;
+                    tab.set(next);
+                },
+            ))
             .maybe_child(self.error.clone().map(|error| ErrorBanner { error }))
             .child(
                 rect()
@@ -183,15 +189,11 @@ impl Component for PanelHeader {
         let mut status_area = use_state(Area::default);
 
         let (dot, status) = match (self.connected, picked) {
-            (false, _) => (
-                colors::fg_secondary(),
-                t("oneclient.chat.status.offline"),
-            ),
+            (false, _) => (colors::fg_secondary(), t("oneclient.chat.status.offline")),
             (true, PlayerStatus::Online) => (colors::success(), t("oneclient.chat.status.online")),
-            (true, PlayerStatus::Offline) => (
-                colors::fg_secondary(),
-                t("oneclient.chat.status.invisible"),
-            ),
+            (true, PlayerStatus::Offline) => {
+                (colors::fg_secondary(), t("oneclient.chat.status.invisible"))
+            }
         };
         let pop_out = dispatch.clone();
         let dock = dispatch.clone();
@@ -637,10 +639,9 @@ impl Component for InviteRow {
                     .spacing(4.)
                     .cross_align(Alignment::Center)
                     .on_press(|e: Event<PressEventData>| e.stop_propagation())
-                    .child(accent_button(
-                        t("oneclient.chat.invites.join"),
-                        move |_| join.join_invite(id),
-                    ))
+                    .child(accent_button(t("oneclient.chat.invites.join"), move |_| {
+                        join.join_invite(id)
+                    }))
                     .child(HeaderButton {
                         icon: IconType::XClose,
                         tooltip: t("oneclient.chat.common.decline"),
@@ -922,7 +923,10 @@ impl Component for ChatRow {
         let (background, border) = if self.selected {
             (colors::card(), inset_border(colors::brand()))
         } else if hovered() {
-            (colors::ghost_overlay(), inset_border(colors::component_border()))
+            (
+                colors::ghost_overlay(),
+                inset_border(colors::component_border()),
+            )
         } else {
             (Color::TRANSPARENT, inset_border(Color::TRANSPARENT))
         };
@@ -1026,8 +1030,14 @@ pub(super) fn conversation_title(
 
 #[derive(Clone)]
 enum FriendEntry {
-    Request { request: FriendRequest, incoming: bool },
-    Friend { player: Uuid, online: bool },
+    Request {
+        request: FriendRequest,
+        incoming: bool,
+    },
+    Friend {
+        player: Uuid,
+        online: bool,
+    },
 }
 
 #[derive(PartialEq)]
@@ -1103,7 +1113,10 @@ impl Component for FriendsTab {
 
         if !requests.is_empty() {
             section(
-                tf("oneclient.chat.friends.requests_heading", &[&requests.len()]),
+                tf(
+                    "oneclient.chat.friends.requests_heading",
+                    &[&requests.len()],
+                ),
                 requests,
             );
         }
@@ -1142,10 +1155,9 @@ impl Component for FriendsTab {
                         1,
                         SECTION_HEADING_HEIGHT_PX,
                         move |index| match entries[index].clone() {
-                            FriendEntry::Request { request, incoming } => keyed_row(
-                                request.player,
-                                RequestRow { request, incoming },
-                            ),
+                            FriendEntry::Request { request, incoming } => {
+                                keyed_row(request.player, RequestRow { request, incoming })
+                            }
                             FriendEntry::Friend { player, online } => keyed_row(
                                 player,
                                 FriendRow {
@@ -1332,7 +1344,11 @@ fn square_button(
         .height(Size::px(28.))
         .center()
         .corner_radius(rounded(ROW_RADIUS_PX))
-        .background(if accent { colors::brand() } else { colors::component_bg() })
+        .background(if accent {
+            colors::brand()
+        } else {
+            colors::component_bg()
+        })
         .border(inset_border(if accent {
             Color::TRANSPARENT
         } else {
@@ -1713,10 +1729,7 @@ impl Component for GroupRow {
         let group_id = self.conversation.id;
         let view = self.view;
         let members = self.conversation.members.len();
-        let sub = tf(
-            "oneclient.chat.groups.members_online",
-            &[&online, &members],
-        );
+        let sub = tf("oneclient.chat.groups.members_online", &[&online, &members]);
 
         rect()
             .horizontal()
@@ -1855,159 +1868,26 @@ impl Component for BlockedRow {
         let name = use_player_name(self.player);
         let player = self.player;
 
-        person_row(player, name, None, true)
-            .child(
-                rect()
-                    .height(Size::px(28.))
-                    .padding(Gaps::new_symmetric(0., 12.))
-                    .center()
-                    .corner_radius(rounded(ROW_RADIUS_PX))
-                    .background(colors::component_bg())
-                    .border(inset_border(colors::component_border()))
-                    .cursor(CursorIcon::Pointer)
-                    .on_press(move |_| dispatch.unblock_player(player))
-                    .child(
-                        label()
-                            .text(t("oneclient.chat.blocked.unblock"))
-                            .font_size(text_size(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .color(colors::fg_primary()),
-                    ),
-            )
+        person_row(player, name, None, true).child(
+            rect()
+                .height(Size::px(28.))
+                .padding(Gaps::new_symmetric(0., 12.))
+                .center()
+                .corner_radius(rounded(ROW_RADIUS_PX))
+                .background(colors::component_bg())
+                .border(inset_border(colors::component_border()))
+                .cursor(CursorIcon::Pointer)
+                .on_press(move |_| dispatch.unblock_player(player))
+                .child(
+                    label()
+                        .text(t("oneclient.chat.blocked.unblock"))
+                        .font_size(text_size(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .color(colors::fg_primary()),
+                ),
+        )
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use freya_testing::prelude::*;
-    use oneclient_polyplus::GroupKind;
-    use tokio::sync::mpsc;
-
-    use super::*;
-    use crate::hooks::use_provide_station;
-    use crate::state::AppState;
-
-    fn group(id: i32) -> ChatConversation {
-        ChatConversation {
-            id,
-            kind: GroupKind::Group,
-            name: Some(format!("group {id}")),
-            members: Vec::new(),
-            unread: false,
-            preview: None,
-            preview_sender: None,
-            last_activity: None,
-            special: false,
-            awaiting_reply: false,
-        }
-    }
-
-    fn friend(id: u128) -> Friend {
-        Friend {
-            player: Uuid::from_u128(id << 96),
-            kind: oneclient_polyplus::RelationshipKind::Friend,
-            since: chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").expect("timestamp"),
-            online: false,
-        }
-    }
-
-    fn pane(start: PanelTab) -> impl IntoElement {
-        let station = use_provide_station(AppState::default);
-        use_hook(move || {
-            let (pump, _) = mpsc::unbounded_channel();
-            let (events, _) = oneclient_events::EventBus::channel();
-            GlobalContexts::get().insert_context(Actions::new(station, pump, events));
-        });
-        let tab = use_state(|| start);
-        let view = use_state(|| PanelView::List);
-
-        rect()
-            .width(Size::px(348.))
-            .height(Size::px(600.))
-            .child(ListPane {
-                expanded: false,
-                own_id: Uuid::nil(),
-                conversations: (0..200).map(group).collect(),
-                names: Arc::default(),
-                special_target: false,
-                loading: false,
-                more: false,
-                error: None,
-                active: None,
-                roster: ChatRoster {
-                    friends: (0x10000000..0x10000000 + 200).map(friend).collect(),
-                    ..ChatRoster::default()
-                },
-                tab,
-                view,
-            })
-    }
-
-    fn chats() -> Element {
-        pane(PanelTab::Chats).into_element()
-    }
-
-    fn groups() -> Element {
-        pane(PanelTab::Groups).into_element()
-    }
-
-    fn friends() -> Element {
-        pane(PanelTab::Friends).into_element()
-    }
-
-    fn mounted(test: &TestingRunner, text: &str) -> bool {
-        test.find(|_, element| {
-            Label::try_downcast(element).filter(|label| label.text.as_ref() == text)
-        })
-        .is_some()
-    }
-
-    fn launch_test_settled(app: fn() -> Element) -> TestingRunner {
-        let mut test = launch_test(app);
-        for _ in 0..4 {
-            test.sync_and_update();
-        }
-        test
-    }
-
-    #[test]
-    fn only_the_visible_chats_are_mounted() {
-        let test = launch_test_settled(chats);
-        assert!(mounted(&test, "group 0"));
-        assert!(!mounted(&test, "group 199"));
-    }
-
-    #[test]
-    fn only_the_visible_groups_are_mounted() {
-        let test = launch_test_settled(groups);
-        assert!(mounted(&test, "group 0"));
-        assert!(!mounted(&test, "group 199"));
-    }
-
-    #[test]
-    fn only_the_visible_friends_are_mounted() {
-        let test = launch_test_settled(friends);
-        assert!(mounted(&test, "10000000"));
-        assert!(!mounted(&test, "100000c7"));
-    }
-
-    #[test]
-    fn a_search_matches_resolved_names_and_keeps_unknown_players() {
-        let own = Uuid::from_u128(1);
-        let alice = Uuid::from_u128(2);
-        let stranger = Uuid::from_u128(3);
-        let direct = |player: Uuid| ChatConversation {
-            kind: GroupKind::Dm,
-            name: None,
-            members: vec![own, player],
-            ..group(1)
-        };
-        let names = HashMap::from([(alice, "Alice".to_string())]);
-
-        assert!(chat_matches(&direct(alice), own, &names, "ali"));
-        assert!(!chat_matches(&direct(alice), own, &names, "bob"));
-        assert!(chat_matches(&direct(stranger), own, &names, "bob"));
-        assert!(chat_matches(&group(5), own, &names, "group 5"));
-        assert!(!chat_matches(&group(5), own, &names, "bob"));
-    }
-}
+mod tests;

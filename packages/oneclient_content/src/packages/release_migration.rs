@@ -559,12 +559,21 @@ pub async fn revalidate_release_migration(
     packages: Vec<ReleaseMigrationPackage>,
     bundles: &BundlesManager,
     ctx: &ContentCtx,
-) -> ContentResult<(Vec<ReleaseMigrationPackage>, Vec<ReleaseMigrationDependency>)> {
+) -> ContentResult<(
+    Vec<ReleaseMigrationPackage>,
+    Vec<ReleaseMigrationDependency>,
+)> {
     let target = PackageStore::get_cluster(cluster_id, ctx).await?;
     let present = target_projects(cluster_id, bundles, ctx).await?;
     let evaluation = resolve_migration_packages(
-        packages, &target, &present, &DependencyCache::new(), ctx, Evaluation::default(),
-    ).await;
+        packages,
+        &target,
+        &present,
+        &DependencyCache::new(),
+        ctx,
+        Evaluation::default(),
+    )
+    .await;
 
     if evaluation.unreachable || !evaluation.unavailable.is_empty() {
         return Err(crate::error::ContentError::InvalidData {
@@ -747,6 +756,10 @@ pub async fn process_waitlist(
         }
         let _instance = crate::packages::instance_package_guard(cluster_id).await;
         let _mutation = crate::packages::package_mutation_guard().await;
+        // An install may have kept us queued while the user launched the game.
+        if is_running(cluster_id) {
+            continue;
+        }
         let target = match PackageStore::get_cluster(cluster_id, ctx).await {
             Ok(target) => target,
             Err(err) => {
@@ -845,6 +858,10 @@ pub async fn process_waitlist(
             target.mc_version
         );
 
+        // Provider lookups can also outlive a launch.
+        if is_running(cluster_id) {
+            continue;
+        }
         let mut names = Vec::new();
         let mut blocked: HashSet<String> = HashSet::new();
 

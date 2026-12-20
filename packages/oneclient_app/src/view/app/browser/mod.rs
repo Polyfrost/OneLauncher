@@ -525,8 +525,7 @@ impl Component for EnableButton {
                             } else {
                                 IconType::CheckCircle
                             })
-                            .size(12.)
-                            .color(colors::fg_primary()),
+                            .size(12.),
                         )
                         .child(
                             label()
@@ -537,8 +536,7 @@ impl Component for EnableButton {
                                 })
                                 .font_size(text_size(11.))
                                 .font_weight(FontWeight::SEMI_BOLD)
-                                .max_lines(1)
-                                .color(colors::fg_primary()),
+                                .max_lines(1),
                         ),
                 )
                 .into_element(),

@@ -56,7 +56,7 @@ impl Component for ClusterScreenshots {
         let cluster = use_cluster(self.cluster_id);
         let folder = cluster
             .as_ref()
-            .and_then(|c| c.game_dir().ok())
+            .and_then(super::available_game_dir)
             .map(|d| d.join("screenshots"));
 
         let query = use_cluster_screenshots(self.cluster_id);

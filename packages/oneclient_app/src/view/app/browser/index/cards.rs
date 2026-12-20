@@ -808,8 +808,7 @@ impl Component for InstallButton {
                         } else {
                             IconType::Plus
                         })
-                        .size(12.)
-                        .color(colors::fg_primary()),
+                        .size(12.),
                     )
                     .child(
                         label()
@@ -827,8 +826,7 @@ impl Component for InstallButton {
                             })
                             .font_size(text_size(11.))
                             .font_weight(FontWeight::SEMI_BOLD)
-                            .max_lines(1)
-                            .color(colors::fg_primary()),
+                            .max_lines(1),
                     ),
             )
             .maybe_child(world_prompt.read().is_some().then_some(WorldInstallPrompt {

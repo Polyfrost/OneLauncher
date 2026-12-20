@@ -181,6 +181,10 @@ impl Component for InstanceOverviewButton {
             .min_width(Size::px(OVERVIEW_BUTTON_PX))
             .center();
 
+        let hidden = matches!(
+            self.surface,
+            InstanceOverviewSurface::Artwork { reveal: false }
+        );
         let button = match self.surface {
             InstanceOverviewSurface::Artwork { reveal } if theme.liquid_glass => {
                 if reveal || hot {
@@ -214,7 +218,7 @@ impl Component for InstanceOverviewButton {
                 } else {
                     Color::from_rgb(31, 33, 40)
                 };
-                let radius = rounded(if theme.liquid_glass { 16. } else { 7. });
+                let radius = rounded(7.);
                 base.corner_radius(radius)
                     .background(bg.with_a(if hot { 255 } else { 236 }))
                     .border(border_all_color(1., colors::component_border_hover()))
@@ -247,6 +251,10 @@ impl Component for InstanceOverviewButton {
                     // The tooltip owns pointer-leave on this rect; use pointer-out for the face.
                     .on_pointer_out(move |_| hovered.set_if_modified(false))
                     .on_press(move |e: Event<PressEventData>| {
+                        // A first tap on an unrevealed action belongs to the card.
+                        if hidden && matches!(e.data(), PressEventData::Touch(_)) {
+                            return;
+                        }
                         e.stop_propagation();
                         let _ = RouterContext::get().push(Route::ClusterOverview { cluster_id });
                     })
@@ -418,6 +426,29 @@ mod tests {
         }
         test.move_cursor((70., 70.));
         assert_eq!(button_pixel(&mut test), skia_safe::Color::BLUE);
+    }
+
+    #[tokio::test]
+    async fn first_touch_on_hidden_overview_selects_the_card() {
+        let selected = Rc::new(Cell::new(false));
+        let pressed = selected.clone();
+        let mut runner = launch_test(move || {
+            crate::components::use_provide_tooltips();
+            let pressed = pressed.clone();
+            rect()
+                .expanded()
+                .on_press(move |_| pressed.set(true))
+                .child(InstanceOverviewButton {
+                    cluster_id: 42,
+                    surface: InstanceOverviewSurface::Artwork { reveal: false },
+                    name: "Artwork instance".into(),
+                })
+        });
+        runner.press_touch((16., 16.));
+        runner.sync_and_update();
+        runner.release_touch((16., 16.));
+        runner.sync_and_update();
+        assert!(selected.get());
     }
 
     #[test]

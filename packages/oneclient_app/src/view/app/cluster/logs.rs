@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use freya::prelude::*;
-use freya::query::UseQuery;
 use oneclient_common::search::SearchQuery;
 use oneclient_core::{LogFileInfo, LogKind, LogLevel, LogTrim};
 
@@ -12,9 +11,9 @@ use crate::components::{
     OverlayPopup, ScrollArea, Segment, SegmentedControl, TextInput, use_transient_escape,
 };
 use crate::hooks::{
-    ClusterLogsQuery, LogAction, UploadLogKeys, UseLogAction, UseUploadLog,
-    invalidate_logs_queries, try_cluster_logs, try_log_content, use_cluster_logs, use_dispatch,
-    use_game_snapshot, use_log_action, use_log_content, use_overlay_claim_when, use_upload_log,
+    LogAction, UploadLogKeys, UseLogAction, UseUploadLog, invalidate_logs_queries,
+    try_cluster_logs, try_log_content, use_cluster_logs, use_dispatch, use_game_snapshot,
+    use_log_action, use_log_content, use_overlay_claim_when, use_upload_log,
 };
 use crate::i18n::{t, tf};
 use crate::launcher::off_ui;
@@ -88,6 +87,13 @@ pub enum Category {
 }
 
 impl Category {
+    fn folder(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Logs => ("logs", t("oneclient.layout.cluster.logs_folder")),
+            Self::CrashReports => ("crash-reports", t("oneclient.layout.cluster.crash_folder")),
+        }
+    }
+
     fn accepts(self, kind: LogKind) -> bool {
         kind.is_crash_report() == matches!(self, Self::CrashReports)
     }
@@ -148,7 +154,7 @@ impl Component for ClusterLogs {
 
         // Reads `category` too so switching the picker re-picks a file instead of keeping a stale selection
         use_side_effect(move || {
-            let files = visible_files(&logs_query, *category.read());
+            let files = visible_files(try_cluster_logs(&logs_query), *category.read());
             let wants_game_output = open_game_output.filter(|wanted| *wanted.0.read());
 
             if wants_game_output.is_some() && *category.peek() != Category::Logs {
@@ -208,9 +214,13 @@ impl Component for ClusterLogs {
         let Some(cluster) = use_cluster(cluster_id) else {
             return cluster_not_found();
         };
-        let folder = cluster.dir().ok().map(|d| d.join("logs"));
+        let (subdir, folder_label) = category.read().folder();
+        let folder = cluster.dir().ok().map(|d| d.join(subdir));
 
-        let files = visible_files(&logs_query, *category.read());
+        let logs = try_cluster_logs(&logs_query);
+        let loaded = logs.is_some();
+        let empty = logs.as_ref().is_some_and(Vec::is_empty);
+        let files = visible_files(logs, *category.read());
         let has_log = !files.is_empty();
         let selected_info = files.iter().find(|f| f.path == selected_path).cloned();
         let upload_path = selected_info.as_ref().map(|info| info.path.clone());
@@ -250,7 +260,7 @@ impl Component for ClusterLogs {
             })
         });
 
-        if !running && try_cluster_logs(&logs_query).is_some_and(|files| files.is_empty()) {
+        if !running && empty {
             use super::folder_list::{folder_button, toolbar_secondary};
             use super::package_manager::{empty_hint, empty_shell, empty_title};
             return cluster_content()
@@ -263,9 +273,9 @@ impl Component for ClusterLogs {
                             rect()
                                 .horizontal()
                                 .spacing(8.)
-                                .maybe_child(folder.map(|folder| {
-                                    folder_button(folder, t("oneclient.layout.cluster.logs_folder"))
-                                }))
+                                .maybe_child(
+                                    folder.map(|folder| folder_button(folder, folder_label)),
+                                )
                                 .child(
                                     toolbar_secondary(
                                         IconType::RefreshCw01,
@@ -301,8 +311,15 @@ impl Component for ClusterLogs {
                 dump_button,
                 compact,
             ))
-            .child(
-                rect().width(Size::fill()).height(Size::flex(1.0)).child(
+            .child(rect().width(Size::fill()).height(Size::flex(1.0)).child(
+                if !has_log && loaded {
+                    super::folder_list::content_empty(
+                        IconType::Terminal,
+                        category.read().empty_label(),
+                        Some(category.read().empty_note().to_string()),
+                        Vec::new(),
+                    )
+                } else {
                     LogViewer::new("", viewer_lines)
                         .numbers(viewer_numbers)
                         .on_jump(on_jump)
@@ -313,9 +330,10 @@ impl Component for ClusterLogs {
                             has_log,
                             upload_path,
                             search_id,
-                        )),
-                ),
-            );
+                        ))
+                        .into_element()
+                },
+            ));
 
         cluster_content()
             .child(body.into_element())
@@ -334,7 +352,11 @@ pub struct ThreadDumpButton {
 
 impl ThreadDumpButton {
     pub fn button(cluster_id: i64, on_dump: EventHandler<(PathBuf, bool)>) -> Element {
-        ThreadDumpButton { cluster_id, on_dump }.into_element()
+        ThreadDumpButton {
+            cluster_id,
+            on_dump,
+        }
+        .into_element()
     }
 }
 
@@ -383,9 +405,8 @@ impl Component for ThreadDumpButton {
     }
 }
 
-pub fn visible_files(query: &UseQuery<ClusterLogsQuery>, category: Category) -> Vec<LogFileInfo> {
-    try_cluster_logs(query)
-        .unwrap_or_default()
+fn visible_files(logs: Option<Vec<LogFileInfo>>, category: Category) -> Vec<LogFileInfo> {
+    logs.unwrap_or_default()
         .into_iter()
         .filter(|file| category.accepts(file.kind))
         .collect()
@@ -408,12 +429,12 @@ fn top_bar(
     let picker_label = selected_info
         .as_ref()
         .map(|i| i.name.clone())
-        .unwrap_or_else(|| category.read().empty_label().to_string());
+        .unwrap_or_else(|| category.read().label().to_string());
 
     let size_text = selected_info
         .as_ref()
         .map(|i| tf("oneclient.cluster.logs.size", &[&format_size(i.size_bytes)]))
-        .unwrap_or_else(|| category.read().empty_note().to_string());
+        .unwrap_or_default();
 
     let picker = LogPicker {
         label: picker_label,
@@ -456,7 +477,7 @@ fn top_bar(
                 crate::platform::open_path(&folder.to_string_lossy());
             }),
             IconType::Folder,
-            t("oneclient.layout.cluster.logs_folder"),
+            category.read().folder().1,
             compact,
         )
     });
@@ -487,7 +508,7 @@ fn top_bar(
         .spacing(8.)
         .child(picker)
         .child(open)
-        .maybe_child((!compact).then(|| summary.clone()))
+        .maybe_child((!compact && has_log).then(|| summary.clone()))
         .maybe_child((!compact).then(|| rect().width(Size::flex(1.))))
         .maybe_child(folder)
         .maybe_child(dump_button)
@@ -498,7 +519,7 @@ fn top_bar(
         .width(Size::fill())
         .spacing(4.)
         .child(controls)
-        .maybe_child(compact.then_some(summary))
+        .maybe_child((compact && has_log).then_some(summary))
 }
 
 fn log_button(button: Button, icon: IconType, title: &'static str, compact: bool) -> Element {
@@ -615,7 +636,7 @@ impl Component for ViewerHeader {
             .content(Content::Flex)
             .spacing(8.)
             .child(rect().width(Size::flex(1.0)).child(search_input))
-            .child(
+            .maybe_child(has_log.then(|| {
                 Dropdown::new(
                     level.read().label(),
                     LEVELS.iter().map(|f| f.label().to_string()).collect(),
@@ -623,11 +644,11 @@ impl Component for ViewerHeader {
                 .width(Size::px(110.))
                 .height(Size::px(LOG_ACTION_SIZE))
                 .on_select(move |idx: usize| {
-                    if has_log && let Some(&filter) = LEVELS.get(idx) {
+                    if let Some(&filter) = LEVELS.get(idx) {
                         level.set(filter);
                     }
-                }),
-            )
+                })
+            }))
             .maybe_child(dump_button)
             .child(UploadToMclogs::new(upload_path, confirm).toolbar());
 

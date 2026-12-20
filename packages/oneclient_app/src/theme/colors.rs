@@ -92,11 +92,25 @@ fn color((r, g, b): Rgb) -> Color {
     Color::from_rgb(r, g, b)
 }
 
+fn blend(from: u8, to: u8, amount: f32) -> u8 {
+    (f32::from(from) + (f32::from(to) - f32::from(from)) * amount).round() as u8
+}
+
+pub(crate) fn interpolate(from: Color, to: Color, amount: f32) -> Color {
+    Color::from_argb(
+        blend(from.a(), to.a(), amount),
+        blend(from.r(), to.r(), amount),
+        blend(from.g(), to.g(), amount),
+        blend(from.b(), to.b(), amount),
+    )
+}
+
 fn mix((ar, ag, ab): Rgb, (br, bg, bb): Rgb, amount: f32) -> Rgb {
-    let blend = |from: u8, to: u8| {
-        (f32::from(from) + (f32::from(to) - f32::from(from)) * amount).round() as u8
-    };
-    (blend(ar, br), blend(ag, bg), blend(ab, bb))
+    (
+        blend(ar, br, amount),
+        blend(ag, bg, amount),
+        blend(ab, bb, amount),
+    )
 }
 
 pub fn bind_revision(revision: State<u32>) {

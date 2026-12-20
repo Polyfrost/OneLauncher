@@ -308,6 +308,7 @@ pub(crate) struct PackageInstallKey {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct IncompatibleInstallPrompt {
+    pub offer_undo: bool,
     pub cluster_id: i64,
     pub provider: ProviderId,
     pub project_id: String,
@@ -319,6 +320,7 @@ pub struct IncompatibleInstallPrompt {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlaggedInstallPrompt {
+    pub offer_undo: bool,
     pub cluster_id: i64,
     pub provider: ProviderId,
     pub project_id: String,

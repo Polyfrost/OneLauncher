@@ -4,7 +4,7 @@ use freya::radio::use_radio;
 use super::tooltip::use_tooltip_anchor;
 use crate::components::{Icon, IconType, TooltipPlacement};
 use crate::hooks::{use_clusters, use_dispatch, use_launcher};
-use crate::i18n::{t, tf};
+use crate::i18n::tf;
 use crate::state::AppChannel;
 use crate::theme::{self, colors, rounded};
 use crate::ui::border_all_color;
@@ -104,12 +104,7 @@ impl Component for InstancePlay {
                 Some(clusters) => shared_dir_taken(&app.game, clusters, cluster_id),
                 None => false,
             };
-            let (label, enabled) = launch_button_state(&app.game, cluster_id, syncing, dir_taken);
-            if syncing && label == t("oneclient.app.launch.launch") {
-                (t("oneclient.app.launch.syncing"), enabled)
-            } else {
-                (label, enabled)
-            }
+            launch_button_state(&app.game, cluster_id, syncing, dir_taken)
         };
 
         let text = instance_play_label(&self.name, state_label, enabled);

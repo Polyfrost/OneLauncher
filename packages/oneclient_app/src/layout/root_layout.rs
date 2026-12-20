@@ -11,7 +11,9 @@ use crate::components::{
 use crate::hooks::{
     SplashState, use_provide_overlay_claims, use_provide_search_targets, use_provide_splash,
 };
-use crate::layout::{HomeArtPrefetch, PendingLaunchDriver, use_ipc_commands, use_provide_back_trail};
+use crate::layout::{
+    HomeArtPrefetch, PendingLaunchDriver, use_ipc_commands, use_provide_back_trail,
+};
 use crate::motion::AnimationClockDriver;
 use crate::routes::Route;
 use crate::theme::colors;
@@ -29,6 +31,7 @@ impl Component for RootLayout {
         use_provide_tooltips();
         use_ipc_commands();
         use_provide_back_trail();
+        super::workspace_dialog::use_provide_app_page();
 
         rect()
             .background(colors::page())

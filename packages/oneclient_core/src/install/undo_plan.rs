@@ -109,12 +109,38 @@ impl ClusterSnapshot {
     }
 }
 
+/// A new link can still point to a pack another instance already uses.
+pub(super) async fn plan_linked_undo(
+    snapshot: Option<&ClusterSnapshot>,
+    cluster_id: i64,
+    target: UndoPackage,
+    dependencies: Vec<UndoPackage>,
+    ctx: &oneclient_content::ContentCtx,
+) -> Option<InstallUndo> {
+    let undo = plan_undo(snapshot, cluster_id, target, dependencies)?;
+    let target = undo.packages.first()?;
+    if target.content_type.is_global()
+        && !oneclient_content::bundles::can_undo_artifact(
+            cluster_id,
+            &target.hash,
+            &target.added_at,
+            ctx,
+        )
+        .await
+        .inspect_err(|err| tracing::warn!(%err, "cannot verify shared install ownership"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    Some(undo)
+}
+
 /// Undo is offered only when the install added something that was not in the
 /// instance before
 ///
 /// A reinstall, or a new version that superseded an older one, changes content
 /// the user already had, so it gets no Undo rather than one that cannot restore it
-pub(super) fn plan_undo(
+fn plan_undo(
     snapshot: Option<&ClusterSnapshot>,
     cluster_id: i64,
     target: UndoPackage,
@@ -159,6 +185,86 @@ mod tests {
                 .map(|(project, _)| (ProviderId::Modrinth as i64, project.to_string()))
                 .collect(),
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_first_owner_of_a_shared_pack_gets_an_undo_offer() {
+        use oneclient_common::domain::{ContentType, GameLoader};
+        use oneclient_content::ContentCtx;
+        use oneclient_db::{
+            dao::artifact,
+            models::{ClusterKind, NewCluster},
+        };
+        let dir = polyio::tempdir().await.unwrap();
+        let db = oneclient_db::connect(dir.dir_path().join("test.db"))
+            .await
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ContentCtx::new(
+            db,
+            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+            oneclient_events::EventBus::new(tx),
+            oneclient_content::packages::PackageProviderRegistry::new(),
+            Default::default(),
+        );
+        let mut owners = Vec::new();
+        for name in ["one", "two"] {
+            let folder = dir.dir_path().join(name);
+            let cluster = oneclient_db::dao::cluster::insert(
+                &ctx.db,
+                &NewCluster {
+                    name,
+                    folder_name: folder.to_str().unwrap(),
+                    mc_version: "1.21.1",
+                    mc_loader: GameLoader::Fabric as i64,
+                    mc_loader_version: None,
+                    setting_profile_name: None,
+                    stage: 0,
+                    kind: ClusterKind::OneClient as i64,
+                    user_created: 1,
+                    description: None,
+                    tags: "[]",
+                    cover_path: None,
+                },
+            )
+            .await
+            .unwrap();
+            owners.push(cluster.id);
+        }
+        let mut target = package("pack", "same-hash");
+        target.content_type = ContentType::ResourcePack;
+        artifact::insert_artifact(
+            &ctx.db,
+            &target.hash,
+            target.content_type as i64,
+            "pack.zip",
+            "pack.zip",
+            None,
+        )
+        .await
+        .unwrap();
+        for (index, id) in owners.iter().copied().enumerate() {
+            let (_, added) = artifact::link_cluster_artifact_recording_addition(
+                &ctx.db,
+                id,
+                &target.hash,
+                "pack.zip",
+            )
+            .await
+            .unwrap();
+            target.added_at = added.unwrap();
+            let offer =
+                plan_linked_undo(Some(&snapshot(&[])), id, target.clone(), vec![], &ctx).await;
+            assert_eq!(offer.is_some(), index == 0);
+        }
+        assert_eq!(
+            oneclient_content::bundles::sharing_clusters(owners[1], &target.hash, &ctx)
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

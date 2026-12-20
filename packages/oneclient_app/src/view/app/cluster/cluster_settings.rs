@@ -1116,8 +1116,8 @@ impl Component for DirTargetRow {
             let selected = match &self.target {
                 DirTarget::Dedicated => dedicated.clone(),
                 DirTarget::Shared(None) => shared.clone(),
-                DirTarget::Shared(Some(group)) if missing => {
-                    tf("oneclient.cluster.settings.dedicated_dir.missing", &[group])
+                DirTarget::Shared(Some(_)) if missing => {
+                    t("oneclient.cluster.settings.dedicated_dir.missing").to_string()
                 }
                 DirTarget::Shared(Some(group)) => group.clone(),
             };
@@ -1144,7 +1144,13 @@ impl Component for DirTargetRow {
         settings_row(
             IconType::Folder,
             t("oneclient.cluster.settings.dedicated_dir.title"),
-            t("oneclient.cluster.settings.dedicated_dir.description"),
+            match &self.target {
+                DirTarget::Shared(Some(group)) if missing => tf(
+                    "oneclient.cluster.settings.dedicated_dir.missing_hint",
+                    &[group],
+                ),
+                _ => t("oneclient.cluster.settings.dedicated_dir.description").to_string(),
+            },
             control,
         )
         .into_element()

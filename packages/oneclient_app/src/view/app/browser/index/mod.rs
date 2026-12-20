@@ -47,6 +47,8 @@ mod cards;
 mod instance;
 mod override_modal;
 mod sidebar;
+mod toolbar;
+use toolbar::{CONTROL_GAP, CONTROL_H, GROUP_GAP, TARGET_W, Toolbar, Trailing, track_width};
 mod skeletons;
 use cards::{empty_state, grid_row, list_row, ownership_banner};
 use override_modal::OverrideButton;
@@ -56,10 +58,6 @@ use skeletons::{SkeletonListRow, skeleton_grid_row};
 
 const SCROLLBAR_GUTTER: f32 = 18.;
 const CATEGORY_SIDEBAR_W: f32 = 196.;
-const PROVIDER_LABELS_W: f32 = 900.;
-const WIDE_SEARCH_W: f32 = 780.;
-const SEARCH_W: f32 = 260.;
-const SEARCH_COMPACT_W: f32 = 170.;
 const CARD_H: f32 = 164.;
 /// Icon, title and provider band at the top of each card.
 const BANNER_H: f32 = 64.;
@@ -74,7 +72,7 @@ const COMPACT_RESULTS_W: f32 = 620.;
 /// Breathing room under the last row, the lists run to the window edge instead of stopping at a dead band
 const SCROLL_END_INSET: f32 = 20.;
 const PAGER_BOTTOM_INSET: f32 = 10.;
-const PICKER_H: f32 = 30.;
+
 const VIEW_TOGGLE_W: f32 = 68.;
 /// Below this the result count would only ever show as a stub
 const SUMMARY_MIN_W: f32 = 150.;
@@ -102,6 +100,8 @@ fn label_probe(
         .vertical()
         .position(Position::new_absolute().left(0.).top(0.))
         .opacity(0.)
+        .interactive(false)
+        .a11y_builder(|node| node.set_hidden())
         .on_sized(move |event: Event<SizedEventData>| {
             let w = event.data().area.width();
             if (w - widths.peek()[slot]).abs() > 0.5 {
@@ -460,7 +460,7 @@ impl Component for BrowserBody {
         let failed = query_error(&search).is_some();
         let status = ListStatus::of(!packages.is_empty(), pending, failed);
         let retry = move |()| search.invalidate();
-        let settled = !query_is_busy(&search) && !failed && settled_or_loading(&search).is_some();
+        let settled = !query_is_busy(&search) && !failed && search.read().state().ok().is_some();
         let clamped = settled_page(*page_state.peek(), total, BROWSE_PAGE_SIZE, settled);
         if *page_state.peek() != clamped {
             page_state.set(clamped);
@@ -503,9 +503,8 @@ impl Component for BrowserBody {
                 };
                 (verb, c.name.clone())
             });
-        let override_button = |height: f32| {
+        let override_button = {
             (!cluster_modpacks).then(|| OverrideButton {
-                height,
                 content_type,
                 search_override,
                 picked_loader,
@@ -521,7 +520,7 @@ impl Component for BrowserBody {
             let view = instance::InstanceBrowse {
                 cluster_id,
                 package_type,
-                override_button: override_button(instance::CONTROL_H),
+                override_button,
                 provider,
                 curseforge_blocked,
                 query,
@@ -568,7 +567,7 @@ impl Component for BrowserBody {
         }
 
         let mut grid_width = use_state(|| 0f32);
-        let controls_width = use_state(|| 0f32);
+
         let label_widths = use_state(|| [0f32; 3]);
         let cols = grid_columns_for_width(
             (*grid_width.read() - SCROLLBAR_GUTTER).max(0.),
@@ -662,17 +661,25 @@ impl Component for BrowserBody {
             .spacing(18.)
             .child(header(
                 &package_type,
-                target,
-                self.pick_cluster.then(|| ClusterPicker {
-                    cluster_id,
-                    package_type: package_type.clone(),
-                    disabled: !targets_cluster,
-                }),
-                override_button(28.),
-                provider,
-                curseforge_blocked,
-                query,
-                controls_width,
+                Toolbar {
+                    placeholder: t("oneclient.browser.index.search").to_string(),
+                    override_button,
+                    provider,
+                    curseforge_blocked,
+                    query,
+                    trailing: Trailing::Target(if self.pick_cluster {
+                        Some(
+                            ClusterPicker {
+                                cluster_id,
+                                package_type: package_type.clone(),
+                                disabled: !targets_cluster,
+                            }
+                            .into_element(),
+                        )
+                    } else {
+                        target.map(|(verb, name)| target_pill(verb, &name).into_element())
+                    }),
+                },
             ))
             .child(TypePicker {
                 cluster_id,
@@ -828,98 +835,25 @@ fn use_ownership(cluster_id: i64, content_type: ContentType) -> (Ownership, Even
     (current, retry)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn header(
-    package_type: &str,
-    target: Option<(&'static str, String)>,
-    picker: Option<ClusterPicker>,
-    override_button: Option<OverrideButton>,
-    provider: State<ProviderId>,
-    curseforge_blocked: bool,
-    query: State<String>,
-    mut header_width: State<f32>,
-) -> impl IntoElement {
-    let measured = *header_width.read();
-    let show_provider_labels = measured == 0. || measured >= PROVIDER_LABELS_W;
-    let search_width = if measured == 0. || measured >= WIDE_SEARCH_W {
-        SEARCH_W
-    } else {
-        SEARCH_COMPACT_W
-    };
-
+fn header(package_type: &str, toolbar: Toolbar) -> impl IntoElement {
     rect()
-        .horizontal()
+        .vertical()
         .width(Size::fill())
-        .cross_align(Alignment::End)
-        .spacing(12.)
-        .content(Content::Flex)
-        .on_sized(move |event: Event<SizedEventData>| {
-            let w = event.data().area.width();
-            if (w - *header_width.peek()).abs() > 0.5 {
-                *header_width.write() = w;
-            }
-        })
+        .spacing(GROUP_GAP)
         .child(
-            rect()
-                .vertical()
-                .spacing(10.)
-                .child(
-                    label()
-                        .text(tf(
-                            "oneclient.browser.index.title",
-                            &[&type_title(package_type)],
-                        ))
-                        .font_size(text_size(32.))
-                        .font_weight(FontWeight::BOLD)
-                        .color(colors::fg_primary()),
-                )
-                .child(
-                    rect()
-                        .horizontal()
-                        .cross_align(Alignment::End)
-                        .spacing(8.)
-                        .maybe_child(match picker {
-                            Some(picker) => Some(picker.into_element()),
-                            // Without the picker the cluster is fixed so the same pill is read-only
-                            None => {
-                                target.map(|(verb, name)| target_pill(verb, &name).into_element())
-                            }
-                        })
-                        .maybe_child(override_button),
-                ),
+            label()
+                .text(tf(
+                    "oneclient.browser.index.title",
+                    &[&type_title(package_type)],
+                ))
+                .width(Size::fill())
+                .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis)
+                .font_size(text_size(32.))
+                .font_weight(FontWeight::BOLD)
+                .color(colors::fg_primary()),
         )
-        .child(rect().width(Size::flex(1.0)))
-        .child(
-            SegmentedControl::new(provider)
-                .no_tint()
-                .segments(ProviderId::REMOTE_PROVIDERS.iter().map(move |provider| {
-                    let mut segment = Segment::new(*provider).icon(IconType::from(*provider));
-                    if curseforge_blocked && *provider == ProviderId::CurseForge {
-                        segment = segment
-                            .disabled(true)
-                            .tooltip(t("oneclient.browser.index.curseforge_blocked"));
-                    }
-                    if show_provider_labels {
-                        segment.label(provider.to_string())
-                    } else {
-                        segment
-                    }
-                }))
-                .into_element(),
-        )
-        .child(
-            TextInput::new(query)
-                .search()
-                .clearable()
-                .width(Size::px(search_width))
-                .placeholder(t("oneclient.browser.index.search"))
-                .leading(
-                    Icon::new(IconType::SearchMd)
-                        .size(14.)
-                        .color(colors::fg_secondary())
-                        .into_element(),
-                ),
-        )
+        .child(toolbar.render_row())
 }
 
 /// Reads like the cluster dropdown next to it so a fixed target doesn't look like a missing control
@@ -927,10 +861,12 @@ fn target_pill(verb: &'static str, name: &str) -> impl IntoElement {
     rect()
         .horizontal()
         .cross_align(Alignment::Center)
-        .height(Size::px(30.))
+        .width(Size::px(TARGET_W))
+        .content(Content::Flex)
+        .height(Size::px(CONTROL_H))
         .spacing(6.)
         .padding(Gaps::new_symmetric(0., 10.))
-        .corner_radius(control_radius(30., 6.))
+        .corner_radius(control_radius(CONTROL_H, 6.))
         .background(colors::ghost_overlay())
         .child(
             label()
@@ -941,6 +877,8 @@ fn target_pill(verb: &'static str, name: &str) -> impl IntoElement {
         .child(
             label()
                 .text(name.to_string())
+                .width(Size::flex(1.))
+                .text_overflow(TextOverflow::Ellipsis)
                 .font_size(text_size(12.))
                 .max_lines(1)
                 .color(colors::fg_primary()),
@@ -960,7 +898,6 @@ fn results_toolbar(
     width: f32,
     label_widths: State<[f32; 3]>,
 ) -> impl IntoElement {
-    const SPACING: f32 = 8.;
     let compact = width > 0. && width < COMPACT_RESULTS_W;
     let filter_w = if compact { 108. } else { 132. };
     // The result count gives way before the pickers run out of room for their options
@@ -969,12 +906,12 @@ fn results_toolbar(
     let loader_w = picker_width(loader_label_w, PICKER_CHROME_W, filter_w);
     let sort_w = picker_width(sort_label_w, PICKER_CHROME_W + SORT_ICON_W, 132.);
     let controls = VIEW_TOGGLE_W
-        + SPACING
+        + CONTROL_GAP
         + sort_w
-        + side.map_or(0., |_| side_w + SPACING)
-        + loader.map_or(0., |_| loader_w + SPACING);
+        + side.map_or(0., |_| side_w + CONTROL_GAP)
+        + loader.map_or(0., |_| loader_w + CONTROL_GAP);
     // A count squeezed to a few letters is worse than none, the pager still says where you are
-    let room_for_summary = width <= 0. || width - controls - SPACING >= SUMMARY_MIN_W;
+    let room_for_summary = width <= 0. || width - controls - CONTROL_GAP >= SUMMARY_MIN_W;
 
     // Blank rather than a stale count while a page is in flight
     let summary = match (pending, pages) {
@@ -996,10 +933,46 @@ fn results_toolbar(
     rect()
         .horizontal()
         .width(Size::fill())
-        .height(Size::px(PICKER_H))
+        .height(Size::px(CONTROL_H))
         .cross_align(Alignment::Center)
-        .spacing(SPACING)
+        .spacing(CONTROL_GAP)
         .content(Content::Flex)
+        // Probed across the whole toolbar's width so a label is never measured squeezed
+        .maybe_child(side.map(|_| label_probe(sides().map(|(_, text)| text), label_widths, 0)))
+        .maybe_child(loader.map(|_| label_probe(loaders().map(|(_, text)| text), label_widths, 1)))
+        .child(label_probe(sorts().map(|(_, text)| text), label_widths, 2))
+        .child(
+            SegmentedControl::new(view_mode)
+                .static_indicator()
+                .height(CONTROL_H)
+                .equal_width(30.)
+                .icon_size(15.)
+                .segment(
+                    Segment::new(ViewLayout::List)
+                        .icon(IconType::LayoutTop)
+                        .tooltip(t("oneclient.clusters.page.layout.list")),
+                )
+                .segment(
+                    Segment::new(ViewLayout::Grid)
+                        .icon(IconType::DotsGrid)
+                        .tooltip(t("oneclient.clusters.page.layout.grid")),
+                ),
+        )
+        .maybe_child(loader.map(|loader| LoaderPicker {
+            loader,
+            width: loader_w,
+            height: CONTROL_H,
+        }))
+        .child(SortPicker {
+            sort,
+            width: sort_w,
+            height: CONTROL_H,
+        })
+        .maybe_child(side.map(|side| SidePicker {
+            side,
+            width: side_w,
+            height: CONTROL_H,
+        }))
         .child(
             // Owns the flexible space so it truncates instead of sliding under the pickers
             label()
@@ -1009,42 +982,6 @@ fn results_toolbar(
                 .text_overflow(TextOverflow::Ellipsis)
                 .font_size(text_size(12.))
                 .color(colors::fg_primary().with_a(140)),
-        )
-        .maybe_child(side.map(|side| SidePicker {
-            side,
-            width: side_w,
-            height: PICKER_H,
-        }))
-        .maybe_child(loader.map(|loader| LoaderPicker {
-            loader,
-            width: loader_w,
-            height: PICKER_H,
-        }))
-        .child(SortPicker {
-            sort,
-            width: sort_w,
-            height: PICKER_H,
-        })
-        // Probed across the whole toolbar's width so a label is never measured squeezed
-        .maybe_child(side.map(|_| label_probe(sides().map(|(_, text)| text), label_widths, 0)))
-        .maybe_child(loader.map(|_| label_probe(loaders().map(|(_, text)| text), label_widths, 1)))
-        .child(label_probe(sorts().map(|(_, text)| text), label_widths, 2))
-        .child(
-            SegmentedControl::new(view_mode)
-                .static_indicator()
-                .height(PICKER_H)
-                .equal_width(30.)
-                .icon_size(15.)
-                .segment(
-                    Segment::new(ViewLayout::Grid)
-                        .icon(IconType::DotsGrid)
-                        .tooltip(t("oneclient.clusters.page.layout.grid")),
-                )
-                .segment(
-                    Segment::new(ViewLayout::List)
-                        .icon(IconType::LayoutTop)
-                        .tooltip(t("oneclient.clusters.page.layout.list")),
-                ),
         )
 }
 
@@ -1253,35 +1190,33 @@ impl Component for ClusterPicker {
         let from_key = state_key(self.cluster_id, &package_type, true);
         let mut store = use_browser_state_store();
 
-        rect()
-            .margin(Gaps::new(4., 0., 0., 0.))
-            .child(ClusterPickerButton {
-                label: selected,
-                selected: (self.cluster_id > 0).then_some(self.cluster_id),
-                only: None,
-                width: Size::px(240.),
-                height: 28.,
-                disabled: self.disabled,
-                on_pick: (move |cluster: Cluster| {
-                    let to_type = browsable_type(&package_type, &cluster);
-                    let carried = (to_type == package_type)
-                        .then(|| store.peek().get(&from_key).cloned())
-                        .flatten();
-                    if let Some(saved) = carried {
-                        store.write().insert(
-                            state_key(cluster.id, &to_type, true),
-                            BrowserUiState { page: 0, ..saved },
-                        );
-                    }
-                    replace_route(Route::Browser {
-                        cluster_id: cluster.id,
-                        package_type: to_type,
-                        pick_cluster: true,
-                        in_instance: false,
-                    });
-                })
-                .into(),
+        rect().child(ClusterPickerButton {
+            label: selected,
+            selected: (self.cluster_id > 0).then_some(self.cluster_id),
+            only: None,
+            width: Size::px(TARGET_W),
+            height: CONTROL_H,
+            disabled: self.disabled,
+            on_pick: (move |cluster: Cluster| {
+                let to_type = browsable_type(&package_type, &cluster);
+                let carried = (to_type == package_type)
+                    .then(|| store.peek().get(&from_key).cloned())
+                    .flatten();
+                if let Some(saved) = carried {
+                    store.write().insert(
+                        state_key(cluster.id, &to_type, true),
+                        BrowserUiState { page: 0, ..saved },
+                    );
+                }
+                replace_route(Route::Browser {
+                    cluster_id: cluster.id,
+                    package_type: to_type,
+                    pick_cluster: true,
+                    in_instance: false,
+                });
             })
+            .into(),
+        })
     }
 }
 

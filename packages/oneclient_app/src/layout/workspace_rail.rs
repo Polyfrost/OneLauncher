@@ -320,8 +320,8 @@ pub(super) fn clear_search(mut search: State<String>) {
 pub(super) fn select(route: &Route) {
     #[cfg(test)]
     SELECTED.with(|cell| *cell.borrow_mut() = Some(route.clone()));
-    if let Some(router) = RouterContext::try_get() {
-        let _ = router.replace(route.clone());
+    if RouterContext::try_get().is_some() {
+        super::replace_route(route.clone());
     }
 }
 
@@ -400,9 +400,9 @@ impl Component for Tab {
                     if let Some(search) = search {
                         clear_search(search);
                     }
-                    if !active {
-                        select(&route);
-                    }
+                    // A highlighted tab may own a subpage. BackTrail::replace
+                    // skips only a press on the exact current destination.
+                    select(&route);
                 }
             })
             .child(

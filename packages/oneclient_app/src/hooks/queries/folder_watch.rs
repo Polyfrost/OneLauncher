@@ -63,7 +63,7 @@ async fn watch_folder(
     relevant: fn(&Path, &Event) -> bool,
     on_change: impl Fn(),
 ) -> notify::Result<()> {
-    std::fs::create_dir_all(folder)?;
+    crate::utils::create_content_dir(folder)?;
 
     let root = folder.to_path_buf();
     let (tx, mut rx) = mpsc::unbounded_channel();

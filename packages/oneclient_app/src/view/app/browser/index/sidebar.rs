@@ -8,6 +8,23 @@ use crate::utils::capitalize;
 
 pub(super) const CATEGORY_SCROLLBAR_GUTTER: f32 = 14.;
 
+// Match the query even when a restored category is no longer offered by the provider.
+fn all_selected(selected: &[String], offered: &[String]) -> bool {
+    known_categories(selected, offered).is_empty()
+}
+
+fn toggle_category(mut selected: State<Vec<String>>, category: &str) -> EventHandler<()> {
+    let category = category.to_owned();
+    EventHandler::new(move |()| {
+        let mut current = selected.write();
+        if let Some(index) = current.iter().position(|name| name == &category) {
+            current.remove(index);
+        } else {
+            current.push(category.clone());
+        }
+    })
+}
+
 #[derive(PartialEq)]
 pub(super) struct CategorySidebar {
     pub(super) categories: Vec<String>,
@@ -17,71 +34,20 @@ pub(super) struct CategorySidebar {
 
 impl Component for CategorySidebar {
     fn render(&self) -> impl IntoElement {
-        let selected = self.selected;
-        // A one-press way back to every category, as in the instance's Add Content rail
-        let all = {
-            let mut selected = selected;
-            CategoryRow {
-                name: t("oneclient.clusters.page.filter.all").to_string(),
-                selected: selected.read().is_empty(),
-                on_toggle: (move |()| selected.set(Vec::new())).into(),
-                key: DiffKey::None,
-            }
-            .key("all")
-            .into_element()
-        };
         // Bottom inset lets the last category scroll clear of the window edge the list now runs to
         let list = rect()
             .vertical()
             .width(Size::fill())
             .spacing(1.)
             .padding(Gaps::new(0., 0., SCROLL_END_INSET, 0.))
-            .child(all)
-            .children(self.categories.clone().into_iter().map(move |cat| {
-                let is_selected = selected.read().contains(&cat);
-                let mut selected = selected;
-                let cat_for_press = cat.clone();
-                let on_toggle: EventHandler<()> = (move |()| {
-                    let mut current = selected.read().clone();
-                    if let Some(i) = current.iter().position(|c| c == &cat_for_press) {
-                        current.remove(i);
-                    } else {
-                        current.push(cat_for_press.clone());
-                    }
-                    selected.set(current);
-                })
-                .into();
-                CategoryRow {
-                    name: cat.clone(),
-                    selected: is_selected,
-                    on_toggle,
-                    key: DiffKey::None,
-                }
-                .key(cat)
-                .into_element()
-            }));
+            .children(category_rows(self.selected, &self.categories, 32.));
 
         rect()
             .vertical()
             .width(Size::fill())
             .height(Size::flex(1.0))
             .spacing(12.)
-            .child(
-                // Same height as the results toolbar so the first category lines up with the first card
-                rect()
-                    .width(Size::fill())
-                    .height(Size::px(PICKER_H))
-                    .padding(Gaps::new(0., 0., 0., 11.))
-                    .main_align(Alignment::Center)
-                    .child(
-                        label()
-                            .text(t("oneclient.browser.index.categories"))
-                            .font_size(text_size(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .letter_spacing(1.4)
-                            .color(colors::fg_secondary()),
-                    ),
-            )
+            .child(category_heading())
             .child(
                 ScrollArea::new()
                     .width(Size::fill())
@@ -94,72 +60,127 @@ impl Component for CategorySidebar {
     }
 }
 
-#[derive(PartialEq)]
-pub(super) struct CategoryRow {
-    pub(super) name: String,
-    pub(super) selected: bool,
-    pub(super) on_toggle: EventHandler<()>,
-    pub(super) key: DiffKey,
+pub(super) fn category_heading() -> Rect {
+    // As tall as the toolbar, so the heading sits on the search's centre line
+    rect()
+        .width(Size::fill())
+        .height(Size::px(CONTROL_H))
+        .padding(Gaps::new(0., 0., 0., 10.))
+        .main_align(Alignment::Center)
+        .child(
+            label()
+                .text(t("oneclient.browser.index.categories"))
+                .font_size(text_size(11.))
+                .font_weight(FontWeight::SEMI_BOLD)
+                .color(ClusterShell::workspace_rail_ink()),
+        )
 }
 
-impl KeyExt for CategoryRow {
+pub(super) fn category_rows(
+    mut selected: State<Vec<String>>,
+    categories: &[String],
+    row_height: f32,
+) -> impl Iterator<Item = Element> {
+    let none_selected = all_selected(&selected.read(), categories);
+
+    let all = RailCategory {
+        name: t("oneclient.clusters.page.filter.all").to_string(),
+        selected: none_selected,
+        check: false,
+        height: row_height,
+        on_press: (move |()| selected.set(Vec::new())).into(),
+        key: DiffKey::None,
+    }
+    .key("all")
+    .into_element();
+    let rows = categories.iter().map(move |category| {
+        let is_selected = selected.read().contains(category);
+        RailCategory {
+            name: capitalize(category),
+            selected: is_selected,
+            check: true,
+            height: row_height,
+            on_press: toggle_category(selected, category),
+            key: DiffKey::None,
+        }
+        .key(category.clone())
+        .into_element()
+    });
+
+    std::iter::once(all).chain(rows)
+}
+
+#[derive(PartialEq)]
+struct RailCategory {
+    name: String,
+    selected: bool,
+    /// Categories combine, so each picked one shows a check; "All" doesn't need one
+    check: bool,
+    height: f32,
+    on_press: EventHandler<()>,
+    key: DiffKey,
+}
+
+impl KeyExt for RailCategory {
     fn key_mut(&mut self) -> &mut DiffKey {
         &mut self.key
     }
 }
 
-impl Component for CategoryRow {
+impl Component for RailCategory {
     fn render(&self) -> impl IntoElement {
-        let mut hovering = use_state(|| false);
-
-        let a11y_id = use_a11y();
-        let focus = use_focus(a11y_id);
-
+        let mut hover = use_state(|| false);
+        let id = use_a11y();
+        let focus = use_focus(id);
+        let keyboard = focus() == Focus::Keyboard;
         let selected = self.selected;
-        let on_toggle = self.on_toggle.clone();
-        let hovered = *hovering.read();
-        let focused = focus().is_focused();
-        let color = if selected || hovered || focused {
+        let ink = if selected || hover() || keyboard {
             colors::fg_primary()
         } else {
-            colors::fg_secondary()
+            ClusterShell::workspace_rail_ink()
         };
+        let on_press = self.on_press.clone();
 
         rect()
             .horizontal()
+            .content(Content::Flex)
             .width(Size::fill())
-            .height(Size::px(29.))
-            .cross_align(Alignment::Center)
+            .height(Size::px(self.height))
             .padding(Gaps::new_symmetric(0., 10.))
-            .corner_radius(control_radius(29., 8.))
-            .overflow(Overflow::Clip)
-            .maybe(selected, |el| {
-                el.background(colors::brand().with_a(40))
-                    .border(border_all_color(1., colors::brand().with_a(115)))
+            .spacing(10.)
+            .cross_align(Alignment::Center)
+            .corner_radius(crate::theme::rounded(8.))
+            .background(if selected {
+                colors::brand().with_a(if colors::is_light() { 34 } else { 67 })
+            } else if hover() {
+                colors::ghost_overlay_hover()
+            } else {
+                Color::TRANSPARENT
             })
-            .maybe(!selected && hovered, |el| {
-                el.background(colors::ghost_overlay())
+            .maybe(keyboard, |el| {
+                el.border(border_all_color(1., colors::fg_primary()))
             })
-            .a11y_id(a11y_id)
-            .a11y_focusable(true)
+            .a11y_id(id)
             .a11y_role(AccessibilityRole::Button)
+            .a11y_focusable(true)
+            .a11y_alt(self.name.clone())
+            .a11y_builder(move |node| node.set_selected(selected))
             .cursor(CursorIcon::Pointer)
-            .on_pointer_enter(move |_| hovering.set(true))
-            .on_pointer_leave(move |_| hovering.set(false))
-            .on_press(move |_| on_toggle.call(()))
+            .on_pointer_enter(move |_| hover.set_if_modified(true))
+            .on_pointer_leave(move |_| hover.set_if_modified(false))
+            .on_press(move |_| on_press.call(()))
             .child(
                 label()
-                    .text(capitalize(&self.name))
-                    .font_size(text_size(12.))
-                    .width(Size::fill())
+                    .text(self.name.clone())
+                    .width(Size::flex(1.))
                     .max_lines(1)
                     .text_overflow(TextOverflow::Ellipsis)
-                    .font_weight(if selected {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .color(color),
+                    .font_size(text_size(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .color(ink),
+            )
+            .maybe_child(
+                (selected && self.check).then(|| Icon::new(IconType::Check).size(14.).color(ink)),
             )
     }
 }
@@ -171,6 +192,15 @@ mod tests {
     use freya_testing::TestingRunner;
 
     use super::*;
+
+    #[test]
+    fn all_matches_the_effective_filter_after_categories_load() {
+        let saved = vec!["removed".to_string()];
+        assert!(!all_selected(&saved, &[]));
+        assert!(all_selected(&saved, &["adventure".to_string()]));
+        assert!(!all_selected(&saved, &saved));
+        assert!(all_selected(&[], &saved));
+    }
 
     #[test]
     fn category_rows_keep_the_same_gutter_with_and_without_overflow() {

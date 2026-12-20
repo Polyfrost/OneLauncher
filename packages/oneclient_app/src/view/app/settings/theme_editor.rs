@@ -585,14 +585,12 @@ fn border_opacity_row(draft: State<Theme>) -> impl IntoElement {
         IconType::Eye,
         t("oneclient.settings.theme_editor.border_opacity.title"),
         t("oneclient.settings.theme_editor.border_opacity.description"),
-        Dropdown::new(format!("{selected}%"), options)
-            .outlined()
-            .on_select(move |index: usize| {
-                let mut draft = draft;
-                let alpha = (u32::from(BORDER_OPACITIES[index]) * 255 / 100) as u8;
-                let border = draft.peek().colors.border.0;
-                draft.write().colors.border = Hex(colors::with_alpha(border, alpha));
-            }),
+        Dropdown::new(format!("{selected}%"), options).on_select(move |index: usize| {
+            let mut draft = draft;
+            let alpha = (u32::from(BORDER_OPACITIES[index]) * 255 / 100) as u8;
+            let border = draft.peek().colors.border.0;
+            draft.write().colors.border = Hex(colors::with_alpha(border, alpha));
+        }),
     )
 }
 
@@ -612,7 +610,6 @@ fn font_row(
         description,
         Dropdown::new(selected, families.clone())
             .width(Size::px(160.))
-            .outlined()
             .on_select(move |index: usize| {
                 for mut draft in drafts {
                     let mut theme = draft.write();

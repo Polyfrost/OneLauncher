@@ -53,6 +53,9 @@ pub(crate) struct SessionRecorder {
     session_started_at: String,
     db: DbPool,
     open_server: Arc<Mutex<Option<String>>>,
+    /// Time of a `Stopping worker threads` line not yet followed by
+    /// `Started N worker threads`, the likely moment the player left
+    pending_leave: Arc<Mutex<Option<String>>>,
 }
 
 impl SessionRecorder {
@@ -92,6 +95,7 @@ impl SessionRecorder {
             session_started_at: session.started_at,
             db: state.services.db.clone(),
             open_server: Arc::new(Mutex::new(None)),
+            pending_leave: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -106,6 +110,7 @@ impl SessionRecorder {
             session_started_at,
             db,
             open_server: Arc::new(Mutex::new(open_server)),
+            pending_leave: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -138,13 +143,29 @@ impl SessionRecorder {
             self.open(join).await;
         } else if super::log_replay::is_leave_marker(line) {
             self.close_open().await;
+        } else if super::log_replay::is_worker_stop(line) {
+            if self.open_server.lock().await.is_some() {
+                self.pending_leave
+                    .lock()
+                    .await
+                    .get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
+            }
+        } else if super::log_replay::is_worker_start(line) {
+            *self.pending_leave.lock().await = None;
         }
     }
 
+    /// When the open span ended: the pending worker stop if no restart followed
+    /// it, else `fallback`
+    async fn leave_time(&self, fallback: String) -> String {
+        self.pending_leave.lock().await.take().unwrap_or(fallback)
+    }
+
     async fn open(&self, join: ServerJoin) {
+        let left_at = self.leave_time(chrono::Utc::now().to_rfc3339()).await;
         let mut open = self.open_server.lock().await;
         if let Some(prev) = open.take()
-            && let Err(err) = session_dao::finish_server(&self.db, &prev).await
+            && let Err(err) = session_dao::finish_server_at(&self.db, &prev, &left_at).await
         {
             tracing::warn!(error = %err, "failed to close previous server row");
         }
@@ -159,8 +180,9 @@ impl SessionRecorder {
     }
 
     async fn close_open(&self) {
+        let left_at = self.leave_time(chrono::Utc::now().to_rfc3339()).await;
         if let Some(prev) = self.open_server.lock().await.take()
-            && let Err(err) = session_dao::finish_server(&self.db, &prev).await
+            && let Err(err) = session_dao::finish_server_at(&self.db, &prev, &left_at).await
         {
             tracing::warn!(error = %err, "failed to close server row");
         }
@@ -170,8 +192,9 @@ impl SessionRecorder {
     /// one recovered from a log ended in the past
     #[tracing::instrument(skip(self), fields(exit_code), level = "debug")]
     pub(crate) async fn finish_at(self, ended_at: &str, exit_code: Option<i64>) {
+        let left_at = self.leave_time(ended_at.to_string()).await;
         if let Some(open) = self.open_server.lock().await.take()
-            && let Err(err) = session_dao::finish_server_at(&self.db, &open, ended_at).await
+            && let Err(err) = session_dao::finish_server_at(&self.db, &open, &left_at).await
         {
             tracing::warn!(error = %err, "failed to close open server on exit");
         }

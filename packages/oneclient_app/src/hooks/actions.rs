@@ -2140,7 +2140,7 @@ impl Actions {
         if failures.is_empty() {
             if manual && changed {
                 self.notify(t("oneclient.actions.update_check.bundles_updated.title"))
-                    .body(t("oneclient.actions.update_check.bundles_updated.body"))
+                    .body(bundle_updated_body(&outcome.applied_names))
                     .send();
             }
             return Some(UpdateCheck {
@@ -2799,5 +2799,68 @@ impl NotificationBuilder {
 
     pub fn send(self) {
         self.actions.push_notification(self.spec);
+    }
+}
+
+/// Summarize a list of names: the first few, then "X and Y more"
+fn path_summary(paths: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let listed = paths
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > SHOWN {
+        tf(
+            "oneclient.actions.listed.more",
+            &[&listed, &(paths.len() - SHOWN)],
+        )
+    } else {
+        listed
+    }
+}
+
+/// The body of the "Mods updated" notification: the mods that changed
+fn bundle_updated_body(applied: &[String]) -> String {
+    if applied.is_empty() {
+        return t("oneclient.actions.update_check.bundles_updated.body").to_string();
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let names: Vec<String> = applied
+        .iter()
+        .filter(|name| seen.insert((*name).clone()))
+        .cloned()
+        .collect();
+    tf(
+        "oneclient.actions.update_check.bundles_updated.named",
+        &[&path_summary(&names)],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_updated_notification_names_the_changed_mods() {
+        assert_eq!(
+            bundle_updated_body(&[]),
+            t("oneclient.actions.update_check.bundles_updated.body")
+        );
+
+        let named = bundle_updated_body(&[
+            "Sodium".into(),
+            "Sodium".into(),
+            "Lithium".into(),
+            "Phosphor".into(),
+            "Ferrite Core".into(),
+            "Iris".into(),
+            "Entity Culling".into(),
+        ]);
+        assert!(named.starts_with("Updated: "), "got {named}");
+        assert!(named.contains("Sodium"), "got {named}");
+        assert!(named.contains("more"), "got {named}");
     }
 }

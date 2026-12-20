@@ -622,7 +622,7 @@
   "oneclient.cluster.bisect.banner.none.body": "Every mod was tested and none of them caused the problem. It may only happen sometimes, or come from something other than a mod.",
   "oneclient.cluster.bisect.banner.none.title": "No problem mod found",
   "oneclient.cluster.bisect.banner.pending": "%s will join the search after the next check.",
-  "oneclient.cluster.bisect.banner.removed":"%s left the cluster and was dropped from the search.",
+  "oneclient.cluster.bisect.banner.removed": "%s left the cluster and was dropped from the search.",
   "oneclient.cluster.bisect.banner.reset": "Start over",
   "oneclient.cluster.bisect.banner.reset.tooltip": "Forget every answer and search all mods again",
   "oneclient.cluster.bisect.banner.resolution": "These mods don't fit together this round, so some dependencies were picked loosely: %s",
@@ -2838,5 +2838,6 @@
   "oneclient.wardrobe.type.emote": "Emote",
   "oneclient.wardrobe.wear.not_saved": "Wearing %s, but it couldn't be saved to your library. %s",
   "oneclient.wardrobe.wear.wearing": "Wearing %s",
-  "oneclient.wardrobe.wear.wearing_done": "Wearing %s."
+  "oneclient.wardrobe.wear.wearing_done": "Wearing %s.",
+  "oneclient.actions.update_check.bundles_updated.named": "Updated: %s"
 }

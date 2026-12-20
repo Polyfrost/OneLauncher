@@ -44,11 +44,10 @@ pub enum Request {
 
 fn theme_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let id = String::deserialize(deserializer)?;
+    // A custom theme's id is its file name, so it can hold spaces, capitals or any script
     if !id.is_empty()
-        && id.len() <= 64
-        && id.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b':')
-        })
+        && id.len() <= 255
+        && !id.contains(|c: char| c.is_control() || matches!(c, '/' | '\\'))
     {
         Ok(id)
     } else {
@@ -660,10 +659,12 @@ mod tests {
 
     #[test]
     fn a_valid_theme_uses_the_shared_window_protocol() {
-        let request = Request::Window(IpcCommand::Theme("system:polyglass-dark".into()));
-        assert!(
-            matches!(round_trip(request), Request::Window(IpcCommand::Theme(id)) if id == "system:polyglass-dark")
-        );
+        for theme in ["system:polyglass-dark", "Night Sky"] {
+            let request = Request::Window(IpcCommand::Theme(theme.into()));
+            assert!(
+                matches!(round_trip(request), Request::Window(IpcCommand::Theme(id)) if id == theme)
+            );
+        }
         let bad = Request::Window(IpcCommand::Theme("../dark".into()));
         assert!(serde_json::from_str::<Request>(&serde_json::to_string(&bad).unwrap()).is_err());
     }

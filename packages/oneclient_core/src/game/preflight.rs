@@ -191,8 +191,39 @@ pub struct BundleLaunchApply {
     pub changed: bool,
     pub settled: bool,
     pub incomplete: bool,
+    /// Nothing was applied because downloads were still running at the deadline
+    pub timed_out: bool,
     pub gave_up: bool,
     pub failures: Vec<String>,
+}
+
+/// Only the instance most likely to be launched next, so opening the launcher
+/// doesn't download updates for every instance
+pub async fn prefetch_bundle_updates_for_last_played(state: &LauncherState) {
+    let clusters = match state.clusters.list().await {
+        Ok(clusters) => clusters,
+        Err(err) => {
+            tracing::warn!(error = %err, "bundle prefetch skipped, could not list instances");
+            return;
+        }
+    };
+    let Some(cluster) = clusters
+        .into_iter()
+        .filter(|cluster| cluster.uses_bundles() && cluster.last_played.is_some())
+        .max_by_key(|cluster| cluster.last_played)
+    else {
+        return;
+    };
+
+    if let Err(err) = oneclient_content::bundles::prefetch_bundle_updates(
+        cluster.id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    {
+        tracing::warn!(cluster_id = cluster.id, error = %err, "bundle prefetch failed");
+    }
 }
 
 pub async fn apply_bundle_updates_for_launch(
@@ -222,6 +253,7 @@ pub async fn apply_bundle_updates_for_launch(
                     result.failures().cloned().collect()
                 } else if attempt == 1 {
                     outcome.incomplete = true;
+                    outcome.timed_out = result.timed_out;
                     tracing::warn!(
                         cluster_id,
                         failed = result.downloads_failed.len(),

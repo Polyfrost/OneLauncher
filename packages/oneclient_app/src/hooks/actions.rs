@@ -41,7 +41,7 @@ use oneclient_core::relocate::RelocationPlan;
 use oneclient_core::settings::LauncherSettings;
 use oneclient_core::settings::store::{save_current_settings_and_apply, save_global_profile};
 use oneclient_db::models::ClusterId;
-use oneclient_events::{Answer, Level};
+use oneclient_events::{Answer, Choice, Level, Prompt};
 use tokio::sync::mpsc;
 
 use crate::components::IconType;
@@ -1442,6 +1442,7 @@ impl Actions {
             .syncing_bundles = true;
 
         spawn_global(async move {
+            let prefetch_state = state.clone();
             off_ui(async move {
                 if let Err(err) = state.bundles.sync(&state.services.content()).await {
                     tracing::error!("bundle catalog sync failed: {err:#}");
@@ -1462,6 +1463,12 @@ impl Actions {
                 .launcher
                 .syncing_bundles = false;
             super::invalidate_cluster_queries().await;
+
+            off_ui(async move {
+                oneclient_core::game::prefetch_bundle_updates_for_last_played(&prefetch_state)
+                    .await;
+            })
+            .await;
         });
     }
 }

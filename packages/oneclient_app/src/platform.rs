@@ -11,6 +11,7 @@ use freya_core::integration::{KeyboardEventName, PlatformEvent};
 use freya_winit::plugins::PluginHandle;
 use oneclient_core::settings::LaunchBehaviour;
 
+use crate::renderer_recovery;
 use crate::state::{AppChannel, AppState};
 
 thread_local! {
@@ -23,9 +24,11 @@ thread_local! {
 
 #[must_use]
 pub fn renderer() -> RendererPreference {
-    if cfg!(all(target_os = "windows", target_arch = "aarch64"))
-        && std::env::var_os("FREYA_RENDERER").is_none()
-    {
+    if std::env::var_os("FREYA_RENDERER").is_some() {
+        RendererPreference::Auto
+    } else if let Some(renderer) = renderer_recovery::renderer() {
+        renderer
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
         RendererPreference::Vulkan {
             gpu_preference: GpuPreference::Auto,
         }

@@ -5,6 +5,8 @@
 #![recursion_limit = "256"]
 
 use freya::prelude::*;
+#[cfg(windows)]
+use oneclient_app::renderer_recovery;
 use oneclient_app::state::{AppState, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,
@@ -181,6 +183,8 @@ impl App for OneClientApp {
 
 fn main() {
     crash_report::install();
+    #[cfg(windows)]
+    renderer_recovery::init();
 
     let cli = oneclient_cli::parse();
 
@@ -353,6 +357,11 @@ fn main() {
 
     for (font, bytes) in theme::load_fonts() {
         launch_config = launch_config.with_font(font, bytes);
+    }
+
+    #[cfg(windows)]
+    {
+        launch_config = launch_config.with_plugin(renderer_recovery::arm());
     }
 
     launch(launch_config);

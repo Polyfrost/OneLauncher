@@ -24,6 +24,7 @@ mod motion;
 mod notifications;
 pub mod platform;
 pub mod recovery;
+pub mod renderer_recovery;
 mod routes;
 pub mod state;
 pub mod theme;

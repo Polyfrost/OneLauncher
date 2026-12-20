@@ -70,6 +70,27 @@ jobs:
         shell: bash
         run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}" >> "$GITHUB_ENV"
 
+      # The modrinth-sandbox build script compiles its Java agent with Gradle,
+      # which needs a JDK 17 that some runners do not have on their default path
+      - name: Set up JDK 17
+        if: matrix.platform != 'windows-11-arm'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.0.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Temurin publishes no Windows aarch64 build of JDK 17, and Gradle's
+      # foojay resolver cannot download one on Windows ARM (its SystemInfo
+      # service is disabled for that OS/arch). Zulu ships the win-aarch64
+      # JDK 17 the agent build's toolchain pins.
+      - name: (Windows ARM) Set up JDK 17
+        if: matrix.platform == 'windows-11-arm'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.0.0
+        with:
+          distribution: zulu
+          java-version: '17'
+          architecture: aarch64
+
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:

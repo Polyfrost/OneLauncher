@@ -8,8 +8,8 @@ use oneclient_core::{LogFileInfo, LogKind, LogLevel, LogTrim};
 
 use crate::components::upload_mclogs::UploadToMclogs;
 use crate::components::{
-    Button, Icon, IconType, LogViewer, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea, Segment,
-    SegmentedControl, TextInput, open_folder_button,
+    Button, Dropdown, Icon, IconType, LogViewer, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea,
+    Segment, SegmentedControl, TextInput, open_folder_button,
 };
 use crate::hooks::{
     ClusterLogsQuery, LogAction, UploadLogKeys, UseLogAction, UseUploadLog,
@@ -37,6 +37,14 @@ pub enum LevelFilter {
     Info,
     Debug,
 }
+
+const LEVELS: [LevelFilter; 5] = [
+    LevelFilter::All,
+    LevelFilter::Error,
+    LevelFilter::Warn,
+    LevelFilter::Info,
+    LevelFilter::Debug,
+];
 
 impl LevelFilter {
     pub fn to_level(self) -> Option<LogLevel> {
@@ -132,10 +140,7 @@ impl Component for ClusterLogs {
         let mut selected = use_state(PathBuf::new);
         let search_id = use_a11y();
         let open_game_output = use_hook(try_consume_root_context::<OpenGameOutput>);
-        let dispatch = use_dispatch();
-        let mut dumping = use_state(|| false);
         let running = use_game_snapshot().is_running(cluster_id);
-        let current_cluster = use_reactive(&cluster_id);
 
         // Reads `category` too so switching the picker re-picks a file instead of keeping a stale selection
         use_side_effect(move || {
@@ -207,48 +212,21 @@ impl Component for ClusterLogs {
         let upload_path = selected_info.as_ref().map(|info| info.path.clone());
 
         let dump_button = running.then(|| {
-            Button::new()
-                .secondary()
-                .enabled(!dumping())
-                .tooltip(t("oneclient.cluster.logs.thread_dump.tooltip"))
-                .on_press(move |_| {
-                    let dispatch = dispatch.clone();
-                    dumping.set(true);
+            ThreadDumpButton::button(
+                cluster_id,
+                EventHandler::new(move |(path, too_long)| {
                     spawn(async move {
-                        let result = off_ui(async move {
-                            let state = crate::launcher::state()?;
-                            let path =
-                                oneclient_core::game::thread_dump(&state, cluster_id).await?;
-                            let too_long = oneclient_core::log_exceeds_upload_limit(&path)
-                                .await
-                                .unwrap_or_default();
-                            Ok::<_, oneclient_core::LauncherError>((path, too_long))
-                        })
-                        .await;
-                        dumping.set(false);
-                        match result {
-                            Ok(_) if *current_cluster.peek() != cluster_id => {}
-                            Ok((path, too_long)) => {
-                                invalidate_logs_queries().await;
-                                category.set(Category::Logs);
-                                selected.set(path);
-                                confirm.set(Some(if too_long {
-                                    Confirm::UploadTooLong
-                                } else {
-                                    Confirm::Upload
-                                }));
-                            }
-                            Err(err) => dispatch
-                                .notify(t("oneclient.cluster.logs.thread_dump.failed"))
-                                .body(err.to_string())
-                                .error()
-                                .send(),
-                        }
+                        invalidate_logs_queries().await;
                     });
-                })
-                .child(Icon::new(IconType::Terminal).size(15.))
-                .text(t("oneclient.cluster.logs.thread_dump"))
-                .into_element()
+                    category.set(Category::Logs);
+                    selected.set(path);
+                    confirm.set(Some(if too_long {
+                        Confirm::UploadTooLong
+                    } else {
+                        Confirm::Upload
+                    }));
+                }),
+            )
         });
 
         let lines = try_log_content(&content_query).unwrap_or_default();
@@ -302,6 +280,61 @@ impl Component for ClusterLogs {
                 confirm_overlay(kind, confirm, action, upload, selected_path.clone())
             }))
             .into_element()
+    }
+}
+
+#[derive(PartialEq)]
+pub struct ThreadDumpButton {
+    cluster_id: i64,
+    on_dump: EventHandler<(PathBuf, bool)>,
+}
+
+impl ThreadDumpButton {
+    pub fn button(cluster_id: i64, on_dump: EventHandler<(PathBuf, bool)>) -> Element {
+        ThreadDumpButton { cluster_id, on_dump }.into_element()
+    }
+}
+
+impl Component for ThreadDumpButton {
+    fn render(&self) -> impl IntoElement {
+        let cluster_id = self.cluster_id;
+        let on_dump = self.on_dump.clone();
+        let dispatch = use_dispatch();
+        let mut dumping = use_state(|| false);
+        let current_cluster = use_reactive(&cluster_id);
+
+        Button::new()
+            .secondary()
+            .enabled(!dumping())
+            .tooltip(t("oneclient.cluster.logs.thread_dump.tooltip"))
+            .on_press(move |_| {
+                let dispatch = dispatch.clone();
+                let on_dump = on_dump.clone();
+                dumping.set(true);
+                spawn(async move {
+                    let result = off_ui(async move {
+                        let state = crate::launcher::state()?;
+                        let path = oneclient_core::game::thread_dump(&state, cluster_id).await?;
+                        let too_long = oneclient_core::log_exceeds_upload_limit(&path)
+                            .await
+                            .unwrap_or_default();
+                        Ok::<_, oneclient_core::LauncherError>((path, too_long))
+                    })
+                    .await;
+                    dumping.set(false);
+                    match result {
+                        Ok(_) if *current_cluster.peek() != cluster_id => {}
+                        Ok((path, too_long)) => on_dump.call((path, too_long)),
+                        Err(err) => dispatch
+                            .notify(t("oneclient.cluster.logs.thread_dump.failed"))
+                            .body(err.to_string())
+                            .error()
+                            .send(),
+                    }
+                });
+            })
+            .child(Icon::new(IconType::Terminal).size(15.))
+            .text(t("oneclient.cluster.logs.thread_dump"))
     }
 }
 
@@ -420,6 +453,7 @@ pub fn viewer_header(
                     has_log,
                     upload_path,
                     search_id,
+                    None,
                 )),
         )
         .child(
@@ -433,11 +467,12 @@ pub fn viewer_header(
 
 pub fn viewer_controls(
     search: State<String>,
-    level: State<LevelFilter>,
+    mut level: State<LevelFilter>,
     confirm: State<Option<Confirm>>,
     has_log: bool,
     upload_path: Option<PathBuf>,
     search_id: AccessibilityId,
+    dump_button: Option<Element>,
 ) -> impl IntoElement {
     let search_input = {
         let base = TextInput::new(search)
@@ -466,22 +501,19 @@ pub fn viewer_controls(
         .spacing(10.)
         .child(rect().width(Size::flex(1.0)).child(search_input))
         .child(
-            SegmentedControl::new(level)
-                .no_tint()
-                .disabled(!has_log)
-                .segments(
-                    [
-                        LevelFilter::All,
-                        LevelFilter::Error,
-                        LevelFilter::Warn,
-                        LevelFilter::Info,
-                        LevelFilter::Debug,
-                    ]
-                    .into_iter()
-                    .map(|filter| Segment::new(filter).label(filter.label())),
-                )
-                .into_element(),
+            Dropdown::new(
+                level.read().label(),
+                LEVELS.iter().map(|f| f.label().to_string()).collect(),
+            )
+            .width(Size::px(110.))
+            .height(Size::px(34.))
+            .on_select(move |idx: usize| {
+                if has_log && let Some(&filter) = LEVELS.get(idx) {
+                    level.set(filter);
+                }
+            }),
         )
+        .maybe_child(dump_button)
         .child(UploadToMclogs::new(upload_path, confirm))
         .into_element()
 }

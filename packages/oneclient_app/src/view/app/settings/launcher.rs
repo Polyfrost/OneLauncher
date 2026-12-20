@@ -13,10 +13,11 @@ use crate::components::{
 };
 use crate::hooks::{
     Actions, DiscardLeftoversKeys, mutation_error, mutation_is_running, try_leftovers,
-    use_discard_leftovers, use_dispatch, use_launcher, use_leftovers, use_settings_snapshot,
+    use_cloud_sync, use_discard_leftovers, use_dispatch, use_launcher, use_leftovers,
+    use_settings_snapshot,
 };
 use crate::i18n::{t, tf};
-use crate::layout::SearchItem;
+use crate::layout::{SearchItem, replace_route};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, note, path_block};
 
@@ -62,6 +63,26 @@ impl Component for SettingsLauncher {
         let open_game_log = use_state({
             let v = settings.open_game_log_on_launch;
             move || v
+        });
+
+        let synced_any = !use_cloud_sync().statuses.is_empty();
+        let cloud_sync = use_state({
+            let v = settings.cloud_sync.unwrap_or(synced_any);
+            move || v
+        });
+
+        let mut cloud_first = use_state(|| true);
+        let cloud_dispatch = dispatch.clone();
+        use_side_effect(move || {
+            let on = *cloud_sync.read();
+            if *cloud_first.peek() {
+                cloud_first.set(false);
+                return;
+            }
+            cloud_dispatch.edit_settings(|next| next.cloud_sync = Some(on));
+            if on {
+                cloud_dispatch.sync_everything_now();
+            }
         });
 
         let mut first = use_state(|| true);
@@ -111,6 +132,16 @@ impl Component for SettingsLauncher {
                 t("oneclient.settings.launcher.discord_rpc.title"),
                 t("oneclient.settings.launcher.discord_rpc.description"),
                 resettable(toggle(discord_rpc), discord_rpc, defaults.discord_enabled),
+            ))
+            .child(settings_row(
+                IconType::DownloadCloud02,
+                t("oneclient.settings.launcher.cloud_sync.title"),
+                t("oneclient.settings.launcher.cloud_sync.description"),
+                resettable(
+                    toggle(cloud_sync),
+                    cloud_sync,
+                    defaults.cloud_sync.unwrap_or(false),
+                ),
             ))
             .child(settings_row(
                 IconType::AlertTriangle,
@@ -499,7 +530,7 @@ fn confirm_move(
                         .on_press(move |_| {
                             actions.relocate(start.clone());
                             pending.set(None);
-                            let _ = RouterContext::get().replace(Route::Relocating {});
+                            replace_route(Route::Relocating {});
                         })
                         .text(t("oneclient.settings.launcher.move.confirm")),
                 ),
@@ -524,6 +555,17 @@ inventory::submit! {
         title: "oneclient.settings.launcher.discord_rpc.title",
         description: "oneclient.settings.launcher.discord_rpc.description",
         keywords: &["discord", "rpc", "rich presence"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.cloud_sync",
+        icon: IconType::DownloadCloud02,
+        title: "oneclient.settings.launcher.cloud_sync.title",
+        description: "oneclient.settings.launcher.cloud_sync.description",
+        keywords: &["cloud", "sync", "backup", "devices", "computers"],
         route: Route::SettingsLauncher {},
     }
 }

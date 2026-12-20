@@ -298,6 +298,11 @@ fn contrast(a: Rgb, b: Rgb) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+pub(crate) fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let rgb = |color: Color| (color.r(), color.g(), color.b());
+    contrast(rgb(a), rgb(b))
+}
+
 fn needs_dark_text(background: Rgb) -> bool {
     contrast(light_text_rgb(), background) < MIN_LIGHT_TEXT_CONTRAST
 }

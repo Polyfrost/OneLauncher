@@ -548,7 +548,7 @@ impl Component for AccountRow {
                     .on_press(move |_| set_default.mutate(SetDefaultAccountKeys { id: Some(id) }))
             })
             .maybe(hover && !colors::active_theme().liquid_glass, |el| {
-                el.background(super::mix(colors::card(), colors::fg_primary(), 0.05))
+                el.background(colors::interpolate(colors::card(), colors::fg_primary(), 0.05))
             })
             .child(
                 rect().opacity(identity_opacity).child(

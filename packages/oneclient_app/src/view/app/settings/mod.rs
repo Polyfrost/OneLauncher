@@ -278,43 +278,13 @@ pub(crate) fn settings_control_width() -> Size {
     ))
 }
 
-fn channel_luminance(channel: u8) -> f32 {
-    let c = f32::from(channel) / 255.;
-    if c <= 0.039_28 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn luminance(color: Color) -> f32 {
-    0.2126 * channel_luminance(color.r())
-        + 0.7152 * channel_luminance(color.g())
-        + 0.0722 * channel_luminance(color.b())
-}
-
-fn contrast(a: Color, b: Color) -> f32 {
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-
-pub(super) fn mix(from: Color, to: Color, amount: f32) -> Color {
-    let channel =
-        |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * amount).round() as u8;
-    Color::from_rgb(
-        channel(from.r(), to.r()),
-        channel(from.g(), to.g()),
-        channel(from.b(), to.b()),
-    )
-}
-
 /// `secondary` moved toward `primary` just far enough to reach 4.5:1 on `surface`
 fn readable_on(secondary: Color, primary: Color, surface: Color) -> Color {
     let mut amount = 0.;
     let mut ink = secondary;
-    while contrast(ink, surface) < READABLE_CONTRAST && amount < 1. {
+    while colors::contrast_ratio(ink, surface) < READABLE_CONTRAST && amount < 1. {
         amount = (amount + 0.05_f32).min(1.);
-        ink = mix(secondary, primary, amount);
+        ink = colors::interpolate(secondary, primary, amount);
     }
     ink
 }
@@ -852,7 +822,7 @@ mod tests {
         let card = Color::from_rgb(0x1A, 0x22, 0x29);
         let primary = Color::from_rgb(0xD5, 0xDB, 0xFF);
         let dark = readable_on(Color::from_rgb(0x75, 0x78, 0x83), primary, card);
-        assert!(contrast(dark, card) >= READABLE_CONTRAST);
+        assert!(colors::contrast_ratio(dark, card) >= READABLE_CONTRAST);
         // close to #8B929F, not all the way to the primary ink
         assert!(dark.r() < 0x95 && dark.r() > 0x80, "{dark:?}");
 

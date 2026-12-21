@@ -344,7 +344,9 @@ async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<Relocati
 pub async fn leftovers(state: &LauncherState) -> Option<Leftovers> {
     let path = state.settings.read().previous_data_dir.clone()?;
 
-    if current_dir().is_ok_and(|current| current == path) || data_dir::is_shared(&path) {
+    if current_dir().is_ok_and(|current| is_same_folder(&current, &path))
+        || data_dir::is_shared(&path)
+    {
         return None;
     }
 
@@ -365,7 +367,7 @@ pub async fn discard_leftovers(state: &LauncherState) -> Result<u64, String> {
     };
 
     let current = current_dir()?;
-    if old == current {
+    if is_same_folder(&old, &current) {
         return Err("That is the folder you are using now.".to_string());
     }
 
@@ -423,17 +425,13 @@ pub async fn adopt_legacy_dir() -> Result<Option<PathBuf>, String> {
         return Ok(None);
     };
 
-    if data_dir::is_shared(&from) {
-        return Ok(None);
-    }
-
     let Ok(raw) = polyio::read(from.join(paths::SETTINGS_FILE)).await else {
         return Ok(None);
     };
 
     let chosen_folder = serde_json::from_slice::<serde_json::Value>(&raw)
         .map_or(true, |settings| !settings["data_dir"].is_null());
-    if chosen_folder {
+    if chosen_folder || data_dir::is_shared(&from) {
         return Ok(None);
     }
 
@@ -1322,6 +1320,10 @@ mod tests {
             "the folder just left may hold newer progress, so it is never offered for deletion"
         );
         assert!(old.join(paths::DATABASE_FILE).is_file());
+        assert!(
+            data_dir::is_shared(&old),
+            "a folder switched to is marked so no install ever offers to clear it"
+        );
     }
 
     #[tokio::test]
@@ -1554,6 +1556,66 @@ mod tests {
                 .eq_ignore_ascii_case(paths::AUTH_FILE)
         }));
         assert!(!old.join("clusters").exists());
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_move_clears_only_what_the_launcher_put_there() {
+        let root = polyio::testing::ScratchDir::new("relocate_abandon_paths");
+        let to = root.join("New Games");
+        polyio::create_dir_all(to.join("clusters/a")).await.unwrap();
+        polyio::write(to.join("clusters/a/mod.jar"), b"x".as_slice())
+            .await
+            .unwrap();
+        polyio::write(to.join(IN_PROGRESS_MARKER), b"".as_slice())
+            .await
+            .unwrap();
+        let outside = root.join("Other");
+        polyio::create_dir_all(&outside).await.unwrap();
+        polyio::write(outside.join("keep.txt"), b"mine".as_slice())
+            .await
+            .unwrap();
+
+        abandon(&to).await;
+
+        assert!(!to.exists());
+        assert!(outside.join("keep.txt").exists());
+
+        polyio::create_dir_all(to.join("clusters")).await.unwrap();
+        abandon(&to).await;
+        assert!(
+            to.join("clusters").exists(),
+            "a folder without our marker is left alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_keeps_the_config_files_when_the_folder_is_the_config_folder() {
+        let config = paths::config_dir().unwrap();
+        let keep = config_owned_names(config);
+        assert!(keep.contains(&OsString::from(paths::SETTINGS_FILE)));
+        assert!(keep.contains(&OsString::from(paths::AUTH_FILE)));
+
+        let root = polyio::testing::ScratchDir::new("relocate_remove_except");
+        let dir = root.join("Games");
+        polyio::create_dir_all(dir.join("clusters/a"))
+            .await
+            .unwrap();
+        for name in [paths::SETTINGS_FILE, paths::AUTH_FILE, "extra.txt"] {
+            polyio::write(dir.join(name), b"x".as_slice())
+                .await
+                .unwrap();
+        }
+
+        remove_children_except(&dir, &[OsString::from("SETTINGS.JSON")])
+            .await
+            .unwrap();
+
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [paths::SETTINGS_FILE]);
     }
 
     #[test]

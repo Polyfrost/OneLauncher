@@ -80,9 +80,7 @@ impl JavaService {
             if recorded_by_other_os(&runtime) {
                 continue;
             }
-            if runtime.probe_version == PROBE_VERSION
-                && !runtime.os.is_empty()
-                && Path::new(&runtime.absolute_path).is_file()
+            if runtime.probe_version == PROBE_VERSION && Path::new(&runtime.absolute_path).is_file()
             {
                 runtimes.push(runtime);
             } else if let Some(runtime) = self.revalidate(runtime).await? {
@@ -142,10 +140,6 @@ impl JavaService {
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
         if !Path::new(&runtime.absolute_path).is_file() {
-            if runtime.os.is_empty() {
-                return Ok(None);
-            }
-
             tracing::warn!(
                 path = %runtime.absolute_path,
                 "forgetting recorded Java runtime: the executable is gone"
@@ -155,7 +149,7 @@ impl JavaService {
             return Ok(None);
         }
 
-        if runtime.probe_version == PROBE_VERSION && !runtime.os.is_empty() {
+        if runtime.probe_version == PROBE_VERSION {
             return Ok(Some(runtime));
         }
 
@@ -169,16 +163,7 @@ impl JavaService {
                     path = %runtime.absolute_path,
                     "forgetting recorded Java runtime: {err}"
                 );
-                if !runtime.os.is_empty() {
-                    self.store.delete_by_path(&runtime.absolute_path).await?;
-                }
-                Ok(None)
-            }
-            Err(err) if runtime.os.is_empty() => {
-                tracing::warn!(
-                    path = %runtime.absolute_path,
-                    "skipping a Java runtime that may belong to another OS: {err}"
-                );
+                self.store.delete_by_path(&runtime.absolute_path).await?;
                 Ok(None)
             }
             Err(err) => {
@@ -810,7 +795,6 @@ impl JavaService {
             os_arch: info.os_arch.clone(),
             is_jdk: info.is_jdk,
             probe_version: PROBE_VERSION,
-            os: std::env::consts::OS.to_string(),
         };
 
         Ok(self.store.upsert(&runtime).await?)
@@ -877,7 +861,6 @@ fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
 
 fn recorded_by_other_os(runtime: &JavaRuntime) -> bool {
     !Path::new(&runtime.absolute_path).is_absolute()
-        || (!runtime.os.is_empty() && runtime.os != std::env::consts::OS)
 }
 
 /// A located runtime displaces a recorded one by being a fixed build
@@ -975,7 +958,6 @@ mod tests {
             os_arch: "aarch64".into(),
             is_jdk: true,
             probe_version: PROBE_VERSION - 1,
-            os: std::env::consts::OS.to_string(),
         };
         store.upsert(&runtime).await.unwrap();
 
@@ -1006,7 +988,6 @@ mod tests {
                     os_arch: "amd64".into(),
                     is_jdk: true,
                     probe_version,
-                    os: if cfg!(windows) { "linux" } else { "windows" }.into(),
                 })
                 .await
                 .unwrap();
@@ -1033,72 +1014,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_runtime_at_the_same_unix_path_is_told_apart_by_the_os_that_recorded_it() {
-        let mut runtime = runtime(JavaVendor::Zulu, "21.0.5", true);
-        runtime.absolute_path = if cfg!(windows) {
-            r"C:\jdk\bin\javaw.exe"
-        } else {
-            "/mnt/shared/OneClient/metadata/java/jdk/bin/java"
-        }
-        .into();
-
-        runtime.os = std::env::consts::OS.into();
-        assert!(!recorded_by_other_os(&runtime));
-        runtime.os = String::new();
-        assert!(!recorded_by_other_os(&runtime), "older rows stay usable");
-        runtime.os = "plan9".into();
-        assert!(recorded_by_other_os(&runtime));
-    }
-
-    #[tokio::test]
-    async fn an_unclassified_runtime_with_a_missing_executable_is_hidden_but_kept() {
-        let store = crate::store::MemoryJavaStore::new();
-        let mut runtime = runtime(JavaVendor::Zulu, "21.0.5", true);
-        runtime.absolute_path = if cfg!(windows) {
-            r"C:\gonein\javaw.exe"
-        } else {
-            "/mnt/gone/bin/java"
-        }
-        .into();
-        runtime.os = String::new();
-        store.upsert(&runtime).await.unwrap();
-
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
-        let service = JavaService::new(store.clone(), net, EventBus::new(tx));
-
-        assert!(service.list_runtimes().await.unwrap().is_empty());
-        assert_eq!(store.list().await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn an_unclassified_runtime_that_does_not_run_here_is_skipped_but_its_major_kept() {
-        let dir = async_tempfile::TempDir::new().await.unwrap();
-        let path = dir
-            .dir_path()
-            .join(if cfg!(windows) { "javaw.exe" } else { "java" });
-        polyio::write(&path, b"\x7fELF from another OS".as_slice())
-            .await
-            .unwrap();
-
-        let store = crate::store::MemoryJavaStore::new();
-        let mut runtime = runtime(JavaVendor::Zulu, "21.0.5", true);
-        runtime.absolute_path = path.to_string_lossy().into_owned();
-        runtime.os = String::new();
-        store.upsert(&runtime).await.unwrap();
-
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
-        let service = JavaService::new(store.clone(), net, EventBus::new(tx));
-        let pinned = Some(runtime.absolute_path.as_str());
-
-        assert!(service.runtime_for_profile(pinned).await.unwrap().is_none());
-        assert!(service.list_runtimes().await.unwrap().is_empty());
-        assert_eq!(service.pinned_major(pinned).await.unwrap(), Some(21));
-        assert_eq!(store.list().await.unwrap().len(), 1);
-    }
-
     #[tokio::test]
     async fn a_current_probe_whose_folder_was_deleted_is_not_listed() {
         let dir = async_tempfile::TempDir::new().await.unwrap();
@@ -1118,7 +1033,6 @@ mod tests {
                     os_arch: "x64".into(),
                     is_jdk: true,
                     probe_version: PROBE_VERSION,
-                    os: std::env::consts::OS.to_string(),
                 })
                 .await
                 .unwrap();
@@ -1137,7 +1051,7 @@ mod tests {
             .into_iter()
             .map(|runtime| runtime.absolute_path)
             .collect();
-        assert_eq!(listed, std::slice::from_ref(&kept));
+        assert_eq!(listed, [kept.clone()]);
         let recorded: Vec<String> = store
             .list()
             .await
@@ -1285,7 +1199,6 @@ mod tests {
             os_arch: "x64".to_string(),
             is_jdk,
             probe_version: PROBE_VERSION,
-            os: std::env::consts::OS.to_string(),
         }
     }
 
@@ -1359,7 +1272,6 @@ mod tests {
             os_arch: other.os_arch().into(),
             is_jdk: true,
             probe_version: PROBE_VERSION,
-            os: std::env::consts::OS.to_string(),
         };
         let located = |version: &str, arch: HostArch, is_jdk| JavaCheckInfo {
             version: version.into(),

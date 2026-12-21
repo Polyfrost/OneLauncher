@@ -109,6 +109,20 @@ async fn has_table(database: &Path, immutable: bool) -> bool {
     matches!(found, Ok(Some(_)))
 }
 
+async fn database_writable(dir: &Path) -> Result<(), String> {
+    for suffix in ["", "-wal", "-shm"] {
+        let file = dir.join(format!("{}{suffix}", paths::DATABASE_FILE));
+        if suffix.is_empty() || file.exists() {
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .await
+                .map_err(|err| format!("Can't write to {}: {err}", file.display()))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) async fn write_test_database(dir: &Path) {
     let options = SqliteConnectOptions::new()
@@ -169,6 +183,10 @@ pub async fn check_exact(path: &Path) -> Result<DataDirCheck, String> {
              import it instead.",
             path.display()
         ));
+    }
+
+    if holds_game_data(&path) {
+        database_writable(&path).await?;
     }
 
     let existed = polyio::try_exists(&path).await.unwrap_or(false);
@@ -487,6 +505,31 @@ mod tests {
         );
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_data_folder_whose_database_is_read_only_is_refused() {
+        let root = polyio::testing::ScratchDir::new("data_dir_read_only_db");
+        let dir = root.join("OneClient");
+        polyio::create_dir_all(&dir).await.unwrap();
+        write_test_database(&dir).await;
+        let database = dir.join(paths::DATABASE_FILE);
+
+        let mut permissions = std::fs::metadata(&database).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&database, permissions.clone()).unwrap();
+
+        let refused = check(&dir).await;
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&database, permissions).unwrap();
+
+        assert!(
+            refused.is_err(),
+            "switching to it would leave the launcher unable to start"
+        );
+        assert_eq!(check(&dir).await.unwrap().path, dir);
     }
 
     #[tokio::test]

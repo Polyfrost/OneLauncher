@@ -97,12 +97,11 @@ pub(crate) async fn keep_keybinds(
     if !polyio::try_exists(&path).await? {
         return Ok(());
     }
-    let Ok(options) = String::from_utf8(polyio::read(&path).await?) else {
-        tracing::warn!(path = %path.display(), "options.txt is not UTF-8, its keybinds are left alone");
-        return Ok(());
-    };
-    if let Some(restored) = restore_keybinds(&options, keybinds) {
-        polyio::write_atomic(&path, restored).await?;
+    let mut options = polyio::read(&path).await?;
+    let char_per_byte: String = options.iter().copied().map(char::from).collect();
+    if let Some(missing) = missing_keybinds(&char_per_byte, keybinds) {
+        options.extend(missing.chars().map(|c| c as u8));
+        polyio::write_atomic(&path, options).await?;
     }
     Ok(())
 }
@@ -145,7 +144,11 @@ fn apply_options(options: &str, edits: &HashMap<String, String>) -> String {
         .collect()
 }
 
-fn restore_keybinds(options: &str, keybinds: &mut BTreeMap<String, String>) -> Option<String> {
+fn is_key_code(value: &str) -> bool {
+    value.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+}
+
+fn missing_keybinds(options: &str, keybinds: &mut BTreeMap<String, String>) -> Option<String> {
     if options.trim().is_empty() {
         return None;
     }
@@ -160,7 +163,12 @@ fn restore_keybinds(options: &str, keybinds: &mut BTreeMap<String, String>) -> O
     };
     let missing: String = keybinds
         .iter()
-        .filter(|(key, _)| !current.contains_key(*key))
+        .filter(|(key, value)| {
+            !current.contains_key(*key)
+                && !current
+                    .values()
+                    .any(|v| is_key_code(v) != is_key_code(value))
+        })
         .map(|(key, value)| format!("{key}:{value}{newline}"))
         .collect();
     keybinds.extend(current);
@@ -168,7 +176,7 @@ fn restore_keybinds(options: &str, keybinds: &mut BTreeMap<String, String>) -> O
         return None;
     }
     let separator = if options.ends_with('\n') { "" } else { newline };
-    Some(format!("{options}{separator}{missing}"))
+    Some(format!("{separator}{missing}"))
 }
 
 #[cfg(test)]
@@ -193,22 +201,34 @@ mod tests {
         let mut keybinds = BTreeMap::new();
         let before =
             "fov:0.0\r\nkey_key.jump:key.keyboard.space\r\nkey_mod.zoom:key.keyboard.c\r\n";
-        assert_eq!(restore_keybinds(before, &mut keybinds), None);
+        assert_eq!(missing_keybinds(before, &mut keybinds), None);
 
         let without_mod = "fov:1.0\r\nkey_key.jump:key.keyboard.j\r\n";
-        let restored = restore_keybinds(without_mod, &mut keybinds).unwrap();
-        assert_eq!(
-            restored,
-            "fov:1.0\r\nkey_key.jump:key.keyboard.j\r\nkey_mod.zoom:key.keyboard.c\r\n"
-        );
+        let missing = missing_keybinds(without_mod, &mut keybinds).unwrap();
+        assert_eq!(missing, "key_mod.zoom:key.keyboard.c\r\n");
 
-        assert_eq!(restore_keybinds(&restored, &mut keybinds), None);
+        let restored = format!("{without_mod}{missing}");
+        assert_eq!(missing_keybinds(&restored, &mut keybinds), None);
         assert_eq!(keybinds["key_key.jump"], "key.keyboard.j");
         assert_eq!(
-            restore_keybinds("fov:1.0", &mut keybinds).unwrap(),
-            "fov:1.0\nkey_key.jump:key.keyboard.j\nkey_mod.zoom:key.keyboard.c\n"
+            missing_keybinds("fov:1.0", &mut keybinds).unwrap(),
+            "\nkey_key.jump:key.keyboard.j\nkey_mod.zoom:key.keyboard.c\n"
         );
-        assert_eq!(restore_keybinds("", &mut keybinds), None);
+        assert_eq!(missing_keybinds("", &mut keybinds), None);
+    }
+
+    #[test]
+    fn keybinds_stay_out_of_a_file_with_the_other_format() {
+        let modern = "key_key.jump:key.keyboard.space\nkey_mod.zoom:key.keyboard.c\n";
+        let legacy = "key_key.jump:57\nkey_mod.zoom:46\n";
+        for (saved, options) in [
+            (modern, "key_key.jump:-100\n"),
+            (legacy, "key_key.jump:scancode.7\n"),
+        ] {
+            let mut keybinds = BTreeMap::new();
+            assert_eq!(missing_keybinds(saved, &mut keybinds), None);
+            assert_eq!(missing_keybinds(options, &mut keybinds), None);
+        }
     }
 
     #[tokio::test]
@@ -230,6 +250,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(polyio::read_to_string(&options).await.unwrap(), "");
+
+        polyio::write(
+            &options,
+            b"key_Caf\xe9:key.keyboard.x\nkey_mod.zoom:key.keyboard.c\n",
+        )
+        .await
+        .unwrap();
+        keep_keybinds(&state, dir.path(), &mut keybinds)
+            .await
+            .unwrap();
+        polyio::write(&options, b"resourcePacks:[\"Caf\xe9.zip\"]\n")
+            .await
+            .unwrap();
+        keep_keybinds(&state, dir.path(), &mut keybinds)
+            .await
+            .unwrap();
+        assert_eq!(
+            polyio::read(&options).await.unwrap()[..],
+            b"resourcePacks:[\"Caf\xe9.zip\"]\nkey_Caf\xe9:key.keyboard.x\nkey_mod.zoom:key.keyboard.c\n"[..]
+        );
+        keybinds.retain(|key, _| key == "key_mod.zoom");
 
         polyio::write(&options, "fov:0.0\nkey_key.jump:key.keyboard.j\n")
             .await

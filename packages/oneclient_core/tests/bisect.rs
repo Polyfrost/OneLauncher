@@ -336,6 +336,11 @@ async fn a_game_running_in_the_shared_folder_blocks_switching_mods() {
         now.push(enabled(&state, cluster_id, hash).await);
     }
     assert_eq!(now, was, "no mod was switched");
+    let session = oneclient_db::dao::cluster_bisect::get_session(&state.services.db, cluster_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.finishing, 0, "a refused finish is not recorded");
     assert!(
         oneclient_core::bisect_status(&state, cluster_id)
             .await

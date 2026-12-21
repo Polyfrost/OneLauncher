@@ -782,6 +782,7 @@ pub async fn reset_bisect(
     let mut session = load(state, cluster_id, true)
         .await?
         .ok_or(BisectError::NotRunning)?;
+    keep_keybinds(state, &mut session).await?;
     bisect_dao::remove_edges(db, cluster_id, BisectEdgeKind::Inferred).await?;
     session
         .edges
@@ -938,10 +939,11 @@ pub async fn finish_bisect(
 ) -> LauncherResult<()> {
     let _guard = OPS.lock().await;
     let _busy = ensure_idle(state, cluster_id)?;
-    let Some(session) = load(state, cluster_id, true).await? else {
+    let Some(mut session) = load(state, cluster_id, true).await? else {
         return Err(BisectError::NotRunning.into());
     };
 
+    keep_keybinds(state, &mut session).await?;
     if !session.finishing {
         let disable: Vec<String> = disable
             .iter()
@@ -959,7 +961,7 @@ async fn complete_finish(state: &Arc<LauncherState>, cluster_id: i64) -> Launche
     let Some(mut session) = load(state, cluster_id, true).await? else {
         return Ok(());
     };
-    let game_dir = idle_game_dir(state, cluster_id).await?;
+    keep_keybinds(state, &mut session).await?;
 
     let mut failure: Option<BisectError> = None;
     for hash in &session.hashes {
@@ -994,12 +996,6 @@ async fn complete_finish(state: &Arc<LauncherState>, cluster_id: i64) -> Launche
         return Err(err.into());
     }
 
-    if let Err(err) =
-        game_options::keep_keybinds(state, &game_dir, &mut session.saved.keybinds).await
-    {
-        state.services.events.signal(Signal::ClustersChanged);
-        return Err(err);
-    }
     bisect_dao::end(&state.services.db, cluster_id).await?;
     tracing::info!(
         cluster_id,
@@ -1902,7 +1898,8 @@ async fn apply(
         })
         .collect();
 
-    let game_dir = idle_game_dir(state, cluster_id).await?;
+    keep_keybinds(state, &mut session).await?;
+
     let ctx = state.services.content();
     let mut done: Vec<(String, bool)> = Vec::new();
     for (hash, on) in &switches {
@@ -1922,13 +1919,6 @@ async fn apply(
         if let Some(info) = session.linked.get_mut(hash) {
             info.enabled = *on;
         }
-    }
-
-    if let Err(err) =
-        game_options::keep_keybinds(state, &game_dir, &mut session.saved.keybinds).await
-    {
-        undo_switches(state, cluster_id, &done).await;
-        return Err(err);
     }
 
     session.testing = want;
@@ -1955,8 +1945,8 @@ async fn apply(
     Ok(describe(&session, catalog))
 }
 
-async fn idle_game_dir(state: &Arc<LauncherState>, cluster_id: i64) -> LauncherResult<PathBuf> {
-    let game_dir = state.clusters.get(cluster_id).await?.game_dir()?;
+async fn keep_keybinds(state: &Arc<LauncherState>, session: &mut Session) -> LauncherResult<()> {
+    let game_dir = state.clusters.get(session.cluster_id).await?.game_dir()?;
     if let Some(running) = state.games.dir_in_use_by(&game_dir, None) {
         let name = match state.clusters.get(running).await {
             Ok(cluster) => cluster.name.clone(),
@@ -1964,7 +1954,7 @@ async fn idle_game_dir(state: &Arc<LauncherState>, cluster_id: i64) -> LauncherR
         };
         return Err(BisectError::FolderInUse { name }.into());
     }
-    Ok(game_dir)
+    game_options::keep_keybinds(state, &game_dir, &mut session.saved.keybinds).await
 }
 
 async fn undo_switches(state: &Arc<LauncherState>, cluster_id: i64, done: &[(String, bool)]) {

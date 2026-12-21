@@ -610,13 +610,26 @@ impl NotificationState {
         self.active_toasts.iter().map(|t| t.entry_id).collect()
     }
 
-    pub fn open_cluster_update(&mut self, summaries: Vec<ClusterUpdateSummary>, from_toast: bool) {
+    pub fn open_cluster_update(
+        &mut self,
+        inbox: &[InboxEntry],
+        summaries: Vec<ClusterUpdateSummary>,
+        from_toast: bool,
+    ) {
         if summaries.is_empty() {
             return;
         }
-        // The toast would cover the details it just opened. The entry stays in the list
+        // The update toast would cover the details it just opened. The entry stays in the list,
+        // and other results keep their toasts
         if from_toast {
-            self.active_toasts.clear();
+            self.active_toasts.retain(|toast| {
+                !inbox.iter().any(|entry| {
+                    entry.id == toast.entry_id
+                        && entry.actions.iter().any(|action| {
+                            matches!(action.kind, NotificationActionKind::OpenClusterUpdate(_))
+                        })
+                })
+            });
         }
         let generation = self
             .cluster_update
@@ -1732,5 +1745,36 @@ mod grouped_abort_tests {
         });
         assert!(aborted.iter().all(|entry| entry.body != "Complete"));
         assert!(aborted.is_empty());
+    }
+
+    #[test]
+    // The group only knows it ended, not whether it worked. Each task reports its own result
+    fn a_closed_grouped_download_stays_closed_at_its_end() {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+        let session_id = Uuid::new_v4();
+        state.handle_grouped_progress(
+            &mut inbox,
+            GroupedProgressEvent::Start {
+                session_id,
+                title: "Downloading".into(),
+            },
+        );
+        state.handle_grouped_progress(
+            &mut inbox,
+            GroupedProgressEvent::AddChild {
+                session_id,
+                child_id: Uuid::new_v4(),
+                label: "Sodium".into(),
+                total: 10,
+                category: TaskCategory::Packages,
+            },
+        );
+        let entry = inbox[0].id;
+        state.dismiss_toast(&mut inbox, entry);
+        assert!(state.active_toast_entry_ids().is_empty());
+
+        state.handle_grouped_progress(&mut inbox, GroupedProgressEvent::End { session_id });
+        assert!(state.active_toast_entry_ids().is_empty());
     }
 }

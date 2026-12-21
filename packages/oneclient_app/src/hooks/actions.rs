@@ -835,7 +835,9 @@ impl Actions {
 
     pub fn open_cluster_update(&self, summaries: Vec<ClusterUpdateSummary>, from_toast: bool) {
         self.with_engine(|state| {
-            state.notifications.open_cluster_update(summaries, from_toast);
+            state
+                .notifications
+                .open_cluster_update(&state.inbox, summaries, from_toast);
             state.center_open = false;
         });
     }

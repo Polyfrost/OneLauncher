@@ -618,7 +618,11 @@ pub async fn apply_bundle_updates(
         oneclient_events::GroupedProgressSession::start(&ctx.events, "Updating bundle content");
     let result =
         apply_bundle_updates_with(cluster_id, bundles, ctx, Some(&session), deadline).await;
-    session.finish();
+    if result.is_ok() {
+        session.finish();
+    } else {
+        session.abort();
+    }
     result
 }
 

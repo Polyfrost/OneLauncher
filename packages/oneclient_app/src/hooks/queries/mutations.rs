@@ -221,7 +221,11 @@ async fn set_up_bundles(
         selected.map(|selected| selected.iter().cloned().collect());
     let failure =
         oneclient_core::clusters::set_up_bundles(state, cluster, selected.as_ref(), &session).await;
-    session.finish();
+    if failure.is_none() {
+        session.finish();
+    } else {
+        session.abort();
+    }
     failure
 }
 
@@ -1022,7 +1026,11 @@ impl ClusterMutation {
                         let result =
                             oneclient_core::clusters::reset_cluster(&state, claim, Some(&session))
                                 .await;
-                        session.finish();
+                        if result.is_ok() {
+                            session.finish();
+                        } else {
+                            session.abort();
+                        }
                         result
                     })
                     .await;

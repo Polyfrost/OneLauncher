@@ -444,3 +444,34 @@ fn deleting_an_instance_consumes_only_its_undos() {
         assert!(state.active_toast_entry_ids().contains(&id));
     }
 }
+
+#[test]
+fn opening_update_details_closes_only_the_update_toast() {
+    let mut state = NotificationState::default();
+    let mut inbox = Vec::new();
+    let summary = ClusterUpdateSummary {
+        cluster_id: 1,
+        cluster_name: "Survival".into(),
+        updated: Vec::new(),
+        added: Vec::new(),
+        optional: Vec::new(),
+        removed: Vec::new(),
+    };
+    let update = state.push_custom(
+        &mut inbox,
+        NotificationSpec {
+            actions: vec![NotificationAction {
+                label: "Review".into(),
+                kind: NotificationActionKind::OpenClusterUpdate(vec![summary.clone()]),
+            }],
+            ..spec("Instance updated")
+        },
+    );
+    let installed = state.push_custom(&mut inbox, spec("Data pack installed"));
+
+    state.open_cluster_update(&inbox, vec![summary], true);
+
+    let toasts = state.active_toast_entry_ids();
+    assert!(!toasts.contains(&update));
+    assert!(toasts.contains(&installed));
+}

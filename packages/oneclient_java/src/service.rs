@@ -796,6 +796,7 @@ impl JavaService {
             os_arch: info.os_arch.clone(),
             is_jdk: info.is_jdk,
             probe_version: PROBE_VERSION,
+            os: std::env::consts::OS.to_string(),
         };
 
         Ok(self.store.upsert(&runtime).await?)
@@ -862,6 +863,7 @@ fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
 
 fn recorded_by_other_os(runtime: &JavaRuntime) -> bool {
     !Path::new(&runtime.absolute_path).is_absolute()
+        || (!runtime.os.is_empty() && runtime.os != std::env::consts::OS)
 }
 
 /// A located runtime displaces a recorded one by being a fixed build
@@ -959,6 +961,7 @@ mod tests {
             os_arch: "aarch64".into(),
             is_jdk: true,
             probe_version: PROBE_VERSION - 1,
+            os: std::env::consts::OS.to_string(),
         };
         store.upsert(&runtime).await.unwrap();
 
@@ -989,6 +992,7 @@ mod tests {
                     os_arch: "amd64".into(),
                     is_jdk: true,
                     probe_version,
+                    os: if cfg!(windows) { "linux" } else { "windows" }.into(),
                 })
                 .await
                 .unwrap();
@@ -1015,6 +1019,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_runtime_at_the_same_unix_path_is_told_apart_by_the_os_that_recorded_it() {
+        let mut runtime = runtime(JavaVendor::Zulu, "21.0.5", true);
+        runtime.absolute_path = if cfg!(windows) {
+            r"C:\jdk\bin\javaw.exe"
+        } else {
+            "/mnt/shared/OneClient/metadata/java/jdk/bin/java"
+        }
+        .into();
+
+        runtime.os = std::env::consts::OS.into();
+        assert!(!recorded_by_other_os(&runtime));
+        runtime.os = String::new();
+        assert!(!recorded_by_other_os(&runtime), "older rows stay usable");
+        runtime.os = "plan9".into();
+        assert!(recorded_by_other_os(&runtime));
+    }
+
     #[tokio::test]
     async fn a_current_probe_whose_folder_was_deleted_is_not_listed() {
         let dir = async_tempfile::TempDir::new().await.unwrap();
@@ -1034,6 +1056,7 @@ mod tests {
                     os_arch: "x64".into(),
                     is_jdk: true,
                     probe_version: PROBE_VERSION,
+                    os: std::env::consts::OS.to_string(),
                 })
                 .await
                 .unwrap();
@@ -1200,6 +1223,7 @@ mod tests {
             os_arch: "x64".to_string(),
             is_jdk,
             probe_version: PROBE_VERSION,
+            os: std::env::consts::OS.to_string(),
         }
     }
 
@@ -1273,6 +1297,7 @@ mod tests {
             os_arch: other.os_arch().into(),
             is_jdk: true,
             probe_version: PROBE_VERSION,
+            os: std::env::consts::OS.to_string(),
         };
         let located = |version: &str, arch: HostArch, is_jdk| JavaCheckInfo {
             version: version.into(),

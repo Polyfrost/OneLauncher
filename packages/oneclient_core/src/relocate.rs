@@ -271,7 +271,7 @@ pub async fn relocate(
 }
 
 async fn source_tree(state: &LauncherState, from: &Path) -> Result<Found, String> {
-    let adopted = state.settings.read().data_dir_adopted;
+    let adopted = state.settings.read().data_dir_adopted || data_dir::is_shared(from);
     if !adopted {
         drop_materialized_content(state).await;
     }
@@ -293,13 +293,22 @@ async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<Relocati
         ));
     }
 
+    data_dir::mark_shared(&plan.to).await?;
+
     let (settled, previous, adopted) = {
         let mut settings = state.settings.write();
-        (
-            settings.data_dir.replace(plan.to.clone()),
-            settings.previous_data_dir.take(),
-            std::mem::replace(&mut settings.data_dir_adopted, true),
-        )
+        let previous = settings.previous_data_dir.take();
+        let adopted = std::mem::replace(&mut settings.data_dir_adopted, true);
+        // Going back to the folder this install moved out of: the folder it
+        // filled itself becomes the one old folder, so it is not stranded
+        if !adopted
+            && previous
+                .as_deref()
+                .is_some_and(|old| is_same_folder(old, &plan.to))
+        {
+            settings.previous_data_dir = Some(plan.from.clone());
+        }
+        (settings.data_dir.replace(plan.to.clone()), previous, adopted)
     };
 
     if let Err(err) = save_current_settings(&state.settings).await {
@@ -326,7 +335,7 @@ async fn switch(state: &LauncherState, plan: &RelocationPlan) -> Result<Relocati
 pub async fn leftovers(state: &LauncherState) -> Option<Leftovers> {
     let path = state.settings.read().previous_data_dir.clone()?;
 
-    if current_dir().is_ok_and(|current| current == path) {
+    if current_dir().is_ok_and(|current| current == path) || data_dir::is_shared(&path) {
         return None;
     }
 
@@ -349,6 +358,13 @@ pub async fn discard_leftovers(state: &LauncherState) -> Result<u64, String> {
     let current = current_dir()?;
     if old == current {
         return Err("That is the folder you are using now.".to_string());
+    }
+
+    if data_dir::is_shared(&old) {
+        return Err(format!(
+            "Another OneClient install uses {}, so it was left alone.",
+            old.display()
+        ));
     }
 
     let mut keep = config_owned_names(&old);
@@ -540,6 +556,7 @@ fn busy_reason(state: &LauncherState) -> Option<String> {
 
 fn skipped_names(from: &Path) -> Vec<OsString> {
     let mut names = database_names();
+    names.push(OsString::from(data_dir::SHARED_MARKER));
     names.extend(config_owned_names(from));
     for name in [paths::SETTINGS_FILE, paths::AUTH_FILE].map(OsString::from) {
         if !names.contains(&name) {
@@ -641,6 +658,11 @@ async fn drop_materialized_content(state: &LauncherState) {
             let mut path = dir.clone();
             path.extend(entry.path.split('/'));
 
+            if edited(&path, entry).await {
+                tracing::info!(path = %path.display(), "keeping an edited file the launcher placed");
+                continue;
+            }
+
             if let Err(err) = remove_entry(&path).await {
                 tracing::warn!(path = %path.display(), %err, "could not clear linked package");
             }
@@ -654,6 +676,24 @@ async fn drop_materialized_content(state: &LauncherState) {
     }
 }
 
+/// A regular file whose bytes no longer match what the launcher placed. Links
+/// and missing files are not edits: removing them loses nothing.
+async fn edited(path: &Path, entry: &manifest::ManifestEntry) -> bool {
+    let Ok(meta) = polyio::symlink_metadata(path).await else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if entry.stamp.is_some() && manifest::FileStamp::of(&meta) == entry.stamp {
+        return false;
+    }
+
+    !polyio::sha1_file(path)
+        .await
+        .is_ok_and(|disk| polyio::normalize_hash(&disk) == polyio::normalize_hash(&entry.hash))
+}
+
 async fn materialized_paths(state: &LauncherState, root: &Path) -> Vec<PathBuf> {
     let (dirs, _) = manifest_dirs(state).await;
     let mut out = Vec::new();
@@ -665,6 +705,12 @@ async fn materialized_paths(state: &LauncherState, root: &Path) -> Vec<PathBuf> 
 
         if let Some(loaded) = manifest::load(&dir, manifest_name).await {
             for entry in &loaded.entries {
+                let mut absolute = dir.clone();
+                absolute.extend(entry.path.split('/'));
+                if edited(&absolute, entry).await {
+                    continue;
+                }
+
                 let mut path = base.to_path_buf();
                 path.extend(entry.path.split('/'));
                 out.push(path);
@@ -687,13 +733,28 @@ struct Found {
 
 impl Found {
     fn leave_out(&mut self, paths: &[PathBuf]) {
-        let kept = |path: &PathBuf| !paths.iter().any(|left| path.starts_with(left));
+        let kept = |path: &PathBuf| !paths.iter().any(|left| starts_with_folded(path, left));
 
         self.dirs.retain(kept);
         self.links.retain(kept);
         self.files.retain(|(path, _)| kept(path));
         self.total = self.files.iter().map(|(_, size)| size).sum();
     }
+}
+
+/// Windows and macOS drives open `Mods` and `mods` as the same file
+fn starts_with_folded(path: &Path, prefix: &Path) -> bool {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return path.starts_with(prefix);
+    }
+
+    let mut path = path.components();
+    prefix.components().all(|left| {
+        path.next().is_some_and(|right| {
+            left.as_os_str().to_string_lossy().to_lowercase()
+                == right.as_os_str().to_string_lossy().to_lowercase()
+        })
+    })
 }
 
 fn refuse_nested(root: &Path, found: &Found) -> Result<(), String> {
@@ -958,8 +1019,8 @@ async fn commit(state: &LauncherState, from: &Path, to: &Path) -> Result<(), Str
     {
         let mut settings = state.settings.write();
         settings.data_dir = Some(to.to_path_buf());
-        settings.previous_data_dir =
-            (!std::mem::take(&mut settings.data_dir_adopted)).then(|| from.to_path_buf());
+        let adopted = std::mem::take(&mut settings.data_dir_adopted) || data_dir::is_shared(from);
+        settings.previous_data_dir = (!adopted).then(|| from.to_path_buf());
     }
 
     save_current_settings(&state.settings)
@@ -1037,6 +1098,7 @@ mod tests {
             .await
             .unwrap();
         polyio::write(&pack, b"pack".as_slice()).await.unwrap();
+        let hash = polyio::sha1_file(&pack).await.unwrap();
         manifest::save(
             &dir,
             manifest::GLOBAL_MANIFEST_NAME,
@@ -1044,7 +1106,7 @@ mod tests {
                 1,
                 vec![manifest::ManifestEntry {
                     path: "resourcepacks/pack.zip".to_string(),
-                    hash: "abc".to_string(),
+                    hash,
                     stamp: None,
                 }],
             ),
@@ -1098,7 +1160,10 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         entries.sort();
-        assert_eq!(entries, ["clusters", paths::DATABASE_FILE]);
+        assert_eq!(
+            entries,
+            [data_dir::SHARED_MARKER, "clusters", paths::DATABASE_FILE]
+        );
         assert!(!stale.exists());
 
         let unrelated = root.join(data_dir::FOLDER_NAME);
@@ -1170,7 +1235,10 @@ mod tests {
         polyio::remove_file(&settings_file).await.ok();
         relocate(&state, &planned, |_, _| {}).await.unwrap();
 
-        assert_eq!(snapshot(&shared), before, "switching changed the folder");
+        assert!(data_dir::is_shared(&shared), "the folder is marked as shared");
+        let mut after = snapshot(&shared);
+        after.retain(|(path, ..)| path != Path::new(data_dir::SHARED_MARKER));
+        assert_eq!(after, before, "switching changed the folder");
         assert!(
             !settings_file.starts_with(&shared),
             "this install's settings live outside the shared folder"
@@ -1197,8 +1265,31 @@ mod tests {
         let planned = plan(&state, &old).await.unwrap();
         assert!(planned.switch);
         relocate(&state, &planned, |_, _| {}).await.unwrap();
-        assert_eq!(state.settings.read().previous_data_dir, None);
+        assert_eq!(
+            state.settings.read().previous_data_dir.as_deref(),
+            Some(planned.from.as_path()),
+            "the folder just left is the one old folder now"
+        );
         assert!(old.join(paths::DATABASE_FILE).is_file());
+    }
+
+    #[tokio::test]
+    async fn going_back_from_an_adopted_folder_offers_nothing_for_deletion() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_switch_back_adopted");
+
+        let old = root.join("Old Games");
+        polyio::create_dir_all(&old).await.unwrap();
+        data_dir::write_test_database(&old).await;
+        {
+            let mut settings = state.settings.write();
+            settings.previous_data_dir = Some(old.clone());
+            settings.data_dir_adopted = true;
+        }
+
+        let planned = plan(&state, &old).await.unwrap();
+        relocate(&state, &planned, |_, _| {}).await.unwrap();
+        assert_eq!(state.settings.read().previous_data_dir, None);
     }
 
     #[tokio::test]
@@ -1392,11 +1483,11 @@ mod tests {
             polyio::write(&path, b"theirs".as_slice()).await.unwrap();
         }
         data_dir::write_test_database(&shared).await;
-        let before = snapshot(&shared);
 
         let planned = plan(&state, &shared).await.unwrap();
         relocate(&state, &planned, |_, _| {}).await.unwrap();
         assert!(state.settings.read().data_dir_adopted);
+        let before = snapshot(&shared);
 
         let home = root.join("Home");
         commit(&state, &shared, &home).await.unwrap();
@@ -1425,34 +1516,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn moving_off_an_adopted_folder_leaves_its_placed_files_alone() {
+    async fn a_folder_another_install_switched_to_is_never_cleared_by_the_one_that_made_it() {
         let _placed = PLACED_FILES.lock().await;
         let state = crate::dev::ephemeral_state().await.unwrap();
-        let from = paths::data_dir().unwrap().to_path_buf();
-        let shared = paths::shared_minecraft_dir().unwrap();
+        let root = polyio::testing::ScratchDir::new("relocate_made_here");
+
+        let made = root.join("Made Here");
+        let world = made.join("clusters/live/saves/w/level.dat");
+        polyio::create_dir_all(world.parent().unwrap()).await.unwrap();
+        polyio::write(&world, b"theirs".as_slice()).await.unwrap();
+        data_dir::write_test_database(&made).await;
+
+        state.settings.write().previous_data_dir = Some(made.clone());
+        assert!(leftovers(&state).await.is_some());
+
+        data_dir::mark_shared(&made).await.unwrap();
+
+        assert!(leftovers(&state).await.is_none());
+        assert!(discard_leftovers(&state).await.is_err());
+        assert!(world.is_file(), "the other install's data was deleted");
+        assert!(skipped_names(&made).contains(&OsString::from(data_dir::SHARED_MARKER)));
+
+        commit(&state, &made, &root.join("Next")).await.unwrap();
+        assert_eq!(
+            state.settings.read().previous_data_dir,
+            None,
+            "moving off a shared folder offers nothing for deletion"
+        );
+    }
+
+    async fn place_packs(shared: &Path) -> Vec<manifest::ManifestEntry> {
+        let mut entries = Vec::new();
         for (file, bytes) in [
             ("resourcepacks/placed.zip", b"placed".as_slice()),
-            ("resourcepacks/own.zip", b"own".as_slice()),
+            ("resourcepacks/edited.zip", b"original"),
+            ("resourcepacks/own.zip", b"own"),
         ] {
             let path = shared.join(file);
             polyio::create_dir_all(path.parent().unwrap())
                 .await
                 .unwrap();
             polyio::write(&path, bytes).await.unwrap();
-        }
-        manifest::save(
-            &shared,
-            manifest::GLOBAL_MANIFEST_NAME,
-            &manifest::MaterializedManifest::new(
-                1,
-                vec![manifest::ManifestEntry {
-                    path: "resourcepacks/placed.zip".to_string(),
-                    hash: "abc".to_string(),
+            if file != "resourcepacks/own.zip" {
+                entries.push(manifest::ManifestEntry {
+                    path: file.to_string(),
+                    hash: polyio::sha1_file(&path).await.unwrap(),
                     stamp: None,
-                }],
-            ),
+                });
+            }
+        }
+        polyio::write(
+            shared.join("resourcepacks/edited.zip"),
+            b"edited by hand".as_slice(),
+        )
+        .await
+        .unwrap();
+        manifest::save(
+            shared,
+            manifest::GLOBAL_MANIFEST_NAME,
+            &manifest::MaterializedManifest::new(1, entries.clone()),
         )
         .await;
+        entries
+    }
+
+    fn found_files(found: &Found, base: &Path) -> Vec<String> {
+        let mut files: Vec<_> = found
+            .files
+            .iter()
+            .filter_map(|(file, _)| file.strip_prefix(base).ok())
+            .filter(|file| file.starts_with("resourcepacks"))
+            .map(|file| file.to_string_lossy().replace('\\', "/"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[tokio::test]
+    async fn moving_off_an_adopted_folder_copies_only_files_it_never_placed_or_that_were_edited() {
+        let _placed = PLACED_FILES.lock().await;
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let from = paths::data_dir().unwrap().to_path_buf();
+        let shared = paths::shared_minecraft_dir().unwrap();
+        place_packs(&shared).await;
         state.settings.write().data_dir_adopted = true;
         let before = snapshot(&shared);
 
@@ -1460,13 +1606,109 @@ mod tests {
 
         assert_eq!(snapshot(&shared), before, "the adopted folder was touched");
         let base = shared.strip_prefix(&from).unwrap();
-        let copies = |relative: &str| {
-            let path = base.join(relative);
-            found.files.iter().any(|(file, _)| *file == path)
+        assert_eq!(
+            found_files(&found, base),
+            ["resourcepacks/edited.zip", "resourcepacks/own.zip"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_move_off_an_adopted_folder_changes_nothing_in_it() {
+        let _placed = PLACED_FILES.lock().await;
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let from = paths::data_dir().unwrap().to_path_buf();
+        let shared = paths::shared_minecraft_dir().unwrap();
+        place_packs(&shared).await;
+
+        let theirs = from.join("clusters").join("adopt-e2e");
+        for file in ["saves/w/level.dat", "mods/other-os.jar"] {
+            let path = theirs.join(file);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(&path, b"theirs".as_slice()).await.unwrap();
+        }
+        state.settings.write().data_dir_adopted = true;
+        let owned = [shared.clone(), theirs.clone()];
+        let before: Vec<_> = owned.iter().map(|dir| snapshot(dir)).collect();
+
+        let home = polyio::testing::ScratchDir::new("relocate_adopted_full_move").join("Home");
+        let planned = plan(&state, &home).await.unwrap();
+        assert!(!planned.switch);
+        relocate(&state, &planned, |_, _| {}).await.unwrap();
+
+        let after: Vec<_> = owned.iter().map(|dir| snapshot(dir)).collect();
+        assert_eq!(after, before, "the adopted folder was touched");
+        assert_eq!(discard_leftovers(&state).await.unwrap(), 0);
+        let after: Vec<_> = owned.iter().map(|dir| snapshot(dir)).collect();
+        assert_eq!(after, before, "clearing offered to delete the adopted folder");
+
+        let copied = |root: &Path| -> Vec<String> {
+            snapshot(root)
+                .into_iter()
+                .filter(|(_, bytes, _)| !bytes.is_empty())
+                .map(|(path, _, _)| path.to_string_lossy().replace('\\', "/"))
+                .collect()
         };
-        assert!(copies("resourcepacks/own.zip"));
-        assert!(!copies("resourcepacks/placed.zip"));
-        assert!(!copies(manifest::GLOBAL_MANIFEST_NAME));
+        let packs = home.join(shared.strip_prefix(&from).unwrap());
+        assert_eq!(
+            copied(&packs.join("resourcepacks")),
+            ["edited.zip", "own.zip"]
+        );
+        assert_eq!(
+            copied(&home.join("clusters").join("adopt-e2e")),
+            ["mods/other-os.jar", "saves/w/level.dat"]
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_drops_placed_files_but_keeps_edited_ones() {
+        let _placed = PLACED_FILES.lock().await;
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let from = paths::data_dir().unwrap().to_path_buf();
+        let shared = paths::shared_minecraft_dir().unwrap();
+        place_packs(&shared).await;
+
+        let found = source_tree(&state, &from).await.unwrap();
+
+        let base = shared.strip_prefix(&from).unwrap();
+        let mut left: Vec<_> = ["placed", "edited", "own"]
+            .into_iter()
+            .map(|name| format!("resourcepacks/{name}.zip"))
+            .filter(|file| shared.join(file).exists())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["resourcepacks/edited.zip", "resourcepacks/own.zip"],
+            "only the untouched placed file is removed"
+        );
+        assert_eq!(found_files(&found, base), left);
+        assert_eq!(
+            std::fs::read(shared.join("resourcepacks/edited.zip")).unwrap(),
+            b"edited by hand"
+        );
+        assert!(!shared.join(manifest::GLOBAL_MANIFEST_NAME).exists());
+    }
+
+    #[test]
+    fn left_out_paths_match_regardless_of_case_where_the_drive_does() {
+        let left = [PathBuf::from("Minecraft/Resourcepacks/a.zip")];
+        let mut found = Found {
+            files: vec![
+                (PathBuf::from("Minecraft/resourcepacks/a.zip"), 1),
+                (PathBuf::from("Minecraft/resourcepacks/b.zip"), 1),
+            ],
+            ..Found::default()
+        };
+        found.leave_out(&left);
+
+        let kept: Vec<_> = found.files.iter().map(|(path, _)| path.clone()).collect();
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(kept, [PathBuf::from("Minecraft/resourcepacks/b.zip")]);
+        } else {
+            assert_eq!(kept.len(), 2, "a case-sensitive drive keeps both");
+        }
     }
 
     #[test]

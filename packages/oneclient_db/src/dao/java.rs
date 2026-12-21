@@ -13,20 +13,22 @@ pub async fn insert(
     os_arch: &str,
     is_jdk: bool,
     probe_version: u32,
+    os: &str,
 ) -> Result<JavaVersionRow, DbError> {
     sqlx::query_as!(
         JavaVersionRow,
         r#"
-		INSERT INTO java_versions (absolute_path, major, version, vendor, os_arch, is_jdk, probe_version)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO java_versions (absolute_path, major, version, vendor, os_arch, is_jdk, probe_version, os)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(absolute_path) DO UPDATE SET
 			major = excluded.major,
 			version = excluded.version,
 			vendor = excluded.vendor,
 			os_arch = excluded.os_arch,
 			is_jdk = excluded.is_jdk,
-			probe_version = excluded.probe_version
-		RETURNING absolute_path, major, version, vendor, os_arch, is_jdk as "is_jdk: bool", probe_version
+			probe_version = excluded.probe_version,
+			os = excluded.os
+		RETURNING absolute_path, major, version, vendor, os_arch, is_jdk as "is_jdk: bool", probe_version, os
 		"#,
         absolute_path,
         i64::from(major),
@@ -35,6 +37,7 @@ pub async fn insert(
         os_arch,
         is_jdk,
         i64::from(probe_version),
+        os,
     )
     .fetch_one(pool)
     .await
@@ -48,7 +51,7 @@ pub async fn get_by_path(
     let row = sqlx::query_as!(
         JavaVersionRow,
         r#"
-        SELECT absolute_path, major, version, vendor, os_arch, is_jdk as "is_jdk: bool", probe_version
+        SELECT absolute_path, major, version, vendor, os_arch, is_jdk as "is_jdk: bool", probe_version, os
         FROM java_versions
         WHERE absolute_path = ?
         "#,
@@ -67,7 +70,7 @@ pub async fn get_latest_by_major(
     let row = sqlx::query_as!(
         JavaVersionRow,
         r#"
-		SELECT absolute_path, major, version, vendor, os_arch, is_jdk as "is_jdk: bool", probe_version
+		SELECT absolute_path, major, version, vendor, os_arch, is_jdk as "is_jdk: bool", probe_version, os
 		FROM java_versions
 		WHERE major = ?
 		ORDER BY version DESC
@@ -110,7 +113,7 @@ pub async fn list_all(pool: &SqlitePool) -> Result<Vec<JavaVersionRow>, DbError>
     let rows = sqlx::query_as!(
         JavaVersionRow,
         r#"
-        SELECT absolute_path, major, version, vendor, os_arch, is_jdk as "is_jdk: bool", probe_version
+        SELECT absolute_path, major, version, vendor, os_arch, is_jdk as "is_jdk: bool", probe_version, os
         FROM java_versions
         ORDER BY major DESC, version DESC
         "#,
@@ -132,7 +135,7 @@ mod tests {
             .expect("in-memory sqlite");
         sqlx::migrate!().run(&pool).await.expect("migrations run");
 
-        insert(&pool, "/jdk/bin/java", 21, "21.0.1", "Zulu", "x64", true, 1)
+        insert(&pool, "/jdk/bin/java", 21, "21.0.1", "Zulu", "x64", true, 1, "linux")
             .await
             .expect("insert java");
         sqlx::query("INSERT INTO setting_profiles (name, java_path) VALUES ('p', '/jdk/bin/java')")

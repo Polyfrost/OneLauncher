@@ -26,6 +26,7 @@ fn row_to_runtime(row: JavaVersionRow) -> JavaRuntime {
         os_arch: row.os_arch,
         is_jdk: row.is_jdk,
         probe_version: row.probe_version.try_into().unwrap_or(0),
+        os: row.os,
     }
 }
 
@@ -41,6 +42,7 @@ impl JavaStore for SqlJavaStore {
             &runtime.os_arch,
             runtime.is_jdk,
             runtime.probe_version,
+            &runtime.os,
         )
         .await
         .map_err(StoreError::new)?;

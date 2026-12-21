@@ -12,6 +12,10 @@ const LOW_SPACE_BYTES: u64 = 5 * 1000 * 1000 * 1000;
 
 const PROBE_NAME: &str = ".oneclient_write_test";
 
+/// Left in a folder by every install that switches to it, so the install that
+/// created the folder can tell that it is no longer its own to move or clear
+pub const SHARED_MARKER: &str = ".oneclient_shared";
+
 const OS_CLUTTER: &[&str] = &[
     ".DS_Store",
     ".localized",
@@ -55,6 +59,17 @@ pub async fn looks_empty(dir: &Path, ignored: &[OsString]) -> bool {
     }
 
     true
+}
+
+#[must_use]
+pub fn is_shared(dir: &Path) -> bool {
+    dir.join(SHARED_MARKER).exists()
+}
+
+pub async fn mark_shared(dir: &Path) -> Result<(), String> {
+    polyio::write(dir.join(SHARED_MARKER), b"".as_slice())
+        .await
+        .map_err(|err| format!("Couldn't mark {} as shared: {err}", dir.display()))
 }
 
 #[must_use]
@@ -193,6 +208,9 @@ pub async fn apply(picked: Option<PathBuf>) -> Result<(), String> {
             .map_err(|err| format!("Couldn't create {}: {err}", checked.path.display()))?;
 
         settings.data_dir_adopted = holds_game_data(&checked.path);
+        if settings.data_dir_adopted {
+            mark_shared(&checked.path).await?;
+        }
         settings.data_dir = Some(checked.path.clone());
         chosen = Some(checked.path);
     }

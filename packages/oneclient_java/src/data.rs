@@ -14,6 +14,8 @@ pub struct JavaRuntime {
     pub os_arch: String,
     pub is_jdk: bool,
     pub probe_version: u32,
+    /// `std::env::consts::OS` of the install that recorded it; empty on older rows
+    pub os: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

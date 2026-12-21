@@ -4,6 +4,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use oneclient_cluster::GameSettingsProfile;
+use oneclient_cluster::profiles::{list_named_profiles, upsert_named_profile};
+use oneclient_db::DbPool;
+use oneclient_db::dao::applied_migration as migration_dao;
+
+use crate::LauncherResult;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -134,14 +139,53 @@ impl LauncherSettings {
 
     fn forget_stored_default_memory(&mut self, default_mb: u32) {
         let mem_max = &mut self.global_game_settings.mem_max;
-        if matches!(*mem_max, Some(mb) if mb == LEGACY_DEFAULT_MEM_MAX || mb == default_mb) {
+        if is_stored_default_memory(*mem_max, default_mb) {
             *mem_max = None;
         }
     }
 }
 
+fn is_stored_default_memory(mem_max: Option<u32>, default_mb: u32) -> bool {
+    matches!(mem_max, Some(mb) if mb == LEGACY_DEFAULT_MEM_MAX || mb == default_mb)
+}
+
 fn pre_v3_stored_default(total_mb: u32) -> u32 {
     oneclient_common::default_mem_max_for_total(total_mb).max(PRE_V3_MIN_DEFAULT_MEM_MAX)
+}
+
+const PROFILE_MEMORY_REPAIR_ID: &str = "forget-stored-default-profile-mem-max";
+
+pub(crate) async fn forget_stored_default_profile_memory(db: &DbPool) -> LauncherResult<()> {
+    forget_stored_default_profile_memory_for(
+        db,
+        pre_v3_stored_default(oneclient_common::total_ram_mb()),
+    )
+    .await
+}
+
+async fn forget_stored_default_profile_memory_for(
+    db: &DbPool,
+    default_mb: u32,
+) -> LauncherResult<()> {
+    if migration_dao::is_applied(db, PROFILE_MEMORY_REPAIR_ID).await? {
+        return Ok(());
+    }
+
+    for mut profile in list_named_profiles(db).await? {
+        if profile.is_global() || !is_stored_default_memory(profile.mem_max, default_mb) {
+            continue;
+        }
+        tracing::info!(
+            profile = %profile.name,
+            mem_max = ?profile.mem_max,
+            "clearing a stored default heap so the profile follows global"
+        );
+        profile.mem_max = None;
+        upsert_named_profile(db, &profile).await?;
+    }
+
+    migration_dao::mark_applied(db, PROFILE_MEMORY_REPAIR_ID).await?;
+    Ok(())
 }
 
 impl Default for LauncherSettings {
@@ -219,5 +263,57 @@ mod tests {
             Some(1536)
         );
         assert_eq!(pre_v3_stored_default(16290), 4096);
+    }
+
+    async fn profile_with_memory(db: &DbPool, name: &str, mem_max: Option<u32>) {
+        let mut profile = GameSettingsProfile::default_global_profile();
+        profile.name = name.into();
+        profile.mem_max = mem_max;
+        upsert_named_profile(db, &profile).await.unwrap();
+    }
+
+    async fn stored_memory(db: &DbPool) -> Vec<(String, Option<u32>)> {
+        list_named_profiles(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|profile| (profile.name, profile.mem_max))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_stored_default_profile_heaps_are_cleared_once() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let db = &state.services.db;
+        let default_mb = pre_v3_stored_default(3987);
+
+        profile_with_memory(db, "a-stored-default", Some(2048)).await;
+        profile_with_memory(db, "b-legacy-default", Some(4096)).await;
+        profile_with_memory(db, "c-user-lower", Some(1536)).await;
+        profile_with_memory(db, "d-user-higher", Some(3072)).await;
+        profile_with_memory(db, "e-inherits", None).await;
+
+        forget_stored_default_profile_memory_for(db, default_mb)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_memory(db).await,
+            vec![
+                ("a-stored-default".into(), None),
+                ("b-legacy-default".into(), None),
+                ("c-user-lower".into(), Some(1536)),
+                ("d-user-higher".into(), Some(3072)),
+                ("e-inherits".into(), None),
+            ]
+        );
+
+        profile_with_memory(db, "a-stored-default", Some(2048)).await;
+        forget_stored_default_profile_memory_for(db, default_mb)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_memory(db).await[0],
+            ("a-stored-default".into(), Some(2048))
+        );
     }
 }

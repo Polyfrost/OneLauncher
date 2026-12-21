@@ -2,6 +2,7 @@ mod launcher;
 
 pub mod data_dir;
 
+pub(crate) use launcher::forget_stored_default_profile_memory;
 pub use launcher::{
     DEFAULT_LIVE_LOG_LINES, LaunchBehaviour, LauncherSettings, ViewLayout, ViewState,
 };

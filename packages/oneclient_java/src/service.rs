@@ -80,7 +80,9 @@ impl JavaService {
             if recorded_by_other_os(&runtime) {
                 continue;
             }
-            if runtime.probe_version == PROBE_VERSION && Path::new(&runtime.absolute_path).is_file()
+            if runtime.probe_version == PROBE_VERSION
+                && !runtime.os.is_empty()
+                && Path::new(&runtime.absolute_path).is_file()
             {
                 runtimes.push(runtime);
             } else if let Some(runtime) = self.revalidate(runtime).await? {
@@ -127,7 +129,6 @@ impl JavaService {
             .store
             .get_by_path(path)
             .await?
-            .filter(recorded_by_other_os)
             .map(|runtime| runtime.major))
     }
 
@@ -154,7 +155,7 @@ impl JavaService {
             return Ok(None);
         }
 
-        if runtime.probe_version == PROBE_VERSION {
+        if runtime.probe_version == PROBE_VERSION && !runtime.os.is_empty() {
             return Ok(Some(runtime));
         }
 
@@ -171,6 +172,13 @@ impl JavaService {
                 if !runtime.os.is_empty() {
                     self.store.delete_by_path(&runtime.absolute_path).await?;
                 }
+                Ok(None)
+            }
+            Err(err) if runtime.os.is_empty() => {
+                tracing::warn!(
+                    path = %runtime.absolute_path,
+                    "skipping a Java runtime that may belong to another OS: {err}"
+                );
                 Ok(None)
             }
             Err(err) => {
@@ -1061,6 +1069,33 @@ mod tests {
         let service = JavaService::new(store.clone(), net, EventBus::new(tx));
 
         assert!(service.list_runtimes().await.unwrap().is_empty());
+        assert_eq!(store.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unclassified_runtime_that_does_not_run_here_is_skipped_but_its_major_kept() {
+        let dir = async_tempfile::TempDir::new().await.unwrap();
+        let path = dir
+            .dir_path()
+            .join(if cfg!(windows) { "javaw.exe" } else { "java" });
+        polyio::write(&path, b"\x7fELF from another OS".as_slice())
+            .await
+            .unwrap();
+
+        let store = crate::store::MemoryJavaStore::new();
+        let mut runtime = runtime(JavaVendor::Zulu, "21.0.5", true);
+        runtime.absolute_path = path.to_string_lossy().into_owned();
+        runtime.os = String::new();
+        store.upsert(&runtime).await.unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, EventBus::new(tx));
+        let pinned = Some(runtime.absolute_path.as_str());
+
+        assert!(service.runtime_for_profile(pinned).await.unwrap().is_none());
+        assert!(service.list_runtimes().await.unwrap().is_empty());
+        assert_eq!(service.pinned_major(pinned).await.unwrap(), Some(21));
         assert_eq!(store.list().await.unwrap().len(), 1);
     }
 

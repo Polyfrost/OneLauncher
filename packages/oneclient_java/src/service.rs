@@ -141,6 +141,10 @@ impl JavaService {
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
         if !Path::new(&runtime.absolute_path).is_file() {
+            if runtime.os.is_empty() {
+                return Ok(None);
+            }
+
             tracing::warn!(
                 path = %runtime.absolute_path,
                 "forgetting recorded Java runtime: the executable is gone"
@@ -164,7 +168,9 @@ impl JavaService {
                     path = %runtime.absolute_path,
                     "forgetting recorded Java runtime: {err}"
                 );
-                self.store.delete_by_path(&runtime.absolute_path).await?;
+                if !runtime.os.is_empty() {
+                    self.store.delete_by_path(&runtime.absolute_path).await?;
+                }
                 Ok(None)
             }
             Err(err) => {
@@ -1035,6 +1041,27 @@ mod tests {
         assert!(!recorded_by_other_os(&runtime), "older rows stay usable");
         runtime.os = "plan9".into();
         assert!(recorded_by_other_os(&runtime));
+    }
+
+    #[tokio::test]
+    async fn an_unclassified_runtime_with_a_missing_executable_is_hidden_but_kept() {
+        let store = crate::store::MemoryJavaStore::new();
+        let mut runtime = runtime(JavaVendor::Zulu, "21.0.5", true);
+        runtime.absolute_path = if cfg!(windows) {
+            r"C:\gonein\javaw.exe"
+        } else {
+            "/mnt/gone/bin/java"
+        }
+        .into();
+        runtime.os = String::new();
+        store.upsert(&runtime).await.unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, EventBus::new(tx));
+
+        assert!(service.list_runtimes().await.unwrap().is_empty());
+        assert_eq!(store.list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

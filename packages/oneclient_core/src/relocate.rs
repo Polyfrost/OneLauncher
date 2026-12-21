@@ -228,15 +228,9 @@ pub async fn relocate(
 
     let _in_progress = InProgress::begin();
 
-    let settled = config_owned_names(&plan.to);
-    if data_dir::holds_game_data(&plan.to) || !data_dir::looks_empty(&plan.to, &settled).await {
-        return Err(format!(
-            "{} changed since this move was planned and is not empty.",
-            plan.to.display()
-        ));
-    }
-
+    ensure_still_empty(&plan.to).await?;
     let found = source_tree(state, &plan.from).await?;
+    ensure_still_empty(&plan.to).await?;
 
     polyio::create_dir_all(&plan.to)
         .await
@@ -276,6 +270,18 @@ pub async fn relocate(
         skipped_links: found.links.len(),
         switched: false,
     })
+}
+
+async fn ensure_still_empty(to: &Path) -> Result<(), String> {
+    let settled = config_owned_names(to);
+    if data_dir::holds_game_data(to) || !data_dir::looks_empty(to, &settled).await {
+        return Err(format!(
+            "{} changed since this move was planned and is not empty.",
+            to.display()
+        ));
+    }
+
+    Ok(())
 }
 
 async fn source_tree(state: &LauncherState, from: &Path) -> Result<Found, String> {
@@ -594,6 +600,7 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
             paths::damaged_settings_file(),
             paths::auth_file(),
             paths::logs_dir(),
+            paths::themes_dir(),
             paths::ipc_socket(),
             paths::ipc_lock(),
         ]
@@ -1023,16 +1030,26 @@ async fn swap_java_prefix(
 }
 
 async fn commit(state: &LauncherState, from: &Path, to: &Path) -> Result<(), String> {
-    {
+    let (data_dir, previous, adopted) = {
         let mut settings = state.settings.write();
+        let before = (
+            settings.data_dir.clone(),
+            settings.previous_data_dir.clone(),
+            settings.data_dir_adopted,
+        );
         settings.data_dir = Some(to.to_path_buf());
         let adopted = std::mem::take(&mut settings.data_dir_adopted) || data_dir::is_shared(from);
         settings.previous_data_dir = (!adopted).then(|| from.to_path_buf());
-    }
+        before
+    };
 
-    save_current_settings(&state.settings)
-        .await
-        .map_err(|err| format!("Everything was copied but your settings could not be saved: {err}"))
+    save_current_settings(&state.settings).await.map_err(|err| {
+        let mut settings = state.settings.write();
+        settings.data_dir = data_dir;
+        settings.previous_data_dir = previous;
+        settings.data_dir_adopted = adopted;
+        format!("Everything was copied but your settings could not be saved: {err}")
+    })
 }
 
 async fn abandon(to: &Path) {

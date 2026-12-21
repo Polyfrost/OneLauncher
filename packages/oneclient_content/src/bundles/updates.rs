@@ -23,11 +23,11 @@ use futures_util::{FutureExt, StreamExt};
 
 use crate::bundles::install::{
     BUNDLE_INSTALL_CONCURRENCY, BundleVersions, accepted_bundles, bundle_cluster,
-    decline_unasked_skyblock, disable_was_deliberate, external_ids_by_sha1, find_override,
-    find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
-    install_package_from_bundle, outdated_user_copies, overrides_outside_declined,
-    prefetch_bundle_file, remove_artifact_from_cluster, resolve_bundle_versions,
-    set_artifact_enabled_to, takes_bundle,
+    bundle_file_version, cached_bundle_version, decline_unasked_skyblock, disable_was_deliberate,
+    external_ids_by_sha1, find_override, find_user_suppression, heal_bundle_activity,
+    heal_restores, hidden_flags, install_package_from_bundle, outdated_user_copies,
+    overrides_outside_declined, prefetch_bundle_file, remove_artifact_from_cluster,
+    resolve_bundle_versions, set_artifact_enabled_to, takes_bundle,
 };
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
@@ -40,7 +40,7 @@ use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
 use crate::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
 use crate::packages::store::{DownloadMeta, OldVersions, PackageStore};
-use crate::packages::types::{LinkedArtifactInfo, VersionDetail};
+use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 
 static CLUSTER_UPDATE_LOCKS: OnceLock<Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>> = OnceLock::new();
@@ -90,9 +90,14 @@ pub(crate) fn lookup_bundle_versions(files: &[BundleFile], ctx: &ContentCtx) -> 
         .collect();
     let ctx = ctx.clone();
     let task = tokio::spawn(async move { resolve_bundle_versions(&files, &ctx).await });
-    async move { Arc::new(task.await.unwrap_or_default()) }
-        .boxed()
-        .shared()
+    async move {
+        Arc::new(task.await.unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "bundle version lookup did not finish");
+            BundleVersions::new()
+        }))
+    }
+    .boxed()
+    .shared()
 }
 
 fn shared_prefetch(
@@ -128,11 +133,20 @@ fn shared_prefetch(
         let key = key.clone();
         async move {
             let fetched = async {
-                let version = match versions {
-                    Some(versions) => bundle_version(&*versions.await, &file)?.cloned(),
-                    None => None,
+                let local = cached_bundle_version(&file, &ctx).await;
+                let batch = match (&local, versions, &file.kind) {
+                    (None, Some(versions), BundleFileKind::Managed { .. }) => {
+                        Some(versions.await)
+                    }
+                    _ => None,
                 };
                 let _permit = ctx.prefetches.permits.acquire().await;
+                let version = match local {
+                    Some(local) => Some(local),
+                    None => bundle_file_version(&file, batch.as_deref(), &ctx)
+                        .await
+                        .map_err(|err| format!("{err:#}"))?,
+                };
                 prefetch_bundle_file(&file, version.as_ref(), meta.as_ref(), Some(&source), &ctx)
                     .await
                     .map_err(|err| format!("{err:#}"))
@@ -692,7 +706,7 @@ pub async fn prefetch_bundle_updates(
         .for_each_concurrent(None, |file| async move {
             let _slot = ctx.prefetches.background.acquire().await;
             if let Err(err) = shared_prefetch(&file, Some(versions), Some(meta), None, ctx).await {
-                tracing::warn!(
+                tracing::debug!(
                     cluster_id,
                     package_id = %file.kind.package_id(),
                     error = %err,
@@ -702,20 +716,6 @@ pub async fn prefetch_bundle_updates(
         })
         .await;
     Ok(())
-}
-
-pub(crate) fn bundle_version<'a>(
-    versions: &'a BundleVersions,
-    file: &BundleFile,
-) -> Result<Option<&'a VersionDetail>, String> {
-    let BundleFileKind::Managed { sha1, .. } = &file.kind else {
-        return Ok(None);
-    };
-    match versions.get(&polyio::normalize_hash(sha1)) {
-        Some(Ok(version)) => Ok(Some(version)),
-        Some(Err(err)) => Err(err.clone()),
-        None => Ok(None),
-    }
 }
 
 pub(crate) fn past(deadline: Option<Instant>) -> bool {
@@ -839,7 +839,7 @@ pub async fn apply_bundle_updates_with(
         match fetched {
             Some(Ok(())) => {}
             Some(Err(err)) => {
-                tracing::warn!(
+                tracing::debug!(
                     cluster_id,
                     package_id = %file.kind.package_id(),
                     error = %err,
@@ -1918,6 +1918,21 @@ mod tests {
                 "the caller still has its install to report on"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_external_file_does_not_wait_for_the_version_lookup() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _events, _rx) = test_ctx(dir.dir_path()).await;
+        let never: SharedVersions = futures_util::future::pending().boxed().shared();
+
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            shared_prefetch(&unreachable_file(), Some(&never), None, None, &ctx),
+        )
+        .await;
+
+        assert!(fetched.expect("waited for the lookup").is_err());
     }
 
     #[tokio::test]

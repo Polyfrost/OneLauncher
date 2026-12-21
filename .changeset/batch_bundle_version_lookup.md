@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# Bundle mods no longer wait a minute per file when Modrinth is slow to answer
+# Bundle mod downloads look up their versions in one request instead of one per file

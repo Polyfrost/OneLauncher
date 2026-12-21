@@ -283,7 +283,9 @@ fn x11_monitor_sizes_are_aspect_ratios() -> Result<bool, Box<dyn std::error::Err
     if (version.major_version, version.minor_version) < (1, 3) {
         return Ok(false);
     }
-    let root = conn.setup().roots[screen].root;
+    let Some(root) = conn.setup().roots.get(screen).map(|root| root.root) else {
+        return Ok(false);
+    };
     let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
     let mut aspect_as_size = false;
     for crtc in resources.crtcs {
@@ -297,7 +299,7 @@ fn x11_monitor_sizes_are_aspect_ratios() -> Result<bool, Box<dyn std::error::Err
         let output = conn.randr_get_output_info(output, x11rb::CURRENT_TIME)?.reply()?;
         let mm = (output.mm_width, output.mm_height);
         if matches!(
-            mm,
+            (mm.0.max(mm.1), mm.0.min(mm.1)),
             (1600, 900) | (1600, 1000) | (160, 90) | (160, 100) | (16, 9) | (16, 10)
         ) {
             aspect_as_size = true;

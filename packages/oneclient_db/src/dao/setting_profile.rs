@@ -147,6 +147,22 @@ async fn upsert_on(
         .ok_or(DbError::NotFound)
 }
 
+/// Copies the hooks and launch environment every OS saved for `from` onto `to`
+pub async fn copy_os_commands(pool: &SqlitePool, from: &str, to: &str) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO setting_profile_os_commands \
+         (profile_name, os, hook_pre, hook_wrapper, hook_post, launch_env) \
+         SELECT ?, os, hook_pre, hook_wrapper, hook_post, launch_env \
+         FROM setting_profile_os_commands WHERE profile_name = ?",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
 pub async fn delete_by_name(pool: &SqlitePool, name: &str) -> Result<(), DbError> {
     let result = sqlx::query!(r#"DELETE FROM setting_profiles WHERE name = ?"#, name,)
         .execute(pool)

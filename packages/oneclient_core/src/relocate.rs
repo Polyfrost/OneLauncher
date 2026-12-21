@@ -386,6 +386,13 @@ pub async fn discard_leftovers(state: &LauncherState) -> Result<u64, String> {
     refuse_nested(&old, &found)?;
     let freed = dir_size(&old).await;
 
+    if data_dir::is_shared(&old) {
+        return Err(format!(
+            "Another OneClient install uses {}, so it was left alone.",
+            old.display()
+        ));
+    }
+
     if keep.is_empty() {
         polyio::remove_dir_all(&old)
             .await

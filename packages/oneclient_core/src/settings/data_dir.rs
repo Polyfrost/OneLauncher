@@ -156,13 +156,9 @@ pub async fn check_exact(path: &Path) -> Result<DataDirCheck, String> {
     let path = path.to_path_buf();
 
     if crate::relocate::incomplete(&path) {
-        let advice = if is_default(&path) {
-            "Delete everything in it except settings.json and auth.json"
-        } else {
-            "Delete that folder"
-        };
         return Err(format!(
-            "{} holds a move that was interrupted. {advice} and try again.",
+            "{} holds a move that was interrupted. Delete the game files it copied there, but keep \
+             any settings.json, auth.json, themes and logs, and try again.",
             path.display()
         ));
     }

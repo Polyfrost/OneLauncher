@@ -438,7 +438,6 @@ async fn resolve_bundle_version(
     crate::packages::get_version_cached(ctx, provider, project_id, version_id).await
 }
 
-/// The version as the local cache knows it, without any request
 async fn local_bundle_version(
     provider: ProviderId,
     project_id: &str,
@@ -473,14 +472,12 @@ async fn local_bundle_version(
     .then_some(version)
 }
 
-/// Versions the one batched request found, by `batch_key`
 pub(crate) type BundleVersions = HashMap<String, VersionDetail>;
 
 fn batch_key(provider: ProviderId, version_id: &str) -> String {
     format!("{}:{version_id}", provider as i64)
 }
 
-/// The version of a managed file from the local cache alone, no request
 pub(crate) async fn cached_bundle_version(
     file: &BundleFile,
     ctx: &ContentCtx,
@@ -497,9 +494,6 @@ pub(crate) async fn cached_bundle_version(
     local_bundle_version(*provider, project_id, version_id, sha1, ctx).await
 }
 
-/// Looks up every file the cache cannot answer in one request per provider.
-/// Files with an id that is not a provider version id, and files a failed
-/// request left out, are looked up on their own by `bundle_file_version`
 #[tracing::instrument(level = "debug", skip_all, fields(files = files.len()))]
 pub(crate) async fn resolve_bundle_versions(
     files: &[BundleFile],
@@ -549,7 +543,6 @@ pub(crate) async fn resolve_bundle_versions(
     out
 }
 
-/// `batch` is the result of `resolve_bundle_versions`, files it lacks are looked up one by one
 pub(crate) async fn bundle_file_version(
     file: &BundleFile,
     batch: Option<&BundleVersions>,

@@ -180,6 +180,8 @@ impl App for OneClientApp {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    oneclient_app::platform::fix_x11_scale_factor();
     crash_report::install();
 
     let cli = oneclient_cli::parse();

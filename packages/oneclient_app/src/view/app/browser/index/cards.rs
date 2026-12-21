@@ -319,15 +319,22 @@ impl Component for PackageCard {
                                     .color(colors::fg_primary().with_a(190)),
                             ),
                     )
-                    .child(InstallButton::new(
-                        &self.item,
-                        self.cluster_id,
-                        &self.package_type,
-                        self.installed.clone(),
-                        self.ownership_ready,
-                        self.add_to_cluster,
-                        self.search_override.clone(),
-                    )),
+                    // Right edge, where list rows put it too
+                    .child(
+                        rect()
+                            .horizontal()
+                            .width(Size::fill())
+                            .main_align(Alignment::End)
+                            .child(InstallButton::new(
+                                &self.item,
+                                self.cluster_id,
+                                &self.package_type,
+                                self.installed.clone(),
+                                self.ownership_ready,
+                                self.add_to_cluster,
+                                self.search_override.clone(),
+                            )),
+                    ),
             )
     }
 }

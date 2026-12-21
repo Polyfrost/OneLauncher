@@ -697,12 +697,15 @@ async fn drop_materialized_content(state: &LauncherState) {
     }
 }
 
-/// A regular file whose bytes no longer match what the launcher placed. Links
-/// and missing files are not edits: removing them loses nothing.
+/// A real folder, or a regular file whose bytes no longer match what the
+/// launcher placed. Links and missing files are not edits: removing them loses nothing.
 async fn edited(path: &Path, entry: &manifest::ManifestEntry) -> bool {
     let Ok(meta) = polyio::symlink_metadata(path).await else {
         return false;
     };
+    if meta.is_dir() {
+        return true;
+    }
     if !meta.is_file() {
         return false;
     }
@@ -1792,6 +1795,37 @@ mod tests {
             b"edited by hand"
         );
         assert!(!shared.join(manifest::GLOBAL_MANIFEST_NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn a_folder_unpacked_over_a_placed_pack_is_moved() {
+        let _placed = PLACED_FILES.lock().await;
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let from = paths::data_dir().unwrap().to_path_buf();
+        let shared = paths::shared_minecraft_dir().unwrap();
+        place_packs(&shared).await;
+
+        let unpacked = shared.join("resourcepacks/placed.zip");
+        polyio::remove_file(&unpacked).await.unwrap();
+        polyio::create_dir_all(&unpacked).await.unwrap();
+        polyio::write(unpacked.join("pack.mcmeta"), b"unpacked".as_slice())
+            .await
+            .unwrap();
+
+        let found = source_tree(&state, &from).await;
+        let kept = std::fs::read(unpacked.join("pack.mcmeta")).ok();
+        std::fs::remove_dir_all(&unpacked).ok();
+
+        let base = shared.strip_prefix(&from).unwrap();
+        assert_eq!(
+            found_files(&found.unwrap(), base),
+            [
+                "resourcepacks/edited.zip",
+                "resourcepacks/own.zip",
+                "resourcepacks/placed.zip/pack.mcmeta"
+            ]
+        );
+        assert_eq!(kept.as_deref(), Some(b"unpacked".as_slice()));
     }
 
     #[test]

@@ -259,6 +259,7 @@ impl Component for CreateInstanceModal {
                     picks.import_screening.as_deref().unwrap_or_default(),
                     &wizard.import_chosen.read(),
                     &kept,
+                    improving,
                 )))
             }
         });
@@ -274,7 +275,7 @@ impl Component for CreateInstanceModal {
         }
         let import_count = picks.import_count;
         let import_as_is = if import_step && !improving {
-            import_jobs(&[], &wizard.import_chosen.read(), &HashMap::new())
+            import_jobs(&[], &wizard.import_chosen.read(), &HashMap::new(), false)
         } else {
             Vec::new()
         };

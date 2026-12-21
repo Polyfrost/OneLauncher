@@ -1065,7 +1065,15 @@ async fn apply_shared_files(
             report.failed.push(file.path.clone());
             continue;
         }
-        if let Err(err) = install_loose_file(file, &root, progress, ctx).await {
+        if let Err(err) = install_loose_file(
+            file,
+            &root,
+            Some(&store::DownloadMeta::for_cluster(cluster)),
+            progress,
+            ctx,
+        )
+        .await
+        {
             tracing::warn!(path = %file.path, error = %err, "failed to install a shared file");
             report.failed.push(file.path.clone());
         }
@@ -1085,7 +1093,14 @@ async fn download_and_link(
         child
     });
     let result = async {
-        let row = store::download_external(file, false, child.as_ref(), ctx).await?;
+        let row = store::download_external(
+            file,
+            false,
+            Some(&store::DownloadMeta::for_cluster(cluster)),
+            child.as_ref(),
+            ctx,
+        )
+        .await?;
         PackageStore::link_artifact(&row, cluster, Some(&file.name), ctx).await?;
         Ok(row)
     }

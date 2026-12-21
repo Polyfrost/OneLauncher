@@ -58,7 +58,7 @@ impl Component for AppShell {
         let datapack_world = use_state(HashMap::new);
         use_provide_datapack_world(DataPackWorldState(datapack_world));
 
-        use_mclogs_feedback(use_upload_log());
+        let mclogs_feedback = use_mclogs_feedback(use_upload_log());
 
         let dispatch = use_dispatch();
         if let Some(account) = settled_or_loading(&use_current_account()) {
@@ -97,9 +97,16 @@ impl Component for AppShell {
             .height(Size::fill())
             .color(colors::fg_primary())
             .overflow(Overflow::Clip)
-            .on_global_file_hover(move |_| drop_hovering.set(true))
+            .on_global_file_hover({
+                let dispatch = dispatch.clone();
+                move |_| {
+                    dispatch.close_notification_center();
+                    drop_hovering.set(true);
+                }
+            })
             .on_global_file_hover_cancelled(move |_| drop_hovering.set(false))
             .on_file_drop(move |e: Event<FileEventData>| {
+                dispatch.close_notification_center();
                 drop_hovering.set(false);
                 accept_drop(&e.file_paths, drop_pending, dropped_modpacks);
             })
@@ -126,6 +133,7 @@ impl Component for AppShell {
                     .filter(|_| game.error.is_none())
                     .map(|crash| CrashDialog { crash }.into_element()),
             )
+            .maybe_child(mclogs_feedback)
     }
 }
 

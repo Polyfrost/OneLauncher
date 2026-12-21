@@ -147,8 +147,23 @@ async fn upsert_on(
         .ok_or(DbError::NotFound)
 }
 
-/// Copies the hooks and launch environment every OS saved for `from` onto `to`
+/// Copies the hooks and launch environment every OS saved for `from` onto `to`,
+/// along with the shared ones an OS without its own row falls back to
 pub async fn copy_os_commands(pool: &SqlitePool, from: &str, to: &str) -> Result<(), DbError> {
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        "UPDATE setting_profiles SET \
+         (hook_pre, hook_wrapper, hook_post, launch_env) = \
+         (SELECT hook_pre, hook_wrapper, hook_post, launch_env FROM setting_profiles WHERE name = ?) \
+         WHERE name = ? AND EXISTS (SELECT 1 FROM setting_profiles WHERE name = ?)",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+
     sqlx::query(
         "INSERT OR IGNORE INTO setting_profile_os_commands \
          (profile_name, os, hook_pre, hook_wrapper, hook_post, launch_env) \
@@ -157,9 +172,10 @@ pub async fn copy_os_commands(pool: &SqlitePool, from: &str, to: &str) -> Result
     )
     .bind(to)
     .bind(from)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(())
 }
 
@@ -291,6 +307,36 @@ mod tests {
             commands(&list_all_on(&pool, "macos").await.unwrap()[0]),
             legacy
         );
+
+        let mut copy = get_by_name_on(&pool, "Shared", "windows")
+            .await
+            .unwrap()
+            .unwrap();
+        copy.name = "Shared (1)".into();
+        upsert_on(&pool, &copy, "windows").await.unwrap();
+        copy_os_commands(&pool, "Shared", "Shared (1)")
+            .await
+            .unwrap();
+        assert_eq!(
+            commands(
+                &get_by_name_on(&pool, "Shared (1)", "macos")
+                    .await
+                    .unwrap()
+                    .unwrap()
+            ),
+            legacy,
+            "an OS with no row of its own still falls back to the copied shared commands"
+        );
+        assert_eq!(
+            commands(
+                &get_by_name_on(&pool, "Shared (1)", "linux")
+                    .await
+                    .unwrap()
+                    .unwrap()
+            ),
+            (None, Some("prime-run".into()), None, None)
+        );
+        delete_by_name(&pool, "Shared (1)").await.unwrap();
 
         delete_by_name(&pool, "Shared").await.unwrap();
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM setting_profile_os_commands")

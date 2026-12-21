@@ -4,8 +4,7 @@ ALTER TABLE `java_versions` ADD COLUMN `os` TEXT NOT NULL DEFAULT '';
 
 UPDATE `java_versions` SET `os` = CASE
     WHEN `absolute_path` NOT LIKE '/%' THEN 'windows'
-    WHEN `absolute_path` LIKE '/Users/%'
-        OR `absolute_path` LIKE '/System/%'
+    WHEN `absolute_path` LIKE '/System/%'
         OR `absolute_path` LIKE '/Library/%'
         OR `absolute_path` LIKE '/opt/homebrew/%'
         OR `absolute_path` LIKE '%/Contents/Home/%' THEN 'macos'

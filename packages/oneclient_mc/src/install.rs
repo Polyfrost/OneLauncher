@@ -58,6 +58,18 @@ impl DownloadPlan {
     pub fn total_bytes(&self) -> u64 {
         self.asset_bytes + self.library_bytes + self.native_bytes + self.client_bytes
     }
+
+    #[must_use]
+    pub fn library_progress(&self) -> (u64, u64) {
+        let count = self.libraries.iter().filter(|lib| lib.artifact).count() as u64;
+        (count, self.library_bytes)
+    }
+
+    #[must_use]
+    pub fn natives_progress(&self) -> (u64, u64) {
+        let count = self.libraries.iter().filter(|lib| lib.natives).count() as u64;
+        (count * 2, self.native_bytes + count)
+    }
 }
 
 #[must_use]
@@ -247,6 +259,22 @@ fn natives_extracted(natives_dir: &Path, lib: &Library, java_arch: &str) -> bool
     }
 }
 
+fn wants_natives(
+    natives_dir: &Path,
+    lib: &Library,
+    java_arch: &str,
+    force: bool,
+    natives_mode: NativesMode,
+) -> bool {
+    match natives_mode {
+        NativesMode::Extract => {
+            native_download(lib, java_arch).is_some()
+                && (force || !natives_extracted(natives_dir, lib, java_arch))
+        }
+        NativesMode::LeaveInPlace => false,
+    }
+}
+
 fn natives_classifier(lib: &Library) -> Option<&str> {
     lib.name
         .split(':')
@@ -340,7 +368,7 @@ pub async fn plan_downloads(
                 plan.libraries.push(PlannedLibrary {
                     library: lib,
                     artifact: true,
-                    natives: true,
+                    natives: false,
                 });
                 continue;
             };
@@ -351,10 +379,7 @@ pub async fn plan_downloads(
                         &lib_dir.join(&artifact_path),
                         library_artifact_size(&lib),
                     ));
-            let natives = match natives_mode {
-                NativesMode::Extract => force || !natives_extracted(&natives_dir, &lib, &java_arch),
-                NativesMode::LeaveInPlace => false,
-            };
+            let natives = wants_natives(&natives_dir, &lib, &java_arch, force, natives_mode);
 
             if !artifact && !natives {
                 continue;
@@ -765,11 +790,10 @@ pub async fn download_minecraft(
         plan.assets.len() as u64,
         plan.asset_bytes,
     );
-    progress.expect(
-        TaskCategory::Libraries,
-        plan.libraries.iter().filter(|lib| lib.artifact).count() as u64,
-        plan.library_bytes,
-    );
+    let (library_count, library_units) = plan.library_progress();
+    progress.expect(TaskCategory::Libraries, library_count, library_units);
+    let (natives_count, natives_units) = plan.natives_progress();
+    progress.expect(TaskCategory::Natives, natives_count, natives_units);
     progress.expect(
         TaskCategory::Client,
         u64::from(plan.client),
@@ -2201,6 +2225,112 @@ mod tests {
         std::fs::write(&index, b"{}").unwrap();
 
         (index, objects)
+    }
+
+    const ALL_NATIVE_KEYS: [&str; 6] = [
+        "windows",
+        "windows-arm64",
+        "osx",
+        "osx-arm64",
+        "linux",
+        "linux-arm64",
+    ];
+
+    fn planned(library: Library, artifact: bool, natives: bool) -> PlannedLibrary {
+        PlannedLibrary {
+            library,
+            artifact,
+            natives,
+        }
+    }
+
+    #[test]
+    fn only_libraries_with_natives_for_the_host_plan_an_extract() {
+        let dir = scratch("wants-natives");
+        let native = native_lib(&ALL_NATIVE_KEYS);
+        let plain: Library =
+            serde_json::from_value(serde_json::json!({ "name": "com.google:gson:2.8" })).unwrap();
+
+        for force in [false, true] {
+            assert!(!wants_natives(
+                &dir,
+                &plain,
+                "amd64",
+                force,
+                NativesMode::Extract
+            ));
+            assert!(wants_natives(
+                &dir,
+                &native,
+                "amd64",
+                force,
+                NativesMode::Extract
+            ));
+            assert!(!wants_natives(
+                &dir,
+                &native,
+                "amd64",
+                force,
+                NativesMode::LeaveInPlace
+            ));
+        }
+
+        let receipt = natives_receipt(&dir, &native);
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, "").unwrap();
+        assert!(!wants_natives(
+            &dir,
+            &native,
+            "amd64",
+            false,
+            NativesMode::Extract
+        ));
+        assert!(wants_natives(
+            &dir,
+            &native,
+            "amd64",
+            true,
+            NativesMode::Extract
+        ));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn progress_reserves_one_child_per_artifact_and_two_per_native() {
+        let plain: Library =
+            serde_json::from_value(serde_json::json!({ "name": "com.google:gson:2.8" })).unwrap();
+        let native = native_lib(&ALL_NATIVE_KEYS);
+
+        let artifact_only = DownloadPlan {
+            libraries: vec![planned(plain.clone(), true, false)],
+            library_bytes: 10,
+            ..DownloadPlan::default()
+        };
+        assert_eq!(artifact_only.library_progress(), (1, 10));
+        assert_eq!(artifact_only.natives_progress(), (0, 0));
+
+        let natives_only = DownloadPlan {
+            libraries: vec![planned(native.clone(), false, true)],
+            native_bytes: 7,
+            ..DownloadPlan::default()
+        };
+        assert_eq!(natives_only.library_progress(), (0, 0));
+        assert_eq!(natives_only.natives_progress(), (2, 8));
+
+        let both = DownloadPlan {
+            libraries: vec![
+                planned(plain, true, false),
+                planned(native.clone(), true, true),
+                planned(native, false, true),
+            ],
+            library_bytes: 30,
+            native_bytes: 14,
+            ..DownloadPlan::default()
+        };
+        assert_eq!(both.library_progress(), (2, 30));
+        assert_eq!(both.natives_progress(), (4, 16));
+        assert_eq!(both.total_bytes(), 44);
     }
 
     #[test]

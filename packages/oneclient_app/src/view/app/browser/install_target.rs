@@ -120,8 +120,20 @@ fn installing_on(
 fn resolved_request(
     install: &InstallRequest,
     latest: Option<&(String, String)>,
+    installed: Option<&Installed>,
 ) -> Option<InstallRequest> {
-    if install.version.is_some() || install.keep_installed {
+    // A bundle pin that is only a version label can't be fetched. The newest release stands in,
+    // as a picked release, so the bundle warning still asks first
+    let label_pin = installed.is_some_and(|installed| {
+        installed.source == InstallSource::Bundled
+            && !installed.has_link()
+            && installed.disabled_bundled().is_none()
+            && installed
+                .bundled_version
+                .as_deref()
+                .is_some_and(|pin| !oneclient_content::bundles::is_base62(pin))
+    });
+    if install.version.is_some() || (install.keep_installed && !label_pin) {
         return Some(install.clone());
     }
     latest.map(|latest| InstallRequest {
@@ -181,7 +193,12 @@ fn target_intent(
             if installed.has_link() {
                 return Some(TargetIntent::AlreadyInstalled);
             }
-            if let Some(pin) = &installed.bundled_version {
+            // A label is not a release id the provider knows, so that falls through to the release
+            if let Some(pin) = installed
+                .bundled_version
+                .as_ref()
+                .filter(|pin| oneclient_content::bundles::is_base62(pin))
+            {
                 return Some(TargetIntent::Install(pin.clone()));
             }
         } else if installed.has_link() {
@@ -275,7 +292,7 @@ impl Component for SelectedInstall {
             Some(TargetIntent::Busy)
         } else {
             let version = result.as_ref().and_then(|value| value.as_ref().ok());
-            resolved_request(&self.install, version)
+            resolved_request(&self.install, version, installed.as_ref())
                 .filter(|_| ownership_ready)
                 .and_then(|request| {
                     target_intent(
@@ -413,6 +430,22 @@ impl Component for SelectedInstall {
                             IncompatibleMode::Ask,
                         );
                         close.call(());
+                    });
+                (
+                    mutation_error(&enable).unwrap_or(instance_name),
+                    None,
+                    button,
+                )
+            }
+            // A failed restore of a labelled pin: the newest release replaces it after the warning
+            Some(TargetIntent::BundleConflict(warning)) if waited() => {
+                let button = Button::new()
+                    .primary()
+                    .enabled(!running)
+                    .text(t("oneclient.common.install"))
+                    .on_press(move |_| {
+                        pending_conflict.set(Some(warning.clone()));
+                        followup.set(true);
                     });
                 (
                     mutation_error(&enable).unwrap_or(instance_name),
@@ -650,8 +683,8 @@ mod tests {
     #[test]
     fn install_latest_warns_about_an_older_bundled_version() {
         let latest = ("2".to_string(), "Two".to_string());
-        assert!(resolved_request(&request(None), None).is_none());
-        let resolved = resolved_request(&request(None), Some(&latest)).unwrap();
+        assert!(resolved_request(&request(None), None, None).is_none());
+        let resolved = resolved_request(&request(None), Some(&latest), None).unwrap();
         assert!(matches!(
             target_intent(
                 &resolved,
@@ -661,6 +694,32 @@ mod tests {
                 Some("2")
             ),
             Some(TargetIntent::BundleConflict(warning)) if warning.version_label == "Two"
+        ));
+    }
+
+    #[test]
+    fn a_card_install_over_a_labelled_bundle_pin_asks_first() {
+        let mut installed = bundled(true);
+        installed.bundled_version = Some("0.5.8".into());
+        installed.versions[0].version_id = "0.5.8".into();
+        installed.versions[0].hash = None;
+        let card = InstallRequest {
+            keep_installed: true,
+            ..request(None)
+        };
+        let latest = ("2".to_string(), "Two".to_string());
+
+        let resolved = resolved_request(&card, Some(&latest), Some(&installed)).unwrap();
+        assert!(matches!(
+            target_intent(
+                &resolved,
+                ProviderId::Modrinth,
+                3,
+                Some(&installed),
+                Some("2")
+            ),
+            Some(TargetIntent::BundleConflict(warning))
+                if warning.version_id == "2" && warning.version_label == "Two"
         ));
     }
 
@@ -697,6 +756,7 @@ mod tests {
                     ..request(None)
                 },
                 Some(&("2".into(), "Two".into())),
+                Some(installed),
             )
             .unwrap();
             target_intent(

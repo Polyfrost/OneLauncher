@@ -222,6 +222,12 @@ pub struct SparkTelemetrySummary {
     pub mspt_avg: Option<f32>,
     pub gc_pause_ms_max: Option<f32>,
     pub peak_heap_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu_avg_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu_peak_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_min_available_ram_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

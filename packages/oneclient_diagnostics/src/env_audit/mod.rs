@@ -1,3 +1,4 @@
+pub mod event_log;
 pub mod gpu;
 pub mod hardware;
 pub mod processes;
@@ -8,6 +9,9 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
+pub use event_log::{
+    EventLogCategory, EventLogEntry, collect_windows_event_log_alerts, parse_wevtutil_xml_output,
+};
 pub use gpu::{GpuInfo, GpuKind, GpuTopology, GpuVendor};
 pub use hardware::{CpuInfo, HardwareProfile, MemoryInfo, refresh_hardware_memory};
 pub use processes::{
@@ -76,6 +80,8 @@ pub struct EnvironmentAudit {
     pub background_processes: Vec<BackgroundProcessAlert>,
     #[serde(default)]
     pub startup_apps: Vec<StartupAppEntry>,
+    #[serde(default)]
+    pub event_log_alerts: Vec<EventLogEntry>,
     pub ram_advice: RamAllocationAdvice,
     pub warnings: Vec<AuditWarning>,
 }
@@ -201,6 +207,22 @@ impl EnvironmentAudit {
                     let _ = writeln!(out, "  - {tag} {}: {}", app.name, app.command);
                 }
             }
+
+            if !self.event_log_alerts.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "Windows Event Viewer Alerts (last 7 days): {}",
+                    self.event_log_alerts.len()
+                );
+                for event in &self.event_log_alerts {
+                    let ts = event.timestamp_utc.as_deref().unwrap_or("unknown time");
+                    let _ = writeln!(
+                        out,
+                        "  - [{}] {} #{} ({ts}): {}",
+                        event.category, event.source, event.event_id, event.summary
+                    );
+                }
+            }
         }
 
         if !self.warnings.is_empty() {
@@ -243,26 +265,35 @@ pub fn run_environment_audit_opt_in(
 #[must_use]
 pub fn run_environment_audit_with(config: &AuditConfig) -> EnvironmentAudit {
     let hardware = hardware::collect_hardware_profile();
-    let (background_processes, startup_apps) = if config.include_processes_and_startup {
-        (
-            processes::collect_background_process_alerts(
-                hardware.cpu.logical_cores,
-                hardware.memory.total_usable_bytes,
-                &config.process_thresholds,
-            ),
-            startup::collect_windows_startup_apps(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (background_processes, startup_apps, event_log_alerts) =
+        if config.include_processes_and_startup {
+            (
+                processes::collect_background_process_alerts(
+                    hardware.cpu.logical_cores,
+                    hardware.memory.total_usable_bytes,
+                    &config.process_thresholds,
+                ),
+                startup::collect_windows_startup_apps(),
+                event_log::collect_windows_event_log_alerts(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
     let ram_advice = evaluate_ram_allocation(&hardware, config.configured_mc_ram_mb);
-    let warnings = build_warnings(&hardware, &background_processes, &startup_apps, &ram_advice);
+    let warnings = build_warnings(
+        &hardware,
+        &background_processes,
+        &startup_apps,
+        &event_log_alerts,
+        &ram_advice,
+    );
 
     EnvironmentAudit {
         hardware,
         processes_and_startup_audited: config.include_processes_and_startup,
         background_processes,
         startup_apps,
+        event_log_alerts,
         ram_advice,
         warnings,
     }
@@ -290,26 +321,35 @@ pub fn refresh_environment_audit_with(
     config: &AuditConfig,
 ) -> EnvironmentAudit {
     let hardware = hardware::refresh_hardware_memory(base_hardware);
-    let (background_processes, startup_apps) = if config.include_processes_and_startup {
-        (
-            processes::collect_background_process_alerts(
-                hardware.cpu.logical_cores,
-                hardware.memory.total_usable_bytes,
-                &config.process_thresholds,
-            ),
-            startup::collect_windows_startup_apps(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (background_processes, startup_apps, event_log_alerts) =
+        if config.include_processes_and_startup {
+            (
+                processes::collect_background_process_alerts(
+                    hardware.cpu.logical_cores,
+                    hardware.memory.total_usable_bytes,
+                    &config.process_thresholds,
+                ),
+                startup::collect_windows_startup_apps(),
+                event_log::collect_windows_event_log_alerts(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
     let ram_advice = evaluate_ram_allocation(&hardware, config.configured_mc_ram_mb);
-    let warnings = build_warnings(&hardware, &background_processes, &startup_apps, &ram_advice);
+    let warnings = build_warnings(
+        &hardware,
+        &background_processes,
+        &startup_apps,
+        &event_log_alerts,
+        &ram_advice,
+    );
 
     EnvironmentAudit {
         hardware,
         processes_and_startup_audited: config.include_processes_and_startup,
         background_processes,
         startup_apps,
+        event_log_alerts,
         ram_advice,
         warnings,
     }
@@ -319,6 +359,7 @@ fn build_warnings(
     hardware: &HardwareProfile,
     background_processes: &[BackgroundProcessAlert],
     startup_apps: &[StartupAppEntry],
+    event_log_alerts: &[EventLogEntry],
     ram_advice: &RamAllocationAdvice,
 ) -> Vec<AuditWarning> {
     let mut warnings = Vec::new();
@@ -427,6 +468,62 @@ fn build_warnings(
         });
     }
 
+    let tdr_count = event_log_alerts
+        .iter()
+        .filter(|e| e.category == EventLogCategory::GpuDriverTdr)
+        .count();
+    if tdr_count > 0 {
+        warnings.push(AuditWarning {
+            code: "GPU_DRIVER_TDR_DETECTED".to_string(),
+            severity: WarningSeverity::Critical,
+            message: format!(
+                "Windows Event Viewer recorded {tdr_count} GPU driver TDR reset(s) (Display Event ID 4101) in the last 7 days. Update or clean-reinstall GPU drivers and avoid unstable overclocks."
+            ),
+        });
+    }
+
+    let oom_count = event_log_alerts
+        .iter()
+        .filter(|e| e.category == EventLogCategory::CommitLimitOom)
+        .count();
+    if oom_count > 0 {
+        warnings.push(AuditWarning {
+            code: "WINDOWS_OOM_COMMIT_EXHAUSTION".to_string(),
+            severity: WarningSeverity::Critical,
+            message: format!(
+                "Windows Event Viewer recorded {oom_count} low virtual memory / commit-limit exhaustion event(s) (Event ID 2004) in the last 7 days. Lower Minecraft RAM allocation or close background apps."
+            ),
+        });
+    }
+
+    let whea_count = event_log_alerts
+        .iter()
+        .filter(|e| e.category == EventLogCategory::WheaHardwareError)
+        .count();
+    if whea_count > 0 {
+        warnings.push(AuditWarning {
+            code: "WHEA_HARDWARE_ERROR_DETECTED".to_string(),
+            severity: WarningSeverity::Warning,
+            message: format!(
+                "Windows Event Viewer recorded {whea_count} WHEA hardware error(s) (Event ID 18/19) in the last 7 days, indicating possible CPU/RAM/PCIe instability or overheating."
+            ),
+        });
+    }
+
+    let native_crash_count = event_log_alerts
+        .iter()
+        .filter(|e| e.category == EventLogCategory::GraphicsOrJvmCrash)
+        .count();
+    if native_crash_count > 0 {
+        warnings.push(AuditWarning {
+            code: "NATIVE_GRAPHICS_CRASH_DETECTED".to_string(),
+            severity: WarningSeverity::Warning,
+            message: format!(
+                "Windows Event Viewer recorded {native_crash_count} native JVM/OpenGL/Vulkan crash(es) (Application Error 1000) in the last 7 days."
+            ),
+        });
+    }
+
     warnings
 }
 
@@ -498,12 +595,28 @@ mod tests {
 
         let ram_advice = evaluate_ram_allocation(&hardware, Some(8192));
         let startup_apps = Vec::new();
-        let warnings = build_warnings(&hardware, &processes, &startup_apps, &ram_advice);
+        let event_log_alerts = vec![EventLogEntry {
+            category: EventLogCategory::GpuDriverTdr,
+            log_name: "System".to_string(),
+            event_id: 4101,
+            source: "Display".to_string(),
+            timestamp_utc: Some("2026-12-20T12:00:00Z".to_string()),
+            summary: "Display driver amdwddmg stopped responding and has successfully recovered."
+                .to_string(),
+        }];
+        let warnings = build_warnings(
+            &hardware,
+            &processes,
+            &startup_apps,
+            &event_log_alerts,
+            &ram_advice,
+        );
         let audit = EnvironmentAudit {
             hardware: hardware.clone(),
             processes_and_startup_audited: true,
             background_processes: processes,
             startup_apps,
+            event_log_alerts,
             ram_advice,
             warnings,
         };
@@ -512,16 +625,19 @@ mod tests {
         assert!(!opt_out.processes_and_startup_audited);
         assert!(opt_out.background_processes.is_empty());
         assert!(opt_out.startup_apps.is_empty());
+        assert!(opt_out.event_log_alerts.is_empty());
         assert!(opt_out.format_summary().contains("opt-in privacy toggle"));
 
         let json = serde_json::to_string_pretty(&audit).expect("serialize audit");
         assert!(json.contains("AMD Ryzen 5 8600G"));
         assert!(json.contains("RAM_EXCESSIVE"));
         assert!(json.contains("ACTIVE_SCREEN_RECORDER_DETECTED"));
+        assert!(json.contains("GPU_DRIVER_TDR_DETECTED"));
 
         let summary = audit.format_summary();
         assert!(summary.contains("Safe Cap: 6144 MiB"));
         assert!(summary.contains("chrome.exe (2 processes)"));
         assert!(summary.contains("OBS Studio (Recording / Replay Buffer)"));
+        assert!(summary.contains("Windows Event Viewer Alerts (last 7 days): 1"));
     }
 }

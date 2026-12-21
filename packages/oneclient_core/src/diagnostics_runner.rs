@@ -18,18 +18,20 @@ use oneclient_diagnostics::{
     BenchmarkPass, BenchmarkPassKind, BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig,
     BenchmarkSequencer, BottleneckInsight, ConfigScanReport, CustomPassSpec, DiagnosticPayload,
     EnvironmentAudit, GraphicsApiPlan, GraphicsApiTestToggle, HardwareProfile, LauncherSource,
-    ModEntry, PayloadFormat, PublishOutcome, SparkTelemetrySummary, VulkanToggleMechanism,
-    WorldInjectionSource, apply_fabric_dependency_overrides, build_benchmark_plan, classify_mod,
-    cleanup_benchmark_agent, cleanup_legacy_autojoin, copy_to_clipboard, discover_mods_in_dir,
-    force_remove_injected_world_dir, inject_benchmark_world_with_versions_dir,
-    inspect_mod_jars_parallel, is_benchmark_pinned_mod, is_vulkanmod_entry,
-    prepare_legacy_autojoin, prepare_pass_benchmark_agent_with_spark, read_pass_telemetry,
-    redact_sensitive_paths, refresh_environment_audit_opt_in, resolve_auto_load_route,
-    resolve_graphics_api_plan, resolve_world_version_spec, run_environment_audit_opt_in,
-    sanitize_profile_jvm_args, scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
+    ModEntry, PayloadFormat, PublishOutcome, RamAllocationStatus, SparkTelemetrySummary,
+    VulkanToggleMechanism, WorldInjectionSource, apply_fabric_dependency_overrides,
+    build_benchmark_plan, classify_mod, cleanup_benchmark_agent, cleanup_legacy_autojoin,
+    copy_to_clipboard, discover_mods_in_dir, force_remove_injected_world_dir,
+    inject_benchmark_world_with_versions_dir, inspect_mod_jars_parallel, is_benchmark_pinned_mod,
+    is_vulkanmod_entry, prepare_legacy_autojoin, prepare_pass_benchmark_agent_with_spark,
+    read_pass_telemetry, redact_sensitive_paths, refresh_environment_audit_opt_in,
+    resolve_auto_load_route, resolve_graphics_api_plan, resolve_world_version_spec,
+    run_environment_audit_opt_in, sanitize_profile_jvm_args, scan_standard_launchers,
+    scrape_instance_dir, upload_to_mclogs,
 };
 use oneclient_events::Signal;
 use serde::{Deserialize, Serialize};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 use tokio::sync::watch;
 
 use crate::clusters::Cluster;
@@ -280,6 +282,37 @@ pub struct PassProgressEntry {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct RamFixSuggestion {
+    pub current_mb: u32,
+    pub recommended_mb: u32,
+    pub original_cluster_override_mb: Option<u32>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphicsBackendFixSuggestion {
+    pub game_dir: PathBuf,
+    pub original_backend: GraphicsBackend,
+    pub recommended_backend: GraphicsBackend,
+    pub winner_avg_fps: f32,
+    pub baseline_avg_fps: f32,
+    pub gain_pct: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiagnosticsRemediationPlan {
+    pub ram_fix: Option<RamFixSuggestion>,
+    pub graphics_backend_fix: Option<GraphicsBackendFixSuggestion>,
+}
+
+impl DiagnosticsRemediationPlan {
+    #[must_use]
+    pub const fn has_any(&self) -> bool {
+        self.ram_fix.is_some() || self.graphics_backend_fix.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiagnosticsProgress {
     pub cluster_id: i64,
     pub cluster_name: String,
@@ -294,6 +327,7 @@ pub struct DiagnosticsProgress {
     pub environment_audit: Option<EnvironmentAudit>,
     pub plan: Option<BenchmarkPlan>,
     pub bottleneck_insights: Vec<BottleneckInsight>,
+    pub remediation: DiagnosticsRemediationPlan,
     pub publish_outcome: Option<PublishOutcome>,
     pub rendered_preview: Option<String>,
     pub error: Option<String>,
@@ -316,6 +350,7 @@ impl DiagnosticsProgress {
             environment_audit: None,
             plan: None,
             bottleneck_insights: Vec::new(),
+            remediation: DiagnosticsRemediationPlan::default(),
             publish_outcome: None,
             rendered_preview: None,
             error: None,
@@ -645,12 +680,26 @@ pub async fn run_cluster_diagnostics(
     }
 
     // 1. Environment Audit (Module 1) — executed on Tokio's blocking pool and raced against cancel_rx
+    let original_cluster_ram_override_mb = match cluster.setting_profile_name.as_deref() {
+        Some(name) => oneclient_db::dao::setting_profile::get_by_name(&state.services.db, name)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| GameSettingsProfile::from_row(row).ok())
+            .and_then(|p| p.mem_max),
+        None => None,
+    };
+    let original_graphics_backend = read_graphics_backend(&game_dir)
+        .await
+        .unwrap_or(GraphicsBackend::Default);
+
     let cached_hw = options.preflight_hardware.clone();
     let include_proc = options.audit_processes_and_startup;
     progress.status_message = if include_proc {
-        "Auditing hardware, RAM budget, background processes, and HKCU startup apps...".to_string()
+        "Auditing hardware, RAM budget, background processes, startup apps, and crash logs..."
+            .to_string()
     } else {
-        "Auditing hardware and RAM budget (process/startup scan opted out)...".to_string()
+        "Auditing hardware and RAM budget (process/startup/crash scan opted out)...".to_string()
     };
     let _ = progress_tx.send(progress.clone());
 
@@ -1264,7 +1313,7 @@ pub async fn run_cluster_diagnostics(
         );
         let _ = progress_tx.send(progress.clone());
 
-        let wait_outcome = wait_for_game_exit(
+        let (wait_outcome, host_metrics) = wait_for_game_exit(
             &state,
             cluster_id,
             &pass.label,
@@ -1312,6 +1361,7 @@ pub async fn run_cluster_diagnostics(
                     elapsed_secs,
                     launch_wall_time,
                     auto_upload: options.auto_upload,
+                    host_metrics,
                 },
                 &mut cancel_rx,
             )
@@ -1422,6 +1472,13 @@ pub async fn run_cluster_diagnostics(
 
     let payload = DiagnosticPayload::new(audit, config_report).with_benchmark_session(session);
     progress.bottleneck_insights = payload.analyze_bottlenecks();
+    progress.remediation = compute_remediation_plan(
+        &payload,
+        configured_ram_mb,
+        original_cluster_ram_override_mb,
+        &game_dir,
+        original_graphics_backend,
+    );
     progress.rendered_preview = payload.render(options.payload_format).ok();
 
     if options.auto_upload {
@@ -2008,7 +2065,7 @@ async fn run_external_shadow_pass_inner(
     );
     let _ = progress_tx.send(progress.clone());
 
-    let wait_outcome = wait_for_game_exit(
+    let (wait_outcome, host_metrics) = wait_for_game_exit(
         state,
         shadow_cluster.id,
         &pass.label,
@@ -2045,6 +2102,7 @@ async fn run_external_shadow_pass_inner(
             elapsed_secs,
             launch_wall_time,
             auto_upload,
+            host_metrics,
         },
         cancel_rx,
     )
@@ -2283,6 +2341,7 @@ struct PassCollectionParams<'a> {
     elapsed_secs: u64,
     launch_wall_time: SystemTime,
     auto_upload: bool,
+    host_metrics: HostPassMetrics,
 }
 
 async fn collect_finished_pass_result(
@@ -2303,6 +2362,7 @@ async fn collect_finished_pass_result(
         elapsed_secs,
         launch_wall_time,
         auto_upload,
+        host_metrics,
     } = params;
     let gd_tel = game_dir.to_path_buf();
     let recorded = tokio::task::spawn_blocking(move || {
@@ -2344,6 +2404,15 @@ async fn collect_finished_pass_result(
     if let Some(ref log_url) = isolated_log_url {
         notes.push(format!("Isolated latest.log: {log_url}"));
     }
+    if let (Some(cpu_avg), Some(cpu_peak), Some(min_free)) = (
+        host_metrics.cpu_avg_pct,
+        host_metrics.cpu_peak_pct,
+        host_metrics.min_available_ram_mb,
+    ) {
+        notes.push(format!(
+            "Host 1 Hz telemetry: CPU avg {cpu_avg:.0}% (peak {cpu_peak:.0}%), min free RAM {min_free} MiB"
+        ));
+    }
 
     let telemetry = SparkTelemetrySummary {
         spark_report_url: primary_spark.clone(),
@@ -2359,6 +2428,9 @@ async fn collect_finished_pass_result(
         mspt_avg: recorded.as_ref().and_then(|m| m.mspt_avg),
         gc_pause_ms_max: recorded.as_ref().and_then(|m| m.gc_pause_ms_max),
         peak_heap_mb: recorded.as_ref().and_then(|m| m.peak_heap_mb),
+        host_cpu_avg_pct: host_metrics.cpu_avg_pct,
+        host_cpu_peak_pct: host_metrics.cpu_peak_pct,
+        host_min_available_ram_mb: host_metrics.min_available_ram_mb,
     };
     let recorded_avg_fps = telemetry.avg_fps;
     let recorded_low_fps = telemetry.one_percent_low_fps;
@@ -2615,6 +2687,78 @@ async fn kill_cluster_game(state: &Arc<LauncherState>, cluster_id: i64) {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct HostPassMetrics {
+    cpu_avg_pct: Option<f32>,
+    cpu_peak_pct: Option<f32>,
+    min_available_ram_mb: Option<u64>,
+}
+
+struct HostPassSampler {
+    system: System,
+    cpu_sum: f64,
+    cpu_samples: u32,
+    cpu_peak: f32,
+    min_available_ram_mb: Option<u64>,
+}
+
+impl HostPassSampler {
+    fn new() -> Self {
+        let system = System::new_with_specifics(
+            RefreshKind::nothing()
+                .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
+                .with_memory(MemoryRefreshKind::nothing().with_ram()),
+        );
+        Self {
+            system,
+            cpu_sum: 0.0,
+            cpu_samples: 0,
+            cpu_peak: 0.0,
+            min_available_ram_mb: None,
+        }
+    }
+
+    fn sample(&mut self) {
+        self.system.refresh_cpu_usage();
+        self.system
+            .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        let cpu = self.system.global_cpu_usage();
+        let avail_mb = self.system.available_memory() / (1024 * 1024);
+        self.record_sample(cpu, avail_mb);
+    }
+
+    fn record_sample(&mut self, cpu_pct: f32, available_ram_mb: u64) {
+        if cpu_pct.is_finite() {
+            let clamped = cpu_pct.clamp(0.0, 100.0);
+            self.cpu_sum += f64::from(clamped);
+            self.cpu_samples = self.cpu_samples.saturating_add(1);
+            if clamped > self.cpu_peak {
+                self.cpu_peak = clamped;
+            }
+        }
+        self.min_available_ram_mb = Some(match self.min_available_ram_mb {
+            Some(prev) => prev.min(available_ram_mb),
+            None => available_ram_mb,
+        });
+    }
+
+    fn finish(self) -> HostPassMetrics {
+        let (cpu_avg_pct, cpu_peak_pct) = if self.cpu_samples > 0 {
+            (
+                Some((self.cpu_sum / f64::from(self.cpu_samples)) as f32),
+                Some(self.cpu_peak),
+            )
+        } else {
+            (None, None)
+        };
+        HostPassMetrics {
+            cpu_avg_pct,
+            cpu_peak_pct,
+            min_available_ram_mb: self.min_available_ram_mb,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GameWaitOutcome {
     Exited,
@@ -2665,19 +2809,20 @@ async fn wait_for_game_exit(
     progress: &mut DiagnosticsProgress,
     progress_tx: &watch::Sender<DiagnosticsProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> GameWaitOutcome {
+) -> (GameWaitOutcome, HostPassMetrics) {
     let started = Instant::now();
     let mut last_ui_tick = Instant::now();
+    let mut sampler = HostPassSampler::new();
     let watchdog_timeout = pass_watchdog_timeout(route, warmup_secs, sample_duration_secs);
     let is_manual = matches!(route.strategy, AutoLoadStrategy::ManualFallback { .. });
 
     loop {
         if *cancel_rx.borrow() {
             kill_cluster_game(state, cluster_id).await;
-            return GameWaitOutcome::Cancelled;
+            return (GameWaitOutcome::Cancelled, sampler.finish());
         }
         if !state.games.is_active(cluster_id) {
-            return GameWaitOutcome::Exited;
+            return (GameWaitOutcome::Exited, sampler.finish());
         }
         let elapsed = started.elapsed();
         if elapsed >= watchdog_timeout {
@@ -2688,11 +2833,12 @@ async fn wait_for_game_exit(
                 "benchmark pass exceeded watchdog timeout; terminating hung game process"
             );
             kill_cluster_game(state, cluster_id).await;
-            return GameWaitOutcome::TimedOut(elapsed.as_secs());
+            return (GameWaitOutcome::TimedOut(elapsed.as_secs()), sampler.finish());
         }
 
         if last_ui_tick.elapsed() >= Duration::from_secs(1) {
             last_ui_tick = Instant::now();
+            sampler.sample();
             let secs = elapsed.as_secs();
             progress.progress_pct = interpolate_pass_running_progress(
                 idx,
@@ -2717,11 +2863,143 @@ async fn wait_for_game_exit(
             biased;
             () = wait_for_cancel(cancel_rx) => {
                 kill_cluster_game(state, cluster_id).await;
-                return GameWaitOutcome::Cancelled;
+                return (GameWaitOutcome::Cancelled, sampler.finish());
             }
             _ = tokio::time::sleep(EXIT_POLL_INTERVAL) => {}
         }
     }
+}
+
+/// Computes opt-in, reversible one-click safe fixes from completed diagnostics telemetry.
+fn compute_remediation_plan(
+    payload: &DiagnosticPayload,
+    configured_ram_mb: u32,
+    original_cluster_override_mb: Option<u32>,
+    game_dir: &Path,
+    original_graphics_backend: GraphicsBackend,
+) -> DiagnosticsRemediationPlan {
+    let ram = &payload.environment.ram_advice;
+    let ram_fix = if matches!(
+        ram.status,
+        RamAllocationStatus::Excessive
+            | RamAllocationStatus::TooLow
+            | RamAllocationStatus::SubOptimalHigh
+    ) && ram.recommended_mb != configured_ram_mb
+    {
+        Some(RamFixSuggestion {
+            current_mb: configured_ram_mb,
+            recommended_mb: ram.recommended_mb,
+            original_cluster_override_mb,
+            reason: ram.summary.clone(),
+        })
+    } else {
+        None
+    };
+
+    let mut graphics_backend_fix = None;
+    if let Some(plan) = &payload.benchmark_plan
+        && plan.api_plan.mechanism == VulkanToggleMechanism::NativeOptionsTxt
+    {
+        for res in &payload.benchmark_results {
+            if !res.succeeded {
+                continue;
+            }
+            let base_id = plan
+                .passes
+                .iter()
+                .find(|p| p.id == res.pass_id)
+                .and_then(|p| match &p.kind {
+                    BenchmarkPassKind::ApiComparison { base_pass_id } => {
+                        Some(base_pass_id.as_str())
+                    }
+                    _ => None,
+                });
+            let Some(base_id) = base_id else {
+                continue;
+            };
+            let Some(base_res) = payload
+                .benchmark_results
+                .iter()
+                .find(|r| r.pass_id == base_id && r.succeeded)
+            else {
+                continue;
+            };
+            let (Some(base_fps), Some(cmp_fps)) =
+                (base_res.telemetry.avg_fps, res.telemetry.avg_fps)
+            else {
+                continue;
+            };
+            if base_fps <= 0.0 || cmp_fps <= 0.0 {
+                continue;
+            }
+
+            let (winner_backend, winner_fps, loser_fps) = if cmp_fps >= base_fps {
+                (res.graphics_backend, cmp_fps, base_fps)
+            } else {
+                (base_res.graphics_backend, base_fps, cmp_fps)
+            };
+            let diff = winner_fps - loser_fps;
+            let gain_pct = (diff / loser_fps) * 100.0;
+            if gain_pct >= 10.0
+                && diff >= 10.0
+                && winner_backend != original_graphics_backend
+                && matches!(
+                    winner_backend,
+                    GraphicsBackend::OpenGl | GraphicsBackend::Vulkan
+                )
+            {
+                graphics_backend_fix = Some(GraphicsBackendFixSuggestion {
+                    game_dir: game_dir.to_path_buf(),
+                    original_backend: original_graphics_backend,
+                    recommended_backend: winner_backend,
+                    winner_avg_fps: winner_fps,
+                    baseline_avg_fps: loser_fps,
+                    gain_pct,
+                });
+                break;
+            }
+        }
+    }
+
+    DiagnosticsRemediationPlan {
+        ram_fix,
+        graphics_backend_fix,
+    }
+}
+
+/// Safely applies a recommended `preferredGraphicsBackend` change to a Minecraft `26.2+` cluster's
+/// `options.txt` (including fresh or shared-directory `options.txt` files) when the cluster is idle.
+pub async fn apply_diagnostics_graphics_backend_fix(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    backend: GraphicsBackend,
+) -> LauncherResult<()> {
+    if state.games.is_active(cluster_id) || is_diagnostics_active_cluster(cluster_id) {
+        return Err(std::io::Error::other(
+            "Close Minecraft and wait for diagnostics to finish before changing the graphics backend.",
+        )
+        .into());
+    }
+
+    let cluster = state.clusters.get(cluster_id).await?;
+    let game_dir = cluster.game_dir()?;
+    if state
+        .games
+        .dir_in_use_by(&game_dir, Some(cluster_id))
+        .or_else(|| is_diagnostics_active_game_dir(&game_dir, Some(cluster_id)))
+        .is_some()
+    {
+        return Err(std::io::Error::other(
+            "Shared game directory is currently in use by another running instance.",
+        )
+        .into());
+    }
+
+    let versions_dir = paths::versions_dir().ok();
+    let target_data_version =
+        resolve_world_version_spec(&cluster.mc_version, versions_dir.as_deref()).data_version;
+    write_diagnostics_graphics_backend(&game_dir, backend, target_data_version).await?;
+    Ok(())
 }
 
 fn strip_conflicting_shadow_jvm_args(raw: &str) -> Option<String> {
@@ -3979,5 +4257,122 @@ mod tests {
             guard.remove(&91001);
         }
         assert_eq!(is_diagnostics_active_game_dir(&shared, None), None);
+    }
+
+    #[test]
+    fn host_pass_sampler_aggregates_cpu_and_min_free_ram() {
+        let mut sampler = HostPassSampler::new();
+        sampler.record_sample(40.0, 5200);
+        sampler.record_sample(80.0, 3900);
+        sampler.record_sample(60.0, 4400);
+        sampler.record_sample(f32::NAN, 4100);
+        let metrics = sampler.finish();
+        assert!((metrics.cpu_avg_pct.unwrap() - 60.0).abs() < 0.01);
+        assert!((metrics.cpu_peak_pct.unwrap() - 80.0).abs() < 0.01);
+        assert_eq!(metrics.min_available_ram_mb, Some(3900));
+    }
+
+    #[test]
+    fn compute_remediation_plan_suggests_safe_ram_and_winning_graphics_backend() {
+        use oneclient_diagnostics::{
+            CpuInfo, GpuInfo, GpuKind, GpuTopology, GpuVendor, MemoryInfo,
+            evaluate_ram_allocation, sample_diagnostic_mod_set,
+        };
+
+        let hw = HardwareProfile {
+            os_version: Some("Windows 11".to_string()),
+            cpu: CpuInfo {
+                model: "Test CPU".to_string(),
+                vendor_id: "AuthenticAMD".to_string(),
+                physical_cores: Some(6),
+                logical_cores: 12,
+                base_frequency_mhz: 4000,
+                architecture: "x86_64".to_string(),
+            },
+            memory: MemoryInfo {
+                total_usable_bytes: 16_384 * 1024 * 1024,
+                total_usable_mb: 16_384,
+                available_bytes: 9_000 * 1024 * 1024,
+                available_mb: 9_000,
+                used_bytes: 7_384 * 1024 * 1024,
+                used_mb: 7_384,
+                installed_physical_bytes: Some(16_384 * 1024 * 1024),
+                installed_physical_mb: Some(16_384),
+                hardware_reserved_mb: None,
+            },
+            gpus: vec![GpuInfo {
+                name: "Test iGPU".to_string(),
+                vendor: GpuVendor::Amd,
+                kind: GpuKind::Integrated,
+                vram_bytes: Some(2048 * 1024 * 1024),
+                vram_mb: Some(2048),
+                shared_memory: true,
+                pnp_device_id: None,
+            }],
+            gpu_topology: GpuTopology::IntegratedOnly,
+        };
+        let ram_advice = evaluate_ram_allocation(&hw, Some(10_240));
+        let audit = EnvironmentAudit {
+            hardware: hw.clone(),
+            processes_and_startup_audited: false,
+            background_processes: Vec::new(),
+            startup_apps: Vec::new(),
+            event_log_alerts: Vec::new(),
+            ram_advice,
+            warnings: Vec::new(),
+        };
+        let plan = build_benchmark_plan(
+            &hw,
+            &sample_diagnostic_mod_set(),
+            &BenchmarkRunConfig {
+                mode: BenchmarkMode::Standard,
+                api_toggle: GraphicsApiTestToggle::ForceEnableVulkanComparison,
+                mc_version: Some("26.2".to_string()),
+                ..BenchmarkRunConfig::default()
+            },
+        );
+        let mut seq = BenchmarkSequencer::new(plan);
+        while let Some(pass) = seq.current_pass().cloned() {
+            let avg_fps = if pass.graphics_backend == GraphicsBackend::Vulkan {
+                260.0
+            } else {
+                180.0
+            };
+            seq.record_result(BenchmarkPassResult {
+                pass_id: pass.id,
+                graphics_backend: pass.graphics_backend,
+                succeeded: true,
+                telemetry: SparkTelemetrySummary {
+                    avg_fps: Some(avg_fps),
+                    ..SparkTelemetrySummary::default()
+                },
+                notes: Vec::new(),
+                isolated_log_url: None,
+                f3_debug_lines: Vec::new(),
+            })
+            .unwrap();
+        }
+        let payload = DiagnosticPayload::new(audit, ConfigScanReport::default())
+            .with_benchmark_session(seq.into_report().unwrap());
+
+        let rem = compute_remediation_plan(
+            &payload,
+            10_240,
+            Some(10_240),
+            Path::new("C:/fake/game_dir"),
+            GraphicsBackend::OpenGl,
+        );
+        assert!(rem.has_any());
+        let ram_fix = rem.ram_fix.expect("RAM fix expected for excessive 10240 MiB");
+        assert_eq!(ram_fix.current_mb, 10_240);
+        assert!(ram_fix.recommended_mb < 10_240);
+        assert_eq!(ram_fix.original_cluster_override_mb, Some(10_240));
+
+        let api_fix = rem
+            .graphics_backend_fix
+            .expect("Vulkan beat OpenGL by +44%, fix expected");
+        assert_eq!(api_fix.recommended_backend, GraphicsBackend::Vulkan);
+        assert_eq!(api_fix.original_backend, GraphicsBackend::OpenGl);
+        assert!(api_fix.gain_pct > 40.0);
     }
 }

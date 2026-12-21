@@ -40,11 +40,12 @@ pub use config_scraper::{
     scan_pandora_root, scan_prism_root, scan_standard_launchers, scrape_instance_dir,
 };
 pub use env_audit::{
-    AuditConfig, AuditWarning, BackgroundProcessAlert, CpuInfo, EnvironmentAudit, GpuInfo, GpuKind,
-    GpuTopology, GpuVendor, HardwareProfile, MemoryInfo, ProcessAlertReason, ProcessThresholds,
-    RamAllocationAdvice, RamAllocationStatus, RamBudgetBreakdown, StartupAppEntry,
-    WarningSeverity, classify_startup_bloatware, collect_windows_startup_apps,
-    detect_screen_recorder_label, evaluate_ram_allocation, parse_reg_query_run_output,
+    AuditConfig, AuditWarning, BackgroundProcessAlert, CpuInfo, EnvironmentAudit, EventLogCategory,
+    EventLogEntry, GpuInfo, GpuKind, GpuTopology, GpuVendor, HardwareProfile, MemoryInfo,
+    ProcessAlertReason, ProcessThresholds, RamAllocationAdvice, RamAllocationStatus,
+    RamBudgetBreakdown, StartupAppEntry, WarningSeverity, classify_startup_bloatware,
+    collect_windows_event_log_alerts, collect_windows_startup_apps, detect_screen_recorder_label,
+    evaluate_ram_allocation, parse_reg_query_run_output, parse_wevtutil_xml_output,
     refresh_environment_audit_opt_in, refresh_environment_audit_with, refresh_hardware_memory,
     run_environment_audit, run_environment_audit_opt_in, run_environment_audit_with,
 };

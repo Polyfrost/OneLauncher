@@ -2,10 +2,13 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use freya::prelude::*;
+use oneclient_common::Patch;
 use oneclient_common::domain::{GameLoader, GraphicsBackend};
+use oneclient_core::settings::ProfileUpdate;
 use oneclient_core::{
     DetectedExternalTarget, DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress,
-    DiagnosticsRunOptions, PassExecutionState, PassProgressEntry, inspect_external_instance_folder,
+    DiagnosticsRunOptions, PassExecutionState, PassProgressEntry,
+    apply_diagnostics_graphics_backend_fix, inspect_external_instance_folder,
     preflight_cluster_diagnostics, run_cluster_diagnostics,
 };
 use oneclient_diagnostics::{
@@ -138,6 +141,10 @@ impl Component for DiagnosticsModal {
             })
         });
         let mut copied_again = use_state(|| false);
+        let mut ram_fix_applied = use_state(|| false);
+        let mut api_fix_applied = use_state(|| false);
+        let mut api_fix_busy = use_state(|| false);
+        let mut remediation_error = use_state(|| None::<String>);
         let mut stopping = use_state(|| false);
         let mut run_seq = use_state(|| 0u64);
         let mut preflight_seq = use_state(|| 0u64);
@@ -241,6 +248,10 @@ impl Component for DiagnosticsModal {
                 return;
             }
             copied_again.set(false);
+            ram_fix_applied.set(false);
+            api_fix_applied.set(false);
+            api_fix_busy.set(false);
+            remediation_error.set(None);
             stopping.set(false);
 
             // Maximize and focus OneClient before launching automated benchmark passes
@@ -472,9 +483,106 @@ impl Component for DiagnosticsModal {
             Some(p) if p.phase == DiagnosticsPhase::Completed => {
                 let copy_url = p.publish_outcome.as_ref().map(|o| o.upload.url.clone());
                 let open_url = copy_url.clone();
+                let ram_fix_spec = p.remediation.ram_fix.clone();
+                let api_fix_spec = p.remediation.graphics_backend_fix.clone();
+                let ram_dispatch = dispatch.clone();
+                let api_dispatch = dispatch.clone();
+                let rem_ui = RemediationUiState {
+                    ram_applied: *ram_fix_applied.read(),
+                    api_applied: *api_fix_applied.read(),
+                    api_busy: *api_fix_busy.read(),
+                    error: remediation_error.read().clone(),
+                };
                 render_completed_view(
                     p,
                     *copied_again.read(),
+                    rem_ui,
+                    move |_| {
+                        let Some(spec) = ram_fix_spec.clone() else {
+                            return;
+                        };
+                        let currently_applied = *ram_fix_applied.peek();
+                        let next_patch = if currently_applied {
+                            spec.original_cluster_override_mb
+                                .map_or(Patch::Clear, Patch::Set)
+                        } else {
+                            Patch::Set(spec.recommended_mb)
+                        };
+                        ram_dispatch.update_cluster_profile(
+                            cluster_id,
+                            ProfileUpdate {
+                                mem_max: next_patch,
+                                ..Default::default()
+                            },
+                        );
+                        ram_fix_applied.set(!currently_applied);
+                        remediation_error.set(None);
+                        let body = if currently_applied {
+                            format!("Restored Minecraft heap to {} MiB.", spec.current_mb)
+                        } else {
+                            format!(
+                                "Updated cluster heap override to {} MiB.",
+                                spec.recommended_mb
+                            )
+                        };
+                        ram_dispatch
+                            .notify("Cluster Memory Updated")
+                            .body(body)
+                            .info()
+                            .toast_only()
+                            .send();
+                    },
+                    move |_| {
+                        let Some(spec) = api_fix_spec.clone() else {
+                            return;
+                        };
+                        if *api_fix_busy.peek() {
+                            return;
+                        }
+                        let currently_applied = *api_fix_applied.peek();
+                        let target_backend = if currently_applied {
+                            spec.original_backend
+                        } else {
+                            spec.recommended_backend
+                        };
+                        let game_dir = spec.game_dir.clone();
+                        let notify_dispatch = api_dispatch.clone();
+                        api_fix_busy.set(true);
+                        remediation_error.set(None);
+                        spawn(async move {
+                            let res = match launcher::state() {
+                                Ok(state) => off_ui(async move {
+                                    apply_diagnostics_graphics_backend_fix(
+                                        &state,
+                                        cluster_id,
+                                        target_backend,
+                                    )
+                                    .await
+                                    .map_err(|err| format!("{err:#}"))
+                                })
+                                .await,
+                                Err(err) => Err(format!("{err:#}")),
+                            };
+                            api_fix_busy.set(false);
+                            match res {
+                                Ok(()) => {
+                                    notify_dispatch.set_graphics_backend(game_dir, target_backend);
+                                    api_fix_applied.set(!currently_applied);
+                                    notify_dispatch
+                                        .notify("Graphics API Updated")
+                                        .body(format!(
+                                            "Set preferredGraphicsBackend to {target_backend}."
+                                        ))
+                                        .info()
+                                        .toast_only()
+                                        .send();
+                                }
+                                Err(err_msg) => {
+                                    remediation_error.set(Some(err_msg));
+                                }
+                            }
+                        });
+                    },
                     move |_| {
                         if let Some(url) = copy_url.clone()
                             && freya::text_edit::Clipboard::set(url).is_ok()
@@ -489,6 +597,10 @@ impl Component for DiagnosticsModal {
                     },
                     move |_| {
                         clear_active_run(cluster_id);
+                        ram_fix_applied.set(false);
+                        api_fix_applied.set(false);
+                        api_fix_busy.set(false);
+                        remediation_error.set(None);
                         progress.set(None);
                         *preflight_seq.write() += 1;
                     },
@@ -847,11 +959,11 @@ fn render_idle_view(
                         .child(section_title("Privacy & Optional Scopes (Opt-In)"))
                         .child(checkbox_labeled(
                             audit_processes,
-                            "Audit background processes & startup apps",
+                            "Audit background processes, startup apps & crash logs",
                         ))
                         .child(
                             label()
-                                .text("Audits background apps to analyze. Turning it on helps us identify bloatware to increase performance. Only opt-in if you are comfortable sharing this information.")
+                                .text("Audits background apps, Windows startup entries, and recent Windows Event Viewer GPU/OOM crash events to identify bloatware or driver resets. Only opt-in if you are comfortable sharing this information.")
                                 .font_size(text_size(11.))
                                 .color(colors::fg_secondary()),
                         )
@@ -1130,9 +1242,20 @@ fn render_running_view(
     (body, footer)
 }
 
+struct RemediationUiState {
+    ram_applied: bool,
+    api_applied: bool,
+    api_busy: bool,
+    error: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_completed_view(
     p: &DiagnosticsProgress,
     copied_again: bool,
+    rem_ui: RemediationUiState,
+    on_toggle_ram_fix: impl FnMut(Event<PressEventData>) + 'static,
+    on_toggle_api_fix: impl FnMut(Event<PressEventData>) + 'static,
     on_copy: impl FnMut(Event<PressEventData>) + 'static,
     on_open_url: impl FnMut(Event<PressEventData>) + 'static,
     on_reconfigure: impl FnMut(Event<PressEventData>) + 'static,
@@ -1258,6 +1381,159 @@ fn render_completed_view(
                 );
             }
             summary_col.into_element()
+        }))
+        .maybe_child(p.remediation.has_any().then(|| {
+            let mut fix_card = card_box(Some(colors::brand().with_a(110)))
+                .child(section_title("Recommended Quick Fixes (Opt-In)"));
+
+            if let Some(ram_fix) = &p.remediation.ram_fix {
+                let ram_btn_text = if rem_ui.ram_applied {
+                    format!("Undo ({} MiB)", ram_fix.current_mb)
+                } else {
+                    format!("Set to {} MiB", ram_fix.recommended_mb)
+                };
+                let ram_btn = if rem_ui.ram_applied {
+                    Button::new()
+                        .small()
+                        .secondary()
+                        .on_press(on_toggle_ram_fix)
+                        .text(ram_btn_text)
+                } else {
+                    Button::new()
+                        .small()
+                        .primary()
+                        .on_press(on_toggle_ram_fix)
+                        .text(ram_btn_text)
+                };
+                let subtitle = if rem_ui.ram_applied {
+                    format!(
+                        "Applied: cluster heap override set to {} MiB.",
+                        ram_fix.recommended_mb
+                    )
+                } else {
+                    ram_fix.reason.clone()
+                };
+                fix_card = fix_card.child(
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .content(Content::Flex)
+                        .cross_align(Alignment::Center)
+                        .spacing(10.)
+                        .child(
+                            rect()
+                                .vertical()
+                                .width(Size::flex(1.0))
+                                .spacing(2.)
+                                .child(
+                                    label()
+                                        .text(format!(
+                                            "Minecraft Heap: {} MiB -> {} MiB",
+                                            ram_fix.current_mb, ram_fix.recommended_mb
+                                        ))
+                                        .font_size(text_size(12.))
+                                        .font_weight(FontWeight::SEMI_BOLD)
+                                        .color(colors::fg_primary()),
+                                )
+                                .child(
+                                    label()
+                                        .text(subtitle)
+                                        .font_size(text_size(11.))
+                                        .color(if rem_ui.ram_applied {
+                                            colors::success()
+                                        } else {
+                                            colors::fg_secondary()
+                                        }),
+                                ),
+                        )
+                        .child(ram_btn),
+                );
+            }
+
+            if let Some(api_fix) = &p.remediation.graphics_backend_fix {
+                let api_btn_text = if rem_ui.api_busy {
+                    "Applying...".to_string()
+                } else if rem_ui.api_applied {
+                    format!("Undo ({})", api_fix.original_backend)
+                } else {
+                    format!("Switch to {}", api_fix.recommended_backend)
+                };
+                let api_btn = if rem_ui.api_applied {
+                    Button::new()
+                        .small()
+                        .secondary()
+                        .enabled(!rem_ui.api_busy)
+                        .on_press(on_toggle_api_fix)
+                        .text(api_btn_text)
+                } else {
+                    Button::new()
+                        .small()
+                        .primary()
+                        .enabled(!rem_ui.api_busy)
+                        .on_press(on_toggle_api_fix)
+                        .text(api_btn_text)
+                };
+                let subtitle = if rem_ui.api_applied {
+                    format!(
+                        "Applied: preferredGraphicsBackend set to {}.",
+                        api_fix.recommended_backend
+                    )
+                } else {
+                    format!(
+                        "{} averaged {:.1} FPS vs {:.1} FPS (+{:.0}%) in native A/B testing.",
+                        api_fix.recommended_backend,
+                        api_fix.winner_avg_fps,
+                        api_fix.baseline_avg_fps,
+                        api_fix.gain_pct
+                    )
+                };
+                fix_card = fix_card.child(
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .content(Content::Flex)
+                        .cross_align(Alignment::Center)
+                        .spacing(10.)
+                        .child(
+                            rect()
+                                .vertical()
+                                .width(Size::flex(1.0))
+                                .spacing(2.)
+                                .child(
+                                    label()
+                                        .text(format!(
+                                            "Graphics API: {} -> {}",
+                                            api_fix.original_backend, api_fix.recommended_backend
+                                        ))
+                                        .font_size(text_size(12.))
+                                        .font_weight(FontWeight::SEMI_BOLD)
+                                        .color(colors::fg_primary()),
+                                )
+                                .child(
+                                    label()
+                                        .text(subtitle)
+                                        .font_size(text_size(11.))
+                                        .color(if rem_ui.api_applied {
+                                            colors::success()
+                                        } else {
+                                            colors::fg_secondary()
+                                        }),
+                                ),
+                        )
+                        .child(api_btn),
+                );
+            }
+
+            if let Some(err) = &rem_ui.error {
+                fix_card = fix_card.child(
+                    label()
+                        .text(err.clone())
+                        .font_size(text_size(11.))
+                        .color(colors::danger()),
+                );
+            }
+
+            fix_card.into_element()
         }))
         .child(
             rect()

@@ -7,7 +7,7 @@ use crate::benchmark::{
     BenchmarkPassKind, BenchmarkPassResult, BenchmarkPlan, BenchmarkSessionReport,
 };
 use crate::config_scraper::ConfigScanReport;
-use crate::env_audit::{EnvironmentAudit, WarningSeverity};
+use crate::env_audit::{EnvironmentAudit, EventLogCategory, WarningSeverity};
 
 pub const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
 
@@ -243,6 +243,19 @@ impl DiagnosticPayload {
                     {
                         causes.push("RAM over-allocation/pressure".to_string());
                     }
+                    if let Some(min_free_mb) = t.host_min_available_ram_mb
+                        && min_free_mb < 512
+                    {
+                        causes.push(format!("host free RAM dropped to {min_free_mb} MiB"));
+                    }
+                    if self
+                        .environment
+                        .event_log_alerts
+                        .iter()
+                        .any(|e| e.category == EventLogCategory::GpuDriverTdr)
+                    {
+                        causes.push("recent GPU driver TDR reset".to_string());
+                    }
                     let cause_note = if causes.is_empty() {
                         String::new()
                     } else {
@@ -367,6 +380,96 @@ impl DiagnosticPayload {
                 code: "CROSS_CLIENT_COMPARISON".to_string(),
                 summary: format!(
                     "Cross-client comparison: OneClient baseline {base_fps:.1} FPS vs external client {cross_fps:.1} FPS ({diff:+.1} FPS, {pct:+.0}%)."
+                ),
+            });
+        }
+
+        // 6.5. Host CPU / RAM saturation observed during benchmark passes (1 Hz sampler)
+        if let Some((min_pass_id, min_free_mb)) = self
+            .benchmark_results
+            .iter()
+            .filter(|r| r.succeeded)
+            .filter_map(|r| {
+                r.telemetry
+                    .host_min_available_ram_mb
+                    .map(|mb| (r.pass_id.as_str(), mb))
+            })
+            .min_by_key(|(_, mb)| *mb)
+            && min_free_mb < 512
+        {
+            insights.push(BottleneckInsight {
+                severity: WarningSeverity::Critical,
+                code: "HOST_RAM_EXHAUSTED_DURING_PASS".to_string(),
+                summary: format!(
+                    "Host available system RAM dropped to {min_free_mb} MiB during `{min_pass_id}`, risking OS page-file thrash and severe stutter. Lower Minecraft RAM or close background apps."
+                ),
+            });
+        }
+        if let Some((hot_pass_id, avg_cpu, peak_cpu)) = self
+            .benchmark_results
+            .iter()
+            .filter(|r| r.succeeded)
+            .filter_map(|r| {
+                r.telemetry
+                    .host_cpu_avg_pct
+                    .filter(|avg| *avg >= 90.0)
+                    .map(|avg| (r.pass_id.as_str(), avg, r.telemetry.host_cpu_peak_pct))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            let peak_note = peak_cpu.map_or_else(String::new, |p| format!(" (peak {p:.0}%)"));
+            insights.push(BottleneckInsight {
+                severity: WarningSeverity::Warning,
+                code: "HOST_CPU_SATURATED".to_string(),
+                summary: format!(
+                    "Host CPU averaged {avg_cpu:.0}%{peak_note} during `{hot_pass_id}` — check for background CPU contention or heavy chunk/entity load."
+                ),
+            });
+        }
+
+        // 7. Recent Windows Event Viewer system/GPU alerts (opt-in)
+        let tdr_events = self
+            .environment
+            .event_log_alerts
+            .iter()
+            .filter(|e| e.category == EventLogCategory::GpuDriverTdr)
+            .count();
+        if tdr_events > 0 {
+            insights.push(BottleneckInsight {
+                severity: WarningSeverity::Critical,
+                code: "GPU_DRIVER_TDR_HISTORY".to_string(),
+                summary: format!(
+                    "Windows Event Viewer recorded {tdr_events} GPU driver TDR reset(s) (Event ID 4101) in the last 7 days — update/DDU GPU drivers before trusting benchmark results."
+                ),
+            });
+        }
+        let oom_events = self
+            .environment
+            .event_log_alerts
+            .iter()
+            .filter(|e| e.category == EventLogCategory::CommitLimitOom)
+            .count();
+        if oom_events > 0 {
+            insights.push(BottleneckInsight {
+                severity: WarningSeverity::Critical,
+                code: "WINDOWS_COMMIT_OOM_HISTORY".to_string(),
+                summary: format!(
+                    "Windows Event Viewer recorded {oom_events} commit-limit OOM event(s) (Event ID 2004) in the last 7 days — reduce Minecraft heap allocation."
+                ),
+            });
+        }
+        let whea_events = self
+            .environment
+            .event_log_alerts
+            .iter()
+            .filter(|e| e.category == EventLogCategory::WheaHardwareError)
+            .count();
+        if whea_events > 0 {
+            insights.push(BottleneckInsight {
+                severity: WarningSeverity::Warning,
+                code: "WHEA_HARDWARE_ERROR_HISTORY".to_string(),
+                summary: format!(
+                    "Windows Event Viewer recorded {whea_events} WHEA hardware error(s) (Event ID 18/19) in the last 7 days — check CPU/RAM stability and temperatures."
                 ),
             });
         }
@@ -567,6 +670,32 @@ impl DiagnosticPayload {
                     );
                 }
             }
+
+            let _ = writeln!(
+                out,
+                "\n### Windows Event Viewer Alerts (Last 7 Days)\n"
+            );
+            if self.environment.event_log_alerts.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "No Display TDR (4101), Windows commit-limit OOM (2004), WHEA (18/19), or GPU/JVM crash events recorded in the last 7 days."
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "| Time (UTC) | Category | Channel / ID | Source | Summary |"
+                );
+                let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
+                for ev in &self.environment.event_log_alerts {
+                    let ts = ev.timestamp_utc.as_deref().unwrap_or("-");
+                    let clean_summary = ev.summary.replace('|', "/");
+                    let _ = writeln!(
+                        out,
+                        "| {} | {} | {} #{} | {} | {} |",
+                        ts, ev.category, ev.log_name, ev.event_id, ev.source, clean_summary
+                    );
+                }
+            }
         }
 
         let _ = writeln!(out, "\n## 4. Diagnostic Warnings\n");
@@ -726,11 +855,11 @@ impl DiagnosticPayload {
         } else {
             let _ = writeln!(
                 out,
-                "\n| Pass ID | Backend | Status | Avg FPS | 1% Low | 0.1% Low | p99 (ms) | Stutters (>33/>50ms) | Avg MSPT | Max GC (ms) | Peak Heap (MiB) | Spark | Isolated `latest.log` |"
+                "\n| Pass ID | Backend | Status | Avg FPS | 1% Low | 0.1% Low | p99 (ms) | Stutters (>33/>50ms) | Avg MSPT | Max GC (ms) | Peak Heap (MiB) | Host CPU (Avg/Peak) | Min Free RAM (MiB) | Spark | Isolated `latest.log` |"
             );
             let _ = writeln!(
                 out,
-                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |"
+                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |"
             );
             for res in &self.benchmark_results {
                 let status = if res.succeeded { "OK" } else { "FAILED" };
@@ -750,6 +879,16 @@ impl DiagnosticPayload {
                     .telemetry
                     .peak_heap_mb
                     .map_or_else(|| "-".to_string(), |v| v.to_string());
+                let host_cpu = match (res.telemetry.host_cpu_avg_pct, res.telemetry.host_cpu_peak_pct) {
+                    (Some(avg), Some(peak)) => format!("{avg:.0}%/{peak:.0}%"),
+                    (Some(avg), None) => format!("{avg:.0}%/-"),
+                    (None, Some(peak)) => format!("-/{peak:.0}%"),
+                    (None, None) => "-".to_string(),
+                };
+                let min_free_ram = res
+                    .telemetry
+                    .host_min_available_ram_mb
+                    .map_or_else(|| "-".to_string(), |v| v.to_string());
                 let spark = res
                     .telemetry
                     .spark_report_url
@@ -758,7 +897,7 @@ impl DiagnosticPayload {
                 let isolated_log = res.isolated_log_url.as_deref().unwrap_or("-");
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                     res.pass_id,
                     res.graphics_backend,
                     status,
@@ -770,6 +909,8 @@ impl DiagnosticPayload {
                     mspt,
                     gc,
                     heap,
+                    host_cpu,
+                    min_free_ram,
                     spark,
                     isolated_log
                 );
@@ -1013,6 +1154,7 @@ mod tests {
             processes_and_startup_audited: false,
             background_processes: Vec::new(),
             startup_apps: Vec::new(),
+            event_log_alerts: Vec::new(),
             ram_advice,
             warnings: Vec::new(),
         };
@@ -1080,6 +1222,9 @@ mod tests {
                     mspt_avg: Some(6.8),
                     gc_pause_ms_max: Some(12.5),
                     peak_heap_mb: Some(2840),
+                    host_cpu_avg_pct: Some(42.5),
+                    host_cpu_peak_pct: Some(68.0),
+                    host_min_available_ram_mb: Some(4120),
                 },
                 notes: Vec::new(),
                 isolated_log_url: Some(format!("https://mclo.gs/log-{}", pass.id)),
@@ -1196,7 +1341,22 @@ mod tests {
             mspt_avg: Some(29.0),
             gc_pause_ms_max: Some(64.0),
             peak_heap_mb: Some(7400),
+            host_cpu_avg_pct: Some(94.2),
+            host_cpu_peak_pct: Some(99.5),
+            host_min_available_ram_mb: Some(320),
         };
+        payload.environment.processes_and_startup_audited = true;
+        payload
+            .environment
+            .event_log_alerts
+            .push(crate::env_audit::EventLogEntry {
+                category: EventLogCategory::GpuDriverTdr,
+                log_name: "System".to_string(),
+                event_id: 4101,
+                source: "Display".to_string(),
+                timestamp_utc: Some("2026-12-20T12:00:00Z".to_string()),
+                summary: "Display driver amdwddmg stopped responding.".to_string(),
+            });
         payload.benchmark_results[1].telemetry.avg_fps = Some(155.0);
         payload.benchmark_results[2].telemetry.avg_fps = Some(165.0);
 
@@ -1205,12 +1365,18 @@ mod tests {
         assert!(codes.contains(&"MOD_OVERHEAD_SIGNIFICANT"), "codes: {codes:?}");
         assert!(codes.contains(&"SEVERE_FRAME_PACING_STUTTER"), "codes: {codes:?}");
         assert!(codes.contains(&"HEAP_NEAR_SATURATION"), "codes: {codes:?}");
+        assert!(codes.contains(&"HOST_RAM_EXHAUSTED_DURING_PASS"), "codes: {codes:?}");
+        assert!(codes.contains(&"HOST_CPU_SATURATED"), "codes: {codes:?}");
+        assert!(codes.contains(&"GPU_DRIVER_TDR_HISTORY"), "codes: {codes:?}");
 
         let md = payload.render_markdown();
         assert!(md.contains("## Executive Summary & Automated Bottleneck Analysis"));
+        assert!(md.contains("### Windows Event Viewer Alerts (Last 7 Days)"));
         assert!(md.contains("0.1% Low"));
         assert!(md.contains("p99 (ms)"));
         assert!(md.contains("24/12"));
+        assert!(md.contains("94%/100%"));
+        assert!(md.contains("320"));
         assert!(md.contains("external/user-added mods"));
     }
 }

@@ -344,6 +344,7 @@ mod tests {
             processes_and_startup_audited: false,
             background_processes: Vec::new(),
             startup_apps: Vec::new(),
+            event_log_alerts: Vec::new(),
             ram_advice,
             warnings: Vec::new(),
         };

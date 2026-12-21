@@ -45,7 +45,9 @@ pub use clusters::{
 pub use diagnostics_external::inspect_external_instance_folder;
 pub use diagnostics_runner::{
     DetectedExternalTarget, DiagnosticsPhase, DiagnosticsPreflight, DiagnosticsProgress,
-    DiagnosticsRunOptions, PassExecutionState, PassProgressEntry, extract_spark_urls_from_log,
+    DiagnosticsRemediationPlan, DiagnosticsRunOptions, GraphicsBackendFixSuggestion,
+    PassExecutionState, PassProgressEntry, RamFixSuggestion,
+    apply_diagnostics_graphics_backend_fix, extract_spark_urls_from_log,
     is_diagnostics_active_cluster, is_diagnostics_active_game_dir, is_diagnostics_shadow_cluster,
     preflight_cluster_diagnostics, recover_interrupted_diagnostics, run_cluster_diagnostics,
 };

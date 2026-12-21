@@ -529,7 +529,7 @@ pub mod frame {
     use freya::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use freya::winit::window::Window;
     use freya_winit::plugins::{FreyaPlugin, PluginEvent, PluginHandle};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -537,11 +537,11 @@ pub mod frame {
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GWL_STYLE, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT, IsIconic, IsZoomed,
-        MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DPICHANGED, WM_GETMINMAXINFO,
-        WM_NCCALCSIZE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
-        WS_CAPTION, WS_THICKFRAME,
+        DefWindowProcW, GWL_STYLE, GetClientRect, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT,
+        IsIconic, IsZoomed, MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DPICHANGED,
+        WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_STYLECHANGING,
+        WM_WINDOWPOSCHANGING, WS_CAPTION, WS_THICKFRAME,
     };
 
     static RESIZING: AtomicBool = AtomicBool::new(false);
@@ -635,14 +635,14 @@ pub mod frame {
     ) -> LRESULT {
         unsafe {
             match msg {
-                WM_DPICHANGED if IsIconic(hwnd).as_bool() => {
+                WM_DPICHANGED if has_no_client_area(hwnd) => {
                     MINIMIZED_DPI_CHANGE.store(true, Ordering::Relaxed);
                     let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                     MINIMIZED_DPI_CHANGE.store(false, Ordering::Relaxed);
                     result
                 }
                 WM_WINDOWPOSCHANGING
-                    if MINIMIZED_DPI_CHANGE.load(Ordering::Relaxed) && IsIconic(hwnd).as_bool() =>
+                    if MINIMIZED_DPI_CHANGE.load(Ordering::Relaxed) && has_no_client_area(hwnd) =>
                 {
                     let pos = &mut *(lparam.0 as *mut WINDOWPOS);
                     pos.flags |= SWP_NOMOVE | SWP_NOSIZE;
@@ -655,6 +655,15 @@ pub mod frame {
                 _ => DefSubclassProc(hwnd, msg, wparam, lparam),
             }
         }
+    }
+
+    fn has_no_client_area(hwnd: HWND) -> bool {
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            return true;
+        }
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut rect) }.is_ok()
+            && (rect.right <= rect.left || rect.bottom <= rect.top)
     }
 
     fn frame_styles(style: u32) -> u32 {

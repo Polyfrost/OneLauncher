@@ -49,8 +49,8 @@ pub use env_audit::{
     run_environment_audit, run_environment_audit_opt_in, run_environment_audit_with,
 };
 pub use report::{
-    ClipboardTarget, DEFAULT_MCLOGS_ENDPOINT, DIAGNOSTIC_SCHEMA_VERSION, DiagnosticPayload,
-    MclogsUploadResult, PayloadFormat, PublishOutcome, SystemClipboard, UploadError,
-    copy_to_clipboard, publish_diagnostic_report_blocking, redact_sensitive_paths,
+    BottleneckInsight, ClipboardTarget, DEFAULT_MCLOGS_ENDPOINT, DIAGNOSTIC_SCHEMA_VERSION,
+    DiagnosticPayload, MclogsUploadResult, PayloadFormat, PublishOutcome, SystemClipboard,
+    UploadError, copy_to_clipboard, publish_diagnostic_report_blocking, redact_sensitive_paths,
     upload_to_mclogs, upload_to_mclogs_endpoint, upload_to_mclogs_endpoint_blocking,
 };

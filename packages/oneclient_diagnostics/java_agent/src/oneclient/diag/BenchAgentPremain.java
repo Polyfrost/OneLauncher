@@ -188,6 +188,11 @@ public final class BenchAgentPremain {
             sb.append("  \"frames_sampled\": null,\n");
             sb.append("  \"avg_fps\": null,\n");
             sb.append("  \"one_percent_low_fps\": null,\n");
+            sb.append("  \"zero_point_one_percent_low_fps\": null,\n");
+            sb.append("  \"frame_time_p95_ms\": null,\n");
+            sb.append("  \"frame_time_p99_ms\": null,\n");
+            sb.append("  \"stutter_count_33ms\": null,\n");
+            sb.append("  \"stutter_count_50ms\": null,\n");
             sb.append("  \"mspt_avg\": null,\n");
             sb.append("  \"gc_pause_ms_max\": ")
                     .append(String.format(Locale.ROOT, "%.2f", Double.valueOf((double) maxGcDeltaMs)))

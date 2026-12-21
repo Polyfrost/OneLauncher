@@ -10,7 +10,7 @@ use oneclient_core::{
 };
 use oneclient_diagnostics::{
     ApiComparisonScope, BenchmarkMode, BuiltInPassId, CustomPassSpec, GraphicsApiTestToggle,
-    PayloadFormat, RamAllocationStatus,
+    PayloadFormat, RamAllocationStatus, WarningSeverity,
 };
 use tokio::sync::watch;
 
@@ -1226,6 +1226,39 @@ fn render_completed_view(
                         ),
                 ),
         )
+        .maybe_child((!p.bottleneck_insights.is_empty()).then(|| {
+            let mut summary_col = card_box(None).child(section_title("Automated Diagnosis Summary"));
+            for insight in &p.bottleneck_insights {
+                let tone = match insight.severity {
+                    WarningSeverity::Critical => colors::danger(),
+                    WarningSeverity::Warning => colors::code_warn(),
+                    WarningSeverity::Info => colors::brand(),
+                };
+                summary_col = summary_col.child(
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .cross_align(Alignment::Start)
+                        .spacing(8.)
+                        .child(
+                            label()
+                                .text(format!("[{}]", insight.severity))
+                                .font_size(text_size(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .color(tone),
+                        )
+                        .child(
+                            rect().vertical().width(Size::flex(1.0)).child(
+                                label()
+                                    .text(insight.summary.clone())
+                                    .font_size(text_size(12.))
+                                    .color(colors::fg_primary()),
+                            ),
+                        ),
+                );
+            }
+            summary_col.into_element()
+        }))
         .child(
             rect()
                 .vertical()
@@ -1339,8 +1372,10 @@ fn pass_row(entry: &PassProgressEntry) -> Element {
             entry.enabled_mod_count, entry.disabled_mod_count
         ),
     ];
-    if let Some(fps) = entry.avg_fps {
-        parts.push(format!("{fps:.1} FPS"));
+    match (entry.avg_fps, entry.one_percent_low_fps) {
+        (Some(avg), Some(low)) => parts.push(format!("{avg:.1} FPS (1% Low {low:.1})")),
+        (Some(avg), None) => parts.push(format!("{avg:.1} FPS")),
+        (None, _) => {}
     }
     if let Some(secs) = entry.duration_secs {
         parts.push(format!("{secs}s"));

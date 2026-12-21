@@ -223,6 +223,17 @@ async fn start(
     let game_dir = existing.game_dir()?;
     let dedicated = existing.uses_dedicated_dir();
 
+    if !from_diagnostics
+        && crate::is_diagnostics_active_game_dir(&game_dir, Some(cluster_id)).is_some()
+    {
+        tracing::warn!(
+            cluster_id,
+            dir = %game_dir.display(),
+            "shared game dir is actively running performance diagnostics; refusing concurrent launch"
+        );
+        return Err(GameError::Diagnosing.into());
+    }
+
     // Non-dedicated clusters share one directory so a second game there would
     // materialize over the running one's
     match state.games.claim_dir(cluster_id, &game_dir, !dedicated) {
@@ -250,8 +261,9 @@ async fn start(
     }
 
     let is_diag_shadow = crate::is_diagnostics_shadow_cluster(cluster_id);
+    let is_diag_active = from_diagnostics || crate::is_diagnostics_active_cluster(cluster_id);
 
-    if !is_diag_shadow {
+    if !is_diag_active {
         match state.clusters.mark_played(cluster_id).await {
             Ok(()) => events.signal(oneclient_events::Signal::ClustersChanged),
             Err(err) => {
@@ -541,7 +553,6 @@ async fn start(
 
     oneclient_cluster::logs::censor_username(&account.username);
 
-    let is_diag_active = from_diagnostics || crate::is_diagnostics_active_cluster(cluster_id);
     let effective_resolution = if is_diag_active {
         Default::default()
     } else {
@@ -623,7 +634,9 @@ async fn start(
 
     drop(launch_slot);
 
-    if let Some(reason) = run_hook(profile.hook_pre.as_deref(), &cwd).await {
+    if !is_diag_active
+        && let Some(reason) = run_hook(profile.hook_pre.as_deref(), &cwd).await
+    {
         events
             .notify("Pre-launch command failed")
             .body(reason)
@@ -739,7 +752,7 @@ async fn start(
 
     stage(LaunchStage::Running);
     state.games.set_pid(cluster_id, pid);
-    if !is_diag_shadow {
+    if !is_diag_active {
         if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
             tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
         }
@@ -749,7 +762,7 @@ async fn start(
         });
     }
 
-    let recorder = if is_diag_shadow {
+    let recorder = if is_diag_active {
         None
     } else {
         SessionRecorder::start(
@@ -959,7 +972,7 @@ pub(crate) async fn finalize_session(
         }
     }
 
-    if played > Duration::from_secs(1) && !is_diag_shadow {
+    if played > Duration::from_secs(1) && !is_diag_active {
         let _ = state.clusters.add_playtime(cluster_id, played).await;
     }
 
@@ -971,7 +984,9 @@ pub(crate) async fn finalize_session(
         recorder.finish_at(&end.ended_at.to_rfc3339(), code).await;
     }
 
-    if let Some(reason) = run_hook(post_hook, cwd).await {
+    if !is_diag_active
+        && let Some(reason) = run_hook(post_hook, cwd).await
+    {
         state
             .services
             .events
@@ -983,9 +998,11 @@ pub(crate) async fn finalize_session(
 
     if !is_diag_shadow {
         if dedicated {
-            // The folder stays materialized so it remains a real Minecraft directory
-            // for external tools adopting drop-ins now keeps the UI right on close
-            crate::game::import_manual_content(&state.services, cluster, cwd).await;
+            // Skip manual-content import during active diagnostics so mid-pass `.jar.disabled`
+            // renames and temporary helper jars are never imported into SQLite between passes.
+            if !is_diag_active {
+                crate::game::import_manual_content(&state.services, cluster, cwd).await;
+            }
         } else {
             if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await
             {
@@ -993,10 +1010,12 @@ pub(crate) async fn finalize_session(
             }
             crate::game::unlink_cluster_logs(cwd).await;
         }
-        state
-            .services
-            .events
-            .signal(oneclient_events::Signal::ClustersChanged);
+        if !is_diag_active {
+            state
+                .services
+                .events
+                .signal(oneclient_events::Signal::ClustersChanged);
+        }
     }
 
     let name = &cluster.name;

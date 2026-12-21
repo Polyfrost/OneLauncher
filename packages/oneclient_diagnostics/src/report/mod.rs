@@ -2,7 +2,8 @@ pub mod payload;
 pub mod upload;
 
 pub use payload::{
-    DIAGNOSTIC_SCHEMA_VERSION, DiagnosticPayload, PayloadFormat, redact_sensitive_paths,
+    BottleneckInsight, DIAGNOSTIC_SCHEMA_VERSION, DiagnosticPayload, PayloadFormat,
+    redact_sensitive_paths,
 };
 pub use upload::{
     ClipboardTarget, DEFAULT_MCLOGS_ENDPOINT, MAX_MCLOGS_BYTES, MAX_MCLOGS_LINES,

@@ -8,6 +8,7 @@ on:
     paths:
       - 'packages/oneclient_diagnostics/**'
       - 'packages/oneclient_core/src/diagnostics_*.rs'
+      - 'packages/oneclient_app/src/view/app/cluster/diagnostics.rs'
       - '.github/workflows/diagnostics_ci.yml'
   pull_request:
     paths:

@@ -3,11 +3,20 @@ use std::fmt::Write as _;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::benchmark::{BenchmarkPassResult, BenchmarkPlan, BenchmarkSessionReport};
+use crate::benchmark::{
+    BenchmarkPassKind, BenchmarkPassResult, BenchmarkPlan, BenchmarkSessionReport,
+};
 use crate::config_scraper::ConfigScanReport;
-use crate::env_audit::EnvironmentAudit;
+use crate::env_audit::{EnvironmentAudit, WarningSeverity};
 
 pub const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BottleneckInsight {
+    pub severity: WarningSeverity,
+    pub code: String,
+    pub summary: String,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,6 +106,282 @@ impl DiagnosticPayload {
     }
 
     #[must_use]
+    pub fn analyze_bottlenecks(&self) -> Vec<BottleneckInsight> {
+        let mut insights = Vec::new();
+
+        // 1. Failed / crashed passes
+        for res in &self.benchmark_results {
+            if !res.succeeded {
+                let reason = res
+                    .notes
+                    .first()
+                    .map_or("Pass did not complete telemetry capture.", String::as_str);
+                let label = self.pass_label(&res.pass_id);
+                insights.push(BottleneckInsight {
+                    severity: WarningSeverity::Warning,
+                    code: "PASS_EXECUTION_FAILED".to_string(),
+                    summary: format!(
+                        "{label} (`{}`) did not complete cleanly: {reason}",
+                        res.pass_id
+                    ),
+                });
+            }
+        }
+
+        // 2. Locate baseline Current Profile pass
+        let baseline = self
+            .benchmark_results
+            .iter()
+            .find(|r| r.pass_id == "standard_pass_1_current" || r.pass_id == "adv_pass_1_current")
+            .or_else(|| self.benchmark_results.first());
+
+        let external_disabled = self
+            .benchmark_results
+            .iter()
+            .find(|r| r.pass_id == "standard_pass_2_vanilla" || r.pass_id == "adv_pass_2_no_external_online");
+        let safe_mode = self
+            .benchmark_results
+            .iter()
+            .find(|r| r.pass_id == "standard_pass_3_safe_mode" || r.pass_id == "adv_pass_5_no_utility");
+
+        // 3. Mod overhead delta (Current Profile vs External-disabled / Safe Mode)
+        if let (Some(base), Some(safe)) = (baseline, safe_mode)
+            && base.pass_id != safe.pass_id
+            && base.succeeded
+            && safe.succeeded
+            && let (Some(base_fps), Some(safe_fps)) = (base.telemetry.avg_fps, safe.telemetry.avg_fps)
+            && base_fps > 0.0
+        {
+            let diff = safe_fps - base_fps;
+            let pct = (diff / base_fps) * 100.0;
+            if pct >= 25.0 && diff >= 15.0 {
+                let attribution = if let Some(ext) = external_disabled
+                    && ext.succeeded
+                    && let Some(ext_fps) = ext.telemetry.avg_fps
+                {
+                    let ext_gain = ext_fps - base_fps;
+                    if ext_gain >= diff * 0.55 {
+                        format!(
+                            " Most of this gain (+{ext_gain:.1} FPS) came from disabling external/user-added mods."
+                        )
+                    } else {
+                        let bundled_gain = safe_fps - ext_fps;
+                        format!(
+                            " Most of this gain (+{bundled_gain:.1} FPS) came from disabling HUD/QOL/Utility mods beyond external mods."
+                        )
+                    }
+                } else {
+                    String::new()
+                };
+                insights.push(BottleneckInsight {
+                    severity: WarningSeverity::Warning,
+                    code: "MOD_OVERHEAD_SIGNIFICANT".to_string(),
+                    summary: format!(
+                        "Safe Mode improved Avg FPS from {base_fps:.1} to {safe_fps:.1} (+{diff:.1} FPS, +{pct:.0}%).{attribution}"
+                    ),
+                });
+            } else if pct.abs() < 10.0 {
+                insights.push(BottleneckInsight {
+                    severity: WarningSeverity::Info,
+                    code: "MOD_OVERHEAD_MINIMAL".to_string(),
+                    summary: format!(
+                        "Non-core mods add minimal average framerate overhead ({base_fps:.1} FPS baseline vs {safe_fps:.1} FPS Safe Mode, {pct:+.0}%)."
+                    ),
+                });
+            }
+        }
+
+        // 4. Frame-pacing, GC pause, MSPT & heap saturation analysis
+        let mut stutter_reported = false;
+        let mut gc_reported = false;
+        let mut mspt_reported = false;
+        if let Some(base) = baseline
+            && base.succeeded
+        {
+            let t = &base.telemetry;
+            if let (Some(avg), Some(low1)) = (t.avg_fps, t.one_percent_low_fps) {
+                let ratio = if avg > 0.0 { low1 / avg } else { 1.0 };
+                let severe_ratio = avg >= 30.0 && ratio < 0.55;
+                let heavy_hitches = t.stutter_count_50ms.unwrap_or(0) >= 10;
+                if severe_ratio || heavy_hitches {
+                    let mut details = vec![format!("Avg {avg:.1} FPS"), format!("1% Low {low1:.1}")];
+                    if let Some(low01) = t.zero_point_one_percent_low_fps {
+                        details.push(format!("0.1% Low {low01:.1}"));
+                    }
+                    if let Some(p99) = t.frame_time_p99_ms {
+                        details.push(format!("p99 {p99:.1} ms"));
+                    }
+                    if let Some(s50) = t.stutter_count_50ms {
+                        details.push(format!("{s50} hitches >50 ms"));
+                    }
+                    let mut causes = Vec::new();
+                    if let Some(gc) = t.gc_pause_ms_max
+                        && gc >= 40.0
+                    {
+                        causes.push(format!("max GC pause {gc:.0} ms"));
+                        gc_reported = true;
+                    }
+                    if let Some(mspt) = t.mspt_avg
+                        && mspt >= 25.0
+                    {
+                        causes.push(format!("high server MSPT ({mspt:.1} ms)"));
+                        mspt_reported = true;
+                    }
+                    if self
+                        .environment
+                        .warnings
+                        .iter()
+                        .any(|w| w.code == "ACTIVE_SCREEN_RECORDER_DETECTED")
+                    {
+                        causes.push("active screen recorder/replay buffer".to_string());
+                    }
+                    if self
+                        .environment
+                        .warnings
+                        .iter()
+                        .any(|w| w.code == "RAM_EXCESSIVE" || w.code == "RAM_LIVE_PRESSURE")
+                    {
+                        causes.push("RAM over-allocation/pressure".to_string());
+                    }
+                    let cause_note = if causes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Correlated factors: {}.", causes.join(", "))
+                    };
+                    insights.push(BottleneckInsight {
+                        severity: WarningSeverity::Warning,
+                        code: "SEVERE_FRAME_PACING_STUTTER".to_string(),
+                        summary: format!(
+                            "Significant frame-pacing variance detected on `{}` ({}).{cause_note}",
+                            base.pass_id,
+                            details.join(", ")
+                        ),
+                    });
+                    stutter_reported = true;
+                }
+            }
+
+            if !gc_reported
+                && let Some(gc) = t.gc_pause_ms_max
+                && gc >= 50.0
+            {
+                insights.push(BottleneckInsight {
+                    severity: WarningSeverity::Warning,
+                    code: "HIGH_GC_PAUSE".to_string(),
+                    summary: format!(
+                        "Peak JVM garbage-collection pause reached {gc:.0} ms on `{}`; consider tuning heap size or testing Generational ZGC.",
+                        base.pass_id
+                    ),
+                });
+            }
+
+            if !mspt_reported
+                && let Some(mspt) = t.mspt_avg
+                && mspt >= 30.0
+            {
+                insights.push(BottleneckInsight {
+                    severity: WarningSeverity::Warning,
+                    code: "HIGH_SERVER_MSPT".to_string(),
+                    summary: format!(
+                        "Integrated server tick time averaged {mspt:.1} ms on `{}` (20 TPS budget is 50 ms).",
+                        base.pass_id
+                    ),
+                });
+            }
+
+            if let (Some(peak_mb), Some(configured_mb)) =
+                (t.peak_heap_mb, self.environment.ram_advice.configured_mb)
+                && configured_mb > 0
+                && f64::from(peak_mb) / f64::from(configured_mb) >= 0.88
+            {
+                let pct = (f64::from(peak_mb) / f64::from(configured_mb)) * 100.0;
+                insights.push(BottleneckInsight {
+                    severity: WarningSeverity::Warning,
+                    code: "HEAP_NEAR_SATURATION".to_string(),
+                    summary: format!(
+                        "Peak heap usage ({peak_mb} MiB) reached {pct:.0}% of configured {configured_mb} MiB limit, increasing GC thrash risk."
+                    ),
+                });
+            }
+            let _ = stutter_reported;
+        }
+
+        // 5. Graphics API A/B verdict
+        for res in &self.benchmark_results {
+            if !res.succeeded {
+                continue;
+            }
+            let base_pass_id = self
+                .benchmark_plan
+                .as_ref()
+                .and_then(|plan| plan.passes.iter().find(|p| p.id == res.pass_id))
+                .and_then(|pass| match &pass.kind {
+                    BenchmarkPassKind::ApiComparison { base_pass_id } => Some(base_pass_id.as_str()),
+                    _ => None,
+                })
+                .or_else(|| res.pass_id.strip_suffix("_vulkan"));
+
+            if let Some(base_id) = base_pass_id
+                && let Some(base_res) = self
+                    .benchmark_results
+                    .iter()
+                    .find(|r| r.pass_id == base_id && r.succeeded)
+                && let (Some(base_fps), Some(cmp_fps)) =
+                    (base_res.telemetry.avg_fps, res.telemetry.avg_fps)
+                && base_fps > 0.0
+            {
+                let diff = cmp_fps - base_fps;
+                let pct = (diff / base_fps) * 100.0;
+                let winner = if diff >= 0.0 {
+                    res.graphics_backend
+                } else {
+                    base_res.graphics_backend
+                };
+                insights.push(BottleneckInsight {
+                    severity: WarningSeverity::Info,
+                    code: "GRAPHICS_API_COMPARISON".to_string(),
+                    summary: format!(
+                        "Graphics API A/B: {winner} led ({}: {base_fps:.1} FPS vs {}: {cmp_fps:.1} FPS, {pct:+.0}%).",
+                        base_res.graphics_backend, res.graphics_backend
+                    ),
+                });
+            }
+        }
+
+        // 6. Cross-client comparison verdict
+        if let (Some(base), Some(cross)) = (
+            baseline,
+            self.benchmark_results
+                .iter()
+                .find(|r| r.pass_id == "cross_client_shadow" && r.succeeded),
+        ) && base.pass_id != cross.pass_id
+            && base.succeeded
+            && let (Some(base_fps), Some(cross_fps)) =
+                (base.telemetry.avg_fps, cross.telemetry.avg_fps)
+            && cross_fps > 0.0
+        {
+            let diff = base_fps - cross_fps;
+            let pct = (diff / cross_fps) * 100.0;
+            insights.push(BottleneckInsight {
+                severity: WarningSeverity::Info,
+                code: "CROSS_CLIENT_COMPARISON".to_string(),
+                summary: format!(
+                    "Cross-client comparison: OneClient baseline {base_fps:.1} FPS vs external client {cross_fps:.1} FPS ({diff:+.1} FPS, {pct:+.0}%)."
+                ),
+            });
+        }
+
+        insights
+    }
+
+    fn pass_label<'a>(&'a self, pass_id: &'a str) -> &'a str {
+        self.benchmark_plan
+            .as_ref()
+            .and_then(|plan| plan.passes.iter().find(|p| p.id == pass_id))
+            .map_or(pass_id, |p| p.label.as_str())
+    }
+
+    #[must_use]
     pub fn render_markdown(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "# OneLauncher Performance Diagnostic Report\n");
@@ -134,6 +419,21 @@ impl DiagnosticPayload {
                 out,
                 "No Spark profiles or isolated `latest.log` URLs were generated in this session."
             );
+        }
+
+        let insights = self.analyze_bottlenecks();
+        if !insights.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n## Executive Summary & Automated Bottleneck Analysis\n"
+            );
+            for insight in &insights {
+                let _ = writeln!(
+                    out,
+                    "- **[{}]** `{}`: {}",
+                    insight.severity, insight.code, insight.summary
+                );
+            }
         }
 
         let hw = &self.environment.hardware;
@@ -426,16 +726,24 @@ impl DiagnosticPayload {
         } else {
             let _ = writeln!(
                 out,
-                "\n| Pass ID | Backend | Status | Avg FPS | 1% Low | Avg MSPT | Max GC (ms) | Peak Heap (MiB) | Spark | Isolated `latest.log` |"
+                "\n| Pass ID | Backend | Status | Avg FPS | 1% Low | 0.1% Low | p99 (ms) | Stutters (>33/>50ms) | Avg MSPT | Max GC (ms) | Peak Heap (MiB) | Spark | Isolated `latest.log` |"
             );
             let _ = writeln!(
                 out,
-                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"
+                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |"
             );
             for res in &self.benchmark_results {
                 let status = if res.succeeded { "OK" } else { "FAILED" };
                 let avg_fps = fmt_opt_f32(res.telemetry.avg_fps);
                 let low_fps = fmt_opt_f32(res.telemetry.one_percent_low_fps);
+                let low01_fps = fmt_opt_f32(res.telemetry.zero_point_one_percent_low_fps);
+                let p99_ms = fmt_opt_f32(res.telemetry.frame_time_p99_ms);
+                let stutters = match (res.telemetry.stutter_count_33ms, res.telemetry.stutter_count_50ms) {
+                    (Some(s33), Some(s50)) => format!("{s33}/{s50}"),
+                    (Some(s33), None) => format!("{s33}/-"),
+                    (None, Some(s50)) => format!("-/{s50}"),
+                    (None, None) => "-".to_string(),
+                };
                 let mspt = fmt_opt_f32(res.telemetry.mspt_avg);
                 let gc = fmt_opt_f32(res.telemetry.gc_pause_ms_max);
                 let heap = res
@@ -450,12 +758,15 @@ impl DiagnosticPayload {
                 let isolated_log = res.isolated_log_url.as_deref().unwrap_or("-");
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                     res.pass_id,
                     res.graphics_backend,
                     status,
                     avg_fps,
                     low_fps,
+                    low01_fps,
+                    p99_ms,
+                    stutters,
                     mspt,
                     gc,
                     heap,
@@ -603,6 +914,31 @@ fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 }
 
 fn find_username_end(bytes: &[u8], start: usize) -> usize {
+    // Look ahead up to 64 bytes for a path separator so space-containing OS usernames
+    // (e.g. `C:\Users\John Doe\AppData`, `/Users/Jane Smith/Library`) are redacted completely
+    // without eating trailing prose or flags (`dir=C:\Users\alice status=ok`).
+    let lookahead_limit = start.saturating_add(64).min(bytes.len());
+    let mut pos = start;
+    while pos < lookahead_limit {
+        let b = bytes[pos];
+        if b == b'\\' || b == b'/' {
+            return if pos > start { pos } else { start };
+        }
+        if matches!(
+            b,
+            b'"' | b'\'' | b'\t' | b'\r' | b'\n' | b'|' | b',' | b')' | b']' | b':' | b';'
+        ) {
+            break;
+        }
+        if b == b' '
+            && let Some(&next) = bytes.get(pos + 1)
+            && matches!(next, b'-' | b'/' | b' ')
+        {
+            break;
+        }
+        pos += 1;
+    }
+
     let mut end = start;
     while end < bytes.len() {
         let b = bytes[end];
@@ -736,6 +1072,11 @@ mod tests {
                     spark_report_url: Some(format!("https://spark.lucko.me/{}", pass.id)),
                     avg_fps: Some(215.4),
                     one_percent_low_fps: Some(142.0),
+                    zero_point_one_percent_low_fps: Some(98.5),
+                    frame_time_p95_ms: Some(6.9),
+                    frame_time_p99_ms: Some(10.2),
+                    stutter_count_33ms: Some(2),
+                    stutter_count_50ms: Some(0),
                     mspt_avg: Some(6.8),
                     gc_pause_ms_max: Some(12.5),
                     peak_heap_mb: Some(2840),
@@ -811,5 +1152,65 @@ mod tests {
         assert_eq!(parsed.benchmark_results.len(), 3);
         assert_eq!(parsed.spark_profile_urls.len(), 3);
         assert_eq!(parsed.isolated_log_urls.len(), 3);
+    }
+
+    #[test]
+    fn redacts_space_containing_usernames_without_over_redacting_trailing_tokens() {
+        let input = concat!(
+            r#"win=C:\Users\John Doe\AppData\Roaming "#,
+            r#"json="C:\\Users\\John Doe\\AppData" "#,
+            r#"fwd="C:\/Users\/Jane Smith\/Desktop" "#,
+            r#"mac=/Users/Jane Smith/Library/Logs "#,
+            r#"trail=C:\Users\alice status=ok "#,
+            r#"flag=C:\Users\bob --fullscreen"#
+        );
+        let redacted = redact_sensitive_paths(input);
+
+        assert!(!redacted.contains("John"), "leaked first name: {redacted}");
+        assert!(!redacted.contains("Doe"), "leaked surname: {redacted}");
+        assert!(!redacted.contains("Jane"), "leaked first name: {redacted}");
+        assert!(!redacted.contains("Smith"), "leaked surname: {redacted}");
+        assert!(!redacted.contains("alice"));
+        assert!(!redacted.contains("bob"));
+        assert!(redacted.contains(r"C:\Users\<USER>\AppData\Roaming"));
+        assert!(redacted.contains(r"C:\\Users\\<USER>\\AppData"));
+        assert!(redacted.contains(r"C:\/Users\/<USER>\/Desktop"));
+        assert!(redacted.contains("/Users/<USER>/Library/Logs"));
+        assert!(redacted.contains(r"C:\Users\<USER> status=ok"));
+        assert!(redacted.contains(r"C:\Users\<USER> --fullscreen"));
+    }
+
+    #[test]
+    fn analyzes_mod_overhead_frame_pacing_and_renders_executive_summary() {
+        let mut payload = sample_payload();
+        // Simulate heavy external-mod overhead + frame-pacing hitching on Pass 1
+        payload.benchmark_results[0].telemetry = SparkTelemetrySummary {
+            spark_report_url: Some("https://spark.lucko.me/p1".to_string()),
+            avg_fps: Some(100.0),
+            one_percent_low_fps: Some(42.0),
+            zero_point_one_percent_low_fps: Some(25.0),
+            frame_time_p95_ms: Some(14.5),
+            frame_time_p99_ms: Some(28.0),
+            stutter_count_33ms: Some(24),
+            stutter_count_50ms: Some(12),
+            mspt_avg: Some(29.0),
+            gc_pause_ms_max: Some(64.0),
+            peak_heap_mb: Some(7400),
+        };
+        payload.benchmark_results[1].telemetry.avg_fps = Some(155.0);
+        payload.benchmark_results[2].telemetry.avg_fps = Some(165.0);
+
+        let insights = payload.analyze_bottlenecks();
+        let codes: Vec<&str> = insights.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes.contains(&"MOD_OVERHEAD_SIGNIFICANT"), "codes: {codes:?}");
+        assert!(codes.contains(&"SEVERE_FRAME_PACING_STUTTER"), "codes: {codes:?}");
+        assert!(codes.contains(&"HEAP_NEAR_SATURATION"), "codes: {codes:?}");
+
+        let md = payload.render_markdown();
+        assert!(md.contains("## Executive Summary & Automated Bottleneck Analysis"));
+        assert!(md.contains("0.1% Low"));
+        assert!(md.contains("p99 (ms)"));
+        assert!(md.contains("24/12"));
+        assert!(md.contains("external/user-added mods"));
     }
 }

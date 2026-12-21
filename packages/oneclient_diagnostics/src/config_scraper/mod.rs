@@ -81,6 +81,9 @@ pub fn sanitize_profile_jvm_args(raw: &str) -> Option<String> {
                 || k_lower.contains("secret")
                 || k_lower.contains("password")
                 || k_lower.contains("apikey")
+                || k_lower.contains("api_key")
+                || k_lower.contains("authkey")
+                || k_lower.contains("session")
             {
                 sanitized_tokens.push(format!("{k}=[REDACTED]"));
                 continue;

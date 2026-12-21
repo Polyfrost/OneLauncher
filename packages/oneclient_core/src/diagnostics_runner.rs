@@ -16,17 +16,17 @@ use oneclient_db::dao::{
 use oneclient_diagnostics::{
     ApiComparisonScope, AutoLoadRoute, AutoLoadStrategy, BENCHMARK_WORLD_FOLDER, BenchmarkMode,
     BenchmarkPass, BenchmarkPassKind, BenchmarkPassResult, BenchmarkPlan, BenchmarkRunConfig,
-    BenchmarkSequencer, ConfigScanReport, CustomPassSpec, DiagnosticPayload, EnvironmentAudit,
-    GraphicsApiPlan, GraphicsApiTestToggle, HardwareProfile, LauncherSource, ModEntry,
-    PayloadFormat, PublishOutcome, SparkTelemetrySummary, VulkanToggleMechanism,
+    BenchmarkSequencer, BottleneckInsight, ConfigScanReport, CustomPassSpec, DiagnosticPayload,
+    EnvironmentAudit, GraphicsApiPlan, GraphicsApiTestToggle, HardwareProfile, LauncherSource,
+    ModEntry, PayloadFormat, PublishOutcome, SparkTelemetrySummary, VulkanToggleMechanism,
     WorldInjectionSource, apply_fabric_dependency_overrides, build_benchmark_plan, classify_mod,
     cleanup_benchmark_agent, cleanup_legacy_autojoin, copy_to_clipboard, discover_mods_in_dir,
     force_remove_injected_world_dir, inject_benchmark_world_with_versions_dir,
     inspect_mod_jars_parallel, is_benchmark_pinned_mod, is_vulkanmod_entry,
     prepare_legacy_autojoin, prepare_pass_benchmark_agent_with_spark, read_pass_telemetry,
     redact_sensitive_paths, refresh_environment_audit_opt_in, resolve_auto_load_route,
-    resolve_graphics_api_plan, run_environment_audit_opt_in, sanitize_profile_jvm_args,
-    scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
+    resolve_graphics_api_plan, resolve_world_version_spec, run_environment_audit_opt_in,
+    sanitize_profile_jvm_args, scan_standard_launchers, scrape_instance_dir, upload_to_mclogs,
 };
 use oneclient_events::Signal;
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,7 @@ const MANUAL_PASS_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(300);
 
 static ACTIVE_SHADOW_CLUSTERS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
 static ACTIVE_DIAGNOSTICS_CLUSTERS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+static ACTIVE_DIAGNOSTICS_GAME_DIRS: OnceLock<Mutex<HashMap<i64, PathBuf>>> = OnceLock::new();
 
 fn active_shadow_clusters() -> &'static Mutex<HashSet<i64>> {
     ACTIVE_SHADOW_CLUSTERS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -59,6 +60,42 @@ fn active_shadow_clusters() -> &'static Mutex<HashSet<i64>> {
 
 fn active_diagnostics_clusters() -> &'static Mutex<HashSet<i64>> {
     ACTIVE_DIAGNOSTICS_CLUSTERS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn active_diagnostics_game_dirs() -> &'static Mutex<HashMap<i64, PathBuf>> {
+    ACTIVE_DIAGNOSTICS_GAME_DIRS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_diagnostics_game_dir(cluster_id: i64, game_dir: PathBuf) {
+    if let Ok(mut guard) = active_diagnostics_game_dirs().lock() {
+        guard.insert(cluster_id, game_dir);
+    }
+}
+
+fn normalize_dir_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let unified = stripped.replace('\\', "/").trim_end_matches('/').to_string();
+    if cfg!(windows) {
+        unified.to_ascii_lowercase()
+    } else {
+        unified
+    }
+}
+
+/// Returns the cluster ID actively executing Performance Diagnostics in `dir` (excluding
+/// `exclude_cluster_id` if provided) so shared-directory clusters cannot launch concurrently.
+#[must_use]
+pub fn is_diagnostics_active_game_dir(dir: &Path, exclude_cluster_id: Option<i64>) -> Option<i64> {
+    let needle = normalize_dir_key(dir);
+    active_diagnostics_game_dirs().lock().ok().and_then(|guard| {
+        guard
+            .iter()
+            .find(|(cid, active_dir)| {
+                exclude_cluster_id != Some(**cid) && normalize_dir_key(active_dir) == needle
+            })
+            .map(|(cid, _)| *cid)
+    })
 }
 
 fn register_shadow_cluster(cluster_id: i64) {
@@ -102,6 +139,9 @@ impl ActiveDiagnosticsGuard {
 impl Drop for ActiveDiagnosticsGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = active_diagnostics_clusters().lock() {
+            guard.remove(&self.0);
+        }
+        if let Ok(mut guard) = active_diagnostics_game_dirs().lock() {
             guard.remove(&self.0);
         }
     }
@@ -234,6 +274,7 @@ pub struct PassProgressEntry {
     pub spark_url: Option<String>,
     pub log_url: Option<String>,
     pub avg_fps: Option<f32>,
+    pub one_percent_low_fps: Option<f32>,
     pub duration_secs: Option<u64>,
     pub note: Option<String>,
 }
@@ -252,6 +293,7 @@ pub struct DiagnosticsProgress {
     pub pass_statuses: Vec<PassProgressEntry>,
     pub environment_audit: Option<EnvironmentAudit>,
     pub plan: Option<BenchmarkPlan>,
+    pub bottleneck_insights: Vec<BottleneckInsight>,
     pub publish_outcome: Option<PublishOutcome>,
     pub rendered_preview: Option<String>,
     pub error: Option<String>,
@@ -273,6 +315,7 @@ impl DiagnosticsProgress {
             pass_statuses: Vec::new(),
             environment_audit: None,
             plan: None,
+            bottleneck_insights: Vec::new(),
             publish_outcome: None,
             rendered_preview: None,
             error: None,
@@ -307,7 +350,7 @@ pub async fn preflight_cluster_diagnostics(
 
     let game_dir = cluster.game_dir()?;
     let custom_args = profile.launch_args.clone().unwrap_or_default();
-    let mods_dir = resolve_active_mods_dir(&cluster, &game_dir, &custom_args)?;
+    let mods_dir = resolve_active_mods_dir(state, &cluster, &game_dir, &custom_args).await?;
 
     // Run mod inspection, hardware/RAM preflight audit, external client scan, and orphaned shadow
     // cleanup concurrently off the UI thread.
@@ -559,7 +602,7 @@ pub async fn run_cluster_diagnostics(
             .unwrap_or_else(oneclient_common::default_mem_max);
         let game_dir = cluster.game_dir()?;
         let custom_args = profile.launch_args.clone().unwrap_or_default();
-        let mods_dir = resolve_active_mods_dir(&cluster, &game_dir, &custom_args)?;
+        let mods_dir = resolve_active_mods_dir(&state, &cluster, &game_dir, &custom_args).await?;
         Ok((cluster, profile, configured_ram_mb, game_dir, mods_dir))
     }
     .await;
@@ -574,6 +617,22 @@ pub async fn run_cluster_diagnostics(
             return;
         }
     };
+
+    if let Some(other_id) = state
+        .games
+        .dir_in_use_by(&game_dir, Some(cluster_id))
+        .or_else(|| is_diagnostics_active_game_dir(&game_dir, Some(cluster_id)))
+    {
+        let msg = format!(
+            "Shared game directory is currently in use by another instance (cluster {other_id}). Close it before starting Performance Diagnostics."
+        );
+        progress.phase = DiagnosticsPhase::Failed;
+        progress.error = Some(msg.clone());
+        progress.status_message = msg;
+        let _ = progress_tx.send(progress);
+        return;
+    }
+    register_diagnostics_game_dir(cluster_id, game_dir.clone());
 
     progress.cluster_name = cluster.name.clone();
     let _ = progress_tx.send(progress.clone());
@@ -863,6 +922,7 @@ pub async fn run_cluster_diagnostics(
             spark_url: None,
             log_url: None,
             avg_fps: None,
+            one_percent_low_fps: None,
             duration_secs: None,
             note: None,
         })
@@ -876,6 +936,8 @@ pub async fn run_cluster_diagnostics(
 
     // 3. Sequential Multi-Pass Execution Loop (with fresh world & temporary benchmark mod per pass)
     let versions_dir = paths::versions_dir().ok();
+    let target_data_version =
+        resolve_world_version_spec(&cluster.mc_version, versions_dir.as_deref()).data_version;
     let mut sequencer = BenchmarkSequencer::new(plan.clone());
     let mut cancelled = false;
     let mut fatal_error: Option<String> = None;
@@ -941,6 +1003,7 @@ pub async fn run_cluster_diagnostics(
                     break;
                 }
                 ExternalShadowOutcome::Finished(pass_result, elapsed_secs) => {
+                    let pass_result = *pass_result;
                     if let Some(entry) = progress.pass_statuses.get_mut(idx) {
                         entry.state = if pass_result.succeeded {
                             PassExecutionState::Completed
@@ -950,6 +1013,7 @@ pub async fn run_cluster_diagnostics(
                         entry.spark_url = pass_result.telemetry.spark_report_url.clone();
                         entry.log_url = pass_result.isolated_log_url.clone();
                         entry.avg_fps = pass_result.telemetry.avg_fps;
+                        entry.one_percent_low_fps = pass_result.telemetry.one_percent_low_fps;
                         entry.duration_secs = Some(elapsed_secs);
                         if !pass_result.succeeded {
                             entry.note = pass_result.notes.first().cloned();
@@ -1047,9 +1111,14 @@ pub async fn run_cluster_diagnostics(
 
         if plan.api_plan.vulkan_enabled
             && plan.api_plan.mechanism == VulkanToggleMechanism::NativeOptionsTxt
-            && let Err(err) = write_graphics_backend(&game_dir, pass.graphics_backend).await
+            && let Err(err) = write_diagnostics_graphics_backend(
+                &game_dir,
+                pass.graphics_backend,
+                target_data_version,
+            )
+            .await
         {
-            tracing::debug!(
+            tracing::warn!(
                 cluster_id,
                 backend = %pass.graphics_backend,
                 error = %err,
@@ -1149,12 +1218,38 @@ pub async fn run_cluster_diagnostics(
                 if let Some(ref hook) = legacy_hook {
                     cleanup_legacy_autojoin(hook);
                 }
-                fatal_error = Some(format!("Launch failed on {}: {err:#}", pass.label));
+                let elapsed_secs = pass_start.elapsed().as_secs();
+                let err_note = format!("Launch failed on {}: {err:#}", pass.label);
+                let isolated_log_url = upload_isolated_pass_log(
+                    &game_dir,
+                    &cluster,
+                    &pass.label,
+                    Some(launch_wall_time),
+                    options.auto_upload,
+                    &mut cancel_rx,
+                )
+                .await;
                 if let Some(entry) = progress.pass_statuses.get_mut(idx) {
                     entry.state = PassExecutionState::Failed;
-                    entry.note = fatal_error.clone();
+                    entry.log_url = isolated_log_url.clone();
+                    entry.duration_secs = Some(elapsed_secs);
+                    entry.note = Some(err_note.clone());
                 }
-                break;
+                if let Err(seq_err) = sequencer.record_result(BenchmarkPassResult {
+                    pass_id: pass.id.clone(),
+                    graphics_backend: pass.graphics_backend,
+                    succeeded: false,
+                    telemetry: SparkTelemetrySummary::default(),
+                    notes: vec![err_note],
+                    isolated_log_url,
+                    f3_debug_lines: Vec::new(),
+                }) {
+                    fatal_error = Some(seq_err.to_string());
+                    break;
+                }
+                progress.progress_pct = 20.0 + (idx as f32 + 1.0) * pass_span;
+                let _ = progress_tx.send(progress.clone());
+                continue;
             }
             Some(Ok(launched)) => {
                 spawn_game_window_focus_task(Arc::clone(&state), cluster_id, launched.pid);
@@ -1207,7 +1302,7 @@ pub async fn run_cluster_diagnostics(
         }
 
         let elapsed_secs = pass_start.elapsed().as_secs();
-        let (mut pass_result, primary_spark, isolated_log_url, recorded_avg_fps) =
+        let (mut pass_result, primary_spark, isolated_log_url, recorded_avg_fps, recorded_low_fps) =
             collect_finished_pass_result(
                 PassCollectionParams {
                     game_dir: &game_dir,
@@ -1259,6 +1354,7 @@ pub async fn run_cluster_diagnostics(
             entry.spark_url = primary_spark;
             entry.log_url = isolated_log_url;
             entry.avg_fps = recorded_avg_fps;
+            entry.one_percent_low_fps = recorded_low_fps;
             entry.duration_secs = Some(elapsed_secs);
             if !pass_succeeded {
                 entry.note = pass_failure_note;
@@ -1305,7 +1401,27 @@ pub async fn run_cluster_diagnostics(
         }
     };
 
+    let any_succeeded = session.results.iter().any(|r| r.succeeded);
+    let any_isolated_log = session.results.iter().any(|r| r.isolated_log_url.is_some());
+    if !any_succeeded && !any_isolated_log && !session.results.is_empty() {
+        let first_err = session
+            .results
+            .iter()
+            .flat_map(|r| r.notes.iter())
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "All benchmark passes failed before producing telemetry or logs.".to_string());
+        progress.phase = DiagnosticsPhase::Failed;
+        progress.error = Some(first_err.clone());
+        progress.status_message = format!(
+            "Diagnostics stopped ({first_err}). Original mods and world saves were restored."
+        );
+        let _ = progress_tx.send(progress);
+        return;
+    }
+
     let payload = DiagnosticPayload::new(audit, config_report).with_benchmark_session(session);
+    progress.bottleneck_insights = payload.analyze_bottlenecks();
     progress.rendered_preview = payload.render(options.payload_format).ok();
 
     if options.auto_upload {
@@ -1367,7 +1483,7 @@ pub async fn run_cluster_diagnostics(
 
 enum ExternalShadowOutcome {
     Cancelled,
-    Finished(BenchmarkPassResult, u64),
+    Finished(Box<BenchmarkPassResult>, u64),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1433,7 +1549,7 @@ async fn execute_external_shadow_pass(
         Ok(c) => c,
         Err(err) => {
             return ExternalShadowOutcome::Finished(
-                BenchmarkPassResult {
+                Box::new(BenchmarkPassResult {
                     pass_id: pass.id.clone(),
                     graphics_backend: pass.graphics_backend,
                     succeeded: false,
@@ -1444,7 +1560,7 @@ async fn execute_external_shadow_pass(
                     )],
                     isolated_log_url: None,
                     f3_debug_lines: Vec::new(),
-                },
+                }),
                 0,
             );
         }
@@ -1480,11 +1596,10 @@ async fn execute_external_shadow_pass(
         copied_java_desc = resolved_exe.clone();
         profile_update.java_path = oneclient_common::patch::Patch::Set(resolved_exe);
     }
-    if let Some(ref args) = target.jvm_args {
-        let trimmed = args.trim();
-        if !trimmed.is_empty() {
-            profile_update.launch_args = oneclient_common::patch::Patch::Set(trimmed.to_string());
-        }
+    if let Some(ref args) = target.jvm_args
+        && let Some(cleaned) = strip_conflicting_shadow_jvm_args(args)
+    {
+        profile_update.launch_args = oneclient_common::patch::Patch::Set(cleaned);
     }
     if !target.env.is_empty() {
         let formatted_env = target
@@ -1510,12 +1625,12 @@ async fn execute_external_shadow_pass(
                 "OneClient fallback"
             }
         ),
-        format!("Copied Java: {copied_java_desc}"),
+        format!("Copied Java: {}", redact_sensitive_paths(&copied_java_desc)),
     ];
     if let Some(ref args) = target.jvm_args
-        && !args.trim().is_empty()
+        && let Some(sanitized) = sanitize_profile_jvm_args(args)
     {
-        copied_runtime_notes.push(format!("Copied JVM args: {}", args.trim()));
+        copied_runtime_notes.push(format!("Copied JVM args: {sanitized}"));
     } else {
         copied_runtime_notes.push("Copied JVM args: None".to_string());
     }
@@ -1652,7 +1767,7 @@ async fn run_external_shadow_pass_inner(
         Ok(dir) => dir,
         Err(err) => {
             return ExternalShadowOutcome::Finished(
-                BenchmarkPassResult {
+                Box::new(BenchmarkPassResult {
                     pass_id: pass.id.clone(),
                     graphics_backend: pass.graphics_backend,
                     succeeded: false,
@@ -1660,16 +1775,23 @@ async fn run_external_shadow_pass_inner(
                     notes: vec![format!("Failed to resolve shadow game_dir: {err:#}")],
                     isolated_log_url: None,
                     f3_debug_lines: Vec::new(),
-                },
+                }),
                 0,
             );
         }
     };
-    let shadow_mods_dir = match resolve_active_mods_dir(shadow_cluster, &shadow_game_dir, "") {
+    let shadow_mods_dir = match resolve_active_mods_dir(
+        state,
+        shadow_cluster,
+        &shadow_game_dir,
+        target.jvm_args.as_deref().unwrap_or(""),
+    )
+    .await
+    {
         Ok(dir) => dir,
         Err(err) => {
             return ExternalShadowOutcome::Finished(
-                BenchmarkPassResult {
+                Box::new(BenchmarkPassResult {
                     pass_id: pass.id.clone(),
                     graphics_backend: pass.graphics_backend,
                     succeeded: false,
@@ -1677,7 +1799,7 @@ async fn run_external_shadow_pass_inner(
                     notes: vec![format!("Failed to resolve shadow mods dir: {err:#}")],
                     isolated_log_url: None,
                     f3_debug_lines: Vec::new(),
-                },
+                }),
                 0,
             );
         }
@@ -1709,7 +1831,7 @@ async fn run_external_shadow_pass_inner(
         Err(()) => return ExternalShadowOutcome::Cancelled,
         Ok(Err(err)) => {
             return ExternalShadowOutcome::Finished(
-                BenchmarkPassResult {
+                Box::new(BenchmarkPassResult {
                     pass_id: pass.id.clone(),
                     graphics_backend: pass.graphics_backend,
                     succeeded: false,
@@ -1717,13 +1839,13 @@ async fn run_external_shadow_pass_inner(
                     notes: vec![format!("Cross-client file mount task panicked: {err}")],
                     isolated_log_url: None,
                     f3_debug_lines: Vec::new(),
-                },
+                }),
                 0,
             );
         }
         Ok(Ok(Err(err))) => {
             return ExternalShadowOutcome::Finished(
-                BenchmarkPassResult {
+                Box::new(BenchmarkPassResult {
                     pass_id: pass.id.clone(),
                     graphics_backend: pass.graphics_backend,
                     succeeded: false,
@@ -1733,7 +1855,7 @@ async fn run_external_shadow_pass_inner(
                     )],
                     isolated_log_url: None,
                     f3_debug_lines: Vec::new(),
-                },
+                }),
                 0,
             );
         }
@@ -1861,7 +1983,7 @@ async fn run_external_shadow_pass_inner(
             )
             .await;
             return ExternalShadowOutcome::Finished(
-                BenchmarkPassResult {
+                Box::new(BenchmarkPassResult {
                     pass_id: pass.id.clone(),
                     graphics_backend: pass.graphics_backend,
                     succeeded: false,
@@ -1869,7 +1991,7 @@ async fn run_external_shadow_pass_inner(
                     notes: vec![format!("Cross-client shadow pass launch failed: {err:#}")],
                     isolated_log_url: log_url,
                     f3_debug_lines: Vec::new(),
-                },
+                }),
                 elapsed_secs,
             );
         }
@@ -1914,7 +2036,7 @@ async fn run_external_shadow_pass_inner(
     }
 
     let elapsed_secs = pass_start.elapsed().as_secs();
-    let (mut pass_result, _, _, _) = collect_finished_pass_result(
+    let (mut pass_result, _, _, _, _) = collect_finished_pass_result(
         PassCollectionParams {
             game_dir: &shadow_game_dir,
             cluster: shadow_cluster,
@@ -1939,7 +2061,7 @@ async fn run_external_shadow_pass_inner(
     copied_runtime_notes.extend(pass_result.notes);
     pass_result.notes = copied_runtime_notes;
 
-    ExternalShadowOutcome::Finished(pass_result, elapsed_secs)
+    ExternalShadowOutcome::Finished(Box::new(pass_result), elapsed_secs)
 }
 
 async fn cleanup_shadow_cluster(
@@ -2166,7 +2288,13 @@ struct PassCollectionParams<'a> {
 async fn collect_finished_pass_result(
     params: PassCollectionParams<'_>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> (BenchmarkPassResult, Option<String>, Option<String>, Option<f32>) {
+) -> (
+    BenchmarkPassResult,
+    Option<String>,
+    Option<String>,
+    Option<f32>,
+    Option<f32>,
+) {
     let PassCollectionParams {
         game_dir,
         cluster,
@@ -2221,11 +2349,19 @@ async fn collect_finished_pass_result(
         spark_report_url: primary_spark.clone(),
         avg_fps: recorded.as_ref().and_then(|m| m.avg_fps),
         one_percent_low_fps: recorded.as_ref().and_then(|m| m.one_percent_low_fps),
+        zero_point_one_percent_low_fps: recorded
+            .as_ref()
+            .and_then(|m| m.zero_point_one_percent_low_fps),
+        frame_time_p95_ms: recorded.as_ref().and_then(|m| m.frame_time_p95_ms),
+        frame_time_p99_ms: recorded.as_ref().and_then(|m| m.frame_time_p99_ms),
+        stutter_count_33ms: recorded.as_ref().and_then(|m| m.stutter_count_33ms),
+        stutter_count_50ms: recorded.as_ref().and_then(|m| m.stutter_count_50ms),
         mspt_avg: recorded.as_ref().and_then(|m| m.mspt_avg),
         gc_pause_ms_max: recorded.as_ref().and_then(|m| m.gc_pause_ms_max),
         peak_heap_mb: recorded.as_ref().and_then(|m| m.peak_heap_mb),
     };
     let recorded_avg_fps = telemetry.avg_fps;
+    let recorded_low_fps = telemetry.one_percent_low_fps;
     let f3_debug_lines = recorded.map_or_else(Vec::new, |m| m.f3_debug_lines);
 
     let result = BenchmarkPassResult {
@@ -2238,7 +2374,13 @@ async fn collect_finished_pass_result(
         f3_debug_lines,
     };
 
-    (result, primary_spark, isolated_log_url, recorded_avg_fps)
+    (
+        result,
+        primary_spark,
+        isolated_log_url,
+        recorded_avg_fps,
+        recorded_low_fps,
+    )
 }
 
 async fn read_pass_log_and_spark_urls(
@@ -2246,16 +2388,37 @@ async fn read_pass_log_and_spark_urls(
     cluster: &Cluster,
     launch_wall_time: Option<SystemTime>,
 ) -> (Option<String>, Vec<String>) {
-    let latest_log_path = game_dir.join("logs").join("latest.log");
-    let latest_is_fresh = is_log_fresh_since_launch(&latest_log_path, launch_wall_time);
-    let latest_text = if latest_is_fresh {
-        tokio::fs::read_to_string(&latest_log_path)
-            .await
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    } else {
-        None
-    };
+    let mut candidate_logs = Vec::new();
+    if let Ok(cluster_dir) = cluster.dir() {
+        candidate_logs.push(cluster_dir.join("logs").join("latest.log"));
+    }
+    let game_log = game_dir.join("logs").join("latest.log");
+    if !candidate_logs.contains(&game_log) {
+        candidate_logs.push(game_log);
+    }
+
+    let mut best_latest: Option<(SystemTime, String)> = None;
+    for path in candidate_logs {
+        if !is_log_fresh_since_launch(&path, launch_wall_time) {
+            continue;
+        }
+        let Ok(text) = tokio::fs::read_to_string(&path).await else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let modified = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if best_latest
+            .as_ref()
+            .is_none_or(|(prev_mod, _)| modified > *prev_mod)
+        {
+            best_latest = Some((modified, text));
+        }
+    }
+    let latest_text = best_latest.map(|(_, text)| text);
     let output_text = match cluster_output_log(cluster) {
         Ok(path) => tokio::fs::read_to_string(&path)
             .await
@@ -2561,17 +2724,108 @@ async fn wait_for_game_exit(
     }
 }
 
-fn resolve_active_mods_dir(
+fn strip_conflicting_shadow_jvm_args(raw: &str) -> Option<String> {
+    let kept: Vec<&str> = raw
+        .split_whitespace()
+        .filter(|tok| {
+            let unquoted = tok.trim_matches('"');
+            let lower = unquoted.to_ascii_lowercase();
+            !(lower.starts_with("-dfabric.modsfolder=")
+                || lower.starts_with("-dfabric.addmods=")
+                || lower.starts_with("-dloader.addmods="))
+        })
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(" "))
+}
+
+async fn resolve_active_mods_dir(
+    state: &Arc<LauncherState>,
     cluster: &Cluster,
     game_dir: &Path,
     custom_args: &str,
 ) -> LauncherResult<PathBuf> {
-    if uses_cluster_mods_folder(cluster.mc_loader, cluster.mc_loader_version.as_deref(), custom_args)
-    {
+    let effective_loader_version = if let Some(pinned) = cluster.mc_loader_version.clone() {
+        Some(pinned)
+    } else if matches!(cluster.mc_loader, GameLoader::Fabric | GameLoader::Ornithe) {
+        match crate::clusters::prepare::resolved_loader_version(state, cluster).await {
+            Ok(Some(resolved)) => Some(resolved),
+            _ if cluster.dir().ok().is_some_and(|d| d.join("mods").is_dir())
+                || !cluster.is_isolated() =>
+            {
+                Some("0.18.0".to_string())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if uses_cluster_mods_folder(
+        cluster.mc_loader,
+        effective_loader_version.as_deref(),
+        custom_args,
+    ) {
         Ok(paths::cluster_mods_dir(&cluster.folder_name)?)
     } else {
         Ok(game_dir.join(ContentType::Mod.folder_name()))
     }
+}
+
+async fn write_diagnostics_graphics_backend(
+    game_dir: &Path,
+    backend: GraphicsBackend,
+    mc_data_version: Option<i32>,
+) -> std::io::Result<()> {
+    if write_graphics_backend(game_dir, backend).await.is_ok() {
+        return Ok(());
+    }
+
+    let options_path = game_dir.join("options.txt");
+    let existing = match tokio::fs::read_to_string(&options_path).await {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
+    let line_ending = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let serialized = serde_json::to_string(&backend).map_err(std::io::Error::other)?;
+    let target_backend_line = format!("preferredGraphicsBackend:{serialized}");
+
+    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    let mut found_backend = false;
+    let mut found_version = false;
+
+    for line in &mut lines {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("preferredGraphicsBackend:") {
+            *line = target_backend_line.clone();
+            found_backend = true;
+        } else if let Some(raw_ver) = trimmed.strip_prefix("version:") {
+            found_version = true;
+            if let Some(dv) = mc_data_version
+                && raw_ver.trim().parse::<i32>().is_ok_and(|cur| cur < dv)
+            {
+                *line = format!("version:{dv}");
+            }
+        }
+    }
+
+    if !found_version
+        && let Some(dv) = mc_data_version
+    {
+        lines.insert(0, format!("version:{dv}"));
+    }
+    if !found_backend {
+        lines.push(target_backend_line);
+    }
+
+    let mut output = lines.join(line_ending);
+    if !output.is_empty() {
+        output.push_str(line_ending);
+    }
+    if let Some(parent) = options_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(&options_path, output).await
 }
 
 async fn collect_cluster_mods(
@@ -3666,5 +3920,64 @@ mod tests {
         assert!((p0 - (20.0 + 0.35 * 22.0)).abs() < 0.01);
         assert!(p_mid > p0 && p_mid < p_cap);
         assert!((p_cap - (20.0 + 0.90 * 22.0)).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn write_diagnostics_graphics_backend_handles_missing_and_outdated_options_txt() {
+        let dir = polyio::tempdir().await.unwrap();
+        let game_dir = dir.dir_path();
+
+        // Missing options.txt: writes both version:<dv> and preferredGraphicsBackend:"vulkan"
+        write_diagnostics_graphics_backend(game_dir, GraphicsBackend::Vulkan, Some(5023))
+            .await
+            .unwrap();
+        let content = tokio::fs::read_to_string(game_dir.join("options.txt"))
+            .await
+            .unwrap();
+        assert!(content.contains("version:5023"));
+        assert!(content.contains("preferredGraphicsBackend:\"vulkan\""));
+
+        // Outdated options.txt without preferredGraphicsBackend: upgrades version & inserts key
+        tokio::fs::write(
+            game_dir.join("options.txt"),
+            "version:4671\r\nfov:0.0\r\n",
+        )
+        .await
+        .unwrap();
+        write_diagnostics_graphics_backend(game_dir, GraphicsBackend::OpenGl, Some(5023))
+            .await
+            .unwrap();
+        let updated = tokio::fs::read_to_string(game_dir.join("options.txt"))
+            .await
+            .unwrap();
+        assert!(updated.contains("version:5023\r\n"));
+        assert!(updated.contains("preferredGraphicsBackend:\"opengl\""));
+    }
+
+    #[test]
+    fn strip_conflicting_shadow_jvm_args_removes_loader_overrides() {
+        let raw = "-XX:+UseZGC -Dfabric.modsFolder=C:/old/mods -Dfabric.addMods=foo.jar -Dloader.addMods=bar.jar -Dsome.flag=1";
+        let cleaned = strip_conflicting_shadow_jvm_args(raw).expect("non-empty args");
+        assert_eq!(cleaned, "-XX:+UseZGC -Dsome.flag=1");
+        assert_eq!(
+            strip_conflicting_shadow_jvm_args("-Dfabric.modsFolder=C:/only"),
+            None
+        );
+    }
+
+    #[test]
+    fn active_diagnostics_game_dir_tracks_shared_directory_conflicts() {
+        let shared = PathBuf::from(r"C:\Test\SharedMinecraft");
+        register_diagnostics_game_dir(91001, shared.clone());
+        assert_eq!(is_diagnostics_active_game_dir(&shared, None), Some(91001));
+        assert_eq!(is_diagnostics_active_game_dir(&shared, Some(91001)), None);
+        assert_eq!(
+            is_diagnostics_active_game_dir(Path::new("C:/test/sharedminecraft/"), Some(91002)),
+            Some(91001)
+        );
+        if let Ok(mut guard) = active_diagnostics_game_dirs().lock() {
+            guard.remove(&91001);
+        }
+        assert_eq!(is_diagnostics_active_game_dir(&shared, None), None);
     }
 }

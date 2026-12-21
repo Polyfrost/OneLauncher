@@ -591,14 +591,21 @@ public final class BenchRuntime {
                 }
             }
 
-            // 3. DatapackLoadFailureScreen -> safeModeCallback.run()
-            if (clsName.endsWith("DatapackLoadFailureScreen")) {
-                Field f = findAccessibleField(screen.getClass(), "safeModeCallback");
+            // 3. DatapackLoadFailureScreen / net.minecraft.class_5346 -> safeModeCallback.run()
+            if (clsName.endsWith("DatapackLoadFailureScreen") || clsName.endsWith("class_5346")) {
+                Field f =
+                        findAccessibleField(
+                                screen.getClass(),
+                                "safeModeCallback",
+                                "field_46860",
+                                "field_25266");
                 Object cb = f != null ? f.get(screen) : null;
                 if (cb instanceof Runnable) {
                     clickedScreens.add(screen);
                     System.out.println(
-                            "[OneClient-Diag] Bypassing DatapackLoadFailureScreen -> Safe Mode");
+                            "[OneClient-Diag] Bypassing DatapackLoadFailureScreen ("
+                                    + screen.getClass().getSimpleName()
+                                    + ") -> Safe Mode");
                     ((Runnable) cb).run();
                     return true;
                 }
@@ -874,15 +881,47 @@ public final class BenchRuntime {
 
             Double avgFps = null;
             Double onePercentLow = null;
+            Double zeroPointOnePercentLow = null;
+            Double frameTimeP95Ms = null;
+            Double frameTimeP99Ms = null;
+            Long stutter33ms = null;
+            Long stutter50ms = null;
             if (frameSampleCount >= 10) {
                 double totalSampleNs = 0.0;
+                long s33 = 0L;
+                long s50 = 0L;
                 for (int i = 0; i < frameSampleCount; i++) {
-                    totalSampleNs += frameTimesNs[i];
+                    long delta = frameTimesNs[i];
+                    totalSampleNs += delta;
+                    if (delta > 33_333_333L) {
+                        s33++;
+                        if (delta > 50_000_000L) {
+                            s50++;
+                        }
+                    }
                 }
+                stutter33ms = Long.valueOf(s33);
+                stutter50ms = Long.valueOf(s50);
                 if (totalSampleNs > 0.0) {
                     avgFps = frameSampleCount / (totalSampleNs / 1_000_000_000.0);
+                    long[] sorted = Arrays.copyOf(frameTimesNs, frameSampleCount);
+                    Arrays.sort(sorted);
+                    onePercentLow =
+                            computeTimeWeightedTailLowFps(
+                                    sorted, frameSampleCount, totalSampleNs, 0.01);
+                    zeroPointOnePercentLow =
+                            computeTimeWeightedTailLowFps(
+                                    sorted, frameSampleCount, totalSampleNs, 0.001);
+                    if (onePercentLow != null && zeroPointOnePercentLow != null) {
+                        zeroPointOnePercentLow =
+                                Double.valueOf(
+                                        Math.min(
+                                                onePercentLow.doubleValue(),
+                                                zeroPointOnePercentLow.doubleValue()));
+                    }
+                    frameTimeP95Ms = computePercentileFrameTimeMs(sorted, frameSampleCount, 0.95);
+                    frameTimeP99Ms = computePercentileFrameTimeMs(sorted, frameSampleCount, 0.99);
                 }
-                onePercentLow = computeTimeWeightedOnePercentLowFps(frameTimesNs, frameSampleCount);
             } else if (captureFrameCount > 0 && elapsedSecs > 0.5) {
                 avgFps = captureFrameCount / elapsedSecs;
             } else {
@@ -904,6 +943,17 @@ public final class BenchRuntime {
             sb.append("  \"frames_sampled\": ").append(captureFrameCount).append(",\n");
             sb.append("  \"avg_fps\": ").append(fmtOpt(avgFps)).append(",\n");
             sb.append("  \"one_percent_low_fps\": ").append(fmtOpt(onePercentLow)).append(",\n");
+            sb.append("  \"zero_point_one_percent_low_fps\": ")
+                    .append(fmtOpt(zeroPointOnePercentLow))
+                    .append(",\n");
+            sb.append("  \"frame_time_p95_ms\": ").append(fmtOpt(frameTimeP95Ms)).append(",\n");
+            sb.append("  \"frame_time_p99_ms\": ").append(fmtOpt(frameTimeP99Ms)).append(",\n");
+            sb.append("  \"stutter_count_33ms\": ")
+                    .append(stutter33ms == null ? "null" : stutter33ms)
+                    .append(",\n");
+            sb.append("  \"stutter_count_50ms\": ")
+                    .append(stutter50ms == null ? "null" : stutter50ms)
+                    .append(",\n");
             sb.append("  \"mspt_avg\": ").append(fmtOpt(msptAvg)).append(",\n");
             sb.append("  \"gc_pause_ms_max\": ").append(fmtOpt(gcMax)).append(",\n");
             sb.append("  \"peak_heap_mb\": ")
@@ -928,6 +978,16 @@ public final class BenchRuntime {
                             + fmtOpt(avgFps)
                             + ", 1%Low="
                             + fmtOpt(onePercentLow)
+                            + ", 0.1%Low="
+                            + fmtOpt(zeroPointOnePercentLow)
+                            + ", p95="
+                            + fmtOpt(frameTimeP95Ms)
+                            + "ms, p99="
+                            + fmtOpt(frameTimeP99Ms)
+                            + "ms, stutters33="
+                            + stutter33ms
+                            + ", stutters50="
+                            + stutter50ms
                             + ", mspt="
                             + fmtOpt(msptAvg)
                             + ", f3Lines="
@@ -939,6 +999,15 @@ public final class BenchRuntime {
     }
 
     public static Double computeTimeWeightedOnePercentLowFps(long[] samples, int count) {
+        return computeTimeWeightedTailLowFps(samples, count, 0.01);
+    }
+
+    public static Double computeTimeWeightedZeroPointOnePercentLowFps(long[] samples, int count) {
+        return computeTimeWeightedTailLowFps(samples, count, 0.001);
+    }
+
+    private static Double computeTimeWeightedTailLowFps(
+            long[] samples, int count, double tailFraction) {
         if (samples == null || count < 10 || count > samples.length) {
             return null;
         }
@@ -951,18 +1020,25 @@ public final class BenchRuntime {
         if (totalSampleNs <= 0.0) {
             return null;
         }
-        double avgFps = count / (totalSampleNs / 1_000_000_000.0);
         long[] sorted = Arrays.copyOf(samples, count);
         Arrays.sort(sorted);
+        return computeTimeWeightedTailLowFps(sorted, count, totalSampleNs, tailFraction);
+    }
 
-        double targetTailNs = totalSampleNs * 0.01;
+    private static Double computeTimeWeightedTailLowFps(
+            long[] sortedAscNs, int count, double totalSampleNs, double tailFraction) {
+        if (sortedAscNs == null || count < 10 || count > sortedAscNs.length || totalSampleNs <= 0.0) {
+            return null;
+        }
+        double avgFps = count / (totalSampleNs / 1_000_000_000.0);
+        double targetTailNs = totalSampleNs * tailFraction;
         if (targetTailNs <= 0.0) {
             return null;
         }
         double remainingNs = targetTailNs;
         double weightedFrames = 0.0;
         for (int i = count - 1; i >= 0 && remainingNs > 0.0; i--) {
-            double d = (double) sorted[i];
+            double d = (double) sortedAscNs[i];
             if (d <= 0.0) {
                 continue;
             }
@@ -979,6 +1055,15 @@ public final class BenchRuntime {
         }
         double lowFps = weightedFrames / (targetTailNs / 1_000_000_000.0);
         return Double.valueOf(Math.min(avgFps, lowFps));
+    }
+
+    private static Double computePercentileFrameTimeMs(
+            long[] sortedAscNs, int count, double quantile) {
+        if (sortedAscNs == null || count <= 0 || count > sortedAscNs.length) {
+            return null;
+        }
+        int idx = Math.min(count - 1, Math.max(0, (int) Math.ceil(quantile * count) - 1));
+        return Double.valueOf(sortedAscNs[idx] / 1_000_000.0);
     }
 
     private static void triggerCleanStop(Object mc) {

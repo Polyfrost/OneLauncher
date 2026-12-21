@@ -46,6 +46,16 @@ pub struct RecordedPassTelemetry {
     #[serde(default)]
     pub one_percent_low_fps: Option<f32>,
     #[serde(default)]
+    pub zero_point_one_percent_low_fps: Option<f32>,
+    #[serde(default)]
+    pub frame_time_p95_ms: Option<f32>,
+    #[serde(default)]
+    pub frame_time_p99_ms: Option<f32>,
+    #[serde(default)]
+    pub stutter_count_33ms: Option<u32>,
+    #[serde(default)]
+    pub stutter_count_50ms: Option<u32>,
+    #[serde(default)]
     pub mspt_avg: Option<f32>,
     #[serde(default)]
     pub gc_pause_ms_max: Option<f32>,
@@ -311,25 +321,52 @@ mod tests {
         assert!(entries.contains(&"oneclient/diag/BenchRuntime.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/mixin/BackupConfirmScreenMixin.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/mixin/BackupConfirmIntermediaryMixin.class".to_string()));
+        assert!(entries.contains(&"oneclient/diag/mixin/DatapackLoadFailureIntermediaryMixin.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/mixin/MinecraftBenchMixin.class".to_string()));
         assert!(entries.contains(&"oneclient/diag/mixin/MinecraftIntermediaryBenchMixin.class".to_string()));
+        assert!(
+            !entries.iter().any(|e| e.starts_with("net/minecraft/")),
+            "compile-time stubs must never be packaged into the runtime JAR"
+        );
 
-        let manifest: String = futures_lite::future::block_on(async {
+        let (manifest, premain_major, runtime_major) = futures_lite::future::block_on(async {
             let mut reader = ZipFileReader::new(futures_lite::io::Cursor::new(BENCHMARK_AGENT_JAR_BYTES))
                 .await
                 .unwrap();
-            let idx = reader
-                .file()
-                .entries()
-                .iter()
-                .position(|e| e.filename().as_bytes() == b"META-INF/MANIFEST.MF")
-                .unwrap();
-            let mut er = reader.reader_with_entry(idx).await.unwrap();
-            let mut out = Vec::new();
-            er.read_to_end_checked(&mut out).await.unwrap();
-            String::from_utf8(out).unwrap()
+            let read_entry = |reader: &mut ZipFileReader<futures_lite::io::Cursor<&[u8]>>, name: &str| {
+                reader
+                    .file()
+                    .entries()
+                    .iter()
+                    .position(|e| e.filename().as_bytes() == name.as_bytes())
+                    .unwrap_or_else(|| panic!("missing entry {name}"))
+            };
+            let manifest_idx = read_entry(&mut reader, "META-INF/MANIFEST.MF");
+            let mut er = reader.reader_with_entry(manifest_idx).await.unwrap();
+            let mut manifest_bytes = Vec::new();
+            er.read_to_end_checked(&mut manifest_bytes).await.unwrap();
+            drop(er);
+
+            let premain_idx = read_entry(&mut reader, "oneclient/diag/BenchAgentPremain.class");
+            let mut er = reader.reader_with_entry(premain_idx).await.unwrap();
+            let mut premain_bytes = Vec::new();
+            er.read_to_end_checked(&mut premain_bytes).await.unwrap();
+            drop(er);
+
+            let runtime_idx = read_entry(&mut reader, "oneclient/diag/BenchRuntime.class");
+            let mut er = reader.reader_with_entry(runtime_idx).await.unwrap();
+            let mut runtime_bytes = Vec::new();
+            er.read_to_end_checked(&mut runtime_bytes).await.unwrap();
+
+            (
+                String::from_utf8(manifest_bytes).unwrap(),
+                u16::from_be_bytes([premain_bytes[6], premain_bytes[7]]),
+                u16::from_be_bytes([runtime_bytes[6], runtime_bytes[7]]),
+            )
         });
         assert!(manifest.contains("Premain-Class: oneclient.diag.BenchAgentPremain"));
+        assert_eq!(premain_major, 52, "BenchAgentPremain must target Java 8 (classfile v52)");
+        assert_eq!(runtime_major, 61, "BenchRuntime must target Java 17 (classfile v61)");
     }
 
     #[test]

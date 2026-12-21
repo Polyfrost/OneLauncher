@@ -209,6 +209,16 @@ pub struct SparkTelemetrySummary {
     pub spark_report_url: Option<String>,
     pub avg_fps: Option<f32>,
     pub one_percent_low_fps: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_point_one_percent_low_fps: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_time_p95_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_time_p99_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stutter_count_33ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stutter_count_50ms: Option<u32>,
     pub mspt_avg: Option<f32>,
     pub gc_pause_ms_max: Option<f32>,
     pub peak_heap_mb: Option<u32>,
@@ -416,6 +426,31 @@ pub fn build_benchmark_plan(
         skipped_pass_notes.push(
             "Skipped External mods disabled pass: no external (user-added online or local) mods are currently enabled.".to_string(),
         );
+    }
+
+    if matches!(
+        config.mode,
+        BenchmarkMode::Standard | BenchmarkMode::AdvancedDiagnostics
+    ) {
+        let mut retained: Vec<BenchmarkPass> = Vec::with_capacity(base_passes.len());
+        let mut seen_signatures: Vec<(GraphicsBackend, Vec<String>, String)> = Vec::new();
+        for pass in base_passes {
+            let mut sorted_enabled = pass.enabled_mods.clone();
+            sorted_enabled.sort();
+            if let Some((_, _, earlier_label)) = seen_signatures
+                .iter()
+                .find(|(backend, enabled, _)| *backend == pass.graphics_backend && *enabled == sorted_enabled)
+            {
+                skipped_pass_notes.push(format!(
+                    "Skipped {}: active mod set is identical to {} (no additional mods in excluded categories were enabled).",
+                    pass.label, earlier_label
+                ));
+                continue;
+            }
+            seen_signatures.push((pass.graphics_backend, sorted_enabled, pass.label.clone()));
+            retained.push(pass);
+        }
+        base_passes = retained;
     }
 
     for (idx, pass) in base_passes.iter_mut().enumerate() {
@@ -1223,5 +1258,60 @@ mod tests {
         assert!(vk_pass.enabled_mods.contains(&"artifact:dddd4444".to_string()));
         assert!(vk_pass.disabled_mods.contains(&"artifact:bbbb2222".to_string()));
         assert!(vk_pass.disabled_mods.contains(&"artifact:cccc3333".to_string()));
+    }
+
+    #[test]
+    fn auto_skips_redundant_standard_and_advanced_passes_with_identical_mod_sets() {
+        let igpu = hardware(GpuTopology::IntegratedOnly);
+        let core_only = vec![
+            ModEntry {
+                id: "artifact:sodium".to_string(),
+                name: "Sodium".to_string(),
+                file_name: "sodium.jar".to_string(),
+                enabled: true,
+                category: ModCategory::CorePerformance,
+                pinned_for_benchmark: false,
+                is_external: false,
+                provided_mod_ids: vec!["sodium".to_string()],
+                required_dependencies: Vec::new(),
+            },
+            ModEntry {
+                id: "artifact:spark".to_string(),
+                name: "spark".to_string(),
+                file_name: "spark.jar".to_string(),
+                enabled: true,
+                category: ModCategory::Utility,
+                pinned_for_benchmark: true,
+                is_external: false,
+                provided_mod_ids: vec!["spark".to_string()],
+                required_dependencies: Vec::new(),
+            },
+        ];
+
+        let std_plan = build_benchmark_plan(
+            &igpu,
+            &core_only,
+            &BenchmarkRunConfig {
+                mode: BenchmarkMode::Standard,
+                api_toggle: GraphicsApiTestToggle::KeepDefault,
+                mc_version: Some("26.3".to_string()),
+                ..BenchmarkRunConfig::default()
+            },
+        );
+        assert_eq!(std_plan.passes.len(), 1);
+        assert_eq!(std_plan.skipped_pass_notes.len(), 2);
+
+        let adv_plan = build_benchmark_plan(
+            &igpu,
+            &core_only,
+            &BenchmarkRunConfig {
+                mode: BenchmarkMode::AdvancedDiagnostics,
+                api_toggle: GraphicsApiTestToggle::KeepDefault,
+                mc_version: Some("26.3".to_string()),
+                ..BenchmarkRunConfig::default()
+            },
+        );
+        assert_eq!(adv_plan.passes.len(), 1);
+        assert_eq!(adv_plan.skipped_pass_notes.len(), 4);
     }
 }

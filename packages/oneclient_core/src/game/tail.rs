@@ -187,15 +187,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_library_keeps_the_uncensored_folder() {
+    async fn a_missing_java_file_keeps_its_uncensored_path() {
         let mut h = Harness::new().await;
         oneclient_cluster::logs::censor_username("TailPathOwner");
-        let bin = if cfg!(windows) {
-            r"C:\Users\TailPathOwner\jdk\bin"
-        } else {
-            "/home/TailPathOwner/jdk/bin"
-        };
-        let line = format!("java.lang.UnsatisfiedLinkError: no awt in system library path: {bin}");
+        let file = "TailPathOwner-jdk/lib/tzdb.dat";
+        let line = format!("java.io.FileNotFoundException: /home/me/metadata/java/{file}");
         let watch = CrashWatch::new();
 
         emit(7, &line, &h.events, None, &watch).await;
@@ -203,10 +199,7 @@ mod tests {
         assert!(!h.drain()[0].contains("TailPathOwner"));
         assert_eq!(
             watch.missing_java_file(),
-            Some(oneclient_java::MissingJavaFile::Library {
-                name: "awt".to_string(),
-                searched: vec![PathBuf::from(bin)]
-            })
+            Some(oneclient_java::MissingJavaFile::File(PathBuf::from(file)))
         );
     }
 

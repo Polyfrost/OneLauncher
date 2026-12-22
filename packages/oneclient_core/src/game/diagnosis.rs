@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -337,14 +337,36 @@ fn is_vm_option_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+const JDK_LIBRARIES: &[&str] = &[
+    "awt",
+    "dcpr",
+    "fontmanager",
+    "freetype",
+    "jawt",
+    "jpeg",
+    "jsound",
+    "jsoundalsa",
+    "jsoundds",
+    "kcms",
+    "lcms",
+    "management",
+    "mlib_image",
+    "net",
+    "nio",
+    "osx",
+    "osxapp",
+    "osxui",
+    "prefs",
+    "sunmscapi",
+    "t2k",
+    "zip",
+];
+
 #[must_use]
 pub fn missing_java_file(line: &str) -> Option<MissingJavaFile> {
-    if let Some(found) = missing_system_library(line) {
-        return Some(found);
-    }
-    let path = file_not_found(line)?;
-    let java_dir = oneclient_common::paths::java_dir().ok()?;
-    lies_in(path, &java_dir).then(|| MissingJavaFile::File(PathBuf::from(path)))
+    missing_library(line).or_else(|| {
+        file_in_java_dir(file_not_found(line)?).map(|path| MissingJavaFile::File(path.into()))
+    })
 }
 
 fn file_not_found(line: &str) -> Option<&str> {
@@ -365,33 +387,26 @@ fn file_not_found(line: &str) -> Option<&str> {
     (!path.is_empty()).then_some(path)
 }
 
-fn lies_in(path: &str, dir: &Path) -> bool {
-    let normal = |text: &str| text.replace('\\', "/").trim_end_matches('/').to_lowercase();
-    let dir = normal(&dir.to_string_lossy());
-    normal(path)
-        .strip_prefix(&dir)
-        .is_some_and(|rest| rest.starts_with('/'))
+/// The part before the java dir can hold a user name the log's encoding garbled
+fn file_in_java_dir(path: &str) -> Option<&str> {
+    const JAVA_DIR: &str = "/metadata/java/";
+    let start = path
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .rfind(JAVA_DIR)?;
+    Some(&path[start + JAVA_DIR.len()..]).filter(|rest| !rest.is_empty())
 }
 
-fn missing_system_library(line: &str) -> Option<MissingJavaFile> {
-    let (head, tail) = line.split_once(" in system library path: ")?;
-    let library = head.rsplit_once("no ")?.1;
-    if library.is_empty()
-        || !library
+fn missing_library(line: &str) -> Option<MissingJavaFile> {
+    let (_, tail) = line.split_once("UnsatisfiedLinkError: no ")?;
+    let (library, rest) = tail.split_once(" in ")?;
+    let bundled = rest.starts_with("system library path: ")
+        || (rest.starts_with("java.library.path") && JDK_LIBRARIES.contains(&library));
+    let valid = !library.is_empty()
+        && library
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
-        return None;
-    }
-
-    let searched = tail.split(" [in thread ").next().unwrap_or(tail).trim();
-    let dirs: Vec<PathBuf> = std::env::split_paths(searched)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .collect();
-    (!dirs.is_empty()).then(|| MissingJavaFile::Library {
-        name: library.to_string(),
-        searched: dirs,
-    })
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    (bundled && valid).then(|| MissingJavaFile::Library(library.to_string()))
 }
 
 #[must_use]
@@ -1228,6 +1243,8 @@ impl CrashWatch {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -1248,60 +1265,76 @@ mod tests {
         assert_eq!(file_not_found(&bare), Some(unix));
         assert_eq!(file_not_found("[main/INFO]: Loading Minecraft"), None);
 
-        assert!(lies_in(
-            windows,
-            Path::new(r"c:\users\pc\appdata\roaming\Polyfrost\OneClient\metadata\java\")
-        ));
-        assert!(lies_in(
-            unix,
-            Path::new("/home/me/.local/share/OneClient/metadata/java")
-        ));
-
-        let config = r"C:\Users\PC\AppData\Roaming\Polyfrost\OneClient\clusters\1.21.11\config\sodium-options.json";
-        let config_line = format!(
-            "java.io.FileNotFoundException: {config} (The system cannot find the file specified)"
+        assert_eq!(
+            missing_java_file(&windows_line),
+            Some(MissingJavaFile::File(PathBuf::from(
+                r"microsoft-jdk-25.0.5.0.2-windows-x64\jdk-25.0.5.0.2+1\lib\tzdb.dat"
+            )))
         );
-        assert_eq!(file_not_found(&config_line), Some(config));
-        let java_dir = Path::new(r"C:\Users\PC\AppData\Roaming\Polyfrost\OneClient\metadata\java");
-        assert!(!lies_in(config, java_dir));
-        assert!(!lies_in(
+        assert_eq!(
+            file_in_java_dir(unix),
+            Some("zulu21-1/zulu21.0.12/lib/tzdb.dat")
+        );
+        assert_eq!(
+            file_in_java_dir(
+                "C:\\Users\\J\u{fffd}rg\\OneClient\\Metadata\\Java\\zulu21-1\\lib\\tzdb.dat"
+            ),
+            Some(r"zulu21-1\lib\tzdb.dat")
+        );
+
+        for other in [
+            r"C:\Users\PC\AppData\Roaming\Polyfrost\OneClient\clusters\1.21.11\config\sodium-options.json",
             r"C:\Users\PC\AppData\Roaming\Polyfrost\OneClient\metadata\javafx\lib\tzdb.dat",
-            java_dir
-        ));
-        assert!(!lies_in(
             "/usr/lib/jvm/java-25/lib/tzdb.dat",
-            Path::new("/home/me/.local/share/OneClient/metadata/java")
-        ));
+        ] {
+            assert_eq!(file_in_java_dir(other), None);
+        }
     }
 
     #[test]
-    fn a_missing_jdk_library_names_the_library_and_folder() {
-        let bin = if cfg!(windows) {
-            r"C:\Users\me\AppData\Roaming\Polyfrost\OneClient\metadata\java\jdk 25\bin"
-        } else {
-            "/home/me/.local/share/OneClient/metadata/java/jdk 25/bin"
-        };
+    fn java_8_names_a_missing_jdk_library_without_a_folder() {
+        for (line, library) in [
+            (
+                "Exception in thread \"main\" java.lang.UnsatisfiedLinkError: no nio in java.library.path",
+                "nio",
+            ),
+            (
+                "java.lang.UnsatisfiedLinkError: no awt in java.library.path",
+                "awt",
+            ),
+        ] {
+            assert_eq!(
+                missing_java_file(line),
+                Some(MissingJavaFile::Library(library.to_string()))
+            );
+        }
+        for line in [
+            "java.lang.UnsatisfiedLinkError: no lwjgl in java.library.path",
+            "java.lang.UnsatisfiedLinkError: no lwjgl64 in java.library.path",
+            "java.lang.UnsatisfiedLinkError: no jinput-dx8_64 in java.library.path",
+        ] {
+            assert_eq!(missing_java_file(line), None);
+        }
+    }
+
+    #[test]
+    fn a_missing_jdk_library_is_named() {
+        let bin = "C:\\Users\\J\u{fffd}rg\\OneClient\\metadata\\java\\jdk 25\\bin";
         let plain = format!("java.lang.UnsatisfiedLinkError: no awt in system library path: {bin}");
         let nested = format!(
             "Caused by: java.lang.ExceptionInInitializerError: Exception java.lang.UnsatisfiedLinkError: no extnet in system library path: {bin} [in thread \"Render thread\"]"
         );
 
         assert_eq!(
-            missing_system_library(&plain),
-            Some(MissingJavaFile::Library {
-                name: "awt".to_string(),
-                searched: vec![PathBuf::from(bin)]
-            })
+            missing_java_file(&plain),
+            Some(MissingJavaFile::Library("awt".to_string()))
         );
         assert_eq!(
-            missing_system_library(&nested),
-            Some(MissingJavaFile::Library {
-                name: "extnet".to_string(),
-                searched: vec![PathBuf::from(bin)]
-            })
+            missing_java_file(&nested),
+            Some(MissingJavaFile::Library("extnet".to_string()))
         );
         assert_eq!(
-            missing_system_library(
+            missing_java_file(
                 "java.lang.UnsatisfiedLinkError: no lwjgl in java.library.path: /tmp"
             ),
             None

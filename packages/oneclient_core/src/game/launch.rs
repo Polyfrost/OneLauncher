@@ -780,7 +780,11 @@ async fn start(
     // start can tell whether the game is still playing
     if let (Some(recorder), Some(pid)) = (recorder.as_ref(), pid) {
         recorder
-            .record_process(pid, crate::game::process_start_time(pid))
+            .record_process(
+                pid,
+                crate::game::process_start_time(pid),
+                &java.absolute_path,
+            )
             .await;
     }
 
@@ -852,17 +856,7 @@ async fn start(
     Ok(LaunchedGame { cluster_id, pid })
 }
 
-pub(crate) async fn repair_reported_java(state: &Arc<LauncherState>, missing: &MissingJavaFile) {
-    match state.java.damaged_runtime(missing).await {
-        Ok(Some(path)) => repair_damaged_java(state, &path, missing).await,
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(file = %missing.name(), "could not look up the damaged Java runtime: {err}")
-        }
-    }
-}
-
-async fn repair_damaged_java(
+pub(crate) async fn repair_damaged_java(
     state: &Arc<LauncherState>,
     java_path: &str,
     missing: &MissingJavaFile,

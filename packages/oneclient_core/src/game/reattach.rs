@@ -11,7 +11,7 @@ use oneclient_db::models::UnfinishedSession;
 
 use crate::clusters::Cluster;
 use crate::game::launch::{
-    Exit, GRACEFUL_STOP_TIMEOUT, SessionEnd, finalize_session, repair_reported_java,
+    Exit, GRACEFUL_STOP_TIMEOUT, SessionEnd, finalize_session, repair_damaged_java,
 };
 use crate::game::log_replay::{self, LogReplay, ServerSpan};
 use crate::game::process::{force_kill, is_process_alive, request_close};
@@ -247,8 +247,8 @@ async fn readopt(
         )
         .await;
 
-        if let Some(missing) = missing_java {
-            repair_reported_java(&state, &missing).await;
+        if let (Some(missing), Some(java_path)) = (missing_java, session.java_path) {
+            repair_damaged_java(&state, &java_path, &missing).await;
         }
     });
 }
@@ -355,9 +355,11 @@ async fn reconcile(
     )
     .await;
 
-    if let Some(missing) = replay.missing_java.filter(|_| replay.stopped_at.is_none()) {
+    if replay.stopped_at.is_none()
+        && let (Some(missing), Some(java_path)) = (replay.missing_java, session.java_path)
+    {
         let state = Arc::clone(state);
-        tokio::spawn(async move { repair_reported_java(&state, &missing).await });
+        tokio::spawn(async move { repair_damaged_java(&state, &java_path, &missing).await });
     }
 }
 

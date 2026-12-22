@@ -62,7 +62,6 @@ pub struct PackageStore;
 pub struct LocalImportReport {
     pub imported: Vec<ArtifactRow>,
     pub failed: Vec<(PathBuf, ContentError)>,
-    /// How many of `imported` were added as mods but are resource packs
     pub filed_as_packs: usize,
 }
 

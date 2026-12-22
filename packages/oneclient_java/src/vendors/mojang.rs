@@ -145,24 +145,15 @@ impl JavaRuntimeProvider for MojangRuntimeProvider {
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<PathBuf> {
         let _installing = crate::install::INSTALLS.lock().await;
-        let name = polyio::sanitize_path(&package.name);
-        let java_dir = paths::java_dir()?;
-        let root = java_dir.join(&name);
-        let staging = java_dir.join(format!("{}.extracting", name.display()));
-        let _ = polyio::remove_dir_all(&staging).await;
+        let root = crate::install::unused_path(
+            paths::java_dir()?.join(polyio::sanitize_path(&package.name)),
+        );
 
-        let links = match install_files(package, &staging, net, events, progress).await {
-            Ok(links) => links,
-            Err(err) => {
-                let _ = polyio::remove_dir_all(&staging).await;
-                return Err(err);
-            }
-        };
-        crate::install::swap_into_place(&staging, &root, &crate::install::retired_path(&root))
-            .await?;
-        for (link, target) in links {
-            polyio::symlink_file(root.join(target), root.join(link)).await?;
+        let result = install_files(package, &root, net, events, progress).await;
+        if result.is_err() {
+            let _ = polyio::remove_dir_all(&root).await;
         }
+        result?;
 
         let executable = {
             let package = package.clone();
@@ -184,7 +175,7 @@ async fn install_files(
     net: &RequestClient,
     events: &EventBus,
     progress: Option<&GroupedProgressSession>,
-) -> JavaResult<Vec<(PathBuf, PathBuf)>> {
+) -> JavaResult<()> {
     let manifest_body = net
         .send(Request::new(
             Method::GET,
@@ -271,7 +262,11 @@ async fn install_files(
         })
         .await?;
 
-    Ok(links)
+    for (link, target) in links {
+        polyio::symlink_file(root.join(target), root.join(link)).await?;
+    }
+
+    Ok(())
 }
 
 fn malformed(package: &JavaPackage) -> JavaError {

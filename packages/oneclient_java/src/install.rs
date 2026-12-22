@@ -63,7 +63,7 @@ pub async fn install_package(
     )
     .await?;
 
-    let extract_root = java_dir.join(stem_without_archive(&package.name));
+    let extract_root = unused_path(java_dir.join(stem_without_archive(&package.name)));
 
     if let Some(child) = &child {
         child.set_phase(TaskPhase::Extracting);
@@ -90,7 +90,7 @@ pub async fn install_package(
                 .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?;
         }
 
-        swap_into_place(&staging, &extract_root, &retired_path(&extract_root)).await?;
+        polyio::rename(&staging, &extract_root).await?;
         renamed = true;
 
         // Walks the extract root and stats candidates, so it stays off the caller's
@@ -123,42 +123,30 @@ pub async fn install_package(
     Ok(executable)
 }
 
-pub(crate) fn retired_path(root: &Path) -> PathBuf {
+/// Never an existing folder, it could be in use or belong to the user
+pub(crate) fn unused_path(path: PathBuf) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_os_string();
+    let mut unused = path.clone();
+    let mut n = 2;
+    while unused.exists() {
+        let mut numbered = name.clone();
+        numbered.push(format!("-{n}"));
+        unused = path.with_file_name(numbered);
+        n += 1;
+    }
+    unused
+}
+
+fn retired_path(root: &Path) -> PathBuf {
     let mut name = root.file_name().unwrap_or_default().to_os_string();
     name.push(".old");
-    root.with_file_name(name)
+    unused_path(root.with_file_name(name))
 }
 
 async fn retire_and_remove(root: &Path, retired: &Path) -> JavaResult<()> {
-    let _ = polyio::remove_dir_all(retired).await;
     polyio::rename(root, retired).await?;
     if let Err(err) = polyio::remove_dir_all(retired).await {
         tracing::warn!(path = %retired.display(), "could not remove the retired Java install: {err}");
-    }
-    Ok(())
-}
-
-pub(crate) async fn swap_into_place(
-    staging: &Path,
-    extract_root: &Path,
-    retired: &Path,
-) -> JavaResult<()> {
-    let _ = polyio::remove_dir_all(retired).await;
-
-    let replacing = polyio::try_exists(extract_root).await.unwrap_or(false);
-    if replacing {
-        polyio::rename(extract_root, retired).await?;
-    }
-
-    if let Err(err) = polyio::rename(staging, extract_root).await {
-        if replacing && let Err(restore) = polyio::rename(retired, extract_root).await {
-            tracing::warn!(path = %extract_root.display(), "could not restore the previous Java install: {restore}");
-        }
-        return Err(err.into());
-    }
-
-    if replacing && let Err(err) = polyio::remove_dir_all(retired).await {
-        tracing::warn!(path = %retired.display(), "could not remove the replaced Java install: {err}");
     }
     Ok(())
 }
@@ -853,8 +841,13 @@ mod tests {
         assert!(executable.exists());
         assert!(awt.exists());
 
+        let mut kept = install.clone().into_os_string();
+        kept.push(".old");
+        let kept = PathBuf::from(kept);
+        std::fs::create_dir_all(&kept).unwrap();
         assert!(remove_installed_package(&executable).await.unwrap());
         assert!(!install.exists());
+        assert!(kept.exists());
         assert!(!retired_path(&install).exists());
     }
 
@@ -880,50 +873,18 @@ mod tests {
         std::fs::remove_dir_all(&elsewhere).unwrap();
     }
 
-    #[tokio::test]
-    async fn a_reinstall_swaps_the_whole_tree() {
+    #[test]
+    fn a_new_install_never_reuses_a_folder() {
         let java_dir = java_dir();
-        let (install, executable) = install_runtime(&java_dir);
-        library(executable.parent().unwrap(), "stale");
-        let staging = java_dir.join("swap-staging");
-        let fresh_bin = staging.join("zulu21.0.12").join("bin");
-        std::fs::create_dir_all(&fresh_bin).unwrap();
-        std::fs::write(fresh_bin.join("java"), b"").unwrap();
-        library(&fresh_bin, "awt");
-        let retired = java_dir.join("swap.old");
+        let root = java_dir.join("zulu8-unused");
+        assert_eq!(unused_path(root.clone()), root);
 
-        swap_into_place(&staging, &install, &retired).await.unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let second = java_dir.join("zulu8-unused-2");
+        assert_eq!(unused_path(root.clone()), second);
 
-        let bin = install.join("zulu21.0.12").join("bin");
-        assert!(bin.join(library_file_name("awt")).exists());
-        assert!(!bin.join(library_file_name("stale")).exists());
-        assert!(!staging.exists());
-        assert!(!retired.exists());
-    }
-
-    #[tokio::test]
-    async fn a_failed_swap_leaves_the_old_install_whole() {
-        let java_dir = java_dir();
-        let (install, executable) = install_runtime(&java_dir);
-        let awt = library(executable.parent().unwrap(), "awt");
-        let missing_staging = java_dir.join("never-extracted");
-
-        assert!(
-            swap_into_place(&missing_staging, &install, &java_dir.join("failed.old"))
-                .await
-                .is_err()
-        );
-        assert!(executable.exists());
-        assert!(awt.exists());
-
-        let unmovable = java_dir.join("no-such-dir").join("blocked.old");
-        assert!(
-            swap_into_place(&missing_staging, &install, &unmovable)
-                .await
-                .is_err()
-        );
-        assert!(executable.exists());
-        assert!(awt.exists());
+        std::fs::create_dir_all(&second).unwrap();
+        assert_eq!(unused_path(root), java_dir.join("zulu8-unused-3"));
     }
 
     #[test]

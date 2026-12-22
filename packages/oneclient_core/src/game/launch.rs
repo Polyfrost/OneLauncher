@@ -870,8 +870,7 @@ async fn repair_damaged_java(
         .await
     {
         Ok(Some(fresh)) => {
-            if java_path != fresh.absolute_path
-                && retarget_java(state, java_path, &fresh.absolute_path).await
+            if retarget_java(state, java_path, &fresh.absolute_path).await
                 && let Err(err) = state.java.forget_runtime(java_path).await
             {
                 tracing::warn!(path = %java_path, "could not forget the damaged Java runtime: {err}");
@@ -880,7 +879,7 @@ async fn repair_damaged_java(
             events
                 .notify(format!("Repaired Java {}", fresh.major))
                 .body(format!(
-                    "Java {} was missing some of its files, so it was downloaded again.",
+                    "Java {} was missing some of its files, so it was downloaded again. The damaged copy is still on disk: {java_path}",
                     fresh.major
                 ))
                 .send();

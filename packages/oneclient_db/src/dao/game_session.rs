@@ -311,10 +311,10 @@ mod tests {
             .await
             .expect("in-memory sqlite");
         sqlx::migrate!().run(&pool).await.expect("migrations run");
-        sqlx::query("PRAGMA foreign_keys = OFF")
+        sqlx::query("INSERT INTO clusters (id, name, folder_name) VALUES (1, 'test', 'test')")
             .execute(&pool)
             .await
-            .expect("no cluster row needed");
+            .expect("cluster row");
 
         let started_at = "2026-12-23T10:00:00+00:00";
         insert_session(

@@ -29,23 +29,14 @@ pub(crate) fn spawn_log_tail(
     cluster_id: i64,
     path: PathBuf,
     events: EventBus,
-    recorder: Option<SessionRecorder>,
+    recorder: Option<(SessionRecorder, u64)>,
     crash_watch: CrashWatch,
 ) -> LogTail {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
 
     let handle = tokio::spawn(async move {
-        if let Err(err) = tail(
-            cluster_id,
-            &path,
-            &events,
-            recorder.as_ref(),
-            &crash_watch,
-            &flag,
-        )
-        .await
-        {
+        if let Err(err) = tail(cluster_id, &path, &events, recorder, &crash_watch, &flag).await {
             tracing::warn!(cluster_id, path = %path.display(), error = %err, "game log tail stopped");
         }
     });
@@ -57,7 +48,7 @@ async fn tail(
     cluster_id: i64,
     path: &PathBuf,
     events: &EventBus,
-    recorder: Option<&SessionRecorder>,
+    recorder: Option<(SessionRecorder, u64)>,
     crash_watch: &CrashWatch,
     stop: &AtomicBool,
 ) -> std::io::Result<()> {
@@ -76,6 +67,7 @@ async fn tail(
     let mut reader = BufReader::new(file);
     let mut raw = Vec::new();
     let mut offset = 0u64;
+    let (recorder, mut record_from) = recorder.unzip();
 
     loop {
         raw.clear();
@@ -93,6 +85,7 @@ async fn tail(
             if len < offset {
                 reader.seek(std::io::SeekFrom::Start(0)).await?;
                 offset = 0;
+                record_from = None;
             }
             tokio::time::sleep(POLL_INTERVAL).await;
             continue;
@@ -100,6 +93,9 @@ async fn tail(
 
         offset += read as u64;
         let line = String::from_utf8_lossy(&raw);
+        let recorder = recorder
+            .as_ref()
+            .filter(|_| record_from.is_none_or(|from| offset > from));
 
         // A partial line means the game is mid-write wait for the newline
         // rather than emitting half a line and re-emitting the rest later

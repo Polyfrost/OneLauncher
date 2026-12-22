@@ -191,7 +191,7 @@ pub(super) async fn launch(
         ));
     }
 
-    super::share::before_launch(state, &cluster, out).await;
+    let cloud_hold = super::share::before_launch(state, &cluster, out).await;
     prepare(state, &cluster, out).await?;
 
     out.line(format!(
@@ -210,6 +210,7 @@ pub(super) async fn launch(
     )
     .await?;
     drop(claim);
+    drop(cloud_hold);
     ipc::allow_handover();
     out.line(format!(
         "{} {} is running{}",

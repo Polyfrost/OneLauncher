@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::time::Duration;
 
 use freya::prelude::*;
 use freya::query::UseQuery;
@@ -13,8 +13,9 @@ use crate::components::{
 };
 use crate::hooks::{
     ClusterLogsQuery, LogAction, UploadLogKeys, UseLogAction, UseUploadLog,
-    invalidate_logs_queries, try_cluster_logs, try_log_content, use_cluster_logs, use_dispatch,
-    use_game_snapshot, use_log_action, use_log_content, use_overlay_claim_when, use_upload_log,
+    invalidate_logs_queries, try_cluster_logs, try_log_content, use_cluster_logs, use_debounced,
+    use_dispatch, use_game_snapshot, use_log_action, use_log_content, use_overlay_claim_when,
+    use_upload_log,
 };
 use crate::i18n::{t, tf};
 use crate::launcher::off_ui;
@@ -28,6 +29,7 @@ use crate::hooks::use_cluster;
 const PICKER_ROW_H: f32 = 44.;
 const PICKER_ROW_SPACING: f32 = 2.;
 const PICKER_LIST_MAX_H: f32 = 300.;
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LevelFilter {
@@ -189,10 +191,10 @@ impl Component for ClusterLogs {
         });
 
         let selected_path = selected.read().clone();
-        let search_query = {
-            let value = search.read().clone();
-            (!value.trim().is_empty()).then_some(value)
-        };
+        let settled_search = use_debounced(search.read().clone(), SEARCH_DEBOUNCE);
+        let search_query = (!search.read().trim().is_empty())
+            .then(|| settled_search.read().clone())
+            .filter(|value| !value.trim().is_empty());
 
         let content_query = use_log_content(
             selected_path.clone(),
@@ -229,15 +231,7 @@ impl Component for ClusterLogs {
             )
         });
 
-        let lines = try_log_content(&content_query).unwrap_or_default();
-        let viewer_lines: Arc<Vec<Arc<str>>> = Arc::new(
-            lines
-                .iter()
-                .map(|line| Arc::<str>::from(line.text.as_str()))
-                .collect(),
-        );
-        let viewer_numbers: Arc<Vec<usize>> =
-            Arc::new(lines.iter().map(|line| line.number).collect());
+        let content = try_log_content(&content_query).unwrap_or_default();
         let filtered = !search.read().trim().is_empty() || *level.read() != LevelFilter::All;
         let on_jump = filtered.then(|| {
             EventHandler::from(move |()| {
@@ -261,8 +255,8 @@ impl Component for ClusterLogs {
                 dump_button,
             ))
             .child(rect().width(Size::fill()).height(Size::flex(1.0)).child(
-                LogViewer::new("", viewer_lines)
-                    .numbers(viewer_numbers)
+                LogViewer::new("", content.lines)
+                    .numbers(content.numbers)
                     .on_jump(on_jump)
                     .header(viewer_header(
                         search,

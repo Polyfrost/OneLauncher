@@ -36,6 +36,11 @@ pub enum SyncError {
         id: ShareCode,
         error: Box<SyncError>,
     },
+    #[error(
+        "The cloud sync file {} is damaged, so syncing is paused to protect your instances. Restore it from a backup if you can. Deleting it starts over, which can duplicate synced instances.",
+        .0.display()
+    )]
+    Unreadable(std::path::PathBuf),
     #[error(transparent)]
     Sharing(#[from] SharingError),
     #[error(transparent)]

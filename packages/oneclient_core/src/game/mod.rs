@@ -51,7 +51,7 @@ pub use oneclient_mc::{
     check_natives, confirm_incomplete_install, download_minecraft, download_version_info,
     game_files_missing, get_game_versions, get_loader_version, get_loader_versions,
     get_loaders_for_version, get_version_ids, get_versions_for_loader, is_version_updated,
-    libraries_missing, natives_missing, plan_downloads, resolve_minecraft_version, validate_rules,
+    libraries_missing, natives_missing, resolve_minecraft_version, validate_rules,
     verify_game_files,
 };
 pub use preflight::{

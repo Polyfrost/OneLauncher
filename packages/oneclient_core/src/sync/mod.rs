@@ -28,7 +28,8 @@ pub use store::{SyncAccount, SyncError, SyncRecord, SyncStore, SyncUpload};
 use crate::LauncherResult;
 use crate::clusters::{
     ClusterError, ExportMode, ExportOptions, ModpackSource, PreparedModpack, SettingsChoice,
-    create_modpack_instance, export_cluster_with, install_modpack_instance, prepare_modpack,
+    create_modpack_instance, export_cluster_with, exported_java, exported_loader_version,
+    install_modpack_instance, prepare_modpack,
 };
 use crate::sharing::{self, ShareCode, ShareMeta, SharingError};
 use crate::state::LauncherState;
@@ -167,10 +168,12 @@ pub async fn current_account(state: &LauncherState) -> Result<SyncAccount, SyncE
 }
 
 pub async fn fingerprint(payload: &Path) -> LauncherResult<String> {
-    let mut entries = polyio::read_zip_file_entries(payload, |_| true).await?;
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut cursor = polyio::ZipEntryCursor::open(payload, |_| true).await?;
+    let mut names: Vec<String> = cursor.names().cloned().collect();
+    names.sort();
     let mut joined = Vec::new();
-    for (name, bytes) in entries {
+    for name in names {
+        let bytes = cursor.read(&name).await?;
         joined.extend_from_slice(name.as_bytes());
         joined.push(0);
         joined.extend_from_slice(polyio::sha1_bytes(&bytes).as_bytes());
@@ -584,6 +587,14 @@ impl CloudSync {
         };
         let entry = &self.adopt_pending(account, entry, &remote).await?;
 
+        if entry.applying {
+            tracing::info!(
+                cluster_id,
+                "the last pull was interrupted; pulling the cloud copy again"
+            );
+            return Box::pin(self.pull(state, account, entry, &remote)).await;
+        }
+
         let remote_changed = remote.revision != entry.revision;
         let left_out = self.settings.left_out(cluster_id).await?;
         let probe = probe(state, cluster_id, &left_out).await?;
@@ -726,7 +737,10 @@ impl CloudSync {
             state,
             entry.cluster_id,
             &path,
-            ClearContent::Synced,
+            ClearContent::Synced {
+                ledger: &self.ledger,
+                account: account.id,
+            },
         ))
         .await?;
         self.adopt_settings(applied, &path).await?;
@@ -807,6 +821,7 @@ impl CloudSync {
                 synced_at: Some(Utc::now()),
                 pending: None,
                 probe: String::new(),
+                applying: false,
             })
             .await
     }
@@ -839,6 +854,7 @@ impl CloudSync {
                 synced_at: Some(Utc::now()),
                 pending: None,
                 probe: String::new(),
+                applying: false,
             })
             .await?;
         Err(err.into())
@@ -884,10 +900,17 @@ async fn probe(
     cluster_id: i64,
     left_out: &BTreeSet<String>,
 ) -> LauncherResult<String> {
-    let cluster = state.clusters.get(cluster_id).await?;
+    let mut cluster = state.clusters.get(cluster_id).await?;
+    if cluster.linked_modpack_hash.is_none() {
+        cluster.last_played = None;
+        cluster.overall_played = std::time::Duration::ZERO;
+    }
     let db = &state.services.db;
     let mut parts = format!(
-        "{cluster:?}\n{left_out:?}\n{:?}\n{:?}\n{:?}\n",
+        "{cluster:?}\n{left_out:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n",
+        exported_java(state, &cluster).await,
+        exported_loader_version(state, &cluster).await.ok(),
+        bundle_dao::list_bundle_choices(db, cluster_id).await?,
         PackageStore::list_linked_artifacts(cluster_id, &state.services.content()).await?,
         bundle_dao::list_bundle_tracked(db, cluster_id).await?,
         bundle_dao::list_overrides(db, cluster_id).await?,
@@ -914,9 +937,12 @@ async fn probe(
     Ok(polyio::sha1_bytes(parts.as_bytes()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum ClearContent<'a> {
-    Synced,
+    Synced {
+        ledger: &'a SyncLedger,
+        account: uuid::Uuid,
+    },
     Linked {
         owned: &'a HashSet<String>,
         settings: &'a [String],
@@ -975,7 +1001,10 @@ pub(crate) async fn apply_existing(
     }
 
     match clear {
-        ClearContent::Synced => clear_synced_content(state, cluster_id).await?,
+        ClearContent::Synced { ledger, account } => {
+            ledger.set_applying(account, cluster_id).await?;
+            clear_synced_content(state, cluster_id).await?;
+        }
         ClearContent::Linked { owned, settings } => {
             sharing::strip_linked(state, cluster_id, owned, settings).await?;
         }

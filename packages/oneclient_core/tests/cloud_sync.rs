@@ -468,3 +468,142 @@ async fn left_out_embedded_files() {
     .unwrap();
     assert_eq!(report.embedded, ["mods/keep.jar"]);
 }
+
+#[test]
+fn an_interrupted_pull_is_finished_by_the_next_sync() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(interrupted_pull());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn interrupted_pull() {
+    let scratch = polyio::testing::ScratchDir::new("sync-interrupted");
+    let cloud = scratch.path().join("cloud");
+    let a = Machine::new(scratch.path(), &cloud, "machine-a").await;
+    let account = SyncAccount {
+        id: Uuid::new_v4(),
+        name: "Steve".into(),
+        token: None,
+    };
+    let on_a = create_instance(&a, "Pack").await;
+    a.write(on_a, "options.txt", b"fov:cloud").await;
+    a.sync.enable(&a.state, &account, on_a).await.unwrap();
+
+    let ledger = a.sync.ledger();
+    let mut entry = ledger.find(account.id, on_a).await.unwrap().unwrap();
+    entry.applying = true;
+    ledger.upsert(entry).await.unwrap();
+    a.write(on_a, "options.txt", b"fov:half").await;
+
+    assert!(matches!(
+        a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap(),
+        SyncOutcome::Pulled { .. }
+    ));
+    assert_eq!(a.read(on_a, "options.txt").await, b"fov:cloud");
+    assert_eq!(
+        a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap(),
+        SyncOutcome::Unchanged
+    );
+}
+
+#[test]
+fn only_changes_worth_syncing_are_noticed() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(noticed_changes());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn noticed_changes() {
+    let scratch = polyio::testing::ScratchDir::new("sync-noticed");
+    let cloud = scratch.path().join("cloud");
+    let a = Machine::new(scratch.path(), &cloud, "machine-a").await;
+    let account = SyncAccount {
+        id: Uuid::new_v4(),
+        name: "Steve".into(),
+        token: None,
+    };
+    let on_a = create_instance(&a, "Pack").await;
+    a.sync.enable(&a.state, &account, on_a).await.unwrap();
+    a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap();
+    let probe = || async {
+        let entry = a.sync.ledger().find(account.id, on_a).await.unwrap();
+        entry.unwrap().probe
+    };
+    let before = probe().await;
+    a.state
+        .clusters
+        .add_playtime(on_a, std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap();
+    assert_eq!(probe().await, before, "playing alone changes nothing");
+
+    let path = scratch.path().join("large.jar");
+    let mut bytes = vec![7; 17 * 1024 * 1024];
+    bytes.extend(jar("large"));
+    std::fs::write(&path, bytes).unwrap();
+    PackageStore::import_local_files(
+        &[(path, ContentType::Mod)],
+        on_a,
+        &a.state.services.content(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap(),
+        SyncOutcome::Pushed { revision: 2 }
+    );
+}
+
+#[test]
+fn a_damaged_sync_file_stops_syncing() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(damaged_sync_file());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn damaged_sync_file() {
+    let scratch = polyio::testing::ScratchDir::new("sync-damaged");
+    let cloud = scratch.path().join("cloud");
+    let a = Machine::new(scratch.path(), &cloud, "machine-a").await;
+    let account = SyncAccount {
+        id: Uuid::new_v4(),
+        name: "Steve".into(),
+        token: None,
+    };
+    let on_a = create_instance(&a, "Pack").await;
+    a.sync.enable(&a.state, &account, on_a).await.unwrap();
+    let state_file = scratch.path().join("machine-a").join("state.json");
+    std::fs::write(&state_file, b"[{").unwrap();
+
+    assert!(a.sync.sync_all(&a.state, &account).await.is_err());
+    assert_eq!(std::fs::read(&state_file).unwrap(), b"[{");
+    assert_eq!(a.state.clusters.list().await.unwrap().len(), 1);
+}

@@ -89,6 +89,13 @@ pub fn default_ledger() -> LauncherResult<ShareLedger> {
     Ok(ShareLedger::at(sharing_dir()?.join(PUBLISHED_FILE)))
 }
 
+async fn set_aside_damaged(path: &Path) {
+    let aside = path.with_extension("damaged");
+    if let Err(err) = polyio::rename(path, &aside).await {
+        tracing::warn!(path = %path.display(), error = %err, "could not keep the damaged file");
+    }
+}
+
 fn published_copy(cluster_id: i64) -> LauncherResult<PathBuf> {
     Ok(sharing_dir()?
         .join("published")

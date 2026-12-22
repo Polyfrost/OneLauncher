@@ -1,10 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use freya::prelude::spawn_global;
 use oneclient_core::sharing::SharingError;
-pub use oneclient_core::sync::forget_deleted_cluster;
 use oneclient_core::sync::{
     self, CloudSync, Resolution, SyncError, SyncOutcome, SyncReport, SyncStatus,
 };
@@ -23,6 +23,11 @@ const CHANGE_DEBOUNCE: Duration = Duration::from_secs(20);
 const EXIT_DELAY: Duration = Duration::from_secs(3);
 const FULL_SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
 const BEFORE_LAUNCH_LIMIT: Duration = Duration::from_secs(90);
+
+pub fn forget_deleted_cluster(state: &Arc<LauncherState>, cluster_id: ClusterId) {
+    let state = state.clone();
+    tokio::spawn(async move { sync::forget_deleted_cluster(&state, cluster_id).await });
+}
 
 static SIGNALS: OnceLock<mpsc::UnboundedSender<CloudSignal>> = OnceLock::new();
 
@@ -68,6 +73,19 @@ fn quiet(err: &LauncherError) -> bool {
             SyncError::NotSignedIn | SyncError::NotSynced | SyncError::ServiceOff
         )
     )
+}
+
+fn report_unreadable(state: &LauncherState, err: &SyncError) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if matches!(err, SyncError::Unreadable(_)) && !REPORTED.swap(true, Ordering::Relaxed) {
+        state
+            .services
+            .events
+            .notify(t("oneclient.actions.cloud_sync.failed"))
+            .body(err.to_string())
+            .error()
+            .send();
+    }
 }
 
 fn service_off(err: &LauncherError) -> bool {
@@ -216,6 +234,7 @@ impl Actions {
                     },
                     Err(err) => {
                         tracing::warn!(error = %err, "could not read the cloud sync state");
+                        report_unreadable(&state, &err);
                         CloudSyncState {
                             signed_in: true,
                             service_off: false,
@@ -254,7 +273,12 @@ impl Actions {
         match report {
             Ok(report) => self.report_full_sync(report).await,
             Err(err) if quiet(&err) => {}
-            Err(err) => tracing::warn!(error = %err, "cloud sync could not reach the cloud"),
+            Err(err) => {
+                tracing::warn!(error = %err, "cloud sync did not finish");
+                if let (LauncherError::SyncError(err), Ok(state)) = (&err, launcher::state()) {
+                    report_unreadable(&state, err);
+                }
+            }
         }
     }
 

@@ -1340,53 +1340,6 @@ impl PresentContent {
 /// Kept modest each fetch also costs a provider API call rate limited per-minute
 pub(crate) const BUNDLE_INSTALL_CONCURRENCY: usize = 6;
 
-#[tracing::instrument(level = "debug", skip(bundles, ctx))]
-pub async fn enabled_bundle_bytes(
-    cluster_id: i64,
-    bundles: &BundlesManager,
-    ctx: &ContentCtx,
-) -> ContentResult<u64> {
-    let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
-        return Ok(0);
-    };
-
-    let loader = GameLoader::from_repr(cluster.mc_loader as u8).ok_or_else(|| {
-        ContentError::InvalidData {
-            reason: format!("unknown loader {}", cluster.mc_loader),
-        }
-    })?;
-
-    let archives = bundles
-        .archives_for(ctx, &cluster.mc_version, loader)
-        .await?;
-    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
-    let suppressors =
-        overrides_outside_declined(cluster_id, &archives, overrides.clone(), ctx).await?;
-    let accepted = accepted_bundles(cluster_id, ctx).await?;
-    let present = PresentContent::load(cluster_id, ctx).await?;
-
-    let mut total = 0u64;
-    for archive in &archives {
-        let bundle_name = &archive.manifest.name;
-        let taken = takes_bundle(archive, &accepted);
-        for file in &archive.manifest.files {
-            let package_id = file.kind.package_id();
-            if !wants_file(
-                file,
-                find_override(&overrides, bundle_name, &package_id)
-                    .or_else(|| find_user_suppression(&suppressors, &package_id)),
-                taken,
-            ) || present.contains(file)
-            {
-                continue;
-            }
-            total += file.size;
-        }
-    }
-
-    Ok(total)
-}
-
 #[tracing::instrument(level = "debug", skip(ctx))]
 pub async fn set_bundle_package_override(
     cluster_id: i64,

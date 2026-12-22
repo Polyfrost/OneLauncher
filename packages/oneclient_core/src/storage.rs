@@ -478,6 +478,7 @@ pub async fn clean_unused_natives(state: &LauncherState) -> LauncherResult<usize
         tracing::info!("a game is launching, skipping natives cleanup");
         return Ok(0);
     };
+    let _install = state.games.install_slot().await;
 
     let mut removed = 0;
     for leftover in natives_leftovers(state).await {

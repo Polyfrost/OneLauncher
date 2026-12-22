@@ -522,6 +522,7 @@ pub async fn enable_optional_mods(
                 applied.push(*cluster_id);
             }
             Err(err) => {
+                failed += enabled.iter().filter(|(id, _)| id == cluster_id).count();
                 tracing::warn!(cluster_id, error = %err, "failed to install optional mods");
             }
         }

@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use interfrost::api::minecraft::{DownloadType, VersionInfo};
+use interfrost::api::minecraft::VersionInfo;
 use interfrost::api::modded::SidedDataEntry;
 use tokio::process::Command;
 
 use crate::game::{
     self, download_minecraft, download_version_info, get_loader_version, resolve_minecraft_version,
 };
-use crate::state::{LauncherServices, LauncherState};
+use crate::state::LauncherState;
 use crate::{GameError, LauncherResult};
 use oneclient_cluster::Cluster;
 use oneclient_cluster::ClusterError;
@@ -16,7 +16,6 @@ use oneclient_cluster::ClusterStage;
 use oneclient_common::paths;
 use oneclient_events::GroupedProgressSession;
 use oneclient_java::JavaRuntime;
-use oneclient_mc::MetadataStore;
 
 #[tracing::instrument(skip(state, shared_progress))]
 pub async fn prepare_cluster_locked(
@@ -27,10 +26,9 @@ pub async fn prepare_cluster_locked(
     auto_install_java: bool,
     shared_progress: Option<&GroupedProgressSession>,
 ) -> LauncherResult<Cluster> {
-    let mut metadata = state.metadata.lock().await;
+    let _install = state.games.install_slot().await;
     prepare_cluster(
         state,
-        &mut metadata,
         cluster_id,
         force,
         search_for_java,
@@ -40,9 +38,8 @@ pub async fn prepare_cluster_locked(
     .await
 }
 
-pub async fn prepare_cluster(
+async fn prepare_cluster(
     state: &Arc<LauncherState>,
-    metadata: &mut MetadataStore,
     cluster_id: i64,
     force: bool,
     search_for_java: bool,
@@ -78,7 +75,6 @@ pub async fn prepare_cluster(
 
     let result = install_cluster(
         state,
-        metadata,
         &cluster,
         progress,
         force,
@@ -117,57 +113,6 @@ pub async fn prepare_cluster(
         .await?;
     tracing::debug!(cluster_id, "cluster stage set to Ready");
     Ok(cluster)
-}
-
-const JRE_ESTIMATE_BYTES: u64 = 45_000_000;
-
-/// Bytes the game install still needs
-/// Falls back to the manifest's full size
-/// when the asset index isn't cached which is also when nothing is on disk
-async fn game_download_bytes(services: &LauncherServices, info: &VersionInfo) -> u64 {
-    let Some(assets_index) = cached_assets_index(info).await else {
-        let client = info
-            .downloads
-            .get(&DownloadType::Client)
-            .map_or(0, |d| d.size as u64);
-        let libraries: u64 = info
-            .libraries
-            .iter()
-            .filter_map(|lib| lib.downloads.as_ref())
-            .filter_map(|dl| dl.artifact.as_ref())
-            .map(|artifact| artifact.size as u64)
-            .sum();
-        return client + info.asset_index.total_size as u64 + libraries;
-    };
-
-    let _ = services;
-    // Runs before a Java runtime is resolved so rules are checked against the
-    // host architecture only natives-related edge cases shift
-    match game::plan_downloads(
-        info,
-        assets_index,
-        std::env::consts::ARCH,
-        false,
-        false,
-        game::NativesMode::Extract,
-    )
-    .await
-    {
-        Ok(plan) => plan.total_bytes(),
-        Err(err) => {
-            tracing::warn!("download plan failed, estimating full size: {err}");
-            info.asset_index.total_size as u64
-        }
-    }
-}
-
-async fn cached_assets_index(
-    info: &VersionInfo,
-) -> Option<interfrost::api::minecraft::AssetsIndex> {
-    let path = paths::assets_index_dir()
-        .ok()?
-        .join(format!("{}.json", info.asset_index.id));
-    polyio::read_json(&path).await.ok()
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
@@ -236,62 +181,9 @@ pub(crate) async fn resolved_loader_version(
     Ok(loader.map(|loader| loader.id))
 }
 
-#[tracing::instrument(level = "debug", skip(state, bundles))]
-pub async fn estimate_cluster_download(
-    state: &Arc<LauncherState>,
-    cluster_id: i64,
-    bundles: &oneclient_content::bundles::BundlesManager,
-) -> LauncherResult<u64> {
-    let cluster = state.clusters.get(cluster_id).await?;
-    let mc_version = oneclient_common::version::normalize_mc_version_input(&cluster.mc_version);
-
-    let info = {
-        let mut metadata = state.metadata.lock().await;
-        let (version, _index, _updated) =
-            resolve_minecraft_version(&mut metadata, &state.services.mc(), &mc_version).await?;
-        let loader_version = get_loader_version(
-            &mut metadata,
-            &state.services.mc(),
-            &mc_version,
-            cluster.mc_loader,
-            cluster.mc_loader_version.as_deref(),
-        )
-        .await?;
-        download_version_info(
-            &state.services.mc(),
-            None,
-            &version,
-            cluster.mc_loader,
-            loader_version.as_ref(),
-            false,
-        )
-        .await?
-    };
-
-    let mut total = game_download_bytes(&state.services, &info).await;
-
-    if let Some(major) = super::java_override::effective_java_major(state, &cluster, &info).await {
-        let installed = state.java.list_runtimes().await.unwrap_or_default();
-        if !installed.iter().any(|rt| rt.major == major) {
-            total += JRE_ESTIMATE_BYTES;
-        }
-    }
-
-    total += oneclient_content::bundles::enabled_bundle_bytes(
-        cluster_id,
-        bundles,
-        &state.services.content(),
-    )
-    .await
-    .unwrap_or(0);
-
-    Ok(total)
-}
-
-#[tracing::instrument(skip(state, metadata, cluster, progress), fields(cluster_id = cluster.id))]
+#[tracing::instrument(skip(state, cluster, progress), fields(cluster_id = cluster.id))]
 async fn install_cluster(
     state: &Arc<LauncherState>,
-    metadata: &mut MetadataStore,
     cluster: &Cluster,
     progress: &GroupedProgressSession,
     force: bool,
@@ -303,17 +195,20 @@ async fn install_cluster(
 
     let mc_version = oneclient_common::version::normalize_mc_version_input(&cluster.mc_version);
 
-    let (version, _version_index, minecraft_updated) =
-        resolve_minecraft_version(metadata, &state.services.mc(), &mc_version).await?;
-
-    let loader_version = get_loader_version(
-        metadata,
-        &state.services.mc(),
-        &mc_version,
-        cluster.mc_loader,
-        cluster.mc_loader_version.as_deref(),
-    )
-    .await?;
+    let (version, minecraft_updated, loader_version) = {
+        let mut metadata = state.metadata.lock().await;
+        let (version, _index, minecraft_updated) =
+            resolve_minecraft_version(&mut metadata, &state.services.mc(), &mc_version).await?;
+        let loader_version = get_loader_version(
+            &mut metadata,
+            &state.services.mc(),
+            &mc_version,
+            cluster.mc_loader,
+            cluster.mc_loader_version.as_deref(),
+        )
+        .await?;
+        (version, minecraft_updated, loader_version)
+    };
 
     let mut version_info = download_version_info(
         &state.services.mc(),

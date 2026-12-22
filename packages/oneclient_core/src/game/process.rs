@@ -151,6 +151,7 @@ pub struct GameProcessManager {
     syncs: Mutex<HashMap<i64, [PathBuf; 2]>>,
     natives: Mutex<HashMap<i64, PathBuf>>,
     launching: tokio::sync::Mutex<()>,
+    installing: tokio::sync::Mutex<()>,
 }
 
 impl GameProcessManager {
@@ -168,6 +169,10 @@ impl GameProcessManager {
     /// `None` while another launch holds the slot
     pub fn try_launch_slot(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.launching.try_lock().ok()
+    }
+
+    pub async fn install_slot(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.installing.lock().await
     }
 
     pub fn register_kill(&self, cluster_id: i64, tx: oneshot::Sender<()>) {

@@ -1,11 +1,12 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use freya::query::{
     Mutation, MutationCapability, QueriesStorage, Query, QueryCapability, UseMutation, UseQuery,
     use_mutation, use_query,
 };
 use oneclient_core::{
-    LauncherError, LogFileInfo, LogLevel, LogLine, LogTrim, MclogsUploadResponse, ReadOptions,
+    LauncherError, LogFileInfo, LogLevel, LogTrim, MclogsUploadResponse, ReadOptions,
 };
 
 use crate::launcher::{off_ui, off_ui_blocking};
@@ -38,17 +39,23 @@ pub struct LogContentKeys {
     pub max_lines: Option<usize>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogContent {
+    pub lines: Arc<Vec<Arc<str>>>,
+    pub numbers: Arc<Vec<usize>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LogContentQuery;
 
 impl QueryCapability for LogContentQuery {
-    type Ok = Vec<LogLine>;
+    type Ok = LogContent;
     type Err = LauncherError;
     type Keys = LogContentKeys;
 
     async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
         if keys.path.as_os_str().is_empty() {
-            return Ok(Vec::new());
+            return Ok(LogContent::default());
         }
         let path = keys.path.clone();
         let options = ReadOptions {
@@ -56,7 +63,14 @@ impl QueryCapability for LogContentQuery {
             search: keys.search.clone(),
             max_lines: keys.max_lines,
         };
-        Ok(off_ui(async move { oneclient_core::read_log_at(&path, &options).await }).await?)
+        Ok(off_ui(async move {
+            let lines = oneclient_core::read_log_at(&path, &options).await?;
+            Ok::<_, LauncherError>(LogContent {
+                numbers: Arc::new(lines.iter().map(|line| line.number).collect()),
+                lines: Arc::new(lines.into_iter().map(|line| line.text.into()).collect()),
+            })
+        })
+        .await?)
     }
 }
 
@@ -85,7 +99,7 @@ pub fn try_cluster_logs(query: &UseQuery<ClusterLogsQuery>) -> Option<Vec<LogFil
     super::state::settled_or_loading(query)
 }
 
-pub fn try_log_content(query: &UseQuery<LogContentQuery>) -> Option<Vec<LogLine>> {
+pub fn try_log_content(query: &UseQuery<LogContentQuery>) -> Option<LogContent> {
     super::state::settled_or_loading(query)
 }
 

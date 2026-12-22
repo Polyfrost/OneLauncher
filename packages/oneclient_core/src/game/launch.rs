@@ -353,6 +353,7 @@ async fn start(
     let mc_version = oneclient_common::version::normalize_mc_version_input(&cluster.mc_version);
 
     let (version, updated, loader_version, version_info) = {
+        let _install = state.games.install_slot().await;
         let mut metadata = state.metadata.lock().await;
 
         let (version, _index, updated) =
@@ -790,7 +791,7 @@ async fn start(
         cluster_id,
         log_path,
         events.clone(),
-        recorder.clone(),
+        recorder.clone().map(|recorder| (recorder, 0)),
         crash_watch.clone(),
     );
 
@@ -1006,9 +1007,18 @@ pub(crate) async fn finalize_session(
         // The folder stays materialized so it remains a real Minecraft directory
         // for external tools adopting drop-ins now keeps the UI right on close
         crate::game::import_manual_content(&state.services, cluster, cwd).await;
-    } else if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await
-    {
-        tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
+    } else {
+        let launch_slot = state.games.try_launch_slot();
+        if launch_slot.is_none() || state.games.dir_in_use_by(cwd, None).is_some() {
+            tracing::debug!(
+                cluster_id,
+                "another game is using or may claim the shared folder; skipping exit cleanup"
+            );
+        } else if let Err(err) =
+            crate::game::dematerialize_content(&state.services, cluster, cwd).await
+        {
+            tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
+        }
     }
     state
         .services
@@ -1512,6 +1522,54 @@ fn stderr_detail(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn exit_cleanup_leaves_a_folder_another_game_took() {
+        use oneclient_content::packages::store::manifest;
+
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let global = state.settings.read().global_game_settings.clone();
+        let options = crate::clusters::CreateClusterOptions::new(
+            "Exit",
+            "1.21.1",
+            oneclient_common::domain::GameLoader::Fabric,
+        );
+        let cluster = state.clusters.create(&global, options).await.unwrap();
+        let dir = polyio::testing::ScratchDir::new("exit_cleanup");
+        let placed = manifest::MaterializedManifest::new(cluster.id, Vec::new());
+        manifest::save(dir.path(), manifest::MANIFEST_NAME, &placed).await;
+        let still_placed = || async {
+            manifest::load(dir.path(), manifest::MANIFEST_NAME)
+                .await
+                .is_some()
+        };
+        let exit = || async {
+            let now = chrono::Utc::now();
+            let end = SessionEnd {
+                started_at: now,
+                ended_at: now,
+                outcome: Exit::Inferred,
+                owns_slot: false,
+                diagnosis: None,
+                watch: None,
+            };
+            finalize_session(&state, &cluster, dir.path(), false, None, None, end).await;
+        };
+
+        let other = cluster.id + 1;
+        state.games.claim_dir(other, dir.path(), true).unwrap();
+        exit().await;
+        assert!(still_placed().await, "another game holds the folder");
+        state.games.remove(other);
+
+        let slot = state.games.try_launch_slot().unwrap();
+        exit().await;
+        assert!(still_placed().await, "a launch is getting ready");
+        drop(slot);
+
+        exit().await;
+        assert!(!still_placed().await);
+    }
 
     fn clean() -> Exit {
         Exit::Observed {

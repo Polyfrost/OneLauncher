@@ -40,9 +40,7 @@ pub use modpack_import::{
     remove_imported_modpack,
 };
 pub(crate) use prepare::cluster_version_info;
-pub use prepare::{
-    estimate_cluster_download, prepare_cluster, prepare_cluster_locked, required_java_major,
-};
+pub use prepare::{prepare_cluster_locked, required_java_major};
 pub use provision::{ensure_from_bundles, ensure_from_versions};
 pub use release_migration::{
     MigrationOutcome, MigrationPartners, OfferLookup, ReleaseMigrationOffer, can_migrate_manually,
@@ -50,6 +48,7 @@ pub use release_migration::{
     rank_migration_targets, record_new_versions, release_migration_offer,
 };
 pub use reset::{ResetClaim, ResetReport, is_resetting, reset_cluster, reset_unfinished};
+pub(crate) use share::{exported_java, exported_loader_version};
 pub use share::{
     ExportMode, ExportOptions, SettingsChoice, SharedCluster, collect_chosen_settings,
     export_cluster, export_cluster_with, list_embedded_files, list_setting_files,

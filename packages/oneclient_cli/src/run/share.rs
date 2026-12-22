@@ -14,6 +14,7 @@ use oneclient_core::sync::{self, CloudSync, Resolution, SyncAccount, SyncOutcome
 use oneclient_core::{Cluster, LauncherError, LauncherState};
 use oneclient_events::{Choice, GroupedProgressSession, Prompt};
 use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedMutexGuard;
 
 use super::cluster::{ExportArgs, claim_export, export_report, idle_cluster};
 use super::modpack::Job;
@@ -875,33 +876,44 @@ enum UpdateAnswer {
     Unlink,
 }
 
-pub(super) async fn before_launch(state: &Arc<LauncherState>, cluster: &Cluster, out: &Output) {
-    cloud_sync_synced(state, cluster, out).await;
+pub(super) async fn before_launch(
+    state: &Arc<LauncherState>,
+    cluster: &Cluster,
+    out: &Output,
+) -> Option<OwnedMutexGuard<()>> {
+    let hold = cloud_sync_synced(state, cluster, out).await;
     share_update(state, cluster, out).await;
+    hold
 }
 
-pub(super) async fn cloud_sync_synced(state: &Arc<LauncherState>, cluster: &Cluster, out: &Output) {
-    let Some(engine) = sync::engine(state.auth.clone()) else {
-        return;
-    };
-    let Ok(account) = sync::current_account(state).await else {
-        return;
-    };
+pub(super) async fn cloud_sync_synced(
+    state: &Arc<LauncherState>,
+    cluster: &Cluster,
+    out: &Output,
+) -> Option<OwnedMutexGuard<()>> {
+    let engine = sync::engine(state.auth.clone())?;
+    let account = sync::current_account(state).await.ok()?;
     if !matches!(
         engine.ledger().find(account.id, cluster.id).await,
-        Ok(Some(_))
+        Ok(Some(_)) | Err(_)
     ) {
-        return;
+        return None;
     }
-    match tokio::time::timeout(SYNC_LIMIT, engine.sync_cluster(state, &account, cluster.id)).await {
-        Ok(Ok(SyncOutcome::Unchanged)) => {}
-        Ok(Ok(outcome)) => {
+    let work = tokio::spawn({
+        let (state, engine, cluster_id) = (state.clone(), engine.clone(), cluster.id);
+        async move { engine.sync_cluster(&state, &account, cluster_id).await }
+    });
+    match tokio::time::timeout(SYNC_LIMIT, work).await {
+        Ok(Ok(Ok(SyncOutcome::Unchanged))) => {}
+        Ok(Ok(Ok(outcome))) => {
             clusters_changed(state);
             report(state, cluster, outcome, out).await;
         }
-        Ok(Err(err)) => out.error(warn(format!("Cloud sync failed: {err:#}"))),
+        Ok(Ok(Err(err))) => out.error(warn(format!("Cloud sync failed: {err:#}"))),
+        Ok(Err(err)) => std::panic::resume_unwind(err.into_panic()),
         Err(_) => out.error(warn("Cloud sync took too long, using this computer's copy")),
     }
+    Some(engine.hold(cluster.id).await)
 }
 
 async fn share_update(state: &Arc<LauncherState>, cluster: &Cluster, out: &Output) {

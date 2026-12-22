@@ -46,6 +46,8 @@ pub struct SyncEntry {
     pub pending: Option<PendingPush>,
     #[serde(default)]
     pub probe: String,
+    #[serde(default)]
+    pub applying: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +171,21 @@ impl SyncLedger {
         Ok(())
     }
 
+    pub(crate) async fn set_applying(
+        &self,
+        account: Uuid,
+        cluster_id: i64,
+    ) -> Result<(), SyncError> {
+        let _guard = self.lock.lock().await;
+        let mut entries = self.load().await?;
+        for entry in &mut entries {
+            if entry.account == account && entry.cluster_id == cluster_id {
+                entry.applying = true;
+            }
+        }
+        self.save(&entries).await
+    }
+
     pub async fn remove(&self, account: Uuid, cluster_id: i64) -> Result<(), SyncError> {
         let _guard = self.lock.lock().await;
         let mut entries = self.load().await?;
@@ -239,21 +256,13 @@ async fn read<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, SyncError> {
     match serde_json::from_slice(&bytes) {
         Ok(entries) => Ok(entries),
         Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err, "the sync ledger is unreadable; starting over");
-            Ok(Vec::new())
+            tracing::warn!(path = %path.display(), error = %err, "the sync ledger is unreadable");
+            Err(SyncError::Unreadable(path.to_path_buf()))
         }
     }
 }
 
 async fn write<T: Serialize>(path: &Path, entries: &[T]) -> Result<(), SyncError> {
-    if let Some(parent) = path.parent() {
-        polyio::create_dir_all(parent).await?;
-    }
-    let staging = polyio::temp_sibling(path);
-    polyio::write(&staging, serde_json::to_vec_pretty(entries)?).await?;
-    if let Err(err) = polyio::rename(&staging, path).await {
-        polyio::remove_file(&staging).await.ok();
-        return Err(err.into());
-    }
+    polyio::write_atomic(path, serde_json::to_vec_pretty(entries)?).await?;
     Ok(())
 }

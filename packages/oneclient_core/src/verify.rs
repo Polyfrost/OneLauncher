@@ -171,6 +171,7 @@ async fn run_verify(
 
     // Scoped so the metadata lock is released before the repair pass which takes it too
     let (version_info, minecraft_updated) = {
+        let _install = state.games.install_slot().await;
         let mut metadata = state.metadata.lock().await;
         let (version, _index, minecraft_updated) =
             resolve_minecraft_version(&mut metadata, &state.services.mc(), &mc_version).await?;

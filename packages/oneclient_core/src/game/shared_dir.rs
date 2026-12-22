@@ -1709,11 +1709,11 @@ async fn jars_on_disk(
 
         let hash = match polyio::stat(&path).await {
             Ok(meta) if !meta.is_file() || meta.len() == 0 => continue,
-            Ok(_) => polyio::sha1_file(&path).await,
+            Ok(meta) => jar_hash(&path, &meta).await,
             Err(err) => Err(err),
         };
         let hash = match hash {
-            Ok(hash) => polyio::normalize_hash(&hash),
+            Ok(hash) => hash,
             Err(_) if !polyio::try_exists(&path).await.unwrap_or(true) => continue,
             Err(err) => {
                 tracing::warn!(file = %name, error = %err, "cannot read a jar in the mods folder");
@@ -1730,7 +1730,35 @@ async fn jars_on_disk(
         out.push((name, hash));
     }
 
+    let listed: HashSet<PathBuf> = out.iter().map(|(name, _)| dir.join(name)).collect();
+    jar_hashes().retain(|path, _| path.parent() != Some(dir) || listed.contains(path));
     Some(out)
+}
+
+type JarHashes = HashMap<PathBuf, (FileStamp, String)>;
+
+fn jar_hashes() -> std::sync::MutexGuard<'static, JarHashes> {
+    static HASHES: std::sync::LazyLock<std::sync::Mutex<JarHashes>> =
+        std::sync::LazyLock::new(Default::default);
+    HASHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+async fn jar_hash(path: &Path, meta: &std::fs::Metadata) -> Result<String, polyio::IOError> {
+    let stamp = FileStamp::of(meta);
+    let known = jar_hashes().get(path).cloned();
+    if let Some((known, hash)) = known
+        && Some(known) == stamp
+    {
+        return Ok(hash);
+    }
+
+    let hash = polyio::normalize_hash(&polyio::sha1_file(path).await?);
+    if let Some(stamp) = stamp {
+        jar_hashes().insert(path.to_path_buf(), (stamp, hash.clone()));
+    }
+    Ok(hash)
 }
 
 async fn cache_link_hash(
@@ -3784,6 +3812,27 @@ async fn sync_fabric_dep_overrides(cluster: &Cluster, game_dir: &Path) -> Launch
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_jar_is_hashed_again_only_once_it_changes() {
+        use super::*;
+
+        let root = polyio::testing::ScratchDir::new("jar_hash");
+        let jar = root.join("mod.jar");
+        let write = |body: &str, secs: u64| {
+            std::fs::write(&jar, body).unwrap();
+            let file = std::fs::File::options().write(true).open(&jar).unwrap();
+            file.set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+            )
+            .unwrap();
+            file.metadata().unwrap()
+        };
+
+        let first = jar_hash(&jar, &write("one", 1000)).await.unwrap();
+        assert_eq!(jar_hash(&jar, &write("two", 1000)).await.unwrap(), first);
+        assert_ne!(jar_hash(&jar, &write("two", 2000)).await.unwrap(), first);
+    }
+
     #[tokio::test]
     async fn a_cached_jar_with_a_zeroed_tail_is_damaged_despite_its_size() {
         use super::*;

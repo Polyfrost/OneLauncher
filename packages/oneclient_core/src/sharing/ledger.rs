@@ -55,21 +55,14 @@ impl ShareLedger {
             Ok(entries) => Ok(entries),
             Err(err) => {
                 tracing::warn!(path = %self.path.display(), error = %err, "the share ledger is unreadable; starting over");
+                super::set_aside_damaged(&self.path).await;
                 Ok(Vec::new())
             }
         }
     }
 
     async fn save(&self, entries: &[LedgerEntry]) -> Result<(), SharingError> {
-        if let Some(parent) = self.path.parent() {
-            polyio::create_dir_all(parent).await?;
-        }
-        let staging = polyio::temp_sibling(&self.path);
-        polyio::write(&staging, serde_json::to_vec_pretty(entries)?).await?;
-        if let Err(err) = polyio::rename(&staging, &self.path).await {
-            polyio::remove_file(&staging).await.ok();
-            return Err(err.into());
-        }
+        polyio::write_atomic(&self.path, serde_json::to_vec_pretty(entries)?).await?;
         Ok(())
     }
 

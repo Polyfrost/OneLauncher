@@ -552,7 +552,7 @@ async fn insert_imported_session(
     Ok(None)
 }
 
-async fn exported_loader_version(
+pub(crate) async fn exported_loader_version(
     state: &Arc<LauncherState>,
     cluster: &Cluster,
 ) -> LauncherResult<Option<String>> {
@@ -578,7 +578,10 @@ async fn exported_loader_version(
     }
 }
 
-async fn exported_java(state: &Arc<LauncherState>, cluster: &Cluster) -> Option<SharedJava> {
+pub(crate) async fn exported_java(
+    state: &Arc<LauncherState>,
+    cluster: &Cluster,
+) -> Option<SharedJava> {
     let global = state.settings.read().global_game_settings.clone();
     let profile = get_profile_or_default(
         &state.services.db,

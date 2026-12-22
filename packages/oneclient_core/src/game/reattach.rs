@@ -1,6 +1,7 @@
 //! Games are spawned detached so sessions can outlive the launcher they are
 //! settled on the next start (rows with no `ended_at`)
 
+use std::io::{Read, Seek};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -148,13 +149,6 @@ async fn readopt(
 
     tracing::info!(cluster_id, pid, "re-adopting running game");
 
-    let open_server = open_server_of(state, &session.started_at).await;
-    let recorder = SessionRecorder::resume(
-        state.services.db.clone(),
-        session.started_at.clone(),
-        open_server,
-    );
-
     state.games.set_stage(cluster_id, LaunchStage::Running);
     state.games.set_pid(cluster_id, Some(pid));
     state.games.set_dir(cluster_id, cwd.clone());
@@ -185,17 +179,6 @@ async fn readopt(
     let Ok(log_path) = oneclient_cluster::logs::cluster_output_log(&cluster) else {
         return;
     };
-    // A re-adopted game still writes its log so crashes stay readable even
-    // though the exit code went with the launcher that spawned it
-    let crash_watch = crate::game::diagnosis::CrashWatch::new();
-    let tail = spawn_log_tail(
-        cluster_id,
-        log_path,
-        state.services.events.clone(),
-        Some(recorder.clone()),
-        crash_watch.clone(),
-    );
-
     let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
     state.games.register_kill(cluster_id, kill_tx);
 
@@ -212,6 +195,25 @@ async fn readopt(
     let state = Arc::clone(state);
 
     tokio::spawn(async move {
+        let (replay, replayed) = read_live_log(log_path.clone(), started_at).await;
+        let open_server = apply_spans(&state, &session.started_at, &replay.servers).await;
+        let recorder = SessionRecorder::resume(
+            state.services.db.clone(),
+            session.started_at.clone(),
+            open_server,
+        );
+
+        // A re-adopted game still writes its log so crashes stay readable even
+        // though the exit code went with the launcher that spawned it
+        let crash_watch = crate::game::diagnosis::CrashWatch::new();
+        let tail = spawn_log_tail(
+            cluster_id,
+            log_path,
+            state.services.events.clone(),
+            Some((recorder.clone(), replayed)),
+            crash_watch.clone(),
+        );
+
         tokio::select! {
             () = wait_for_exit(pid, pid_started_at) => {}
             _ = kill_rx => stop_process(pid, pid_started_at).await,
@@ -406,15 +408,6 @@ async fn apply_spans(
     open
 }
 
-async fn open_server_of(state: &Arc<LauncherState>, session_id: &str) -> Option<String> {
-    session_dao::list_session_servers(&state.services.db, session_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .find(|row| row.disconnected_at.is_none())
-        .map(|row| row.joined_at)
-}
-
 #[derive(Default)]
 struct SessionLog {
     replay: LogReplay,
@@ -439,6 +432,36 @@ async fn read_session_log(cluster: &Cluster, started_at: DateTime<Utc>) -> Optio
     }
 
     None
+}
+
+async fn read_live_log(path: PathBuf, started_at: DateTime<Utc>) -> (LogReplay, u64) {
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&path)?;
+        let end = last_line_end(&mut file)?;
+        file.rewind()?;
+        let replay = log_replay::replay(std::io::BufReader::new(file.take(end)), started_at);
+        std::io::Result::Ok((replay, end))
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default()
+}
+
+fn last_line_end(file: &mut std::fs::File) -> std::io::Result<u64> {
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut end = file.metadata()?.len();
+    while end > 0 {
+        let start = end.saturating_sub(buffer.len() as u64);
+        let part = &mut buffer[..(end - start) as usize];
+        file.seek(std::io::SeekFrom::Start(start))?;
+        file.read_exact(part)?;
+        if let Some(at) = part.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(start + at as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 async fn read_log(path: PathBuf, started_at: DateTime<Utc>) -> Option<SessionLog> {

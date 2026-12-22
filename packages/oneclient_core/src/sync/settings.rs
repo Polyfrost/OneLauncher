@@ -27,8 +27,8 @@ impl SyncSettings {
         match serde_json::from_slice(&bytes) {
             Ok(entries) => Ok(entries),
             Err(err) => {
-                tracing::warn!(path = %self.path.display(), error = %err, "the sync settings are unreadable; syncing every settings file");
-                Ok(BTreeMap::new())
+                tracing::warn!(path = %self.path.display(), error = %err, "the sync settings are unreadable");
+                Err(SyncError::Unreadable(self.path.clone()))
             }
         }
     }
@@ -49,15 +49,7 @@ impl SyncSettings {
         if !changed {
             return Ok(());
         }
-        if let Some(parent) = self.path.parent() {
-            polyio::create_dir_all(parent).await?;
-        }
-        let staging = polyio::temp_sibling(&self.path);
-        polyio::write(&staging, serde_json::to_vec_pretty(&entries)?).await?;
-        if let Err(err) = polyio::rename(&staging, &self.path).await {
-            polyio::remove_file(&staging).await.ok();
-            return Err(err.into());
-        }
+        polyio::write_atomic(&self.path, serde_json::to_vec_pretty(&entries)?).await?;
         Ok(())
     }
 }

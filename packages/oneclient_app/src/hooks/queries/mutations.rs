@@ -685,8 +685,7 @@ impl MutationCapability for ClusterMutation {
                             Some(reason) => {
                                 match state.clusters.delete(cluster.id, true).await {
                                     Ok(_) => {
-                                        crate::hooks::forget_deleted_cluster(&state, cluster.id)
-                                            .await;
+                                        crate::hooks::forget_deleted_cluster(&state, cluster.id);
                                         services
                                             .events
                                             .signal(oneclient_events::Signal::ClustersChanged);
@@ -786,7 +785,7 @@ impl MutationCapability for ClusterMutation {
                             reason: err.to_string(),
                         });
                     if outcome.is_ok() {
-                        crate::hooks::forget_deleted_cluster(&state, *cluster_id).await;
+                        crate::hooks::forget_deleted_cluster(&state, *cluster_id);
                         services
                             .events
                             .signal(oneclient_events::Signal::ClustersChanged);

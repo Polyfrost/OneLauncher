@@ -176,6 +176,31 @@ pub fn init() -> LauncherResult<()> {
     init_filtered(default_directives)
 }
 
+#[cfg(any(not(debug_assertions), test))]
+const KEPT_LOGS: usize = 20;
+
+#[cfg(any(not(debug_assertions), test))]
+fn remove_old_logs(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut logs: Vec<_> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
+            Some((meta.modified().ok()?, entry.path()))
+        })
+        .collect();
+    logs.sort_by(|a, b| b.cmp(a));
+
+    for (_, path) in logs.into_iter().skip(KEPT_LOGS) {
+        if let Err(err) = std::fs::remove_file(&path) {
+            eprintln!("could not remove old log {}: {err}", path.display());
+        }
+    }
+}
+
 pub fn init_filtered(filter: impl FnOnce() -> String) -> LauncherResult<()> {
     // `RUST_LOG` wins outright rather than merging appending ours would quietly
     // override the targets the user asked for
@@ -224,6 +249,7 @@ pub fn init_filtered(filter: impl FnOnce() -> String) -> LauncherResult<()> {
             .create(true)
             .append(true)
             .open(&log_path)?;
+        remove_old_logs(&logs_dir);
 
         let file_layer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
@@ -255,4 +281,31 @@ pub fn init_filtered(filter: impl FnOnce() -> String) -> LauncherResult<()> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_newest_logs_are_kept() {
+        let dir = polyio::testing::ScratchDir::new("old_logs");
+        let start = std::time::SystemTime::UNIX_EPOCH;
+        for age in 0..KEPT_LOGS as u64 + 3 {
+            let file = std::fs::File::create(dir.join(format!("{age}.log"))).unwrap();
+            file.set_modified(start + std::time::Duration::from_secs(1000 - age))
+                .unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), "keep").unwrap();
+
+        remove_old_logs(dir.path());
+
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            KEPT_LOGS + 1
+        );
+        assert!(dir.join("0.log").exists());
+        assert!(!dir.join(format!("{KEPT_LOGS}.log")).exists());
+        assert!(dir.join("notes.txt").exists());
+    }
 }

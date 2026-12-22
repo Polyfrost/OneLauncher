@@ -206,15 +206,6 @@ fn without_overrides(
     Ok(value)
 }
 
-#[tracing::instrument(level = "debug", skip(services, settings))]
-pub async fn save_settings_and_apply(
-    services: &crate::LauncherServices,
-    settings: &LauncherSettings,
-) -> LauncherResult<()> {
-    let _guard = SETTINGS_WRITE.lock().await;
-    write_settings_and_apply(services, settings).await
-}
-
 async fn write_settings_and_apply(
     services: &crate::LauncherServices,
     settings: &LauncherSettings,

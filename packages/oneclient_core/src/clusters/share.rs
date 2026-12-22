@@ -10,7 +10,7 @@ use oneclient_common::domain::ContentType;
 use oneclient_common::patch::Patch;
 use oneclient_content::modpacks::{
     self, ClusterShare, ModpackInstallReport, ModpackManifest, ModpackSummary, SHARE_FORMAT,
-    SettingFile, SettingsScan, ShareExportReport, ShareExtras, ShareIcon, ShareScope,
+    SettingFile, SettingsScan, ShareContent, ShareExportReport, ShareExtras, ShareIcon, ShareScope,
     SharedFileSource, SharedJava, SharedModpack, SharedPlaytime, SharedSession,
 };
 use oneclient_content::packages::PackageStore;
@@ -20,7 +20,7 @@ use oneclient_db::dao::cluster as cluster_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
 use oneclient_db::dao::game_session as session_dao;
 use oneclient_db::models::{ArtifactRow, NewGameSession, OverrideType};
-use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
+use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
 use oneclient_java::JavaVendor;
 use serde::{Deserialize, Serialize};
 
@@ -386,6 +386,36 @@ pub async fn export_cluster(
     export_cluster_with(state, cluster_id, dest, ExportOptions::new(mode), progress).await
 }
 
+async fn shared_content(
+    cluster: &Cluster,
+    options: &ExportOptions,
+    child: Option<&GroupedProgressChild>,
+    content: &ContentCtx,
+) -> LauncherResult<(ShareContent, Option<SharedModpack>, bool)> {
+    let compatible =
+        options.mode == ExportMode::Compatibility || options.skip_types.contains(&ContentType::Mod);
+    let (modpack, scope) =
+        share_scope(cluster, compatible, options.skip_types.clone(), content).await;
+    let mut shared = modpacks::collect_share_content(cluster.id, scope, child, content).await?;
+    shared
+        .files
+        .retain(|file| !options.left_out_files.contains(&file.path));
+    shared.settings = collect_chosen_settings(&cluster.game_dir()?, &options.settings).await?;
+    Ok((shared, modpack, compatible))
+}
+
+pub(crate) async fn estimate_export_size(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    options: &ExportOptions,
+) -> LauncherResult<u64> {
+    let cluster = state.clusters.get(cluster_id).await?;
+    let (shared, _, _) =
+        shared_content(&cluster, options, None, &state.services.content()).await?;
+    let icon = exported_icon(&cluster).await;
+    Ok(modpacks::estimate_share_size(&shared, icon.as_ref()).await?)
+}
+
 #[tracing::instrument(skip(state, progress))]
 pub async fn export_cluster_with(
     state: &Arc<LauncherState>,
@@ -394,7 +424,6 @@ pub async fn export_cluster_with(
     options: ExportOptions,
     progress: Option<&GroupedProgressSession>,
 ) -> LauncherResult<ShareExportReport> {
-    let mode = options.mode;
     let content = state.services.content();
     let cluster = state.clusters.get(cluster_id).await?;
     let child = progress.map(|session| {
@@ -403,21 +432,13 @@ pub async fn export_cluster_with(
         child
     });
 
-    let compatible =
-        mode == ExportMode::Compatibility || options.skip_types.contains(&ContentType::Mod);
-    let (modpack, scope) =
-        share_scope(&cluster, compatible, options.skip_types.clone(), &content).await;
+    let (shared, modpack, compatible) =
+        shared_content(&cluster, &options, child.as_ref(), &content).await?;
     let kind = if compatible && cluster.kind == ClusterKind::OneClient {
         kind_for(cluster.mc_loader)
     } else {
         cluster.kind
     };
-    let mut shared =
-        modpacks::collect_share_content(cluster_id, scope, child.as_ref(), &content).await?;
-    shared
-        .files
-        .retain(|file| !options.left_out_files.contains(&file.path));
-    shared.settings = collect_chosen_settings(&cluster.game_dir()?, &options.settings).await?;
     let with_settings = !shared.settings.files.is_empty();
 
     let share = ClusterShare {

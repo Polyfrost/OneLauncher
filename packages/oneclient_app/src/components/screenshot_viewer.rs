@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use freya::prelude::*;
 use oneclient_core::ScreenshotInfo;
+use oneclient_core::storage::format_bytes;
 
 use crate::components::{
     Button, ContextMenu, Icon, IconType, LocalImage, OVERLAY_BASE_LEVEL, OVERLAY_MAX_LEVEL,
@@ -11,19 +12,33 @@ use crate::hooks::{
     Actions, ScreenshotAction, UseScreenshotAction, use_dispatch, use_screenshot_action,
 };
 use crate::i18n::{t, tf};
+use crate::launcher::off_ui_blocking;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::fmt_date;
-use crate::utils::{format_res, format_size};
+use crate::utils::format_res;
 
 pub fn copy_screenshot(dispatch: &Actions, path: PathBuf) {
-    crate::platform::copy_image_to_clipboard(path);
-    dispatch
-        .notify(t("oneclient.components.button.copied"))
-        .body(t("oneclient.components.screenshot_viewer.copied"))
-        .info()
-        .icon(IconType::ClipboardCheck)
-        .toast_only()
-        .send();
+    let dispatch = dispatch.clone();
+    spawn_in_window(async move {
+        let copied =
+            off_ui_blocking(move || crate::platform::copy_image_to_clipboard(&path)).await;
+        if let Err(err) = copied {
+            tracing::warn!("{err}");
+            dispatch
+                .notify(t("oneclient.components.button.copy_failed.title"))
+                .body(t("oneclient.components.button.copy_failed.body"))
+                .error()
+                .send();
+            return;
+        }
+        dispatch
+            .notify(t("oneclient.components.button.copied"))
+            .body(t("oneclient.components.screenshot_viewer.copied"))
+            .info()
+            .icon(IconType::ClipboardCheck)
+            .toast_only()
+            .send();
+    });
 }
 
 #[derive(PartialEq)]
@@ -230,7 +245,7 @@ impl Component for ScreenshotViewer {
                                             .danger()
                                             .on_press(move |_| {
                                                 action.mutate(ScreenshotAction::Delete {
-                                                    path: delete_path.clone(),
+                                                    paths: vec![delete_path.clone()],
                                                 });
                                                 delete_close.call(());
                                             })
@@ -287,7 +302,7 @@ pub fn screenshot_context_menu(
         .separator()
         .danger_action(IconType::Trash01, t("oneclient.common.delete"), move |()| {
             action.mutate(ScreenshotAction::Delete {
-                path: delete_path.clone(),
+                paths: vec![delete_path.clone()],
             });
             on_deleted.call(());
         })
@@ -351,7 +366,7 @@ fn header_row(
 ) -> impl IntoElement {
     let mut meta = format!(
         "{} • {}",
-        format_size(info.size_bytes),
+        format_bytes(info.size_bytes),
         fmt_date(info.created)
     );
 

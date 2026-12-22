@@ -7,13 +7,12 @@ use oneclient_common::parse_mc_version;
 use oneclient_core::clusters::ClusterKind;
 
 use crate::hooks::{
-    settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_game_snapshot,
-    use_launcher, use_version_metadata,
+    use_active_cluster_id, use_dispatch, use_game_snapshot, use_home_clusters, use_launcher,
+    use_version_metadata,
 };
 use crate::i18n::t;
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
-use crate::utils::sort_clusters_for_home;
 use crate::view::app::{folder_in_use, launch_button_state, launch_syncing};
 
 #[derive(PartialEq)]
@@ -21,15 +20,11 @@ pub struct ActiveClusterPanel;
 
 impl Component for ActiveClusterPanel {
     fn render(&self) -> impl IntoElement {
-        let clusters_query = use_clusters();
+        let sorted = use_home_clusters();
         let mut active_id = use_active_cluster_id();
         let dispatch = use_dispatch();
         let game = use_game_snapshot();
         let launcher = use_launcher();
-
-        let clusters = settled_or_loading(&clusters_query).unwrap_or_default();
-
-        let sorted = sort_clusters_for_home(clusters);
 
         if active_id.read().is_none()
             && let Some(first) = sorted.first()

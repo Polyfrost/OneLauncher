@@ -78,6 +78,7 @@ impl MutationCapability for StorageActionMutation {
     }
 
     async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
+        super::mutations::notify_failure(result);
         if result.is_ok() {
             invalidate_storage_queries().await;
         }

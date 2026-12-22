@@ -1,22 +1,18 @@
-use std::collections::HashMap;
-
 use freya::{prelude::*, router::RouterContext};
-use oneclient_content::packages::{CachedPackageMeta, ProviderId};
+use oneclient_content::packages::ProviderId;
 
 use crate::components::{Button, Icon, IconType, OverlayPopup, ScrollArea, TabBar, TabItem};
-use crate::hooks::{
-    package_meta_batch, use_dispatch, use_notifications, use_package_meta_batch,
-};
+use crate::hooks::{use_dispatch, use_notifications};
 use crate::i18n::{t, tf};
 use crate::notifications::{ClusterUpdateItem, ClusterUpdateSummary};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
+use crate::view::app::cluster::package_manager::{PackageMetaMap, use_project_meta};
 
 const DIALOG_W: f32 = 420.;
 const DIALOG_H: f32 = 400.;
 
-type MetaMap = HashMap<(ProviderId, String), CachedPackageMeta>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpdateTab {
@@ -96,7 +92,7 @@ impl Component for ClusterUpdatePopup {
         let active = use_state(|| UpdateTab::Updates);
 
         // Hooks must run unconditionally so query every provider before the early return below
-        let all_items: Vec<&ClusterUpdateItem> = summaries
+        let projects: Vec<(ProviderId, String)> = summaries
             .iter()
             .flatten()
             .flat_map(|s| {
@@ -106,23 +102,9 @@ impl Component for ClusterUpdatePopup {
                     .chain(&s.removed)
                     .chain(&s.optional)
             })
+            .filter_map(|item| Some((item.provider, item.project_id.clone()?)))
             .collect();
-        let mut meta = MetaMap::new();
-        for provider in ProviderId::REMOTE_PROVIDERS
-            .iter()
-            .copied()
-            .chain([ProviderId::Local])
-        {
-            let ids: Vec<String> = all_items
-                .iter()
-                .filter(|i| i.provider == provider)
-                .filter_map(|i| i.project_id.clone())
-                .collect();
-            let query = use_package_meta_batch(provider, ids);
-            for (pid, m) in package_meta_batch(&query) {
-                meta.insert((provider, pid), m);
-            }
-        }
+        let meta = use_project_meta(&projects);
 
         let Some(summaries) = summaries.filter(|s| !s.is_empty()) else {
             return rect().into_element();
@@ -143,7 +125,7 @@ impl Component for ClusterUpdatePopup {
     }
 }
 
-fn resolve_name(item: &ClusterUpdateItem, meta: &MetaMap) -> String {
+fn resolve_name(item: &ClusterUpdateItem, meta: &PackageMetaMap) -> String {
     item.project_id
         .as_ref()
         .and_then(|pid| meta.get(&(item.provider, pid.clone())))
@@ -154,7 +136,7 @@ fn resolve_name(item: &ClusterUpdateItem, meta: &MetaMap) -> String {
 
 fn dialog(
     summaries: &[ClusterUpdateSummary],
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     active: State<UpdateTab>,
     dispatch: crate::Actions,
 ) -> impl IntoElement {
@@ -179,7 +161,7 @@ fn dialog(
 
 fn content(
     summaries: &[ClusterUpdateSummary],
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     active: State<UpdateTab>,
     dispatch: crate::Actions,
 ) -> impl IntoElement {

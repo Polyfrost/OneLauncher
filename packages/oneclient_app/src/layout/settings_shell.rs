@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::LazyLock;
 
 use freya::animation::*;
 use freya::prelude::*;
@@ -466,39 +467,36 @@ fn sidebar(active: SettingsTab, changelog_unread: bool) -> impl IntoElement {
                         .into_element()
                 })),
         )
-        .child(SidebarInfo::new())
+        .child(SidebarInfo)
 }
 
-#[derive(PartialEq)]
-struct SidebarInfo {
+struct SystemInfo {
     kernel_version: String,
     ram_mb: u64,
     cpu_kind: String,
 }
 
-impl SidebarInfo {
-    pub fn new() -> Self {
-        let system = System::new_with_specifics(
-            RefreshKind::nothing()
-                .with_memory(MemoryRefreshKind::nothing().with_ram())
-                .with_cpu(CpuRefreshKind::nothing()),
-        );
+static SYSTEM_INFO: LazyLock<SystemInfo> = LazyLock::new(|| {
+    let system = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_memory(MemoryRefreshKind::nothing().with_ram())
+            .with_cpu(CpuRefreshKind::nothing()),
+    );
 
-        let kernel_version = System::kernel_long_version();
-        let ram_mb = system.total_memory() / 1024 / 1024;
-        let cpu_kind = system
+    SystemInfo {
+        kernel_version: System::kernel_long_version(),
+        ram_mb: system.total_memory() / 1024 / 1024,
+        cpu_kind: system
             .cpus()
             .first()
             .map(|cpu| cpu.brand())
-            .unwrap_or_default();
-
-        Self {
-            kernel_version,
-            ram_mb,
-            cpu_kind: cpu_kind.to_string(),
-        }
+            .unwrap_or_default()
+            .to_string(),
     }
-}
+});
+
+#[derive(PartialEq)]
+struct SidebarInfo;
 
 impl Component for SidebarInfo {
     fn render(&self) -> impl IntoElement {
@@ -510,9 +508,9 @@ impl Component for SidebarInfo {
 
         let items: [Cow<'static, str>; 4] = [
             Cow::Borrowed(oneclient_common::constants::LAUNCHER_LABEL),
-            Cow::Owned(self.kernel_version.clone()),
-            Cow::Owned(self.cpu_kind.clone()),
-            Cow::Owned(tf("oneclient.layout.settings.info.ram", &[&self.ram_mb])),
+            Cow::Borrowed(&SYSTEM_INFO.kernel_version),
+            Cow::Borrowed(&SYSTEM_INFO.cpu_kind),
+            Cow::Owned(tf("oneclient.layout.settings.info.ram", &[&SYSTEM_INFO.ram_mb])),
         ];
 
         let text = items

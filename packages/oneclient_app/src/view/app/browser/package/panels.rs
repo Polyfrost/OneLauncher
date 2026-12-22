@@ -4,6 +4,7 @@ use oneclient_content::packages::markdown::normalize_markdown;
 use oneclient_content::packages::types::{
     DependencyKind, PackageBody, ProjectDetail, ReleaseType, VersionSummary,
 };
+use oneclient_core::storage::format_bytes;
 
 use crate::components::{
     Button, Icon, IconType, Markdown, MarkdownStyle, Segment, SegmentedControl,
@@ -12,7 +13,6 @@ use crate::hooks::{ClusterAction, VERSIONS_PAGE_SIZE};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::utils::format_size;
 
 pub(super) fn loading_body() -> impl IntoElement {
     rect()
@@ -250,7 +250,7 @@ fn version_row(
             &[&abbreviate_number(v.downloads)],
         )];
         if v.file_size > 0 {
-            parts.push(format_size(v.file_size));
+            parts.push(format_bytes(v.file_size));
         }
         parts.push(v.published.format("%Y-%m-%d").to_string());
         parts.join("  ·  ")

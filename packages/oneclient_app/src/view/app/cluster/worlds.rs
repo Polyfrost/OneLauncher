@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_core::WorldInfo;
+use oneclient_core::storage::format_bytes;
 
 use crate::components::{
     CardLayout, ContextMenu, IconType, kebab_button, meta_size, meta_text, on_secondary,
@@ -17,7 +18,6 @@ use crate::layout::cluster_content;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, fmt_date};
-use crate::utils::format_size;
 
 use super::cluster_not_found;
 use super::folder_list::{
@@ -255,7 +255,7 @@ impl Component for WorldCard {
                 )
                 .child(meta_text(
                     match size {
-                        Some(size) => format!("{last_played} \u{b7} {}", format_size(size)),
+                        Some(size) => format!("{last_played} \u{b7} {}", format_bytes(size)),
                         None => last_played.clone(),
                     },
                     colors::fg_primary().with_a(127),

@@ -197,19 +197,6 @@ pub fn version_label(major: u32, (minor, patch): VersionKey) -> String {
     format_mc_version(major, minor, patch)
 }
 
-pub fn format_size(bytes: u64) -> String {
-    const KB: f64 = 1024.;
-    const MB: f64 = KB * 1024.;
-    let b = bytes as f64;
-    if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.0} KB", b / KB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
 pub fn format_res((w, h): (u32, u32)) -> String {
     format!("{w}×{h}")
 }

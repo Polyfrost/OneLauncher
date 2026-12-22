@@ -1,5 +1,8 @@
+use std::rc::Rc;
+
 use freya::engine::prelude::{Paint, SkColor};
 use freya::prelude::*;
+use tokio::sync::Notify;
 
 use crate::theme::colors;
 
@@ -25,9 +28,12 @@ impl Component for ParallaxGrid {
         let mut current = use_state(|| (0f32, 0f32));
 
         // Same easing loop as the home background so the preview feels like the real thing
+        let target_changed = use_hook(|| Rc::new(Notify::new()));
+        let wake_animation = target_changed.clone();
         let mut anim_task = use_state(|| None::<OwnedTaskHandle>);
         use_side_effect_with_deps(&self.enabled, move |enabled| {
             if *enabled {
+                let target_changed = target_changed.clone();
                 let handle = spawn(async move {
                     let window = Platform::get().current_window();
 
@@ -39,11 +45,14 @@ impl Component for ParallaxGrid {
                         let (tx, ty) = *target.peek();
                         let (cx, cy) = *current.peek();
 
-                        if (tx - cx).abs() > SETTLE || (ty - cy).abs() > SETTLE {
-                            current.set((cx + (tx - cx) * STEP, cy + (ty - cy) * STEP));
-                            window.request_redraw();
+                        let is_moving = (tx - cx).abs() > SETTLE || (ty - cy).abs() > SETTLE;
+                        if !is_moving {
+                            target_changed.notified().await;
+                            continue;
                         }
 
+                        current.set((cx + (tx - cx) * STEP, cy + (ty - cy) * STEP));
+                        window.request_redraw();
                         tokio::time::sleep(FRAME).await;
                     }
                 });
@@ -115,6 +124,7 @@ impl Component for ParallaxGrid {
                             (loc.x as f32 / size.width) * 2.0 - 1.0,
                             (loc.y as f32 / size.height) * 2.0 - 1.0,
                         ));
+                        wake_animation.notify_one();
                     }
                 })
             })

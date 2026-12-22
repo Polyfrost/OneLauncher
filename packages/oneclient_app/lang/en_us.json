@@ -107,7 +107,7 @@
   "oneclient.actions.local_import.added.other": "Added %s files",
   "oneclient.actions.local_import.deferred": "%s. Minecraft is running, so it will be there at the next launch",
   "oneclient.actions.local_import.nothing_read": "Nothing could be read",
-  "oneclient.actions.local_import.with_failed": "%s, %s could not be read",
+  "oneclient.actions.local_import.with_failed": "%s, %s could not be added",
   "oneclient.actions.migration_import.body": "Copied your files from %s.",
   "oneclient.actions.migration_import.title": "Import complete",
   "oneclient.actions.missing_mod.no_match": "No version of %s for this cluster's Minecraft version and loader is on Modrinth.",

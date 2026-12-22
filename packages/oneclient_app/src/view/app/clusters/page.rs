@@ -10,7 +10,7 @@ use oneclient_core::settings::ViewLayout;
 use crate::components::ClusterMenuTarget;
 use crate::components::{
     ART_PREVIEW_EDGE, Button, Dropdown, DynamicArt, FilterMenu, FilterOption, Icon, IconType,
-    InstanceRow, ScrollArea, Segment, SegmentedControl, TabBar, TabItem, TextInput, VersionCard,
+    InstanceRow, ScrollArea, TabBar, TabItem, TextInput, VersionCard,
     open_folder_button,
 };
 use crate::hooks::{
@@ -28,6 +28,7 @@ use crate::utils::{
     format_duration, line_title, resolve_cluster, sort_clusters_for_home, split_clusters,
     version_sort_key,
 };
+use crate::view::app::cluster::layout_toggle;
 use crate::view::app::clusters::CreateInstanceModal;
 use crate::view::app::{launch_button_state, launch_syncing, use_shared_dir_taken};
 
@@ -664,16 +665,6 @@ pub(crate) fn filter_menu(
                 })
             }),
         )
-        .into_element()
-}
-
-fn layout_toggle(layout: State<ViewLayout>) -> Element {
-    SegmentedControl::new(layout)
-        .height(34.)
-        .icon_size(15.)
-        .equal_width(34.)
-        .segment(Segment::new(ViewLayout::List).icon(IconType::ParagraphWrap))
-        .segment(Segment::new(ViewLayout::Grid).icon(IconType::DotsGrid))
         .into_element()
 }
 

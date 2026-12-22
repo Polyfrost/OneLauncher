@@ -493,10 +493,7 @@ pub fn sized_open_folder_button(folder: std::path::PathBuf, icon_size: f32) -> B
         .secondary()
         .icon()
         .tooltip(t("oneclient.components.button.open_folder"))
-        .on_press(move |_| {
-            std::fs::create_dir_all(&folder).ok();
-            crate::platform::open_path(&folder.to_string_lossy());
-        })
+        .on_press(move |_| crate::platform::open_folder(folder.clone()))
         .child(Icon::new(IconType::Folder).size(icon_size))
 }
 

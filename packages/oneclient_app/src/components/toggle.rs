@@ -37,15 +37,6 @@ pub fn toggle(value: State<bool>) -> impl IntoElement {
     }
 }
 
-#[allow(dead_code)]
-pub fn toggle_disabled(value: State<bool>) -> impl IntoElement {
-    Switch {
-        value,
-        on_press: (|()| {}).into(),
-        disabled: true,
-    }
-}
-
 pub fn toggle_controlled(on: bool, on_toggle: EventHandler<()>) -> ToggleControlled {
     ToggleControlled {
         on,

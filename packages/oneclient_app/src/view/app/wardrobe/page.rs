@@ -184,7 +184,7 @@ pub(super) struct WardrobeData {
     pub outfits_error: Option<String>,
     pub skins: Option<SkinList>,
     pub skins_error: Option<String>,
-    pub store: Option<StoreData>,
+    pub store: Option<Rc<StoreData>>,
     pub store_error: Option<String>,
     pub busy: bool,
     pub slim: bool,
@@ -341,11 +341,10 @@ impl WardrobeData {
     pub fn shop(&self, kind: CosmeticType) -> Vec<StoreItem> {
         let items: Vec<StoreItem> = self
             .store
-            .as_ref()
-            .map(|store| store.of_type(kind).to_vec())
-            .unwrap_or_default()
-            .into_iter()
+            .iter()
+            .flat_map(|store| store.of_type(kind))
             .filter(|item| !self.fully_owned(item) && self.matches(&item.name))
+            .cloned()
             .collect();
         self.sorted(items)
     }
@@ -1115,7 +1114,7 @@ impl Component for WardrobeBody {
             last_plus.set(Some(current.clone()));
         }
         let plus = plus.or_else(|| last_plus.peek().clone());
-        let data = WardrobeData {
+        let data = Rc::new(WardrobeData {
             account,
             uuid: account.to_string(),
             slim: look
@@ -1147,7 +1146,7 @@ impl Component for WardrobeBody {
                 .iter()
                 .map(|entry| entry.key.clone())
                 .collect(),
-        };
+        });
 
         let mut owned_ids: Vec<i32> = data.owned.iter().copied().collect();
         owned_ids.sort_unstable();
@@ -1379,7 +1378,7 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 /// cosmetics tab. The grid below still filters by the same text.
 #[derive(PartialEq)]
 struct StoreSearch {
-    data: WardrobeData,
+    data: Rc<WardrobeData>,
     query: State<String>,
     shared: Shared,
     suggest: bool,
@@ -1780,7 +1779,7 @@ impl Component for AnchorRow {
 }
 
 struct Header {
-    data: WardrobeData,
+    data: Rc<WardrobeData>,
     section: State<Section>,
     current: Section,
     shared: Shared,

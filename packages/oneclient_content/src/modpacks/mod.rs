@@ -29,7 +29,7 @@ pub use share::{
     ClusterShare, PackCarryover, SHARE_ENTRY, SHARE_EXTENSION, SHARE_FORMAT, ShareContent,
     ShareExportReport, ShareExtras, ShareIcon, ShareScope, SharedBundleChoice, SharedDownload,
     SharedFile, SharedFileSource, SharedJava, SharedModpack, SharedOverride, SharedPlaytime,
-    SharedSession, collect_share_content,
+    SharedSession, collect_share_content, estimate_share_size,
     ShareFingerprints, icon_entry, install_shared_content, read_cluster_share, read_share_extras,
     read_share_icon, replace_share_settings, share_fingerprints, share_path, trusted_download,
     write_share_archive,

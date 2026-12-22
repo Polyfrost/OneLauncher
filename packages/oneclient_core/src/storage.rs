@@ -364,13 +364,7 @@ fn is_content_file(content_type: ContentType, name: &str) -> bool {
     let lower = name.to_lowercase();
     let lower = lower.trim_end_matches(".disabled");
 
-    match content_type {
-        ContentType::Mod => lower.ends_with(".jar"),
-        ContentType::ResourcePack | ContentType::Shader | ContentType::DataPack => {
-            lower.ends_with(".zip")
-        }
-        _ => false,
-    }
+    content_type.file_extension().is_some() && content_type.accepts_file(Path::new(lower))
 }
 
 async fn entry(label: &str, path: PathBuf, seen: &mut SeenFiles) -> StorageEntry {

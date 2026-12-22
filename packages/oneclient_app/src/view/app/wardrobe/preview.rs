@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use freya::prelude::*;
 use oneclient_polyplus::api::{self, SkinModel};
@@ -98,7 +99,7 @@ fn chip_rows(chips: Vec<Element>) -> Element {
 
 #[derive(PartialEq)]
 pub(super) struct RightColumn {
-    pub data: WardrobeData,
+    pub data: Rc<WardrobeData>,
     pub shared: Shared,
 }
 
@@ -179,7 +180,7 @@ impl Component for RightColumn {
 
 #[derive(PartialEq)]
 struct OutfitSwitcher {
-    data: WardrobeData,
+    data: Rc<WardrobeData>,
     shared: Shared,
 }
 
@@ -289,7 +290,7 @@ impl Component for OutfitSwitcher {
 
 #[derive(PartialEq)]
 struct PreviewPanel {
-    data: WardrobeData,
+    data: Rc<WardrobeData>,
     shared: Shared,
 }
 
@@ -863,7 +864,7 @@ impl Component for VariantChip {
 
 #[derive(PartialEq)]
 struct CartPane {
-    data: WardrobeData,
+    data: Rc<WardrobeData>,
     shared: Shared,
     on_close: EventHandler<()>,
 }
@@ -1131,7 +1132,7 @@ impl Component for CartRow {
 
 #[derive(PartialEq)]
 struct StoreDetailPanel {
-    data: WardrobeData,
+    data: Rc<WardrobeData>,
     item: i32,
     shared: Shared,
 }
@@ -1351,7 +1352,7 @@ impl Component for StoreDetailPanel {
 
 #[derive(PartialEq)]
 struct BundleDetailPanel {
-    data: WardrobeData,
+    data: Rc<WardrobeData>,
     bundle: i32,
     shared: Shared,
 }

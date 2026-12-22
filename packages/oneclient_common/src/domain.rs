@@ -1,4 +1,5 @@
 use std::fmt::Display;
+use std::path::Path;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,23 @@ impl ContentType {
             Self::World => "worlds",
             Self::Modpack => "modpacks",
         }
+    }
+
+    #[must_use]
+    pub const fn file_extension(self) -> Option<&'static str> {
+        match self {
+            Self::Mod => Some("jar"),
+            Self::ResourcePack | Self::Shader | Self::DataPack => Some("zip"),
+            Self::World | Self::Modpack => None,
+        }
+    }
+
+    #[must_use]
+    pub fn accepts_file(self, path: &Path) -> bool {
+        self.file_extension().is_none_or(|expected| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
+        })
     }
 
     // installed once for the whole launcher rather than per cluster
@@ -346,6 +364,21 @@ impl Resolution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_types_only_accept_their_own_archives() {
+        assert!(ContentType::Mod.accepts_file(Path::new("sodium.JAR")));
+        assert!(ContentType::Shader.accepts_file(Path::new("bsl.zip")));
+        for (content_type, name) in [
+            (ContentType::Mod, "notes.txt"),
+            (ContentType::Mod, "jar"),
+            (ContentType::Mod, "pack.zip"),
+            (ContentType::ResourcePack, "pack.rar"),
+            (ContentType::DataPack, "pack.zip.txt"),
+        ] {
+            assert!(!content_type.accepts_file(Path::new(name)), "{name}");
+        }
+    }
 
     #[test]
     fn a_display_name_is_not_a_metadata_path() {

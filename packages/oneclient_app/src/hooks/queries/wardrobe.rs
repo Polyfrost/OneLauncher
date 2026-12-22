@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use freya::query::{
@@ -612,7 +613,7 @@ pub struct StoreKeys;
 pub struct StoreQuery;
 
 impl QueryCapability for StoreQuery {
-    type Ok = StoreData;
+    type Ok = Rc<StoreData>;
     type Err = String;
     type Keys = StoreKeys;
 
@@ -644,7 +645,7 @@ impl QueryCapability for StoreQuery {
             .filter(|(_, result)| result.is_err())
             .map(|(kind, _)| *kind)
             .collect();
-        Ok(StoreData {
+        Ok(Rc::new(StoreData {
             by_type: per_type
                 .into_iter()
                 .filter_map(|(kind, result)| result.ok().map(|items| (kind, items)))
@@ -663,7 +664,7 @@ impl QueryCapability for StoreQuery {
                 .collect(),
             failed,
             missing,
-        })
+        }))
     }
 }
 

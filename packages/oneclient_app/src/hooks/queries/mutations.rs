@@ -17,6 +17,20 @@ use super::package_updates::PackageUpdatesQuery;
 use super::settings_profiles::GameProfileQuery;
 use crate::i18n::{t, tf};
 
+pub(super) fn notify_failure<T, E: std::fmt::Display>(result: &Result<T, E>) {
+    if let Err(err) = result
+        && let Ok(state) = crate::launcher::state()
+    {
+        state
+            .services
+            .events
+            .notify(t("oneclient.mutations.action_failed"))
+            .body(err.to_string())
+            .error()
+            .send();
+    }
+}
+
 async fn timed(step: &'static str, fut: impl std::future::Future<Output = ()>) {
     let started = std::time::Instant::now();
     fut.await;
@@ -939,17 +953,7 @@ impl MutationCapability for ClusterMutation {
     }
 
     async fn on_settled(&self, keys: &ClusterAction, result: &Result<Option<ClusterId>, String>) {
-        if let Err(err) = result
-            && let Ok(state) = crate::launcher::state()
-        {
-            state
-                .services
-                .events
-                .notify(t("oneclient.mutations.action_failed"))
-                .body(err)
-                .error()
-                .send();
-        }
+        notify_failure(result);
         let enabled_only = match keys {
             ClusterAction::Batch(actions) => actions
                 .iter()

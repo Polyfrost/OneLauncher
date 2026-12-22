@@ -2,6 +2,7 @@ use freya::{
     animation::{AnimNum, Ease, use_animation},
     prelude::*,
 };
+use oneclient_core::storage::format_bytes;
 use oneclient_events::Level;
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
     theme::{colors, rounded, text_size},
     transfer::TransferStats,
     ui::{divider, relative_time},
-    utils::{format_durations, format_size},
+    utils::format_durations,
 };
 
 #[derive(PartialEq)]
@@ -441,7 +442,7 @@ fn row_extra(
 }
 
 fn transfer_footer(stats: TransferStats) -> Element {
-    let speed = format!("{}/s", format_size(stats.speed_bps as u64));
+    let speed = format!("{}/s", format_bytes(stats.speed_bps as u64));
     let eta = stats.eta_secs.map(|secs| {
         tf(
             "oneclient.components.notifications.time_left",

@@ -1334,8 +1334,8 @@ impl Actions {
             let imported = off_ui({
                 let state = state.clone();
                 async move {
-                    let report = oneclient_content::packages::PackageStore::import_local_files(
-                        &files,
+                    let report = oneclient_content::packages::PackageStore::import_picked_files(
+                        files,
                         cluster_id,
                         &state.services.content(),
                     )

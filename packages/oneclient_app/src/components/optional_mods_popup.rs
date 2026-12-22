@@ -1,30 +1,28 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use freya::prelude::*;
-use oneclient_content::packages::{CachedPackageMeta, ProviderId};
+use oneclient_content::packages::ProviderId;
 use oneclient_db::models::SeenStatus;
 
+use super::package_update_popup::cluster_header;
 use crate::components::{
     Button, CARD_GRID_H, GRID_GAP, GRID_MIN_W, Icon, IconType, OverlayPopup, PackageEntry,
     ScrollArea, grid_card, package_icon,
 };
-use crate::hooks::{
-    package_meta_batch, use_cached_image, use_dispatch, use_notifications,
-    use_package_meta_batch,
-};
+use crate::hooks::{use_cached_image, use_dispatch, use_notifications};
 use crate::i18n::{t, tf};
 use crate::notifications::{
     ClusterUpdateItem, OptionalModRef, OptionalModsGroup, OptionalModsOutcome,
 };
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
+use crate::view::app::cluster::package_manager::{PackageMetaMap, use_project_meta};
 
 const DIALOG_W: f32 = 720.;
 const DIALOG_PAD: f32 = 22.;
 const LIST_MAX_H: f32 = 306.;
 const ICON_SIZE: f32 = 40.;
 
-type MetaMap = HashMap<(ProviderId, String), CachedPackageMeta>;
 
 type Picked = HashSet<(i64, String)>;
 
@@ -37,24 +35,13 @@ impl Component for OptionalModsPopup {
         let dispatch = use_dispatch();
         let mut picked = use_state(Picked::new);
 
-        let mut meta = MetaMap::new();
-        for provider in ProviderId::REMOTE_PROVIDERS
+        let projects: Vec<(ProviderId, String)> = groups
             .iter()
-            .copied()
-            .chain([ProviderId::Local])
-        {
-            let ids: Vec<String> = groups
-                .iter()
-                .flatten()
-                .flat_map(|group| &group.mods)
-                .filter(|item| item.provider == provider)
-                .filter_map(|item| item.project_id.clone())
-                .collect();
-            let query = use_package_meta_batch(provider, ids);
-            for (project_id, cached) in package_meta_batch(&query) {
-                meta.insert((provider, project_id), cached);
-            }
-        }
+            .flatten()
+            .flat_map(|group| &group.mods)
+            .filter_map(|item| Some((item.provider, item.project_id.clone()?)))
+            .collect();
+        let meta = use_project_meta(&projects);
 
         let Some(groups) = groups.filter(|groups| !groups.is_empty()) else {
             return rect().into_element();
@@ -87,7 +74,7 @@ fn package_key(item: &ClusterUpdateItem) -> String {
 
 fn entry_from_item(
     item: &ClusterUpdateItem,
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     package_id: String,
     selected: bool,
 ) -> PackageEntry {
@@ -142,7 +129,7 @@ fn entry_from_item(
 
 fn dialog(
     groups: &[OptionalModsGroup],
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     picked: State<Picked>,
     dispatch: crate::Actions,
 ) -> impl IntoElement {
@@ -168,7 +155,7 @@ fn dialog(
 
 fn content(
     groups: &[OptionalModsGroup],
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     mut picked: State<Picked>,
     dispatch: crate::Actions,
 ) -> impl IntoElement {
@@ -281,7 +268,7 @@ fn grid_columns() -> usize {
 
 fn mod_list(
     groups: &[OptionalModsGroup],
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     picked: State<Picked>,
 ) -> impl IntoElement {
     let show_headers = groups.len() > 1;
@@ -316,7 +303,7 @@ fn mod_list(
 fn grid_row(
     cluster_id: i64,
     items: &[ClusterUpdateItem],
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     picked: State<Picked>,
     cols: usize,
     key: String,
@@ -347,7 +334,7 @@ fn grid_row(
 fn mod_card(
     cluster_id: i64,
     item: &ClusterUpdateItem,
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     mut picked: State<Picked>,
     package_id: String,
 ) -> impl IntoElement {
@@ -395,24 +382,4 @@ impl Component for OptionalModCard {
             hovered,
         )
     }
-}
-
-fn cluster_header(name: &str, first: bool) -> impl IntoElement {
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .cross_align(Alignment::Center)
-        .padding(Gaps::new_symmetric(6., 8.))
-        .margin(Gaps::new(if first { 0. } else { 8. }, 0., 3., 0.))
-        .corner_radius(rounded(8.))
-        .background(colors::component_bg())
-        .child(
-            label()
-                .text(name.to_string())
-                .font_size(text_size(12.))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .max_lines(1)
-                .width(Size::fill())
-                .color(colors::fg_primary()),
-        )
 }

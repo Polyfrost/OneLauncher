@@ -1140,38 +1140,14 @@ struct AnimatedPreview {
 impl Component for AnimatedPreview {
     fn render(&self) -> impl IntoElement {
         let query = use_cached_image(Some(self.url.clone()), 0);
-        let mut source = use_state(|| None::<bytes::Bytes>);
-        let mut frame = use_state(|| None::<ImageHandle>);
+        let mut started = use_state(|| false);
+        let frame = use_state(|| None::<ImageHandle>);
         if let Some((_, bytes)) = loaded_image(Some(&self.url), &query)
-            && source.peek().is_none()
+            && !*started.peek()
         {
-            source.set(Some(bytes));
+            started.set(true);
+            spawn(play_webp(bytes, frame));
         }
-
-        use_hook(move || {
-            spawn(async move {
-                let mut player = None::<WebpPlayer>;
-                loop {
-                    if player.is_none()
-                        && let Some(bytes) = source.peek().as_ref()
-                    {
-                        player = WebpPlayer::new(bytes);
-                        // Undecodable or oversized, so the still cover stays up
-                        if player.is_none() {
-                            return;
-                        }
-                    }
-                    let delay = match player.as_mut().and_then(WebpPlayer::step) {
-                        Some((handle, delay)) => {
-                            frame.set(Some(handle));
-                            delay
-                        }
-                        None => std::time::Duration::from_millis(50),
-                    };
-                    tokio::time::sleep(delay).await;
-                }
-            });
-        });
 
         let Some(handle) = frame.read().clone() else {
             return rect().into_element();
@@ -1200,6 +1176,30 @@ impl Component for AnimatedPreview {
                     ),
             )
             .into_element()
+    }
+}
+
+async fn play_webp(bytes: bytes::Bytes, mut frame: State<Option<ImageHandle>>) {
+    let (frames, mut decoded) = tokio::sync::mpsc::channel(1);
+    tokio::task::spawn_blocking(move || {
+        let Some(mut player) = WebpPlayer::new(&bytes) else {
+            return;
+        };
+        while let Some(next) = player.step() {
+            if frames.blocking_send(next).is_err() || player.frames == 1 {
+                return;
+            }
+        }
+    });
+
+    while let Some((width, height, pixels, delay)) = decoded.recv().await {
+        let Some(handle) =
+            ImageHandle::from_rgba(width, height, pixels, skia_safe::AlphaType::Premul)
+        else {
+            return;
+        };
+        frame.set(Some(handle));
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -1245,7 +1245,7 @@ impl WebpPlayer {
         })
     }
 
-    fn step(&mut self) -> Option<(ImageHandle, std::time::Duration)> {
+    fn step(&mut self) -> Option<(u32, u32, bytes::Bytes, std::time::Duration)> {
         let index = self.next;
         let options = skia_safe::codec::Options {
             frame_index: index,
@@ -1269,13 +1269,12 @@ impl WebpPlayer {
             .map_or(50, |info| info.duration.max(20));
         self.next = (index + 1) % self.frames;
         let size = self.info.dimensions();
-        let handle = ImageHandle::from_rgba(
+        Some((
             size.width as u32,
             size.height as u32,
             bytes::Bytes::copy_from_slice(&self.pixels),
-            skia_safe::AlphaType::Premul,
-        )?;
-        Some((handle, std::time::Duration::from_millis(millis as u64)))
+            std::time::Duration::from_millis(millis as u64),
+        ))
     }
 }
 
@@ -1321,7 +1320,7 @@ mod webp_tests {
         assert_eq!(player.frames, 3);
         let mut firsts = Vec::new();
         for _ in 0..4 {
-            let (_, delay) = player.step().expect("frame decodes");
+            let (.., delay) = player.step().expect("frame decodes");
             assert_eq!(delay.as_millis(), 50);
             firsts.push(player.pixels[..4].to_vec());
         }

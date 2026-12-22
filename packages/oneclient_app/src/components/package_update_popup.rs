@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use freya::prelude::*;
 use oneclient_common::{PackageUpdateMode, Patch};
 use oneclient_content::packages::types::version_web_url;
-use oneclient_content::packages::{CachedPackageMeta, ProviderId};
+use oneclient_content::packages::ProviderId;
 use oneclient_core::{BrowserPackageUpdate, ProfileUpdate};
 use oneclient_db::models::ClusterId;
 
@@ -13,19 +13,19 @@ use crate::components::{
     Button, Dropdown, Icon, IconType, OverlayPopup, ScrollArea, Spinner, checkbox_labeled,
 };
 use crate::hooks::{
-    package_meta_batch, project_web_urls, query_is_loading, use_dispatch, use_link_confirm,
-    use_notifications, use_package_meta_batch, use_project_web_urls,
+    project_web_urls, query_is_loading, use_dispatch, use_link_confirm, use_notifications,
+    use_project_web_urls,
 };
 use crate::i18n::{t, tf};
 use crate::notifications::PackageUpdateGroup;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
+use crate::view::app::cluster::package_manager::{PackageMetaMap, use_project_meta};
 
 const DIALOG_W: f32 = 520.;
 const DIALOG_H: f32 = 420.;
 const CHOICE_DROPDOWN_W: f32 = 150.;
 
-type MetaMap = HashMap<(ProviderId, String), CachedPackageMeta>;
 /// CurseForge project pages by project id Modrinth links resolve from ids alone
 struct PageMap {
     urls: HashMap<String, String>,
@@ -84,20 +84,13 @@ impl Component for PackageUpdatePopup {
         }
 
         // Hooks run unconditionally so this must precede the early return below
-        let mut meta = MetaMap::new();
-        for provider in ProviderId::REMOTE_PROVIDERS.iter().copied() {
-            let ids: Vec<String> = groups
-                .iter()
-                .flatten()
-                .flat_map(|group| &group.packages)
-                .filter(|update| update.provider == provider)
-                .map(|update| update.project_id.clone())
-                .collect();
-            let query = use_package_meta_batch(provider, ids);
-            for (project_id, cached) in package_meta_batch(&query) {
-                meta.insert((provider, project_id), cached);
-            }
-        }
+        let projects: Vec<(ProviderId, String)> = groups
+            .iter()
+            .flatten()
+            .flat_map(|group| &group.packages)
+            .map(|update| (update.provider, update.project_id.clone()))
+            .collect();
+        let meta = use_project_meta(&projects);
 
         let curseforge_ids: Vec<String> = groups
             .iter()
@@ -142,7 +135,7 @@ impl Component for PackageUpdatePopup {
     }
 }
 
-fn resolve_name(update: &BrowserPackageUpdate, meta: &MetaMap) -> String {
+fn resolve_name(update: &BrowserPackageUpdate, meta: &PackageMetaMap) -> String {
     meta.get(&(update.provider, update.project_id.clone()))
         .map(|cached| cached.name.clone())
         .filter(|name| !name.is_empty())
@@ -167,7 +160,7 @@ fn changelog_loading(update: &BrowserPackageUpdate, pages: &PageMap) -> bool {
 
 fn dialog(
     groups: &[PackageUpdateGroup],
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     pages: &PageMap,
     dispatch: crate::Actions,
     choices: State<HashMap<RowKey, RowChoice>>,
@@ -201,7 +194,7 @@ fn dialog(
 
 fn content(
     groups: &[PackageUpdateGroup],
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     pages: &PageMap,
     dispatch: crate::Actions,
     choices: State<HashMap<RowKey, RowChoice>>,
@@ -358,7 +351,7 @@ fn silence_if_ticked(
 
 fn update_list(
     groups: &[PackageUpdateGroup],
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     pages: &PageMap,
     show_headers: bool,
     choices: State<HashMap<RowKey, RowChoice>>,
@@ -398,7 +391,7 @@ fn update_list(
     scroll.into_element()
 }
 
-fn cluster_header(name: &str, first: bool) -> impl IntoElement {
+pub(super) fn cluster_header(name: &str, first: bool) -> impl IntoElement {
     rect()
         .horizontal()
         .width(Size::fill())

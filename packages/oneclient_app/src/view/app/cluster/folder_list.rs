@@ -116,7 +116,7 @@ pub(super) fn folder_button(folder: PathBuf) -> Element {
         .into_element()
 }
 
-pub(super) fn layout_toggle(layout: State<ViewLayout>) -> Element {
+pub(crate) fn layout_toggle(layout: State<ViewLayout>) -> Element {
     SegmentedControl::new(layout)
         .height(CONTROL_H)
         .icon_size(15.)
@@ -343,7 +343,7 @@ impl FolderCard {
     fn grid_meta(&self) -> String {
         let mut parts = vec![self.badge.1.clone()];
         if self.size > 0 {
-            parts.push(crate::utils::format_size(self.size));
+            parts.push(oneclient_core::storage::format_bytes(self.size));
         }
         parts.join(" \u{b7} ")
     }

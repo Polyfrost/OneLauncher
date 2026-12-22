@@ -23,6 +23,7 @@ use skia_safe::{
     AlphaType, BlendMode, Canvas, ColorType, Data, FilterMode, ImageInfo, Matrix, MipmapMode,
     Paint, Point, SamplingOptions, Surface, TileMode, Vertices, images, surfaces,
 };
+use tokio::sync::Notify;
 
 use super::cosmetic_bundle::{CosmeticBundle, EngineAsset, Pixels};
 use crate::hooks::use_player_skin;
@@ -627,6 +628,7 @@ impl Component for PlayerModel {
         let (skin, slim) = self.skin.clone().unwrap_or((profile_skin, profile_slim));
 
         let player = use_hook(|| Rc::new(RefCell::new(Player::default())));
+        let look_changed = use_hook(|| Rc::new(Notify::new()));
         let mut seconds = use_state(|| 0f32);
 
         let look = Look {
@@ -642,6 +644,7 @@ impl Component for PlayerModel {
             let mut player = player.borrow_mut();
             if player.look.as_ref() != Some(&look) {
                 player.load(look);
+                look_changed.notify_one();
                 if *seconds.peek() != 0. {
                     seconds.set(0.);
                 }
@@ -658,13 +661,19 @@ impl Component for PlayerModel {
                 spawn(async move {
                     loop {
                         tokio::time::sleep(ANIMATION_FRAME).await;
-                        let mut player = player.borrow_mut();
-                        let now = player.seconds();
-                        if player.replay_emote(now)
-                            || player.scene.is_animating()
-                            || player.scene.has_effects()
-                        {
-                            seconds.set(now);
+                        let idle = {
+                            let mut player = player.borrow_mut();
+                            let now = player.seconds();
+                            let moving = player.replay_emote(now)
+                                || player.scene.is_animating()
+                                || player.scene.has_effects();
+                            if moving {
+                                seconds.set(now);
+                            }
+                            !moving && player.replay.is_none() && player.frame.is_some()
+                        };
+                        if idle {
+                            look_changed.notified().await;
                         }
                     }
                 });

@@ -1,9 +1,14 @@
+use std::ops::Deref;
 use std::path::PathBuf;
+use std::rc::Rc;
 
+use freya::prelude::use_memo;
 use freya::query::{Query, QueryCapability, UseQuery, use_query};
 use oneclient_common::domain::GraphicsBackend;
 use oneclient_core::LauncherError;
 use oneclient_core::clusters::Cluster;
+
+use crate::utils::sort_clusters_for_home;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ListClustersQuery;
@@ -45,6 +50,33 @@ pub fn use_shared_groups() -> UseQuery<SharedGroupsQuery> {
 
 pub fn use_clusters() -> UseQuery<ListClustersQuery> {
     use_query(Query::new(ListClustersKeys, ListClustersQuery))
+}
+
+#[derive(Clone)]
+pub struct HomeClusters(Rc<Vec<Cluster>>);
+
+impl PartialEq for HomeClusters {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for HomeClusters {
+    type Target = [Cluster];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub fn use_home_clusters() -> HomeClusters {
+    let query = use_clusters();
+    let sorted = use_memo(move || {
+        let clusters = super::state::settled_or_loading(&query).unwrap_or_default();
+        HomeClusters(Rc::new(sort_clusters_for_home(clusters)))
+    });
+    let sorted = sorted.read();
+    sorted.clone()
 }
 
 /// A lookup not a fetch there is no per-cluster query the list is always

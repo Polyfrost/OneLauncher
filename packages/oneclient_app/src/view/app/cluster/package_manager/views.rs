@@ -11,8 +11,8 @@ use oneclient_core::settings::ViewLayout;
 use crate::components::{
     Button, CardLayout, ChevronToggle, ContextMenu, CopyStatus, FilterMenu, FilterOption, Icon,
     IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, PackageEntry, PackageRow, ScrollArea,
-    Segment, SegmentedControl, TextInput, bundled_delete_action, package_context_menu,
-    parse_folder_pack_id, run_guarded, use_shared_delete,
+    TextInput, bundled_delete_action, package_context_menu, parse_folder_pack_id,
+    run_guarded, use_shared_delete,
 };
 use crate::hooks::{ClusterAction, PackageCheck, Selection, use_cluster_mutation, use_dispatch};
 use crate::i18n::{t, tf};
@@ -20,6 +20,7 @@ use crate::launcher::off_ui;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, rounded_px, text_size};
 use crate::ui::border_all_color;
+use crate::view::app::cluster::folder_list::layout_toggle;
 use crate::{Actions, utils};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,17 +73,17 @@ impl SortMode {
         let title = |p: &PackageEntry| p.name.to_lowercase();
 
         match self {
-            SortMode::NameDesc => rows.sort_by_key(|p| std::cmp::Reverse(title(p))),
+            SortMode::NameDesc => rows.sort_by_cached_key(|p| std::cmp::Reverse(title(p))),
             SortMode::SizeAsc => rows.sort_by_key(|p| p.size),
             SortMode::SizeDesc => rows.sort_by_key(|p| std::cmp::Reverse(p.size)),
             // Undated rows (not installed, or added before dates were kept) sink to the bottom
             SortMode::AddedDesc => {
-                rows.sort_by_key(|p| (std::cmp::Reverse(p.added_at.clone()), title(p)))
+                rows.sort_by_cached_key(|p| (std::cmp::Reverse(p.added_at.clone()), title(p)))
             }
             SortMode::UpdatedDesc => {
-                rows.sort_by_key(|p| (std::cmp::Reverse(p.published_at.clone()), title(p)))
+                rows.sort_by_cached_key(|p| (std::cmp::Reverse(p.published_at.clone()), title(p)))
             }
-            _ => rows.sort_by_key(title),
+            _ => rows.sort_by_cached_key(title),
         }
     }
 }
@@ -402,8 +403,8 @@ pub(super) fn toolbar_bar(
     mut toolbar_width: State<f32>,
     bulk: &Bulk,
     noun_plural: &'static str,
-    export: Vec<PackageEntry>,
-    header: Option<String>,
+    export_count: usize,
+    export_text: impl Fn() -> String + 'static,
 ) -> impl IntoElement {
     let local_tab = matches!(tabs.get(active_idx), Some(Tab::Local));
 
@@ -449,22 +450,14 @@ pub(super) fn toolbar_bar(
         filter_button(sort, current_sort, filters, show, hidden).into_element(),
     ];
 
-    controls.push(
-        SegmentedControl::new(layout)
-            .height(34.)
-            .icon_size(15.)
-            .equal_width(34.)
-            .segment(Segment::new(ViewLayout::List).icon(IconType::ParagraphWrap))
-            .segment(Segment::new(ViewLayout::Grid).icon(IconType::DotsGrid))
-            .into_element(),
-    );
-    if !export.is_empty() {
+    controls.push(layout_toggle(layout));
+    if export_count > 0 {
         controls.push(copy_list_button(
             dispatch.clone(),
-            export.len(),
+            export_count,
             noun_one(content_type),
             noun_plural,
-            move || package_list_text(&export, content_type, header.as_deref()),
+            export_text,
         ));
     }
     if local_tab && imports_from_minecraft(content_type) {
@@ -788,11 +781,12 @@ fn filter_button(
 
 fn import_from_file(cluster_id: i64, content_type: ContentType, dispatch: Actions) {
     spawn(async move {
-        if let Some(handles) = rfd::AsyncFileDialog::new()
-            .set_title(t("oneclient.cluster.package_manager.import.picker_title"))
-            .pick_files()
-            .await
-        {
+        let mut picker = rfd::AsyncFileDialog::new()
+            .set_title(t("oneclient.cluster.package_manager.import.picker_title"));
+        if let Some(extension) = content_type.file_extension() {
+            picker = picker.add_filter(extension.to_uppercase(), &[extension]);
+        }
+        if let Some(handles) = picker.pick_files().await {
             dispatch.import_local_files(
                 cluster_id,
                 handles

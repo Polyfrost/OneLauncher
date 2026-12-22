@@ -4,6 +4,7 @@ use std::time::Duration;
 use freya::prelude::*;
 use freya::query::UseQuery;
 use oneclient_common::search::SearchQuery;
+use oneclient_core::storage::format_bytes;
 use oneclient_core::{LogFileInfo, LogKind, LogLevel, LogTrim};
 
 use crate::components::upload_mclogs::UploadToMclogs;
@@ -22,7 +23,6 @@ use crate::launcher::off_ui;
 use crate::layout::cluster_content;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui;
-use crate::utils::format_size;
 
 use super::cluster_not_found;
 use crate::hooks::use_cluster;
@@ -359,7 +359,7 @@ fn top_bar(
 
     let size_text = selected_info
         .as_ref()
-        .map(|i| tf("oneclient.cluster.logs.size", &[&format_size(i.size_bytes)]))
+        .map(|i| tf("oneclient.cluster.logs.size", &[&format_bytes(i.size_bytes)]))
         .unwrap_or_else(|| category.read().empty_note().to_string());
 
     rect()
@@ -742,7 +742,7 @@ impl Component for PickerRow {
                             .text(format!(
                                 "{}  •  {}",
                                 kind_badge(file.kind),
-                                format_size(file.size_bytes)
+                                format_bytes(file.size_bytes)
                             ))
                             .font_size(text_size(10.))
                             .color(colors::fg_secondary()),

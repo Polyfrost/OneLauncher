@@ -13,13 +13,12 @@ use super::local_image::decode;
 use crate::components::{
     ART_PREVIEW_EDGE, ContextMenu, DynamicArt, Icon, IconType, LocalImage, use_home_stack,
 };
-use crate::hooks::{settled_or_loading, use_active_cluster_id, use_clusters};
+use crate::hooks::{HomeClusters, use_active_cluster_id, use_home_clusters};
 use crate::motion::use_animations_enabled;
 use crate::routes::Route;
 use crate::theme;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all, border_all_color};
-use crate::utils::sort_clusters_for_home;
 
 const ROW_HEIGHT_PX: f32 = 208.0;
 const CARD_GAP_PX: f32 = 24.0;
@@ -47,12 +46,8 @@ pub struct RecentsRow;
 
 impl Component for RecentsRow {
     fn render(&self) -> impl IntoElement {
-        let clusters_query = use_clusters();
+        let sorted = use_home_clusters();
         let root_size = Platform::get().current_window().root_size;
-
-        let clusters = settled_or_loading(&clusters_query).unwrap_or_default();
-
-        let sorted: Vec<Cluster> = sort_clusters_for_home(clusters);
 
         let slots =
             recent_card_slots_for_width(root_size.read().width - theme::HOME_PADDING_PX * 2.);
@@ -60,8 +55,6 @@ impl Component for RecentsRow {
         // Budget off cluster count not slot count an offset-only change makes the layout
         // engine reuse a card's cached area freezing survivors at pre-resize widths
         let items = intro_items(sorted.len());
-
-        let display = sorted.into_iter().take(slots).collect::<Vec<_>>();
 
         let intro = use_animation_with_dependencies(&items, |conf, items| {
             conf.on_creation(OnCreation::Run);
@@ -78,9 +71,10 @@ impl Component for RecentsRow {
             .content(Content::Flex)
             .horizontal()
             .spacing(CARD_GAP_PX)
-            .children(display.iter().enumerate().map(|(index, cluster)| {
+            .children(sorted.iter().take(slots).enumerate().map(|(index, cluster)| {
                 ClusterCard {
                     cluster: cluster.clone(),
+                    clusters: sorted.clone(),
                     index,
                     items,
                     progress,
@@ -115,6 +109,7 @@ fn stagger_eased(progress: f32, index: usize, items: usize) -> f32 {
 
 struct ClusterCard {
     cluster: Cluster,
+    clusters: HomeClusters,
     index: usize,
     items: usize,
     progress: f32,
@@ -134,6 +129,7 @@ impl PartialEq for ClusterCard {
             && self.cluster.cover_path == other.cluster.cover_path
             && self.cluster.linked_modpack_hash == other.cluster.linked_modpack_hash
             && self.cluster.mc_loader == other.cluster.mc_loader
+            && self.clusters == other.clusters
             && self.index == other.index
             && self.items == other.items
             && self.progress == other.progress
@@ -159,10 +155,6 @@ impl Component for ClusterCard {
         let cluster_id = self.cluster.id;
         let mod_tabs = !self.cluster.lacks_mod_loader();
         let modpack = self.cluster.linked_modpack_hash.is_some();
-        let modpack_icon = self
-            .cluster
-            .modpack_icon_file()
-            .filter(|icon| icon.is_file());
         let on_press = move |_| {
             *active_id.write() = Some(cluster_id);
         };
@@ -264,15 +256,11 @@ impl Component for ClusterCard {
                                     )
                                     .into_element()
                             })
-                            .maybe_child(modpack_icon.map(|icon| {
-                                rect()
-                                    .width(Size::fill())
-                                    .height(Size::fill())
-                                    .position(Position::new_absolute())
-                                    .center()
-                                    .layer(Layer::Relative(5))
-                                    .child(modpack_badge(icon))
-                                    .into_element()
+                            .maybe_child(self.cluster.modpack_icon_file().map(|icon| {
+                                ModpackBadge {
+                                    icon,
+                                    clusters: self.clusters.clone(),
+                                }
                             }))
                             .child(
                                 rect()
@@ -483,15 +471,34 @@ impl Component for BlurredArt {
     }
 }
 
-fn modpack_badge(icon: std::path::PathBuf) -> Element {
-    rect()
-        .width(Size::px(MODPACK_ICON_PX))
-        .height(Size::px(MODPACK_ICON_PX))
-        .min_width(Size::px(MODPACK_ICON_PX))
-        .corner_radius(rounded(14.))
-        .overflow(Overflow::Clip)
-        .child(LocalImage::new(icon, MODPACK_ICON_EDGE, false))
-        .into_element()
+#[derive(PartialEq)]
+struct ModpackBadge {
+    icon: std::path::PathBuf,
+    clusters: HomeClusters,
+}
+
+impl Component for ModpackBadge {
+    fn render(&self) -> impl IntoElement {
+        if !self.icon.is_file() {
+            return rect().into_element();
+        }
+        rect()
+            .width(Size::fill())
+            .height(Size::fill())
+            .position(Position::new_absolute())
+            .center()
+            .layer(Layer::Relative(5))
+            .child(
+                rect()
+                    .width(Size::px(MODPACK_ICON_PX))
+                    .height(Size::px(MODPACK_ICON_PX))
+                    .min_width(Size::px(MODPACK_ICON_PX))
+                    .corner_radius(rounded(14.))
+                    .overflow(Overflow::Clip)
+                    .child(LocalImage::new(self.icon.clone(), MODPACK_ICON_EDGE, false)),
+            )
+            .into_element()
+    }
 }
 
 #[derive(PartialEq)]

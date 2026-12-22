@@ -159,7 +159,7 @@ pub async fn invalidate_screenshots_queries() {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ScreenshotAction {
-    Delete { path: PathBuf },
+    Delete { paths: Vec<PathBuf> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -172,17 +172,22 @@ impl MutationCapability for ScreenshotActionMutation {
 
     async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
         match keys {
-            ScreenshotAction::Delete { path } => {
-                let path = path.clone();
-                Ok(off_ui_blocking(move || oneclient_core::delete_screenshot(&path)).await?)
+            ScreenshotAction::Delete { paths } => {
+                let paths = paths.clone();
+                Ok(off_ui_blocking(move || {
+                    paths
+                        .iter()
+                        .map(|path| oneclient_core::delete_screenshot(path))
+                        .fold(Ok(()), Result::and)
+                })
+                .await?)
             }
         }
     }
 
     async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
-        if result.is_ok() {
-            invalidate_screenshots_queries().await;
-        }
+        super::mutations::notify_failure(result);
+        QueriesStorage::<ClusterScreenshotsQuery>::invalidate_all().await;
     }
 }
 

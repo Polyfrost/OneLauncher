@@ -3,13 +3,13 @@ use std::collections::{HashMap, HashSet};
 use freya::prelude::*;
 use oneclient_content::modpacks::{SettingFile, share_path};
 use oneclient_content::packages::{ContentType, LinkedArtifactInfo, ProviderId};
+use oneclient_core::storage::format_bytes;
 
 use crate::components::{FileChoice, LazySection, ScrollArea, file_choice_header, remote_icon};
 use crate::hooks::{cluster_content_items, use_cached_image, use_cluster_content};
 use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::utils::format_size;
 use crate::view::app::cluster::package_manager::use_content_meta;
 
 const LIST_MAX_HEIGHT: f32 = 380.;
@@ -225,7 +225,7 @@ impl Component for EmbeddedRow {
             )
             .child(
                 label()
-                    .text(format_size(self.size))
+                    .text(format_bytes(self.size))
                     .font_size(text_size(12.))
                     .color(colors::fg_secondary()),
             )

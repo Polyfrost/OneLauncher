@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use freya::prelude::*;
 use oneclient_core::ScreenshotInfo;
 use oneclient_core::settings::ViewLayout;
+use oneclient_core::storage::format_bytes;
 
 use crate::components::{
-    Button, ContextMenu, Icon, IconType, LocalImage, OverlayPopup, ScreenshotViewer, ScrollArea,
+    Button, ContextMenu, Icon, IconType, LocalImage, ScreenshotViewer, ScrollArea,
     copy_screenshot, screenshot_context_menu,
 };
 use crate::hooks::{
@@ -17,10 +18,10 @@ use crate::i18n::{t, tf};
 use crate::layout::cluster_content;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, flow_grid, fmt_date, grid_columns_for_width};
-use crate::utils::{format_res, format_size};
+use crate::utils::format_res;
 
 use super::cluster_not_found;
-use super::folder_list::{CONTROL_H, folder_button, layout_toggle};
+use super::folder_list::{CONTROL_H, confirm_dialog, folder_button, layout_toggle};
 use crate::hooks::use_cluster;
 
 const THUMB_EDGE: u32 = 480;
@@ -144,13 +145,24 @@ impl Component for ClusterScreenshots {
 
         let confirm_overlay = confirm_delete.read().then(|| {
             let paths = selected.clone();
-            confirm_panel(paths.len(), confirm_delete, move || {
-                for path in paths.iter().cloned() {
-                    action.mutate(ScreenshotAction::Delete { path });
-                }
-                selection.exit();
-                confirm_delete.clone().set(false);
-            })
+            let count = paths.len();
+            let mut confirm = confirm_delete;
+            confirm_dialog(
+                if count == 1 {
+                    tf("oneclient.cluster.screenshots.delete.title.one", &[&count])
+                } else {
+                    tf("oneclient.cluster.screenshots.delete.title.other", &[&count])
+                },
+                t("oneclient.cluster.screenshots.delete.body").to_string(),
+                move || confirm.set(false),
+                move || {
+                    action.mutate(ScreenshotAction::Delete {
+                        paths: paths.to_vec(),
+                    });
+                    selection.exit();
+                    confirm.set(false);
+                },
+            )
         });
 
         let menu_overlay = menu.read().clone().map(|(x, y, path)| {
@@ -358,75 +370,6 @@ fn empty_state(loading: bool) -> impl IntoElement {
         .into_element()
 }
 
-fn confirm_panel(
-    count: usize,
-    confirm: State<bool>,
-    mut on_confirm: impl FnMut() + 'static,
-) -> impl IntoElement {
-    let mut cancel = confirm;
-
-    OverlayPopup::new()
-        .on_close(move |_| confirm.clone().set(false))
-        .child(
-            rect()
-                .width(Size::window_percent(100.))
-                .height(Size::window_percent(100.))
-                .center()
-                .child(
-                    rect()
-                        .vertical()
-                        .width(Size::px(400.))
-                        .max_width(Size::window_percent(90.))
-                        .spacing(14.)
-                        .padding(Gaps::new_all(20.))
-                        .corner_radius(rounded(14.))
-                        .background(colors::card())
-                        .border(border_all_color(1., colors::component_border()))
-                        .child(
-                            label()
-                                .text(if count == 1 {
-                                    tf("oneclient.cluster.screenshots.delete.title.one", &[&count])
-                                } else {
-                                    tf(
-                                        "oneclient.cluster.screenshots.delete.title.other",
-                                        &[&count],
-                                    )
-                                })
-                                .font_size(text_size(16.))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .color(colors::fg_primary()),
-                        )
-                        .child(
-                            label()
-                                .text(t("oneclient.cluster.screenshots.delete.body"))
-                                .font_size(text_size(12.))
-                                .color(colors::fg_secondary()),
-                        )
-                        .child(
-                            rect()
-                                .horizontal()
-                                .width(Size::fill())
-                                .main_align(Alignment::End)
-                                .spacing(8.)
-                                .child(
-                                    Button::new()
-                                        .secondary()
-                                        .on_press(move |_| cancel.set(false))
-                                        .text(t("oneclient.common.cancel")),
-                                )
-                                .child(
-                                    Button::new()
-                                        .danger()
-                                        .on_press(move |_| on_confirm())
-                                        .child(Icon::new(IconType::Trash01).size(14.))
-                                        .text(t("oneclient.common.delete")),
-                                ),
-                        ),
-                ),
-        )
-        .into_element()
-}
-
 fn res_badge(res: Option<(u32, u32)>) -> Option<Element> {
     res.map(format_res).map(|text| {
         rect()
@@ -621,7 +564,7 @@ impl Component for ScreenshotTile {
                         label()
                             .text(format!(
                                 "{} • {}",
-                                format_size(info.size_bytes),
+                                format_bytes(info.size_bytes),
                                 fmt_date(info.created)
                             ))
                             .font_size(text_size(11.))
@@ -711,7 +654,7 @@ impl Component for ScreenshotRow {
             }))
             .child(
                 label()
-                    .text(format_size(info.size_bytes))
+                    .text(format_bytes(info.size_bytes))
                     .font_size(text_size(11.))
                     .color(colors::fg_secondary()),
             )

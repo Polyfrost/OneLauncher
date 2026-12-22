@@ -576,7 +576,7 @@ pub(super) async fn run(
                 .into_iter()
                 .map(|file| (dunce::canonicalize(&file).unwrap_or(file), kind))
                 .collect();
-            let report = PackageStore::import_local_files(&files, cluster.id, &ctx).await?;
+            let report = PackageStore::import_picked_files(files, cluster.id, &ctx).await?;
             let mut deferred = false;
             for row in &report.imported {
                 let live = PackageStore::sync_live_content(cluster.id, row, &ctx)

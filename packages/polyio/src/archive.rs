@@ -424,6 +424,12 @@ impl ZipEntryCursor {
         Some(self.reader.file().entries()[index].uncompressed_size())
     }
 
+    #[must_use]
+    pub fn compressed_size(&self, name: &str) -> Option<u64> {
+        let index = *self.indices.get(name)?;
+        Some(self.reader.file().entries()[index].compressed_size())
+    }
+
     pub async fn read(&mut self, name: &str) -> PolyIOResult<Vec<u8>> {
         let index = *self
             .indices

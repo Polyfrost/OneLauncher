@@ -663,6 +663,51 @@ pub async fn read_share_extras(path: &Path, share: &ClusterShare) -> ContentResu
     })
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
+pub async fn estimate_share_size(
+    content: &ShareContent,
+    icon: Option<&ShareIcon>,
+) -> ContentResult<u64> {
+    let mut sizes: HashMap<&str, u64> = HashMap::new();
+    for file in &content.files {
+        if let SharedFileSource::Embed(source) = &file.source {
+            sizes.insert(&file.path, polyio::stat(source).await?.len());
+        }
+    }
+    if let Some(carry) = &content.carryover {
+        for loose in &carry.loose {
+            let local = carry.game_dir.join(polyio::sanitize_path(&loose.path));
+            if !local.is_file() {
+                continue;
+            }
+            let size = polyio::stat(&local).await?.len();
+            if !index_download(&loose.url) || size != loose.size {
+                sizes.insert(&loose.path, size);
+            }
+        }
+    }
+    for setting in &content.settings.files {
+        sizes.entry(&setting.path).or_insert(setting.size);
+    }
+
+    let mut total: u64 = sizes.values().sum();
+    if let Some(icon) = icon.filter(|icon| icon_entry(&icon.extension).is_some()) {
+        total += icon.bytes.len() as u64;
+    }
+    if let Some(carry) = &content.carryover
+        && !carry.files.is_empty()
+    {
+        let cursor = polyio::ZipEntryCursor::open(&carry.archive, |_| true).await?;
+        total += carry
+            .files
+            .iter()
+            .filter(|(rel, _)| !sizes.contains_key(rel.as_str()))
+            .filter_map(|(_, entry)| cursor.compressed_size(entry))
+            .sum::<u64>();
+    }
+    Ok(total)
+}
+
 #[tracing::instrument(level = "debug", skip(share, content, icon, progress), fields(name = %share.name))]
 pub async fn write_share_archive(
     dest: &Path,
@@ -1452,6 +1497,88 @@ mod tests {
         let shared: ClusterShare = serde_json::from_value(read(SHARE_ENTRY)).unwrap();
         assert_eq!(shared.downloads.len(), 1);
         assert_eq!(shared.downloads[0].path, "mods/jei.jar");
+    }
+
+    #[tokio::test]
+    async fn the_size_estimate_matches_the_written_file() {
+        let scratch = polyio::testing::ScratchDir::new("share-size-estimate");
+        let noise = |seed: u32, len: usize| -> Vec<u8> {
+            let mut state = seed;
+            std::iter::repeat_with(|| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .take(len)
+            .collect()
+        };
+        let embed = |path: &str, source: &Path| SharedFile {
+            path: path.into(),
+            sha1: String::new(),
+            size: 0,
+            enabled: true,
+            source: SharedFileSource::Embed(source.to_path_buf()),
+        };
+        let source = |name: &str, seed: u32, len: usize| {
+            let path = scratch.path().join(name);
+            std::fs::write(&path, noise(seed, len)).unwrap();
+            path
+        };
+        let jar = source("local.jar", 1, 60_000);
+        let carried = source("carried.bin", 2, 40_000);
+        let options = source("options.txt", 3, 20_000);
+
+        let pack = scratch.path().join("pack.mrpack");
+        let packed = ShareContent {
+            files: vec![
+                embed("config/carried.bin", &carried),
+                embed("options.txt", &carried),
+            ],
+            ..ShareContent::default()
+        };
+        write_share_archive(&pack, &share(), &packed, None, None)
+            .await
+            .unwrap();
+
+        let setting = |path: &str, source: &Path, size: u64| super::super::SettingFile {
+            path: path.into(),
+            source: source.to_path_buf(),
+            size,
+        };
+        let content = ShareContent {
+            files: vec![embed("mods/local.jar", &jar)],
+            carryover: Some(PackCarryover {
+                archive: pack,
+                game_dir: scratch.path().to_path_buf(),
+                files: ["config/carried.bin", "options.txt"]
+                    .map(|rel| (rel.to_string(), format!("{OVERRIDES}{rel}")))
+                    .into(),
+                loose: Vec::new(),
+            }),
+            settings: SettingsScan {
+                files: vec![
+                    setting("options.txt", &options, 20_000),
+                    setting("options.txt", &options, 20_000),
+                    setting("mods/local.jar", &jar, 60_000),
+                ],
+                ..SettingsScan::default()
+            },
+            ..ShareContent::default()
+        };
+        let icon = ShareIcon {
+            extension: "png".into(),
+            bytes: noise(4, 10_000),
+        };
+
+        let dest = scratch.path().join("out.oneclient");
+        write_share_archive(&dest, &share(), &content, Some(&icon), None)
+            .await
+            .unwrap();
+        let written = std::fs::metadata(&dest).unwrap().len();
+        let estimate = estimate_share_size(&content, Some(&icon)).await.unwrap();
+        assert_eq!(estimate, 130_000);
+        assert!(written.abs_diff(estimate) < 4_000, "{written}");
     }
 
     #[test]

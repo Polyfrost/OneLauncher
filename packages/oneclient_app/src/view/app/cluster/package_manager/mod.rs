@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Duration;
 
 use freya::prelude::*;
 use oneclient_common::search::{MatchScore, SearchQuery};
@@ -16,7 +18,7 @@ use crate::components::{
 };
 use crate::hooks::{
     ClusterAction, EssentialGuardKind, PackageCheck, disable_warnings, package_meta_batch,
-    use_cluster_mutation, use_disable_confirm, use_disable_warnings, use_dispatch,
+    use_cluster_mutation, use_debounced, use_disable_confirm, use_disable_warnings, use_dispatch,
     use_essential_guard, use_game_snapshot, use_package_meta_batch, use_selection, use_view_state,
 };
 use crate::i18n::{t, tf};
@@ -30,6 +32,7 @@ use views::{
 };
 pub(super) use views::{copy_list_button, empty_hint, empty_shell, empty_title, notice_bar};
 
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const CARD_H: f32 = 84.;
 pub(super) const CARD_SPACING: f32 = 8.;
 pub(super) const GRID_MAX_COLS: usize = 5;
@@ -94,23 +97,39 @@ pub fn use_content_meta(
     bundles: &[BundleWithUpdateStatus],
     content_type: ContentType,
 ) -> PackageMetaMap {
+    let projects: Vec<(ProviderId, String)> = ProviderId::REMOTE_PROVIDERS
+        .iter()
+        .flat_map(|provider| {
+            provider_project_ids(content, bundles, content_type, *provider)
+                .into_iter()
+                .map(|id| (*provider, id))
+        })
+        .chain(
+            local_project_ids(content, bundles, content_type)
+                .into_iter()
+                .map(|hash| (ProviderId::Local, hash)),
+        )
+        .collect();
+    use_project_meta(&projects)
+}
+
+pub fn use_project_meta(projects: &[(ProviderId, String)]) -> PackageMetaMap {
     let mut out = PackageMetaMap::new();
-    for provider in ProviderId::REMOTE_PROVIDERS.iter().copied() {
-        let ids = provider_project_ids(content, bundles, content_type, provider);
+    for provider in ProviderId::REMOTE_PROVIDERS
+        .iter()
+        .copied()
+        .chain([ProviderId::Local])
+    {
+        let ids = projects
+            .iter()
+            .filter(|(owner, _)| *owner == provider)
+            .map(|(_, project_id)| project_id.clone())
+            .collect();
         let query = use_package_meta_batch(provider, ids);
         for (project_id, meta) in package_meta_batch(&query) {
             out.insert((provider, project_id), meta);
         }
     }
-
-    let local = use_package_meta_batch(
-        ProviderId::Local,
-        local_project_ids(content, bundles, content_type),
-    );
-    for (hash, meta) in package_meta_batch(&local) {
-        out.insert((ProviderId::Local, hash), meta);
-    }
-
     out
 }
 
@@ -473,11 +492,10 @@ fn export_line(item: &PackageEntry, content_type: ContentType) -> String {
     format!("- {}", segments.join(" | "))
 }
 
-fn export_rows(items: &[PackageEntry], hidden: HiddenFilter) -> Vec<PackageEntry> {
+fn export_rows(items: &[PackageEntry], hidden: HiddenFilter) -> Vec<&PackageEntry> {
     items
         .iter()
         .filter(|p| hidden.keep(p) && Tab::All.matches(p))
-        .cloned()
         .collect()
 }
 
@@ -498,12 +516,11 @@ fn list_header(cluster: &Cluster) -> String {
 }
 
 fn package_list_text(
-    rows: &[PackageEntry],
+    mut rows: Vec<&PackageEntry>,
     content_type: ContentType,
     header: Option<&str>,
 ) -> String {
-    let mut rows: Vec<&PackageEntry> = rows.iter().collect();
-    rows.sort_by_key(|p| p.name.to_lowercase());
+    rows.sort_by_cached_key(|p| p.name.to_lowercase());
     let list = rows
         .iter()
         .map(|row| export_line(row, content_type))
@@ -572,15 +589,15 @@ fn visible_packages(
 ) -> Vec<PackageEntry> {
     items
         .iter()
-        .filter(|p| tab.is_none_or(|t| t.matches(p)) && query_score(p, query).is_some())
-        .filter(|p| show.keep(p) && hidden.keep(p))
+        .filter(|p| tab.is_none_or(|t| t.matches(p)) && show.keep(p) && hidden.keep(p))
+        .filter(|p| query_score(p, query).is_some())
         .cloned()
         .collect()
 }
 
 /// Stable so the toolbar's sort survives as the tie-break between equally good matches
 fn rank_by_query(rows: &mut [PackageEntry], query: &SearchQuery) {
-    rows.sort_by_key(|p| std::cmp::Reverse(query_score(p, query)));
+    rows.sort_by_cached_key(|p| std::cmp::Reverse(query_score(p, query)));
 }
 
 pub fn bundle_categories(bundles: &[BundleWithUpdateStatus]) -> Vec<String> {
@@ -651,7 +668,7 @@ pub struct PackageManager {
     package_type: &'static str,
     content_type: ContentType,
     cluster_id: i64,
-    items: Vec<PackageEntry>,
+    items: Rc<Vec<PackageEntry>>,
     categories: Vec<String>,
     bisecting: bool,
 }
@@ -672,7 +689,7 @@ impl PackageManager {
             package_type,
             content_type,
             cluster_id,
-            items,
+            items: Rc::new(items),
             categories,
             bisecting: false,
         }
@@ -737,7 +754,7 @@ impl Component for PackageManager {
         let view = use_view_state("cluster.packages");
         let sort = view.sort;
         let layout = view.layout;
-        let query = SearchQuery::new(&search.read());
+        let query = SearchQuery::new(&use_debounced(search.read().clone(), SEARCH_DEBOUNCE).read());
 
         let filters = view.filters;
         let sort_mode = sort
@@ -1026,8 +1043,18 @@ impl Component for PackageManager {
                 toolbar_width,
                 &bulk,
                 noun_plural,
-                export_rows(&items, hidden),
-                cluster.as_ref().map(list_header),
+                export_rows(&items, hidden).len(),
+                {
+                    let items = items.clone();
+                    let header = cluster.as_ref().map(list_header);
+                    move || {
+                        package_list_text(
+                            export_rows(&items, hidden),
+                            content_type,
+                            header.as_deref(),
+                        )
+                    }
+                },
             ))
             .child(
                 ContentBox::new(
@@ -1318,9 +1345,9 @@ mod tests {
         let exported = export_rows(&rows, HiddenFilter::Hide);
         let ids: Vec<&str> = exported.iter().map(|p| p.package_id.as_str()).collect();
         assert_eq!(ids, ["kept"]);
-        let kept = &exported[0];
+        let kept = exported[0];
         assert_eq!(
-            package_list_text(&exported, ContentType::Mod, None),
+            package_list_text(exported, ContentType::Mod, None),
             format!(
                 "- {} | {} | enabled",
                 kept.name,

@@ -28,7 +28,8 @@ pub use store::{
 
 use crate::LauncherResult;
 use crate::clusters::{
-    ExportMode, ExportOptions, SettingsChoice, collect_chosen_settings, export_cluster_with,
+    ExportMode, ExportOptions, SettingsChoice, collect_chosen_settings, estimate_export_size,
+    export_cluster_with,
 };
 use crate::state::LauncherState;
 
@@ -262,10 +263,7 @@ pub async fn measure_share(
     cluster_id: i64,
     options: ExportOptions,
 ) -> LauncherResult<u64> {
-    let staging = polyio::tempdir().await?;
-    let payload = staging.dir_path().join(format!("share.{SHARE_EXTENSION}"));
-    export_cluster_with(state, cluster_id, &payload, options, None).await?;
-    Ok(polyio::stat(&payload).await?.len())
+    estimate_export_size(state, cluster_id, &options).await
 }
 
 #[tracing::instrument(skip(state, store, ledger, progress))]

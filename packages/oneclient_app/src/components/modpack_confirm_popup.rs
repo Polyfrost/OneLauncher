@@ -4,6 +4,7 @@ use freya::prelude::*;
 use oneclient_content::modpacks::{ModpackSummary, UnlistedMod};
 use oneclient_content::packages::ResolvedAlternative;
 use oneclient_core::clusters::{ExistingPack, FlaggedModpack, FlaggedPackMod};
+use oneclient_core::storage::format_bytes;
 
 use super::flagged_install_popup::explanation_panel;
 use crate::components::{
@@ -17,7 +18,7 @@ use crate::notifications::{
 };
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::utils::{count_label, format_size};
+use crate::utils::count_label;
 
 const DIALOG_W: f32 = 500.;
 const DIALOG_PAD: f32 = 22.;
@@ -291,7 +292,7 @@ fn dialog(
             t("oneclient.components.modpack_confirm.fact.download"),
             tf(
                 "oneclient.components.modpack_confirm.fact.download_size",
-                &[&format_size(summary.download_bytes)],
+                &[&format_bytes(summary.download_bytes)],
             ),
         ));
     }

@@ -1,6 +1,7 @@
 use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_content::packages::{ContentType, ProviderId};
+use oneclient_core::storage::format_bytes;
 use oneclient_core::{BisectRole, SeenStatus};
 
 use crate::components::{ContextMenu, Icon, IconType, toggle_controlled};
@@ -17,7 +18,6 @@ use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{ImageFallbackExt, border_all_color};
-use crate::utils::format_size;
 
 pub(crate) const CARD_H: f32 = 84.;
 pub(crate) const CARD_GRID_H: f32 = 112.;
@@ -1200,7 +1200,7 @@ pub(crate) fn meta_size(size: u64) -> impl IntoElement {
     rect()
         .maybe_child((size > 0).then(|| {
             label()
-                .text(format_size(size))
+                .text(format_bytes(size))
                 .font_size(text_size(11.))
                 .color(colors::fg_secondary())
         }))

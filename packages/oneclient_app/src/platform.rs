@@ -190,6 +190,17 @@ pub fn open_path(path: &str) {
     });
 }
 
+pub fn open_folder(folder: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        if let Err(err) = std::fs::create_dir_all(&folder) {
+            tracing::warn!("failed to create {}: {err}", folder.display());
+        }
+        if let Err(err) = oneclient_protocol::open::path(&folder) {
+            tracing::warn!("{err:#}");
+        }
+    });
+}
+
 pub fn reveal_file(path: std::path::PathBuf) {
     std::thread::spawn(move || {
         if let Err(err) = select_in_file_manager(&path) {
@@ -290,30 +301,18 @@ fn scheme_is_dark(value: &zbus::zvariant::Value<'_>) -> Option<bool> {
     }
 }
 
-pub fn copy_image_to_clipboard(path: std::path::PathBuf) {
-    std::thread::spawn(move || {
-        let img = match image::open(&path) {
-            Ok(img) => img.into_rgba8(),
-            Err(err) => {
-                tracing::warn!("failed to decode {} for clipboard: {err}", path.display());
-                return;
-            }
-        };
-        let (width, height) = (img.width() as usize, img.height() as usize);
-        let data = arboard::ImageData {
-            width,
-            height,
-            bytes: std::borrow::Cow::Owned(img.into_raw()),
-        };
-        match arboard::Clipboard::new() {
-            Ok(mut clip) => {
-                if let Err(err) = clip.set_image(data) {
-                    tracing::warn!("failed to copy image to clipboard: {err}");
-                }
-            }
-            Err(err) => tracing::warn!("failed to open clipboard: {err}"),
-        }
-    });
+pub fn copy_image_to_clipboard(path: &std::path::Path) -> Result<(), String> {
+    let img = image::open(path)
+        .map_err(|err| format!("failed to decode {}: {err}", path.display()))?
+        .into_rgba8();
+    let data = arboard::ImageData {
+        width: img.width() as usize,
+        height: img.height() as usize,
+        bytes: std::borrow::Cow::Owned(img.into_raw()),
+    };
+    arboard::Clipboard::new()
+        .and_then(|mut clip| clip.set_image(data))
+        .map_err(|err| format!("failed to copy image to clipboard: {err}"))
 }
 
 pub mod tray {

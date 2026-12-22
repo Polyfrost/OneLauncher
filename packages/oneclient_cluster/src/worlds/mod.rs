@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+use oneclient_common::domain::ContentType;
 use thiserror::Error;
 
 use crate::cluster::Cluster;
@@ -20,6 +21,8 @@ pub enum WorldsError {
     InvalidName(String),
     #[error("world '{0}' not found")]
     NotFound(String),
+    #[error("{0} is not a .zip file or a folder")]
+    NotADataPack(String),
     #[error("failed to move to trash: {0}")]
     Trash(String),
 }
@@ -213,6 +216,13 @@ pub async fn add_world_datapacks(
     world: &str,
     files: &[PathBuf],
 ) -> ClusterResult<()> {
+    if let Some(file) = files
+        .iter()
+        .find(|file| !file.is_dir() && !ContentType::DataPack.accepts_file(file))
+    {
+        return Err(WorldsError::NotADataPack(file.display().to_string()).into());
+    }
+
     let dir = world_dir(cluster, world)?.join(DATAPACKS_DIR);
     polyio::create_dir_all(&dir).await?;
 

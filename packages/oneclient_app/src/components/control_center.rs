@@ -482,8 +482,7 @@ impl Component for PanelFooter {
                         )
                         .on_press(move |_| {
                             if let Some(folder) = folder.clone() {
-                                std::fs::create_dir_all(&folder).ok();
-                                crate::platform::open_path(&folder.to_string_lossy());
+                                crate::platform::open_folder(folder);
                             }
                         }),
                     )

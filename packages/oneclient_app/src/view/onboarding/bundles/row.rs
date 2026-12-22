@@ -1,12 +1,12 @@
 use freya::prelude::*;
 use oneclient_content::packages::ProviderId;
+use oneclient_core::storage::format_bytes;
 
 use crate::components::{Icon, IconType, github_badge, provider_badge};
 use crate::hooks::{loaded_image, use_cached_image};
 use crate::i18n::tf;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{ImageFallbackExt, border_all_color};
-use crate::utils::format_size;
 
 pub(super) const CARD_GRID_H: f32 = 164.;
 pub(super) const GRID_GAP: f32 = 10.;
@@ -134,7 +134,7 @@ impl Component for OnboardingModCard {
                     .main_align(Alignment::End)
                     .maybe_child((size > 0).then(|| {
                         label()
-                            .text(format_size(size))
+                            .text(format_bytes(size))
                             .font_size(text_size(11.))
                             .color(colors::fg_secondary().with_a(alpha))
                             .into_element()

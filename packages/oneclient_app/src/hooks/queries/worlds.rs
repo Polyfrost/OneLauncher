@@ -1,12 +1,18 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use freya::prelude::spawn_in_window;
 use freya::query::{QueriesStorage, Query, QueryCapability, UseQuery, use_query};
 use notify::{Event, EventKind};
 use oneclient_core::{DataPackInfo, LEVEL_DAT, LauncherError, WORLD_ICON, WorldInfo};
+use tokio::sync::Semaphore;
 
 use crate::launcher::off_ui_blocking;
+
+const WORLD_SIZE_STALE_TIME: Duration = Duration::from_secs(30);
+
+static WORLD_SIZE_SEMAPHORE: Semaphore = Semaphore::const_new(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClusterWorldsKeys {
@@ -50,6 +56,10 @@ impl QueryCapability for WorldSizeQuery {
         let state = crate::launcher::state()?;
         let cluster = state.clusters.get(keys.cluster_id).await?;
         let world = keys.world.clone();
+        let _permit = WORLD_SIZE_SEMAPHORE
+            .acquire()
+            .await
+            .map_err(std::io::Error::other)?;
         Ok(off_ui_blocking(move || oneclient_core::world_size(&cluster, &world)).await?)
     }
 }
@@ -92,7 +102,7 @@ pub fn use_cluster_worlds(cluster_id: i64) -> UseQuery<ClusterWorldsQuery> {
 
 pub fn use_world_size(cluster_id: i64, world: String) -> UseQuery<WorldSizeQuery> {
     let keys = WorldSizeKeys { cluster_id, world };
-    use_query(Query::new(keys.clone(), WorldSizeQuery(keys)))
+    use_query(Query::new(keys.clone(), WorldSizeQuery(keys)).stale_time(WORLD_SIZE_STALE_TIME))
 }
 
 pub fn try_world_size(query: &UseQuery<WorldSizeQuery>) -> Option<u64> {

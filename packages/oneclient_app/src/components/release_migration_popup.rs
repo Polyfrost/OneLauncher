@@ -10,22 +10,23 @@ use oneclient_content::packages::release_migration::{
     ReleaseMigrationDependency, ReleaseMigrationPackage, ReleaseMigrationPlan,
     ReleaseMigrationSkip, SkipReason, WAITLIST_DAYS,
 };
-use oneclient_content::packages::{CachedPackageMeta, ProviderId};
+use oneclient_content::packages::ProviderId;
+use oneclient_core::storage::format_bytes;
 
 use crate::components::cluster_menu::cluster_title;
 use crate::components::{
     Button, Dropdown, DynamicArt, Icon, IconType, OverlayPopup, ScrollArea, checkbox_labeled,
 };
 use crate::hooks::{
-    loaded_image, package_meta_batch, use_cached_image, use_dispatch, use_game_snapshot,
-    use_launcher, use_notifications, use_package_meta_batch, use_release_migration,
+    loaded_image, use_cached_image, use_dispatch, use_game_snapshot, use_launcher,
+    use_notifications, use_release_migration,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::state::{MigrationDirection, ReleaseMigrationPrompt, ReleasePlanState};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{ImageFallbackExt, border_all_color};
-use crate::utils::format_size;
+use crate::view::app::cluster::package_manager::{PackageMetaMap, use_project_meta};
 
 const DIALOG_W: f32 = 1020.;
 const DIALOG_H: f32 = 616.;
@@ -36,7 +37,6 @@ const SKIPPED_ICON: f32 = 20.;
 const SKIPPED_NAME_W: f32 = 168.;
 const REQUIRED_BY_W: f32 = 190.;
 
-type MetaMap = HashMap<(ProviderId, String), CachedPackageMeta>;
 type SelectionKey = (i64, String);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,18 +148,7 @@ impl Component for ReleaseMigrationPopup {
                 })
                 .unwrap_or_default();
 
-        let mut meta = MetaMap::new();
-        for provider in ProviderId::REMOTE_PROVIDERS.iter().copied() {
-            let ids: Vec<String> = projects
-                .iter()
-                .filter(|(owner, _)| *owner == provider)
-                .map(|(_, project_id)| project_id.clone())
-                .collect();
-            let query = use_package_meta_batch(provider, ids);
-            for (project_id, cached) in package_meta_batch(&query) {
-                meta.insert((provider, project_id), cached);
-            }
-        }
+        let meta = use_project_meta(&projects);
 
         let Some(prompt) = prompt else {
             excluded.set_if_modified(HashSet::new());
@@ -209,7 +198,7 @@ impl Component for ReleaseMigrationPopup {
 #[allow(clippy::too_many_arguments)]
 fn dialog(
     prompt: &ReleaseMigrationPrompt,
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     dispatch: crate::Actions,
     excluded: State<HashSet<SelectionKey>>,
     tab: State<PackageTab>,
@@ -428,7 +417,7 @@ fn summary_row(name: &str, value: String, name_color: Color) -> impl IntoElement
 fn content_panel(
     prompt: &ReleaseMigrationPrompt,
     plan: Option<&ReleaseMigrationPlan>,
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     dispatch: crate::Actions,
     excluded: State<HashSet<SelectionKey>>,
     tab: State<PackageTab>,
@@ -700,7 +689,7 @@ fn tab_pill(text: String, active: bool, mut on_press: impl FnMut() + 'static) ->
 fn package_list(
     prompt: &ReleaseMigrationPrompt,
     plan: Option<&ReleaseMigrationPlan>,
-    meta: &MetaMap,
+    meta: &PackageMetaMap,
     excluded: State<HashSet<SelectionKey>>,
     tab: State<PackageTab>,
     wont_open: State<bool>,
@@ -921,7 +910,12 @@ fn package_list(
     scroll.into_element()
 }
 
-fn package_name(meta: &MetaMap, provider: ProviderId, project_id: &str, fallback: &str) -> String {
+fn package_name(
+    meta: &PackageMetaMap,
+    provider: ProviderId,
+    project_id: &str,
+    fallback: &str,
+) -> String {
     meta.get(&(provider, project_id.to_string()))
         .map(|cached| cached.name.clone())
         .filter(|name| !name.is_empty())
@@ -1109,7 +1103,7 @@ impl Component for DependencyRow {
             )
             .maybe_child((self.size > 0).then(|| {
                 label()
-                    .text(format_size(self.size))
+                    .text(format_bytes(self.size))
                     .font_size(text_size(12.))
                     .color(colors::fg_secondary())
             }))
@@ -1249,7 +1243,7 @@ fn footer(
 
     let summary = tf(
         "oneclient.components.release_migration.summary",
-        &[&count, &total, &format_size(bytes)],
+        &[&count, &total, &format_bytes(bytes)],
     );
 
     let target_name = prompt.target().map(cluster_title).unwrap_or_default();
@@ -1419,7 +1413,7 @@ impl Component for MigrationRow {
             )
             .maybe_child((self.package.size > 0).then(|| {
                 label()
-                    .text(format_size(self.package.size))
+                    .text(format_bytes(self.package.size))
                     .font_size(text_size(12.))
                     .color(colors::fg_secondary())
             }))

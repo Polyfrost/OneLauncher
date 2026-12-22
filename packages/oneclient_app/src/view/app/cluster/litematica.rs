@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use freya::prelude::*;
+use oneclient_core::storage::format_bytes;
 use oneclient_core::{LinkedArtifactInfo, SchematicInfo};
 
 use crate::Actions;
@@ -13,7 +14,6 @@ use crate::i18n::t;
 use crate::layout::cluster_content;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, fmt_date};
-use crate::utils::format_size;
 
 use super::cluster_not_found;
 
@@ -268,7 +268,7 @@ impl Component for SchematicRow {
                             .then(|| secondary(info.folder).max_lines(1).into_element()),
                     ),
             )
-            .child(secondary(format_size(info.size_bytes)))
+            .child(secondary(format_bytes(info.size_bytes)))
             .child(secondary(fmt_date(info.modified)))
             .child(
                 Button::new()

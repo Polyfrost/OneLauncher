@@ -661,6 +661,33 @@ impl PackageStore {
         Ok(report)
     }
 
+    #[tracing::instrument(level = "debug", skip(files, ctx), fields(files = files.len()))]
+    pub async fn import_picked_files(
+        files: Vec<(PathBuf, ContentType)>,
+        cluster_id: i64,
+        ctx: &ContentCtx,
+    ) -> ContentResult<LocalImportReport> {
+        let mut accepted = Vec::with_capacity(files.len());
+        let mut rejected = Vec::new();
+        for (path, content_type) in files {
+            match content_type.file_extension() {
+                Some(expected) if !content_type.accepts_file(&path) => {
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
+                    rejected.push((path, PackageError::WrongFileType { name, expected }.into()));
+                }
+                _ => accepted.push((path, content_type)),
+            }
+        }
+
+        let mut report = Self::import_local_files(&accepted, cluster_id, ctx).await?;
+        report.failed.extend(rejected);
+        Ok(report)
+    }
+
     #[tracing::instrument(level = "debug", skip(artifacts, ctx), fields(files = artifacts.len()))]
     pub async fn describe_artifacts(artifacts: &[(ArtifactRow, ContentType)], ctx: &ContentCtx) {
         describe_imports(artifacts, ctx).await;

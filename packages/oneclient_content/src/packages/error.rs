@@ -31,6 +31,11 @@ pub enum PackageError {
     ProviderNotRegistered(ProviderId),
     #[error("invalid local file: {0}")]
     InvalidLocalFile(String),
+    #[error("{name} is not a .{expected} file")]
+    WrongFileType {
+        name: String,
+        expected: &'static str,
+    },
     #[error("no project named {0}")]
     NotFound(String),
     #[error("{0} names several CurseForge projects, pick one by id: {1}")]

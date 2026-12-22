@@ -1234,10 +1234,56 @@ async fn import_embedded(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareFingerprints {
     pub content: String,
     pub settings: String,
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+pub async fn share_stamp(
+    share: &ClusterShare,
+    content: &ShareContent,
+    icon: Option<&ShareIcon>,
+) -> ContentResult<String> {
+    let mut parts = format!(
+        "{}\n{share:?}\n{content:?}\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    if let Some(icon) = icon {
+        let hash = polyio::sha1_bytes(&icon.bytes);
+        parts.push_str(&format!("{} {hash}\n", icon.extension));
+    }
+    for setting in &content.settings.files {
+        let hash = polyio::sha1_file(&setting.source).await?;
+        parts.push_str(&format!("{} {hash}\n", setting.path));
+    }
+
+    let mut sources: Vec<PathBuf> = content
+        .files
+        .iter()
+        .filter_map(|file| match &file.source {
+            SharedFileSource::Embed(source) => Some(source.clone()),
+            SharedFileSource::Download { local, .. } => local.clone(),
+        })
+        .collect();
+    if let Some(carry) = &content.carryover {
+        sources.push(carry.archive.clone());
+        sources.extend(
+            carry
+                .loose
+                .iter()
+                .map(|loose| carry.game_dir.join(polyio::sanitize_path(&loose.path))),
+        );
+    }
+    for source in sources {
+        let stat = polyio::stat(&source)
+            .await
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok()));
+        parts.push_str(&format!("{source:?} {stat:?}\n"));
+    }
+    Ok(polyio::sha1_bytes(parts.as_bytes()))
 }
 
 #[tracing::instrument(level = "debug")]
@@ -1268,7 +1314,7 @@ pub async fn share_fingerprints(path: &Path) -> ContentResult<ShareFingerprints>
             }
             polyio::sha1_bytes(&serde_json::to_vec(&value)?)
         } else {
-            polyio::sha1_bytes(&cursor.read(&name).await?)
+            cursor.sha1(&name).await?
         };
         let target = if settings.contains(&name) {
             &mut chosen

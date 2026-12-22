@@ -12,7 +12,7 @@ pub async fn get_package_metadata_batch(
     }
 
     let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new(
-        "SELECT provider, project_id, name, summary, author, icon_url \
+        "SELECT provider, project_id, name, summary, author, icon_url, updated_at \
 		 FROM package_metadata WHERE provider = ",
     );
     builder.push_bind(provider);
@@ -27,6 +27,23 @@ pub async fn get_package_metadata_batch(
         .build_query_as::<PackageMetadataRow>()
         .fetch_all(pool)
         .await
+}
+
+pub async fn touch_package_metadata(
+    pool: &SqlitePool,
+    provider: i64,
+    project_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE package_metadata SET updated_at = datetime('now') \
+         WHERE provider = ? AND project_id = ?",
+    )
+    .bind(provider)
+    .bind(project_id)
+    .execute(pool)
+    .await?;
+
+    Ok(())
 }
 
 pub async fn upsert_package_metadata(

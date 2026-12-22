@@ -3619,6 +3619,47 @@ async fn first_launch_install_waits_past_the_deadline() {
 }
 
 #[tokio::test]
+async fn a_launch_does_not_wait_past_its_deadline_for_a_running_install() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 199) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, Some(std::time::Duration::from_millis(3000))).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+
+    let started = std::time::Instant::now();
+    let deadline = Some(started + std::time::Duration::from_millis(300));
+    let launch = async {
+        let result = oneclient_content::bundles::apply_bundle_updates(
+            cluster_id,
+            state.bundles.as_ref(),
+            &ctx,
+            deadline,
+        )
+        .await
+        .unwrap();
+        install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+            .await
+            .unwrap();
+        (result, started.elapsed())
+    };
+    let (installed, (result, waited)) = tokio::join!(
+        install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None),
+        launch
+    );
+
+    installed.unwrap();
+    assert!(result.stopped_early && result.timed_out);
+    assert!(
+        waited < std::time::Duration::from_secs(2),
+        "took {waited:?}"
+    );
+    assert!(linked(&state, cluster_id, &sha1).await);
+}
+
+#[tokio::test]
 async fn launch_install_links_nothing_while_part_of_the_bundle_is_downloading() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let fast_body: Vec<u8> = (0..64 * 1024).map(|i| (i % 227) as u8).collect();

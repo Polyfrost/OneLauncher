@@ -16,7 +16,7 @@ use oneclient_db::models::{
     OverrideType, SeenStatus,
 };
 use oneclient_events::GroupedProgressChild;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt};
@@ -155,12 +155,23 @@ pub(crate) async fn prefetch_until(
     }
 }
 
-fn cluster_lock(cluster_id: i64) -> Arc<AsyncMutex<()>> {
+pub(crate) fn cluster_lock(cluster_id: i64) -> Arc<AsyncMutex<()>> {
     let locks = CLUSTER_UPDATE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = locks.lock().unwrap_or_else(PoisonError::into_inner);
     map.entry(cluster_id)
         .or_insert_with(|| Arc::new(AsyncMutex::new(())))
         .clone()
+}
+
+pub(crate) async fn lock_cluster_until(
+    cluster_id: i64,
+    deadline: Option<Instant>,
+) -> Option<OwnedMutexGuard<()>> {
+    let lock = cluster_lock(cluster_id).lock_owned();
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), lock).await.ok(),
+        None => Some(lock.await),
+    }
 }
 
 #[tracing::instrument(level = "debug", skip(bundles, ctx))]
@@ -703,8 +714,18 @@ pub async fn apply_bundle_updates_with(
         return Ok(ApplyBundleUpdatesResult::default());
     }
 
-    let lock = cluster_lock(cluster_id);
-    let _guard = lock.lock().await;
+    let Some(_guard) = lock_cluster_until(cluster_id, deadline).await else {
+        tracing::warn!(
+            cluster_id,
+            "another bundle change is still running at the deadline, nothing applied"
+        );
+        return Ok(ApplyBundleUpdatesResult {
+            downloads_failed: vec!["another bundle change is still running".to_string()],
+            stopped_early: true,
+            timed_out: true,
+            ..Default::default()
+        });
+    };
 
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);

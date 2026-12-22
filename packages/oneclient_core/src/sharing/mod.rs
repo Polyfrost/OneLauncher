@@ -9,8 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use oneclient_auth::AuthService;
-use oneclient_content::modpacks::{self, SHARE_EXTENSION, SHARE_FORMAT, ShareExportReport};
+use oneclient_content::modpacks::{
+    self, SHARE_EXTENSION, SHARE_FORMAT, ShareExportReport, ShareFingerprints,
+};
 use oneclient_events::GroupedProgressSession;
+use serde::{Deserialize, Serialize};
 
 pub use code::{APP_LINK_HOST, CODE_LENGTH, SHARE_LINK_BASE, SHARE_LINK_HOSTS, ShareCode};
 pub use http::HttpShareStore;
@@ -29,7 +32,7 @@ pub use store::{
 use crate::LauncherResult;
 use crate::clusters::{
     ExportMode, ExportOptions, SettingsChoice, collect_chosen_settings, estimate_export_size,
-    export_cluster_with,
+    export_cluster_with, plan_export,
 };
 use crate::state::LauncherState;
 
@@ -101,6 +104,45 @@ fn published_copy(cluster_id: i64) -> LauncherResult<PathBuf> {
     Ok(sharing_dir()?
         .join("published")
         .join(format!("{cluster_id}.{SHARE_EXTENSION}")))
+}
+
+#[derive(Serialize, Deserialize)]
+struct CheckedShare {
+    stamp: String,
+    fingerprints: ShareFingerprints,
+}
+
+fn checked_share_path(cluster_id: i64) -> LauncherResult<PathBuf> {
+    Ok(published_copy(cluster_id)?.with_extension("check.json"))
+}
+
+async fn current_fingerprints(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    options: &ExportOptions,
+) -> LauncherResult<ShareFingerprints> {
+    let cluster = state.clusters.get(cluster_id).await?;
+    let planned = plan_export(state, &cluster, options, None).await?;
+    let stamp = planned.stamp().await?;
+    let path = checked_share_path(cluster_id)?;
+    if let Ok(bytes) = polyio::read(&path).await
+        && let Ok(checked) = serde_json::from_slice::<CheckedShare>(&bytes)
+        && checked.stamp == stamp
+    {
+        return Ok(checked.fingerprints);
+    }
+
+    let staging = polyio::tempdir().await?;
+    let payload = staging.dir_path().join(format!("check.{SHARE_EXTENSION}"));
+    planned.write(&payload, None).await?;
+    let checked = CheckedShare {
+        stamp,
+        fingerprints: modpacks::share_fingerprints(&payload).await?,
+    };
+    if let Err(err) = polyio::write_atomic(&path, serde_json::to_vec(&checked)?).await {
+        tracing::warn!(cluster_id, error = %err, "could not remember the shared instance check");
+    }
+    Ok(checked.fingerprints)
 }
 
 async fn keep_published_copy(cluster_id: i64, payload: &Path) {
@@ -427,10 +469,7 @@ pub async fn owner_status(
         None => false,
     };
 
-    let staging = polyio::tempdir().await?;
-    let payload = staging.dir_path().join(format!("check.{SHARE_EXTENSION}"));
-    export_cluster_with(state, cluster_id, &payload, push.options.clone(), None).await?;
-    let current = modpacks::share_fingerprints(&payload).await?;
+    let current = current_fingerprints(state, cluster_id, &push.options).await?;
     Ok(Some(OwnerStatus {
         share: entry.share,
         content_changed: current.content != push.content,
@@ -465,6 +504,9 @@ pub async fn stop_sharing(
     }
     if let Ok(copy) = published_copy(cluster_id) {
         polyio::remove_file(&copy).await.ok();
+    }
+    if let Ok(checked) = checked_share_path(cluster_id) {
+        polyio::remove_file(&checked).await.ok();
     }
     Ok(Some(entry.share.code))
 }

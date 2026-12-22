@@ -437,6 +437,72 @@ async fn unchecked_content_types_stay_out_of_the_file() {
 }
 
 #[tokio::test]
+async fn an_unchanged_share_is_not_exported_again() {
+    let _publishing = PUBLISHING.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+
+    let mut options = CreateClusterOptions::new("Checked Pack", "1.21.1", GameLoader::Fabric)
+        .kind(ClusterKind::Modded)
+        .user_created(true);
+    options.mc_loader_version = Some("0.16.5".into());
+    let source = state.clusters.create(&global, options).await.unwrap();
+
+    let scratch = polyio::testing::ScratchDir::new("share-check");
+    let first = scratch.path().join("first.jar");
+    std::fs::write(&first, jar("first")).unwrap();
+    PackageStore::import_local_files(&[(first, ContentType::Mod)], source.id, &ctx)
+        .await
+        .unwrap();
+    let game_dir = source.game_dir().unwrap();
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::write(game_dir.join("options.txt"), b"fov:0.5").unwrap();
+
+    let store = LocalShareStore::new(scratch.path().join("store"));
+    let ledger = ShareLedger::at(scratch.path().join("published.json"));
+    let options = ExportOptions::new(ExportMode::OneClient).with_settings(true);
+    share_cluster(&state, source.id, options, &store, &ledger, None)
+        .await
+        .unwrap();
+    let status = || async {
+        let status = owner_status(&state, source.id, &store, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        (status.content_changed, status.settings_changed)
+    };
+    assert_eq!(status().await, (false, false));
+
+    let checked = oneclient_core::sharing::sharing_dir()
+        .unwrap()
+        .join("published")
+        .join(format!("{}.check.json", source.id));
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&checked).unwrap()).unwrap();
+    saved["fingerprints"]["content"] = "marker".into();
+    std::fs::write(&checked, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert_eq!(
+        status().await,
+        (true, false),
+        "the remembered check is reused"
+    );
+
+    std::fs::write(game_dir.join("options.txt"), b"fov:1.0").unwrap();
+    assert_eq!(status().await, (false, true));
+
+    let second = scratch.path().join("second.jar");
+    std::fs::write(&second, jar("second")).unwrap();
+    PackageStore::import_local_files(&[(second, ContentType::Mod)], source.id, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(status().await, (true, true));
+
+    stop_sharing(source.id, &store, &ledger).await.unwrap();
+    assert!(!checked.exists());
+}
+
+#[tokio::test]
 async fn a_linked_import_follows_the_owners_updates() {
     let _publishing = PUBLISHING.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();

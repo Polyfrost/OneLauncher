@@ -13,7 +13,9 @@ use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
 use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
-use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
+use crate::bundles::updates::{
+    FIRST_BUNDLE_INSTALL_BUDGET, cluster_lock, lock_cluster_until, prefetch_until,
+};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
@@ -510,6 +512,8 @@ pub async fn install_bundle(
     bundles: &BundlesManager,
     ctx: &ContentCtx,
 ) -> ContentResult<Vec<String>> {
+    let lock = cluster_lock(cluster_id);
+    let _updating = lock.lock().await;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     if !cluster.uses_bundles() {
         return Ok(Vec::new());
@@ -1579,6 +1583,23 @@ pub async fn install_cluster_bundles(
     ctx: &ContentCtx,
     deadline: Option<Instant>,
 ) -> ContentResult<()> {
+    let deadline = match deadline {
+        Some(given) if !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? => {
+            tracing::info!(
+                cluster_id,
+                "first bundle install, allowing extra time before launch"
+            );
+            Some(given.max(Instant::now() + FIRST_BUNDLE_INSTALL_BUDGET))
+        }
+        deadline => deadline,
+    };
+    let Some(_updating) = lock_cluster_until(cluster_id, deadline).await else {
+        tracing::warn!(
+            cluster_id,
+            "another bundle change is still running at the deadline, leaving bundle content for later"
+        );
+        return Ok(());
+    };
     let _mutation = crate::packages::package_mutation_guard().await;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     if !cluster.uses_bundles() {
@@ -1606,16 +1627,6 @@ pub async fn install_cluster_bundles(
         bundles = archives.len(),
         "installing enabled bundle content"
     );
-    let deadline = match deadline {
-        Some(given) if !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? => {
-            tracing::info!(
-                cluster_id,
-                "first bundle install, allowing extra time before launch"
-            );
-            Some(given.max(Instant::now() + FIRST_BUNDLE_INSTALL_BUDGET))
-        }
-        deadline => deadline,
-    };
     let accepted = accepted_bundles(cluster_id, ctx).await?;
     let meta = bundles.download_meta(&cluster).await;
     for archive in &archives {
@@ -2436,6 +2447,50 @@ mod tests {
         ) -> ContentResult<std::collections::HashMap<String, VersionDetail>> {
             unreachable!()
         }
+    }
+
+    #[tokio::test]
+    async fn a_bundle_install_waits_for_a_running_update() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ContentCtx::new(
+            oneclient_db::connect(dir.dir_path().join("test.db"))
+                .await
+                .unwrap(),
+            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+            oneclient_events::EventBus::new(tx),
+            crate::packages::PackageProviderRegistry::new(),
+            Default::default(),
+        );
+        let bundles = BundlesManager::new();
+        let missing_cluster = 987_654;
+        let install =
+            |deadline| install_cluster_bundles(missing_cluster, &bundles, None, &ctx, deadline);
+        let short = std::time::Duration::from_millis(50);
+
+        let lock = cluster_lock(missing_cluster);
+        let updating = lock.lock().await;
+        assert!(tokio::time::timeout(short, install(None)).await.is_err());
+        assert!(
+            tokio::time::timeout(
+                short,
+                install_bundle(missing_cluster, "Bundle", true, &bundles, &ctx)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            tokio::time::timeout(short * 4, install(Some(Instant::now() + short)))
+                .await
+                .is_err(),
+            "a first install waits past the deadline"
+        );
+
+        drop(updating);
+        assert!(
+            install(None).await.is_err(),
+            "the install now runs and finds no instance"
+        );
     }
 
     #[tokio::test]

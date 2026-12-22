@@ -20,20 +20,31 @@ async fn open_zip<R: AsyncBufRead + AsyncSeek + Unpin>(
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-async fn read_entry(
+async fn read_chunks(
     mut reader: impl futures_lite::AsyncRead + Unpin,
-    declared: u64,
     limit: u64,
-) -> std::io::Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(usize::try_from(declared.min(limit)).unwrap_or_default());
+    mut on_chunk: impl FnMut(&[u8]),
+) -> std::io::Result<u64> {
+    let mut total = 0;
     let mut chunk = vec![0; READ_CHUNK_BYTES];
-    while data.len() as u64 <= limit {
+    while total <= limit {
         let read = futures_lite::AsyncReadExt::read(&mut reader, &mut chunk).await?;
         if read == 0 {
             break;
         }
-        data.extend_from_slice(&chunk[..read]);
+        on_chunk(&chunk[..read]);
+        total += read as u64;
     }
+    Ok(total)
+}
+
+async fn read_entry(
+    reader: impl futures_lite::AsyncRead + Unpin,
+    declared: u64,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(usize::try_from(declared.min(limit)).unwrap_or_default());
+    read_chunks(reader, limit, |chunk| data.extend_from_slice(chunk)).await?;
     data.shrink_to_fit();
     Ok(data)
 }
@@ -456,6 +467,30 @@ impl ZipEntryCursor {
 
         Ok(data)
     }
+
+    pub async fn sha1(&mut self, name: &str) -> PolyIOResult<String> {
+        let index = *self
+            .indices
+            .get(name)
+            .ok_or_else(|| IOError::FileNotFoundInZip {
+                file_name: name.to_string(),
+            })?;
+
+        let entry_reader = self.reader.reader_without_entry(index).await?;
+        let mut hasher = crate::Sha1Stream::new();
+        let total = read_chunks(entry_reader, MAX_STREAMED_ENTRY_BYTES, |chunk| {
+            hasher.update(chunk);
+        })
+        .await?;
+
+        if total > MAX_STREAMED_ENTRY_BYTES {
+            return Err(IOError::IOError(std::io::Error::other(format!(
+                "'{name}' decompressed past the {MAX_STREAMED_ENTRY_BYTES} byte limit"
+            ))));
+        }
+
+        Ok(hasher.finish())
+    }
 }
 
 #[tracing::instrument(
@@ -647,9 +682,11 @@ mod tests {
             cursor.read("overrides/soundtrack.zip"),
         )
         .await;
+        let hash = cursor.sha1("overrides/soundtrack.zip").await;
         std::fs::remove_dir_all(&dir).ok();
 
         assert!(read.expect("reading the entry took too long").unwrap() == bytes);
+        assert_eq!(hash.unwrap(), crate::sha1_bytes(&bytes));
     }
 }
 

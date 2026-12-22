@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,9 @@ use crate::packages::types::{
     DependencyKind, PackageBody, ProjectDetail, VersionDependency, VersionDetail, VersionFile,
 };
 use oneclient_common::domain::{ContentType, GameLoader};
+
+const REFRESH_AFTER_DAYS: i64 = 7;
+const REFRESH_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedPackageMeta {
@@ -199,8 +203,15 @@ pub async fn fetch_package_meta(
 
     let provider_repr = provider as i64;
     let mut out: HashMap<String, CachedPackageMeta> = HashMap::new();
+    let cutoff = (Utc::now() - chrono::Duration::days(REFRESH_AFTER_DAYS))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let mut stale: HashSet<String> = HashSet::new();
 
     for row in meta_dao::get_package_metadata_batch(&ctx.db, provider_repr, project_ids).await? {
+        if row.updated_at < cutoff {
+            stale.insert(row.project_id.clone());
+        }
         out.insert(
             row.project_id.clone(),
             CachedPackageMeta {
@@ -232,22 +243,47 @@ pub async fn fetch_package_meta(
         .filter(|id| out.get(*id).is_none_or(|m| m.author.is_empty()))
         .cloned()
         .collect();
-    if missing.is_empty() {
+    if missing.is_empty() && stale.is_empty() {
         return Ok(out);
     }
 
     tracing::debug!(
-        count = missing.len(),
-        "fetching missing package metadata from provider"
+        missing = missing.len(),
+        stale = stale.len(),
+        "fetching package metadata from provider"
     );
 
-    let details = ctx
-        .providers
-        .get(provider)?
-        .get_projects(&missing, ctx)
-        .await?;
+    let mut wanted = missing.clone();
+    wanted.extend(stale.iter().filter(|id| !missing.contains(id)).cloned());
+    let fetch = async {
+        ctx.providers
+            .get(provider)?
+            .get_projects(&wanted, ctx)
+            .await
+    };
+    let details = if missing.is_empty() {
+        match tokio::time::timeout(REFRESH_BUDGET, fetch).await {
+            Ok(Ok(details)) => details,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "could not refresh package metadata, keeping the saved one");
+                return Ok(out);
+            }
+            Err(_) => {
+                tracing::debug!("refreshing package metadata took too long, keeping the saved one");
+                return Ok(out);
+            }
+        }
+    } else {
+        fetch.await?
+    };
 
-    for detail in details {
+    for mut detail in details {
+        stale.remove(&detail.id);
+        if detail.author.is_empty()
+            && let Some(known) = out.get(&detail.id)
+        {
+            detail.author.clone_from(&known.author);
+        }
         let meta = CachedPackageMeta {
             provider,
             project_id: detail.id,
@@ -268,6 +304,155 @@ pub async fn fetch_package_meta(
         .await?;
         out.insert(meta.project_id.clone(), meta);
     }
+    for project_id in &stale {
+        meta_dao::touch_package_metadata(&ctx.db, provider_repr, project_id).await?;
+    }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::packages::{
+        FileIdentity, InstalledPackage, PackageProvider, PackageProviderRegistry, Page,
+        ProjectSummary, SearchFilters, VersionLookup, VersionSummary,
+    };
+
+    struct Renamed(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl PackageProvider for Renamed {
+        fn id(&self) -> ProviderId {
+            ProviderId::Modrinth
+        }
+        async fn search(
+            &self,
+            _: &SearchFilters,
+            _: &ContentCtx,
+        ) -> ContentResult<Page<ProjectSummary>> {
+            unreachable!()
+        }
+        async fn get_project(&self, _: &str, _: &ContentCtx) -> ContentResult<ProjectDetail> {
+            unreachable!()
+        }
+        async fn get_projects(
+            &self,
+            ids: &[String],
+            ctx: &ContentCtx,
+        ) -> ContentResult<Vec<ProjectDetail>> {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(crate::error::ContentError::InvalidData {
+                    reason: "unavailable".to_string(),
+                });
+            }
+            let mut details = Vec::new();
+            for id in ids.iter().filter(|id| *id != "gone") {
+                let mut detail =
+                    cached_project_detail(ctx, ProviderId::Modrinth, id, ContentType::Mod).await;
+                detail.name = "New name".to_string();
+                detail.author = String::new();
+                details.push(detail);
+            }
+            Ok(details)
+        }
+        async fn list_versions(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<GameLoader>,
+            _: usize,
+            _: usize,
+            _: &ContentCtx,
+        ) -> ContentResult<Page<VersionSummary>> {
+            unreachable!()
+        }
+        async fn get_version(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ContentCtx,
+        ) -> ContentResult<VersionDetail> {
+            unreachable!()
+        }
+        async fn get_versions(
+            &self,
+            _: &[String],
+            _: &ContentCtx,
+        ) -> ContentResult<Vec<VersionDetail>> {
+            unreachable!()
+        }
+        async fn lookup_versions(
+            &self,
+            _: &[FileIdentity],
+            _: &ContentCtx,
+        ) -> ContentResult<VersionLookup> {
+            unreachable!()
+        }
+        async fn latest_for_game_version(
+            &self,
+            _: &[InstalledPackage],
+            _: &str,
+            _: GameLoader,
+            _: &ContentCtx,
+        ) -> ContentResult<HashMap<String, VersionDetail>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn old_package_details_are_refreshed_once() {
+        let dir = polyio::tempdir().await.unwrap();
+        let db = oneclient_db::connect(dir.dir_path().join("test.db"))
+            .await
+            .unwrap();
+        let provider = ProviderId::Modrinth;
+        for id in ["fresh", "old", "gone"] {
+            meta_dao::upsert_package_metadata(
+                &db,
+                provider as i64,
+                id,
+                "Old name",
+                "",
+                "Author",
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE package_metadata SET updated_at = datetime('now', '-8 days') \
+             WHERE project_id != 'fresh'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let ids = ["fresh", "old", "gone"].map(str::to_string);
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut providers = PackageProviderRegistry::new();
+        providers.register(Arc::new(Renamed(Arc::clone(&requests))));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ContentCtx::new(
+            db,
+            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+            oneclient_events::EventBus::new(tx),
+            providers,
+            Default::default(),
+        );
+
+        let meta = fetch_package_meta(&ctx, provider, &ids).await.unwrap();
+        assert_eq!(meta["old"].name, "Old name", "a failed refresh keeps it");
+        for _ in 0..2 {
+            let meta = fetch_package_meta(&ctx, provider, &ids).await.unwrap();
+            assert_eq!(meta["fresh"].name, "Old name");
+            assert_eq!(meta["old"].name, "New name");
+            assert_eq!(meta["old"].author, "Author");
+            assert_eq!(meta["gone"].name, "Old name");
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+    }
 }

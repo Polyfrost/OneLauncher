@@ -416,6 +416,33 @@ pub(crate) async fn estimate_export_size(
     Ok(modpacks::estimate_share_size(&shared, icon.as_ref()).await?)
 }
 
+pub(crate) struct PlannedExport {
+    share: ClusterShare,
+    content: ShareContent,
+    icon: Option<ShareIcon>,
+}
+
+impl PlannedExport {
+    pub(crate) async fn stamp(&self) -> LauncherResult<String> {
+        Ok(modpacks::share_stamp(&self.share, &self.content, self.icon.as_ref()).await?)
+    }
+
+    pub(crate) async fn write(
+        &self,
+        dest: &Path,
+        child: Option<&GroupedProgressChild>,
+    ) -> LauncherResult<ShareExportReport> {
+        Ok(modpacks::write_share_archive(
+            dest,
+            &self.share,
+            &self.content,
+            self.icon.as_ref(),
+            child,
+        )
+        .await?)
+    }
+}
+
 #[tracing::instrument(skip(state, progress))]
 pub async fn export_cluster_with(
     state: &Arc<LauncherState>,
@@ -424,7 +451,6 @@ pub async fn export_cluster_with(
     options: ExportOptions,
     progress: Option<&GroupedProgressSession>,
 ) -> LauncherResult<ShareExportReport> {
-    let content = state.services.content();
     let cluster = state.clusters.get(cluster_id).await?;
     let child = progress.map(|session| {
         let child = session.child(cluster.name.clone(), 1, TaskCategory::Packages);
@@ -432,8 +458,22 @@ pub async fn export_cluster_with(
         child
     });
 
+    let planned = plan_export(state, &cluster, &options, child.as_ref()).await?;
+    let report = planned.write(dest, child.as_ref()).await?;
+    if let Some(child) = child {
+        child.finish();
+    }
+    Ok(report)
+}
+
+pub(crate) async fn plan_export(
+    state: &Arc<LauncherState>,
+    cluster: &Cluster,
+    options: &ExportOptions,
+    child: Option<&GroupedProgressChild>,
+) -> LauncherResult<PlannedExport> {
     let (shared, modpack, compatible) =
-        shared_content(&cluster, &options, child.as_ref(), &content).await?;
+        shared_content(cluster, options, child, &state.services.content()).await?;
     let kind = if compatible && cluster.kind == ClusterKind::OneClient {
         kind_for(cluster.mc_loader)
     } else {
@@ -449,9 +489,9 @@ pub async fn export_cluster_with(
         kind,
         mc_version: cluster.mc_version.clone(),
         mc_loader: cluster.mc_loader,
-        mc_loader_version: exported_loader_version(state, &cluster).await?,
+        mc_loader_version: exported_loader_version(state, cluster).await?,
         dedicated_dir: cluster.uses_dedicated_dir() || kind.is_isolated() || with_settings,
-        java: exported_java(state, &cluster).await,
+        java: exported_java(state, cluster).await,
         modpack,
         bundles: Vec::new(),
         overrides: Vec::new(),
@@ -464,19 +504,16 @@ pub async fn export_cluster_with(
             _ => Vec::new(),
         },
         playtime: if options.playtime && !compatible {
-            Some(exported_playtime(state, &cluster).await?)
+            Some(exported_playtime(state, cluster).await?)
         } else {
             None
         },
     };
-    let icon = exported_icon(&cluster).await;
-
-    let report =
-        modpacks::write_share_archive(dest, &share, &shared, icon.as_ref(), child.as_ref()).await?;
-    if let Some(child) = child {
-        child.finish();
-    }
-    Ok(report)
+    Ok(PlannedExport {
+        share,
+        content: shared,
+        icon: exported_icon(cluster).await,
+    })
 }
 
 async fn exported_playtime(

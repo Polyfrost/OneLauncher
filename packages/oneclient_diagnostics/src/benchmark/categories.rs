@@ -167,18 +167,23 @@ pub fn classify_mod(name_or_id: &str, bundle_category: Option<&str>) -> ModCateg
         "journeymap",
         "jade",
         "wthit",
-        "emi",
-        "rei",
         "roughlyenoughitems",
-        "jei",
         "minihud",
         "chatting",
         "huds",
+        "evergreenhud",
+        "vanillahud",
         "keystrokes",
         "fpsdisplay",
         "betterf3",
     ];
-    if HUD.iter().any(|k| token.contains(k)) {
+    // Too short to match inside other names, for example "emi" in "MixinTrace Mixin".
+    const HUD_WORDS: &[&str] = &["emi", "rei", "jei"];
+    if HUD.iter().any(|k| token.contains(k))
+        || name_or_id
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|word| HUD_WORDS.iter().any(|k| word.eq_ignore_ascii_case(k)))
+    {
         return ModCategory::Hud;
     }
 
@@ -364,6 +369,12 @@ mod tests {
             ModCategory::ExternalOnline
         );
         assert_eq!(classify_mod("appleskin-3.0", None), ModCategory::Hud);
+        assert_eq!(classify_mod("emi EMI emi-1.1.22+1.21.1+fabric", None), ModCategory::Hud);
+        assert_eq!(
+            classify_mod("mixintrace MixinTrace mixintrace-1.1.1", None),
+            ModCategory::Uncategorized
+        );
+        assert_eq!(classify_mod("premium-items", None), ModCategory::Uncategorized);
         assert_eq!(classify_mod("continuity-3.0", None), ModCategory::Qol);
         assert_eq!(classify_mod("debugify-1.21", None), ModCategory::Utility);
         assert!(is_benchmark_pinned_mod("spark-1.10.109-fabric"));

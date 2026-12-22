@@ -234,7 +234,7 @@ public final class BenchAgentPremain {
     private static final class Config {
         boolean active;
         String passId = "unknown";
-        int warmupSecs = 3;
+        int warmupSecs = 15;
         int durationSecs = 30;
     }
 

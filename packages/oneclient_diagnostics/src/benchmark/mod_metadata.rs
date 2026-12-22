@@ -19,6 +19,7 @@ const LEGACY_FORGE_MANIFEST: &str = "mcmod.info";
 const NESTED_JAR_PREFIXES: [&str; 2] = ["META-INF/jars/", "META-INF/jarjar/"];
 const MAX_NESTED_DEPTH: usize = 4;
 const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_NESTED_JAR_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Loader and platform IDs satisfied by the launcher/JVM/Minecraft itself rather than a mod JAR.
 pub const IMPLICIT_MOD_IDS: &[&str] = &[
@@ -166,7 +167,7 @@ async fn inspect_jar_bytes_async(bytes: &[u8], depth: usize) -> Option<ParsedMod
         let Some(index) = index_opt else {
             continue;
         };
-        let Some(entry_bytes) = read_zip_entry(&mut reader, index).await else {
+        let Some(entry_bytes) = read_zip_entry(&mut reader, index, MAX_ENTRY_BYTES).await else {
             continue;
         };
         let Ok(text) = std::str::from_utf8(&entry_bytes) else {
@@ -196,7 +197,7 @@ async fn inspect_jar_bytes_async(bytes: &[u8], depth: usize) -> Option<ParsedMod
             .unwrap_or_default();
 
         for idx in nested_indices {
-            let Some(nested_bytes) = read_zip_entry(&mut reader, idx).await else {
+            let Some(nested_bytes) = read_zip_entry(&mut reader, idx, MAX_NESTED_JAR_BYTES).await else {
                 continue;
             };
             if let Some(nested_meta) = Box::pin(inspect_jar_bytes_async(&nested_bytes, depth + 1)).await {
@@ -224,19 +225,23 @@ fn is_nested_jar_path(path: &str) -> bool {
     path.ends_with(".jar") && NESTED_JAR_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
 }
 
-async fn read_zip_entry(reader: &mut ZipFileReader<futures_lite::io::Cursor<&[u8]>>, index: usize) -> Option<Vec<u8>> {
+async fn read_zip_entry(
+    reader: &mut ZipFileReader<futures_lite::io::Cursor<&[u8]>>,
+    index: usize,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
     let declared = reader.file().entries().get(index)?.uncompressed_size();
-    if declared > MAX_ENTRY_BYTES {
+    if declared > max_bytes {
         return None;
     }
     let entry_reader = reader.reader_without_entry(index).await.ok()?;
     let mut data = Vec::with_capacity(usize::try_from(declared).unwrap_or_default());
     entry_reader
-        .take(MAX_ENTRY_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut data)
         .await
         .ok()?;
-    if data.len() as u64 > MAX_ENTRY_BYTES {
+    if data.len() as u64 > max_bytes {
         return None;
     }
     Some(data)
@@ -979,6 +984,22 @@ mod tests {
             legacy.required_dependencies,
             vec!["oneconfig".to_string(), "patcher".to_string()]
         );
+    }
+
+    #[test]
+    fn reads_nested_jars_larger_than_a_metadata_entry() {
+        let padding = vec![0u8; MAX_ENTRY_BYTES as usize + 1];
+        let nested = build_test_zip(&[
+            ("fabric.mod.json", br#"{"id":"polydium"}"#),
+            ("padding.bin", &padding),
+        ]);
+        let outer = build_test_zip(&[
+            ("fabric.mod.json", br#"{"id":"polyplus"}"#),
+            ("META-INF/jars/polydium.jar", &nested),
+        ]);
+
+        let meta = inspect_mod_jar_bytes(&outer).expect("metadata");
+        assert!(meta.provided_mod_ids.contains(&"polydium".to_string()));
     }
 
     #[test]

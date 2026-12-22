@@ -82,6 +82,9 @@ pub enum BuiltInPassId {
     NoHud,
     NoQol,
     NoUtility,
+    WithoutHud,
+    WithoutPolyPlus,
+    WithoutSmartSearch,
 }
 
 impl BuiltInPassId {
@@ -95,6 +98,9 @@ impl BuiltInPassId {
             Self::NoHud,
             Self::NoQol,
             Self::NoUtility,
+            Self::WithoutHud,
+            Self::WithoutPolyPlus,
+            Self::WithoutSmartSearch,
         ]
     }
 
@@ -117,6 +123,9 @@ impl BuiltInPassId {
             Self::NoHud => "No HUD Mods",
             Self::NoQol => "No QOL Mods",
             Self::NoUtility => "No Utility Mods",
+            Self::WithoutHud => "Without HUD mods",
+            Self::WithoutPolyPlus => "Without PolyPlus",
+            Self::WithoutSmartSearch => "Without SmartSearch",
         }
     }
 
@@ -130,6 +139,9 @@ impl BuiltInPassId {
             Self::NoHud => "Disables External/Online + HUD overlay mods.",
             Self::NoQol => "Disables External/Online + HUD + QOL/shader mods.",
             Self::NoUtility => "Disables External/Online + HUD + QOL + Utility mods (keeps pinned core).",
+            Self::WithoutHud => "Disables only HUD mods, so the difference to Current Profile is their cost.",
+            Self::WithoutPolyPlus => "Disables only PolyPlus.",
+            Self::WithoutSmartSearch => "Disables only SmartSearch.",
         }
     }
 }
@@ -157,6 +169,7 @@ pub enum BenchmarkPassKind {
     AdvancedNoHud,
     AdvancedNoQol,
     AdvancedNoUtility,
+    Isolated { pass: BuiltInPassId },
     ApiComparison { base_pass_id: String },
     CustomModSet { name: String },
     ExternalClientComparison {
@@ -185,7 +198,7 @@ impl Default for BenchmarkRunConfig {
             api_scope: ApiComparisonScope::BaselineOnly,
             mc_version: None,
             sample_duration_secs: 30,
-            warmup_secs: 3,
+            warmup_secs: 15,
             custom_passes: Vec::new(),
         }
     }
@@ -222,6 +235,8 @@ pub struct SparkTelemetrySummary {
     pub mspt_avg: Option<f32>,
     pub gc_pause_ms_max: Option<f32>,
     pub peak_heap_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_process_rss_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_cpu_avg_pct: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,6 +427,20 @@ pub fn build_benchmark_plan(
         BenchmarkMode::Custom => build_custom_passes(&active_mods, &config.custom_passes),
     };
 
+    // Runs before VulkanMod is stripped, which would make an empty isolated pass look like it disables something.
+    let mut skipped_pass_notes = Vec::new();
+    base_passes.retain(|pass| {
+        let redundant = matches!(pass.kind, BenchmarkPassKind::Isolated { .. })
+            && pass.disabled_mods.is_empty();
+        if redundant {
+            skipped_pass_notes.push(format!(
+                "Skipped {}: nothing to disable. The mod is not enabled, another mod requires it, or it bundles the only copy of Polydium.",
+                pass.label
+            ));
+        }
+        !redundant
+    });
+
     if api_plan.toggle == GraphicsApiTestToggle::KeepDefault {
         for pass in &mut base_passes {
             pass.graphics_backend = GraphicsBackend::Default;
@@ -423,7 +452,6 @@ pub fn build_benchmark_plan(
         }
     }
 
-    let mut skipped_pass_notes = Vec::new();
     let before_len = base_passes.len();
     base_passes.retain(|pass| {
         !(pass.kind == BenchmarkPassKind::StandardVanilla && pass.disabled_mods.is_empty())
@@ -574,6 +602,60 @@ fn build_builtin_pass(active_mods: &[&ModEntry], pass_id: BuiltInPassId) -> Benc
                 enabled_mods: safe_enabled,
                 disabled_mods: safe_disabled,
                 safe_mode_only: true,
+            }
+        }
+        BuiltInPassId::WithoutHud
+        | BuiltInPassId::WithoutPolyPlus
+        | BuiltInPassId::WithoutSmartSearch => {
+            let provides = |m: &ModEntry, id: &str| m.provided_mod_ids.iter().any(|p| p == id);
+            // Some PolyPlus releases bundle Polydium, removing both would blame PolyPlus for the difference.
+            let only_polydium_source = |m: &ModEntry| {
+                provides(m, "polydium")
+                    && !active_mods.iter().any(|o| o.id != m.id && provides(o, "polydium"))
+            };
+            let is_target = |m: &ModEntry| match pass_id {
+                BuiltInPassId::WithoutHud => m.category == ModCategory::Hud,
+                BuiltInPassId::WithoutPolyPlus => provides(m, "polyplus") && !only_polydium_source(m),
+                _ => provides(m, "smartsearch"),
+            };
+            let seeds: HashSet<String> = active_mods
+                .iter()
+                .filter(|m| m.pinned_for_benchmark || !is_target(m))
+                .map(|m| m.id.clone())
+                .collect();
+            let (enabled_mods, disabled_mods) = partition_mods_with_closure(active_mods, &seeds);
+            let kept_by_dependents = active_mods
+                .iter()
+                .any(|m| is_target(m) && enabled_mods.contains(&m.id));
+            let label = if kept_by_dependents {
+                let removed: Vec<_> = active_mods
+                    .iter()
+                    .filter(|m| disabled_mods.contains(&m.id))
+                    .map(|m| m.name.as_str())
+                    .collect();
+                format!("{} (only {} removed)", pass_id.label(), removed.join(", "))
+            } else {
+                pass_id.label().to_string()
+            };
+            let id = match pass_id {
+                BuiltInPassId::WithoutHud => "isolated_without_hud",
+                BuiltInPassId::WithoutPolyPlus => "isolated_without_polyplus",
+                _ => "isolated_without_smartsearch",
+            };
+            BenchmarkPass {
+                index: 0,
+                id: id.to_string(),
+                label,
+                kind: BenchmarkPassKind::Isolated { pass: pass_id },
+                graphics_backend: GraphicsBackend::OpenGl,
+                excluded_categories: if pass_id == BuiltInPassId::WithoutHud && !kept_by_dependents {
+                    vec![ModCategory::Hud]
+                } else {
+                    Vec::new()
+                },
+                enabled_mods,
+                disabled_mods,
+                safe_mode_only: false,
             }
         }
         BuiltInPassId::NoExternalOnline
@@ -1157,6 +1239,79 @@ mod tests {
         assert!(plan.passes[2].enabled_mods.contains(&"artifact:flk".to_string()));
         assert!(plan.passes[2].enabled_mods.contains(&"artifact:spark".to_string()));
         assert!(plan.passes[2].disabled_mods.contains(&"artifact:jade".to_string()));
+    }
+
+    #[test]
+    fn isolated_passes_disable_only_their_target() {
+        let entry = |id: &str, category, deps: &[&str]| ModEntry {
+            id: format!("artifact:{id}"),
+            name: id.to_string(),
+            file_name: format!("{id}.jar"),
+            enabled: true,
+            category,
+            pinned_for_benchmark: false,
+            is_external: false,
+            provided_mod_ids: vec![id.to_string()],
+            required_dependencies: deps.iter().map(|d| (*d).to_string()).collect(),
+        };
+        let hud_category = classify_mod("EvergreenHUD", None);
+        assert_eq!(hud_category, ModCategory::Hud);
+        let mods = vec![
+            entry("oneconfig", ModCategory::Uncategorized, &[]),
+            entry("evergreenhud", hud_category, &["oneconfig"]),
+            entry("polyplus", ModCategory::ExternalOnline, &["oneconfig"]),
+        ];
+        let plan = build_benchmark_plan(
+            &hardware(GpuTopology::DiscreteOnly),
+            &mods,
+            &BenchmarkRunConfig {
+                mode: BenchmarkMode::Custom,
+                api_toggle: GraphicsApiTestToggle::ForceOpenGlOnly,
+                custom_passes: [
+                    BuiltInPassId::WithoutHud,
+                    BuiltInPassId::WithoutPolyPlus,
+                    BuiltInPassId::WithoutSmartSearch,
+                ]
+                .map(|pass| CustomPassSpec::BuiltIn { pass })
+                .to_vec(),
+                ..BenchmarkRunConfig::default()
+            },
+        );
+
+        let disabled: Vec<_> = plan.passes.iter().map(|p| p.disabled_mods.clone()).collect();
+        assert_eq!(disabled, [["artifact:evergreenhud"], ["artifact:polyplus"]]);
+        assert_eq!(plan.skipped_pass_notes.len(), 1);
+
+        let hud_needed_by_another_mod = vec![
+            entry("rei", ModCategory::Hud, &[]),
+            entry("appleskin", ModCategory::Hud, &[]),
+            entry("rei-addon", ModCategory::Qol, &["rei"]),
+        ];
+        let hud_config = BenchmarkRunConfig {
+            mode: BenchmarkMode::Custom,
+            custom_passes: vec![CustomPassSpec::BuiltIn { pass: BuiltInPassId::WithoutHud }],
+            ..BenchmarkRunConfig::default()
+        };
+        let plan = build_benchmark_plan(
+            &hardware(GpuTopology::DiscreteOnly),
+            &hud_needed_by_another_mod,
+            &hud_config,
+        );
+        assert_eq!(plan.passes[0].disabled_mods, ["artifact:appleskin"]);
+        assert!(plan.passes[0].excluded_categories.is_empty());
+        assert!(plan.passes[0].label.ends_with("(only appleskin removed)"));
+
+        let mut bundled = entry("polyplus", ModCategory::ExternalOnline, &[]);
+        bundled.provided_mod_ids.push("polydium".to_string());
+        let config = BenchmarkRunConfig {
+            mode: BenchmarkMode::Custom,
+            custom_passes: vec![CustomPassSpec::BuiltIn { pass: BuiltInPassId::WithoutPolyPlus }],
+            ..BenchmarkRunConfig::default()
+        };
+        let hardware = hardware(GpuTopology::DiscreteOnly);
+        let separate = entry("polydium", ModCategory::CorePerformance, &[]);
+        assert!(build_benchmark_plan(&hardware, &[bundled.clone()], &config).passes.is_empty());
+        assert!(!build_benchmark_plan(&hardware, &[bundled, separate], &config).passes.is_empty());
     }
 
     #[test]

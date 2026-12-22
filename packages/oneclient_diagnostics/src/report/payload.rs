@@ -191,6 +191,31 @@ impl DiagnosticPayload {
             }
         }
 
+        // 3.5. Cost of each isolated mod group
+        for res in &self.benchmark_results {
+            if is_isolated_pass(&res.pass_id)
+                && res.succeeded
+                && let Some(base) = self.benchmark_results.iter().find(|r| {
+                    is_current_profile_pass(&r.pass_id)
+                        && r.succeeded
+                        && r.graphics_backend == res.graphics_backend
+                })
+                && let (Some(base_fps), Some(fps)) = (base.telemetry.avg_fps, res.telemetry.avg_fps)
+                && base_fps > 0.0
+            {
+                let diff = fps - base_fps;
+                let pct = (diff / base_fps) * 100.0;
+                let label = self.pass_label(&res.pass_id);
+                insights.push(BottleneckInsight {
+                    severity: WarningSeverity::Info,
+                    code: "ISOLATED_MOD_COST".to_string(),
+                    summary: format!(
+                        "{label}: {fps:.1} FPS vs {base_fps:.1} FPS on Current Profile ({diff:+.1} FPS, {pct:+.0}%). One run each, so small differences can be noise."
+                    ),
+                });
+            }
+        }
+
         // 4. Frame-pacing, GC pause, MSPT & heap saturation analysis
         let mut stutter_reported = false;
         let mut gc_reported = false;
@@ -368,6 +393,7 @@ impl DiagnosticPayload {
                 .iter()
                 .find(|r| r.pass_id == "cross_client_shadow" && r.succeeded),
         ) && base.pass_id != cross.pass_id
+            && is_current_profile_pass(&base.pass_id)
             && base.succeeded
             && let (Some(base_fps), Some(cross_fps)) =
                 (base.telemetry.avg_fps, cross.telemetry.avg_fps)
@@ -855,11 +881,11 @@ impl DiagnosticPayload {
         } else {
             let _ = writeln!(
                 out,
-                "\n| Pass ID | Backend | Status | Avg FPS | 1% Low | 0.1% Low | p99 (ms) | Stutters (>33/>50ms) | Avg MSPT | Max GC (ms) | Peak Heap (MiB) | Host CPU (Avg/Peak) | Min Free RAM (MiB) | Spark | Isolated `latest.log` |"
+                "\n| Pass ID | Backend | Status | Avg FPS | 1% Low | 0.1% Low | p99 (ms) | Stutters (>33/>50ms) | Avg MSPT | Max GC (ms) | Peak Heap (MiB) | Peak RSS (MiB) | Host CPU (Avg/Peak) | Min Free RAM (MiB) | Spark | Isolated `latest.log` |"
             );
             let _ = writeln!(
                 out,
-                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |"
+                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |"
             );
             for res in &self.benchmark_results {
                 let status = if res.succeeded { "OK" } else { "FAILED" };
@@ -879,6 +905,10 @@ impl DiagnosticPayload {
                     .telemetry
                     .peak_heap_mb
                     .map_or_else(|| "-".to_string(), |v| v.to_string());
+                let rss = res
+                    .telemetry
+                    .peak_process_rss_mb
+                    .map_or_else(|| "-".to_string(), |v| v.to_string());
                 let host_cpu = match (res.telemetry.host_cpu_avg_pct, res.telemetry.host_cpu_peak_pct) {
                     (Some(avg), Some(peak)) => format!("{avg:.0}%/{peak:.0}%"),
                     (Some(avg), None) => format!("{avg:.0}%/-"),
@@ -897,7 +927,7 @@ impl DiagnosticPayload {
                 let isolated_log = res.isolated_log_url.as_deref().unwrap_or("-");
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                     res.pass_id,
                     res.graphics_backend,
                     status,
@@ -909,6 +939,7 @@ impl DiagnosticPayload {
                     mspt,
                     gc,
                     heap,
+                    rss,
                     host_cpu,
                     min_free_ram,
                     spark,
@@ -1094,6 +1125,14 @@ fn find_username_end(bytes: &[u8], start: usize) -> usize {
     end
 }
 
+fn is_current_profile_pass(pass_id: &str) -> bool {
+    pass_id.starts_with("standard_pass_1_current") || pass_id.starts_with("adv_pass_1_current")
+}
+
+fn is_isolated_pass(pass_id: &str) -> bool {
+    pass_id.starts_with("isolated_")
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1225,6 +1264,7 @@ mod tests {
                     host_cpu_avg_pct: Some(42.5),
                     host_cpu_peak_pct: Some(68.0),
                     host_min_available_ram_mb: Some(4120),
+                    peak_process_rss_mb: None,
                 },
                 notes: Vec::new(),
                 isolated_log_url: Some(format!("https://mclo.gs/log-{}", pass.id)),
@@ -1326,6 +1366,23 @@ mod tests {
     }
 
     #[test]
+    fn isolated_pass_is_compared_with_current_profile_only() {
+        let mut payload = sample_payload();
+        payload.benchmark_results[1].pass_id = "isolated_without_polyplus".to_string();
+        payload.benchmark_results[1].graphics_backend = payload.benchmark_results[0].graphics_backend;
+        payload.benchmark_results[2].pass_id = "cross_client_shadow".to_string();
+        let has = |payload: &DiagnosticPayload, code: &str| {
+            payload.analyze_bottlenecks().iter().any(|i| i.code == code)
+        };
+        assert!(has(&payload, "ISOLATED_MOD_COST"));
+        assert!(has(&payload, "CROSS_CLIENT_COMPARISON"));
+
+        payload.benchmark_results.remove(0);
+        assert!(!has(&payload, "ISOLATED_MOD_COST"));
+        assert!(!has(&payload, "CROSS_CLIENT_COMPARISON"));
+    }
+
+    #[test]
     fn analyzes_mod_overhead_frame_pacing_and_renders_executive_summary() {
         let mut payload = sample_payload();
         // Simulate heavy external-mod overhead + frame-pacing hitching on Pass 1
@@ -1344,6 +1401,7 @@ mod tests {
             host_cpu_avg_pct: Some(94.2),
             host_cpu_peak_pct: Some(99.5),
             host_min_available_ram_mb: Some(320),
+            peak_process_rss_mb: None,
         };
         payload.environment.processes_and_startup_audited = true;
         payload

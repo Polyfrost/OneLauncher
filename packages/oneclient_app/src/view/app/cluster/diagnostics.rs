@@ -123,6 +123,11 @@ impl Component for DiagnosticsModal {
         let custom_no_hud = use_state(|| defaults.contains(&BuiltInPassId::NoHud));
         let custom_no_qol = use_state(|| defaults.contains(&BuiltInPassId::NoQol));
         let custom_no_utility = use_state(|| defaults.contains(&BuiltInPassId::NoUtility));
+        let custom_without_hud = use_state(|| defaults.contains(&BuiltInPassId::WithoutHud));
+        let custom_without_polyplus =
+            use_state(|| defaults.contains(&BuiltInPassId::WithoutPolyPlus));
+        let custom_without_smartsearch =
+            use_state(|| defaults.contains(&BuiltInPassId::WithoutSmartSearch));
         // Graphics API testing: false = Off (keep default), true = On (test OpenGL + Vulkan)
         let graphics_api_testing = use_state(|| false);
         // Opt-in privacy & cross-client toggles — all unchecked by default
@@ -266,6 +271,9 @@ impl Component for DiagnosticsModal {
                 custom_no_hud,
                 custom_no_qol,
                 custom_no_utility,
+                custom_without_hud,
+                custom_without_polyplus,
+                custom_without_smartsearch,
             ];
             let custom_passes: Vec<CustomPassSpec> = if selected_mode == BenchmarkMode::Custom {
                 BuiltInPassId::all()
@@ -442,6 +450,9 @@ impl Component for DiagnosticsModal {
                     custom_no_hud,
                     custom_no_qol,
                     custom_no_utility,
+                    custom_without_hud,
+                    custom_without_polyplus,
+                    custom_without_smartsearch,
                 ],
                 graphics_api_testing,
                 audit_processes,
@@ -760,7 +771,7 @@ fn merge_external_targets(
 fn render_idle_view(
     preflight: Option<&Result<DiagnosticsPreflight, String>>,
     mode: State<BenchmarkMode>,
-    custom_pass_states: [State<bool>; 7],
+    custom_pass_states: [State<bool>; 10],
     graphics_api_testing: State<bool>,
     audit_processes: State<bool>,
     include_external_configs: State<bool>,

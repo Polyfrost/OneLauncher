@@ -31,12 +31,14 @@ use oneclient_diagnostics::{
 };
 use oneclient_events::Signal;
 use serde::{Deserialize, Serialize};
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+use sysinfo::{
+    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
+};
 use tokio::sync::watch;
 
 use crate::clusters::Cluster;
 use crate::game::{
-    launch_cluster_with_extra_args, read_graphics_backend, uses_cluster_mods_folder,
+    find_java, launch_cluster_with_extra_args, read_graphics_backend, uses_cluster_mods_folder,
     write_graphics_backend,
 };
 use crate::settings::GameSettingsProfile;
@@ -912,7 +914,11 @@ pub async fn run_cluster_diagnostics(
 
     if plan.passes.is_empty() {
         progress.phase = DiagnosticsPhase::Failed;
-        progress.error = Some("Select at least one benchmark pass before starting.".to_string());
+        progress.error = Some(if plan.skipped_pass_notes.is_empty() {
+            "Select at least one benchmark pass before starting.".to_string()
+        } else {
+            plan.skipped_pass_notes.join(" ")
+        });
         progress.status_message = "No benchmark passes selected.".to_string();
         let _ = progress_tx.send(progress);
         return;
@@ -1098,7 +1104,8 @@ pub async fn run_cluster_diagnostics(
         let template_opt = options.benchmark_world_template.clone();
         let mc_ver_world = cluster.mc_version.clone();
         let versions_dir_pass = versions_dir.clone();
-        match spawn_blocking_cancellable(&mut cancel_rx, move || {
+        // Not cancellable: a copy still running during cleanup would leave an unmarked save behind
+        match tokio::task::spawn_blocking(move || {
             let _ = force_remove_injected_world_dir(&game_dir_world);
             inject_benchmark_world_with_versions_dir(
                 &game_dir_world,
@@ -1109,18 +1116,19 @@ pub async fn run_cluster_diagnostics(
         })
         .await
         {
-            Ok(Ok(Ok(world))) => {
+            Ok(Ok(world)) => {
                 progress.world_source = Some(world.source.clone());
             }
-            Ok(Ok(Err(err))) => {
-                tracing::warn!(cluster_id, pass = %pass.id, error = %err, "failed to inject fresh benchmark world; continuing anyway");
-            }
             Ok(Err(err)) => {
-                tracing::warn!(cluster_id, pass = %pass.id, error = %err, "world injection task panicked");
-            }
-            Err(()) => {
-                cancelled = true;
+                fatal_error = Some(format!("Could not create the benchmark world: {err}"));
+                if let Some(entry) = progress.pass_statuses.get_mut(idx) {
+                    entry.state = PassExecutionState::Failed;
+                    entry.note = fatal_error.clone();
+                }
                 break;
+            }
+            Err(err) => {
+                tracing::warn!(cluster_id, pass = %pass.id, error = %err, "world injection task panicked");
             }
         }
 
@@ -1919,11 +1927,25 @@ async fn run_external_shadow_pass_inner(
         Ok(Ok(Ok(spark_opt))) => spark_opt,
     };
 
+    let world_failure = |reason: String| {
+        ExternalShadowOutcome::Finished(
+            Box::new(BenchmarkPassResult {
+                pass_id: pass.id.clone(),
+                graphics_backend: pass.graphics_backend,
+                succeeded: false,
+                telemetry: SparkTelemetrySummary::default(),
+                notes: vec![format!("Failed to prepare the benchmark world: {reason}")],
+                isolated_log_url: None,
+                f3_debug_lines: Vec::new(),
+            }),
+            0,
+        )
+    };
     let gd_world = shadow_game_dir.clone();
     let template_opt = benchmark_world_template.map(Path::to_path_buf);
     let mc_ver_world = target.mc_version.clone();
     let versions_dir_opt = versions_dir.map(Path::to_path_buf);
-    match spawn_blocking_cancellable(cancel_rx, move || {
+    match tokio::task::spawn_blocking(move || {
         let _ = force_remove_injected_world_dir(&gd_world);
         inject_benchmark_world_with_versions_dir(
             &gd_world,
@@ -1934,9 +1956,12 @@ async fn run_external_shadow_pass_inner(
     })
     .await
     {
-        Err(()) => return ExternalShadowOutcome::Cancelled,
-        Ok(Ok(Ok(world))) => progress.world_source = Some(world.source),
-        Ok(_) => {}
+        Ok(Ok(world)) => progress.world_source = Some(world.source),
+        Ok(Err(err)) => return world_failure(err.to_string()),
+        Err(err) => return world_failure(err.to_string()),
+    }
+    if is_cancelled(cancel_rx) {
+        return ExternalShadowOutcome::Cancelled;
     }
 
     let route = resolve_auto_load_route(&target.mc_version, target.loader, BENCHMARK_WORLD_FOLDER);
@@ -2428,6 +2453,7 @@ async fn collect_finished_pass_result(
         mspt_avg: recorded.as_ref().and_then(|m| m.mspt_avg),
         gc_pause_ms_max: recorded.as_ref().and_then(|m| m.gc_pause_ms_max),
         peak_heap_mb: recorded.as_ref().and_then(|m| m.peak_heap_mb),
+        peak_process_rss_mb: host_metrics.peak_process_rss_mb,
         host_cpu_avg_pct: host_metrics.cpu_avg_pct,
         host_cpu_peak_pct: host_metrics.cpu_peak_pct,
         host_min_available_ram_mb: host_metrics.min_available_ram_mb,
@@ -2689,6 +2715,7 @@ async fn kill_cluster_game(state: &Arc<LauncherState>, cluster_id: i64) {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct HostPassMetrics {
+    peak_process_rss_mb: Option<u64>,
     cpu_avg_pct: Option<f32>,
     cpu_peak_pct: Option<f32>,
     min_available_ram_mb: Option<u64>,
@@ -2696,6 +2723,8 @@ struct HostPassMetrics {
 
 struct HostPassSampler {
     system: System,
+    java_pid: Option<u32>,
+    peak_process_rss_mb: Option<u64>,
     cpu_sum: f64,
     cpu_samples: u32,
     cpu_peak: f32,
@@ -2711,6 +2740,8 @@ impl HostPassSampler {
         );
         Self {
             system,
+            java_pid: None,
+            peak_process_rss_mb: None,
             cpu_sum: 0.0,
             cpu_samples: 0,
             cpu_peak: 0.0,
@@ -2718,7 +2749,23 @@ impl HostPassSampler {
         }
     }
 
-    fn sample(&mut self) {
+    fn sample(&mut self, game_pid: Option<u32>) {
+        // A launch wrapper such as gamescope keeps the pid and runs Java as its child
+        self.java_pid = self
+            .java_pid
+            .or_else(|| find_java(game_pid?).map(|(pid, _)| pid));
+        if let Some(pid) = self.java_pid.map(Pid::from_u32) {
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::nothing().with_memory(),
+            );
+            let rss_mb = self
+                .system
+                .process(pid)
+                .map(|p| p.memory() / (1024 * 1024));
+            self.peak_process_rss_mb = self.peak_process_rss_mb.max(rss_mb);
+        }
         self.system.refresh_cpu_usage();
         self.system
             .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
@@ -2752,6 +2799,7 @@ impl HostPassSampler {
             (None, None)
         };
         HostPassMetrics {
+            peak_process_rss_mb: self.peak_process_rss_mb,
             cpu_avg_pct,
             cpu_peak_pct,
             min_available_ram_mb: self.min_available_ram_mb,
@@ -2838,7 +2886,7 @@ async fn wait_for_game_exit(
 
         if last_ui_tick.elapsed() >= Duration::from_secs(1) {
             last_ui_tick = Instant::now();
-            sampler.sample();
+            sampler.sample(state.games.pid(cluster_id));
             let secs = elapsed.as_secs();
             progress.progress_pct = interpolate_pass_running_progress(
                 idx,
@@ -2917,6 +2965,16 @@ fn compute_remediation_plan(
             let Some(base_id) = base_id else {
                 continue;
             };
+            // The fix changes the user's normal profile, so a reduced mod set can't recommend it
+            if !plan.passes.iter().any(|p| {
+                p.id == base_id
+                    && matches!(
+                        p.kind,
+                        BenchmarkPassKind::StandardCurrent | BenchmarkPassKind::AdvancedCurrent
+                    )
+            }) {
+                continue;
+            }
             let Some(base_res) = payload
                 .benchmark_results
                 .iter()
@@ -4352,7 +4410,7 @@ mod tests {
             })
             .unwrap();
         }
-        let payload = DiagnosticPayload::new(audit, ConfigScanReport::default())
+        let mut payload = DiagnosticPayload::new(audit, ConfigScanReport::default())
             .with_benchmark_session(seq.into_report().unwrap());
 
         let rem = compute_remediation_plan(
@@ -4374,5 +4432,19 @@ mod tests {
         assert_eq!(api_fix.recommended_backend, GraphicsBackend::Vulkan);
         assert_eq!(api_fix.original_backend, GraphicsBackend::OpenGl);
         assert!(api_fix.gain_pct > 40.0);
+
+        for pass in &mut payload.benchmark_plan.as_mut().unwrap().passes {
+            if matches!(pass.kind, BenchmarkPassKind::StandardCurrent) {
+                pass.kind = BenchmarkPassKind::AdvancedNoHud;
+            }
+        }
+        let reduced = compute_remediation_plan(
+            &payload,
+            10_240,
+            Some(10_240),
+            Path::new("C:/fake/game_dir"),
+            GraphicsBackend::OpenGl,
+        );
+        assert!(reduced.graphics_backend_fix.is_none());
     }
 }

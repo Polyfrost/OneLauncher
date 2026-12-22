@@ -269,9 +269,18 @@ pub fn inject_benchmark_world_with_versions_dir(
     fs::create_dir_all(&saves_dir)?;
 
     let destination = saves_dir.join(BENCHMARK_WORLD_FOLDER);
-    if destination.exists() && destination.join(BENCHMARK_TEMP_MARKER).is_file() {
+    if destination.exists() {
+        if !destination.join(BENCHMARK_TEMP_MARKER).is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("'{BENCHMARK_WORLD_FOLDER}' is one of your own saves, rename it to run diagnostics"),
+            ));
+        }
         fs::remove_dir_all(&destination)?;
     }
+    // Written first so that an interrupted copy is still recognised as disposable.
+    fs::create_dir_all(&destination)?;
+    fs::write(destination.join(BENCHMARK_TEMP_MARKER), b"oneclient-diagnostics\n")?;
 
     let version_spec = resolve_world_version_spec(mc_version, versions_dir);
 
@@ -282,7 +291,6 @@ pub fn inject_benchmark_world_with_versions_dir(
         copy_dir_recursive(&existing_save, &destination)?;
         WorldInjectionSource::ClonedExistingSave(existing_save)
     } else {
-        fs::create_dir_all(&destination)?;
         let level_dat = synthesize_versioned_level_dat(&version_spec);
         fs::write(destination.join("level.dat"), level_dat)?;
 
@@ -297,8 +305,6 @@ pub fn inject_benchmark_world_with_versions_dir(
 
         WorldInjectionSource::SynthesizedMinimalFlat
     };
-
-    fs::write(destination.join(BENCHMARK_TEMP_MARKER), b"oneclient-diagnostics\n")?;
 
     Ok(InjectedWorld {
         world_dir: destination,

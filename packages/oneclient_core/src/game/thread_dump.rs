@@ -13,10 +13,13 @@ const JCMD_TIMEOUT: Duration = Duration::from_secs(15);
 fn is_java(exe: &Path) -> bool {
     exe.file_stem()
         .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("java") || s.eq_ignore_ascii_case("javaw"))
+        .is_some_and(|s| {
+            let s = s.to_ascii_lowercase();
+            matches!(s.trim_end_matches("-legacygl"), "java" | "javaw")
+        })
 }
 
-fn find_java(pid: u32) -> Option<(u32, PathBuf)> {
+pub(crate) fn find_java(pid: u32) -> Option<(u32, PathBuf)> {
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All, true);
     let processes: Vec<_> = sys
@@ -138,6 +141,7 @@ mod tests {
     fn recognises_java_executables() {
         assert!(is_java(Path::new("/jdk/bin/java")));
         assert!(is_java(Path::new("C:/jdk/bin/javaw.exe")));
+        assert!(is_java(Path::new("C:/jdk/bin/javaw-legacygl.exe")));
         assert!(!is_java(Path::new("/usr/bin/prime-run")));
     }
 }

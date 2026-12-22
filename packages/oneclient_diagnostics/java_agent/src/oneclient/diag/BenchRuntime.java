@@ -38,7 +38,7 @@ public final class BenchRuntime {
     private static volatile boolean active;
     private static volatile boolean tickHookConfirmed;
     private static volatile String passId = "unknown";
-    private static volatile int warmupSecs = 3;
+    private static volatile int warmupSecs = 15;
     private static volatile int durationSecs = 30;
 
     private static final int MAX_FRAME_SAMPLES = 60_000;
@@ -57,6 +57,9 @@ public final class BenchRuntime {
     }
 
     private static Stage stage = Stage.WAITING_FOR_WORLD;
+    private static final String BENCHMARK_WORLD_FOLDER = "oneclient_perf_benchmark";
+    private static final String BENCHMARK_WORLD_MARKER = ".oneclient_diag_temp";
+
     private static long stageStartNs;
     private static boolean sparkStarted;
     private static long sparkLogStartOffset;
@@ -68,6 +71,8 @@ public final class BenchRuntime {
     private static long lastTotalGcMs = -1L;
     private static long maxGcTickDeltaMs;
     private static boolean fallbackThreadStarted;
+    private static boolean otherWorldReported;
+    private static boolean playerPicksWorld;
 
     // Cached reflection handles resolved once for the runtime Minecraft class so CAPTURING ticks
     // incur near-zero overhead and zero per-tick reflection scans.
@@ -203,17 +208,35 @@ public final class BenchRuntime {
         ensureMcReflectionInitialized(mc);
 
         if (!isWorldAndPlayerReady(mc)) {
+            if (stage == Stage.WARMUP
+                    || stage == Stage.STARTING_SPARK
+                    || stage == Stage.CAPTURING) {
+                stage = Stage.WAITING_FOR_WORLD;
+            }
             tryAutoBypassConfirmationScreen(mc);
             return;
         }
 
-        disablePauseOnLostFocus(mc);
-        dismissPauseScreenIfOpen(mc);
+        if (stage != Stage.WAITING_FOR_WORLD) {
+            disablePauseOnLostFocus(mc);
+            dismissPauseScreenIfOpen(mc);
+        }
 
         long now = System.nanoTime();
         switch (stage) {
             case WAITING_FOR_WORLD:
+                if (!isBenchmarkWorld(mc)) {
+                    if (!otherWorldReported) {
+                        otherWorldReported = true;
+                        System.err.println(
+                                "[OneClient-Diag] Not in the benchmark world; open '"
+                                        + BENCHMARK_WORLD_FOLDER
+                                        + "' to start the capture");
+                    }
+                    return;
+                }
                 ensureWindowFullscreen(mc);
+                lockScene(mc);
                 stage = Stage.WARMUP;
                 stageStartNs = now;
                 System.out.println(
@@ -226,7 +249,7 @@ public final class BenchRuntime {
 
             case WARMUP:
                 if (now - stageStartNs >= warmupSecs * 1_000_000_000L) {
-                    sparkStarted = tryDispatchServerCommand(mc, "spark profiler start --thread *");
+                    sparkStarted = tryDispatchSparkCommand(mc, "spark profiler start --thread *");
                     if (sparkStarted) {
                         stage = Stage.STARTING_SPARK;
                         stageStartNs = now;
@@ -251,7 +274,7 @@ public final class BenchRuntime {
                         sparkLogStartOffset = getLatestLogSize(mc);
                         lastSparkPollNs = now;
                         sparkUrlSeenNs = -1L;
-                        tryDispatchServerCommand(mc, "spark profiler stop");
+                        tryDispatchSparkCommand(mc, "spark profiler stop");
                         stage = Stage.WAITING_FOR_SPARK_UPLOAD;
                         stageStartNs = now;
                         System.out.println(
@@ -265,7 +288,7 @@ public final class BenchRuntime {
             case WAITING_FOR_SPARK_UPLOAD:
                 if (sparkUrlSeenNs > 0L) {
                     if (now - sparkUrlSeenNs >= 500_000_000L) {
-                        tryDispatchServerCommand(mc, "spark profiler cancel");
+                        tryDispatchSparkCommand(mc, "spark profiler cancel");
                         triggerCleanStop(mc);
                     }
                     break;
@@ -280,7 +303,7 @@ public final class BenchRuntime {
                     }
                 }
                 if (now - stageStartNs >= 20_000_000_000L) {
-                    tryDispatchServerCommand(mc, "spark profiler cancel");
+                    tryDispatchSparkCommand(mc, "spark profiler cancel");
                     triggerCleanStop(mc);
                 }
                 break;
@@ -547,7 +570,7 @@ public final class BenchRuntime {
     }
 
     private static boolean tryBypassScreenDirectCallbacks(Object screen) {
-        if (screen == null || clickedScreens.contains(screen)) {
+        if (screen == null || clickedScreens.contains(screen) || !isOpeningBenchmarkWorld()) {
             return false;
         }
         String clsName = screen.getClass().getName();
@@ -619,6 +642,13 @@ public final class BenchRuntime {
     private static void tryAutoBypassConfirmationScreen(Object mc) {
         Object screen = getCurrentScreen(mc);
         if (screen == null || clickedScreens.contains(screen)) {
+            return;
+        }
+        String screenName = screen.getClass().getSimpleName();
+        if ("SelectWorldScreen".equals(screenName) || "class_526".equals(screenName)) {
+            playerPicksWorld = true;
+        }
+        if (!isOpeningBenchmarkWorld()) {
             return;
         }
         if (tryBypassScreenDirectCallbacks(screen)) {
@@ -697,6 +727,37 @@ public final class BenchRuntime {
         }
     }
 
+    /**
+     * Prompts can also be about the player's own save, such as an upgrade without a backup. Minecraft
+     * writes session.lock when it opens a save, so the newest one belongs to the save being opened.
+     * Older versions ask first when a save is picked from the world list, so using the list counts too.
+     */
+    private static boolean isOpeningBenchmarkWorld() {
+        if (playerPicksWorld) {
+            return false;
+        }
+        Path saves = Paths.get("saves");
+        Path benchmark = saves.resolve(BENCHMARK_WORLD_FOLDER);
+        if (!Files.isRegularFile(benchmark.resolve(BENCHMARK_WORLD_MARKER))) {
+            return false;
+        }
+        long opened =
+                Math.max(
+                        benchmark.resolve("session.lock").toFile().lastModified(),
+                        ManagementFactory.getRuntimeMXBean().getStartTime());
+        File[] others = saves.toFile().listFiles();
+        if (others == null) {
+            return false;
+        }
+        for (File save : others) {
+            if (!BENCHMARK_WORLD_FOLDER.equals(save.getName())
+                    && new File(save, "session.lock").lastModified() >= opened) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static Object resolveSingleplayerServer(Object mc) {
         try {
             if (cachedGetServerMethod != null) {
@@ -713,13 +774,57 @@ public final class BenchRuntime {
         return null;
     }
 
-    private static boolean tryDispatchServerCommand(Object mc, final String command) {
+    /**
+     * Gives every pass the same view: Minecraft spawns the player at a random spot around the world
+     * spawn. Dropping from above the terrain lands on the surface without knowing its height, and
+     * creative mode takes no fall damage.
+     */
+    private static void lockScene(Object mc) {
+        dispatchServerCommand(mc, "gamemode creative @a");
+        // The gamerule was renamed in 1.21.11, a version rejects the name it doesn't know
+        dispatchServerCommand(mc, "gamerule doDaylightCycle false");
+        dispatchServerCommand(mc, "gamerule advance_time false");
+        dispatchServerCommand(mc, "time set 6000");
+        dispatchServerCommand(mc, "weather clear 6000");
+        dispatchServerCommand(mc, "tp @a 0.5 200 0.5 0 15");
+    }
+
+    /** The player can open one of their own saves by hand, which must never be changed or measured. */
+    private static boolean isBenchmarkWorld(Object mc) {
+        Object server = resolveSingleplayerServer(mc);
+        if (server == null) {
+            return false;
+        }
+        Field storageField =
+                findAccessibleField(server.getClass(), "storageSource", "field_23784");
         try {
-            ClassLoader cl = mc.getClass().getClassLoader();
-            if (cl == null
-                    || cl.getResource("me/lucko/spark/common/SparkPlatform.class") == null) {
-                return false;
-            }
+            Object storage = storageField == null ? null : storageField.get(server);
+            Object levelId =
+                    storage != null
+                            ? invokeZeroArgAny(storage, "getLevelId", "method_27005")
+                            // Before 1.16
+                            : invokeZeroArgAny(server, "getLevelIdName", "method_3865");
+            Path marker =
+                    resolveGameDirectory(mc)
+                            .toPath()
+                            .resolve("saves")
+                            .resolve(BENCHMARK_WORLD_FOLDER)
+                            .resolve(BENCHMARK_WORLD_MARKER);
+            return BENCHMARK_WORLD_FOLDER.equals(levelId) && Files.isRegularFile(marker);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean tryDispatchSparkCommand(Object mc, String command) {
+        ClassLoader cl = mc.getClass().getClassLoader();
+        return cl != null
+                && cl.getResource("me/lucko/spark/common/SparkPlatform.class") != null
+                && dispatchServerCommand(mc, command);
+    }
+
+    private static boolean dispatchServerCommand(Object mc, final String command) {
+        try {
             final Object server = resolveSingleplayerServer(mc);
             if (!(server instanceof Executor)) {
                 return false;
@@ -740,10 +845,13 @@ public final class BenchRuntime {
                                         return;
                                     }
                                     Method perform =
-                                            findTwoArgStringSecondMethod(
+                                            findCommandMethod(
                                                     commands.getClass(),
+                                                    sourceStack,
                                                     "performPrefixedCommand",
-                                                    "method_44252");
+                                                    "method_44252",
+                                                    "performCommand",
+                                                    "method_9249");
                                     if (perform != null) {
                                         perform.invoke(commands, sourceStack, command);
                                     }
@@ -1484,7 +1592,8 @@ public final class BenchRuntime {
         return null;
     }
 
-    private static Method findTwoArgStringSecondMethod(Class<?> startCls, String... methodNames) {
+    private static Method findCommandMethod(
+            Class<?> startCls, Object sourceStack, String... methodNames) {
         for (String methodName : methodNames) {
             Class<?> cls = startCls;
             while (cls != null) {
@@ -1492,6 +1601,7 @@ public final class BenchRuntime {
                     Class<?>[] pts = m.getParameterTypes();
                     if (methodName.equals(m.getName())
                             && pts.length == 2
+                            && pts[0].isInstance(sourceStack)
                             && pts[1] == String.class) {
                         try {
                             m.setAccessible(true);

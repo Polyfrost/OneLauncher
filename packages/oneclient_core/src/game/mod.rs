@@ -64,4 +64,5 @@ pub use shared_dir::{
     split_dedicated_packs, sync_cluster_mods, unlink_cluster_logs, write_allowed_symlinks,
 };
 pub(crate) use shared_dir::{lock_mods_sync, unlink_shared_packs};
+pub(crate) use thread_dump::find_java;
 pub use thread_dump::thread_dump;

@@ -85,6 +85,14 @@ impl Choice {
     }
 }
 
+/// A box the user can tick before answering; the ids ticked come back on every choice
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckItem {
+    pub id: &'static str,
+    pub label: String,
+    pub checked: bool,
+}
+
 /// ```ignore
 /// enum JavaAnswer { Download, PickFolder }
 ///
@@ -106,6 +114,7 @@ pub struct Prompt<T> {
     pub(crate) title: String,
     pub(crate) body: String,
     pub(crate) options: Vec<(Choice, T)>,
+    pub(crate) checklist: Vec<CheckItem>,
     pub(crate) dismiss: Option<String>,
 }
 
@@ -115,12 +124,22 @@ impl<T> Prompt<T> {
             title: title.into(),
             body: body.into(),
             options: Vec::new(),
+            checklist: Vec::new(),
             dismiss: None,
         }
     }
 
     pub fn option(mut self, choice: Choice, value: T) -> Self {
         self.options.push((choice, value));
+        self
+    }
+
+    pub fn check(mut self, id: &'static str, label: impl Into<String>, checked: bool) -> Self {
+        self.checklist.push(CheckItem {
+            id,
+            label: label.into(),
+            checked,
+        });
         self
     }
 
@@ -136,9 +155,14 @@ impl<T> Prompt<T> {
 pub struct Chosen<T> {
     pub value: T,
     pub input: Option<InputValue>,
+    pub checked: Vec<&'static str>,
 }
 
 impl<T> Chosen<T> {
+    pub fn is_checked(&self, id: &str) -> bool {
+        self.checked.contains(&id)
+    }
+
     pub fn folder(&self) -> Option<&Path> {
         match &self.input {
             Some(InputValue::Folder(path)) => Some(path),
@@ -160,6 +184,7 @@ pub struct PromptRequest {
     pub title: String,
     pub body: String,
     pub choices: Vec<Choice>,
+    pub checklist: Vec<CheckItem>,
     pub dismiss: Option<String>,
     pub reply: oneshot::Sender<Option<Answer>>,
 }
@@ -169,11 +194,23 @@ pub struct PromptRequest {
 pub struct Answer {
     pub id: &'static str,
     pub input: Option<InputValue>,
+    /// Ids of the checklist items ticked when the choice was made
+    pub checked: Vec<&'static str>,
 }
 
 impl Answer {
     pub fn new(id: &'static str) -> Self {
-        Self { id, input: None }
+        Self {
+            id,
+            input: None,
+            checked: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_checked(mut self, checked: Vec<&'static str>) -> Self {
+        self.checked = checked;
+        self
     }
 
     #[must_use]

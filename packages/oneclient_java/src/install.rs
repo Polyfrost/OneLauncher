@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::data::{JavaPackage, PackageArchive, java_executable_relative_path};
 use crate::error::JavaResult;
+use crate::vendors::JavaVendor;
 use oneclient_common::paths;
 use oneclient_events::EventBus;
 use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
@@ -134,6 +135,27 @@ pub(crate) fn unused_path(path: PathBuf) -> PathBuf {
         n += 1;
     }
     unused
+}
+
+pub(crate) fn is_install_of(executable: &Path, package: &JavaPackage) -> bool {
+    let name = polyio::sanitize_path(&package.name)
+        .to_string_lossy()
+        .into_owned();
+    let folder = match package.vendor {
+        JavaVendor::Mojang => name,
+        _ if package.java_version.len() > 1 => stem_without_archive(&name),
+        _ => return false,
+    };
+    let Ok(Some(root)) = managed_install_root(executable) else {
+        return false;
+    };
+    let installed = root.file_name().unwrap_or_default().to_string_lossy();
+    installed
+        .strip_prefix(folder.as_str())
+        .is_some_and(|rest| match rest.strip_prefix('-') {
+            Some(copy) => copy.parse::<u32>().is_ok(),
+            None => rest.is_empty(),
+        })
 }
 
 fn retired_path(root: &Path) -> PathBuf {
@@ -410,8 +432,6 @@ pub(crate) fn resolve_installed_executable(extract_root: &Path, package: &JavaPa
 
     #[cfg(target_os = "macos")]
     {
-        use crate::vendors::JavaVendor;
-
         if !base_path.join("Contents").join("Home").exists()
             && let Ok(entries) = std::fs::read_dir(&base_path)
             && let Some(dir) = entries.flatten().find(|entry| {
@@ -904,6 +924,56 @@ mod tests {
         std::fs::write(lib.join("tzdb.dat"), b"").unwrap();
         assert_eq!(damaged_install_root(&fresh, &moved), None);
         assert!(damaged_install_root(&damaged, &missing).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_install_leaves_no_folder() {
+        let java_dir = java_dir();
+        let (kept, recorded) = install_runtime(&java_dir);
+        let (service, store) = service_with(&runtime_at(&recorded, JavaVendor::Zulu)).await;
+        let (install, executable) = install_runtime(&java_dir);
+
+        assert!(service.register_installed(&executable, 21).await.is_err());
+        assert!(!install.exists());
+        assert!(kept.exists());
+        assert_eq!(
+            crate::store::JavaStore::list(&*store).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_installed_copy_is_matched_by_its_exact_build() {
+        let java_dir = java_dir();
+        let package = |name: &str, java_version, vendor| JavaPackage {
+            download_url: String::new(),
+            name: name.to_string(),
+            java_version,
+            vendor,
+            archive: PackageArchive::Zip,
+            checksum: None,
+            size: None,
+        };
+        let installed = |folder: &str| {
+            let bin = java_dir.join(folder).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let executable = bin.join("java");
+            std::fs::write(&executable, b"").unwrap();
+            executable
+        };
+        let zulu = package("copy-21.0.11.tar.gz", vec![21, 0, 11], JavaVendor::Zulu);
+
+        assert!(is_install_of(&installed("copy-21.0.11"), &zulu));
+        assert!(is_install_of(&installed("copy-21.0.11-2"), &zulu));
+        assert!(!is_install_of(&installed("copy-21.0.11.1"), &zulu));
+        assert!(!is_install_of(&installed("copy-21.0.10"), &zulu));
+
+        let mojang = package("mojang-copy-21.0.7", vec![21], JavaVendor::Mojang);
+        assert!(is_install_of(&installed("mojang-copy-21.0.7"), &mojang));
+        assert!(!is_install_of(&installed("mojang-copy-21.0"), &mojang));
+
+        let graalvm = package("graalvm-copy-21.zip", vec![21], JavaVendor::GraalVm);
+        assert!(!is_install_of(&installed("graalvm-copy-21"), &graalvm));
     }
 
     #[test]

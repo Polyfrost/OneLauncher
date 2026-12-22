@@ -20,8 +20,7 @@ use super::Actions;
 use crate::i18n::{t, tf};
 use crate::launcher::{self, off_ui};
 use crate::notifications::{BlockedDownloads, BlockedTarget, UnpublishedInstance};
-
-const MAX_LISTED: usize = 3;
+use crate::utils::listed;
 
 type ReviewedInstance = (ExternalInstance, Option<(u64, Vec<UnpublishedFile>)>);
 
@@ -795,24 +794,9 @@ fn notify_summary(actions: &Actions, imported: &[ExternalImportReport], unavaila
     actions.notify(title).body(body).send();
 }
 
-fn listed(names: impl Iterator<Item = String>) -> String {
-    let names: Vec<String> = names.collect();
-    let shown = names.iter().take(MAX_LISTED).cloned().collect::<Vec<_>>();
-    let rest = names.len().saturating_sub(shown.len());
-    match (shown.as_slice(), rest) {
-        ([], _) => String::new(),
-        ([one], 0) => one.clone(),
-        (many, 0) => {
-            let (last, head) = many.split_last().expect("non-empty");
-            tf("oneclient.actions.listed.and", &[&head.join(", "), &last])
-        }
-        (many, rest) => tf("oneclient.actions.listed.more", &[&many.join(", "), &rest]),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Admission, admit, import_running, listed, next_batch, queued_count};
+    use super::{Admission, admit, import_running, next_batch, queued_count};
 
     #[test]
     fn later_imports_wait_in_the_queue() {
@@ -823,14 +807,5 @@ mod tests {
         assert_eq!(queued_count(), 0);
         assert!(next_batch().is_none());
         assert!(!import_running());
-    }
-
-    #[test]
-    fn lists_read_naturally() {
-        let names = |n: &[&str]| listed(n.iter().map(|s| s.to_string()));
-        assert_eq!(names(&["A"]), "A");
-        assert_eq!(names(&["A", "B"]), "A and B");
-        assert_eq!(names(&["A", "B", "C"]), "A, B and C");
-        assert_eq!(names(&["A", "B", "C", "D", "E"]), "A, B, C and 2 more");
     }
 }

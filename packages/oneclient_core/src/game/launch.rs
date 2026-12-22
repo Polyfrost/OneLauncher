@@ -1007,18 +1007,18 @@ pub(crate) async fn finalize_session(
         // The folder stays materialized so it remains a real Minecraft directory
         // for external tools adopting drop-ins now keeps the UI right on close
         crate::game::import_manual_content(&state.services, cluster, cwd).await;
+    } else if let Some(slot) = state.games.try_launch_slot() {
+        clear_shared_folder(state, cluster, cwd, slot).await;
     } else {
-        let launch_slot = state.games.try_launch_slot();
-        if launch_slot.is_none() || state.games.dir_in_use_by(cwd, None).is_some() {
-            tracing::debug!(
-                cluster_id,
-                "another game is using or may claim the shared folder; skipping exit cleanup"
-            );
-        } else if let Err(err) =
-            crate::game::dematerialize_content(&state.services, cluster, cwd).await
-        {
-            tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
-        }
+        let (state, cluster, cwd) = (Arc::clone(state), cluster.clone(), cwd.to_path_buf());
+        tokio::spawn(async move {
+            let slot = state.games.launch_slot().await;
+            clear_shared_folder(&state, &cluster, &cwd, slot).await;
+            state
+                .services
+                .events
+                .signal(oneclient_events::Signal::ClustersChanged);
+        });
     }
     state
         .services
@@ -1080,6 +1080,26 @@ pub(crate) async fn finalize_session(
 
     if crashed {
         report_crash(state, cluster, cwd, &display, played, &end).await;
+    }
+}
+
+async fn clear_shared_folder(
+    state: &Arc<LauncherState>,
+    cluster: &Cluster,
+    cwd: &Path,
+    _launch_slot: tokio::sync::MutexGuard<'_, ()>,
+) {
+    let cluster_id = cluster.id;
+    if state.games.dir_in_use_by(cwd, None).is_some()
+        || state.clusters.get(cluster_id).await.is_err()
+    {
+        tracing::debug!(
+            cluster_id,
+            "the shared folder is in use or the instance is gone; skipping exit cleanup"
+        );
+    } else if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await
+    {
+        tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
     }
 }
 
@@ -1566,7 +1586,15 @@ mod tests {
         exit().await;
         assert!(still_placed().await, "a launch is getting ready");
         drop(slot);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while still_placed().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the cleanup runs once the launch is ready");
 
+        manifest::save(dir.path(), manifest::MANIFEST_NAME, &placed).await;
         exit().await;
         assert!(!still_placed().await);
     }

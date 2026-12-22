@@ -2,7 +2,8 @@ use freya::prelude::*;
 use oneclient_events::Answer;
 
 use crate::components::{Button, Icon, IconType, OverlayPopup};
-use crate::hooks::{use_dispatch, use_hold_countdown, use_notifications_snapshot};
+use crate::events::prompt_view;
+use crate::hooks::{use_dispatch, use_hold_countdown, use_notifications};
 use crate::i18n::t;
 use crate::microsoft_java::{MICROSOFT_JAVA_CHOICE_INSTALL, MICROSOFT_JAVA_CHOICE_NEVER};
 use crate::theme::{colors, rounded, text_size};
@@ -15,17 +16,16 @@ pub struct MicrosoftJavaPromptOverlay;
 
 impl Component for MicrosoftJavaPromptOverlay {
     fn render(&self) -> impl IntoElement {
-        let snapshot = use_notifications_snapshot();
+        let pending_prompt = use_notifications(prompt_view);
         let dispatch = use_dispatch();
 
-        let showing = snapshot
-            .pending_prompt
+        let showing = pending_prompt
             .as_ref()
             .is_some_and(|prompt| prompt.has_choice(MICROSOFT_JAVA_CHOICE_INSTALL));
 
         let held = use_hold_countdown(HOLD_SECONDS, showing.then_some(()));
 
-        let Some(prompt) = snapshot.pending_prompt.clone() else {
+        let Some(prompt) = pending_prompt else {
             return rect().into_element();
         };
 

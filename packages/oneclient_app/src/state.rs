@@ -22,6 +22,7 @@ pub enum AppChannel {
     Settings,
     Notifications,
     Game,
+    GameLogs,
     AccountSwitcher,
     ControlCenter,
     MicrosoftLogin,
@@ -38,7 +39,14 @@ pub enum AppChannel {
     Share,
 }
 
-impl RadioChannel<AppState> for AppChannel {}
+impl RadioChannel<AppState> for AppChannel {
+    fn derive_channel(self, _radio: &AppState) -> Vec<Self> {
+        match self {
+            Self::Game => vec![Self::Game, Self::GameLogs],
+            channel => vec![channel],
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SocialTab {

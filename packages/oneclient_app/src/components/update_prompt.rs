@@ -5,7 +5,8 @@ use crate::i18n::t;
 use crate::updater::UPDATE_CHOICE_INSTALL;
 
 use crate::components::{Button, Icon, IconType, OverlayPopup};
-use crate::hooks::{use_dispatch, use_notifications_snapshot};
+use crate::events::prompt_view;
+use crate::hooks::{use_dispatch, use_notifications};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 
@@ -14,10 +15,10 @@ pub struct UpdatePromptOverlay;
 
 impl Component for UpdatePromptOverlay {
     fn render(&self) -> impl IntoElement {
-        let snapshot = use_notifications_snapshot();
+        let pending_prompt = use_notifications(prompt_view);
         let dispatch = use_dispatch();
 
-        let Some(prompt) = snapshot.pending_prompt.clone() else {
+        let Some(prompt) = pending_prompt else {
             return rect().into_element();
         };
 

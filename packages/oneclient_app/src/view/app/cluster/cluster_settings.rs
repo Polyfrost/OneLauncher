@@ -1853,6 +1853,9 @@ impl Component for CloudSyncRow {
             Some(SyncStatus::Syncing) => {
                 t("oneclient.cluster.settings.cloud_sync.syncing").to_string()
             }
+            Some(SyncStatus::Conflict {
+                interrupted: true, ..
+            }) => t("oneclient.cluster.settings.cloud_sync.interrupted").to_string(),
             Some(SyncStatus::Conflict { .. }) => {
                 t("oneclient.cluster.settings.cloud_sync.conflict").to_string()
             }

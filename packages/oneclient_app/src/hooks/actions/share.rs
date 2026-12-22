@@ -612,16 +612,18 @@ enum ShareJob {
     Linked(LinkedPush),
 }
 
+fn expiry_date(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.with_timezone(&chrono::Local)
+        .format("%-d %B %Y")
+        .to_string()
+}
+
 fn ready_from(published: &PublishedShare) -> ShareReady {
     ShareReady {
         code: published.code.pretty(),
         link: published.link.clone(),
         updated: false,
-        expires: published.expires_at.map(|at| {
-            at.with_timezone(&chrono::Local)
-                .format("%-d %B %Y")
-                .to_string()
-        }),
+        expires: published.expires_at.map(expiry_date),
         details: String::new(),
         incomplete: false,
     }
@@ -687,11 +689,7 @@ async fn collaborator_check(state: Arc<LauncherState>, cluster_id: ClusterId) ->
         let remote = store.describe(&link.code).await?;
         Ok(
             (remote.role == ShareRole::Collaborator).then(|| ShareReady {
-                expires: remote.expires_at.map(|at| {
-                    at.with_timezone(&chrono::Local)
-                        .format("%-d %B %Y")
-                        .to_string()
-                }),
+                expires: remote.expires_at.map(expiry_date),
                 ..ready_from(&PublishedShare {
                     link: link.code.web_link(),
                     code: link.code,

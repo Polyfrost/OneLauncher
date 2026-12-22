@@ -1307,7 +1307,7 @@ fn run_expiry(dispatch: &crate::Actions, kind: ExpiryKind, id: uuid::Uuid, usern
             .map_err(|err| err.to_string()),
             Err(err) => Err(err.to_string()),
         };
-        invalidate_auth_queries(Some(id)).await;
+        invalidate_auth_queries().await;
 
         match result {
             Ok(()) => {

@@ -10,7 +10,7 @@ use crate::components::{
     Button, Icon, IconType, OverlayPopup, ScrollArea, caution_card, remote_icon, warning_card,
     warning_list,
 };
-use crate::hooks::{use_cached_image, use_dispatch, use_notifications_snapshot};
+use crate::hooks::{use_cached_image, use_dispatch, use_notifications};
 use crate::i18n::{t, tf};
 use crate::notifications::{
     ExistingPackView, FlaggedChoice, ModpackConfirm, ModpackImportView, SharedPreview,
@@ -36,10 +36,10 @@ pub struct ModpackConfirmPopup;
 
 impl Component for ModpackConfirmPopup {
     fn render(&self) -> impl IntoElement {
-        let snapshot = use_notifications_snapshot();
+        let modpack_confirm = use_notifications(|app| app.notifications.modpack_confirm.clone());
         let dispatch = use_dispatch();
 
-        let Some(confirm) = snapshot.modpack_confirm else {
+        let Some(confirm) = modpack_confirm else {
             return rect().into_element();
         };
 

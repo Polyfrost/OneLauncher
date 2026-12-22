@@ -5,6 +5,7 @@ use anyhow::{Context, anyhow, bail};
 use clap::Subcommand;
 use oneclient_common::paths;
 use oneclient_core::LauncherState;
+use oneclient_core::recovery::ReplacedDatabase;
 use serde::{Deserialize, Serialize};
 
 use super::Host;
@@ -209,8 +210,20 @@ pub(super) async fn run(
     }
 }
 
+fn report_replaced(replaced: &ReplacedDatabase, out: &Output) {
+    if let Some(previous) = &replaced.previous {
+        out.line(dim(format!(
+            "The previous database is kept at {}",
+            previous.display()
+        )));
+    }
+    if replaced.cloud_sync_stopped {
+        out.line("Cloud sync is off, turning it back on downloads the cloud copies as new clusters and can create duplicates");
+    }
+}
+
 pub async fn recover(command: RecoveryCommand, out: Output) {
-    let code = match recovery(command, &out) {
+    let code = match recovery(command, &out).await {
         Ok(()) => 0,
         Err(err) => {
             out.error(format!("{} {err:#}", crate::output::bad("error:")));
@@ -220,7 +233,7 @@ pub async fn recover(command: RecoveryCommand, out: Output) {
     out.exit(code);
 }
 
-fn recovery(command: RecoveryCommand, out: &Output) -> anyhow::Result<()> {
+async fn recovery(command: RecoveryCommand, out: &Output) -> anyhow::Result<()> {
     let database = paths::database_file()?;
     let snapshots = oneclient_db::backup::list(&database);
 
@@ -253,32 +266,22 @@ fn recovery(command: RecoveryCommand, out: &Output) -> anyhow::Result<()> {
                     .next()
                     .context("there are no snapshots to restore")?,
             };
-            let replaced = oneclient_db::backup::restore(&database, &chosen)?;
+            let replaced = oneclient_core::recovery::restore_database(&database, &chosen).await?;
             out.line(format!(
                 "{} Restored {}",
                 good("✓"),
                 chosen.file_name().unwrap_or_default().to_string_lossy()
             ));
-            if let Some(replaced) = replaced {
-                out.line(dim(format!(
-                    "The previous database is kept at {}",
-                    replaced.display()
-                )));
-            }
+            report_replaced(&replaced, out);
             Ok(())
         }
         RecoveryCommand::Reset { .. } => {
-            let replaced = oneclient_db::backup::reset(&database)?;
+            let replaced = oneclient_core::recovery::reset_database(&database).await?;
             out.line(format!(
                 "{} The database starts over the next time OneClient opens",
                 good("✓")
             ));
-            if let Some(replaced) = replaced {
-                out.line(dim(format!(
-                    "The previous database is kept at {}",
-                    replaced.display()
-                )));
-            }
+            report_replaced(&replaced, out);
             Ok(())
         }
     }

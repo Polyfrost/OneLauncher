@@ -9,7 +9,7 @@ use crate::components::{
     ScrollArea, grid_card, package_icon,
 };
 use crate::hooks::{
-    package_meta_batch, use_cached_image, use_dispatch, use_notifications_snapshot,
+    package_meta_batch, use_cached_image, use_dispatch, use_notifications,
     use_package_meta_batch,
 };
 use crate::i18n::{t, tf};
@@ -33,11 +33,9 @@ pub struct OptionalModsPopup;
 
 impl Component for OptionalModsPopup {
     fn render(&self) -> impl IntoElement {
-        let snapshot = use_notifications_snapshot();
+        let groups = use_notifications(|app| app.notifications.optional_mods.clone());
         let dispatch = use_dispatch();
         let mut picked = use_state(Picked::new);
-
-        let groups = snapshot.optional_mods.clone();
 
         let mut meta = MetaMap::new();
         for provider in ProviderId::REMOTE_PROVIDERS

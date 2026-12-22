@@ -103,12 +103,6 @@ pub async fn list_named_profiles(pool: &DbPool) -> ClusterResult<Vec<GameSetting
         .collect()
 }
 
-#[tracing::instrument(level = "debug", skip(pool))]
-pub async fn delete_named_profile(pool: &DbPool, name: &str) -> ClusterResult<()> {
-    oneclient_db::dao::setting_profile::delete_by_name(pool, name).await?;
-    Ok(())
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct ProfileUpdate {
     pub java_path: Patch<String>,

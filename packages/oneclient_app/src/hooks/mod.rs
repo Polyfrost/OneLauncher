@@ -33,13 +33,13 @@ pub use active_cluster::{
     ActiveClusterState, BROWSER_COMPAT_DEFAULT, BrowserCompatState, BrowserStateStore,
     BrowserTypeState, BrowserUiState, DataPackWorldState, DisableConfirmState, EssentialGuardKind,
     EssentialGuardState, Guarded, LinkConfirmState, OnboardingSelectionState, PendingEssential,
-    SearchOverride, SplashState, StartMaximizedState, use_active_cluster_id, use_browser_compat,
+    SearchOverride, SplashState, use_active_cluster_id, use_browser_compat,
     use_browser_state_store, use_browser_type, use_datapack_world, use_disable_confirm,
     use_essential_guard, use_link_confirm, use_onboarding_selection, use_provide_active_cluster,
     use_provide_browser_compat, use_provide_browser_state, use_provide_browser_type,
     use_provide_datapack_world, use_provide_disable_confirm, use_provide_essential_guard,
     use_provide_link_confirm, use_provide_onboarding_selection, use_provide_splash,
-    use_provide_start_maximized, use_splash, use_start_maximized,
+    use_splash,
 };
 
 pub(crate) use actions::listed;
@@ -77,31 +77,31 @@ pub use queries::{
     invalidate_screenshots_queries, invalidate_storage_queries, invalidate_version_queries,
     java_majors, java_runtimes,
     latest_changelog_version, loaded_image, loader_versions, login_code_already_handled,
-    migration_detection, modpack_sources_map, mutation_error, mutation_is_pending,
-    mutation_is_running, mutation_ok, onboarding_bundles_items, package_meta_batch,
+    migration_detection, modpack_sources_map, mutation_error,
+    mutation_is_running, onboarding_bundles_items, package_meta_batch,
     package_updates, pick_version_metadata, project_detail, project_web_urls, provider_versions,
     query_error, query_is_busy, query_is_loading, refresh_version_art_gallery,
     reset_login_code_dedup, resolve_art_url, search_items, search_pending, search_total,
-    settled_or_loading, stale_hashes, terms_document, terms_error, terms_is_loading, try_account,
+    settled_or_loading, stale_hashes, terms_document, terms_error, terms_is_loading,
     try_accounts, try_cluster_analytics, try_cluster_logs, try_cluster_schematics,
     try_cluster_screenshots, use_cluster_schematics, use_schematic_folder_watch,
     try_default_account, try_game_profile, try_global_analytics, try_leftovers, try_log_content,
-    try_storage_report, use_account, use_accounts, use_add_microsoft_account,
+    try_storage_report, use_accounts,
     use_add_offline_account, use_available_bundles, use_begin_microsoft_login,
-    use_bundle_overrides, use_bundle_updates, use_bundles_with_status, use_cached_image,
+    use_bundle_overrides, use_bundles_with_status, use_cached_image,
     use_cancel_microsoft_login, use_changelog, use_cluster, use_cluster_analytics,
-    use_cluster_content, use_cluster_logs, use_cluster_mutation, use_cluster_profile,
-    use_cluster_screenshots, use_cluster_settings, use_clusters, use_current_account,
+    use_cluster_content, use_cluster_logs, use_cluster_mutation,
+    use_cluster_screenshots, use_clusters, use_current_account,
     use_default_account, use_disable_warnings, use_discard_leftovers, use_finish_microsoft_login,
-    use_folder_packs, use_game_profile, use_game_versions, use_global_analytics,
+    use_folder_packs, use_forget_log_on_close, use_game_profile, use_game_versions, use_global_analytics,
     use_imported_modpacks, use_is_migration_source,
     use_java_majors, use_java_runtimes, use_leftovers, use_loader_versions, use_local_image,
     use_log_action, use_log_content, use_migratable_routes, use_migration, use_modpack_sources,
-    use_mods_folder_sync, use_named_profiles, use_onboarding_bundles, use_package_categories,
+    use_mods_folder_sync, use_onboarding_bundles, use_package_categories,
     use_package_meta_batch, use_package_project, use_package_search, use_package_updates,
     use_package_versions_when, use_packs_folder_watch, use_player_profile, use_player_skin,
     use_project_web_urls,
-    use_provider_versions, use_refresh_account, use_refresh_all_accounts, use_remove_account,
+    use_provider_versions, use_refresh_account, use_remove_account,
     use_screenshot_action, use_screenshot_folder_watch, use_set_default_account, use_shadowed_mods,
     use_shared_groups, use_storage_action, use_storage_report, use_terms, use_upload_log,
     use_version_art, use_version_art_gallery, use_version_loaders, use_version_metadata,
@@ -127,7 +127,6 @@ pub use queries::{
 };
 
 use crate::chat::{ChatInbox, ChatRoster, ChatThread};
-use crate::notifications::NotificationSnapshot;
 use crate::state::{
     AppChannel, AppState, GameState, InstallState, LauncherInit, LoginProgress,
     ReleaseMigrationPrompt, RelocationState, SettingsState, StorageScanProgress,
@@ -186,16 +185,8 @@ pub fn use_settings_snapshot() -> SettingsState {
     use_radio(AppChannel::Settings).read().settings.clone()
 }
 
-/// Built on read not published on write cloning the inbox on every one of a
-/// download's tens of thousands of engine changes was the channel's main cost
-pub fn use_notifications_snapshot() -> NotificationSnapshot {
-    let radio = use_radio(AppChannel::Notifications);
-    let state = radio.read();
-    state.notifications.snapshot(
-        &state.inbox,
-        state.center_open,
-        crate::events::prompt_view(&state),
-    )
+pub(crate) fn use_notifications<T>(select: impl FnOnce(&AppState) -> T) -> T {
+    select(&use_radio(AppChannel::Notifications).read())
 }
 
 pub fn use_account_switcher_open() -> bool {
@@ -244,6 +235,13 @@ pub fn use_social_popped_notice() -> bool {
 
 pub fn use_game_snapshot() -> GameState {
     use_radio(AppChannel::Game).read().game.clone()
+}
+
+pub fn use_game_logs(cluster_id: i64) -> std::sync::Arc<Vec<std::sync::Arc<str>>> {
+    use_radio(AppChannel::GameLogs)
+        .read()
+        .game
+        .logs_for(cluster_id)
 }
 
 pub fn use_installs_snapshot() -> InstallState {

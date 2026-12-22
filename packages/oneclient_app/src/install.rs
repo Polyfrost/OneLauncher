@@ -109,11 +109,7 @@ async fn cluster_update_summary(
         return None;
     }
 
-    let cluster_name =
-        oneclient_content::packages::PackageStore::get_cluster(cluster_id, &services.content())
-            .await
-            .map(|c| c.name)
-            .unwrap_or_else(|_| t("oneclient.install.cluster_fallback").to_string());
+    let cluster_name = cluster_display_name(cluster_id, services).await;
 
     Some(ClusterUpdateSummary {
         cluster_id,

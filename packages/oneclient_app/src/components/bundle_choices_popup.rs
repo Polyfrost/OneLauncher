@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use freya::prelude::*;
 
 use crate::components::{Button, Icon, IconType, OverlayPopup, ScrollArea, toggle_controlled};
-use crate::hooks::{use_dispatch, use_notifications_snapshot};
+use crate::hooks::{use_dispatch, use_notifications};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -16,11 +16,11 @@ pub struct BundleChoicesPopup;
 
 impl Component for BundleChoicesPopup {
     fn render(&self) -> impl IntoElement {
-        let snapshot = use_notifications_snapshot();
+        let bundle_choices = use_notifications(|app| app.notifications.bundle_choices.clone());
         let dispatch = use_dispatch();
         let mut chosen = use_state(HashSet::<String>::new);
 
-        let Some(choices) = snapshot.bundle_choices.clone() else {
+        let Some(choices) = bundle_choices else {
             return rect().into_element();
         };
 

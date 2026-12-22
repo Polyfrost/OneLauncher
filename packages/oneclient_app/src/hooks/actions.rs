@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use freya::prelude::spawn_global;
 use freya::query::QueriesStorage;
 use freya::radio::RadioStation;
-use oneclient_cluster::{ClusterStage, GameSettingsProfile, ProfileUpdate};
+use oneclient_cluster::{ClusterStage, ProfileUpdate};
 use oneclient_common::domain::{ContentType, GraphicsBackend, ProviderId};
 use oneclient_content::packages::{LiveSync, LocalImportReport, ModLookup};
 use oneclient_core::BUNDLE_APPLY_BUDGET;
@@ -84,6 +84,21 @@ pub struct Actions {
     station: RadioStation<AppState, AppChannel>,
     pump: mpsc::UnboundedSender<PumpSignal>,
     events: oneclient_events::EventBus,
+}
+
+fn report_failure(
+    state: &oneclient_core::LauncherState,
+    title: &str,
+    err: &dyn std::fmt::Display,
+) {
+    tracing::error!("{title}: {err:#}");
+    state
+        .services
+        .events
+        .notify(title)
+        .body(err.to_string())
+        .error()
+        .send();
 }
 
 impl Actions {
@@ -362,19 +377,6 @@ impl Actions {
         }
     }
 
-    pub fn save_global_profile(&self, profile: GameSettingsProfile) {
-        let actions = self.clone();
-        spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
-            if let Err(err) = save_global_profile(&state.settings, profile).await {
-                tracing::error!("failed to save the global profile: {err:#}");
-                return;
-            }
-            actions.mutate_settings(|_| {});
-            super::invalidate_profile_queries().await;
-        });
-    }
-
     pub fn update_global_profile(&self, update: ProfileUpdate) {
         let actions = self.clone();
         spawn_global(async move {
@@ -382,95 +384,11 @@ impl Actions {
             let mut global = state.settings.read().global_game_settings.clone();
             update.apply(&mut global);
             if let Err(err) = save_global_profile(&state.settings, global).await {
-                tracing::error!("failed to update the global profile: {err:#}");
+                report_failure(&state, t("oneclient.actions.profile_failed"), &err);
                 return;
             }
             actions.mutate_settings(|_| {});
             super::invalidate_profile_queries().await;
-        });
-    }
-
-    pub fn create_settings_profile(&self, name: impl Into<String>) {
-        let name = name.into();
-        spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
-            let global = state.settings.read().global_game_settings.clone();
-            match oneclient_cluster::profiles::create_settings_profile(
-                &state.services.db,
-                &global,
-                &name,
-            )
-            .await
-            {
-                Ok(_) => super::invalidate_profile_queries().await,
-                Err(err) => tracing::error!("failed to create settings profile: {err:#}"),
-            }
-        });
-    }
-
-    pub fn create_profile_from_global(
-        &self,
-        name: impl Into<String>,
-        mem_max: Option<u32>,
-        force_fullscreen: Option<bool>,
-    ) {
-        let name = name.into();
-        spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
-            let global = state.settings.read().global_game_settings.clone();
-            match oneclient_cluster::profiles::create_profile_from_global(
-                &state.services.db,
-                &global,
-                &name,
-                mem_max,
-                force_fullscreen,
-            )
-            .await
-            {
-                Ok(_) => super::invalidate_profile_queries().await,
-                Err(err) => tracing::error!("failed to create profile: {err:#}"),
-            }
-        });
-    }
-
-    pub fn upsert_named_profile(&self, profile: GameSettingsProfile) {
-        spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
-            match oneclient_cluster::profiles::upsert_named_profile(&state.services.db, &profile)
-                .await
-            {
-                Ok(_) => super::invalidate_profile_queries().await,
-                Err(err) => tracing::error!("failed to save profile: {err:#}"),
-            }
-        });
-    }
-
-    pub fn update_named_profile(&self, name: impl Into<String>, update: ProfileUpdate) {
-        let name = name.into();
-        spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
-            match oneclient_cluster::profiles::update_named_profile(
-                &state.services.db,
-                &name,
-                update,
-            )
-            .await
-            {
-                Ok(_) => super::invalidate_profile_queries().await,
-                Err(err) => tracing::error!("failed to update profile: {err:#}"),
-            }
-        });
-    }
-
-    pub fn delete_named_profile(&self, name: impl Into<String>) {
-        let name = name.into();
-        spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
-            match oneclient_cluster::profiles::delete_named_profile(&state.services.db, &name).await
-            {
-                Ok(()) => super::invalidate_profile_queries().await,
-                Err(err) => tracing::error!("failed to delete profile: {err:#}"),
-            }
         });
     }
 
@@ -479,7 +397,9 @@ impl Actions {
             let Ok(state) = launcher::state() else { return };
             match state.clusters.update_profile(cluster_id, update).await {
                 Ok(_) => super::invalidate_profile_queries().await,
-                Err(err) => tracing::error!("failed to update cluster profile: {err:#}"),
+                Err(err) => {
+                    report_failure(&state, t("oneclient.actions.profile_failed"), &err);
+                }
             }
         });
     }
@@ -542,26 +462,6 @@ impl Actions {
         });
     }
 
-    pub fn create_and_assign_cluster_profile(
-        &self,
-        cluster_id: ClusterId,
-        profile_name: impl Into<String>,
-    ) {
-        let profile_name = profile_name.into();
-        spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
-            let global = state.settings.read().global_game_settings.clone();
-            match state
-                .clusters
-                .create_and_assign_profile(&global, cluster_id, &profile_name)
-                .await
-            {
-                Ok(_) => super::invalidate_profile_queries().await,
-                Err(err) => tracing::error!("failed to assign cluster profile: {err:#}"),
-            }
-        });
-    }
-
     pub fn set_cluster_loader_version(&self, cluster_id: ClusterId, version: impl Into<String>) {
         let version = version.into();
         spawn_global(async move {
@@ -569,7 +469,7 @@ impl Actions {
             if let Err(err) =
                 oneclient_core::clusters::set_loader_version(&state, cluster_id, version).await
             {
-                tracing::error!("failed to set loader version: {err:#}");
+                report_failure(&state, t("oneclient.actions.loader_version_failed"), &err);
                 return;
             }
             // Best effort on failure the cluster just will not re-download
@@ -682,8 +582,8 @@ impl Actions {
                 )),
                 Ok(None) => None,
                 Err(err) => {
-                    tracing::error!("could not check whether the java runtime is in use: {err:#}");
-                    None
+                    report_failure(&state, t("oneclient.actions.java.remove_failed"), &err);
+                    return;
                 }
             };
             if let Some(body) = blocked {
@@ -697,7 +597,9 @@ impl Actions {
 
             match state.java.remove_runtime(&path).await {
                 Ok(()) => super::invalidate_java_queries().await,
-                Err(err) => tracing::error!("failed to remove java runtime: {err:#}"),
+                Err(err) => {
+                    report_failure(&state, t("oneclient.actions.java.remove_failed"), &err);
+                }
             }
         });
     }
@@ -708,14 +610,6 @@ impl Actions {
                 .notifications
                 .toggle_center(&mut state.inbox, state.center_open);
         });
-    }
-
-    pub fn toggle_account_switcher(&self) {
-        let open = self.station.peek().account_switcher_open;
-        self.station
-            .clone()
-            .write_channel(AppChannel::AccountSwitcher)
-            .account_switcher_open = !open;
     }
 
     pub fn open_account_switcher(&self) {
@@ -1427,15 +1321,6 @@ impl Actions {
         });
     }
 
-    pub fn import_local_file(
-        &self,
-        cluster_id: ClusterId,
-        content_type: ContentType,
-        path: PathBuf,
-    ) {
-        self.import_local_files(cluster_id, vec![(path, content_type)]);
-    }
-
     pub fn import_local_files(&self, cluster_id: ClusterId, files: Vec<(PathBuf, ContentType)>) {
         if files.is_empty() || self.refuse_during_update_check(cluster_id) {
             return;
@@ -2019,9 +1904,16 @@ impl Actions {
         spawn_global(async move {
             let signed_out = off_ui(async move { state.auth.check_expired_sessions().await }).await;
             if signed_out {
-                super::invalidate_auth_queries(None).await;
+                super::invalidate_auth_queries().await;
             }
         });
+    }
+
+    pub fn after_startup(&self) {
+        self.sync_bundles();
+        self.start_cloud_sync();
+        Self::check_sessions();
+        crate::microsoft_java::spawn_auto_install();
     }
 
     pub fn sync_bundles(&self) {
@@ -2319,10 +2211,6 @@ impl Actions {
 
         super::invalidate_cluster_queries().await;
 
-        if applied > 0 {
-            super::invalidate_cluster_queries().await;
-        }
-
         applied == total
     }
 
@@ -2468,85 +2356,6 @@ impl Actions {
         wait.await.unwrap_or_default()
     }
 
-    pub fn apply_package_update(&self, update: oneclient_core::BrowserPackageUpdate) {
-        if self.refuse_during_update_check(update.cluster_id) {
-            return;
-        }
-        let actions = self.clone();
-        let write = ClusterWrite::take(update.cluster_id);
-        spawn_global(async move {
-            let _write = write;
-            let Ok(state) = launcher::state() else { return };
-
-            let (result, session_id) = off_ui({
-                let update = update.clone();
-                async move {
-                    let session = oneclient_events::GroupedProgressSession::start(
-                        &state.services.events,
-                        tf(
-                            "oneclient.actions.package_update.updating",
-                            &[&update.display_name],
-                        ),
-                    );
-                    let child = session.child(
-                        update.display_name.clone(),
-                        1,
-                        oneclient_events::TaskCategory::Packages,
-                    );
-
-                    let result = oneclient_core::apply_browser_package_update(
-                        &update,
-                        Some(&child),
-                        &state.services.content(),
-                    )
-                    .await;
-
-                    child.finish();
-                    (result, session.detach())
-                }
-            })
-            .await;
-
-            let spec = match &result {
-                Ok(_) => NotificationSpec {
-                    title: t("oneclient.actions.package_update.updated.title").to_string(),
-                    body: tf(
-                        "oneclient.actions.package_update.updated.body",
-                        &[&update.display_name, &update.latest_version_name],
-                    ),
-                    level: Level::Info,
-                    icon: Some(IconType::DownloadCloud02),
-                    progress: None,
-                    actions: Vec::new(),
-                    toast_only: true,
-                },
-                Err(err) => NotificationSpec {
-                    title: t("oneclient.actions.update_failed").to_string(),
-                    body: err.to_string(),
-                    level: Level::Error,
-                    icon: None,
-                    progress: None,
-                    actions: Vec::new(),
-                    toast_only: false,
-                },
-            };
-
-            actions.with_engine(|app| {
-                app.notifications
-                    .finish_grouped_as_actions(&mut app.inbox, session_id, Some(spec));
-            });
-
-            // A failed update stays in the list so the user can retry
-            if result.is_ok() {
-                actions.with_engine(|app| {
-                    app.notifications
-                        .resolve_package_update(update.cluster_id, &update.hash);
-                });
-                super::invalidate_cluster_queries().await;
-            }
-        });
-    }
-
     /// The package stays marked out of date only the modal stops asking and
     /// only for this version
     pub fn skip_package_update(&self, cluster_id: ClusterId, hash: impl Into<String>) {
@@ -2672,7 +2481,7 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
     // The renewal may have just signed the account out or back in the accounts
     // page and the status bar must pick that up while the game still starts
     if account.needs_sign_in() != was_signed_out {
-        super::invalidate_auth_queries(None).await;
+        super::invalidate_auth_queries().await;
     }
 
     crate::microsoft_java::offer_for_pinned_cluster(actions, cluster_id).await;

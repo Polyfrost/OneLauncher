@@ -5,7 +5,7 @@ use freya::query::{Query, QueryCapability, UseQuery, use_query};
 use oneclient_common::domain::GameLoader;
 use oneclient_core::clusters::{Cluster, ImportedModpack};
 use oneclient_core::{
-    BundleArchive, BundleUpdateCheckResult, BundleWithUpdateStatus, LauncherError,
+    BundleArchive, BundleWithUpdateStatus, LauncherError,
     get_bundles_with_update_status, list_cluster_bundle_overrides,
 };
 use oneclient_db::models::ClusterId;
@@ -219,44 +219,6 @@ pub fn bundle_overrides_map(
     query: &UseQuery<BundleOverridesQuery>,
 ) -> HashMap<(String, String), String> {
     super::state::settled_or_loading(query).unwrap_or_default()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BundleUpdatesQuery {
-    pub cluster_id: ClusterId,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BundleUpdatesKeys {
-    pub cluster_id: ClusterId,
-}
-
-impl QueryCapability for BundleUpdatesQuery {
-    type Ok = BundleUpdateCheckResult;
-    type Err = LauncherError;
-    type Keys = BundleUpdatesKeys;
-
-    async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
-        let _ = keys;
-        let state = crate::launcher::state()?;
-        let cluster_id = self.cluster_id;
-        Ok(off_ui(async move {
-            oneclient_core::check_bundle_updates(
-                cluster_id,
-                state.bundles.as_ref(),
-                &state.services.content(),
-            )
-            .await
-        })
-        .await?)
-    }
-}
-
-pub fn use_bundle_updates(cluster_id: ClusterId) -> UseQuery<BundleUpdatesQuery> {
-    use_query(Query::new(
-        BundleUpdatesKeys { cluster_id },
-        BundleUpdatesQuery { cluster_id },
-    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

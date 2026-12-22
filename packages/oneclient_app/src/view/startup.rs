@@ -6,7 +6,7 @@ use crate::Route;
 use crate::components::{Button, progress_track};
 use crate::hooks::use_dispatch;
 use crate::hooks::{
-    terms_document, terms_is_loading, use_launcher, use_notifications_snapshot,
+    terms_document, terms_is_loading, use_launcher, use_notifications,
     use_settings_snapshot, use_splash, use_terms,
 };
 use crate::i18n::{t, tf};
@@ -67,7 +67,8 @@ impl Component for Startup {
     fn render(&self) -> impl IntoElement {
         let launcher = use_launcher();
         let settings = use_settings_snapshot();
-        let notifications = use_notifications_snapshot();
+        let active =
+            use_notifications(|app| app.inbox.iter().find(|entry| entry.is_loading).cloned());
         let terms = use_terms();
         let splash = use_splash();
 
@@ -130,8 +131,6 @@ impl Component for Startup {
                 return rect().into_element();
             }
         }
-
-        let active = notifications.inbox.iter().find(|entry| entry.is_loading);
 
         let (message, detail, step): (String, Option<String>, u8) =
             if let Some(err) = launcher.error.as_deref() {

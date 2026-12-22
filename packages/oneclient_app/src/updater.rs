@@ -130,8 +130,15 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let downloaded = Cell::new(0u64);
         let last_sent = Cell::new(0u64);
+        let fail = || {
+            events.fail_progress(
+                progress_id,
+                t("oneclient.updater.failed.title"),
+                tf("oneclient.updater.manual.body", &[&version, &RELEASES_URL]),
+            );
+        };
 
-        let bytes = update.download_extended(
+        let bytes = match update.download_extended(
             |chunk, total| {
                 let now = downloaded.get() + chunk as u64;
                 downloaded.set(now);
@@ -146,17 +153,19 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
                 }
             },
             || {},
-        )?;
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                fail();
+                return Err(err.into());
+            }
+        };
 
         let total = downloaded.get().max(1);
         events.progress(progress_id, &label, total, total);
 
         if let Err(err) = install(&update, bytes) {
-            events.fail_progress(
-                progress_id,
-                t("oneclient.updater.failed.title"),
-                tf("oneclient.updater.manual.body", &[&version, &RELEASES_URL]),
-            );
+            fail();
             return Err(err);
         }
 

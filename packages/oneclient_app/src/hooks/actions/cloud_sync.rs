@@ -321,6 +321,10 @@ impl Actions {
                 .error()
                 .send();
         }
+        let interrupted = names(&report.interrupted).await;
+        if !interrupted.is_empty() {
+            self.report_interrupted(&listed(interrupted.into_iter()));
+        }
         let removed = names(&report.removed).await;
         if !removed.is_empty() {
             self.notify(t("oneclient.actions.cloud_sync.removed.title"))
@@ -444,6 +448,9 @@ impl Actions {
                 self.report_replaced(state, old_cluster_id, cluster_id)
                     .await;
             }
+            Ok(SyncOutcome::Conflict {
+                interrupted: true, ..
+            }) => self.report_interrupted(&name),
             Ok(SyncOutcome::Conflict { .. }) => {
                 self.notify(t("oneclient.actions.cloud_sync.conflict.title"))
                     .body(tf("oneclient.actions.cloud_sync.conflict.one", &[&name]))
@@ -530,7 +537,15 @@ impl Actions {
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
             let Ok(engine) = engine_or_err() else { return };
-            let resolution = match actions.events().ask(conflict_prompt(&name)).await {
+            let interrupted = matches!(
+                actions.cloud_status(cluster_id),
+                Some(SyncStatus::Conflict {
+                    interrupted: true,
+                    ..
+                })
+            );
+            let prompt = conflict_prompt(&name, interrupted);
+            let resolution = match actions.events().ask(prompt).await {
                 Ok(Some(chosen)) => chosen.value,
                 Ok(None) => return,
                 Err(err) => {
@@ -580,15 +595,18 @@ impl Actions {
         self.cloud_status(cluster_id)?;
         let engine = engine_or_err().ok()?;
         self.set_cloud_status(cluster_id, SyncStatus::Syncing);
+        let deadline = Instant::now() + BEFORE_LAUNCH_LIMIT;
         let work = tokio::spawn({
             let state = state.clone();
             let engine = engine.clone();
             async move {
                 let account = sync::current_account(&state).await?;
-                engine.sync_cluster(&state, &account, cluster_id).await
+                engine
+                    .sync_cluster_by(&state, &account, cluster_id, deadline)
+                    .await
             }
         });
-        let outcome = match tokio::time::timeout(BEFORE_LAUNCH_LIMIT, work).await {
+        let outcome = match tokio::time::timeout_at(deadline, work).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(err)) => std::panic::resume_unwind(err.into_panic()),
             Err(_) => {
@@ -600,15 +618,29 @@ impl Actions {
             }
         };
         let hold = engine.hold(cluster_id).await;
-        if let Ok(SyncOutcome::Conflict { .. }) = &outcome {
+        if let Ok(SyncOutcome::Conflict { interrupted, .. }) = &outcome {
             self.notify(t("oneclient.actions.cloud_sync.launch_local.title"))
-                .body(t("oneclient.actions.cloud_sync.launch_local.body"))
+                .body(if *interrupted {
+                    t("oneclient.actions.cloud_sync.launch_local.interrupted")
+                } else {
+                    t("oneclient.actions.cloud_sync.launch_local.body")
+                })
                 .send();
             self.refresh_cloud_sync().await;
         } else {
             self.finish_cloud_sync(state, cluster_id, outcome).await;
         }
         Some(hold)
+    }
+
+    fn report_interrupted(&self, names: &str) {
+        self.notify(t("oneclient.actions.cloud_sync.interrupted.title"))
+            .body(tf(
+                "oneclient.actions.cloud_sync.interrupted.body",
+                &[&names],
+            ))
+            .error()
+            .send();
     }
 
     fn report_cloud_failure(&self, message: &str) {
@@ -619,31 +651,41 @@ impl Actions {
     }
 }
 
-fn conflict_prompt(name: &str) -> Prompt<Resolution> {
-    Prompt::new(
-        tf("oneclient.actions.cloud_sync.prompt.title", &[&name]),
-        t("oneclient.actions.cloud_sync.prompt.body"),
-    )
-    .option(
-        Choice::primary(
-            "cloud_sync.keep_local",
-            t("oneclient.actions.cloud_sync.prompt.keep_local"),
-        ),
+fn conflict_prompt(name: &str, interrupted: bool) -> Prompt<Resolution> {
+    let local = (
+        "cloud_sync.keep_local",
+        t("oneclient.actions.cloud_sync.prompt.keep_local"),
         Resolution::KeepLocal,
-    )
-    .option(
-        Choice::new(
-            "cloud_sync.keep_cloud",
-            t("oneclient.actions.cloud_sync.prompt.keep_cloud"),
-        ),
+    );
+    let cloud = (
+        "cloud_sync.keep_cloud",
+        t("oneclient.actions.cloud_sync.prompt.keep_cloud"),
         Resolution::KeepCloud,
-    )
-    .option(
-        Choice::new(
-            "cloud_sync.keep_both",
-            t("oneclient.actions.cloud_sync.prompt.keep_both"),
-        ),
-        Resolution::KeepBoth,
-    )
-    .dismiss(t("oneclient.actions.cloud_sync.prompt.later"))
+    );
+    let (title, body, first, second) = if interrupted {
+        (
+            tf("oneclient.actions.cloud_sync.interrupted.prompt.title", &[&name]),
+            t("oneclient.actions.cloud_sync.interrupted.prompt.body"),
+            cloud,
+            local,
+        )
+    } else {
+        (
+            tf("oneclient.actions.cloud_sync.prompt.title", &[&name]),
+            t("oneclient.actions.cloud_sync.prompt.body"),
+            local,
+            cloud,
+        )
+    };
+    Prompt::new(title, body)
+        .option(Choice::primary(first.0, first.1), first.2)
+        .option(Choice::new(second.0, second.1), second.2)
+        .option(
+            Choice::new(
+                "cloud_sync.keep_both",
+                t("oneclient.actions.cloud_sync.prompt.keep_both"),
+            ),
+            Resolution::KeepBoth,
+        )
+        .dismiss(t("oneclient.actions.cloud_sync.prompt.later"))
 }

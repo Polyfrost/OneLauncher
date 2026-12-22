@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use freya::prelude::spawn_in_window;
 use freya::query::{QueriesStorage, Query, QueryCapability, UseQuery, use_query};
 use notify::{Event, EventKind};
-use oneclient_core::{ClusterError, DataPackInfo, LEVEL_DAT, LauncherError, WORLD_ICON, WorldInfo};
+use oneclient_core::{DataPackInfo, LEVEL_DAT, LauncherError, WORLD_ICON, WorldInfo};
+
+use crate::launcher::off_ui_blocking;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClusterWorldsKeys {
@@ -22,7 +24,7 @@ impl QueryCapability for ClusterWorldsQuery {
     async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
         let state = crate::launcher::state()?;
         let cluster = state.clusters.get(keys.cluster_id).await?;
-        run_blocking(move || oneclient_core::list_cluster_worlds(&cluster)).await
+        Ok(off_ui_blocking(move || oneclient_core::list_cluster_worlds(&cluster)).await?)
     }
 }
 
@@ -48,7 +50,7 @@ impl QueryCapability for WorldSizeQuery {
         let state = crate::launcher::state()?;
         let cluster = state.clusters.get(keys.cluster_id).await?;
         let world = keys.world.clone();
-        run_blocking(move || oneclient_core::world_size(&cluster, &world)).await
+        Ok(off_ui_blocking(move || oneclient_core::world_size(&cluster, &world)).await?)
     }
 }
 
@@ -155,14 +157,6 @@ pub async fn invalidate_world_contents(cluster_id: i64, world: String) {
         .await;
 }
 
-async fn run_blocking<T: Send + 'static>(
-    task: impl FnOnce() -> Result<T, ClusterError> + Send + 'static,
-) -> Result<T, LauncherError> {
-    Ok(tokio::task::spawn_blocking(task)
-        .await
-        .map_err(std::io::Error::other)??)
-}
-
 pub async fn add_world_datapacks(
     cluster_id: i64,
     world: String,
@@ -178,9 +172,9 @@ pub async fn add_world_datapacks(
 pub async fn delete_world(cluster_id: i64, world: String) -> Result<(), LauncherError> {
     let state = crate::launcher::state()?;
     let cluster = state.clusters.get(cluster_id).await?;
-    let result = run_blocking(move || oneclient_core::delete_world(&cluster, &world)).await;
+    let result = off_ui_blocking(move || oneclient_core::delete_world(&cluster, &world)).await;
     QueriesStorage::<ClusterWorldsQuery>::invalidate_all().await;
-    result
+    Ok(result?)
 }
 
 pub async fn invalidate_cluster_worlds() {
@@ -203,9 +197,10 @@ pub async fn delete_world_datapack(
     let state = crate::launcher::state()?;
     let cluster = state.clusters.get(cluster_id).await?;
     let target = world.clone();
-    let result =
-        run_blocking(move || oneclient_core::delete_world_datapack(&cluster, &target, &file_name))
-            .await;
+    let result = off_ui_blocking(move || {
+        oneclient_core::delete_world_datapack(&cluster, &target, &file_name)
+    })
+    .await;
     invalidate_world_contents(cluster_id, world).await;
-    result
+    Ok(result?)
 }

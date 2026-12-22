@@ -100,7 +100,7 @@ impl Component for OnboardingLocation {
                 }
 
                 match crate::events::start_launcher(station, events).await {
-                    Ok(()) => actions.sync_bundles(),
+                    Ok(()) => actions.after_startup(),
                     Err(err) => {
                         crate::events::report_startup_failure(&station, &err);
                         waiting.set(false);

@@ -71,6 +71,7 @@ pub enum SyncOutcome {
     },
     Conflict {
         revision: u64,
+        interrupted: bool,
     },
     RemovedFromCloud,
     Deferred,
@@ -80,8 +81,12 @@ impl SyncOutcome {
     #[must_use]
     pub fn status(&self) -> Option<SyncStatus> {
         match self {
-            Self::Conflict { revision } => Some(SyncStatus::Conflict {
+            Self::Conflict {
+                revision,
+                interrupted,
+            } => Some(SyncStatus::Conflict {
                 revision: *revision,
+                interrupted: *interrupted,
             }),
             Self::RemovedFromCloud => None,
             Self::Deferred => Some(SyncStatus::Pending),
@@ -97,6 +102,7 @@ pub struct SyncReport {
     pub pulled: Vec<i64>,
     pub replaced: Vec<(i64, i64)>,
     pub conflicts: Vec<i64>,
+    pub interrupted: Vec<i64>,
     pub removed: Vec<i64>,
     pub failed: Vec<(i64, String)>,
 }
@@ -168,11 +174,22 @@ pub async fn current_account(state: &LauncherState) -> Result<SyncAccount, SyncE
 }
 
 pub async fn fingerprint(payload: &Path) -> LauncherResult<String> {
+    fingerprint_up_to(payload, u64::MAX).await
+}
+
+pub async fn legacy_fingerprint(payload: &Path) -> LauncherResult<String> {
+    fingerprint_up_to(payload, polyio::MAX_ZIP_ENTRY_BYTES).await
+}
+
+async fn fingerprint_up_to(payload: &Path, max_bytes: u64) -> LauncherResult<String> {
     let mut cursor = polyio::ZipEntryCursor::open(payload, |_| true).await?;
     let mut names: Vec<String> = cursor.names().cloned().collect();
     names.sort();
     let mut joined = Vec::new();
     for name in names {
+        if cursor.uncompressed_size(&name) > Some(max_bytes) {
+            continue;
+        }
         let bytes = cursor.read(&name).await?;
         joined.extend_from_slice(name.as_bytes());
         joined.push(0);
@@ -181,6 +198,23 @@ pub async fn fingerprint(payload: &Path) -> LauncherResult<String> {
     }
     Ok(polyio::sha1_bytes(&joined))
 }
+
+async fn large_files(payload: &Path) -> LauncherResult<BTreeSet<(String, String)>> {
+    let mut cursor = polyio::ZipEntryCursor::open(payload, |_| true).await?;
+    let names: Vec<String> = cursor
+        .names()
+        .filter(|name| cursor.uncompressed_size(name) > Some(polyio::MAX_ZIP_ENTRY_BYTES))
+        .cloned()
+        .collect();
+    let mut files = BTreeSet::new();
+    for name in names {
+        let hash = polyio::sha1_bytes(&cursor.read(&name).await?);
+        files.insert((name, hash));
+    }
+    Ok(files)
+}
+
+type Download = (TempDir, PathBuf, SyncRecord);
 
 pub struct CloudSync {
     store: Arc<dyn SyncStore>,
@@ -391,6 +425,29 @@ impl CloudSync {
         cluster_id: i64,
     ) -> LauncherResult<SyncOutcome> {
         let _op = self.op.lock().await;
+        Box::pin(self.sync_locked(state, account, cluster_id)).await
+    }
+
+    #[tracing::instrument(skip(self, state, account))]
+    pub async fn sync_cluster_by(
+        &self,
+        state: &Arc<LauncherState>,
+        account: &SyncAccount,
+        cluster_id: i64,
+        start_by: tokio::time::Instant,
+    ) -> LauncherResult<SyncOutcome> {
+        let _op = tokio::time::timeout_at(start_by, self.op.lock())
+            .await
+            .map_err(|_| SyncError::Unavailable("another sync is still running".into()))?;
+        Box::pin(self.sync_locked(state, account, cluster_id)).await
+    }
+
+    async fn sync_locked(
+        &self,
+        state: &Arc<LauncherState>,
+        account: &SyncAccount,
+        cluster_id: i64,
+    ) -> LauncherResult<SyncOutcome> {
         let Some(entry) = self.ledger.find(account.id, cluster_id).await? else {
             return Err(SyncError::NotSynced.into());
         };
@@ -403,15 +460,21 @@ impl CloudSync {
         state: &Arc<LauncherState>,
         account: &SyncAccount,
     ) -> LauncherResult<SyncReport> {
-        let _op = self.op.lock().await;
+        let op = self.op.lock().await;
+        self.settings.load().await?;
         let records = self.store.list(account).await?;
         let mut report = SyncReport::default();
         let entries = self.ledger.for_account(account.id).await?;
         let mut linked: HashSet<ShareCode> =
             entries.iter().map(|entry| entry.remote.clone()).collect();
+        drop(op);
 
-        for entry in entries {
-            let cluster_id = entry.cluster_id;
+        for seen in entries {
+            let cluster_id = seen.cluster_id;
+            let _op = self.op.lock().await;
+            let Some(entry) = self.ledger.find(account.id, cluster_id).await? else {
+                continue;
+            };
             if let Err(ClusterError::NotFound(_)) = state.clusters.get(cluster_id).await {
                 self.ledger.bury_cluster(cluster_id).await?;
                 continue;
@@ -424,6 +487,7 @@ impl CloudSync {
                 .find(|record| record.id == entry.remote)
                 .cloned();
             let listed = match listed {
+                _ if entry != seen => None,
                 Some(record) => Some(record),
                 None => {
                     self.ledger.remove(account.id, cluster_id).await?;
@@ -439,6 +503,9 @@ impl CloudSync {
                     old_cluster_id,
                     cluster_id,
                 }) => report.replaced.push((old_cluster_id, cluster_id)),
+                Ok(SyncOutcome::Conflict {
+                    interrupted: true, ..
+                }) => report.interrupted.push(cluster_id),
                 Ok(SyncOutcome::Conflict { .. }) => report.conflicts.push(cluster_id),
                 Ok(SyncOutcome::RemovedFromCloud) => report.removed.push(cluster_id),
                 Ok(SyncOutcome::Copied { .. } | SyncOutcome::Deferred) => {}
@@ -446,15 +513,22 @@ impl CloudSync {
             }
         }
 
+        let op = self.op.lock().await;
         for remote in self.ledger.buried(account.id).await? {
             self.delete_buried(account, &remote).await?;
             linked.insert(remote);
         }
+        drop(op);
 
         for record in records
             .iter()
             .filter(|record| !record.deleted && !linked.contains(&record.id))
         {
+            let _op = self.op.lock().await;
+            let current = self.ledger.for_account(account.id).await?;
+            if current.iter().any(|entry| entry.remote == record.id) {
+                continue;
+            }
             match Box::pin(self.pull_new(state, account, record)).await {
                 Ok(cluster_id) => report.created.push(cluster_id),
                 Err(err) => {
@@ -507,7 +581,10 @@ impl CloudSync {
                 let snapshot = self.snapshot(state, cluster_id).await?;
                 self.push(account, entry, remote.revision, snapshot).await
             }
-            Resolution::KeepCloud => Box::pin(self.pull(state, account, entry, &remote)).await,
+            Resolution::KeepCloud => {
+                let download = Box::pin(self.download(account, &remote.id)).await?;
+                Box::pin(self.pull(state, account, entry, download)).await
+            }
             Resolution::KeepBoth => {
                 let snapshot = self.snapshot(state, cluster_id).await?;
                 let fresh = self.create(account, &snapshot).await?;
@@ -590,9 +667,12 @@ impl CloudSync {
         if entry.applying {
             tracing::info!(
                 cluster_id,
-                "the last pull was interrupted; pulling the cloud copy again"
+                "the last pull was interrupted; asking which copy to keep"
             );
-            return Box::pin(self.pull(state, account, entry, &remote)).await;
+            return Ok(SyncOutcome::Conflict {
+                revision: remote.revision,
+                interrupted: true,
+            });
         }
 
         let remote_changed = remote.revision != entry.revision;
@@ -602,12 +682,32 @@ impl CloudSync {
             return Ok(SyncOutcome::Unchanged);
         }
         let snapshot = Box::pin(take_snapshot(state, cluster_id, left_out)).await?;
-        let local_changed = snapshot.fingerprint != entry.fingerprint;
+        let mut local_changed = snapshot.fingerprint != entry.fingerprint;
+        if local_changed && remote_changed && !entry.counts_large_files {
+            local_changed = legacy_fingerprint(&snapshot.path).await? != entry.fingerprint;
+            if !local_changed {
+                let download = Box::pin(self.download(account, &remote.id)).await?;
+                let in_cloud = large_files(&download.1).await?;
+                if large_files(&snapshot.path).await?.is_subset(&in_cloud) {
+                    return Box::pin(self.pull(state, account, entry, download)).await;
+                }
+                self.ledger
+                    .upsert(SyncEntry {
+                        counts_large_files: true,
+                        ..entry.clone()
+                    })
+                    .await?;
+                local_changed = true;
+            }
+        }
 
         let outcome = match (local_changed, remote_changed) {
             (false, false) => Ok(SyncOutcome::Unchanged),
             (true, false) => self.push(account, entry, entry.revision, snapshot).await,
-            (false, true) => Box::pin(self.pull(state, account, entry, &remote)).await,
+            (false, true) => {
+                let download = Box::pin(self.download(account, &remote.id)).await?;
+                Box::pin(self.pull(state, account, entry, download)).await
+            }
             (true, true) => {
                 tracing::info!(
                     cluster_id,
@@ -617,6 +717,7 @@ impl CloudSync {
                 );
                 Ok(SyncOutcome::Conflict {
                     revision: remote.revision,
+                    interrupted: false,
                 })
             }
         };
@@ -654,7 +755,10 @@ impl CloudSync {
                     revision: record.revision,
                 })
             }
-            Err(SyncError::Conflict { revision, .. }) => Ok(SyncOutcome::Conflict { revision }),
+            Err(SyncError::Conflict { revision, .. }) => Ok(SyncOutcome::Conflict {
+                revision,
+                interrupted: entry.applying,
+            }),
             Err(SyncError::NotFound(_) | SyncError::Deleted(_)) => {
                 self.ledger.remove(account.id, entry.cluster_id).await?;
                 Ok(SyncOutcome::RemovedFromCloud)
@@ -695,6 +799,7 @@ impl CloudSync {
                     revision: remote.revision,
                     fingerprint: pending.fingerprint.clone(),
                     pending: None,
+                    applying: false,
                     ..entry.clone()
                 })
             }
@@ -727,9 +832,8 @@ impl CloudSync {
         state: &Arc<LauncherState>,
         account: &SyncAccount,
         entry: &SyncEntry,
-        remote: &SyncRecord,
+        (_dir, path, record): Download,
     ) -> LauncherResult<SyncOutcome> {
-        let (_dir, path, record) = Box::pin(self.download(account, &remote.id)).await?;
         let Some(_apply) = self.try_apply(state, entry.cluster_id) else {
             return Ok(SyncOutcome::Deferred);
         };
@@ -790,7 +894,8 @@ impl CloudSync {
         &self,
         account: &SyncAccount,
         id: &ShareCode,
-    ) -> LauncherResult<(TempDir, PathBuf, SyncRecord)> {
+    ) -> LauncherResult<Download> {
+        self.settings.load().await?;
         polyio::create_dir_all(&self.incoming).await?;
         let dir = TempDir::new_in(self.incoming.clone())
             .await
@@ -822,6 +927,7 @@ impl CloudSync {
                 pending: None,
                 probe: String::new(),
                 applying: false,
+                counts_large_files: true,
             })
             .await
     }
@@ -855,6 +961,7 @@ impl CloudSync {
                 pending: None,
                 probe: String::new(),
                 applying: false,
+                counts_large_files: true,
             })
             .await?;
         Err(err.into())

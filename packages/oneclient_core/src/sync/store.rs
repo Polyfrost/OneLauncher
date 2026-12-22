@@ -37,7 +37,7 @@ pub enum SyncError {
         error: Box<SyncError>,
     },
     #[error(
-        "The cloud sync file {} is damaged, so syncing is paused to protect your instances. Restore it from a backup if you can. Deleting it starts over, which can duplicate synced instances.",
+        "The cloud sync file {} is damaged, so syncing is paused to protect your instances. Restore it from a backup if you can. Deleting it starts over, which can duplicate instances, bring back deleted ones, or upload settings you chose to keep on this computer.",
         .0.display()
     )]
     Unreadable(std::path::PathBuf),

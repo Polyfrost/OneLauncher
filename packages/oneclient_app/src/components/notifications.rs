@@ -9,7 +9,7 @@ use crate::{
         Button, ButtonVariant, Icon, IconType, OverlayPopup, ScrollArea, popup_surface,
         progress_track, use_popup_intro,
     },
-    hooks::{use_dispatch, use_link_confirm, use_notifications_snapshot},
+    hooks::{use_dispatch, use_link_confirm, use_notifications},
     i18n::{t, tf},
     notifications::{InboxEntry, NotificationActionKind},
     theme::{colors, rounded, text_size},
@@ -23,7 +23,7 @@ pub struct NotificationCenter;
 
 impl Component for NotificationCenter {
     fn render(&self) -> impl IntoElement {
-        let open = use_notifications_snapshot().center_open;
+        let open = use_notifications(|app| app.center_open);
         let dispatch = use_dispatch();
 
         if !open {
@@ -43,7 +43,7 @@ struct NotificationPanel;
 
 impl Component for NotificationPanel {
     fn render(&self) -> impl IntoElement {
-        let inbox = use_notifications_snapshot().inbox;
+        let inbox = use_notifications(|app| app.inbox.clone());
 
         let progress = use_popup_intro();
 
@@ -497,10 +497,7 @@ struct Footer;
 impl Component for Footer {
     fn render(&self) -> impl IntoElement {
         let dispatch = use_dispatch();
-        let is_empty = !use_notifications_snapshot()
-            .inbox
-            .iter()
-            .any(|e| e.dismissable());
+        let is_empty = !use_notifications(|app| app.inbox.iter().any(InboxEntry::dismissable));
 
         rect()
             .horizontal()

@@ -149,7 +149,7 @@ impl EventPump {
     fn flush_game_logs(&mut self, pending_logs: &mut Vec<(i64, String)>) {
         if !pending_logs.is_empty() {
             let keep = live_log_lines(&self.station);
-            let mut guard = self.station.write_channel(AppChannel::Game);
+            let mut guard = self.station.write_channel(AppChannel::GameLogs);
             append_game_logs(&mut guard.game, pending_logs.drain(..), keep);
         }
     }
@@ -159,7 +159,7 @@ impl EventPump {
         let mut engine_events = Vec::new();
         let mut stages: Vec<(i64, LaunchStage)> = Vec::new();
         let mut logs: Vec<(i64, String)> = Vec::new();
-        let mut failed: Option<(i64, String)> = None;
+        let mut failed: Vec<(i64, String)> = Vec::new();
         let mut crashed: Vec<oneclient_events::GameCrash> = Vec::new();
         let mut login: Option<Option<LoginProgress>> = None;
         let mut storage_scan: Option<Option<StorageScanProgress>> = None;
@@ -203,7 +203,7 @@ impl EventPump {
                     message,
                 }) => {
                     folded.saw_stage = true;
-                    failed = Some((cluster_id, message));
+                    failed.push((cluster_id, message));
                 }
                 Event::Game(GameEvent::Crashed(crash)) => crashed.push(*crash),
                 Event::Progress(ProgressEvent::Update {
@@ -234,7 +234,7 @@ impl EventPump {
             }
         }
 
-        if stages.is_empty() && failed.is_none() && crashed.is_empty() {
+        if stages.is_empty() && failed.is_empty() && crashed.is_empty() {
             pending_logs.extend(logs);
         } else {
             let keep = live_log_lines(&self.station);
@@ -371,7 +371,7 @@ impl EventPump {
                 ..
             } = &mut **guard;
             for event in engine_events {
-                if let (_timers, Some(pending)) = notifications.dispatch(inbox, event) {
+                if let Some(pending) = notifications.dispatch(inbox, event) {
                     *prompt = Some(pending);
                 }
             }
@@ -387,7 +387,7 @@ impl EventPump {
             });
         }
         if folded.accounts {
-            spawn_global(async move { crate::hooks::invalidate_auth_queries(None).await });
+            spawn_global(async move { crate::hooks::invalidate_auth_queries().await });
         }
         if folded.chat_roster {
             let station = self.station;
@@ -457,7 +457,7 @@ fn apply_game_status(
     pending_logs: &mut Vec<(i64, String)>,
     stages: Vec<(i64, LaunchStage)>,
     logs: Vec<(i64, String)>,
-    failed: Option<(i64, String)>,
+    failed: Vec<(i64, String)>,
     crashed: Vec<oneclient_events::GameCrash>,
     keep: usize,
 ) -> bool {
@@ -473,9 +473,12 @@ fn apply_game_status(
         }
     }
     append_game_logs(game, logs, keep);
-    if let Some((cluster_id, message)) = failed {
+    for (cluster_id, message) in failed {
         game.stages.insert(cluster_id, LaunchStage::Exited);
-        game.error = Some(message);
+        game.error = match game.error.take() {
+            Some(shown) if shown != message => Some(format!("{shown}\n\n{message}")),
+            _ => Some(message),
+        };
     }
     let mut show_crash = false;
     for crash in crashed {
@@ -503,7 +506,7 @@ mod tests {
             &mut pending,
             vec![(1, LaunchStage::Checking)],
             vec![(1, "new session".into())],
-            None,
+            Vec::new(),
             Vec::new(),
             DEFAULT_LIVE_LOG_LINES,
         );
@@ -524,7 +527,7 @@ mod tests {
             &mut pending,
             Vec::new(),
             vec![(1, "third".into())],
-            Some((1, "launch failed".into())),
+            vec![(1, "launch failed".into())],
             Vec::new(),
             DEFAULT_LIVE_LOG_LINES,
         );
@@ -534,6 +537,27 @@ mod tests {
         assert_eq!(lines, ["first", "second", "third"]);
         assert_eq!(game.stage(1), Some(LaunchStage::Exited));
         assert_eq!(game.error.as_deref(), Some("launch failed"));
+    }
+
+    #[test]
+    fn every_failed_launch_in_a_batch_is_marked_as_ended() {
+        let mut game = GameState::default();
+        game.stages.insert(1, LaunchStage::Checking);
+        game.stages.insert(2, LaunchStage::Checking);
+
+        apply_game_status(
+            &mut game,
+            &mut Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![(1, "first".into()), (2, "second".into())],
+            Vec::new(),
+            DEFAULT_LIVE_LOG_LINES,
+        );
+
+        assert_eq!(game.stage(1), Some(LaunchStage::Exited));
+        assert_eq!(game.stage(2), Some(LaunchStage::Exited));
+        assert_eq!(game.error.as_deref(), Some("first\n\nsecond"));
     }
 
     #[test]
@@ -601,8 +625,9 @@ fn reconcile(
     let state = station.peek();
     let want: HashSet<u64> = state
         .notifications
-        .active_toast_entry_ids()
-        .into_iter()
+        .active_toasts()
+        .iter()
+        .copied()
         .filter(|id| state.inbox.iter().any(|e| e.id == *id && !e.is_loading))
         .collect();
 

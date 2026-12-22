@@ -12,8 +12,7 @@ use oneclient_events::Level;
 use crate::{
     components::{Button, ButtonSize, Icon, IconType, TooltipPlacement, progress_track},
     hooks::{
-        use_chat_allowed, use_dispatch, use_link_confirm, use_notifications_snapshot,
-        use_social_open,
+        use_chat_allowed, use_dispatch, use_link_confirm, use_notifications, use_social_open,
     },
     i18n::t,
     motion::use_animations_enabled,
@@ -67,17 +66,18 @@ pub struct Toasts;
 
 impl Component for Toasts {
     fn render(&self) -> impl IntoElement {
-        let snapshot = use_notifications_snapshot();
         // While any toast is hovered every toast's timer pauses
         let hovering = use_state(|| 0usize);
         let social_open = use_social_open();
         let chat_allowed = use_chat_allowed();
 
-        let entries: Vec<InboxEntry> = snapshot
-            .active_toast_entry_ids
-            .iter()
-            .filter_map(|id| snapshot.inbox.iter().find(|e| e.id == *id).cloned())
-            .collect();
+        let entries: Vec<InboxEntry> = use_notifications(|app| {
+            app.notifications
+                .active_toasts()
+                .iter()
+                .filter_map(|id| app.inbox.iter().find(|e| e.id == *id).cloned())
+                .collect()
+        });
 
         if entries.is_empty() {
             return rect().into_element();

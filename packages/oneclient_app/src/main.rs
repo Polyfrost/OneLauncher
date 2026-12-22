@@ -8,10 +8,10 @@ use freya::prelude::*;
 use oneclient_app::state::{AppState, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,
-    EssentialConfirmOverlay, EssentialGuardState, EventPump, LinkConfirmState, StartMaximizedState,
-    constants, crash_report, events, microsoft_java, platform, router, theme, translations,
+    EssentialConfirmOverlay, EssentialGuardState, EventPump, LinkConfirmState,
+    constants, crash_report, events, platform, router, theme, translations,
     use_provide_actions, use_provide_disable_confirm, use_provide_essential_guard,
-    use_provide_link_confirm, use_provide_start_maximized, use_provide_station,
+    use_provide_link_confirm, use_provide_station,
     use_settings_snapshot,
 };
 use oneclient_cli::Reply;
@@ -21,7 +21,6 @@ use tokio::runtime::Builder;
 
 struct OneClientApp {
     needs_location: bool,
-    start_maximized: bool,
     boot_launch: Cell<Option<String>>,
     boot_share: Cell<Option<String>>,
 }
@@ -76,12 +75,7 @@ impl App for OneClientApp {
                     match events::start_launcher(station, events_bus).await {
                         // Must follow startup `sync_bundles` needs the launcher handle and firing
                         // it early leaves `syncing_bundles` stuck disabling every launch button
-                        Ok(()) => {
-                            startup.sync_bundles();
-                            startup.start_cloud_sync();
-                            Actions::check_sessions();
-                            microsoft_java::spawn_auto_install();
-                        }
+                        Ok(()) => startup.after_startup(),
                         Err(err) => {
                             events::report_startup_failure(&station, &err);
                             oneclient_app::updater::spawn_update_check(false, rescue_bus);
@@ -110,8 +104,6 @@ impl App for OneClientApp {
 
         let essential_guard = use_state(|| None);
         use_provide_essential_guard(EssentialGuardState(essential_guard));
-
-        use_provide_start_maximized(StartMaximizedState(self.start_maximized));
 
         let mut palette_revision = use_state(|| 0u32);
         theme::colors::bind_revision(palette_revision);
@@ -304,7 +296,6 @@ fn main() {
         main_window_config(
             OneClientApp {
                 needs_location: false,
-                start_maximized,
                 boot_launch: Cell::new(None),
                 boot_share: Cell::new(None),
             },
@@ -315,7 +306,6 @@ fn main() {
     let window_config = main_window_config(
         OneClientApp {
             needs_location,
-            start_maximized,
             boot_launch: Cell::new(cli.launch_folder()),
             boot_share: Cell::new(cli.share_code()),
         },

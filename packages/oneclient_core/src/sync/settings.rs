@@ -19,7 +19,7 @@ impl SyncSettings {
         }
     }
 
-    async fn load(&self) -> Result<BTreeMap<i64, BTreeSet<String>>, SyncError> {
+    pub(super) async fn load(&self) -> Result<BTreeMap<i64, BTreeSet<String>>, SyncError> {
         if !polyio::try_exists(&self.path).await? {
             return Ok(BTreeMap::new());
         }

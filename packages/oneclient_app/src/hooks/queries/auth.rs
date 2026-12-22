@@ -49,11 +49,6 @@ pub struct DefaultAccountKeys {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AccountKeys {
-    pub id: Uuid,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ListAccountsQuery;
 
 impl QueryCapability for ListAccountsQuery {
@@ -86,19 +81,6 @@ impl QueryCapability for DefaultAccountQuery {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AccountQuery;
-
-impl QueryCapability for AccountQuery {
-    type Ok = Option<MinecraftAccount>;
-    type Err = LauncherError;
-    type Keys = AccountKeys;
-
-    async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
-        Ok(crate::launcher::state()?.auth.get_account(keys.id).await)
-    }
-}
-
 pub fn use_accounts() -> UseQuery<ListAccountsQuery> {
     use_query(Query::new(ListAccountsKeys, ListAccountsQuery))
 }
@@ -114,10 +96,6 @@ pub fn use_current_account() -> UseQuery<DefaultAccountQuery> {
     use_default_account(true)
 }
 
-pub fn use_account(id: Uuid) -> UseQuery<AccountQuery> {
-    use_query(Query::new(AccountKeys { id }, AccountQuery))
-}
-
 pub fn try_accounts(query: &UseQuery<ListAccountsQuery>) -> Option<Vec<MinecraftAccount>> {
     super::state::settled_or_loading(query)
 }
@@ -126,18 +104,11 @@ pub fn try_default_account(query: &UseQuery<DefaultAccountQuery>) -> Option<Mine
     super::state::settled_or_loading(query).flatten()
 }
 
-pub fn try_account(query: &UseQuery<AccountQuery>) -> Option<MinecraftAccount> {
-    super::state::settled_or_loading(query).flatten()
-}
-
-pub async fn invalidate_auth_queries(account_id: Option<Uuid>) {
+pub async fn invalidate_auth_queries() {
     QueriesStorage::<ListAccountsQuery>::invalidate_matching(ListAccountsKeys).await;
     for fallback in [false, true] {
         QueriesStorage::<DefaultAccountQuery>::invalidate_matching(DefaultAccountKeys { fallback })
             .await;
-    }
-    if let Some(id) = account_id {
-        QueriesStorage::<AccountQuery>::invalidate_matching(AccountKeys { id }).await;
     }
 }
 
@@ -189,7 +160,7 @@ impl MutationCapability for FinishMicrosoftLoginMutation {
 
     async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
         if let Ok(account) = result {
-            invalidate_auth_queries(Some(account.id)).await;
+            invalidate_auth_queries().await;
             notify_account_added(account).await;
         }
     }
@@ -219,28 +190,6 @@ impl MutationCapability for CancelMicrosoftLoginMutation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AddMicrosoftAccountMutation;
-
-impl MutationCapability for AddMicrosoftAccountMutation {
-    type Ok = MinecraftAccount;
-    type Err = LauncherError;
-    type Keys = ();
-
-    async fn run(&self, _keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
-        let state = crate::launcher::state()?;
-        let flow = state.auth.begin_microsoft_login(login_page_copy()).await?;
-        Ok(state.auth.finish_microsoft_login(flow).await?)
-    }
-
-    async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
-        if let Ok(account) = result {
-            invalidate_auth_queries(Some(account.id)).await;
-            notify_account_added(account).await;
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AddOfflineAccountMutation;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -261,8 +210,8 @@ impl MutationCapability for AddOfflineAccountMutation {
     }
 
     async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
-        if let Ok(account) = result {
-            invalidate_auth_queries(Some(account.id)).await;
+        if result.is_ok() {
+            invalidate_auth_queries().await;
         }
     }
 }
@@ -290,9 +239,9 @@ impl MutationCapability for RemoveAccountMutation {
         Ok(state.auth.remove_account(keys.id).await?)
     }
 
-    async fn on_settled(&self, keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
+    async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
         if result.is_ok() {
-            invalidate_auth_queries(Some(keys.id)).await;
+            invalidate_auth_queries().await;
         }
     }
 }
@@ -317,9 +266,9 @@ impl MutationCapability for SetDefaultAccountMutation {
             .await?)
     }
 
-    async fn on_settled(&self, keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
+    async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
         if result.is_ok() {
-            invalidate_auth_queries(keys.id).await;
+            invalidate_auth_queries().await;
         }
     }
 }
@@ -346,28 +295,8 @@ impl MutationCapability for RefreshAccountMutation {
 
     /// A failure can still change the account a rejected token marks it
     /// signed out
-    async fn on_settled(&self, keys: &Self::Keys, _result: &Result<Self::Ok, Self::Err>) {
-        invalidate_auth_queries(Some(keys.id)).await;
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RefreshAllAccountsMutation;
-
-impl MutationCapability for RefreshAllAccountsMutation {
-    type Ok = Vec<MinecraftAccount>;
-    type Err = LauncherError;
-    type Keys = ();
-
-    async fn run(&self, _keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
-        Ok(crate::launcher::state()?
-            .auth
-            .refresh_all_accounts()
-            .await?)
-    }
-
     async fn on_settled(&self, _keys: &Self::Keys, _result: &Result<Self::Ok, Self::Err>) {
-        invalidate_auth_queries(None).await;
+        invalidate_auth_queries().await;
     }
 }
 
@@ -387,10 +316,6 @@ pub fn use_cancel_microsoft_login() -> UseMutation<CancelMicrosoftLoginMutation>
     use_mutation(Mutation::new(CancelMicrosoftLoginMutation))
 }
 
-pub fn use_add_microsoft_account() -> UseMutation<AddMicrosoftAccountMutation> {
-    use_mutation(Mutation::new(AddMicrosoftAccountMutation))
-}
-
 pub fn use_add_offline_account() -> UseMutation<AddOfflineAccountMutation> {
     use_mutation(Mutation::new(AddOfflineAccountMutation))
 }
@@ -407,33 +332,8 @@ pub fn use_refresh_account() -> UseMutation<RefreshAccountMutation> {
     use_mutation(Mutation::new(RefreshAccountMutation))
 }
 
-pub fn use_refresh_all_accounts() -> UseMutation<RefreshAllAccountsMutation> {
-    use_mutation(Mutation::new(RefreshAllAccountsMutation))
-}
-
-/// True before it has ever been run as well as while running For button
-/// disabled state use [`mutation_is_running`] instead
-pub fn mutation_is_pending<M: MutationCapability>(mutation: &UseMutation<M>) -> bool {
-    matches!(
-        &*mutation.read().state(),
-        MutationStateData::Pending | MutationStateData::Loading { .. }
-    )
-}
-
 pub fn mutation_is_running<M: MutationCapability>(mutation: &UseMutation<M>) -> bool {
     mutation.read().state().is_loading()
-}
-
-pub fn mutation_ok<M>(mutation: &UseMutation<M>) -> Option<M::Ok>
-where
-    M: MutationCapability,
-    M::Ok: Clone,
-{
-    let reader = mutation.read();
-    match &*reader.state() {
-        MutationStateData::Settled { res: Ok(ok), .. } => Some(ok.clone()),
-        _ => None,
-    }
 }
 
 pub fn mutation_error<M>(mutation: &UseMutation<M>) -> Option<M::Err>

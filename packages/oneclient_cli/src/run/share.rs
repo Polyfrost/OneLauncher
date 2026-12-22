@@ -745,6 +745,13 @@ async fn cloud_command(
                     "Changed here and on another computer, pick a copy with `oneclient cluster <cluster> share cloud resolve`: {conflicts}"
                 )));
             }
+            let interrupted = names(&report.interrupted).await;
+            if !interrupted.is_empty() {
+                any = true;
+                out.error(warn(format!(
+                    "The last download from the cloud didn't finish and mods may be missing, bring the cloud copy back with `oneclient cluster <cluster> share cloud resolve cloud`: {interrupted}"
+                )));
+            }
             for (_, message) in &report.failed {
                 any = true;
                 out.error(bad(message));
@@ -852,6 +859,12 @@ async fn report(state: &LauncherState, cluster: &Cluster, outcome: SyncOutcome, 
             good("✓"),
             bold(name_of(copy_cluster_id).await)
         )),
+        SyncOutcome::Conflict {
+            interrupted: true, ..
+        } => out.error(warn(format!(
+            "The last download of {} from the cloud didn't finish and mods may be missing, bring the cloud copy back with `oneclient cluster {} share cloud resolve cloud`",
+            cluster.name, cluster.id
+        ))),
         SyncOutcome::Conflict { .. } => out.error(warn(format!(
             "{} changed here and on another computer, pick a copy with `oneclient cluster {} share cloud resolve local|cloud|both`",
             cluster.name, cluster.id
@@ -899,11 +912,16 @@ pub(super) async fn cloud_sync_synced(
     ) {
         return None;
     }
+    let deadline = tokio::time::Instant::now() + SYNC_LIMIT;
     let work = tokio::spawn({
         let (state, engine, cluster_id) = (state.clone(), engine.clone(), cluster.id);
-        async move { engine.sync_cluster(&state, &account, cluster_id).await }
+        async move {
+            engine
+                .sync_cluster_by(&state, &account, cluster_id, deadline)
+                .await
+        }
     });
-    match tokio::time::timeout(SYNC_LIMIT, work).await {
+    match tokio::time::timeout_at(deadline, work).await {
         Ok(Ok(Ok(SyncOutcome::Unchanged))) => {}
         Ok(Ok(Ok(outcome))) => {
             clusters_changed(state);

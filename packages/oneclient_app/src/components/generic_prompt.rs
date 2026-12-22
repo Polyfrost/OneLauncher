@@ -9,7 +9,8 @@ use crate::account_prompt::{
     ACCOUNT_CHOICE_NEVER, ACCOUNT_CHOICE_SWITCH, NICK_MARK, nick_paragraph,
 };
 use crate::components::{Button, OVERLAY_BASE_LEVEL, OverlayPopup};
-use crate::hooks::{use_dispatch, use_notifications_snapshot};
+use crate::events::prompt_view;
+use crate::hooks::{use_dispatch, use_notifications};
 use crate::microsoft_java::MICROSOFT_JAVA_CHOICE_INSTALL;
 use crate::notifications::PendingPromptView;
 use crate::theme::{colors, rounded, text_size};
@@ -30,10 +31,10 @@ pub struct GenericPromptOverlay;
 impl Component for GenericPromptOverlay {
     fn render(&self) -> impl IntoElement {
         // Hooks run unconditionally before any early return to keep the hook count stable
-        let snapshot = use_notifications_snapshot();
+        let pending_prompt = use_notifications(prompt_view);
         let dispatch = use_dispatch();
 
-        let Some(prompt) = snapshot.pending_prompt.clone() else {
+        let Some(prompt) = pending_prompt else {
             return rect().into_element();
         };
 

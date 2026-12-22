@@ -14,7 +14,7 @@ use crate::components::{
 };
 use crate::hooks::{
     package_meta_batch, project_web_urls, query_is_loading, use_dispatch, use_link_confirm,
-    use_notifications_snapshot, use_package_meta_batch, use_project_web_urls,
+    use_notifications, use_package_meta_batch, use_project_web_urls,
 };
 use crate::i18n::{t, tf};
 use crate::notifications::PackageUpdateGroup;
@@ -68,14 +68,12 @@ pub struct PackageUpdatePopup;
 
 impl Component for PackageUpdatePopup {
     fn render(&self) -> impl IntoElement {
-        let snapshot = use_notifications_snapshot();
+        let groups = use_notifications(|app| app.notifications.package_updates.clone());
         let dispatch = use_dispatch();
 
         // Absent entries default to Update so groups arriving mid-modal need no reconciliation
         let choices = use_state(HashMap::<RowKey, RowChoice>::new);
         let mut dont_show_again = use_state(|| false);
-
-        let groups = snapshot.package_updates.clone();
 
         let prompt_clusters: Vec<ClusterId> =
             groups.iter().flatten().map(|group| group.cluster_id).collect();

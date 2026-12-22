@@ -18,7 +18,7 @@ use crate::components::{
 };
 use crate::hooks::{
     loaded_image, package_meta_batch, use_cached_image, use_dispatch, use_game_snapshot,
-    use_launcher, use_notifications_snapshot, use_package_meta_batch, use_release_migration,
+    use_launcher, use_notifications, use_package_meta_batch, use_release_migration,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -96,7 +96,14 @@ impl Component for ReleaseMigrationPopup {
         let launcher = use_launcher();
         let dispatch = use_dispatch();
         let route = use_route::<Route>();
-        let snapshot = use_notifications_snapshot();
+        let other_popup = use_notifications(|app| {
+            let open = &app.notifications;
+            open.cluster_update.is_some()
+                || open.optional_mods.is_some()
+                || open.bundle_choices.is_some()
+                || open.package_updates.is_some()
+                || app.prompt.is_some()
+        });
         let game = use_game_snapshot();
         let prompt = use_release_migration();
 
@@ -163,11 +170,6 @@ impl Component for ReleaseMigrationPopup {
             return rect().into_element();
         };
 
-        let other_popup = snapshot.cluster_update.is_some()
-            || snapshot.optional_mods.is_some()
-            || snapshot.bundle_choices.is_some()
-            || snapshot.package_updates.is_some()
-            || snapshot.pending_prompt.is_some();
         if blocked_by_route(&route) || other_popup {
             return rect().into_element();
         }

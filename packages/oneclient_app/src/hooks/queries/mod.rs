@@ -48,18 +48,18 @@ pub use auth::{
     CancelMicrosoftLoginMutation, FinishMicrosoftLoginMutation, RefreshAccountKeys,
     RemoveAccountKeys, SetDefaultAccountKeys, UseRefreshAccount, UseRemoveAccount,
     UseSetDefaultAccount, accounts_have_microsoft, invalidate_auth_queries,
-    login_code_already_handled, mutation_error, mutation_is_pending, mutation_is_running,
-    mutation_ok, reset_login_code_dedup, try_account, try_accounts, try_default_account,
-    use_account, use_accounts, use_add_microsoft_account, use_add_offline_account,
+    login_code_already_handled, mutation_error, mutation_is_running,
+    reset_login_code_dedup, try_accounts, try_default_account,
+    use_accounts, use_add_offline_account,
     use_begin_microsoft_login, use_cancel_microsoft_login, use_current_account,
-    use_default_account, use_finish_microsoft_login, use_refresh_account, use_refresh_all_accounts,
+    use_default_account, use_finish_microsoft_login, use_refresh_account,
     use_remove_account, use_set_default_account,
 };
 pub use bisect::{BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation};
 pub use bundles::{
     AvailableBundlesQuery, ClusterBundles, OnboardingBundlesQuery, available_bundles,
     bundle_overrides_map, bundles_with_status_items, imported_modpacks_list, modpack_sources_map,
-    onboarding_bundles_items, use_available_bundles, use_bundle_overrides, use_bundle_updates,
+    onboarding_bundles_items, use_available_bundles, use_bundle_overrides,
     use_bundles_with_status, use_imported_modpacks, use_modpack_sources, use_onboarding_bundles,
 };
 pub(crate) use bundles::{
@@ -91,7 +91,7 @@ pub use java::{
 pub use logs::{
     ClusterLogsQuery, LogAction, LogContentQuery, UploadLogKeys, UploadLogMutation, UseLogAction,
     UseUploadLog, invalidate_logs_queries, try_cluster_logs, try_log_content, use_cluster_logs,
-    use_log_action, use_log_content, use_upload_log,
+    use_forget_log_on_close, use_log_action, use_log_content, use_upload_log,
 };
 pub use migration::{MigrationQuery, has_migration_data, migration_detection, use_migration};
 pub(crate) use mutations::{take_bundles, turn_on_bundles};
@@ -116,10 +116,7 @@ pub use screenshots::{
     ScreenshotAction, UseScreenshotAction, invalidate_screenshots_queries, try_cluster_screenshots,
     use_cluster_screenshots, use_local_image, use_screenshot_action, use_screenshot_folder_watch,
 };
-pub use settings_profiles::{
-    try_game_profile, use_cluster_profile, use_cluster_settings, use_game_profile,
-    use_named_profiles,
-};
+pub use settings_profiles::{try_game_profile, use_game_profile};
 pub use skin::use_player_skin;
 pub use state::{query_error, query_is_busy, query_is_loading, settled_or_loading};
 pub use storage::{

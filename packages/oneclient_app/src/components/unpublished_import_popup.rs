@@ -4,7 +4,7 @@ use oneclient_core::UnpublishedFile;
 use crate::components::{
     Button, OVERLAY_BASE_LEVEL, OverlayPopup, caution_card, warning_card, warning_list,
 };
-use crate::hooks::{use_dispatch, use_notifications_snapshot};
+use crate::hooks::{use_dispatch, use_notifications};
 use crate::i18n::{t, tf};
 use crate::notifications::{UnpublishedImport, UnpublishedInstance};
 use crate::theme::{colors, rounded, text_size};
@@ -21,10 +21,11 @@ pub struct UnpublishedImportPopup;
 
 impl Component for UnpublishedImportPopup {
     fn render(&self) -> impl IntoElement {
-        let snapshot = use_notifications_snapshot();
+        let unpublished_import =
+            use_notifications(|app| app.notifications.unpublished_import.clone());
         let dispatch = use_dispatch();
 
-        let Some(import) = snapshot.unpublished_import else {
+        let Some(import) = unpublished_import else {
             return rect().into_element();
         };
 

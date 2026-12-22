@@ -290,13 +290,6 @@ impl InboxEntry {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ActiveToast {
-    #[allow(dead_code)]
-    pub toast_id: u64,
-    pub entry_id: u64,
-}
-
 #[derive(Debug)]
 pub struct PendingPrompt {
     pub title: String,
@@ -365,53 +358,24 @@ impl PendingPromptView {
     }
 }
 
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct ToastDismissTimer {
-    pub toast_id: u64,
-    pub entry_id: u64,
-    pub after: Duration,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct NotificationSnapshot {
-    pub inbox: Vec<InboxEntry>,
-    pub center_open: bool,
-    pub pending_prompt: Option<PendingPromptView>,
-    pub cluster_update: Option<Vec<ClusterUpdateSummary>>,
-    pub optional_mods: Option<Vec<OptionalModsGroup>>,
-    pub bundle_choices: Option<BundleChoices>,
-    pub package_updates: Option<Vec<PackageUpdateGroup>>,
-    pub blocked_downloads: Option<BlockedDownloads>,
-    pub open_cluster: Option<ClusterId>,
-    pub modpack_confirm: Option<ModpackConfirm>,
-    pub unpublished_import: Option<UnpublishedImport>,
-    pub active_toast_entry_ids: Vec<u64>,
-}
-
-impl NotificationSnapshot {
-    pub fn unread_count(&self) -> usize {
-        NotificationState::unread_count(&self.inbox)
-    }
-}
+const MAX_INBOX: usize = 200;
 
 #[derive(Default)]
 pub struct NotificationState {
     next_id: u64,
-    active_toasts: Vec<ActiveToast>,
+    active_toasts: Vec<u64>,
     progress_entries: HashMap<Uuid, u64>,
     grouped_entries: HashMap<Uuid, u64>,
     grouped_tasks: HashMap<Uuid, GroupedTasks>,
-    pending_timers: Vec<ToastDismissTimer>,
-    cluster_update: Option<Vec<ClusterUpdateSummary>>,
-    optional_mods: Option<Vec<OptionalModsGroup>>,
-    bundle_choices: Option<BundleChoices>,
-    package_updates: Option<Vec<PackageUpdateGroup>>,
-    blocked_downloads: Option<BlockedDownloads>,
+    pub(crate) cluster_update: Option<Vec<ClusterUpdateSummary>>,
+    pub(crate) optional_mods: Option<Vec<OptionalModsGroup>>,
+    pub(crate) bundle_choices: Option<BundleChoices>,
+    pub(crate) package_updates: Option<Vec<PackageUpdateGroup>>,
+    pub(crate) blocked_downloads: Option<BlockedDownloads>,
     blocked_queue: VecDeque<BlockedDownloads>,
-    open_cluster: Option<ClusterId>,
-    modpack_confirm: Option<ModpackConfirm>,
-    unpublished_import: Option<UnpublishedImport>,
+    pub(crate) open_cluster: Option<ClusterId>,
+    pub(crate) modpack_confirm: Option<ModpackConfirm>,
+    pub(crate) unpublished_import: Option<UnpublishedImport>,
     /// Resumes the launch that opened the update modal
     /// Held here not by the launch task
     /// because every way the modal can end goes through this state
@@ -560,31 +524,9 @@ impl GroupedTasks {
 }
 
 impl NotificationState {
-    pub fn snapshot(
-        &self,
-        inbox: &[InboxEntry],
-        center_open: bool,
-        pending_prompt: Option<PendingPromptView>,
-    ) -> NotificationSnapshot {
-        NotificationSnapshot {
-            inbox: inbox.to_vec(),
-            center_open,
-            pending_prompt,
-            cluster_update: self.cluster_update.clone(),
-            optional_mods: self.optional_mods.clone(),
-            bundle_choices: self.bundle_choices.clone(),
-            package_updates: self.package_updates.clone(),
-            blocked_downloads: self.blocked_downloads.clone(),
-            open_cluster: self.open_cluster,
-            modpack_confirm: self.modpack_confirm.clone(),
-            unpublished_import: self.unpublished_import.clone(),
-            active_toast_entry_ids: self.active_toasts.iter().map(|t| t.entry_id).collect(),
-        }
-    }
-
     #[must_use]
-    pub fn active_toast_entry_ids(&self) -> Vec<u64> {
-        self.active_toasts.iter().map(|t| t.entry_id).collect()
+    pub fn active_toasts(&self) -> &[u64] {
+        &self.active_toasts
     }
 
     pub fn open_cluster_update(&mut self, summaries: Vec<ClusterUpdateSummary>) {
@@ -796,9 +738,7 @@ impl NotificationState {
         &mut self,
         inbox: &mut Vec<InboxEntry>,
         event: Event,
-    ) -> (Vec<ToastDismissTimer>, Option<PendingPrompt>) {
-        self.pending_timers.clear();
-
+    ) -> Option<PendingPrompt> {
         match event {
             Event::Notification(Notification::Message(message)) => {
                 let actions = message
@@ -851,20 +791,17 @@ impl NotificationState {
             Event::Signal(_) | Event::Game(_) => {}
             Event::Notification(Notification::Prompt(mut request)) => {
                 localize_legacy_macos_prompt(&mut request);
-                let pending_prompt = Some(PendingPrompt {
+                return Some(PendingPrompt {
                     title: request.title,
                     question: request.body,
                     choices: request.choices,
                     dismiss: request.dismiss,
                     reply_tx: Some(request.reply),
                 });
-                let timers = std::mem::take(&mut self.pending_timers);
-                return (timers, pending_prompt);
             }
         }
 
-        let timers = std::mem::take(&mut self.pending_timers);
-        (timers, None)
+        None
     }
 
     pub fn toggle_center(&mut self, inbox: &mut Vec<InboxEntry>, center_open: bool) -> bool {
@@ -879,7 +816,6 @@ impl NotificationState {
                 self.forget_entry(inbox, id);
             }
             self.active_toasts.clear();
-            self.pending_timers.clear();
         }
         next
     }
@@ -912,11 +848,7 @@ impl NotificationState {
     }
 
     pub fn dismiss_toast(&mut self, inbox: &mut Vec<InboxEntry>, entry_id: u64) {
-        let Some(pos) = self
-            .active_toasts
-            .iter()
-            .position(|t| t.entry_id == entry_id)
-        else {
+        let Some(pos) = self.active_toasts.iter().position(|&id| id == entry_id) else {
             return;
         };
         let entry = inbox.iter().find(|e| e.id == entry_id);
@@ -930,15 +862,8 @@ impl NotificationState {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn dismiss_toast_timer(&mut self, _inbox: &[InboxEntry], toast_id: u64, _entry_id: u64) {
-        self.active_toasts
-            .retain(|toast| toast.toast_id != toast_id);
-    }
-
     pub fn expire_toast(&mut self, inbox: &mut Vec<InboxEntry>, entry_id: u64) {
-        self.active_toasts
-            .retain(|toast| toast.entry_id != entry_id);
+        self.active_toasts.retain(|&id| id != entry_id);
         if inbox
             .iter()
             .find(|e| e.id == entry_id)
@@ -972,9 +897,22 @@ impl NotificationState {
 
     fn forget_entry(&mut self, inbox: &mut Vec<InboxEntry>, entry_id: u64) {
         inbox.retain(|e| e.id != entry_id);
-        self.active_toasts.retain(|t| t.entry_id != entry_id);
+        self.active_toasts.retain(|&id| id != entry_id);
         self.progress_entries.retain(|_, &mut v| v != entry_id);
         self.grouped_entries.retain(|_, &mut v| v != entry_id);
+    }
+
+    fn make_room(&mut self, inbox: &mut Vec<InboxEntry>) {
+        while inbox.len() >= MAX_INBOX {
+            let oldest = inbox
+                .iter()
+                .rev()
+                .find(|entry| entry.dismissable() && !self.active_toasts.contains(&entry.id));
+            let Some(id) = oldest.map(|entry| entry.id) else {
+                return;
+            };
+            self.forget_entry(inbox, id);
+        }
     }
 
     fn push_inbox(
@@ -986,6 +924,7 @@ impl NotificationState {
         progress: Option<(u64, u64)>,
         is_loading: bool,
     ) -> u64 {
+        self.make_room(inbox);
         let id = self.next_id;
         self.next_id += 1;
         inbox.insert(
@@ -1022,6 +961,7 @@ impl NotificationState {
 
         let is_loading = progress.is_some_and(|(current, total)| total == 0 || current < total);
 
+        self.make_room(inbox);
         let id = self.next_id;
         self.next_id += 1;
         inbox.insert(
@@ -1043,11 +983,7 @@ impl NotificationState {
             },
         );
 
-        if progress.is_some() {
-            self.ensure_progress_toast(id);
-        } else {
-            self.push_ephemeral_toast(id, MESSAGE_TOAST_TTL);
-        }
+        self.show_toast(id);
 
         id
     }
@@ -1069,29 +1005,10 @@ impl NotificationState {
         }
     }
 
-    fn push_ephemeral_toast(&mut self, entry_id: u64, ttl: Duration) {
-        let toast_id = self.next_id;
-        self.next_id += 1;
-        self.active_toasts.push(ActiveToast { toast_id, entry_id });
-        self.pending_timers.push(ToastDismissTimer {
-            toast_id,
-            entry_id,
-            after: ttl,
-        });
-    }
-
-    fn ensure_progress_toast(&mut self, entry_id: u64) {
-        if self
-            .active_toasts
-            .iter()
-            .any(|toast| toast.entry_id == entry_id)
-        {
-            return;
+    fn show_toast(&mut self, entry_id: u64) {
+        if !self.active_toasts.contains(&entry_id) {
+            self.active_toasts.push(entry_id);
         }
-
-        let toast_id = self.next_id;
-        self.next_id += 1;
-        self.active_toasts.push(ActiveToast { toast_id, entry_id });
     }
 
     fn handle_progress(
@@ -1122,7 +1039,7 @@ impl NotificationState {
         };
 
         self.update_inbox_entry(inbox, entry_id, label, body, progress, !done);
-        self.ensure_progress_toast(entry_id);
+        self.show_toast(entry_id);
 
         // The id->entry mapping is kept even once `done` so a later `ProgressComplete`
         // can convert this same card into its finished state
@@ -1145,10 +1062,10 @@ impl NotificationState {
             }
             // Progress ticks leave a hovered card read but its outcome is news
             self.mark_unread(inbox, entry_id);
-            self.ensure_progress_toast(entry_id);
+            self.show_toast(entry_id);
         } else {
             let entry_id = self.push_inbox(inbox, title, body, level, None, false);
-            self.push_ephemeral_toast(entry_id, MESSAGE_TOAST_TTL);
+            self.show_toast(entry_id);
         }
     }
 
@@ -1188,7 +1105,7 @@ impl NotificationState {
                 }
                 self.refresh_grouped_entry(inbox, session_id);
                 if let Some(&entry_id) = self.grouped_entries.get(&session_id) {
-                    self.ensure_progress_toast(entry_id);
+                    self.show_toast(entry_id);
                 }
             }
             GroupedProgressEvent::AddChild {
@@ -1213,7 +1130,7 @@ impl NotificationState {
                 }
                 self.refresh_grouped_entry(inbox, session_id);
                 if let Some(&entry_id) = self.grouped_entries.get(&session_id) {
-                    self.ensure_progress_toast(entry_id);
+                    self.show_toast(entry_id);
                 }
             }
             GroupedProgressEvent::UpdateChild {
@@ -1330,7 +1247,7 @@ impl NotificationState {
                 entry.toast_only = toast_only;
                 // Keeping it in `active_toasts` lets the loop arm a dismiss timer
                 // now that the entry is no longer loading
-                self.ensure_progress_toast(entry.id);
+                self.show_toast(entry.id);
             }
             None => {
                 self.push_custom(
@@ -1877,5 +1794,38 @@ mod grouped_abort_tests {
         });
         assert!(aborted.iter().all(|entry| entry.body != "Complete"));
         assert!(aborted.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod inbox_limit_tests {
+    use super::*;
+
+    fn spec(title: &str, progress: Option<(u64, u64)>) -> NotificationSpec {
+        NotificationSpec {
+            title: title.into(),
+            body: String::new(),
+            level: Level::Info,
+            icon: None,
+            progress,
+            actions: Vec::new(),
+            toast_only: false,
+        }
+    }
+
+    #[test]
+    fn a_full_inbox_drops_its_oldest_finished_entries() {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+        let loading = state.push_custom(&mut inbox, spec("loading", Some((1, 2))));
+        let shown = state.push_custom(&mut inbox, spec("shown", None));
+        for _ in 0..MAX_INBOX + 10 {
+            let id = state.push_custom(&mut inbox, spec("done", None));
+            state.expire_toast(&mut inbox, id);
+        }
+
+        assert_eq!(inbox.len(), MAX_INBOX);
+        assert!(inbox.iter().any(|entry| entry.id == loading));
+        assert!(inbox.iter().any(|entry| entry.id == shown));
     }
 }

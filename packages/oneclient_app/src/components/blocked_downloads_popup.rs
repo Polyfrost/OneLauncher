@@ -6,7 +6,7 @@ use notify::{Event, EventKind};
 use oneclient_content::modpacks::BlockedFile;
 
 use crate::components::{Button, Icon, IconType, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea};
-use crate::hooks::{use_dispatch, use_folder_watch, use_notifications_snapshot};
+use crate::hooks::{use_dispatch, use_folder_watch, use_notifications};
 use crate::i18n::{t, tf};
 use crate::notifications::{BlockedDownloads, BlockedTarget};
 use crate::routes::Route;
@@ -23,11 +23,16 @@ pub struct BlockedDownloadsPopup;
 
 impl Component for BlockedDownloadsPopup {
     fn render(&self) -> impl IntoElement {
-        let snapshot = use_notifications_snapshot();
+        let (open_cluster, blocked) = use_notifications(|app| {
+            (
+                app.notifications.open_cluster,
+                app.notifications.blocked_downloads.clone(),
+            )
+        });
         let dispatch = use_dispatch();
         let router = RouterContext::get();
 
-        use_side_effect_with_deps(&snapshot.open_cluster, move |requested| {
+        use_side_effect_with_deps(&open_cluster, move |requested| {
             if requested.is_none() {
                 return;
             }
@@ -36,7 +41,7 @@ impl Component for BlockedDownloadsPopup {
             }
         });
 
-        match snapshot.blocked_downloads {
+        match blocked {
             Some(blocked) => BlockedDownloadsDialog { blocked }.into_element(),
             None => rect().into_element(),
         }

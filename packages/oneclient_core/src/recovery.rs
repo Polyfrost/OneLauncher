@@ -9,6 +9,7 @@ use strum::IntoEnumIterator;
 
 use crate::LauncherResult;
 use crate::clusters::ClusterStage;
+use crate::settings::store::{load_settings, save_settings};
 use crate::state::LauncherState;
 use oneclient_cluster::encode_tags;
 use oneclient_cluster::profiles::create_profile_from_global;
@@ -24,6 +25,91 @@ const FILE_CONTENT_TYPES: [ContentType; 4] = [
     ContentType::Shader,
     ContentType::DataPack,
 ];
+
+#[derive(Debug, Clone)]
+pub struct ReplacedDatabase {
+    pub previous: Option<PathBuf>,
+    pub cloud_sync_stopped: bool,
+}
+
+pub async fn restore_database(
+    database: &Path,
+    snapshot: &Path,
+) -> LauncherResult<ReplacedDatabase> {
+    replace_and_unlink(database, || {
+        oneclient_db::backup::restore(database, snapshot)
+    })
+    .await
+}
+
+pub async fn reset_database(database: &Path) -> LauncherResult<ReplacedDatabase> {
+    replace_and_unlink(database, || oneclient_db::backup::reset(database)).await
+}
+
+async fn replace_and_unlink(
+    database: &Path,
+    replace: impl FnOnce() -> Result<Option<PathBuf>, oneclient_db::DbError>,
+) -> LauncherResult<ReplacedDatabase> {
+    let sync_dir = crate::sync::sync_dir()?;
+    let shares_dir = crate::sharing::sharing_dir()?;
+    let links = sync_dir.join("state.json");
+    let mut settings = load_settings(None).await;
+    let cloud_sync_stopped = match settings.cloud_sync {
+        Some(on) => on,
+        None => polyio::try_exists(&links).await?,
+    };
+    if settings.cloud_sync == Some(true) {
+        settings.cloud_sync = None;
+        save_settings(&settings).await?;
+    }
+    let previous = replace_database(
+        &[
+            links,
+            sync_dir.join("settings.json"),
+            shares_dir.join(crate::sharing::PUBLISHED_FILE),
+            shares_dir.join(crate::sharing::LINKED_FILE),
+        ],
+        database,
+        replace,
+    )?;
+    Ok(ReplacedDatabase {
+        previous,
+        cloud_sync_stopped,
+    })
+}
+
+fn replace_database(
+    keyed_by_cluster: &[PathBuf],
+    database: &Path,
+    replace: impl FnOnce() -> Result<Option<PathBuf>, oneclient_db::DbError>,
+) -> LauncherResult<Option<PathBuf>> {
+    let version = || {
+        let meta = std::fs::metadata(database).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    };
+    let before = version();
+    let stamp = chrono::Utc::now().timestamp_millis();
+    let mut moved = Vec::new();
+    let result = keyed_by_cluster
+        .iter()
+        .try_for_each(|file| {
+            if file.try_exists()? {
+                let aside = file.with_extension(format!("replaced-{stamp}.json"));
+                std::fs::rename(file, &aside)?;
+                moved.push((file, aside));
+            }
+            Ok(())
+        })
+        .and_then(|()| replace());
+    if result.is_err() && before.is_some() && version() == before {
+        for (file, aside) in moved {
+            if let Err(err) = std::fs::rename(&aside, file) {
+                tracing::error!(path = %aside.display(), error = %err, "could not put the file back");
+            }
+        }
+    }
+    Ok(result?)
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RecoveryReport {
@@ -569,4 +655,39 @@ async fn list_files(dir: &Path) -> LauncherResult<Vec<PathBuf>> {
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_the_database_forgets_which_cloud_copy_is_whose() {
+        let scratch = polyio::testing::ScratchDir::new("replace-database-sync");
+        let dir = scratch.path();
+        std::fs::write(dir.join("state.json"), "links").unwrap();
+        std::fs::write(dir.join("settings.json"), "left out").unwrap();
+        std::fs::write(dir.join("deleted.json"), "deleted").unwrap();
+
+        let database = dir.join("user_data.db");
+        std::fs::write(&database, "database").unwrap();
+
+        let keyed = [dir.join("state.json"), dir.join("settings.json")];
+        let untouched = replace_database(&keyed, &database, || Err(oneclient_db::DbError::NotFound));
+        assert!(untouched.is_err());
+        assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), b"links");
+
+        let half_done = replace_database(&keyed, &database, || {
+            std::fs::remove_file(&database)?;
+            Err(oneclient_db::DbError::NotFound)
+        });
+        assert!(half_done.is_err());
+        assert!(!dir.join("state.json").exists());
+        assert!(!dir.join("settings.json").exists());
+        assert!(dir.join("deleted.json").exists());
+        let kept = std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
+            std::fs::read(entry.path()).is_ok_and(|bytes| bytes == b"links")
+        });
+        assert!(kept);
+    }
 }

@@ -5,7 +5,7 @@ use oneclient_content::packages::{CachedPackageMeta, ProviderId};
 
 use crate::components::{Button, Icon, IconType, OverlayPopup, ScrollArea, TabBar, TabItem};
 use crate::hooks::{
-    package_meta_batch, use_dispatch, use_notifications_snapshot, use_package_meta_batch,
+    package_meta_batch, use_dispatch, use_notifications, use_package_meta_batch,
 };
 use crate::i18n::{t, tf};
 use crate::notifications::{ClusterUpdateItem, ClusterUpdateSummary};
@@ -91,11 +91,9 @@ pub struct ClusterUpdatePopup;
 
 impl Component for ClusterUpdatePopup {
     fn render(&self) -> impl IntoElement {
-        let snapshot = use_notifications_snapshot();
+        let summaries = use_notifications(|app| app.notifications.cluster_update.clone());
         let dispatch = use_dispatch();
         let active = use_state(|| UpdateTab::Updates);
-
-        let summaries = snapshot.cluster_update.clone();
 
         // Hooks must run unconditionally so query every provider before the early return below
         let all_items: Vec<&ClusterUpdateItem> = summaries

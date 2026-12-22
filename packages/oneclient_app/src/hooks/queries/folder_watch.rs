@@ -6,6 +6,8 @@ use freya::prelude::{spawn, use_hook};
 use notify::{Event, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
+use crate::launcher::off_ui_blocking;
+
 const WATCH_QUIET: Duration = Duration::from_millis(400);
 
 pub(crate) fn use_folder_watch(
@@ -63,7 +65,11 @@ async fn watch_folder(
     relevant: fn(&Path, &Event) -> bool,
     on_change: impl Fn(),
 ) -> notify::Result<()> {
-    std::fs::create_dir_all(folder)?;
+    off_ui_blocking({
+        let folder = folder.to_path_buf();
+        move || std::fs::create_dir_all(folder)
+    })
+    .await?;
 
     let root = folder.to_path_buf();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -79,7 +85,7 @@ async fn watch_folder(
 
     let mut children = HashSet::new();
     if watch_children {
-        sync_children(&mut watcher, folder, &mut children);
+        sync_children(&mut watcher, folder, &mut children).await;
     }
 
     let mut pending = false;
@@ -97,7 +103,7 @@ async fn watch_folder(
             () = quiet_period(pending) => {
                 pending = false;
                 if watch_children {
-                    sync_children(&mut watcher, folder, &mut children);
+                    sync_children(&mut watcher, folder, &mut children).await;
                 }
                 on_change();
             }
@@ -105,8 +111,8 @@ async fn watch_folder(
     }
 }
 
-fn sync_children(watcher: &mut impl Watcher, folder: &Path, watched: &mut HashSet<PathBuf>) {
-    let current: HashSet<PathBuf> = std::fs::read_dir(folder)
+fn subfolders(folder: &Path) -> HashSet<PathBuf> {
+    std::fs::read_dir(folder)
         .map(|entries| {
             entries
                 .flatten()
@@ -114,7 +120,16 @@ fn sync_children(watcher: &mut impl Watcher, folder: &Path, watched: &mut HashSe
                 .filter(|path| path.is_dir())
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+async fn sync_children(
+    watcher: &mut impl Watcher,
+    folder: &Path,
+    watched: &mut HashSet<PathBuf>,
+) {
+    let folder = folder.to_path_buf();
+    let current = off_ui_blocking(move || subfolders(&folder)).await;
 
     let mut paths = watcher.paths_mut();
     for gone in watched.difference(&current) {

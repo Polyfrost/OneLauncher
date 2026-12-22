@@ -15,7 +15,11 @@ pub enum SyncStatus {
     Synced,
     Pending,
     Syncing,
-    Conflict { revision: u64 },
+    Conflict {
+        revision: u64,
+        #[serde(default)]
+        interrupted: bool,
+    },
     Error { message: String },
 }
 
@@ -48,6 +52,8 @@ pub struct SyncEntry {
     pub probe: String,
     #[serde(default)]
     pub applying: bool,
+    #[serde(default)]
+    pub counts_large_files: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +168,7 @@ impl SyncLedger {
         for entry in &mut entries {
             if entry.account == account && entry.cluster_id == cluster_id && entry.probe != probe {
                 entry.probe.clone_from(&probe);
+                entry.counts_large_files = true;
                 changed = true;
             }
         }

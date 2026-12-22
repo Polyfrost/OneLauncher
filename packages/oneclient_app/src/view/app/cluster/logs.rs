@@ -14,7 +14,7 @@ use crate::components::{
 use crate::hooks::{
     ClusterLogsQuery, LogAction, UploadLogKeys, UseLogAction, UseUploadLog,
     invalidate_logs_queries, try_cluster_logs, try_log_content, use_cluster_logs, use_debounced,
-    use_dispatch, use_game_snapshot, use_log_action, use_log_content, use_overlay_claim_when,
+    use_dispatch, use_forget_log_on_close, use_game_snapshot, use_log_action, use_log_content, use_overlay_claim_when,
     use_upload_log,
 };
 use crate::i18n::{t, tf};
@@ -132,6 +132,7 @@ impl Component for ClusterLogs {
     fn render(&self) -> impl IntoElement {
         let cluster_id = self.cluster_id;
 
+        use_forget_log_on_close();
         let logs_query = use_cluster_logs(cluster_id);
         let upload = use_upload_log();
         let action = use_log_action();
@@ -200,7 +201,6 @@ impl Component for ClusterLogs {
             selected_path.clone(),
             level.read().to_level(),
             search_query,
-            None,
         );
 
         let Some(cluster) = use_cluster(cluster_id) else {

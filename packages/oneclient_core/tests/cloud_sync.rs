@@ -109,6 +109,35 @@ async fn add_jar(machine: &Machine, scratch: &Path, cluster_id: i64, name: &str)
     .unwrap();
 }
 
+async fn add_large_jar(machine: &Machine, scratch: &Path, cluster_id: i64) {
+    let path = scratch.join("large.jar");
+    let mut bytes = vec![7; 17 * 1024 * 1024];
+    bytes.extend(jar("large"));
+    std::fs::write(&path, bytes).unwrap();
+    PackageStore::import_local_files(
+        &[(path, ContentType::Mod)],
+        cluster_id,
+        &machine.state.services.content(),
+    )
+    .await
+    .unwrap();
+}
+
+fn on_big_stack<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn the_local_store_checks_revisions() {
     let scratch = polyio::testing::ScratchDir::new("sync-store-revisions");
@@ -169,18 +198,7 @@ async fn the_local_store_checks_revisions() {
 
 #[test]
 fn instances_sync_between_two_machines() {
-    std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(two_machines());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    on_big_stack(two_machines);
 }
 
 async fn two_machines() {
@@ -264,11 +282,17 @@ async fn two_machines() {
     );
     assert_eq!(
         b.sync.sync_cluster(&b.state, &account, on_b).await.unwrap(),
-        SyncOutcome::Conflict { revision: 3 }
+        SyncOutcome::Conflict {
+            revision: 3,
+            interrupted: false,
+        }
     );
     assert_eq!(
         b.status(&account, on_b).await,
-        Some(SyncStatus::Conflict { revision: 3 })
+        Some(SyncStatus::Conflict {
+            revision: 3,
+            interrupted: false,
+        })
     );
     assert_eq!(b.read(on_b, "options.txt").await, b"fov:b");
 
@@ -350,18 +374,7 @@ async fn two_machines() {
 
 #[test]
 fn left_out_settings_stay_on_each_machine() {
-    std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(left_out_settings());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    on_big_stack(left_out_settings);
 }
 
 async fn left_out_settings() {
@@ -420,18 +433,7 @@ async fn left_out_settings() {
 
 #[test]
 fn left_out_embedded_files_are_not_exported() {
-    std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(left_out_embedded_files());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    on_big_stack(left_out_embedded_files);
 }
 
 async fn left_out_embedded_files() {
@@ -470,19 +472,8 @@ async fn left_out_embedded_files() {
 }
 
 #[test]
-fn an_interrupted_pull_is_finished_by_the_next_sync() {
-    std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(interrupted_pull());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+fn an_interrupted_pull_asks_which_copy_to_keep() {
+    on_big_stack(interrupted_pull);
 }
 
 async fn interrupted_pull() {
@@ -502,12 +493,21 @@ async fn interrupted_pull() {
     let mut entry = ledger.find(account.id, on_a).await.unwrap().unwrap();
     entry.applying = true;
     ledger.upsert(entry).await.unwrap();
-    a.write(on_a, "options.txt", b"fov:half").await;
+    a.write(on_a, "options.txt", b"fov:edited").await;
 
     assert!(matches!(
         a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap(),
-        SyncOutcome::Pulled { .. }
+        SyncOutcome::Conflict {
+            interrupted: true,
+            ..
+        }
     ));
+    assert_eq!(a.read(on_a, "options.txt").await, b"fov:edited");
+
+    a.sync
+        .resolve(&a.state, &account, on_a, Resolution::KeepCloud)
+        .await
+        .unwrap();
     assert_eq!(a.read(on_a, "options.txt").await, b"fov:cloud");
     assert_eq!(
         a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap(),
@@ -517,18 +517,7 @@ async fn interrupted_pull() {
 
 #[test]
 fn only_changes_worth_syncing_are_noticed() {
-    std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(noticed_changes());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    on_big_stack(noticed_changes);
 }
 
 async fn noticed_changes() {
@@ -556,17 +545,7 @@ async fn noticed_changes() {
     a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap();
     assert_eq!(probe().await, before, "playing alone changes nothing");
 
-    let path = scratch.path().join("large.jar");
-    let mut bytes = vec![7; 17 * 1024 * 1024];
-    bytes.extend(jar("large"));
-    std::fs::write(&path, bytes).unwrap();
-    PackageStore::import_local_files(
-        &[(path, ContentType::Mod)],
-        on_a,
-        &a.state.services.content(),
-    )
-    .await
-    .unwrap();
+    add_large_jar(&a, scratch.path(), on_a).await;
     assert_eq!(
         a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap(),
         SyncOutcome::Pushed { revision: 2 }
@@ -575,18 +554,7 @@ async fn noticed_changes() {
 
 #[test]
 fn a_damaged_sync_file_stops_syncing() {
-    std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(damaged_sync_file());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    on_big_stack(damaged_sync_file);
 }
 
 async fn damaged_sync_file() {
@@ -606,4 +574,158 @@ async fn damaged_sync_file() {
     assert!(a.sync.sync_all(&a.state, &account).await.is_err());
     assert_eq!(std::fs::read(&state_file).unwrap(), b"[{");
     assert_eq!(a.state.clusters.list().await.unwrap().len(), 1);
+}
+
+#[test]
+fn damaged_sync_settings_install_nothing() {
+    on_big_stack(damaged_sync_settings);
+}
+
+async fn damaged_sync_settings() {
+    let scratch = polyio::testing::ScratchDir::new("sync-damaged-settings");
+    let cloud = scratch.path().join("cloud");
+    let a = Machine::new(scratch.path(), &cloud, "machine-a").await;
+    let b = Machine::new(scratch.path(), &cloud, "machine-b").await;
+    let account = SyncAccount {
+        id: Uuid::new_v4(),
+        name: "Steve".into(),
+        token: None,
+    };
+    let on_a = create_instance(&a, "Pack").await;
+    a.sync.enable(&a.state, &account, on_a).await.unwrap();
+    let dir = scratch.path().join("machine-b");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("settings.json"), b"{").unwrap();
+
+    assert!(b.sync.sync_all(&b.state, &account).await.is_err());
+    assert!(b.state.clusters.list().await.unwrap().is_empty());
+}
+
+#[test]
+fn an_old_fingerprint_does_not_cause_a_conflict() {
+    on_big_stack(old_fingerprint);
+}
+
+async fn old_fingerprint() {
+    let scratch = polyio::testing::ScratchDir::new("sync-old-fingerprint");
+    let cloud = scratch.path().join("cloud");
+    let a = Machine::new(scratch.path(), &cloud, "machine-a").await;
+    let b = Machine::new(scratch.path(), &cloud, "machine-b").await;
+    let account = SyncAccount {
+        id: Uuid::new_v4(),
+        name: "Steve".into(),
+        token: None,
+    };
+    let on_a = create_instance(&a, "Pack").await;
+    add_large_jar(&a, scratch.path(), on_a).await;
+    a.sync.enable(&a.state, &account, on_a).await.unwrap();
+    let on_b = b.sync.sync_all(&b.state, &account).await.unwrap().created[0];
+
+    let ledger = b.sync.ledger();
+    let mut entry = ledger.find(account.id, on_b).await.unwrap().unwrap();
+    let payload = scratch.path().join("payload.mrpack");
+    b.sync
+        .store()
+        .download(&account, &entry.remote, &payload)
+        .await
+        .unwrap();
+    let old = oneclient_core::sync::legacy_fingerprint(&payload)
+        .await
+        .unwrap();
+    assert_ne!(old, entry.fingerprint);
+    entry.fingerprint = old;
+    entry.counts_large_files = false;
+    ledger.upsert(entry).await.unwrap();
+
+    a.write(on_a, "options.txt", b"fov:new").await;
+    a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap();
+    assert!(matches!(
+        b.sync.sync_cluster(&b.state, &account, on_b).await.unwrap(),
+        SyncOutcome::Pulled { .. }
+    ));
+    assert_eq!(b.read(on_b, "options.txt").await, b"fov:new");
+}
+
+#[test]
+fn a_full_sync_lets_a_queued_sync_go_first() {
+    on_big_stack(queued_sync);
+}
+
+async fn queued_sync() {
+    let scratch = polyio::testing::ScratchDir::new("cloud-sync-queued");
+    let machine = Machine::new(scratch.path(), &scratch.path().join("cloud"), "a").await;
+    let account = SyncAccount {
+        id: Uuid::new_v4(),
+        name: "Steve".into(),
+        token: None,
+    };
+    let cluster = create_instance(&machine, "Pack").await;
+    machine.write(cluster, "options.txt", b"fov:0.5").await;
+    machine
+        .sync
+        .enable(&machine.state, &account, cluster)
+        .await
+        .unwrap();
+    machine.write(cluster, "options.txt", b"fov:0.9").await;
+
+    let (full, late, queued) = tokio::join!(
+        machine.sync.sync_all(&machine.state, &account),
+        machine.sync.sync_cluster_by(
+            &machine.state,
+            &account,
+            cluster,
+            tokio::time::Instant::now()
+        ),
+        machine.sync.sync_cluster(&machine.state, &account, cluster),
+    );
+    let report = full.unwrap();
+
+    assert!(late.is_err());
+    assert!(matches!(queued.unwrap(), SyncOutcome::Pushed { .. }));
+    assert!(report.pulled.is_empty());
+    assert!(report.conflicts.is_empty());
+    assert!(report.removed.is_empty());
+    assert!(report.failed.is_empty());
+}
+
+#[test]
+fn a_large_mod_the_old_version_missed_is_not_removed() {
+    on_big_stack(missed_large_mod);
+}
+
+async fn missed_large_mod() {
+    let scratch = polyio::testing::ScratchDir::new("sync-missed-large-mod");
+    let cloud = scratch.path().join("cloud");
+    let a = Machine::new(scratch.path(), &cloud, "machine-a").await;
+    let b = Machine::new(scratch.path(), &cloud, "machine-b").await;
+    let account = SyncAccount {
+        id: Uuid::new_v4(),
+        name: "Steve".into(),
+        token: None,
+    };
+    let on_a = create_instance(&a, "Pack").await;
+    a.sync.enable(&a.state, &account, on_a).await.unwrap();
+    let on_b = b.sync.sync_all(&b.state, &account).await.unwrap().created[0];
+
+    let ledger = b.sync.ledger();
+    let mut entry = ledger.find(account.id, on_b).await.unwrap().unwrap();
+    entry.counts_large_files = false;
+    ledger.upsert(entry).await.unwrap();
+    add_large_jar(&b, scratch.path(), on_b).await;
+    let mods = b.mods(on_b).await;
+    a.write(on_a, "options.txt", b"fov:new").await;
+    a.sync.sync_cluster(&a.state, &account, on_a).await.unwrap();
+
+    for _ in 0..2 {
+        assert!(matches!(
+            b.sync.sync_cluster(&b.state, &account, on_b).await.unwrap(),
+            SyncOutcome::Conflict {
+                interrupted: false,
+                ..
+            }
+        ));
+        assert_eq!(b.mods(on_b).await, mods);
+    }
+    let entry = ledger.find(account.id, on_b).await.unwrap().unwrap();
+    assert!(entry.counts_large_files);
 }

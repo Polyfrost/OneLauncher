@@ -34,8 +34,8 @@ use crate::state::LauncherState;
 
 pub const SHARE_DIR_ENV: &str = "ONECLIENT_SHARE_DIR";
 
-const PUBLISHED_FILE: &str = "published.json";
-const LINKED_FILE: &str = "linked.json";
+pub(crate) const PUBLISHED_FILE: &str = "published.json";
+pub(crate) const LINKED_FILE: &str = "linked.json";
 
 const INDEX_ENTRY: &str = "modrinth.index.json";
 

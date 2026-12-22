@@ -6,17 +6,15 @@ use oneclient_db::models::{ClusterId, ClusterKind};
 use std::path::PathBuf;
 
 use super::bundles::{
-    AvailableBundlesQuery, BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery,
-    ImportedModpacksQuery, ModpackSourcesQuery,
+    AvailableBundlesQuery, BundleOverridesQuery, BundlesWithStatusQuery, ImportedModpacksQuery,
+    ModpackSourcesQuery,
 };
 use super::cluster_content::{
     ClusterContentQuery, FolderPacksQuery, MigratableRoutesQuery, ShadowedModsQuery,
 };
 use super::clusters::{ListClustersQuery, SharedGroupsQuery};
 use super::package_updates::PackageUpdatesQuery;
-use super::settings_profiles::{
-    ClusterProfileQuery, ClusterSettingsQuery, GameProfileQuery, ListNamedProfilesQuery,
-};
+use super::settings_profiles::GameProfileQuery;
 use crate::i18n::{t, tf};
 
 async fn timed(step: &'static str, fut: impl std::future::Future<Output = ()>) {
@@ -70,11 +68,6 @@ pub async fn invalidate_cluster_queries() {
     timed(
         "clusters",
         QueriesStorage::<ListClustersQuery>::invalidate_all(),
-    )
-    .await;
-    timed(
-        "bundle_updates",
-        QueriesStorage::<BundleUpdatesQuery>::invalidate_all(),
     )
     .await;
     timed(
@@ -133,11 +126,6 @@ async fn invalidate_enabled_flag_queries() {
         QueriesStorage::<BundlesWithStatusQuery>::invalidate_all(),
     )
     .await;
-    timed(
-        "bundle_updates",
-        QueriesStorage::<BundleUpdatesQuery>::invalidate_all(),
-    )
-    .await;
 }
 
 pub async fn invalidate_after_cli() {
@@ -149,14 +137,11 @@ pub async fn invalidate_after_cli() {
     super::storage::invalidate_storage_queries().await;
     super::storage::invalidate_leftovers_queries().await;
     super::worlds::invalidate_all_world_queries().await;
-    super::auth::invalidate_auth_queries(None).await;
+    super::auth::invalidate_auth_queries().await;
 }
 
 pub async fn invalidate_profile_queries() {
-    QueriesStorage::<ListNamedProfilesQuery>::invalidate_all().await;
     QueriesStorage::<GameProfileQuery>::invalidate_all().await;
-    QueriesStorage::<ClusterProfileQuery>::invalidate_all().await;
-    QueriesStorage::<ClusterSettingsQuery>::invalidate_all().await;
     QueriesStorage::<ListClustersQuery>::invalidate_all().await;
 }
 
@@ -927,7 +912,6 @@ impl MutationCapability for ClusterMutation {
                         .events
                         .signal(oneclient_events::Signal::ClustersChanged);
                     invalidate_profile_queries().await;
-                    invalidate_cluster_queries().await;
                     match outcome {
                         Ok(report) => {
                             notify_reset(services, &report);

@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
+use freya::prelude::use_drop;
 use freya::query::{
     Mutation, MutationCapability, QueriesStorage, Query, QueryCapability, UseMutation, UseQuery,
     use_mutation, use_query,
@@ -8,6 +10,7 @@ use freya::query::{
 use oneclient_core::{
     LauncherError, LogFileInfo, LogLevel, LogTrim, MclogsUploadResponse, ReadOptions,
 };
+use tokio::sync::Mutex;
 
 use crate::launcher::{off_ui, off_ui_blocking};
 
@@ -36,13 +39,81 @@ pub struct LogContentKeys {
     pub path: PathBuf,
     pub level: Option<LogLevel>,
     pub search: Option<String>,
-    pub max_lines: Option<usize>,
 }
+
+type LogLines = Vec<(LogLevel, Arc<str>)>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogContent {
     pub lines: Arc<Vec<Arc<str>>>,
     pub numbers: Arc<Vec<usize>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct LogVersion {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+static LAST_READ: Mutex<Option<(LogVersion, Arc<LogLines>)>> = Mutex::const_new(None);
+
+async fn read_lines(path: PathBuf) -> Result<Arc<LogLines>, LauncherError> {
+    let mut last_read = LAST_READ.lock().await;
+    let version = tokio::fs::metadata(&path)
+        .await
+        .ok()
+        .map(|meta| LogVersion {
+            path: path.clone(),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        });
+    if let Some((last, lines)) = &*last_read
+        && version.as_ref() == Some(last)
+    {
+        return Ok(lines.clone());
+    }
+    *last_read = None;
+    let lines: Arc<LogLines> = Arc::new(
+        oneclient_core::read_log_at(&path, &ReadOptions::default())
+            .await?
+            .into_iter()
+            .map(|line| (line.level, line.text.into()))
+            .collect(),
+    );
+    *last_read = version.map(|version| (version, lines.clone()));
+    Ok(lines)
+}
+
+pub fn use_forget_log_on_close() {
+    use_drop(|| {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async { *LAST_READ.lock().await = None });
+        }
+    });
+}
+
+fn filter_lines(
+    source: &LogLines,
+    level: Option<LogLevel>,
+    search: Option<&str>,
+) -> LogContent {
+    let needle = search.map(str::to_lowercase);
+    let (numbers, lines): (Vec<_>, Vec<_>) = source
+        .iter()
+        .enumerate()
+        .filter(|(_, (line_level, _))| level.is_none_or(|level| level == *line_level))
+        .filter(|(_, (_, text))| {
+            needle
+                .as_ref()
+                .is_none_or(|needle| text.to_lowercase().contains(needle))
+        })
+        .map(|(index, (_, text))| (index + 1, text.clone()))
+        .unzip();
+    LogContent {
+        lines: Arc::new(lines),
+        numbers: Arc::new(numbers),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,20 +128,16 @@ impl QueryCapability for LogContentQuery {
         if keys.path.as_os_str().is_empty() {
             return Ok(LogContent::default());
         }
-        let path = keys.path.clone();
-        let options = ReadOptions {
-            level_filter: keys.level,
-            search: keys.search.clone(),
-            max_lines: keys.max_lines,
-        };
-        Ok(off_ui(async move {
-            let lines = oneclient_core::read_log_at(&path, &options).await?;
-            Ok::<_, LauncherError>(LogContent {
-                numbers: Arc::new(lines.iter().map(|line| line.number).collect()),
-                lines: Arc::new(lines.into_iter().map(|line| line.text.into()).collect()),
-            })
+        let LogContentKeys {
+            path,
+            level,
+            search,
+        } = keys.clone();
+        off_ui(async move {
+            let source = read_lines(path).await?;
+            Ok(filter_lines(&source, level, search.as_deref()))
         })
-        .await?)
+        .await
     }
 }
 
@@ -82,17 +149,16 @@ pub fn use_log_content(
     path: PathBuf,
     level: Option<LogLevel>,
     search: Option<String>,
-    max_lines: Option<usize>,
 ) -> UseQuery<LogContentQuery> {
-    use_query(Query::new(
+    let query = Query::new(
         LogContentKeys {
             path,
             level,
             search,
-            max_lines,
         },
         LogContentQuery,
-    ))
+    );
+    use_query(query.clean_time(Duration::ZERO))
 }
 
 pub fn try_cluster_logs(query: &UseQuery<ClusterLogsQuery>) -> Option<Vec<LogFileInfo>> {
@@ -169,4 +235,25 @@ pub type UseLogAction = UseMutation<LogActionMutation>;
 
 pub fn use_log_action() -> UseLogAction {
     use_mutation(Mutation::new(LogActionMutation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_logs_keep_their_line_numbers() {
+        let source = vec![
+            (LogLevel::Info, Arc::from("ready")),
+            (LogLevel::Warn, Arc::from("First needle")),
+            (LogLevel::Warn, Arc::from("other")),
+            (LogLevel::Info, Arc::from("second NEEDLE")),
+        ];
+        let numbers = |level, search| (*filter_lines(&source, level, search).numbers).clone();
+
+        assert_eq!(numbers(None, None), [1, 2, 3, 4]);
+        assert_eq!(numbers(Some(LogLevel::Warn), None), [2, 3]);
+        assert_eq!(numbers(None, Some("Needle")), [2, 4]);
+        assert_eq!(numbers(Some(LogLevel::Warn), Some("needle")), [2]);
+    }
 }

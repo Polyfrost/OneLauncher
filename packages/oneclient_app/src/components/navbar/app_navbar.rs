@@ -11,9 +11,10 @@ use crate::{
     hooks::{
         settled_or_loading, try_default_account, use_active_cluster_id, use_browser_type,
         use_chat_allowed, use_chat_unread, use_clusters, use_current_account, use_dispatch,
-        use_notifications_snapshot,
+        use_notifications,
     },
     i18n::t,
+    notifications::NotificationState,
     theme,
     utils::default_cluster,
 };
@@ -321,7 +322,7 @@ impl Component for NavbarRight {
         let foreground = self.over_art.then(theme::colors::on_art);
         let current_account = use_current_account();
         let dispatch = use_dispatch();
-        let unread = use_notifications_snapshot().unread_count();
+        let unread = use_notifications(|app| NotificationState::unread_count(&app.inbox));
         let unread_chats = use_chat_unread();
         let chat_allowed = use_chat_allowed();
 

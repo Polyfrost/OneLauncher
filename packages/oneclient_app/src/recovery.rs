@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
 use freya::prelude::spawn_global;
+use oneclient_core::recovery::ReplacedDatabase;
 
 use crate::hooks::Actions;
 use crate::i18n::{t, tf};
-use crate::launcher::off_ui_blocking;
+use crate::launcher::off_ui;
 
 pub fn database_path() -> Option<PathBuf> {
     oneclient_common::paths::database_file().ok()
@@ -33,8 +34,12 @@ pub fn restore_latest(actions: &Actions) {
 
     let actions = actions.clone();
     spawn_global(async move {
-        match off_ui_blocking(move || oneclient_db::backup::restore(&path, &snapshot)).await {
-            Ok(_) => retry(&actions),
+        match off_ui(async move {
+            oneclient_core::recovery::restore_database(&path, &snapshot).await
+        })
+        .await
+        {
+            Ok(replaced) => restart(&actions, &replaced),
             Err(err) => set_error(&actions, tf("oneclient.recovery.restore_failed", &[&err])),
         }
     });
@@ -45,16 +50,24 @@ pub fn reset(actions: &Actions) {
 
     let actions = actions.clone();
     spawn_global(async move {
-        match off_ui_blocking(move || oneclient_db::backup::reset(&path)).await {
-            Ok(_) => retry(&actions),
+        match off_ui(async move { oneclient_core::recovery::reset_database(&path).await }).await {
+            Ok(replaced) => restart(&actions, &replaced),
             Err(err) => set_error(&actions, tf("oneclient.recovery.reset_failed", &[&err])),
         }
     });
 }
 
-fn retry(actions: &Actions) {
+fn restart(actions: &Actions, replaced: &ReplacedDatabase) {
+    if replaced.cloud_sync_stopped {
+        actions
+            .notify(t("oneclient.recovery.cloud_sync_off.title"))
+            .body(t("oneclient.recovery.cloud_sync_off.body"))
+            .send();
+    }
+
     let station = actions.station();
     let events = actions.events();
+    let actions = actions.clone();
 
     {
         let mut guard = station
@@ -65,8 +78,9 @@ fn retry(actions: &Actions) {
     }
 
     spawn_global(async move {
-        if let Err(err) = crate::events::start_launcher(station, events).await {
-            crate::events::report_startup_failure(&station, &err);
+        match crate::events::start_launcher(station, events).await {
+            Ok(()) => actions.after_startup(),
+            Err(err) => crate::events::report_startup_failure(&station, &err),
         }
     });
 }

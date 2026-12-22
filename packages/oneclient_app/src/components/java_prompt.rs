@@ -3,7 +3,8 @@ use oneclient_events::Answer;
 use oneclient_java::{JAVA_CHOICE_DOWNLOAD, JAVA_CHOICE_FOLDER, JavaVendor};
 
 use crate::components::{Button, Icon, IconType, JavaInstallManager, OverlayPopup};
-use crate::hooks::{use_dispatch, use_notifications_snapshot};
+use crate::events::prompt_view;
+use crate::hooks::{use_dispatch, use_notifications};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -14,11 +15,11 @@ pub struct JavaPromptOverlay;
 impl Component for JavaPromptOverlay {
     fn render(&self) -> impl IntoElement {
         // Hooks must run unconditionally before any early return to keep the hook count stable
-        let snapshot = use_notifications_snapshot();
+        let pending_prompt = use_notifications(prompt_view);
         let dispatch = use_dispatch();
         let mut show_manager = use_state(|| false);
 
-        let Some(prompt) = snapshot.pending_prompt.clone() else {
+        let Some(prompt) = pending_prompt else {
             return rect().into_element();
         };
 

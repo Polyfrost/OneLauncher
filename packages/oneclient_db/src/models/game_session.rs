@@ -29,7 +29,6 @@ pub struct UnfinishedSession {
     pub started_at: String,
     pub pid: Option<i64>,
     pub pid_started_at: Option<i64>,
-    pub java_path: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow)]

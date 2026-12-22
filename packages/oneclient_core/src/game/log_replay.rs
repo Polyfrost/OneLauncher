@@ -5,9 +5,7 @@
 use std::io::BufRead;
 
 use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use oneclient_java::MissingJavaFile;
 
-use super::diagnosis::missing_java_file;
 use super::session::{ServerJoin, parse_server_join};
 
 /// A backwards jump larger than this means the clock wrapped past midnight
@@ -26,7 +24,7 @@ const LEAVE_MARKERS: &[&str] = &[
 ];
 
 /// Clean-shutdown marker its timestamp is the truest exit time available
-pub(crate) const STOP_MARKER: &str = "Stopping!";
+const STOP_MARKER: &str = "Stopping!";
 
 pub(crate) fn parse_log_time(line: &str) -> Option<NaiveTime> {
     let stamp = line.strip_prefix('[')?.split(']').next()?.trim();
@@ -110,7 +108,6 @@ pub(crate) struct LogReplay {
     pub last_activity: Option<DateTime<Utc>>,
     pub stopped_at: Option<DateTime<Utc>>,
     pub servers: Vec<ServerSpan>,
-    pub missing_java: Option<MissingJavaFile>,
 }
 
 pub(crate) fn replay(mut reader: impl BufRead, started_at: DateTime<Utc>) -> LogReplay {
@@ -132,10 +129,6 @@ pub(crate) fn replay(mut reader: impl BufRead, started_at: DateTime<Utc>) -> Log
         if let Some(time) = parse_log_time(line) {
             now = clock.absolute(time);
             out.last_activity = Some(now);
-        }
-
-        if out.missing_java.is_none() {
-            out.missing_java = missing_java_file(line);
         }
 
         if let Some(ServerJoin { host, port }) = parse_server_join(line) {
@@ -301,21 +294,6 @@ mod tests {
         assert!(out.servers.is_empty());
         assert!(out.last_activity.is_none());
         assert!(out.stopped_at.is_none());
-    }
-
-    #[test]
-    fn keeps_the_first_missing_java_library() {
-        let log = "\
-[12:30:00] [main/ERROR]: Uncaught exception in thread \"main\"
-java.lang.UnsatisfiedLinkError: no extnet in system library path: /java/jdk-25/bin
-java.lang.UnsatisfiedLinkError: no net in system library path: /java/jdk-25/bin
-";
-        let out = replay(log.as_bytes(), anchor());
-        assert_eq!(
-            out.missing_java,
-            missing_java_file(log.lines().nth(1).unwrap())
-        );
-        assert!(out.missing_java.is_some());
     }
 
     #[test]

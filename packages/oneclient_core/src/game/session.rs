@@ -120,18 +120,12 @@ impl SessionRecorder {
     /// Without this a launcher restart cannot tell a live game from one that
     /// exited unobserved
     #[tracing::instrument(skip(self), level = "debug")]
-    pub(crate) async fn record_process(
-        &self,
-        pid: u32,
-        pid_started_at: Option<u64>,
-        java_path: &str,
-    ) {
+    pub(crate) async fn record_process(&self, pid: u32, pid_started_at: Option<u64>) {
         if let Err(err) = session_dao::set_session_process(
             &self.db,
             &self.session_started_at,
             Some(i64::from(pid)),
             pid_started_at.map(|t| t as i64),
-            java_path,
         )
         .await
         {

@@ -50,7 +50,7 @@ pub struct JavaService {
     net: RequestClient,
     events: EventBus,
     no_fixed_package: Mutex<BTreeSet<(String, u32, String)>>,
-    repaired: Mutex<BTreeSet<String>>,
+    repaired: Mutex<BTreeSet<(String, String)>>,
 }
 
 impl JavaService {
@@ -240,7 +240,7 @@ impl JavaService {
         if self
             .repaired
             .lock()
-            .is_ok_and(|repaired| repaired.contains(absolute_path))
+            .is_ok_and(|repaired| repaired.contains(&(absolute_path.to_string(), missing.name())))
         {
             return Err(JavaError::StillDamaged {
                 path: absolute_path.to_string(),
@@ -256,18 +256,24 @@ impl JavaService {
         let fresh = self.reinstall(&runtime).await?;
 
         if let Ok(mut repaired) = self.repaired.lock() {
-            repaired.insert(absolute_path.to_string());
-            repaired.insert(fresh.absolute_path.clone());
+            repaired.insert((absolute_path.to_string(), missing.name()));
+            repaired.insert((fresh.absolute_path.clone(), missing.name()));
         }
 
         Ok(Some(fresh))
     }
 
     #[cfg(test)]
-    pub(crate) fn mark_repaired(&self, absolute_path: &str) {
+    pub(crate) fn mark_repaired(&self, absolute_path: &str, file: &str) {
         if let Ok(mut repaired) = self.repaired.lock() {
-            repaired.insert(absolute_path.to_string());
+            repaired.insert((absolute_path.to_string(), file.to_string()));
         }
+    }
+
+    /// Drops the record only, the files stay on disk
+    pub async fn forget_runtime(&self, absolute_path: &str) -> JavaResult<()> {
+        self.store.delete_by_path(absolute_path).await?;
+        Ok(())
     }
 
     #[tracing::instrument(skip(self, runtime), fields(path = %runtime.absolute_path))]

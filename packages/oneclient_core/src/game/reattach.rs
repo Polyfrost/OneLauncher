@@ -10,9 +10,7 @@ use oneclient_db::dao::game_session as session_dao;
 use oneclient_db::models::UnfinishedSession;
 
 use crate::clusters::Cluster;
-use crate::game::launch::{
-    Exit, GRACEFUL_STOP_TIMEOUT, SessionEnd, finalize_session, repair_damaged_java,
-};
+use crate::game::launch::{Exit, GRACEFUL_STOP_TIMEOUT, SessionEnd, finalize_session};
 use crate::game::log_replay::{self, LogReplay, ServerSpan};
 use crate::game::process::{force_kill, is_process_alive, request_close};
 use crate::game::session::SessionRecorder;
@@ -214,19 +212,13 @@ async fn readopt(
     let state = Arc::clone(state);
 
     tokio::spawn(async move {
-        let killed = tokio::select! {
-            () = wait_for_exit(pid, pid_started_at) => false,
-            _ = kill_rx => {
-                stop_process(pid, pid_started_at).await;
-                true
-            }
-        };
+        tokio::select! {
+            () = wait_for_exit(pid, pid_started_at) => {}
+            _ = kill_rx => stop_process(pid, pid_started_at).await,
+        }
 
         tail.stop().await;
 
-        let missing_java = crash_watch
-            .missing_java_file()
-            .filter(|_| !killed && !crash_watch.stopped());
         finalize_session(
             &state,
             &cluster,
@@ -246,10 +238,6 @@ async fn readopt(
             },
         )
         .await;
-
-        if let (Some(missing), Some(java_path)) = (missing_java, session.java_path) {
-            repair_damaged_java(&state, &java_path, &missing).await;
-        }
     });
 }
 
@@ -354,13 +342,6 @@ async fn reconcile(
         },
     )
     .await;
-
-    if replay.stopped_at.is_none()
-        && let (Some(missing), Some(java_path)) = (replay.missing_java, session.java_path)
-    {
-        let state = Arc::clone(state);
-        tokio::spawn(async move { repair_damaged_java(&state, &java_path, &missing).await });
-    }
 }
 
 /// Returns the `joined_at` of a span still left open for the caller to close

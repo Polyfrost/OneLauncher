@@ -144,6 +144,7 @@ impl JavaRuntimeProvider for MojangRuntimeProvider {
         events: &EventBus,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<PathBuf> {
+        let _installing = crate::install::INSTALLS.lock().await;
         let name = polyio::sanitize_path(&package.name);
         let java_dir = paths::java_dir()?;
         let root = java_dir.join(&name);

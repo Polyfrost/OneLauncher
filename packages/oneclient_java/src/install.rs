@@ -8,6 +8,8 @@ use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
 use oneclient_net::RequestClient;
 use oneclient_net::ResponseNotifyOptions;
 
+pub(crate) static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tracing::instrument(level = "debug", skip(net, events, progress))]
 pub async fn install_package(
     package: &JavaPackage,
@@ -15,7 +17,6 @@ pub async fn install_package(
     events: &EventBus,
     progress: Option<&GroupedProgressSession>,
 ) -> JavaResult<PathBuf> {
-    static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _installing = INSTALLS.lock().await;
 
     let java_dir = paths::java_dir()?;
@@ -310,15 +311,6 @@ pub fn is_launcher_managed(executable: &Path) -> bool {
 }
 
 #[must_use]
-pub fn same_install(a: &Path, b: &Path) -> bool {
-    a == b
-        || matches!(
-            (managed_install_root(a), managed_install_root(b)),
-            (Ok(Some(a)), Ok(Some(b))) if a == b
-        )
-}
-
-#[must_use]
 pub(crate) fn installed_vendor(executable: &Path) -> Option<crate::vendors::JavaVendor> {
     let root = managed_install_root(executable).ok()??;
     let name = root.file_name()?.to_str()?;
@@ -561,18 +553,6 @@ mod tests {
         assert!(!java_dir.join("zulu21-corrupt.extracting").exists());
         assert!(!java_dir.join("zulu21-corrupt.zip").exists());
         std::fs::remove_dir_all(&existing).unwrap();
-    }
-
-    #[test]
-    fn executables_in_one_install_share_it() {
-        let java_dir = java_dir();
-        let (_, java) = install_runtime(&java_dir);
-        let javaw = java.with_file_name("javaw");
-        std::fs::write(&javaw, b"").unwrap();
-        let (_, other) = install_runtime(&java_dir);
-
-        assert!(same_install(&java, &javaw));
-        assert!(!same_install(&java, &other));
     }
 
     #[test]
@@ -848,7 +828,7 @@ mod tests {
         let (install, executable) = install_runtime(&java_dir);
         let runtime = runtime_at(&executable, crate::vendors::JavaVendor::Microsoft);
         let (service, store) = service_with(&runtime).await;
-        service.mark_repaired(&runtime.absolute_path);
+        service.mark_repaired(&runtime.absolute_path, "awt");
 
         let result = service
             .repair_damaged(&runtime.absolute_path, &missing_library("awt"))

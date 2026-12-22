@@ -67,17 +67,15 @@ pub async fn set_session_process(
     started_at: &str,
     pid: Option<i64>,
     pid_started_at: Option<i64>,
-    java_path: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
         r#"
 		UPDATE game_sessions
-		SET pid = ?, pid_started_at = ?, java_path = ?
+		SET pid = ?, pid_started_at = ?
 		WHERE started_at = ?
 		"#,
         pid,
         pid_started_at,
-        java_path,
         started_at
     )
     .execute(pool)
@@ -89,7 +87,7 @@ pub async fn unfinished_sessions(pool: &SqlitePool) -> Result<Vec<UnfinishedSess
     sqlx::query_as!(
         UnfinishedSession,
         r#"
-		SELECT cluster_id, started_at, pid, pid_started_at, java_path
+		SELECT cluster_id, started_at, pid, pid_started_at
 		FROM game_sessions
 		WHERE ended_at IS NULL
 		ORDER BY started_at ASC
@@ -299,43 +297,4 @@ pub async fn session_servers_for_cluster(
     )
     .fetch_all(pool)
     .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn an_unfinished_session_remembers_its_java() {
-        let pool = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        sqlx::migrate!().run(&pool).await.expect("migrations run");
-        sqlx::query("INSERT INTO clusters (id, name, folder_name) VALUES (1, 'test', 'test')")
-            .execute(&pool)
-            .await
-            .expect("cluster row");
-
-        let started_at = "2026-12-23T10:00:00+00:00";
-        insert_session(
-            &pool,
-            &NewGameSession {
-                cluster_id: 1,
-                started_at,
-                ram_allocated_mb: 4096,
-                mods_enabled: 0,
-                java_vendor: None,
-                java_version: None,
-            },
-        )
-        .await
-        .expect("insert session");
-        set_session_process(&pool, started_at, Some(7), None, "/jdk8/bin/java")
-            .await
-            .expect("record process");
-
-        let sessions = unfinished_sessions(&pool).await.expect("sessions");
-        assert_eq!(sessions[0].pid, Some(7));
-        assert_eq!(sessions[0].java_path.as_deref(), Some("/jdk8/bin/java"));
-    }
 }

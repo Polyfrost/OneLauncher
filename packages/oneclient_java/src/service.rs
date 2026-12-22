@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use oneclient_common::paths;
 use oneclient_events::{Choice, EventBus, GroupedProgressSession, Prompt, Signal};
 use oneclient_net::RequestClient;
 
@@ -77,7 +78,7 @@ impl JavaService {
     pub async fn list_runtimes(&self) -> JavaResult<Vec<JavaRuntime>> {
         let mut runtimes = Vec::new();
         for runtime in self.store.list().await? {
-            if recorded_by_other_os(&runtime) {
+            if is_other_os_path(&runtime.absolute_path) {
                 continue;
             }
             if runtime.probe_version == PROBE_VERSION && Path::new(&runtime.absolute_path).is_file()
@@ -119,20 +120,17 @@ impl JavaService {
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
-    pub async fn pinned_major(&self, java_path: Option<&str>) -> JavaResult<Option<u32>> {
-        let Some(path) = java_path else {
-            return Ok(None);
-        };
-        Ok(self
-            .store
-            .get_by_path(path)
-            .await?
-            .map(|runtime| runtime.major))
+    async fn revalidate(&self, runtime: JavaRuntime) -> JavaResult<Option<JavaRuntime>> {
+        self.revalidate_in(runtime, paths::data_dir_is_shared())
+            .await
     }
 
-    #[tracing::instrument(level = "debug", skip(self))]
-    async fn revalidate(&self, runtime: JavaRuntime) -> JavaResult<Option<JavaRuntime>> {
-        if recorded_by_other_os(&runtime) {
+    async fn revalidate_in(
+        &self,
+        runtime: JavaRuntime,
+        shared: bool,
+    ) -> JavaResult<Option<JavaRuntime>> {
+        if is_other_os_path(&runtime.absolute_path) {
             return Ok(None);
         }
 
@@ -140,6 +138,9 @@ impl JavaService {
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
         if !Path::new(&runtime.absolute_path).is_file() {
+            if shared {
+                return Ok(None);
+            }
             tracing::warn!(
                 path = %runtime.absolute_path,
                 "forgetting recorded Java runtime: the executable is gone"
@@ -159,6 +160,9 @@ impl JavaService {
                     .await?,
             )),
             Err(err) if err.is_invalid_installation() => {
+                if shared {
+                    return Ok(None);
+                }
                 tracing::warn!(
                     path = %runtime.absolute_path,
                     "forgetting recorded Java runtime: {err}"
@@ -859,8 +863,10 @@ fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
     }
 }
 
-fn recorded_by_other_os(runtime: &JavaRuntime) -> bool {
-    !Path::new(&runtime.absolute_path).is_absolute()
+#[must_use]
+pub fn is_other_os_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".exe") != cfg!(windows)
+        || (!cfg!(target_os = "macos") && path.contains("/Contents/Home/"))
 }
 
 /// A located runtime displaces a recorded one by being a fixed build
@@ -938,7 +944,7 @@ pub(crate) fn parse_major_version(version: &str) -> Result<u32, JavaError> {
 
 #[cfg(test)]
 mod tests {
-    use oneclient_common::paths;
+    use oneclient_common::constants::JAVA_BIN;
 
     use super::*;
 
@@ -949,7 +955,7 @@ mod tests {
             .unwrap()
             .join("zulu25-missing")
             .join("bin")
-            .join("java");
+            .join(JAVA_BIN);
         let runtime = JavaRuntime {
             absolute_path: missing.to_string_lossy().into_owned(),
             major: 25,
@@ -965,6 +971,10 @@ mod tests {
         let events = EventBus::new(tx);
         let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
         let service = JavaService::new(store.clone(), net, events);
+
+        let skipped = service.revalidate_in(runtime.clone(), true).await;
+        assert!(skipped.unwrap().is_none());
+        assert_eq!(store.list().await.unwrap().len(), 1, "shared folder");
 
         assert!(service.revalidate(runtime).await.unwrap().is_none());
         assert!(store.list().await.unwrap().is_empty());
@@ -1005,7 +1015,6 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert_eq!(service.pinned_major(Some(foreign)).await.unwrap(), Some(21));
             assert_eq!(
                 store.list().await.unwrap().len(),
                 1,
@@ -1017,10 +1026,10 @@ mod tests {
     #[tokio::test]
     async fn a_current_probe_whose_folder_was_deleted_is_not_listed() {
         let dir = async_tempfile::TempDir::new().await.unwrap();
-        let kept = dir.dir_path().join("kept").join("bin").join("java");
+        let kept = dir.dir_path().join("kept").join("bin").join(JAVA_BIN);
         std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
         std::fs::write(&kept, b"").unwrap();
-        let deleted = dir.dir_path().join("deleted").join("bin").join("java");
+        let deleted = dir.dir_path().join("deleted").join("bin").join(JAVA_BIN);
 
         let store = crate::store::MemoryJavaStore::new();
         for path in [&kept, &deleted] {

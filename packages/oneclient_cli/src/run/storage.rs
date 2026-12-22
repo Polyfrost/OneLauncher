@@ -205,9 +205,11 @@ pub(super) async fn run(
                     outcome.skipped_links
                 )));
             }
-            out.line(dim(
-                "The old folder stays until you run `oneclient storage discard-old`",
-            ));
+            out.line(dim(if outcome.clearable {
+                "The old folder stays until you run `oneclient storage discard-old`"
+            } else {
+                "The old folder stays, because another OneClient install uses it"
+            }));
             Ok(())
         }
         StorageCommand::DiscardOld { .. } => {

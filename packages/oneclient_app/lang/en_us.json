@@ -2268,6 +2268,7 @@
   "oneclient.relocating.from": "From",
   "oneclient.relocating.moved.body": "%s copied to %s. OneClient keeps running from the old folder until you restart it.",
   "oneclient.relocating.moved.old_copy": "The old copy is still there. Once you have restarted, Launcher Settings can remove it.",
+  "oneclient.relocating.moved.old_shared": "The old folder was left as it is, because another OneClient install uses it.",
   "oneclient.relocating.moved.quit": "Quit OneClient",
   "oneclient.relocating.moved.skipped_links.one": "%s shortcut pointing outside the folder was left behind.",
   "oneclient.relocating.moved.skipped_links.other": "%s shortcuts pointing outside the folder were left behind.",

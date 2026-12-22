@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 use crate::LauncherResult;
 use crate::clusters::ClusterManager;
 use crate::images::ImageCacheStore;
-use crate::settings::{LauncherSettings, store};
+use crate::settings::{LauncherSettings, data_dir, store};
 use crate::versions::VersionsManager;
 use oneclient_auth::AuthService;
 use oneclient_common::paths;
@@ -68,7 +68,7 @@ impl LauncherState {
     pub async fn new(events: EventBus) -> LauncherResult<Arc<Self>> {
         let services = LauncherServices {
             events,
-            db: oneclient_db::connect(paths::database_file()?).await?,
+            db: open_database().await?,
             // Defaults because loading settings needs the event bus already inside
             // `services` Real config is pushed in below before any request
             requester: RequestClient::new(oneclient_net::NetConfig::default())?,
@@ -112,6 +112,14 @@ impl LauncherState {
 
         Ok(state)
     }
+}
+
+async fn open_database() -> LauncherResult<oneclient_db::DbPool> {
+    let db = oneclient_db::connect(paths::database_file()?).await?;
+    if data_dir::joined_here(paths::data_dir()?) {
+        oneclient_db::dao::setting_profile::start_blank_on_this_os(&db).await?;
+    }
+    Ok(db)
 }
 
 /// Java archives are the only downloads big enough for a leaked scratch file to

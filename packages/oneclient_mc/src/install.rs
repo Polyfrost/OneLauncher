@@ -241,9 +241,25 @@ fn natives_extracted(natives_dir: &Path, lib: &Library, java_arch: &str) -> bool
     };
 
     match std::fs::read_to_string(natives_receipt(natives_dir, lib)) {
-        Ok(recorded) => native.sha1.is_empty() || recorded.trim() == native.sha1,
+        Ok(recorded) => native.sha1.is_empty() || recorded_sha1(&recorded) == native.sha1,
         Err(_) => false,
     }
+}
+
+const RECEIPT_OS: &str = if cfg!(windows) {
+    "windows "
+} else if cfg!(target_os = "macos") {
+    "macos "
+} else {
+    "linux "
+};
+
+fn recorded_sha1(recorded: &str) -> &str {
+    recorded
+        .lines()
+        .find_map(|line| line.strip_prefix(RECEIPT_OS))
+        .or_else(|| recorded.lines().find(|line| !line.contains(' ')))
+        .map_or("", str::trim)
 }
 
 fn natives_classifier(lib: &Library) -> Option<&str> {
@@ -263,7 +279,7 @@ const NATIVE_SUFFIXES: &[&str] = if cfg!(windows) {
     &[".so"]
 };
 
-fn is_native_file(name: &str) -> bool {
+pub fn is_native_file(name: &str) -> bool {
     NATIVE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
@@ -276,8 +292,23 @@ async fn record_natives(natives_dir: &Path, lib: &Library, sha1: &str) -> McResu
     if let Some(parent) = path.parent() {
         polyio::create_dir_all(parent).await?;
     }
-    polyio::write(&path, sha1.as_bytes()).await?;
+    let recorded = if paths::data_dir_is_shared() {
+        let before = polyio::read_to_string(&path).await.unwrap_or_default();
+        shared_receipt(&before, sha1)
+    } else {
+        sha1.to_string()
+    };
+    polyio::write(&path, recorded.as_bytes()).await?;
     Ok(())
+}
+
+fn shared_receipt(before: &str, sha1: &str) -> String {
+    before
+        .lines()
+        .filter(|line| !line.starts_with(RECEIPT_OS))
+        .map(|line| format!("{line}\n"))
+        .chain([format!("{RECEIPT_OS}{sha1}\n")])
+        .collect()
 }
 
 /// Stats thousands of files so it runs on the blocking pool and keeps the
@@ -1990,6 +2021,20 @@ mod tests {
             "downloads": { "classifiers": classifiers },
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_shared_receipt_keeps_the_other_os_and_only_the_last_extraction_of_this_one() {
+        let unshared = "aaa";
+        assert_eq!(recorded_sha1(unshared), "aaa");
+
+        let first = shared_receipt("aaa\nother-os bbb\n", "x64");
+        assert_eq!(recorded_sha1(&first), "x64");
+        let second = shared_receipt(&first, "arm64");
+        assert_eq!(recorded_sha1(&second), "arm64");
+        assert!(second.contains("aaa\n") && second.contains("other-os bbb\n"));
+        assert!(!second.contains("x64"), "its files were overwritten");
+        assert_eq!(recorded_sha1("other-os bbb\n"), "");
     }
 
     #[test]

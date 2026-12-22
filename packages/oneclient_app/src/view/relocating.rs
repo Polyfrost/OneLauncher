@@ -109,7 +109,11 @@ fn moved(outcome: &RelocationOutcome, actions: Actions) -> Element {
         .child(note(body, colors::brand()))
         .child(
             label()
-                .text(t("oneclient.relocating.moved.old_copy"))
+                .text(if outcome.clearable {
+                    t("oneclient.relocating.moved.old_copy")
+                } else {
+                    t("oneclient.relocating.moved.old_shared")
+                })
                 .font_size(text_size(12.))
                 .max_lines(3)
                 .color(colors::fg_secondary()),

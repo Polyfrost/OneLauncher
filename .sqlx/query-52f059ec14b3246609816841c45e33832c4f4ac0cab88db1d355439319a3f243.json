@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n\t\tSELECT p.name, p.java_path, p.resolution, p.force_fullscreen, p.mem_max, p.launch_args, p.game_args,\n\t\t       CASE WHEN o.os IS NULL THEN p.launch_env ELSE o.launch_env END AS launch_env,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_pre ELSE o.hook_pre END AS hook_pre,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_wrapper ELSE o.hook_wrapper END AS hook_wrapper,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_post ELSE o.hook_post END AS hook_post,\n\t\t       p.os_extra, p.browser_update_mode, p.copy_mod_files\n\t\tFROM setting_profiles p\n\t\tLEFT JOIN setting_profile_os_commands o ON o.profile_name = p.name AND o.os = ?\n\t\tORDER BY p.name ASC\n\t\t",
+  "query": "\n\t\tSELECT p.name,\n\t\t       CASE WHEN o.os IS NULL THEN p.java_path ELSE o.java_path END AS java_path,\n\t\t       p.resolution, p.force_fullscreen, p.mem_max, p.launch_args, p.game_args,\n\t\t       CASE WHEN o.os IS NULL THEN p.launch_env ELSE o.launch_env END AS launch_env,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_pre ELSE o.hook_pre END AS hook_pre,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_wrapper ELSE o.hook_wrapper END AS hook_wrapper,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_post ELSE o.hook_post END AS hook_post,\n\t\t       p.os_extra, p.browser_update_mode, p.copy_mod_files\n\t\tFROM setting_profiles p\n\t\tLEFT JOIN setting_profile_os_commands o ON o.profile_name = p.name AND o.os = ?\n\t\tWHERE p.name = ?\n\t\t",
   "describe": {
     "columns": [
       {
@@ -18,12 +18,7 @@
         "name": "java_path",
         "ordinal": 1,
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "setting_profiles",
-            "name": "java_path"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "resolution",
@@ -139,7 +134,7 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 2
     },
     "nullable": [
       false,
@@ -158,5 +153,5 @@
       true
     ]
   },
-  "hash": "ce148135f6d073cc94f15a809b2ccf8e49a254a0a714be8e6ac9465b9854bccd"
+  "hash": "52f059ec14b3246609816841c45e33832c4f4ac0cab88db1d355439319a3f243"
 }

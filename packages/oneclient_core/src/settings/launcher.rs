@@ -104,7 +104,6 @@ pub struct LauncherSettings {
     pub cloud_sync: Option<bool>,
     pub data_dir: Option<PathBuf>,
     pub previous_data_dir: Option<PathBuf>,
-    pub data_dir_adopted: bool,
 }
 
 impl LauncherSettings {
@@ -189,7 +188,6 @@ impl Default for LauncherSettings {
             cloud_sync: None,
             data_dir: None,
             previous_data_dir: None,
-            data_dir_adopted: false,
         }
     }
 }

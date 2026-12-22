@@ -18,7 +18,9 @@ async fn list_all_on(pool: &SqlitePool, os: &str) -> DbResult<Vec<SettingProfile
     let rows = sqlx::query_as!(
         SettingProfileRow,
         r#"
-		SELECT p.name, p.java_path, p.resolution, p.force_fullscreen, p.mem_max, p.launch_args, p.game_args,
+		SELECT p.name,
+		       CASE WHEN o.os IS NULL THEN p.java_path ELSE o.java_path END AS java_path,
+		       p.resolution, p.force_fullscreen, p.mem_max, p.launch_args, p.game_args,
 		       CASE WHEN o.os IS NULL THEN p.launch_env ELSE o.launch_env END AS launch_env,
 		       CASE WHEN o.os IS NULL THEN p.hook_pre ELSE o.hook_pre END AS hook_pre,
 		       CASE WHEN o.os IS NULL THEN p.hook_wrapper ELSE o.hook_wrapper END AS hook_wrapper,
@@ -48,7 +50,9 @@ async fn get_by_name_on(
     let row = sqlx::query_as!(
         SettingProfileRow,
         r#"
-		SELECT p.name, p.java_path, p.resolution, p.force_fullscreen, p.mem_max, p.launch_args, p.game_args,
+		SELECT p.name,
+		       CASE WHEN o.os IS NULL THEN p.java_path ELSE o.java_path END AS java_path,
+		       p.resolution, p.force_fullscreen, p.mem_max, p.launch_args, p.game_args,
 		       CASE WHEN o.os IS NULL THEN p.launch_env ELSE o.launch_env END AS launch_env,
 		       CASE WHEN o.os IS NULL THEN p.hook_pre ELSE o.hook_pre END AS hook_pre,
 		       CASE WHEN o.os IS NULL THEN p.hook_wrapper ELSE o.hook_wrapper END AS hook_wrapper,
@@ -70,14 +74,16 @@ async fn get_by_name_on(
 pub async fn upsert(
     pool: &SqlitePool,
     row: &SettingProfileRow,
+    shared: bool,
 ) -> Result<SettingProfileRow, DbError> {
-    upsert_on(pool, row, std::env::consts::OS).await
+    upsert_on(pool, row, std::env::consts::OS, shared).await
 }
 
 async fn upsert_on(
     pool: &SqlitePool,
     row: &SettingProfileRow,
     os: &str,
+    shared: bool,
 ) -> Result<SettingProfileRow, DbError> {
     if row.name.is_empty() || is_reserved_global_name(&row.name) {
         return Err(DbError::InvalidValue {
@@ -91,12 +97,11 @@ async fn upsert_on(
     sqlx::query!(
         r#"
 		INSERT INTO setting_profiles (
-			name, java_path, resolution, force_fullscreen, mem_max, launch_args, game_args,
+			name, resolution, force_fullscreen, mem_max, launch_args, game_args,
 			os_extra, browser_update_mode, copy_mod_files
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
-			java_path = excluded.java_path,
 			resolution = excluded.resolution,
 			force_fullscreen = excluded.force_fullscreen,
 			mem_max = excluded.mem_max,
@@ -107,7 +112,6 @@ async fn upsert_on(
 			copy_mod_files = excluded.copy_mod_files
 		"#,
         &row.name,
-        &row.java_path,
         &row.resolution,
         row.force_fullscreen,
         row.mem_max,
@@ -120,25 +124,51 @@ async fn upsert_on(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query!(
-        r#"
-		INSERT INTO setting_profile_os_commands (profile_name, os, hook_pre, hook_wrapper, hook_post, launch_env)
-		VALUES (?, ?, ?, ?, ?, ?)
+    let per_os = shared
+        || sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM setting_profile_os_commands) \
+             OR EXISTS (SELECT 1 FROM java_versions WHERE (absolute_path LIKE '%.exe') <> ?)",
+        )
+        .bind(os == "windows")
+        .fetch_one(&mut *tx)
+        .await?;
+
+    if per_os {
+        sqlx::query!(
+            r#"
+		INSERT INTO setting_profile_os_commands (profile_name, os, java_path, hook_pre, hook_wrapper, hook_post, launch_env)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(profile_name, os) DO UPDATE SET
+			java_path = excluded.java_path,
 			hook_pre = excluded.hook_pre,
 			hook_wrapper = excluded.hook_wrapper,
 			hook_post = excluded.hook_post,
 			launch_env = excluded.launch_env
 		"#,
-        &row.name,
-        os,
-        &row.hook_pre,
-        &row.hook_wrapper,
-        &row.hook_post,
-        &row.launch_env,
-    )
-    .execute(&mut *tx)
-    .await?;
+            &row.name,
+            os,
+            &row.java_path,
+            &row.hook_pre,
+            &row.hook_wrapper,
+            &row.hook_post,
+            &row.launch_env,
+        )
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE setting_profiles SET java_path = ?, hook_pre = ?, hook_wrapper = ?, hook_post = ?, \
+             launch_env = ? WHERE name = ?",
+        )
+        .bind(&row.java_path)
+        .bind(&row.hook_pre)
+        .bind(&row.hook_wrapper)
+        .bind(&row.hook_post)
+        .bind(&row.launch_env)
+        .bind(&row.name)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     tx.commit().await?;
 
@@ -147,15 +177,30 @@ async fn upsert_on(
         .ok_or(DbError::NotFound)
 }
 
-/// Copies the hooks and launch environment every OS saved for `from` onto `to`,
+pub async fn start_blank_on_this_os(pool: &SqlitePool) -> Result<(), DbError> {
+    start_blank_on(pool, std::env::consts::OS).await
+}
+
+async fn start_blank_on(pool: &SqlitePool, os: &str) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO setting_profile_os_commands (profile_name, os) \
+         SELECT name, ? FROM setting_profiles",
+    )
+    .bind(os)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Copies the Java path, hooks and launch environment every OS saved for `from` onto `to`,
 /// along with the shared ones an OS without its own row falls back to
 pub async fn copy_os_commands(pool: &SqlitePool, from: &str, to: &str) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
 
     sqlx::query(
         "UPDATE setting_profiles SET \
-         (hook_pre, hook_wrapper, hook_post, launch_env) = \
-         (SELECT hook_pre, hook_wrapper, hook_post, launch_env FROM setting_profiles WHERE name = ?) \
+         (java_path, hook_pre, hook_wrapper, hook_post, launch_env) = \
+         (SELECT java_path, hook_pre, hook_wrapper, hook_post, launch_env FROM setting_profiles WHERE name = ?) \
          WHERE name = ? AND EXISTS (SELECT 1 FROM setting_profiles WHERE name = ?)",
     )
     .bind(from)
@@ -166,8 +211,8 @@ pub async fn copy_os_commands(pool: &SqlitePool, from: &str, to: &str) -> Result
 
     sqlx::query(
         "INSERT OR IGNORE INTO setting_profile_os_commands \
-         (profile_name, os, hook_pre, hook_wrapper, hook_post, launch_env) \
-         SELECT ?, os, hook_pre, hook_wrapper, hook_post, launch_env \
+         (profile_name, os, java_path, hook_pre, hook_wrapper, hook_post, launch_env) \
+         SELECT ?, os, java_path, hook_pre, hook_wrapper, hook_post, launch_env \
          FROM setting_profile_os_commands WHERE profile_name = ?",
     )
     .bind(to)
@@ -256,7 +301,7 @@ mod tests {
             row.hook_post,
             row.launch_env,
         ) = some("win-pre.bat", "", "win-post.bat", "WIN=1");
-        upsert_on(&pool, &row, "windows").await.unwrap();
+        upsert_on(&pool, &row, "windows", true).await.unwrap();
 
         let mut row = get_by_name_on(&pool, "Shared", "linux")
             .await
@@ -270,7 +315,7 @@ mod tests {
             row.hook_post,
             row.launch_env,
         ) = (None, Some("prime-run".into()), None, None);
-        let saved = upsert_on(&pool, &row, "linux").await.unwrap();
+        let saved = upsert_on(&pool, &row, "linux", true).await.unwrap();
         assert_eq!(
             commands(&saved),
             (None, Some("prime-run".into()), None, None),
@@ -313,7 +358,7 @@ mod tests {
             .unwrap()
             .unwrap();
         copy.name = "Shared (1)".into();
-        upsert_on(&pool, &copy, "windows").await.unwrap();
+        upsert_on(&pool, &copy, "windows", true).await.unwrap();
         copy_os_commands(&pool, "Shared", "Shared (1)")
             .await
             .unwrap();
@@ -344,5 +389,106 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unshared_folder_keeps_commands_where_older_builds_read_them() {
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!().run(&pool).await.expect("migrations run");
+        sqlx::query("INSERT INTO setting_profiles (name) VALUES ('Own')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut row = get_by_name_on(&pool, "Own", "linux")
+            .await
+            .unwrap()
+            .unwrap();
+        let set = |row: &mut SettingProfileRow, to: &Commands| {
+            (
+                row.hook_pre,
+                row.hook_wrapper,
+                row.hook_post,
+                row.launch_env,
+            ) = to.clone();
+        };
+
+        let own = some("pre", "wrap", "post", "OWN=1");
+        set(&mut row, &own);
+        let saved = upsert_on(&pool, &row, "linux", false).await.unwrap();
+        assert_eq!(commands(&saved), own);
+        let legacy = "SELECT hook_pre, hook_wrapper, hook_post, launch_env FROM setting_profiles
+                      WHERE name = 'Own'";
+        assert_eq!(stored(&pool, legacy).await, own);
+
+        upsert_on(&pool, &row, "windows", true).await.unwrap();
+        let copy = some("copy-pre", "copy-wrap", "copy-post", "COPY=1");
+        set(&mut row, &copy);
+        let saved = upsert_on(&pool, &row, "linux", false).await.unwrap();
+        assert_eq!(commands(&saved), copy);
+        assert_eq!(
+            stored(&pool, legacy).await,
+            own,
+            "a copy of a shared folder still keeps each OS apart"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_os_that_joins_a_folder_inherits_no_commands_or_java() {
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!().run(&pool).await.expect("migrations run");
+        let theirs = r"D:\OneClient\metadata\java\bin\javaw.exe";
+        let ours = "/mnt/OneClient/metadata/java/bin/java";
+        let add =
+            |path| crate::dao::java::insert(&pool, path, 21, "21.0.1", "Zulu", "x64", true, 1);
+        add(theirs).await.unwrap();
+        sqlx::query(
+            "INSERT INTO setting_profiles (name, java_path, hook_wrapper) VALUES ('Own', ?, 'wrap.exe')",
+        )
+        .bind(theirs)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        start_blank_on(&pool, "linux").await.unwrap();
+        let mut row = get_by_name_on(&pool, "Own", "linux")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.java_path, None);
+        assert_eq!(commands(&row), (None, None, None, None));
+
+        add(ours).await.unwrap();
+        row.java_path = Some(ours.into());
+        row.hook_wrapper = Some("gamemoderun".into());
+        upsert_on(&pool, &row, "linux", true).await.unwrap();
+        start_blank_on(&pool, "linux").await.unwrap();
+        let linux = get_by_name_on(&pool, "Own", "linux")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            linux.java_path.as_deref(),
+            Some(ours),
+            "joining again keeps it"
+        );
+
+        let windows = get_by_name_on(&pool, "Own", "windows")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(windows.java_path.as_deref(), Some(theirs));
+        assert_eq!(windows.hook_wrapper.as_deref(), Some("wrap.exe"));
+
+        crate::dao::java::delete_by_path(&pool, ours).await.unwrap();
+        let linux = get_by_name_on(&pool, "Own", "linux")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(linux.java_path, None);
+        assert_eq!(linux.hook_wrapper.as_deref(), Some("gamemoderun"));
     }
 }

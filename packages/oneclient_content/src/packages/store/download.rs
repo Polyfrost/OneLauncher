@@ -4,6 +4,7 @@ use oneclient_db::models::ArtifactRow;
 use super::paths::{artifact_absolute_path, cache_file_path, relative_cache_path};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::local_manifest;
 use crate::packages::types::{ExternalFile, VersionDetail, VersionFile};
 use oneclient_common::constants::MODRINTH_CDN_PREFIX;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -46,6 +47,27 @@ pub(crate) async fn cached_copy(hash: &str, ctx: &ContentCtx) -> ContentResult<C
         cached.display()
     );
     Ok(CachedCopy::Damaged(cached))
+}
+
+/// The type is stored once per file, so a pack that was filed as a mod would
+/// stay one wherever it is added again
+pub(super) async fn refile_pack(row: ArtifactRow, ctx: &ContentCtx) -> ContentResult<ArtifactRow> {
+    if row.content_type != ContentType::Mod as i64
+        || !local_manifest::is_resource_pack_zip(&artifact_absolute_path(&row.path)?).await
+    {
+        return Ok(row);
+    }
+
+    tracing::info!(file = %row.file_name, "filing a resource pack that was stored as a mod");
+    Ok(artifact_dao::insert_artifact(
+        &ctx.db,
+        &row.hash,
+        ContentType::ResourcePack as i64,
+        &row.path,
+        &row.file_name,
+        row.size_bytes,
+    )
+    .await?)
 }
 
 /// What a file is downloaded for. Modrinth reads it from the
@@ -187,8 +209,9 @@ pub(super) async fn cached_version_file(
     hash: &str,
     ctx: &ContentCtx,
 ) -> ContentResult<CachedCopy> {
-    let cached = cached_copy(hash, ctx).await?;
-    if let CachedCopy::Intact(_) = cached {
+    let mut cached = cached_copy(hash, ctx).await?;
+    if let CachedCopy::Intact(row) = cached {
+        cached = CachedCopy::Intact(refile_pack(row, ctx).await?);
         // The cached copy may have arrived as a local import, which
         // knows nothing of its provider; this download does
         record_release(provider, project_id, version, hash, ctx).await?;

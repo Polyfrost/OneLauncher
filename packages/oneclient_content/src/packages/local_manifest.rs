@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use oneclient_cluster::pack_meta::PACK_META;
 use oneclient_common::domain::GameLoader;
 use serde::Deserialize;
 
@@ -12,6 +13,7 @@ const QUILT: &str = "quilt.mod.json";
 const NEOFORGE: &str = "META-INF/neoforge.mods.toml";
 const FORGE: &str = "META-INF/mods.toml";
 const LEGACY_FORGE: &str = "mcmod.info";
+const LITELOADER: &str = "litemod.json";
 
 const MANIFESTS: [&str; 5] = [FABRIC, QUILT, NEOFORGE, FORGE, LEGACY_FORGE];
 
@@ -94,6 +96,39 @@ pub async fn read_jar_manifest(jar: &Path) -> JarManifest {
     }
 
     out
+}
+
+/// Mods can carry a `pack.mcmeta` and old ones ship as `.zip`, so a zip only
+/// counts as a pack when nothing in it could be a mod or a data pack
+#[tracing::instrument(level = "debug", fields(archive = %archive.display()))]
+pub async fn is_resource_pack_zip(archive: &Path) -> bool {
+    if !archive
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        return false;
+    }
+
+    match polyio::zip_entry_names(archive).await {
+        Ok(names) => holds_resource_pack(&names),
+        Err(err) => {
+            tracing::debug!("could not read {}: {err}", archive.display());
+            false
+        }
+    }
+}
+
+fn holds_resource_pack(names: &[String]) -> bool {
+    let has = |test: &dyn Fn(&str) -> bool| names.iter().any(|name| test(name));
+
+    has(&|name| name == PACK_META)
+        && has(&|name| name.starts_with("assets/") || name.contains("/assets/"))
+        && !has(&|name| {
+            MANIFESTS.contains(&name)
+                || name == LITELOADER
+                || name.ends_with(".class")
+                || name.starts_with("data/")
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

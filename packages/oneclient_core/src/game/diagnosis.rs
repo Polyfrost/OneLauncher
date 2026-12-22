@@ -389,7 +389,6 @@ fn file_not_found(line: &str) -> Option<&str> {
     (!path.is_empty()).then_some(path)
 }
 
-/// The part before the java dir can hold a user name the log's encoding garbled
 fn file_in_java_dir(path: &str) -> Option<&str> {
     const JAVA_DIR: &str = "/metadata/java/";
     let start = path

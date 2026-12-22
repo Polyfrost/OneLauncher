@@ -214,10 +214,19 @@ impl JavaService {
 
     #[tracing::instrument(skip(self))]
     pub async fn remove_runtime(&self, absolute_path: &str) -> JavaResult<()> {
-        let removed_files =
-            crate::install::remove_installed_package(Path::new(absolute_path)).await?;
-
+        let recorded = self.store.get_by_path(absolute_path).await?;
         self.store.delete_by_path(absolute_path).await?;
+
+        let removed_files =
+            match crate::install::remove_installed_package(Path::new(absolute_path)).await {
+                Ok(removed) => removed,
+                Err(err) => {
+                    if let Some(runtime) = &recorded {
+                        self.store.upsert(runtime).await?;
+                    }
+                    return Err(err);
+                }
+            };
         crate::platform::forget_dedicated_gpu(Path::new(absolute_path)).await;
 
         tracing::info!(removed_files, "removed Java runtime");
@@ -255,7 +264,17 @@ impl JavaService {
             "reinstalling a Java runtime with missing files"
         );
         let result = self.reinstall(&runtime).await;
-        let unusable = matches!(&result, Err(err) if err.is_invalid_installation());
+        let unusable = match &result {
+            Ok(fresh) => {
+                let fresh = Path::new(&fresh.absolute_path);
+                crate::install::damaged_install_root(
+                    fresh,
+                    &missing.moved_to(Path::new(absolute_path), fresh),
+                )
+                .is_some()
+            }
+            Err(err) => err.is_invalid_installation(),
+        };
 
         if (result.is_ok() || unusable)
             && let Ok(mut repaired) = self.repaired.lock()
@@ -267,6 +286,11 @@ impl JavaService {
         }
 
         if unusable {
+            if let Ok(fresh) = &result
+                && let Err(err) = self.remove_runtime(&fresh.absolute_path).await
+            {
+                tracing::warn!(path = %fresh.absolute_path, "could not remove the damaged replacement: {err}");
+            }
             return Err(still_damaged());
         }
         result.map(Some)
@@ -279,7 +303,6 @@ impl JavaService {
         }
     }
 
-    /// Drops the record only, the files stay on disk
     pub async fn forget_runtime(&self, absolute_path: &str) -> JavaResult<()> {
         self.store.delete_by_path(absolute_path).await?;
         Ok(())

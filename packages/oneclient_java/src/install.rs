@@ -123,7 +123,6 @@ pub async fn install_package(
     Ok(executable)
 }
 
-/// Never an existing folder, it could be in use or belong to the user
 pub(crate) fn unused_path(path: PathBuf) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_os_string();
     let mut unused = path.clone();
@@ -154,7 +153,6 @@ async fn retire_and_remove(root: &Path, retired: &Path) -> JavaResult<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MissingJavaFile {
     Library(String),
-    /// Relative to the launcher's java dir
     File(PathBuf),
 }
 
@@ -168,6 +166,19 @@ impl MissingJavaFile {
                 |name| name.to_string_lossy().into_owned(),
             ),
         }
+    }
+
+    pub(crate) fn moved_to(&self, damaged: &Path, fresh: &Path) -> Self {
+        let Self::File(path) = self else {
+            return self.clone();
+        };
+        let moved = || {
+            let root = managed_install_root(damaged).ok()??;
+            let file = resolve_under(&paths::java_dir().ok()?.join(path), &root)?;
+            let relative = file.strip_prefix(java_home(damaged)?).ok()?.to_path_buf();
+            Some(java_home(fresh)?.join(relative))
+        };
+        moved().map_or_else(|| self.clone(), Self::File)
     }
 
     fn candidates(&self, executable: &Path) -> Vec<PathBuf> {
@@ -204,19 +215,17 @@ pub(crate) fn damaged_install_root(
     (!files.is_empty() && all_missing).then_some(root)
 }
 
+fn java_home(executable: &Path) -> Option<PathBuf> {
+    let executable = polyio::canonicalize(executable).ok()?;
+    Some(executable.parent()?.parent()?.to_path_buf())
+}
+
 fn bundled_library_dirs(executable: &Path) -> Vec<PathBuf> {
-    let Ok(executable) = polyio::canonicalize(executable) else {
-        return Vec::new();
-    };
-    let Some(home) = executable.parent().and_then(Path::parent) else {
+    let Some(home) = java_home(executable) else {
         return Vec::new();
     };
     let jre = home.join("jre");
-    let home = if jre.is_dir() {
-        jre
-    } else {
-        home.to_path_buf()
-    };
+    let home = if jre.is_dir() { jre } else { home };
 
     if cfg!(windows) {
         return vec![home.join("bin")];
@@ -872,6 +881,29 @@ mod tests {
         assert!(executable.exists());
 
         std::fs::remove_dir_all(&elsewhere).unwrap();
+    }
+
+    #[test]
+    fn a_replacement_is_checked_for_the_same_file() {
+        let java_dir = java_dir();
+        let (damaged_install, damaged) = install_runtime(&java_dir);
+        let install = java_dir.join("zulu21-replacement");
+        let bin = install.join("zulu21.0.13").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fresh = bin.join("java");
+        std::fs::write(&fresh, b"").unwrap();
+
+        let missing = MissingJavaFile::File(
+            Path::new(damaged_install.file_name().unwrap()).join("zulu21.0.12/lib/tzdb.dat"),
+        );
+        let moved = missing.moved_to(&damaged, &fresh);
+        assert!(damaged_install_root(&fresh, &moved).is_some());
+
+        let lib = install.join("zulu21.0.13").join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("tzdb.dat"), b"").unwrap();
+        assert_eq!(damaged_install_root(&fresh, &moved), None);
+        assert!(damaged_install_root(&damaged, &missing).is_some());
     }
 
     #[test]

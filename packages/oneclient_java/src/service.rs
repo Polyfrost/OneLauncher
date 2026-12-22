@@ -237,15 +237,16 @@ impl JavaService {
             return Ok(None);
         };
 
+        let still_damaged = || JavaError::StillDamaged {
+            path: absolute_path.to_string(),
+            file: missing.name(),
+        };
         if self
             .repaired
             .lock()
             .is_ok_and(|repaired| repaired.contains(&(absolute_path.to_string(), missing.name())))
         {
-            return Err(JavaError::StillDamaged {
-                path: absolute_path.to_string(),
-                file: missing.name(),
-            });
+            return Err(still_damaged());
         }
 
         tracing::warn!(
@@ -253,14 +254,22 @@ impl JavaService {
             file = %missing.name(),
             "reinstalling a Java runtime with missing files"
         );
-        let fresh = self.reinstall(&runtime).await?;
+        let result = self.reinstall(&runtime).await;
+        let unusable = matches!(&result, Err(err) if err.is_invalid_installation());
 
-        if let Ok(mut repaired) = self.repaired.lock() {
+        if (result.is_ok() || unusable)
+            && let Ok(mut repaired) = self.repaired.lock()
+        {
             repaired.insert((absolute_path.to_string(), missing.name()));
-            repaired.insert((fresh.absolute_path.clone(), missing.name()));
+            if let Ok(fresh) = &result {
+                repaired.insert((fresh.absolute_path.clone(), missing.name()));
+            }
         }
 
-        Ok(Some(fresh))
+        if unusable {
+            return Err(still_damaged());
+        }
+        result.map(Some)
     }
 
     #[cfg(test)]

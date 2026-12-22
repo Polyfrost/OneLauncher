@@ -845,10 +845,11 @@ mod tests {
         kept.push(".old");
         let kept = PathBuf::from(kept);
         std::fs::create_dir_all(&kept).unwrap();
+        let retired = retired_path(&install);
         assert!(remove_installed_package(&executable).await.unwrap());
         assert!(!install.exists());
         assert!(kept.exists());
-        assert!(!retired_path(&install).exists());
+        assert!(!retired.exists());
     }
 
     #[tokio::test]

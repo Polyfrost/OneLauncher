@@ -18,6 +18,7 @@ const COMMIT_ATTEMPTS: u32 = 4;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 pub const INSTANCES_PATH: &str = "/v1/oneclient/shares";
+pub const LIMITS_PATH: &str = "/v1/oneclient/limits";
 
 #[derive(Debug, Clone)]
 pub struct Reply {

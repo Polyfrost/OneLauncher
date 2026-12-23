@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use oneclient_auth::{AccountKind, AuthService, MinecraftAccount};
 use oneclient_polyplus::PlusError;
-use oneclient_polyplus::instances::{self, INSTANCES_PATH, Reply};
+use oneclient_polyplus::instances::{self, INSTANCES_PATH, LIMITS_PATH, Reply};
 use reqwest::Method;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -39,6 +39,12 @@ pub(crate) struct ApiError {
     pub message: String,
     pub revision: Option<u64>,
     pub retry_after: Option<std::time::Duration>,
+}
+
+impl ApiError {
+    pub fn is_service_off(&self) -> bool {
+        self.status == 503 && self.code == "unavailable"
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,6 +254,7 @@ fn sharing_error(err: Remote, code: Option<&ShareCode>, size: u64) -> SharingErr
         ),
         Remote::Plus(err) => SharingError::Unavailable(err.to_string()),
         Remote::Invalid(message) => SharingError::Unavailable(message),
+        Remote::Api(err) if err.is_service_off() => SharingError::ServiceOff,
         Remote::Api(err) => coded_error(&err).unwrap_or_else(|| match (err.status, code) {
             (404, Some(code)) => SharingError::NotFound(code.clone()),
             (410, Some(code)) => SharingError::Gone(code.clone()),
@@ -270,6 +277,19 @@ fn sharing_error(err: Remote, code: Option<&ShareCode>, size: u64) -> SharingErr
 impl ShareStore for HttpShareStore {
     fn name(&self) -> &'static str {
         "polyfrost"
+    }
+
+    async fn service_on(&self) -> Result<bool, SharingError> {
+        #[derive(Deserialize)]
+        struct Limits {
+            enabled: bool,
+        }
+        let account = self.account().await?;
+        let reply = instances::call(Some(&account), Method::GET, LIMITS_PATH, None, None)
+            .await
+            .map_err(|err| sharing_error(err.into(), None, 0))?;
+        let limits: Limits = parse(&reply).map_err(|err| sharing_error(err, None, 0))?;
+        Ok(limits.enabled)
     }
 
     async fn publish(
@@ -454,5 +474,35 @@ impl ShareStore for HttpShareStore {
             Some(&share.code),
             0,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(status: u16, code: &str) -> Remote {
+        Remote::Api(ApiError {
+            status,
+            code: code.into(),
+            message: "Cloud sync is not available right now".into(),
+            revision: None,
+            retry_after: None,
+        })
+    }
+
+    #[test]
+    fn service_switched_off_is_its_own_error() {
+        let code = ShareCode::parse("ABCD-EFGH").unwrap();
+        for code in [None, Some(&code)] {
+            assert!(matches!(
+                sharing_error(api(503, "unavailable"), code, 0),
+                SharingError::ServiceOff
+            ));
+            assert!(matches!(
+                sharing_error(api(503, "internal"), code, 0),
+                SharingError::Unavailable(_)
+            ));
+        }
     }
 }

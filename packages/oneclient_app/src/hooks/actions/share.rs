@@ -217,9 +217,39 @@ impl Actions {
 
             match shared {
                 Ok(shared) => actions.report_share(cluster_id, &cluster.name, &shared),
-                Err(err) => actions.report_share_failure(cluster_id, &err.to_string()),
+                Err(err) => {
+                    let refused =
+                        matches!(err, LauncherError::SharingError(SharingError::ServiceOff));
+                    if refused && actions.sharing_on().await != Some(true) {
+                        actions.set_service_off(true);
+                        if actions.dismiss_share(cluster_id) {
+                            return;
+                        }
+                    }
+                    actions.report_share_failure(cluster_id, &err.to_string());
+                }
             }
         });
+    }
+
+    pub fn check_sharing_service(&self) {
+        let actions = self.clone();
+        spawn_global(async move { actions.sharing_on().await });
+    }
+
+    async fn sharing_on(&self) -> Option<bool> {
+        let on = off_ui(async move {
+            let state = launcher::state()?;
+            let store = sharing::default_store(state.auth.clone());
+            oneclient_core::LauncherResult::Ok(store.service_on().await?)
+        })
+        .await
+        .inspect_err(
+            |err| tracing::info!(error = %err, "could not check whether sharing is switched on"),
+        )
+        .ok()?;
+        self.set_service_off(!on);
+        Some(on)
     }
 
     pub fn stop_sharing(&self, cluster_id: ClusterId, ready: ShareReady) {
@@ -255,9 +285,9 @@ impl Actions {
         });
     }
 
-    pub fn dismiss_share(&self, cluster_id: ClusterId) {
+    pub fn dismiss_share(&self, cluster_id: ClusterId) -> bool {
         let mut guard = self.station.clone().write_channel(AppChannel::Share);
-        guard.shares.remove(&cluster_id);
+        guard.shares.remove(&cluster_id).is_some()
     }
 
     fn share_progress(&self, cluster_id: ClusterId) -> Option<ShareProgress> {

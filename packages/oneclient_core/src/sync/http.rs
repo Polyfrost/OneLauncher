@@ -63,7 +63,7 @@ fn sync_error(err: Remote, id: Option<&ShareCode>, size: u64) -> SyncError {
         }
         Remote::Plus(err) => SyncError::Unavailable(err.to_string()),
         Remote::Invalid(message) => SyncError::Unavailable(message),
-        Remote::Api(err) if err.status == 503 && err.code == "unavailable" => SyncError::ServiceOff,
+        Remote::Api(err) if err.is_service_off() => SyncError::ServiceOff,
         Remote::Api(err) => coded_error(&err).map_or_else(
             || match (err.status, id) {
                 (401, _) => SyncError::NotSignedIn,

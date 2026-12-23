@@ -25,9 +25,13 @@ pub async fn read_graphics_backend(game_dir: &Path) -> Option<GraphicsBackend> {
 /// Only replaces a line the game wrote itself, the game resets the option
 /// in any file it has not upgraded yet
 pub async fn write_graphics_backend(
+    state: &LauncherState,
     game_dir: &Path,
     backend: GraphicsBackend,
 ) -> LauncherResult<()> {
+    if let Some(running) = state.games.dir_in_use_by(game_dir, None) {
+        return Err(GameError::AlreadyRunning(running).into());
+    }
     let path = game_dir.join(OPTIONS_NAME);
     let options = polyio::read_to_string(&path).await.unwrap_or_default();
     let Some(current) = find_graphics_backend(&options) else {

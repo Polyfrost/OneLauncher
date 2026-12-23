@@ -17,6 +17,7 @@ use oneclient_db::dao::{cluster as cluster_dao, cluster_bundle as bundle_dao};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
 
 use crate::LauncherResult;
+use crate::clusters::loader_version_offered;
 use crate::clusters::modpack::{
     ModpackSource, PreparedModpack, create_modpack_instance, install_modpack_instance,
     instance_name, kind_for, prepare_modpack, unique_name,
@@ -80,8 +81,10 @@ pub struct ExternalImportReport {
     /// Set when the instance was pinned to the newer Java it ran on before,
     /// so its JVM arguments keep working
     pub java_pinned: Option<u32>,
-    /// Set when that Java could not be set up and the JVM arguments, written
-    /// for it, were left out rather than stop the game from starting
+    /// Set when the instance no longer runs on that Java, either because it
+    /// could not be set up or because "Improve with OneClient" picked
+    /// OneClient's own, and the JVM arguments written for it were left out
+    /// rather than stop the game from starting
     pub jvm_args_dropped_for: Option<u32>,
     pub parts_skipped: Vec<String>,
 }
@@ -94,16 +97,28 @@ enum JavaPlan {
     /// The instance ran on a newer Java than OneClient would pick; its JVM
     /// arguments may hold flags the older one refuses to start with
     Pin(u32),
+    /// Same case as `Pin`, but the user asked for OneClient's own Java, so the
+    /// arguments written for that newer Java go instead
+    DropArgs(u32),
 }
 
 /// Pinning only exists to keep the JVM arguments starting; without any,
 /// OneClient's own pick is the safer one
-fn java_plan(source: Option<u32>, required: Option<u32>, has_jvm_args: bool) -> JavaPlan {
+fn java_plan(
+    source: Option<u32>,
+    required: Option<u32>,
+    has_jvm_args: bool,
+    improve: bool,
+) -> JavaPlan {
     match (source, required) {
         // An older Java than the version requires cannot have run it, so
         // whatever was recorded is not worth reproducing
         (Some(source), Some(required)) if has_jvm_args && source > required => {
-            JavaPlan::Pin(source)
+            if improve {
+                JavaPlan::DropArgs(source)
+            } else {
+                JavaPlan::Pin(source)
+            }
         }
         _ => JavaPlan::Default,
     }
@@ -113,6 +128,10 @@ fn java_plan(source: Option<u32>, required: Option<u32>, has_jvm_args: bool) -> 
 pub struct ImportChoices {
     pub skip: HashSet<String>,
     pub move_files: bool,
+    /// "Improve with OneClient": the instance stays on Automatic Java, which
+    /// ranks OneClient's default vendor first, instead of being pinned to the
+    /// runtime the other launcher used
+    pub improve: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -340,27 +359,9 @@ async fn usable_loader_version(
     if !instance.loader.is_modded() {
         return None;
     }
-    let offered = {
-        let mut metadata = state.metadata.lock().await;
-        crate::game::get_loader_versions(
-            &mut metadata,
-            &state.services.mc(),
-            &instance.mc_version,
-            instance.loader,
-        )
+    loader_version_offered(state, &instance.mc_version, instance.loader, &pinned)
         .await
-    };
-    match offered {
-        Ok(offered) if !offered.is_empty() && !offered.contains(&pinned) => {
-            tracing::info!(
-                loader = %instance.loader,
-                version = %pinned,
-                "the instance's loader version is not offered, importing it unpinned"
-            );
-            None
-        }
-        _ => Some(pinned),
-    }
+        .then_some(pinned)
 }
 
 async fn create_plain(
@@ -450,7 +451,15 @@ async fn populate(
 
     status.stage("Setting up Java");
     let mut settings = instance.settings.clone();
-    let java_path = settle_java(state, cluster.id, &mut settings, &mut report, progress).await;
+    let java_path = settle_java(
+        state,
+        cluster.id,
+        &mut settings,
+        &mut report,
+        progress,
+        choices.improve,
+    )
+    .await;
     apply_settings(state, cluster.id, &settings, java_path).await;
 
     if prepared.is_none()
@@ -700,6 +709,7 @@ async fn settle_java(
     settings: &mut ExternalSettings,
     report: &mut ExternalImportReport,
     progress: Option<&GroupedProgressSession>,
+    improve: bool,
 ) -> Option<String> {
     let has_jvm_args = settings.jvm_args.is_some();
     let info = if settings.java_major.is_some() && has_jvm_args {
@@ -717,8 +727,14 @@ async fn settle_java(
         .and_then(|info| info.java_version.as_ref())
         .map(|java| java.major_version);
 
-    let JavaPlan::Pin(major) = java_plan(settings.java_major, required, has_jvm_args) else {
-        return None;
+    let major = match java_plan(settings.java_major, required, has_jvm_args, improve) {
+        JavaPlan::Default => return None,
+        JavaPlan::DropArgs(major) => {
+            settings.jvm_args = None;
+            report.jvm_args_dropped_for = Some(major);
+            return None;
+        }
+        JavaPlan::Pin(major) => major,
     };
     let native_ok = info
         .as_ref()
@@ -1515,13 +1531,20 @@ mod tests {
 
     #[test]
     fn only_a_newer_recorded_java_is_pinned() {
-        assert_eq!(java_plan(Some(21), Some(17), true), JavaPlan::Pin(21));
-        assert_eq!(java_plan(Some(17), Some(17), true), JavaPlan::Default);
-        assert_eq!(java_plan(Some(8), Some(17), true), JavaPlan::Default);
-        assert_eq!(java_plan(None, Some(17), true), JavaPlan::Default);
-        assert_eq!(java_plan(Some(21), None, true), JavaPlan::Default);
+        assert_eq!(java_plan(Some(21), Some(17), true, false), JavaPlan::Pin(21));
+        assert_eq!(java_plan(Some(17), Some(17), true, false), JavaPlan::Default);
+        assert_eq!(java_plan(Some(8), Some(17), true, false), JavaPlan::Default);
+        assert_eq!(java_plan(None, Some(17), true, false), JavaPlan::Default);
+        assert_eq!(java_plan(Some(21), None, true, false), JavaPlan::Default);
         // Nothing to protect: a Forge 1.16.5 instance stays on Java 8
-        assert_eq!(java_plan(Some(21), Some(8), false), JavaPlan::Default);
+        assert_eq!(java_plan(Some(21), Some(8), false, false), JavaPlan::Default);
+    }
+
+    #[test]
+    fn improve_drops_the_arguments_a_pin_would_have_kept() {
+        assert_eq!(java_plan(Some(17), Some(8), true, true), JavaPlan::DropArgs(17));
+        assert_eq!(java_plan(Some(17), Some(17), true, true), JavaPlan::Default);
+        assert_eq!(java_plan(Some(17), Some(8), false, true), JavaPlan::Default);
     }
 
     #[test]

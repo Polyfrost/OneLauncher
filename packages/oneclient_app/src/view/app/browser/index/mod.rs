@@ -29,6 +29,7 @@ use crate::hooks::{
 };
 use crate::hooks::{SearchOverride, use_cluster};
 use crate::i18n::{t, tf};
+use crate::layout::replace_route;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::grid_columns_for_width;
@@ -96,7 +97,7 @@ fn loaders() -> [(Option<GameLoader>, &'static str); 4] {
     ]
 }
 
-fn sides() -> [(Option<SearchSide>, &'static str); 3] {
+fn sides() -> [(Option<SearchSide>, &'static str); 4] {
     [
         (None, t("oneclient.browser.index.side.any")),
         (
@@ -106,6 +107,10 @@ fn sides() -> [(Option<SearchSide>, &'static str); 3] {
         (
             Some(SearchSide::Server),
             t("oneclient.browser.index.side.server"),
+        ),
+        (
+            Some(SearchSide::Both),
+            t("oneclient.browser.index.side.both"),
         ),
     ]
 }
@@ -187,7 +192,7 @@ impl Component for Browser {
             });
         use_side_effect_with_deps(&redirect, move |redirect: &Option<Route>| {
             if let Some(route) = redirect.clone() {
-                let _ = RouterContext::get().replace(route);
+                replace_route(route);
             }
         });
 
@@ -683,7 +688,11 @@ fn results_toolbar(
     // Blank rather than a stale count while a page is in flight
     let summary = match (pending, pages) {
         (false, Some(pages)) => tf(
-            "oneclient.browser.index.summary",
+            if total == 1 {
+                "oneclient.browser.index.summary.one"
+            } else {
+                "oneclient.browser.index.summary"
+            },
             &[
                 &abbreviate_number(total as u64),
                 &(current_page + 1),
@@ -929,7 +938,7 @@ impl Component for ClusterPicker {
                             BrowserUiState { page: 0, ..saved },
                         );
                     }
-                    let _ = RouterContext::get().replace(Route::Browser {
+                    replace_route(Route::Browser {
                         cluster_id: cluster.id,
                         package_type: to_type,
                         pick_cluster: true,

@@ -74,7 +74,8 @@ pub use queries::{
     has_migration_data, imported_modpacks_list, invalidate_auth_queries,
     invalidate_cluster_content_queries, invalidate_cluster_queries, invalidate_java_queries,
     invalidate_leftovers_queries, invalidate_logs_queries, invalidate_profile_queries,
-    invalidate_screenshots_queries, invalidate_storage_queries, java_majors, java_runtimes,
+    invalidate_screenshots_queries, invalidate_storage_queries, invalidate_version_queries,
+    java_majors, java_runtimes,
     latest_changelog_version, loaded_image, loader_versions, login_code_already_handled,
     migration_detection, modpack_sources_map, mutation_error, mutation_is_pending,
     mutation_is_running, mutation_ok, onboarding_bundles_items, package_meta_batch,
@@ -115,9 +116,10 @@ pub(crate) use queries::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,
 };
 pub use queries::{
-    add_world_datapacks, delete_world, delete_world_datapack, invalidate_world_contents,
-    spawn_world_task, try_cluster_worlds, try_world_datapacks, try_world_size, use_cluster_worlds,
-    use_saves_folder_watch, use_world_datapacks, use_world_size,
+    add_world_datapacks, delete_world, delete_world_datapack, invalidate_after_cli,
+    invalidate_world_contents, spawn_world_task, try_cluster_worlds, try_world_datapacks,
+    try_world_size, use_cluster_worlds, use_saves_folder_watch, use_world_datapacks,
+    use_world_size,
 };
 pub use queries::{external_launchers, use_external_launchers};
 pub use queries::{

@@ -11,7 +11,7 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::utils::count_label;
 
-const DIALOG_W: f32 = 500.;
+const DIALOG_W: f32 = 640.;
 const DIALOG_PAD: f32 = 22.;
 const SECTION_GAP: f32 = 16.;
 const BODY_MAX_H: f32 = 380.;

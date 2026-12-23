@@ -101,7 +101,7 @@ impl PackageProvider for ModrinthProvider {
                 }
             }
             if let Some(side) = filters.side {
-                groups.push(side.modrinth_facets());
+                groups.extend(side.modrinth_facets());
             }
             if !groups.is_empty() {
                 params.append_pair(

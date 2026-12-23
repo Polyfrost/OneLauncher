@@ -259,6 +259,7 @@ impl Component for CreateInstanceModal {
                     picks.import_screening.as_deref().unwrap_or_default(),
                     &wizard.import_chosen.read(),
                     &kept,
+                    improving,
                 )))
             }
         });
@@ -274,7 +275,7 @@ impl Component for CreateInstanceModal {
         }
         let import_count = picks.import_count;
         let import_as_is = if import_step && !improving {
-            import_jobs(&[], &wizard.import_chosen.read(), &HashMap::new())
+            import_jobs(&[], &wizard.import_chosen.read(), &HashMap::new(), false)
         } else {
             Vec::new()
         };
@@ -414,9 +415,9 @@ impl Component for CreateInstanceModal {
                 } else if last {
                     if let Some(action) = action.clone() {
                         if let Some(invite_id) = invite {
-                            dispatch.create_cluster_and_join(mutation, action, invite_id);
+                            dispatch.create_cluster_and_join(action, invite_id);
                         } else if let Some(source) = migrate_from {
-                            dispatch.create_cluster_and_migrate(mutation, action, source);
+                            dispatch.create_cluster_and_migrate(action, source);
                         } else {
                             mutation.mutate(action);
                         }

@@ -12,6 +12,18 @@ pub struct BundleArchive {
     pub manifest: BundleManifest,
 }
 
+impl BundleArchive {
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        let category = self.manifest.category.trim();
+        if category.is_empty() {
+            self.manifest.name.clone()
+        } else {
+            category.to_string()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleManifest {
     pub name: String,
@@ -242,6 +254,8 @@ pub struct ApplyBundleUpdatesResult {
     pub additions_failed: Vec<String>,
     pub downloads_failed: Vec<String>,
     pub stopped_early: bool,
+    /// The deadline passed while some downloads were still running
+    pub timed_out: bool,
 }
 
 impl ApplyBundleUpdatesResult {

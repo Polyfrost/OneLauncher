@@ -18,6 +18,26 @@ async fn open_zip<R: AsyncBufRead + AsyncSeek + Unpin>(
     Ok(ZipFileReader::new(reader).await?)
 }
 
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+async fn read_entry(
+    mut reader: impl futures_lite::AsyncRead + Unpin,
+    declared: u64,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(usize::try_from(declared.min(limit)).unwrap_or_default());
+    let mut chunk = vec![0; READ_CHUNK_BYTES];
+    while data.len() as u64 <= limit {
+        let read = futures_lite::AsyncReadExt::read(&mut reader, &mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..read]);
+    }
+    data.shrink_to_fit();
+    Ok(data)
+}
+
 async fn open_zip_file(zip_path: &Path) -> PolyIOResult<FileZipReader> {
     let file = tokio::fs::File::open(zip_path).await?;
     open_zip(tokio::io::BufReader::new(file).compat()).await
@@ -281,12 +301,7 @@ pub async fn read_zip_file_entries(
         }
 
         let entry_reader = reader.reader_without_entry(index).await?;
-        let mut data = Vec::new();
-        futures_lite::AsyncReadExt::read_to_end(
-            &mut futures_lite::AsyncReadExt::take(entry_reader, MAX_ZIP_ENTRY_BYTES + 1),
-            &mut data,
-        )
-        .await?;
+        let data = read_entry(entry_reader, uncompressed_size, MAX_ZIP_ENTRY_BYTES).await?;
 
         if data.len() as u64 > MAX_ZIP_ENTRY_BYTES {
             tracing::warn!(
@@ -327,12 +342,7 @@ pub async fn read_zip_bytes_entry<K: Ord>(
             continue;
         }
         let entry_reader = reader.reader_without_entry(index).await?;
-        let mut data = Vec::new();
-        futures_lite::AsyncReadExt::read_to_end(
-            &mut futures_lite::AsyncReadExt::take(entry_reader, MAX_ZIP_ENTRY_BYTES + 1),
-            &mut data,
-        )
-        .await?;
+        let data = read_entry(entry_reader, declared, MAX_ZIP_ENTRY_BYTES).await?;
         if data.len() as u64 <= MAX_ZIP_ENTRY_BYTES {
             return Ok(Some((name, data)));
         }
@@ -362,13 +372,9 @@ pub async fn read_zip_bytes_entries(
 
     let mut out = Vec::with_capacity(entries.len());
     for (name, index) in entries {
+        let declared = reader.file().entries()[index].uncompressed_size();
         let entry_reader = reader.reader_without_entry(index).await?;
-        let mut data = Vec::new();
-        futures_lite::AsyncReadExt::read_to_end(
-            &mut futures_lite::AsyncReadExt::take(entry_reader, MAX_ZIP_ENTRY_BYTES + 1),
-            &mut data,
-        )
-        .await?;
+        let data = read_entry(entry_reader, declared, MAX_ZIP_ENTRY_BYTES).await?;
         if data.len() as u64 <= MAX_ZIP_ENTRY_BYTES {
             out.push((name, data));
         }
@@ -434,12 +440,7 @@ impl ZipEntryCursor {
         }
 
         let entry_reader = self.reader.reader_without_entry(index).await?;
-        let mut data = Vec::with_capacity(usize::try_from(declared).unwrap_or_default());
-        futures_lite::AsyncReadExt::read_to_end(
-            &mut futures_lite::AsyncReadExt::take(entry_reader, MAX_STREAMED_ENTRY_BYTES + 1),
-            &mut data,
-        )
-        .await?;
+        let data = read_entry(entry_reader, declared, MAX_STREAMED_ENTRY_BYTES).await?;
 
         if data.len() as u64 > MAX_STREAMED_ENTRY_BYTES {
             return Err(IOError::IOError(std::io::Error::other(format!(
@@ -467,6 +468,44 @@ pub async fn zip_entry_names(zip_path: impl AsRef<std::path::Path>) -> PolyIORes
         .collect())
 }
 
+const ZIP_END_SIGNATURE: &[u8] = b"PK\x05\x06";
+const ZIP_END_MIN_LEN: u64 = 22;
+const ZIP_COMMENT_MAX_LEN: u64 = u16::MAX as u64;
+
+pub async fn has_zip_end(path: impl AsRef<Path>) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let Ok(mut file) = tokio::fs::File::open(path.as_ref()).await else {
+        return false;
+    };
+    let Ok(len) = file.metadata().await.map(|meta| meta.len()) else {
+        return false;
+    };
+    if len < ZIP_END_MIN_LEN {
+        return false;
+    }
+
+    let window = len.min(ZIP_END_MIN_LEN + ZIP_COMMENT_MAX_LEN);
+    if file
+        .seek(std::io::SeekFrom::Start(len - window))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut tail = vec![0u8; window as usize];
+    if file.read_exact(&mut tail).await.is_err() {
+        return false;
+    }
+
+    let min = ZIP_END_MIN_LEN as usize;
+    (0..=tail.len() - min).rev().any(|at| {
+        tail[at..at + ZIP_END_SIGNATURE.len()] == *ZIP_END_SIGNATURE
+            && at + min + u16::from_le_bytes([tail[at + min - 2], tail[at + min - 1]]) as usize
+                == tail.len()
+    })
+}
+
 /// Returns a zip file entry's bytes without reading the entire file into memory
 #[tracing::instrument(level = "debug", skip(reader))]
 pub async fn try_read_zip_entry_bytes<R>(reader: R, file_name: &str) -> PolyIOResult<Vec<u8>>
@@ -484,15 +523,10 @@ where
             file_name: file_name.to_string(),
         })?;
 
+    let declared = zip_reader.file().entries()[index].uncompressed_size();
     let entry_reader = zip_reader.reader_without_entry(index).await?;
 
-    let mut data: Vec<u8> = Vec::new();
-
-    futures_lite::AsyncReadExt::read_to_end(
-        &mut futures_lite::AsyncReadExt::take(entry_reader, MAX_METADATA_ENTRY_BYTES + 1),
-        &mut data,
-    )
-    .await?;
+    let data = read_entry(entry_reader, declared, MAX_METADATA_ENTRY_BYTES).await?;
 
     if data.len() as u64 > MAX_METADATA_ENTRY_BYTES {
         return Err(IOError::IOError(std::io::Error::other(format!(
@@ -576,6 +610,41 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[tokio::test]
+    async fn a_large_entry_streams_back_intact_and_quickly() {
+        let dir = std::env::temp_dir().join(format!("polyio-large-entry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack.zip");
+
+        let mut seed = 0x2545_f491_u32;
+        let bytes: Vec<u8> = (0..48 * 1024 * 1024)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let file = tokio::fs::File::create(&path).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        let builder = async_zip::ZipEntryBuilder::new(
+            "overrides/soundtrack.zip".to_string().into(),
+            async_zip::Compression::Deflate,
+        );
+        writer.write_entry_whole(builder, &bytes).await.unwrap();
+        writer.close().await.unwrap();
+
+        let mut cursor = ZipEntryCursor::open(&path, |_| true).await.unwrap();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            cursor.read("overrides/soundtrack.zip"),
+        )
+        .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(read.expect("reading the entry took too long").unwrap() == bytes);
+    }
 }
 
 #[cfg(test)]
@@ -623,6 +692,42 @@ mod limit_tests {
             .unwrap();
         assert!(dir.join("only-a/a.bin").is_file());
         assert!(!dir.join("only-a/b.bin").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_zeroed_or_cut_tail_has_no_zip_end() {
+        let dir = std::env::temp_dir().join(format!("polyio-zip-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("whole.jar");
+
+        let file = tokio::fs::File::create(&zip).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        let entry = async_zip::ZipEntryBuilder::new(
+            "fabric.mod.json".to_string().into(),
+            async_zip::Compression::Stored,
+        );
+        writer
+            .write_entry_whole(entry, &[b'x'; 4096])
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+        assert!(has_zip_end(&zip).await);
+
+        let bytes = std::fs::read(&zip).unwrap();
+        let mut zeroed = bytes.clone();
+        let tail = zeroed.len() - 64;
+        zeroed[tail..].fill(0);
+        let zeroed_path = dir.join("zeroed.jar");
+        std::fs::write(&zeroed_path, &zeroed).unwrap();
+        assert!(!has_zip_end(&zeroed_path).await);
+
+        let cut = dir.join("cut.jar");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(!has_zip_end(&cut).await);
+
+        assert!(!has_zip_end(dir.join("missing.jar")).await);
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -577,6 +577,7 @@ mod tests {
             vec![manifest::ManifestEntry {
                 path: "mods/renamed.jar".into(),
                 hash: hash.clone(),
+                stamp: None,
             }],
         );
         assert!(!has_unexpected_copy(

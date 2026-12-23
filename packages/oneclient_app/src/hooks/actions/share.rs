@@ -234,7 +234,9 @@ impl Actions {
 
     pub fn check_sharing_service(&self) {
         let actions = self.clone();
-        spawn_global(async move { actions.sharing_on().await });
+        spawn_global(async move {
+            actions.sharing_on().await;
+        });
     }
 
     async fn sharing_on(&self) -> Option<bool> {

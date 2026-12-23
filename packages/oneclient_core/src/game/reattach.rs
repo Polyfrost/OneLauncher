@@ -8,9 +8,13 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use oneclient_db::dao::game_session as session_dao;
 use oneclient_db::models::UnfinishedSession;
+use oneclient_java::MissingJavaFile;
+use tokio::task::JoinHandle;
 
 use crate::clusters::Cluster;
-use crate::game::launch::{Exit, GRACEFUL_STOP_TIMEOUT, SessionEnd, finalize_session};
+use crate::game::launch::{
+    Exit, GRACEFUL_STOP_TIMEOUT, SessionEnd, finalize_session, repair_damaged_java,
+};
 use crate::game::log_replay::{self, LogReplay, ServerSpan};
 use crate::game::process::{force_kill, is_process_alive, request_close};
 use crate::game::session::SessionRecorder;
@@ -23,18 +27,21 @@ use oneclient_events::LaunchStage;
 const LIVENESS_POLL: Duration = Duration::from_secs(3);
 
 /// Call once at startup before anything can launch a game
+///
+/// The returned task settles the exited sessions, a process about to exit should
+/// await it
 #[tracing::instrument(skip(state), level = "debug")]
-pub async fn recover_sessions(state: &Arc<LauncherState>) {
+pub async fn recover_sessions(state: &Arc<LauncherState>) -> Option<JoinHandle<()>> {
     let sessions = match session_dao::unfinished_sessions(&state.services.db).await {
         Ok(sessions) => sessions,
         Err(err) => {
             tracing::warn!(error = %err, "failed to list unfinished game sessions");
-            return;
+            return None;
         }
     };
 
     if sessions.is_empty() {
-        return;
+        return None;
     }
 
     tracing::info!(
@@ -63,11 +70,19 @@ pub async fn recover_sessions(state: &Arc<LauncherState>) {
     }
 
     let state = Arc::clone(state);
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
+        let mut repairs = Vec::new();
         for (cluster, session, started_at) in dead {
-            reconcile(&state, cluster, session, started_at).await;
+            if let Some(repair) = reconcile(&state, cluster, session, started_at).await
+                && !repairs.contains(&repair)
+            {
+                repairs.push(repair);
+            }
         }
-    });
+        for (java_path, missing) in repairs {
+            repair_damaged_java(&state, &java_path, &missing).await;
+        }
+    }))
 }
 
 /// `None` means the session was closed out here and needs no further work
@@ -212,12 +227,23 @@ async fn readopt(
     let state = Arc::clone(state);
 
     tokio::spawn(async move {
-        tokio::select! {
-            () = wait_for_exit(pid, pid_started_at) => {}
-            _ = kill_rx => stop_process(pid, pid_started_at).await,
-        }
+        let stopped = tokio::select! {
+            () = wait_for_exit(pid, pid_started_at) => false,
+            _ = kill_rx => {
+                stop_process(pid, pid_started_at).await;
+                true
+            }
+        };
 
         tail.stop().await;
+
+        let repair = match session.java_path.zip(crash_watch.missing_java_file()) {
+            Some(repair) if !stopped => read_session_log(&cluster, started_at)
+                .await
+                .is_none_or(|log| log.replay.stopped_at.is_none())
+                .then_some(repair),
+            _ => None,
+        };
 
         finalize_session(
             &state,
@@ -238,6 +264,10 @@ async fn readopt(
             },
         )
         .await;
+
+        if let Some((java_path, missing)) = repair {
+            repair_damaged_java(&state, &java_path, &missing).await;
+        }
     });
 }
 
@@ -263,13 +293,14 @@ async fn wait_for_exit(pid: u32, pid_started_at: Option<u64>) {
     }
 }
 
+/// Returns the Java to repair when the log shows the game crashed on a damaged one
 #[tracing::instrument(skip(state, cluster, session), fields(cluster_id = cluster.id), level = "debug")]
 async fn reconcile(
     state: &Arc<LauncherState>,
     cluster: Cluster,
     session: UnfinishedSession,
     started_at: DateTime<Utc>,
-) {
+) -> Option<(String, MissingJavaFile)> {
     let cluster_id = cluster.id;
     let SessionLog { replay, modified } = read_session_log(&cluster, started_at)
         .await
@@ -306,7 +337,7 @@ async fn reconcile(
 
     let Ok(cwd) = cluster.game_dir() else {
         recorder.finish_at(&ended_at.to_rfc3339(), None).await;
-        return;
+        return None;
     };
 
     // A cluster re-adopted moments ago may share this directory clearing it
@@ -342,6 +373,11 @@ async fn reconcile(
         },
     )
     .await;
+
+    if replay.stopped_at.is_some() {
+        return None;
+    }
+    session.java_path.zip(replay.missing_java_file)
 }
 
 /// Returns the `joined_at` of a span still left open for the caller to close

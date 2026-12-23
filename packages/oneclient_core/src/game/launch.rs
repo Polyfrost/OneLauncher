@@ -780,7 +780,11 @@ async fn start(
     // start can tell whether the game is still playing
     if let (Some(recorder), Some(pid)) = (recorder.as_ref(), pid) {
         recorder
-            .record_process(pid, crate::game::process_start_time(pid))
+            .record_process(
+                pid,
+                crate::game::process_start_time(pid),
+                &java.absolute_path,
+            )
             .await;
     }
 
@@ -852,7 +856,7 @@ async fn start(
     Ok(LaunchedGame { cluster_id, pid })
 }
 
-async fn repair_damaged_java(
+pub(crate) async fn repair_damaged_java(
     state: &Arc<LauncherState>,
     java_path: &str,
     missing: &MissingJavaFile,

@@ -77,8 +77,8 @@ async fn follow_app_launch(
         let event = match limit {
             Some(limit) => match tokio::time::timeout(limit, launches.recv()).await {
                 Ok(event) => event,
-                Err(_) if exited => bail!("the launch was cancelled in OneClient"),
-                Err(_) => bail!("OneClient did not start the launch, see its window for why"),
+                Err(_) if exited => bail!("the launch was cancelled in Grisou"),
+                Err(_) => bail!("Grisou did not start the launch, see its window for why"),
             },
             None => launches.recv().await,
         };
@@ -110,7 +110,7 @@ async fn follow_app_launch(
             // ponytail: a lagged receiver could miss `Running`, 64 slots of
             // stage events only is far more than one launch sends
             Ok(_) | Err(RecvError::Lagged(_)) => {}
-            Err(RecvError::Closed) => bail!("OneClient stopped reporting the launch"),
+            Err(RecvError::Closed) => bail!("Grisou stopped reporting the launch"),
         }
     }
 }
@@ -126,30 +126,30 @@ pub(super) async fn launch(
     if host == Host::Gui {
         if args.account.is_some() {
             out.error(
-                "--account is ignored while OneClient is open, it plays as the default account",
+                "--account is ignored while Grisou is open, it plays as the default account",
             );
         }
         if args.logs {
-            out.error("--logs is ignored while OneClient is open, see `oneclient cluster <cluster> log follow`");
+            out.error("--logs is ignored while Grisou is open, see `oneclient cluster <cluster> log follow`");
         }
         if !args.detach {
-            out.error("OneClient runs the game, this command returns once it has started");
+            out.error("Grisou runs the game, this command returns once it has started");
         }
         if state.games.is_active(cluster.id) {
             bail!("{} is already running", cluster.name);
         }
         // The app holds launches until its setup is done, which could be much later
         if !state.settings.read().seen_onboarding {
-            bail!("finish setting up OneClient in its window first, then launch again");
+            bail!("finish setting up Grisou in its window first, then launch again");
         }
         let mut launches = oneclient_events::watch_launches();
         ipc::send(IpcCommand::Launch(cluster.folder_name.clone()));
-        out.line(format!("Launching {} in OneClient", bold(&cluster.name)));
+        out.line(format!("Launching {} in Grisou", bold(&cluster.name)));
         follow_app_launch(&mut launches, cluster.id, APP_LAUNCH_START)
             .await
             .with_context(|| format!("{} did not start", cluster.name))?;
         out.line(format!(
-            "{} {} is running, OneClient follows it from here",
+            "{} {} is running, Grisou follows it from here",
             good("✓"),
             cluster.name
         ));

@@ -1,4 +1,4 @@
-name: OneClient Nightly (Unsigned)
+name: Grisou Nightly (Unsigned)
 
 
 on:
@@ -143,14 +143,14 @@ jobs:
           set -euo pipefail
           out="packages/oneclient_app/icons/generated"
           mkdir -p "$out"
-          xcrun actool packages/oneclient_app/icons/OneClient.icon \
+          xcrun actool packages/oneclient_app/icons/Grisou.icon \
             --compile "$out" \
-            --app-icon OneClient \
+            --app-icon Grisou \
             --output-partial-info-plist "$out/partial.plist" \
             --platform macosx \
             --minimum-deployment-target 26.0 \
             --errors --warnings --notices
-          rm -f "$out/OneClient.icns"
+          rm -f "$out/Grisou.icns"
           test -f "$out/Assets.car" || { echo "::error::actool produced no Assets.car"; exit 1; }
 
       - name: (Windows) Stage app-local VC++ runtime

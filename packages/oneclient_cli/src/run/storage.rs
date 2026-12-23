@@ -150,7 +150,7 @@ pub(super) async fn run(
         }
         StorageCommand::Move { dir, .. } => {
             if host == Host::Gui {
-                bail!("move the data folder from OneClient's launcher settings, or close it first");
+                bail!("move the data folder from Grisou's launcher settings, or close it first");
             }
             let plan = match dir {
                 Some(dir) => oneclient_core::relocate::plan(state, &dir).await,
@@ -270,7 +270,7 @@ fn recovery(command: RecoveryCommand, out: &Output) -> anyhow::Result<()> {
         RecoveryCommand::Reset { .. } => {
             let replaced = oneclient_db::backup::reset(&database)?;
             out.line(format!(
-                "{} The database starts over the next time OneClient opens",
+                "{} The database starts over the next time Grisou opens",
                 good("✓")
             ));
             if let Some(replaced) = replaced {

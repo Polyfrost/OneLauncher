@@ -1032,7 +1032,7 @@ async fn info(
         None => format!("{:?}", cluster.stage),
     };
     let kind = match cluster.kind {
-        ClusterKind::OneClient => "OneClient",
+        ClusterKind::OneClient => "Grisou",
         ClusterKind::Vanilla => "Vanilla",
         ClusterKind::Modded => "Modded",
     };
@@ -1119,7 +1119,7 @@ async fn create(state: &Arc<LauncherState>, args: CreateArgs, out: &Output) -> a
         None => ClusterKind::Vanilla,
     };
     if !args.bundles.is_empty() && kind != ClusterKind::OneClient {
-        bail!("bundles only apply to OneClient clusters, add --kind oneclient");
+        bail!("bundles only apply to Grisou clusters, add --kind oneclient");
     }
     let mut selected = HashSet::new();
     if kind == ClusterKind::OneClient {

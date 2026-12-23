@@ -12,7 +12,7 @@
           "name": "Direct download",
           "type": "direct",
           "editions": [
-            { "id": "gui", "name": "App (installer)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_windows_x86_64.exe" },
+            { "id": "gui", "name": "App (installer)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/Grisou_{version}_windows_x86_64.exe" },
             { "id": "cli", "name": "CLI", "raw_url": "https://github.com/{repo}/releases/download/{tag}/oneclient-cli-windows-x86_64.exe" }
           ]
         }
@@ -30,7 +30,7 @@
           "name": "Direct download",
           "type": "direct",
           "editions": [
-            { "id": "gui", "name": "App (installer)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_windows_aarch64.exe" },
+            { "id": "gui", "name": "App (installer)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/Grisou_{version}_windows_aarch64.exe" },
             { "id": "cli", "name": "CLI", "raw_url": "https://github.com/{repo}/releases/download/{tag}/oneclient-cli-windows-aarch64.exe" }
           ]
         }
@@ -48,7 +48,7 @@
           "name": "Direct download",
           "type": "direct",
           "editions": [
-            { "id": "gui", "name": "App (.dmg)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_aarch64.dmg" },
+            { "id": "gui", "name": "App (.dmg)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/Grisou_{version}_aarch64.dmg" },
             { "id": "cli", "name": "CLI", "raw_url": "https://github.com/{repo}/releases/download/{tag}/oneclient-cli-darwin-aarch64" }
           ]
         }
@@ -66,7 +66,7 @@
           "name": "Direct download",
           "type": "direct",
           "editions": [
-            { "id": "gui", "name": "App (.dmg)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_x64.dmg" },
+            { "id": "gui", "name": "App (.dmg)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/Grisou_{version}_x64.dmg" },
             { "id": "cli", "name": "CLI", "raw_url": "https://github.com/{repo}/releases/download/{tag}/oneclient-cli-darwin-x86_64" }
           ]
         }
@@ -87,9 +87,9 @@
             {
               "id": "gui",
               "name": "App (AppImage)",
-              "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_linux_x86_64.AppImage",
+              "raw_url": "https://github.com/{repo}/releases/download/{tag}/Grisou_{version}_linux_x86_64.AppImage",
               "instructions": [
-                { "description": "Make it executable and run it", "command": "chmod +x OneClient_{version}_linux_x86_64.AppImage && ./OneClient_{version}_linux_x86_64.AppImage" }
+                { "description": "Make it executable and run it", "command": "chmod +x Grisou_{version}_linux_x86_64.AppImage && ./Grisou_{version}_linux_x86_64.AppImage" }
               ]
             },
             {
@@ -110,9 +110,9 @@
             {
               "id": "gui",
               "name": "App",
-              "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_linux_x86_64.deb",
+              "raw_url": "https://github.com/{repo}/releases/download/{tag}/Grisou_{version}_linux_x86_64.deb",
               "instructions": [
-                { "description": "Install the downloaded package", "command": "sudo apt install ./OneClient_{version}_linux_x86_64.deb" }
+                { "description": "Install the downloaded package", "command": "sudo apt install ./Grisou_{version}_linux_x86_64.deb" }
               ]
             }
           ]
@@ -125,9 +125,9 @@
             {
               "id": "gui",
               "name": "App",
-              "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_linux_x86_64.rpm",
+              "raw_url": "https://github.com/{repo}/releases/download/{tag}/Grisou_{version}_linux_x86_64.rpm",
               "instructions": [
-                { "description": "Install the downloaded package", "command": "sudo dnf install ./OneClient_{version}_linux_x86_64.rpm" }
+                { "description": "Install the downloaded package", "command": "sudo dnf install ./Grisou_{version}_linux_x86_64.rpm" }
               ]
             }
           ]
@@ -140,9 +140,9 @@
             {
               "id": "gui",
               "name": "App",
-              "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_linux_x86_64.flatpak",
+              "raw_url": "https://github.com/{repo}/releases/download/{tag}/Grisou_{version}_linux_x86_64.flatpak",
               "instructions": [
-                { "description": "Install the downloaded bundle", "command": "flatpak install --user ./OneClient_{version}_linux_x86_64.flatpak" }
+                { "description": "Install the downloaded bundle", "command": "flatpak install --user ./Grisou_{version}_linux_x86_64.flatpak" }
               ]
             }
           ]

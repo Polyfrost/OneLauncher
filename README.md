@@ -2,17 +2,16 @@
 
 <img src=".github/media/RepoBanner.png" alt="Repository Banner" />
 
-# OneClient  |  OneLauncher
-The monorepo containing the code for OneLauncher, OneClient, and their core backend.
+# Grisou
+Grisou is a fork of [OneClient](https://github.com/Polyfrost/OneLauncher) by Polyfrost.
 
-OneClient is a Minecraft client featuring fully 100% open-source components, offering many packaged and pre-configured mods in one click.
+Grisou is a Minecraft client featuring fully 100% open-source components, offering many packaged and pre-configured mods in one click.
 
 </div>
 
 ## Installing
 
-You can install the latest release of OneClient from our website: [https://polyfrost.org/projects/oneclient](https://polyfrost.org/projects/oneclient)
-as well as our [GitHub releases](https://github.com/Polyfrost/OneLauncher/releases/latest).
+You can install the latest release of Grisou from the [GitHub releases](https://github.com/louisoff84/Grisou/releases/latest).
 
 | Windows (x86_64 & ARM64) | macOS (Intel & Apple Silicon) | Linux (x86_64)                                          |
 |--------------------------|-------------------------------|---------------------------------------------------------|
@@ -36,7 +35,7 @@ cd Downloads
 ```
 2. You can then install the package: (change filename with the one you downloaded)
 ```
-flatpak install ./OneClient_2.11.0_linux_x86_64.flatpak 
+flatpak install ./Grisou_2.16.0_linux_x86_64.flatpak 
 ```
 </details>
 <details>
@@ -99,7 +98,7 @@ The workspace shares a single version, defined in the root [`Cargo.toml`](./Carg
 
 Versions and release notes come from [Knope](https://knope.tech) change files in [`.changeset/`](./.changeset).
 Add one per user-facing change with `knope document-change` (installed via `cargo install knope`). The
-`OneClient Release Build` workflow consumes them, bumps the version, writes [`CHANGELOG.md`](./CHANGELOG.md),
+`Grisou Release Build` workflow consumes them, bumps the version, writes [`CHANGELOG.md`](./CHANGELOG.md),
 and uses the new entry as the GitHub release body, which is what the launcher's changelog page shows.
 
 

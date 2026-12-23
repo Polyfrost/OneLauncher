@@ -15,8 +15,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const CLAIM_ATTEMPTS: usize = 3;
 const TAKEN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_REQUEST: u64 = 1 << 20;
-const DIFFERENT_VERSION: &str = "the running OneClient is a different version, restart it";
-const BUSY: &str = "OneClient is busy running a command line task, try again once it finishes";
+const DIFFERENT_VERSION: &str = "the running Grisou is a different version, restart it";
+const BUSY: &str = "Grisou is busy running a command line task, try again once it finishes";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
@@ -247,7 +247,7 @@ where
     let replies = match serde_json::from_str::<Request>(&line) {
         Err(_) => refuse(DIFFERENT_VERSION).to_vec(),
         Ok(Request::Start(_) | Request::Run(_)) if HOLDING.load(Ordering::Acquire) => {
-            refuse("OneClient's database is being recovered, try again once that finishes").to_vec()
+            refuse("Grisou's database is being recovered, try again once that finishes").to_vec()
         }
         Ok(Request::Start(_))
             if !windowed && (HANDOVER.load(Ordering::Acquire) || winding_down()) =>
@@ -327,7 +327,7 @@ where
         if !matches!(read, Ok(Ok(n)) if n > 0) {
             if patient {
                 on_reply(Reply::Err(
-                    "OneClient closed before the command finished, check what it changed before running it again"
+                    "Grisou closed before the command finished, check what it changed before running it again"
                         .to_string(),
                 ));
                 return Exchange::Done(1);

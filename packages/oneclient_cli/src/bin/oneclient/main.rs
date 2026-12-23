@@ -49,7 +49,7 @@ fn main() -> ExitCode {
         }
         (None, None) if cli.launch.is_some() || cli.share.is_some() || cli.url.is_some() => {
             eprintln!(
-                "{} not a valid cluster folder, share code or OneClient link",
+                "{} not a valid cluster folder, share code or Grisou link",
                 console::style("error:").red()
             );
             return ExitCode::FAILURE;
@@ -144,7 +144,7 @@ async fn dispatch(command: Command) -> i32 {
     if let Some(window) = command.window_request() {
         let forwarded = ipc::forward(&Request::Window(window), &mut term::print_reply).await;
         return forwarded.unwrap_or_else(|| {
-            eprintln!("OneClient is not open");
+            eprintln!("Grisou is not open");
             1
         });
     }
@@ -154,14 +154,14 @@ async fn dispatch(command: Command) -> i32 {
         Claim::Primary(listener) => headless::run(Some(listener), command).await,
         Claim::Busy => {
             eprintln!(
-                "{} OneClient is busy answering another command, try again",
+                "{} Grisou is busy answering another command, try again",
                 console::style("error:").red()
             );
             1
         }
         Claim::Solo(reason) => {
             eprintln!(
-                "{} could not check for a running OneClient ({reason}), running on its own. Close OneClient first if it is open",
+                "{} could not check for a running Grisou ({reason}), running on its own. Close Grisou first if it is open",
                 console::style("warning:").yellow()
             );
             headless::run(None, command).await

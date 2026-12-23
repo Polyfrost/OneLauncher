@@ -38,8 +38,8 @@ pub use run::{Host, run};
 #[command(
     name = "oneclient",
     version,
-    about = "Control OneClient from the command line",
-    after_help = "Commands run inside OneClient when it is open, and on their own otherwise."
+    about = "Control Grisou from the command line",
+    after_help = "Commands run inside Grisou when it is open, and on their own otherwise."
 )]
 pub struct Cli {
     /// Launch a cluster by its folder name

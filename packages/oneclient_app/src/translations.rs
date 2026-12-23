@@ -226,7 +226,16 @@ fn install_cached(code: Option<&str>) {
     let table = code
         .and_then(newest_cached)
         .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| parse_translations(&bytes));
+        .and_then(|bytes| parse_translations(&bytes))
+        .map(|table| {
+            table
+                .into_iter()
+                .map(|(key, text)| {
+                    let text = rebrand(&key, text);
+                    (key, text)
+                })
+                .collect()
+        });
     i18n::install(table);
     notify_changed();
     sync_discord_strings();
@@ -306,6 +315,29 @@ fn parse_translations(bytes: &[u8]) -> Option<HashMap<String, String>> {
     (!table.is_empty()).then_some(table)
 }
 
+/// Texts about Polyfrost's own mod and servers rather than this launcher
+const UPSTREAM_KEYS: &[&str] = &[
+    "oneclient.onboarding.terms.decline_modal.description",
+    "oneclient.settings.apis.custom_endpoint.description",
+];
+
+/// The community translations are written for OneClient, which this launcher is a fork of
+fn rebrand(key: &str, text: String) -> String {
+    if UPSTREAM_KEYS.contains(&key) || !text.contains("OneClient") {
+        return text;
+    }
+    // French elides before the vowel the new name no longer starts with
+    [
+        ("qu'OneClient", "que Grisou"),
+        ("qu’OneClient", "que Grisou"),
+        ("d'OneClient", "de Grisou"),
+        ("d’OneClient", "de Grisou"),
+        ("OneClient", "Grisou"),
+    ]
+    .iter()
+    .fold(text, |text, (from, to)| text.replace(from, to))
+}
+
 fn release_of(path: &Path) -> Option<u64> {
     path.file_name()?
         .to_str()?
@@ -360,6 +392,30 @@ mod tests {
                 "/translations/pl_PL/oneclient.json".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn downloaded_translations_name_this_launcher() {
+        let rebranded = |text: &str| rebrand("oneclient.tray.open", text.to_string());
+        assert_eq!(rebranded("Ouvrir OneClient"), "Ouvrir Grisou");
+        assert_eq!(rebranded("Les mods d’OneClient"), "Les mods de Grisou");
+        assert_eq!(rebranded("avant qu'OneClient"), "avant que Grisou");
+        assert_eq!(rebranded("Annuler"), "Annuler");
+        assert_eq!(
+            rebrand(UPSTREAM_KEYS[0], "badge OneClient".to_string()),
+            "badge OneClient"
+        );
+    }
+
+    #[test]
+    fn the_shipped_english_text_only_names_oneclient_for_upstream_things() {
+        for (key, text) in i18n::source() {
+            assert_eq!(
+                text.contains("OneClient"),
+                UPSTREAM_KEYS.contains(&key.as_str()),
+                "{key}: {text}"
+            );
+        }
     }
 
     #[test]

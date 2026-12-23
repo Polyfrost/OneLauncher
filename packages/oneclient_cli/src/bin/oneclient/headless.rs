@@ -70,13 +70,13 @@ async fn print(mut replies: tokio::sync::mpsc::UnboundedReceiver<Reply>) -> i32 
 
 async fn locate() -> anyhow::Result<()> {
     if !oneclient_cli::is_set_up() {
-        bail!("OneClient is not set up yet, run `oneclient setup` or open OneClient");
+        bail!("Grisou is not set up yet, run `oneclient setup` or open Grisou");
     }
 
     let settings = oneclient_core::settings::store::load_settings(None).await;
     if let Some(dir) = settings.data_dir {
         if oneclient_core::relocate::incomplete(&dir) {
-            bail!("a move of the game data folder never finished, open OneClient to finish it");
+            bail!("a move of the game data folder never finished, open Grisou to finish it");
         }
         paths::set_data_dir(dir);
     }
@@ -114,7 +114,7 @@ fn serve(state: Arc<LauncherState>) {
                         | Command::Changelog { .. }
                 ) {
                     out.fail(
-                        "another terminal is running a OneClient command, try again once it finishes or open OneClient",
+                        "another terminal is running a Grisou command, try again once it finishes or open Grisou",
                     );
                     continue;
                 }

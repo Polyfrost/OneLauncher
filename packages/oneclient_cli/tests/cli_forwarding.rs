@@ -99,10 +99,10 @@ async fn commands_run_in_the_open_app() {
         let home = home.clone();
         async move { cli(&home, &["ps"]).await }
     });
-    answer(&mut inbox, |_, out| out.fail("OneClient is still starting")).await;
+    answer(&mut inbox, |_, out| out.fail("Grisou is still starting")).await;
     let done = run.await.unwrap();
     assert_eq!(done.status.code(), Some(1), "{done:?}");
-    assert!(String::from_utf8_lossy(&done.stderr).contains("OneClient is still starting"));
+    assert!(String::from_utf8_lossy(&done.stderr).contains("Grisou is still starting"));
 
     // The app goes away mid command: the CLI says so instead of claiming success
     let run = tokio::spawn({

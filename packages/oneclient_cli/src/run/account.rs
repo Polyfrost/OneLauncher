@@ -89,10 +89,10 @@ pub(super) async fn run(
                     waiting_heading: "Signing you in".into(),
                     waiting_body: "Finish signing in with Microsoft in this window.".into(),
                     success_heading: "You're signed in!".into(),
-                    success_body: "You can close this tab and return to OneClient.".into(),
+                    success_body: "You can close this tab and return to Grisou.".into(),
                     failed_heading: "Sign-in failed".into(),
                     failed_body:
-                        "Something went wrong. Close this tab and try again from OneClient.".into(),
+                        "Something went wrong. Close this tab and try again from Grisou.".into(),
                 })
                 .await?;
             out.line(format!(

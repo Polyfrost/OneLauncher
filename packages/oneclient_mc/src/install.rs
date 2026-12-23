@@ -878,7 +878,7 @@ fn incomplete_install_body(failed_assets: FailedAssets, failed_libraries: usize)
         body.push(' ');
         body.push_str(failed_assets.network.map_or(
             "Try again later. If it keeps failing, check your free disk space and any \
-             antivirus or firewall that could be blocking OneClient.",
+             antivirus or firewall that could be blocking Grisou.",
             NetworkFailure::user_message,
         ));
     }

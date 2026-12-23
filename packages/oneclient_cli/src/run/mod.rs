@@ -72,7 +72,7 @@ async fn dispatch(
         Command::GameSettings(command) => settings::global(state, command, out).await,
         Command::Storage(command) => storage::run(host, state, command, out).await,
         Command::Recovery(_) => {
-            bail!("close OneClient and other oneclient commands first, the database is open")
+            bail!("close Grisou and other oneclient commands first, the database is open")
         }
         Command::Terms { action } => {
             about::terms(state, action.unwrap_or(crate::TermsCommand::Show), out).await
@@ -80,7 +80,7 @@ async fn dispatch(
         Command::Changelog { all } => about::changelog(state, all, out).await,
         Command::Info => about::info(out),
         Command::Update => about::update(host, out).await,
-        Command::Focus | Command::Quit => bail!("OneClient is not open"),
+        Command::Focus | Command::Quit => bail!("Grisou is not open"),
     }
 }
 

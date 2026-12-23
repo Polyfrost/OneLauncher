@@ -88,7 +88,7 @@ pub fn is_set_up() -> bool {
 pub async fn prepare_setup(args: &SetupArgs) -> anyhow::Result<()> {
     if is_set_up() {
         if args.data_dir.is_some() {
-            bail!("OneClient is already set up, move its data with `oneclient storage move`");
+            bail!("Grisou is already set up, move its data with `oneclient storage move`");
         }
         return Ok(());
     }
@@ -104,11 +104,11 @@ pub(super) async fn run(
     out: &Output,
 ) -> anyhow::Result<()> {
     if host == Host::Gui {
-        bail!("OneClient is open, so it is already set up");
+        bail!("Grisou is open, so it is already set up");
     }
     out.line(format!(
         "{} in {}",
-        heading("Setting up OneClient"),
+        heading("Setting up Grisou"),
         paths::data_dir()?.display()
     ));
 
@@ -148,7 +148,7 @@ pub(super) async fn run(
     if !args.skip_login && state.auth.list_accounts().await.is_empty() {
         let prompt = Prompt::new(
             "Sign in to Minecraft?",
-            "OneClient needs a Microsoft account to play.",
+            "Grisou needs a Microsoft account to play.",
         )
         .option(Choice::primary("setup.login", "Sign in"), ())
         .dismiss("Later");
@@ -182,7 +182,7 @@ pub(super) async fn run(
     .await?;
 
     out.line(format!(
-        "{} OneClient is ready with {} clusters, play one with `oneclient cluster <cluster> launch`",
+        "{} Grisou is ready with {} clusters, play one with `oneclient cluster <cluster> launch`",
         good("✓"),
         state.clusters.list().await?.len()
     ));
@@ -445,7 +445,7 @@ pub(super) async fn import_command(
             }
             if !is_mrpack {
                 oneclient_content::modpacks::detect_format(&path).await.map_err(|_| {
-                    anyhow!("this file isn't a OneClient, Prism Launcher, MultiMC or CurseForge export")
+                    anyhow!("this file isn't a Grisou, Prism Launcher, MultiMC or CurseForge export")
                 })?;
             }
             super::modpack::install(state, ModpackSource::File(path), None, scan, force, out)
@@ -490,7 +490,7 @@ async fn import_external(
     for instance in instances {
         if let Some(loader) = &instance.unsupported_loader {
             out.error(warn(format!(
-                "Skipping {}, it uses {loader} which OneClient can't run",
+                "Skipping {}, it uses {loader} which Grisou can't run",
                 instance.name
             )));
             failed += 1;

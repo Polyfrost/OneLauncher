@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 pub use tokio_util::sync::CancellationToken;
 
-use super::parts::world_terrain;
+use super::parts::{is_world_terrain, other_name, world_terrain};
 use super::{ExternalInstance, Part};
 
 /// One part as found in the picked instances
@@ -34,10 +34,10 @@ pub struct PartFinding {
     pub bytes: Option<u64>,
     /// How many of the instances have any of it
     pub instances: usize,
-    /// For [`Part::Other`], the names of what it holds, a few at most
+    /// For [`Part::Other`], the name of everything it holds
     pub names: Vec<String>,
-    /// For [`Part::Other`] once measured, what takes the most room, largest
-    /// first, a few at most
+    /// For [`Part::Other`] once measured, all of it with its size, largest
+    /// first
     pub largest: Vec<(String, u64)>,
 }
 
@@ -60,8 +60,6 @@ impl ImportSurvey {
     }
 }
 
-/// How many names [`PartFinding::names`] keeps
-const NAMES_SHOWN: usize = 8;
 /// Folders deep enough for schematics and jars in version folders
 const ITEM_DEPTH: usize = 4;
 const MODS_SKIP: &[&str] = &[
@@ -152,6 +150,18 @@ fn has_entries(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
 }
 
+/// Whether a far-terrain folder is one of a world's own
+fn in_a_world(location: &Path) -> bool {
+    let mut last: Vec<String> = location
+        .iter()
+        .rev()
+        .take(3)
+        .map(|part| part.to_string_lossy().into_owned())
+        .collect();
+    last.reverse();
+    is_world_terrain(&last.join("/"))
+}
+
 /// The things one location of a part holds, as keys to count once each
 fn items_in(part: Part, location: &Path) -> Vec<String> {
     // Resolving every file's real path is slow on Windows: the location's
@@ -170,8 +180,8 @@ fn items_in(part: Part, location: &Path) -> Vec<String> {
             .filter(|e| e.path().join("level.dat").is_file())
             .map(|e| path_key(&e.path()))
             .collect(),
-        // Distant Horizons' own, inside a world: that world, once
-        Part::FarTerrain if location.is_file() => location
+        // Kept inside a world: that world, once
+        Part::FarTerrain if location.is_file() || in_a_world(location) => location
             .ancestors()
             .find(|dir| dir.parent().is_some_and(|p| p.ends_with("saves")))
             .map(|world| vec![key(world).to_string_lossy().into_owned()])
@@ -186,6 +196,7 @@ fn items_in(part: Part, location: &Path) -> Vec<String> {
                 "xaero" => vec![location.join("world-map"), location.join("minimap")],
                 "journeymap" => vec![location.join("data/sp"), location.join("data/mp")],
                 "voxelmap" => vec![location.join("cache")],
+                ".voxy" if location.join("saves").is_dir() => vec![location.join("saves")],
                 "mamiyaotaru" => vec![location.join("voxelmap")],
                 _ => vec![location.to_path_buf()],
             };
@@ -355,10 +366,7 @@ fn count_part(part: Part, instances: &[ExternalInstance]) -> Option<PartFinding>
                     has |= !items.is_empty();
                     for item in items {
                         if seen.insert(item) && part == Part::Other {
-                            let name = location
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
+                            let name = other_name(instance, &location);
                             if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
                                 names.push(name);
                             }
@@ -367,9 +375,13 @@ fn count_part(part: Part, instances: &[ExternalInstance]) -> Option<PartFinding>
                 }
                 finding.instances += usize::from(has);
             }
-            finding.count = seen.len();
+            // "Other files" are picked by name, one for every instance's copy
+            finding.count = if part == Part::Other {
+                names.len()
+            } else {
+                seen.len()
+            };
             names.sort_by_key(|n| n.to_ascii_lowercase());
-            names.truncate(NAMES_SHOWN);
             finding.names = names;
         }
     }
@@ -388,8 +400,8 @@ fn count_part(part: Part, instances: &[ExternalInstance]) -> Option<PartFinding>
     (finding.count > 0 || !finding.counted).then_some(finding)
 }
 
-/// What "Other files" holds that takes the most room: each name once,
-/// every instance's copy of it counted, as each is copied
+/// What "Other files" holds, what takes the most room first: each name
+/// once, every instance's copy of it counted, as each is copied
 fn largest_other(
     instances: &[ExternalInstance],
     sizes: &HashMap<PathBuf, u64>,
@@ -399,12 +411,7 @@ fn largest_other(
         .iter()
         .flat_map(|i| Part::Other.locations(i).into_iter().map(move |l| (i, l)))
     {
-        let Some(name) = location
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-        else {
-            continue;
-        };
+        let name = other_name(instance, &location);
         let size = own_size(Part::Other, &location, instance, sizes);
         match by_name
             .iter_mut()
@@ -415,7 +422,6 @@ fn largest_other(
         }
     }
     by_name.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    by_name.truncate(NAMES_SHOWN);
     by_name
 }
 
@@ -671,6 +677,40 @@ mod tests {
         let terrain = survey.get(Part::FarTerrain).unwrap();
         assert_eq!((terrain.count, terrain.bytes), (1, Some(30)));
         assert_eq!(survey.get(Part::Worlds).unwrap().bytes, Some(10));
+    }
+
+    #[test]
+    fn voxys_terrain_is_far_terrain_for_servers_and_worlds() {
+        let tmp = tempfile_dir();
+        let world = tmp.path().join(".minecraft/saves/Home");
+        touch(world.join("level.dat"));
+        touch(world.join("voxy/a/storage/data"));
+        let instance = lunar_profile(tmp.path(), "a");
+        touch(instance.game_dir.join(".voxy/saves/one.example/data"));
+        touch(instance.game_dir.join(".voxy/saves/two.example/data"));
+        let survey = survey_blocking(&[instance], Some(&CancellationToken::new()));
+        let terrain = survey.get(Part::FarTerrain).unwrap();
+        assert_eq!((terrain.count, terrain.bytes), (3, Some(30)));
+        assert_eq!(survey.get(Part::Worlds).unwrap().bytes, Some(10));
+        assert!(survey.get(Part::Other).is_none());
+    }
+
+    #[test]
+    fn other_files_are_counted_as_they_are_picked() {
+        let tmp = tempfile_dir();
+        let instances = [
+            lunar_profile(tmp.path(), "a"),
+            lunar_profile(tmp.path(), "b"),
+        ];
+        for instance in &instances {
+            touch(instance.game_dir.join("both.txt"));
+        }
+        touch(instances[0].game_dir.join("one.txt"));
+        let survey = survey_blocking(&instances, Some(&CancellationToken::new()));
+        let other = survey.get(Part::Other).unwrap();
+        assert_eq!(other.count, 2);
+        assert_eq!(other.count, other.largest.len());
+        assert_eq!(other.bytes, Some(30), "each instance's copy still weighs");
     }
 
     #[test]

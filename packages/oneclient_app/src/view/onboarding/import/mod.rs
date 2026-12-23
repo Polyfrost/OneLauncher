@@ -17,18 +17,19 @@ mod bring;
 mod card;
 mod frame;
 mod instances;
-mod mod_warning;
+mod known_issues;
+mod other_files;
 pub(crate) mod plan;
 mod poster;
 mod source;
 pub(crate) mod sources;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_core::clusters::features::FeatureSupport;
-use oneclient_core::{ExternalDetection, ExternalInstance, ImportSurvey, Part, SourceKind};
+use oneclient_core::{ExternalDetection, ExternalInstance, ImportBadModCheck, ImportSurvey, Part};
 
 use crate::components::IconType;
 use crate::hooks::{
@@ -80,6 +81,10 @@ pub(crate) struct ImportCtx {
     pub(crate) counts: Option<ImportSurvey>,
     /// The same, measured
     pub(crate) sizes: Option<ImportSurvey>,
+    /// Known issues in the mods that would come along; `None` while checking
+    pub(crate) known_issues: Option<ImportBadModCheck>,
+    /// "These mods are known to cause issues" is showing
+    pub(crate) asking: State<bool>,
     pub(crate) names: std::sync::Arc<[(ImportKey, String)]>,
     /// OneClient's versions and the scan are in
     pub(crate) ready: bool,
@@ -215,6 +220,12 @@ impl Component for OnboardingImport {
             .filter_map(|i| feature_support(&support_query, i).map(|s| (import_key(i), s)))
             .collect();
 
+        let known_issues = known_issues::use_known_issues(if screen.stage == Stage::Bring {
+            own.clone()
+        } else {
+            Vec::new()
+        });
+
         let ui = use_import_ui();
         let ctx = ImportCtx {
             names: sources
@@ -239,6 +250,8 @@ impl Component for OnboardingImport {
             support,
             counts,
             sizes: sizes.clone(),
+            known_issues,
+            asking: ui.asking,
         };
 
         // Distant terrain over a gigabyte starts left out (it fills in
@@ -317,6 +330,7 @@ pub(crate) struct ImportUi {
     pub(crate) folder_error: State<Option<String>>,
     pub(crate) scroll: ScrollController,
     pub(crate) anchors: State<(f32, Option<f32>)>,
+    pub(crate) asking: State<bool>,
 }
 
 pub(crate) fn use_import_ui() -> ImportUi {
@@ -332,6 +346,7 @@ pub(crate) fn use_import_ui() -> ImportUi {
         folder_error: use_state(|| None),
         scroll: freya::prelude::use_scroll_controller(Default::default),
         anchors: use_state(|| (0., None)),
+        asking: use_state(|| false),
     }
 }
 
@@ -393,11 +408,10 @@ pub(crate) fn import_screen(
             (Stage::Instances, Some(detection), Some(source)) => {
                 let name = detection.launcher.display_name();
                 // Only when a pick really goes into one of OneClient's versions
-                let client = detection.launcher.kind() == SourceKind::Client
-                    && source.selected().any(|(_, pick)| pick.main.is_some());
+                let into = source.selected().any(|(_, pick)| pick.main.is_some());
                 (
                     tf("oneclient.onboarding.import.instances.title", &[&name]),
-                    if client {
+                    if into {
                         t("oneclient.onboarding.import.instances.subtitle.client").to_string()
                     } else {
                         t("oneclient.onboarding.import.instances.subtitle.launcher").to_string()
@@ -577,31 +591,17 @@ pub(crate) fn import_screen(
                 }
             }
             Stage::Bring => {
-                direction.set(Some(1.));
-                let id = screen.source.clone();
-                let far = ctx
-                    .sizes
-                    .as_ref()
-                    .and_then(|s| s.get(Part::FarTerrain))
-                    .and_then(|f| f.bytes);
-                let mut plan = plan.write();
-                if let Some(source) = id.as_deref().and_then(|id| plan.source_mut(id)) {
-                    // The plan that is saved has the same terrain default
-                    // the tile and the total showed
-                    source.settle_terrain(far);
-                    source.done = true;
-                    source.sizes = ctx.sizes.clone();
-                    // What was offered, so later screens only speak of what
-                    // was really found
-                    source.found = ctx
-                        .counts
-                        .as_ref()
-                        .map(|survey| bring::carried_parts(survey, source).into_iter().collect());
+                let ask = screen
+                    .source
+                    .as_deref()
+                    .and_then(|id| plan.peek().source(id).cloned())
+                    .is_some_and(|source| known_issues::must_ask(ctx, &source));
+                if ask {
+                    let mut asking = ctx.asking;
+                    asking.set(true);
+                } else {
+                    finish_bring(ctx, HashSet::new());
                 }
-                if let Some(id) = id.as_deref() {
-                    plan.settle_claims(id);
-                }
-                plan.go(screen.then(Stage::Another));
             }
             Stage::Another => {
                 let client = plan.peek().any_client_picked(&ctx.sources);
@@ -609,6 +609,16 @@ pub(crate) fn import_screen(
             }
         }
     };
+
+    let popup = (screen.stage == Stage::Bring && *ctx.asking.read()).then(|| {
+        let mut asking = ctx.asking;
+        let ctx = ctx.clone();
+        known_issues::KnownIssues {
+            check: ctx.known_issues.clone(),
+            on_continue: EventHandler::new(move |skip| finish_bring(&ctx, skip)),
+            on_close: EventHandler::new(move |()| asking.set(false)),
+        }
+    });
 
     rect()
         .vertical()
@@ -636,5 +646,43 @@ pub(crate) fn import_screen(
                 }),
         )
         .child(import_nav(nav_crumbs, next, on_back, on_next))
+        .maybe_child(popup)
         .into_element()
+}
+
+/// Goes on from what comes along, leaving the mods with the hashes in `skip`
+/// behind
+fn finish_bring(ctx: &ImportCtx, skip: HashSet<String>) {
+    let (mut plan, mut direction, mut asking) = (ctx.plan, ctx.direction, ctx.asking);
+    asking.set(false);
+    let screen = plan.peek().screen();
+    if screen.stage != Stage::Bring {
+        return;
+    }
+    direction.set(Some(1.));
+    let id = screen.source.clone();
+    let far = ctx
+        .sizes
+        .as_ref()
+        .and_then(|s| s.get(Part::FarTerrain))
+        .and_then(|f| f.bytes);
+    let mut plan = plan.write();
+    if let Some(source) = id.as_deref().and_then(|id| plan.source_mut(id)) {
+        source.skip_mods = skip;
+        // The plan that is saved has the same terrain default the tile and
+        // the total showed
+        source.settle_terrain(far);
+        source.done = true;
+        source.sizes = ctx.sizes.clone();
+        // What was offered, so later screens only speak of what was really
+        // found
+        source.found = ctx
+            .counts
+            .as_ref()
+            .map(|survey| bring::carried_parts(survey, source).into_iter().collect());
+    }
+    if let Some(id) = id.as_deref() {
+        plan.settle_claims(id);
+    }
+    plan.go(screen.then(Stage::Another));
 }

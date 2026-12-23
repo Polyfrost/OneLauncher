@@ -725,6 +725,7 @@ fn grid(
                     .unwrap_or(super::plan::InstancePick {
                         selected: false,
                         main: None,
+                        fits: None,
                         features: false,
                     });
                 let target = main_target(instance, &ctx.items)
@@ -977,27 +978,56 @@ pub(crate) fn tally_text(source: &SourcePlan, bytes: Option<u64>, client: bool) 
     }
 }
 
+/// The tally with a warning beside it, not under it: a taller note would
+/// push the switch that was just pressed out of the grid
+fn tally_with_warning(tally: String, warning: String) -> Element {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .spacing(8.)
+        .child(
+            Icon::new(IconType::InfoCircle)
+                .size(14.)
+                .color(colors::fg_secondary_readable()),
+        )
+        .child(
+            label()
+                .text(tally)
+                .font_size(text_size(12.5))
+                .max_lines(1)
+                .margin(Gaps::new(0., 10., 0., 0.))
+                .color(colors::fg_secondary_readable()),
+        )
+        .child(
+            Icon::new(IconType::AlertTriangle)
+                .size(14.)
+                .color(colors::code_warn()),
+        )
+        .child(
+            label()
+                .text(warning)
+                .font_size(text_size(12.5))
+                .width(Size::flex(1.))
+                .color(colors::fg_primary()),
+        )
+        .into_element()
+}
+
 /// The note under the grid: the tally, and above it a just-moved version
 /// with a way back
 pub(crate) fn instances_note(ctx: &ImportCtx, source: &SourcePlan) -> Element {
     let client = source.launcher.kind() == SourceKind::Client;
-    let tally = super::frame::note_line(IconType::InfoCircle, tally(ctx, source, client), None);
+    let text = tally(ctx, source, client);
     let tally = if source.selected().any(|(key, pick)| {
         pick.main.is_none()
             && !pick.features
             && super::plan::features_possible(ctx.support.get(key))
     }) {
-        rect()
-            .vertical()
-            .width(Size::fill())
-            .child(tally)
-            .child(super::bring::warning_line(
-                t("oneclient.onboarding.import.features_off").to_string(),
-                Gaps::new(10., 0., 0., 0.),
-            ))
-            .into_element()
+        tally_with_warning(text, t("oneclient.onboarding.import.features_off").to_string())
     } else {
-        tally
+        super::frame::note_line(IconType::InfoCircle, text, None)
     };
     let Some(toast) = ctx.toast.read().clone() else {
         return tally;

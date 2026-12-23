@@ -280,18 +280,21 @@ impl Actions {
                 actions.start_external_imports(held.jobs.take().unwrap_or_default());
                 return;
             };
-            let to_check: Vec<ReviewedInstance> = held
+            let to_check: Vec<(ReviewedInstance, HashSet<String>)> = held
                 .jobs
                 .iter()
                 .flatten()
                 .filter(|job| should_review_mods(&job.choices))
-                .map(|job| (job.instance.clone(), job.reviewed.clone()))
+                .map(|job| {
+                    let reviewed = (job.instance.clone(), job.reviewed.clone());
+                    (reviewed, job.choices.skip.clone())
+                })
                 .collect();
             let found = off_ui(async move {
                 let mut session = None;
                 let mut found = Vec::new();
-                for (instance, reviewed) in to_check {
-                    let check = match reviewed {
+                for ((instance, reviewed), skip) in to_check {
+                    let mut check = match reviewed {
                         Some((stamp, mods)) if instance_mods_stamp(&instance).await == stamp => {
                             UnpublishedCheck {
                                 mods,
@@ -305,9 +308,13 @@ impl Actions {
                                     t("oneclient.actions.external_import.checking"),
                                 )
                             });
-                            find_unpublished_mods(&state, &instance).await
+                            find_unpublished_mods(&state, &instance, &skip).await
                         }
                     };
+                    // Mods the player already chose to leave out aren't asked about again
+                    check
+                        .mods
+                        .retain(|file| !skip.contains(&polyio::normalize_hash(&file.hash)));
                     if !check.mods.is_empty() || check.unconfirmed > 0 {
                         found.push(unpublished_view(&instance, check));
                     }

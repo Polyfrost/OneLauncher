@@ -25,7 +25,7 @@ use crate::clusters::modpack::{
 use crate::game::SyncBlock;
 use crate::state::LauncherState;
 
-use super::parts::{CopyPlan, WORLD_TERRAIN};
+use super::parts::{CopyPlan, WORLD_TERRAIN, is_world_terrain};
 use super::{ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack, Part, PartSet};
 
 /// Content the package store manages; copied through the store rather than
@@ -208,6 +208,9 @@ pub struct ImportChoices {
     pub into_cluster: Option<i64>,
     /// What comes along; narrowed to what fits the destination on import
     pub parts: PartSet,
+    /// Things in [`Part::Other`] that stay behind, named as the survey names
+    /// them
+    pub leave_out: Vec<String>,
     /// "Improve with OneClient": the instance stays on Automatic Java, which
     /// ranks OneClient's default vendor first, instead of being pinned to the
     /// runtime the other launcher used
@@ -582,10 +585,14 @@ async fn populate(
     let game_dir = cluster.game_dir()?;
     polyio::create_dir_all(&game_dir).await?;
     status.stage("Copying worlds and settings");
+    let plan = CopyPlan {
+        leave_out: choices.leave_out.clone(),
+        ..choices.parts.for_destination(false).copy_plan()
+    };
     copy_game(
         instance,
         &game_dir,
-        &choices.parts.for_destination(false).copy_plan(),
+        &plan,
         choices.move_files,
         &mut report.files_skipped,
     )
@@ -613,6 +620,10 @@ async fn populate(
 
     status.stage("Setting up Java");
     let mut settings = instance.settings.clone();
+    if choices.parts.is_empty() {
+        // Nothing comes along, so neither do commands that may point at files left behind
+        settings.drop_commands();
+    }
     let java_path = settle_java(
         state,
         cluster.id,
@@ -1622,9 +1633,7 @@ async fn copy_tree_except(
                     .skip_nested
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case(&relative))
-                    || (relative.starts_with("saves/")
-                        && name_str.starts_with(WORLD_TERRAIN)
-                        && filter.skip_nested.contains(&WORLD_TERRAIN))
+                    || (filter.skip_nested.contains(&WORLD_TERRAIN) && is_world_terrain(&relative))
                 {
                     continue;
                 }
@@ -1760,6 +1769,7 @@ async fn copy_game(
     let mut own_exclude: Vec<String> = never_copied().iter().map(|s| (*s).to_string()).collect();
     own_exclude.extend(instance.layout.exclude.iter().cloned());
     own_exclude.extend(plan.exclude.iter().map(|s| (*s).to_string()));
+    own_exclude.extend(plan.leave_out.iter().cloned());
     // A content folder redirected inside the profile is read through the
     // store, never copied as it sits
     for (_, dir) in &instance.layout.content_dirs {
@@ -1771,7 +1781,13 @@ async fn copy_game(
     }
     let own_exclude: Vec<&str> = own_exclude.iter().map(String::as_str).collect();
     let keep = plan.allow.as_deref();
-    let everything = keep.is_none() && plan.exclude.is_empty() && plan.skip.is_empty();
+    let skip: Vec<&str> = plan
+        .skip
+        .iter()
+        .copied()
+        .chain(plan.leave_out.iter().map(String::as_str))
+        .collect();
+    let everything = keep.is_none() && plan.exclude.is_empty() && skip.is_empty();
 
     let mut roots: Vec<(&Path, Vec<&str>)> = Vec::new();
     if let Some(shared) = &instance.layout.shared_dir
@@ -1779,7 +1795,7 @@ async fn copy_game(
     {
         let mut exclude = own_exclude.clone();
         exclude.extend(SHARED_EXCLUDE);
-        copy_filtered(shared, dest, &exclude, keep, &plan.skip, skipped).await;
+        copy_filtered(shared, dest, &exclude, keep, &skip, skipped).await;
         roots.push((shared.as_path(), exclude));
     } else if let Some(shared) = &instance.layout.shared_dir
         && instance.launcher == ExternalLauncher::Lunar
@@ -1793,7 +1809,7 @@ async fn copy_game(
         if move_files && everything && instance.layout.is_plain() {
             move_tree(source, dest, skipped).await;
         } else {
-            copy_filtered(source, dest, &own_exclude, keep, &plan.skip, skipped).await;
+            copy_filtered(source, dest, &own_exclude, keep, &skip, skipped).await;
         }
         roots.push((source, own_exclude.clone()));
     }

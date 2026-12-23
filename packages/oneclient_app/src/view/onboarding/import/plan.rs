@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use oneclient_common::domain::GameLoader;
 use oneclient_core::clusters::features::{BundleSelection, FeatureSupport};
 use oneclient_core::{
     ExternalDetection, ExternalInstance, ExternalLauncher, ImportSurvey, Part, PartSet, SourceKind,
@@ -86,6 +87,9 @@ pub(crate) struct InstancePick {
     pub(crate) selected: bool,
     /// Goes into this OneClient version instead of becoming an instance
     pub(crate) main: Option<i64>,
+    /// The OneClient version it goes into by itself when ticked while nobody
+    /// has that version yet; gone once the player picks a place for it
+    pub(crate) fits: Option<i64>,
     /// OneClient's features on top, for an instance of its own
     pub(crate) features: bool,
 }
@@ -110,6 +114,11 @@ pub(crate) struct SourcePlan {
     pub(crate) picks: HashMap<ImportKey, InstancePick>,
     /// What comes along with every picked instance of this source
     pub(crate) parts: PartSet,
+    /// Single "Other files" left out, by lowercase name; only means
+    /// something while the part itself is on
+    pub(crate) left_files: HashSet<String>,
+    /// Mods with known issues the player agreed to leave behind, by hash
+    pub(crate) skip_mods: HashSet<String>,
     /// Set once the player decides about distant terrain, on its own tile or
     /// with "Everything we found": only then does its size stop setting the
     /// default. Other tiles never count
@@ -176,6 +185,53 @@ impl SourcePlan {
             .into_iter()
             .filter(|p| found.contains(*p) && !self.parts.contains(*p))
             .collect()
+    }
+
+    /// Whether this one of the "Other files" comes along
+    pub(crate) fn brings_other(&self, name: &str) -> bool {
+        self.parts.contains(Part::Other) && !self.left_files.contains(&name.to_ascii_lowercase())
+    }
+
+    /// "Other files" comes along without some of what it holds
+    pub(crate) fn leaves_some_other(&self) -> bool {
+        let found = self.found.unwrap_or_else(PartSet::all);
+        // Names remembered for instances not picked now don't count
+        let left_here = match self.sizes.as_ref().and_then(|s| s.get(Part::Other)) {
+            Some(other) => other
+                .largest
+                .iter()
+                .any(|(name, _)| self.left_files.contains(&name.to_ascii_lowercase())),
+            None => !self.left_files.is_empty(),
+        };
+        found.contains(Part::Other) && self.parts.contains(Part::Other) && left_here
+    }
+
+    /// Ticks or unticks one of the "Other files", `all` being every name
+    /// found. With none left on the part itself is off
+    pub(crate) fn set_other(&mut self, name: &str, all: &[String], on: bool) {
+        // Names of instances not picked right now keep their choice
+        let mut left = std::mem::take(&mut self.left_files);
+        if !self.parts.contains(Part::Other) {
+            left.extend(all.iter().map(|other| other.to_ascii_lowercase()));
+        }
+        if on {
+            left.remove(&name.to_ascii_lowercase());
+        } else {
+            left.insert(name.to_ascii_lowercase());
+        }
+        let any = all
+            .iter()
+            .any(|name| !left.contains(&name.to_ascii_lowercase()));
+        self.parts.set(Part::Other, any);
+        self.left_files = left;
+    }
+
+    /// The part's own box: ticks everything, unless everything is already
+    pub(crate) fn toggle_other(&mut self, all: &[String]) {
+        let whole =
+            self.parts.contains(Part::Other) && all.iter().all(|name| self.brings_other(name));
+        self.parts.set(Part::Other, !whole);
+        self.left_files.clear();
     }
 
     /// Distant terrain over a gigabyte starts left out (it fills in again),
@@ -396,8 +452,9 @@ impl ImportPlan {
         self.choose_first(None);
     }
 
-    /// Ticks or unticks an instance; a ticked one that would take a version
-    /// someone else has becomes an instance of its own instead
+    /// Ticks or unticks an instance. The first one ticked for a OneClient
+    /// version goes into it; one whose version someone else has becomes an
+    /// instance of its own instead
     pub(crate) fn set_selected(&mut self, source: &str, key: &str, on: bool) {
         let taken = self.claims(source, key);
         let Some(plan) = self.source_mut(source) else {
@@ -410,6 +467,9 @@ impl ImportPlan {
         pick.selected = on;
         if on && pick.main.is_some_and(|main| taken.contains_key(&main)) {
             pick.main = None;
+        }
+        if added && pick.main.is_none() {
+            pick.main = pick.fits.filter(|main| !taken.contains_key(main));
         }
         // One fewer has nothing new to find
         plan.sizes = None;
@@ -455,6 +515,7 @@ impl ImportPlan {
         }
         if let Some(pick) = plan.picks.get_mut(key) {
             pick.main = main;
+            pick.fits = None;
             pick.selected = true;
         }
         if plan.done {
@@ -497,6 +558,7 @@ impl ImportPlan {
         let taken = plan.claims(&undo.key);
         if let Some(pick) = plan.picks.get_mut(&undo.key) {
             pick.main = undo.was.main.filter(|main| !taken.contains_key(main));
+            pick.fits = undo.was.fits;
             // Unticked since, it stays that way
             pick.selected &= undo.was.selected;
         }
@@ -529,11 +591,16 @@ impl ImportPlan {
     pub(crate) fn any_client_picked(&self, detections: &[ExternalDetection]) -> bool {
         self.finished().any(|source| {
             source.selected().any(|(key, pick)| {
-                find_instance(detections, &source.id, key).is_some_and(|instance| {
-                    instance.launcher.kind() == SourceKind::Client
-                        && instance.hints.client_profile
-                        && (pick.main.is_some() || pick.features)
-                })
+                // A main version that brings nothing is no import at all
+                let imported = match pick.main {
+                    Some(_) => source.fills_version(key),
+                    None => pick.features,
+                };
+                imported
+                    && find_instance(detections, &source.id, key).is_some_and(|instance| {
+                        instance.launcher.kind() == SourceKind::Client
+                            && instance.hints.client_profile
+                    })
             })
         })
     }
@@ -584,6 +651,26 @@ pub(crate) fn main_target<'a>(
     merge_target(instance, items)
 }
 
+/// The OneClient version an instance goes into without being asked: a
+/// client's own version into the closest one, anything else only into exactly
+/// its version. Never a modpack, whose mods would stay behind, nor a Forge
+/// or NeoForge profile (Technic and FTB packs carry no link to tell)
+fn fitting_version(instance: &ExternalInstance, items: &[ClusterBundles]) -> Option<i64> {
+    let client = instance.launcher.kind() == SourceKind::Client;
+    if instance.linked_pack.is_some() || (client && !instance.hints.client_profile) {
+        return None;
+    }
+    if !client
+        && (instance.launcher == ExternalLauncher::Technic
+            || !matches!(instance.loader, GameLoader::Vanilla | GameLoader::Fabric))
+    {
+        return None;
+    }
+    main_target(instance, items)
+        .filter(|cb| client || cb.cluster.mc_version == instance.mc_version)
+        .map(|cb| cb.cluster.id)
+}
+
 /// What the screens start with for a source, the way someone coming from
 /// it would most likely want it
 pub(crate) fn default_source_plan(
@@ -612,11 +699,8 @@ pub(crate) fn default_source_plan(
         }
     }
 
-    // One main per OneClient version: the most recently played candidate
-    // that no earlier source already took it with. Only a client's own
-    // versions do this by themselves: a launcher's instances, vanilla ones
-    // too, come over as instances of their own unless the player says
-    // otherwise on the card, whatever order the sources are added in
+    // A client's own versions: the most recently played one per OneClient
+    // version comes along
     let mut winners: HashMap<i64, &ExternalInstance> = HashMap::new();
     for instance in &detection.instances {
         if !client || !instance.hints.client_profile || !played_within(instance, RECENT_SECS, now) {
@@ -626,9 +710,6 @@ pub(crate) fn default_source_plan(
             continue;
         };
         let id = target.cluster.id;
-        if claimed.contains(&id) {
-            continue;
-        }
         let newer = winners.get(&id).is_none_or(|known| {
             instance.hints.last_played.unwrap_or(0) > known.hints.last_played.unwrap_or(0)
         });
@@ -636,11 +717,7 @@ pub(crate) fn default_source_plan(
             winners.insert(id, instance);
         }
     }
-    let mains: HashMap<ImportKey, i64> = winners
-        .iter()
-        .map(|(id, instance)| (import_key(instance), *id))
-        .collect();
-    selected.extend(mains.keys().cloned());
+    selected.extend(winners.values().map(|instance| import_key(instance)));
 
     if selected.is_empty() {
         if client {
@@ -672,6 +749,24 @@ pub(crate) fn default_source_plan(
         }
     }
 
+    // Each OneClient version goes to the most recently played pick that fits
+    // it, unless an earlier source already has it. The rest come over as
+    // instances of their own
+    let mut coming: Vec<&ExternalInstance> = detection
+        .instances
+        .iter()
+        .filter(|i| selected.contains(&import_key(i)))
+        .collect();
+    coming.sort_by_key(|i| std::cmp::Reverse(i.hints.last_played));
+    let mut taken = claimed.clone();
+    let mains: HashMap<ImportKey, i64> = coming
+        .into_iter()
+        .filter_map(|i| {
+            let id = fitting_version(i, items)?;
+            taken.insert(id).then(|| (import_key(i), id))
+        })
+        .collect();
+
     let picks = detection
         .instances
         .iter()
@@ -681,6 +776,7 @@ pub(crate) fn default_source_plan(
             let pick = InstancePick {
                 selected: selected.contains(&key) && importable(instance),
                 main,
+                fits: fitting_version(instance, items),
                 features: true,
             };
             (key, pick)
@@ -692,6 +788,8 @@ pub(crate) fn default_source_plan(
         launcher: detection.launcher,
         picks,
         parts: PartSet::all(),
+        left_files: HashSet::new(),
+        skip_mods: HashSet::new(),
         terrain_touched: false,
         done: false,
         sizes: None,
@@ -734,6 +832,10 @@ pub(crate) struct PlannedImport<'a> {
     pub(crate) instance: &'a ExternalInstance,
     pub(crate) into: Option<&'a ClusterBundles>,
     pub(crate) parts: PartSet,
+    /// Single "Other files" left out
+    pub(crate) leave_out: Vec<String>,
+    /// Mods left out, by hash
+    pub(crate) skip: HashSet<String>,
     pub(crate) features: Option<BundleSelection>,
     /// The features were asked for and are known to be available; when
     /// asked for but not confirmed, only setup will tell
@@ -784,6 +886,8 @@ pub(crate) fn planned_imports<'a>(
                 instance,
                 into,
                 parts,
+                leave_out: source.left_files.iter().cloned().collect(),
+                skip: source.skip_mods.clone(),
                 features: requested.then_some(BundleSelection::Defaults),
                 features_confirmed: requested && features_confirmed(support.as_ref()),
             });
@@ -978,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn a_launchers_recent_instances_come_along_as_their_own() {
+    fn a_launchers_recent_instances_come_along_and_fill_matching_versions() {
         let d = prism();
         let plan = default_source_plan(&d, &items(), &HashSet::new(), NOW);
 
@@ -992,9 +1096,9 @@ mod tests {
         assert!(pick(&plan, &d, "fabulously-optimized").features);
         let survival = pick(&plan, &d, "survival");
         assert!(survival.selected);
-        assert_eq!(survival.main, None);
-        assert!(survival.features);
-        assert!(plan.picks.values().all(|p| p.main.is_none() && p.features));
+        assert_eq!(survival.main, Some(2), "1.21.11 becomes OneClient's own");
+        assert!(plan.picks.values().all(|p| p.features));
+        assert_eq!(plan.claims("").len(), 1);
 
         // Nothing played lately: everything that can come, comes
         let p = ExternalLauncher::Prism;
@@ -1007,10 +1111,22 @@ mod tests {
         );
         let plan = default_source_plan(&stale, &items(), &HashSet::new(), NOW);
         assert_eq!(plan.selected_count(), 2);
+
+        // A Forge profile is most likely a pack (Technic, FTB): it stays whole
+        let mut forge = instance(p, "pack", "1.21.11", false, Some(1));
+        forge.loader = GameLoader::Forge;
+        let d = detection(p, vec![forge]);
+        let plan = default_source_plan(&d, &items(), &HashSet::new(), NOW);
+        assert_eq!(pick(&plan, &d, "pack").main, None);
+        // So is anything from Technic, which lists only packs
+        let t = ExternalLauncher::Technic;
+        let d = detection(t, vec![instance(t, "pack", "1.21.11", false, Some(1))]);
+        let plan = default_source_plan(&d, &items(), &HashSet::new(), NOW);
+        assert_eq!(pick(&plan, &d, "pack").main, None);
     }
 
     #[test]
-    fn a_launchers_defaults_do_not_depend_on_order() {
+    fn the_first_launcher_finished_gets_the_version() {
         let l = lunar();
         let p = prism();
         let prism_first = {
@@ -1029,16 +1145,69 @@ mod tests {
             }
             plan
         };
-        let id = source_id(&p);
-        assert_eq!(
-            prism_first.source(&id).unwrap().picks,
-            lunar_first.source(&id).unwrap().picks
-        );
-        // Lunar gets its version either way
         assert_eq!(
             prism_first.finished_claims().get(&2),
+            Some(&key_of(&p, "survival"))
+        );
+        assert_eq!(
+            lunar_first.finished_claims().get(&2),
             Some(&key_of(&l, "lunar-12111"))
         );
+        // The other one still comes along, as an instance of its own
+        let late = pick(
+            prism_first.source(&source_id(&l)).unwrap(),
+            &l,
+            "lunar-12111",
+        );
+        assert!(late.selected && late.main.is_none());
+        let late = pick(lunar_first.source(&source_id(&p)).unwrap(), &p, "survival");
+        assert!(late.selected && late.main.is_none());
+    }
+
+    #[test]
+    fn the_first_instance_ticked_for_a_version_goes_into_it() {
+        let p = ExternalLauncher::Prism;
+        let mut pack = instance(p, "pack", "1.21.11", false, Some(1));
+        pack.linked_pack = Some(oneclient_core::LinkedPack {
+            provider: oneclient_common::domain::ProviderId::Modrinth,
+            project_id: "pack".into(),
+            version_id: "1".into(),
+        });
+        let d = detection(
+            p,
+            vec![
+                pack,
+                instance(p, "a", "1.21.11", false, Some(2)),
+                instance(p, "b", "1.21.11", false, Some(3)),
+                instance(p, "near", "1.21.10", false, Some(1)),
+            ],
+        );
+        let mut plan = ImportPlan::default();
+        let id = plan.open_source(&d, &items(), NOW);
+        let main = |plan: &ImportPlan, name: &str| pick(plan.source(&id).unwrap(), &d, name).main;
+        // The most recently played one that fits; not a modpack, nor a
+        // version that only comes close
+        assert_eq!(main(&plan, "a"), Some(2));
+        for name in ["pack", "b", "near"] {
+            assert_eq!(main(&plan, name), None, "{name}");
+        }
+
+        // Starting from nothing, whichever is ticked first
+        let keys: Vec<ImportKey> = d.instances.iter().map(import_key).collect();
+        plan.set_all(&id, &keys, false);
+        for name in ["pack", "near", "b", "a"] {
+            plan.set_selected(&id, &key_of(&d, name), true);
+        }
+        assert_eq!(main(&plan, "b"), Some(2));
+        for name in ["pack", "near", "a"] {
+            assert_eq!(main(&plan, name), None, "{name}");
+        }
+
+        // Made an instance of its own by the player, it stays one
+        plan.set_main(&id, &key_of(&d, "b"), None);
+        plan.set_selected(&id, &key_of(&d, "b"), false);
+        plan.set_selected(&id, &key_of(&d, "b"), true);
+        assert_eq!(main(&plan, "b"), None);
     }
 
     #[test]
@@ -1198,6 +1367,64 @@ mod tests {
             Some(&key_of(&l, "lunar-12111")),
             "the version keeps its first claim"
         );
+    }
+
+    #[test]
+    fn single_other_files_can_stay_behind() {
+        let p = prism();
+        let mut plan = ImportPlan::default();
+        let id = plan.open_source(&p, &items(), NOW);
+        plan.choose_first(Some(id.clone()));
+        let all: Vec<String> = ["Essential", "maps", "usercache.json"]
+            .map(String::from)
+            .to_vec();
+        let source = plan.source_mut(&id).unwrap();
+        source.set_other("Essential", &all, false);
+        assert!(source.leaves_some_other());
+        assert!(!source.brings_other("essential") && source.brings_other("maps"));
+        // Left out under the name the copy compares by
+        let accented = ["Überblick".to_string(), "maps".to_string()];
+        let mut other = source.clone();
+        other.left_files.clear();
+        other.parts.set(Part::Other, true);
+        other.set_other("Überblick", &accented, false);
+        let left: Vec<&String> = other.left_files.iter().collect();
+        assert_eq!(
+            left,
+            ["Überblick"],
+            "only ASCII letters change, as in the copy"
+        );
+        // An instance unpicked for now keeps what was left out of it
+        other.left_files.insert("backups".into());
+        other.set_other("maps", &accented, true);
+        assert!(other.left_files.contains("backups"));
+        // ...also through the part going off and on again
+        other.set_other("maps", &accented, false);
+        other.set_other("maps", &accented, true);
+        assert!(other.left_files.contains("backups") && other.brings_other("maps"));
+        source.skip_mods.insert("abc".into());
+        source.done = true;
+        let (detections, items) = (vec![p], items());
+        let jobs = planned_imports(&plan, &detections, &items, &|_| None);
+        assert!(!jobs.is_empty());
+        for job in jobs {
+            assert_eq!(job.leave_out, ["essential"]);
+            assert!(job.skip.contains("abc"));
+        }
+
+        let source = plan.source_mut(&id).unwrap();
+        // The box of a partly ticked row ticks all of it, then none
+        source.toggle_other(&all);
+        assert!(all.iter().all(|name| source.brings_other(name)));
+        source.toggle_other(&all);
+        assert!(!source.parts.contains(Part::Other));
+        // One ticked while the part is off brings only that one
+        source.set_other("maps", &all, true);
+        let on: Vec<bool> = all.iter().map(|name| source.brings_other(name)).collect();
+        assert_eq!(on, [false, true, false]);
+        // The last one unticked turns the part off
+        source.set_other("maps", &all, false);
+        assert!(!source.parts.contains(Part::Other));
     }
 
     #[test]
@@ -1370,6 +1597,7 @@ mod tests {
         let mut plan = ImportPlan::default();
         let lid = plan.open_source(&l, &items, NOW);
         plan.choose_first(Some(lid.clone()));
+        plan.source_mut(&lid).unwrap().done = true;
         let pid = plan.open_source(&p, &items, NOW);
         plan.set_features(&pid, &key_of(&p, "survival"), false);
         // Badlion 1.8.9 as an instance of its own, with features
@@ -1513,6 +1741,10 @@ mod tests {
         let jobs = planned_imports(&beside, &detections, &items, &|_| None);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].parts, PartSet::none());
+        assert!(
+            !beside.any_client_picked(&detections),
+            "only the pack comes, and it is no client profile"
+        );
 
         // Packs weren't listed, so turning off all that was leaves them too
         let mut off = beside.clone();
@@ -1593,6 +1825,8 @@ mod tests {
             launcher,
             picks: HashMap::new(),
             parts: PartSet::default(),
+            left_files: HashSet::new(),
+            skip_mods: HashSet::new(),
             terrain_touched: false,
             done: true,
             sizes: None,

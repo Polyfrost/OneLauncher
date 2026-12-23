@@ -228,6 +228,71 @@ async fn stale_handoffs_never_transfer_with_other_files() {
 }
 
 #[tokio::test]
+async fn single_other_files_left_out_stay_behind() {
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    let instance = layered_instance(root);
+    for file in [
+        "profile/Essential/data.json",
+        "profile/maps/essential/kept.json",
+        "profile/flashback/replays/match.zip",
+        "profile/flashback/cache.bin",
+        "profile/oneclient/state.json",
+        "profile/oneclient/kept.json",
+        "shared/usercache.json",
+        "shared/kept.json",
+    ] {
+        touch(root.join(file)).await;
+    }
+    let names: Vec<String> = Part::Other
+        .locations(&instance)
+        .iter()
+        .map(|path| super::super::parts::other_name(&instance, path))
+        .collect();
+    for name in [
+        "Essential",
+        "flashback",
+        "oneclient/state.json",
+        "usercache.json",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+    }
+
+    let dest = root.join("dest");
+    tokio::fs::create_dir_all(&dest).await.unwrap();
+    let plan = CopyPlan {
+        leave_out: [
+            "essential",
+            "flashback",
+            "oneclient/state.json",
+            "usercache.json",
+        ]
+        .map(String::from)
+        .to_vec(),
+        ..PartSet::all().for_destination(false).copy_plan()
+    };
+    let mut skipped = Vec::new();
+    copy_game(&instance, &dest, &plan, false, &mut skipped).await;
+    assert!(skipped.is_empty(), "{skipped:?}");
+    for gone in [
+        "Essential",
+        "flashback/cache.bin",
+        "oneclient/state.json",
+        "usercache.json",
+    ] {
+        assert!(!dest.join(gone).exists(), "{gone}");
+    }
+    for kept in [
+        "maps/essential/kept.json",
+        "flashback/replays/match.zip",
+        "oneclient/kept.json",
+        "kept.json",
+    ] {
+        assert!(dest.join(kept).is_file(), "{kept}");
+    }
+}
+
+#[tokio::test]
 async fn mod_jars_are_found_in_version_folders_and_named_by_their_path() {
     let tmp = polyio::tempdir().await.unwrap();
     let root = tmp.dir_path();
@@ -1134,6 +1199,8 @@ async fn a_worlds_far_terrain_stays_behind_with_the_rest_of_it() {
         "profile/saves/Home/data/DistantHorizons.sqlite",
         "profile/saves/Home/DIM-1/data/DistantHorizons.sqlite-wal",
         "profile/saves/Home/data/raids.dat",
+        "profile/saves/Home/voxy/a/storage",
+        "profile/.voxy/saves/server/storage",
     ] {
         touch(root.join(file)).await;
     }
@@ -1146,6 +1213,8 @@ async fn a_worlds_far_terrain_stays_behind_with_the_rest_of_it() {
         let home = dest.join("saves/Home");
         assert!(home.join("data/raids.dat").is_file());
         assert_eq!(home.join("data/DistantHorizons.sqlite").exists(), kept);
+        assert_eq!(home.join("voxy/a/storage").exists(), kept);
+        assert_eq!(dest.join(".voxy/saves/server/storage").exists(), kept);
         assert_eq!(
             home.join("DIM-1/data/DistantHorizons.sqlite-wal").exists(),
             kept

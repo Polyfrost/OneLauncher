@@ -2,7 +2,7 @@ use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_core::clusters::Cluster;
 use oneclient_core::images::BACKGROUND_IMAGE_EDGE;
-use oneclient_core::{ImportTarget, MigrationSource, SentryExclusion};
+use oneclient_core::{ImportTarget, MigrationSource, Part, SentryExclusion};
 use oneclient_db::models::OverrideType;
 
 use crate::components::ART_PREVIEW_EDGE;
@@ -127,6 +127,8 @@ impl Component for OnboardingSummary {
                 let mut job = ExternalImportJob::as_is(planned.instance.clone());
                 job.choices.into_cluster = planned.into.map(|cb| cb.cluster.id);
                 job.choices.parts = planned.parts;
+                job.choices.leave_out = planned.leave_out.clone();
+                job.choices.skip = planned.skip.clone();
                 job.features = planned.features.clone();
                 job
             })
@@ -297,10 +299,46 @@ pub(super) fn import_rows(
                 ));
             }
         }
-        if let Some((_, parts)) = left_out.iter().find(|(id, _)| *id == source.id) {
+        let mut behind: Vec<String> = left_out
+            .iter()
+            .filter(|(id, _)| *id == source.id)
+            .map(|(_, parts)| parts_list(parts, source.launcher))
+            .collect();
+        // A OneClient version keeps its own mods; said already when the
+        // player left every mod out
+        let all_mods_out = left_out
+            .iter()
+            .any(|(id, parts)| *id == source.id && parts.contains(&Part::Mods));
+        let replaced: usize = jobs
+            .iter()
+            .filter(|j| j.into.is_some())
+            .map(|j| j.instance.hints.mods)
+            .sum();
+        if replaced > 0 && !all_mods_out {
+            behind.push(if replaced == 1 {
+                t("oneclient.onboarding.summary.imports.mods_replaced.one").to_string()
+            } else {
+                tf(
+                    "oneclient.onboarding.summary.imports.mods_replaced.other",
+                    &[&replaced],
+                )
+            });
+        }
+        if source.skip_mods.len() == 1 {
+            behind.push(t("oneclient.onboarding.summary.imports.mods_left.one").to_string());
+        } else if !source.skip_mods.is_empty() {
+            behind.push(tf(
+                "oneclient.onboarding.summary.imports.mods_left.other",
+                &[&source.skip_mods.len()],
+            ));
+        }
+        if source.leaves_some_other() {
+            behind.push(t("oneclient.onboarding.summary.imports.some_files").to_string());
+        }
+        if !behind.is_empty() {
             rows.push((
                 tf("oneclient.onboarding.summary.imports.left_behind", &[&name]),
-                parts_list(parts, source.launcher),
+                behind.join(", "),
             ));
         }
     }
@@ -703,23 +741,15 @@ mod tests {
             let mut plan = ImportPlan::default();
             let aid = plan.open_source(&a, &items, NOW);
             plan.choose_first(Some(aid.clone()));
+            plan.source_mut(&aid).unwrap().done = true;
             let bid = plan.open_source(&b, &items, NOW);
-            for id in [&aid, &bid] {
-                plan.source_mut(id).unwrap().done = true;
-            }
+            plan.source_mut(&bid).unwrap().done = true;
             let planned = planned_imports(&plan, &detections, &items, &|_| None);
             let rows = import_rows(&planned, &plan);
             assert_eq!(
                 rows,
                 vec![
-                    (
-                        "From Prism Launcher (PrismLauncher)".to_string(),
-                        "1 new instance".to_string()
-                    ),
-                    (
-                        "solo".into(),
-                        "OneClient features requested · availability unconfirmed".into()
-                    ),
+                    ("solo".to_string(), "into OneClient 1.21.11".to_string()),
                     (
                         "From Prism Launcher (PrismLauncher-2)".to_string(),
                         "2 new instances".to_string()
@@ -727,6 +757,32 @@ mod tests {
                     (
                         "2 instances".into(),
                         "OneClient features requested · availability unconfirmed".into()
+                    ),
+                ]
+            );
+        }
+
+        #[test]
+        fn mods_a_oneclient_version_replaces_are_said_to_stay_behind() {
+            let mut l = detection(ExternalLauncher::Lunar, "C:/lunar", &["lunar-12111"]);
+            l.instances[0].hints.mods = 49;
+            let detections = vec![l.clone()];
+            let items = items();
+            let mut plan = ImportPlan::default();
+            let id = plan.open_source(&l, &items, NOW);
+            plan.choose_first(Some(id.clone()));
+            plan.source_mut(&id).unwrap().done = true;
+            let planned = planned_imports(&plan, &detections, &items, &|_| None);
+            assert_eq!(
+                import_rows(&planned, &plan),
+                vec![
+                    (
+                        "lunar-12111".to_string(),
+                        "into OneClient 1.21.11".to_string()
+                    ),
+                    (
+                        "Left behind from Lunar Client".to_string(),
+                        "49 mods (OneClient versions use their own)".to_string()
                     ),
                 ]
             );
@@ -751,10 +807,9 @@ mod tests {
             let mut plan = ImportPlan::default();
             let lid = plan.open_source(&l, &items, NOW);
             plan.choose_first(Some(lid.clone()));
+            plan.source_mut(&lid).unwrap().done = true;
             let pid = plan.open_source(&p, &items, NOW);
-            for id in [&lid, &pid] {
-                plan.source_mut(id).unwrap().done = true;
-            }
+            plan.source_mut(&pid).unwrap().done = true;
             plan.source_mut(&pid)
                 .unwrap()
                 .parts

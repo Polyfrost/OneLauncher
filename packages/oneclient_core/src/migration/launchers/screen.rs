@@ -64,6 +64,8 @@ pub struct UnpublishedCheck {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportBadModCheck {
     pub names: Vec<String>,
+    /// The files themselves, for [`ImportChoices::skip`](super::ImportChoices::skip)
+    pub hashes: HashSet<String>,
     /// False when a list, file or provider could not be checked.
     pub complete: bool,
 }
@@ -73,8 +75,8 @@ pub async fn check_import_bad_mods(
     instance: &ExternalInstance,
 ) -> ImportBadModCheck {
     let mut result = ImportBadModCheck {
-        names: Vec::new(),
         complete: true,
+        ..ImportBadModCheck::default()
     };
     if !instance.loader.is_modded() {
         return result;
@@ -127,6 +129,7 @@ fn collect_bad_mods(
             })
             .or_else(|| project.and_then(|p| list.find_by_name_and_author(p)));
         if let Some(entry) = entry {
+            result.hashes.insert(jar.hash.clone());
             result
                 .names
                 .push(entry.name.clone().unwrap_or_else(|| file_name(jar)));
@@ -321,14 +324,18 @@ fn pack_projects(manifest: &modpacks::ModpackManifest) -> HashSet<(ProviderId, S
 }
 
 #[tracing::instrument(skip_all, fields(instance = %instance.name))]
+/// Mods in `skip` (hashes the player chose to leave out) aren't checked
 pub async fn find_unpublished_mods(
     state: &Arc<LauncherState>,
     instance: &ExternalInstance,
+    skip: &HashSet<String>,
 ) -> UnpublishedCheck {
     if !instance.loader.is_modded() {
         return UnpublishedCheck::default();
     }
-    let jars = hash_mod_files(list_mods_in(&instance.content_dir(ContentType::Mod)).await).await;
+    let mut jars =
+        hash_mod_files(list_mods_in(&instance.content_dir(ContentType::Mod)).await).await;
+    jars.retain(|jar| !skip.contains(&polyio::normalize_hash(&jar.hash)));
     if jars.is_empty() {
         return UnpublishedCheck::default();
     }
@@ -582,6 +589,7 @@ mod tests {
         let mut result = ImportBadModCheck::default();
         collect_bad_mods(&mut result, &list, &jars, &HashMap::new(), &HashMap::new());
         assert_eq!(result.names, ["Confirmed"]);
+        assert_eq!(result.hashes, HashSet::from([jars[0].hash.clone()]));
         assert!(!result.complete);
     }
 

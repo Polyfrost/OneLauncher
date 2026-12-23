@@ -1226,6 +1226,23 @@ pub(crate) fn check_box(checked: bool) -> Element {
         .into_element()
 }
 
+/// A box over several things of which only some are ticked
+pub(crate) fn check_box_some() -> Element {
+    rect()
+        .center()
+        .width(Size::px(18.))
+        .height(Size::px(18.))
+        .corner_radius(rounded(5.))
+        .background(colors::brand())
+        .border(border_all_color(1.5, colors::brand()))
+        .child(
+            Icon::new(IconType::Minus)
+                .size(12.)
+                .color(colors::on_brand()),
+        )
+        .into_element()
+}
+
 /// The instance's own picture: its icon from the other launcher, one of the
 /// launcher's built-in icons, or its modpack's icon online
 #[derive(PartialEq)]

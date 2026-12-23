@@ -14,7 +14,7 @@ pub enum Part {
     Worlds,
     /// Xaero's, JourneyMap's and VoxelMap's maps and waypoints
     MapData,
-    /// Bobby's and Distant Horizons' caches of far-away chunks
+    /// Bobby's, Voxy's and Distant Horizons' caches of far-away chunks
     FarTerrain,
     Servers,
     /// `options.txt` (keybinds, video, sound) and the OptiFine and shader
@@ -80,7 +80,7 @@ impl Part {
                 "mods/mamiyaotaru",
                 "mods/VoxelMods",
             ],
-            Self::FarTerrain => &[".bobby", "Distant_Horizons_server_data"],
+            Self::FarTerrain => &[".bobby", ".voxy", "Distant_Horizons_server_data"],
             Self::Servers => &["servers.dat", "servers.dat_old"],
             Self::Settings => &["options.txt", "optionsof.txt", "optionsshaders.txt"],
             Self::Screenshots => &["screenshots"],
@@ -251,6 +251,18 @@ fn other_entries(instance: &ExternalInstance) -> Vec<PathBuf> {
     found
 }
 
+/// What one of [`Part::Other`]'s locations is called on the import screens
+/// and in [`ImportChoices::leave_out`](super::ImportChoices::leave_out): its
+/// path inside the game folder it came from
+pub(super) fn other_name(instance: &ExternalInstance, location: &Path) -> String {
+    std::iter::once(&instance.game_dir)
+        .chain(&instance.layout.shared_dir)
+        .find_map(|root| location.strip_prefix(root).ok())
+        .unwrap_or(location)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// Which [`Part`]s come along; every one unless the player says otherwise
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PartSet(u16);
@@ -369,9 +381,28 @@ impl PartSet {
 /// world, once per dimension; its database and the files beside it start so
 pub(super) const WORLD_TERRAIN: &str = "DistantHorizons.sqlite";
 
+/// Voxy keeps a single-player world's in this folder of the world; what it
+/// saves for servers is in `.voxy`
+const VOXY_WORLD: &str = "voxy";
+
+/// Whether `relative`, a path in the game folder, is a world's far terrain
+pub(super) fn is_world_terrain(relative: &str) -> bool {
+    let parts: Vec<&str> = relative.split('/').collect();
+    match parts[..] {
+        [saves, _, folder] if folder.eq_ignore_ascii_case(VOXY_WORLD) => {
+            saves.eq_ignore_ascii_case("saves")
+        }
+        ["saves", .., name] => name.starts_with(WORLD_TERRAIN),
+        _ => false,
+    }
+}
+
 /// The far terrain inside the worlds of a `saves` folder
 pub(super) fn world_terrain(saves: &Path) -> Vec<PathBuf> {
     let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let voxy = entries(saves)
+        .map(|world| world.path().join(VOXY_WORLD))
+        .filter(|dir| dir.is_dir());
     entries(saves)
         .flat_map(|world| {
             let world = world.path();
@@ -388,6 +419,7 @@ pub(super) fn world_terrain(saves: &Path) -> Vec<PathBuf> {
             name.to_string_lossy().starts_with(WORLD_TERRAIN)
         })
         .map(|file| file.path())
+        .chain(voxy)
         .collect()
 }
 
@@ -402,6 +434,8 @@ pub(super) struct CopyPlan {
     pub(super) nested: Vec<&'static str>,
     /// Paths inside copied folders that stay behind
     pub(super) skip: Vec<&'static str>,
+    /// Single "Other files" the player left out, as [`other_name`] has them
+    pub(super) leave_out: Vec<String>,
 }
 
 #[cfg(test)]
@@ -445,6 +479,20 @@ mod tests {
         assert!(!parts.wants(ContentType::Shader));
         assert!(!parts.wants(ContentType::DataPack));
         assert!(parts.wants(ContentType::Mod));
+    }
+
+    #[test]
+    fn only_a_worlds_own_far_terrain_is_far_terrain() {
+        for path in [
+            "saves/Home/data/DistantHorizons.sqlite-wal",
+            "saves/Home/voxy",
+        ] {
+            assert!(is_world_terrain(path), "{path}");
+        }
+        for path in ["saves/voxy", "saves/Home/datapacks/voxy", "config/a/voxy"] {
+            assert!(!is_world_terrain(path), "{path}");
+        }
+        assert_eq!(Part::owning(".voxy/saves/a"), Some(Part::FarTerrain));
     }
 
     #[test]

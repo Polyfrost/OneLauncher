@@ -494,7 +494,8 @@ async fn import_external(
             continue;
         }
 
-        let check = oneclient_core::find_unpublished_mods(state, &instance).await;
+        let check =
+            oneclient_core::find_unpublished_mods(state, &instance, &Default::default()).await;
         let mut unpublished = Vec::new();
         if !check.mods.is_empty() {
             out.error(warn(format!(

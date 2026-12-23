@@ -5,12 +5,12 @@ use freya::prelude::*;
 use oneclient_core::{ExternalLauncher, ImportSurvey, Part, PartFinding};
 
 use super::ImportCtx;
-use super::card::check_box;
-use super::frame::{FadedScroll, SCROLL_GUTTER, keyboard_ring};
+use super::frame::{JumpScroll, SCROLL_GUTTER, keyboard_ring};
+use super::other_files::{ChooseButton, OtherFiles, row_box};
 use super::plan::{ImportPlan, LARGE_TERRAIN_BYTES, SourcePlan};
 use super::source::GRID_GAP;
 use super::sources::{count_text, size_text};
-use crate::components::{Button, Icon, IconType, TooltipPlacement, use_tooltip_anchor};
+use crate::components::{Button, Icon, IconType};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -97,8 +97,31 @@ pub(crate) fn copy_bytes(sizes: &ImportSurvey, source: &SourcePlan) -> u64 {
         .findings
         .iter()
         .filter(|f| source.parts.contains(f.part) && applicable(f.part, source))
-        .filter_map(|f| f.bytes)
+        .filter_map(|f| part_bytes(f, source))
         .sum()
+}
+
+/// What a part would copy: "Other files" without the single ones left out
+fn part_bytes(finding: &PartFinding, source: &SourcePlan) -> Option<u64> {
+    let left: u64 = if finding.part == Part::Other && source.parts.contains(Part::Other) {
+        finding
+            .largest
+            .iter()
+            .filter(|(name, _)| !source.brings_other(name))
+            .map(|(_, bytes)| *bytes)
+            .sum()
+    } else {
+        0
+    };
+    finding.bytes.map(|bytes| bytes.saturating_sub(left))
+}
+
+pub(super) fn size_or_small(bytes: u64) -> String {
+    if bytes >= MEGABYTE {
+        size_text(bytes)
+    } else {
+        t("oneclient.onboarding.import.bring.under_mb").to_string()
+    }
 }
 
 /// Whether going on would carry what the screen really found: the count is
@@ -257,29 +280,8 @@ fn other_line(finding: &PartFinding) -> Option<String> {
     ))
 }
 
-/// Named on the "Other files" row itself; the rest are in its tooltip
+/// Named on the "Other files" row itself; the rest show when it is opened
 const OTHER_NAMED: usize = 3;
-
-/// The "Other files" tooltip: each with its size once measured
-fn other_names(finding: PartFinding) -> Vec<String> {
-    if finding.largest.is_empty() {
-        return finding.names;
-    }
-    finding
-        .largest
-        .iter()
-        .map(|(name, bytes)| {
-            if *bytes >= MEGABYTE {
-                format!("{name}  {}", size_text(*bytes))
-            } else {
-                format!(
-                    "{name}  {}",
-                    t("oneclient.onboarding.import.bring.under_mb")
-                )
-            }
-        })
-        .collect()
-}
 
 /// Every pick goes into one of OneClient's versions and nothing found that
 /// such a version takes is left on: going on would copy nothing at all
@@ -329,7 +331,11 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
         .filter(|p| source.parts.contains(*p))
         .collect();
     let total = ctx.bytes_to_copy(source);
-    let size_of = |part: Part| sizes.and_then(|s| s.get(part)).and_then(|f| f.bytes);
+    let size_of = |part: Part| {
+        sizes
+            .and_then(|s| s.get(part))
+            .and_then(|f| part_bytes(f, source))
+    };
     let large: Vec<Part> = on
         .iter()
         .copied()
@@ -344,6 +350,9 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
                 for part in &parts {
                     source.parts.set(*part, to);
                 }
+                if parts.contains(&Part::Other) {
+                    source.left_files.clear();
+                }
                 // The buttons decide about distant terrain too
                 if parts.contains(&Part::FarTerrain) {
                     source.terrain_touched = true;
@@ -351,7 +360,16 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
             }
         })
     };
-    let all = on.len() == shown.len();
+    let others_found: Vec<(String, u64)> = sizes
+        .and_then(|s| s.get(Part::Other))
+        .map(|f| f.largest.clone())
+        .unwrap_or_default();
+    let others_on: Vec<bool> = others_found
+        .iter()
+        .map(|(name, _)| source.brings_other(name))
+        .collect();
+    let some_left = source.parts.contains(Part::Other) && others_on.contains(&false);
+    let all = on.len() == shown.len() && !some_left;
     let compact = onboarding_compact();
     let warning = copies_nothing_now(ctx, source).then(|| {
         warning_line(
@@ -397,10 +415,6 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
         .max()
         .unwrap_or_default();
     let mut lines: Vec<Element> = Vec::new();
-    if shown.contains(&Part::Mods) && source.parts.contains(Part::Mods) {
-        let (_, own) = super::picked_instances(&ctx.plan.read(), ctx.detection(&source.id));
-        lines.push(super::mod_warning::ModWarning(own).into_element());
-    }
     for part in list_order(&shown) {
         let finding = survey.get(part).cloned();
         let bytes = size_of(part);
@@ -408,38 +422,59 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
             _ if part == Part::FarTerrain && bytes.is_some_and(|b| b > LARGE_TERRAIN_BYTES) => {
                 t("oneclient.onboarding.import.bring.large").to_string()
             }
+            Some(_) if part == Part::Other && some_left => tf(
+                "oneclient.onboarding.import.bring.other_some",
+                &[
+                    &others_on.iter().filter(|on| **on).count(),
+                    &others_on.len(),
+                ],
+            ),
             Some(f) => other_line(f).unwrap_or_else(|| count_line(f, source)),
             None => String::new(),
         };
-        lines.push(
-            PartRow {
-                part,
-                title: part_label(part, source.launcher),
-                meta,
-                size: bytes.map(|b| {
-                    if b >= MEGABYTE {
-                        size_text(b)
-                    } else {
-                        t("oneclient.onboarding.import.bring.under_mb").to_string()
-                    }
-                }),
-                share: match bytes {
-                    Some(b) if most > 0 => b as f32 / most as f32,
-                    _ => 0.,
-                },
-                measuring: sizes.is_none(),
-                on: source.parts.contains(part),
-                names: finding.map(other_names).unwrap_or_default(),
+        let row = PartRow {
+            part,
+            title: part_label(part, source.launcher),
+            meta,
+            size: bytes.map(size_or_small),
+            share: match bytes {
+                Some(b) if most > 0 => b as f32 / most as f32,
+                _ => 0.,
+            },
+            measuring: sizes.is_none(),
+            on: source.parts.contains(part),
+            mixed: false,
+            on_toggle: None,
+            choose: None,
+            source: source.id.clone(),
+            plan: ctx.plan,
+        };
+        lines.push(if part == Part::Other {
+            OtherFiles {
+                row,
+                items: others_found.clone(),
+                on: others_on.clone(),
                 source: source.id.clone(),
                 plan: ctx.plan,
+                scroll: ctx.scroll,
+                anchors: ctx.anchors,
             }
-            .into_element(),
-        );
+            .into_element()
+        } else {
+            row.into_element()
+        });
     }
-    let list = FadedScroll {
+    let mut anchors = ctx.anchors;
+    let list = JumpScroll {
+        controller: ctx.scroll,
         content: rect()
             .vertical()
             .width(Size::fill())
+            .on_sized(move |e: Event<SizedEventData>| {
+                if (anchors.peek().0 - e.area.min_y()).abs() > 0.1 {
+                    anchors.write().0 = e.area.min_y();
+                }
+            })
             .spacing(GRID_GAP)
             .padding(Gaps::new(2., SCROLL_GUTTER, 12., 0.))
             .child(
@@ -730,8 +765,8 @@ fn placeholder(text: String) -> Element {
 }
 
 /// One part in the list: ticked or not, what it is, how much there is
-#[derive(PartialEq)]
-struct PartRow {
+#[derive(Clone, PartialEq)]
+pub(super) struct PartRow {
     part: Part,
     title: String,
     meta: String,
@@ -739,9 +774,13 @@ struct PartRow {
     /// Its size next to the largest part's, 0 to 1
     share: f32,
     measuring: bool,
-    on: bool,
-    /// What "Other files" holds, for its tooltip, one per line
-    names: Vec<String>,
+    pub(super) on: bool,
+    /// On, but not for everything it holds
+    pub(super) mixed: bool,
+    /// What pressing it does, when not just the part on or off
+    pub(super) on_toggle: Option<EventHandler<()>>,
+    /// Opens it to pick from what it holds, and whether it is open
+    pub(super) choose: Option<(bool, EventHandler<()>)>,
     source: String,
     plan: State<ImportPlan>,
 }
@@ -751,8 +790,7 @@ impl Component for PartRow {
         let mut hovering = use_state(|| false);
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        let tip = (!self.names.is_empty()).then(|| self.names.join("\n").into_boxed_str());
-        let tooltip = use_tooltip_anchor(tip, TooltipPlacement::Top);
+        let on_toggle = self.on_toggle.clone();
         let mut plan = self.plan;
         let source = self.source.clone();
         let part = self.part;
@@ -761,8 +799,7 @@ impl Component for PartRow {
         // A usual player's parts fit the window without scrolling
         let short = Platform::get().current_window().root_size.read().height < 900.;
 
-        tooltip
-            .attach(rect())
+        rect()
             .horizontal()
             .width(Size::fill())
             .height(Size::px(if short { 38. } else { 42. }))
@@ -784,6 +821,10 @@ impl Component for PartRow {
             .on_pointer_enter(move |_| hovering.set(true))
             .on_pointer_leave(move |_| hovering.set(false))
             .on_press(move |_| {
+                if let Some(on_toggle) = &on_toggle {
+                    on_toggle.call(());
+                    return;
+                }
                 let mut plan = plan.write();
                 if let Some(source) = plan.source_mut(&source) {
                     source.parts.set(part, !on);
@@ -793,7 +834,7 @@ impl Component for PartRow {
                     }
                 }
             })
-            .child(check_box(on))
+            .child(row_box(on, self.mixed))
             .child(Icon::new(part_icon(part)).size(16.).color(if on {
                 colors::fg_primary()
             } else {
@@ -821,6 +862,11 @@ impl Component for PartRow {
                             .width(Size::fill())
                             .color(quiet),
                     ),
+            )
+            .maybe_child(
+                self.choose
+                    .clone()
+                    .map(|(open, on_press)| ChooseButton { open, on_press }),
             )
             .child(
                 rect()
@@ -913,8 +959,20 @@ mod tests {
         let line = other_line(&other).unwrap();
         assert!(line.contains("journeymap, .fabric, logs"), "{line}");
         assert!(!line.contains("crash-reports"), "{line}");
-        assert_eq!(other_names(other).len(), 5);
+
+        // What is left out is not part of the size
+        let mut plan = source(0, 1);
+        let found = survey(vec![other]);
+        assert_eq!(copy_bytes(&found, &plan), 4000 * MB);
+        plan.left_files.insert("journeymap".into());
+        assert_eq!(copy_bytes(&found, &plan), 2000 * MB);
         assert_eq!(other_line(&finding(Part::Worlds, 3, 10)), None);
+
+        // Only names found now count as left out; others are remembered
+        plan.sizes = Some(found);
+        assert!(plan.leaves_some_other());
+        plan.left_files = HashSet::from(["backups".to_string()]);
+        assert!(!plan.leaves_some_other());
     }
 
     fn survey(findings: Vec<PartFinding>) -> ImportSurvey {
@@ -934,6 +992,7 @@ mod tests {
                 InstancePick {
                     selected: true,
                     main: (i < mains).then_some(i as i64 + 1),
+                    fits: None,
                     features: false,
                 },
             );
@@ -943,6 +1002,8 @@ mod tests {
             launcher: ExternalLauncher::Prism,
             picks,
             parts: PartSet::all(),
+            left_files: HashSet::new(),
+            skip_mods: HashSet::new(),
             terrain_touched: false,
             done: false,
             sizes: None,

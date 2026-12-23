@@ -57,9 +57,13 @@ pub(crate) fn summary(source: &SourcePlan) -> String {
         return t("oneclient.onboarding.import.another.skipped").to_string();
     }
     let off = source.left_out();
-    let what = if off.is_empty() {
+    // Not whole parts: single files, and mods with known issues
+    let some = usize::from(source.leaves_some_other()) + usize::from(!source.skip_mods.is_empty());
+    let what = if off.is_empty() && some > 0 {
+        t("oneclient.onboarding.import.another.some_left_out").to_string()
+    } else if off.is_empty() {
         t("oneclient.onboarding.import.another.everything").to_string()
-    } else if off.len() <= 2 {
+    } else if off.len() <= 2 && some == 0 {
         let names: Vec<String> = off
             .iter()
             .map(|p| in_sentence(*p, source.launcher))
@@ -74,7 +78,7 @@ pub(crate) fn summary(source: &SourcePlan) -> String {
     } else {
         tf(
             "oneclient.onboarding.import.another.things_left_out",
-            &[&off.len()],
+            &[&(off.len() + some)],
         )
     };
     format!("{} · {what}", instances_text(n))
@@ -511,8 +515,8 @@ impl DoneRow {
 
 /// Puts focus on the safe choice, Cancel, once the dialog has opened
 #[derive(PartialEq)]
-struct FocusOnOpen {
-    id: AccessibilityId,
+pub(super) struct FocusOnOpen {
+    pub(super) id: AccessibilityId,
 }
 
 impl Component for FocusOnOpen {

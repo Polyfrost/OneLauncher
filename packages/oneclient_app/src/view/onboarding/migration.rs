@@ -140,6 +140,7 @@ impl Component for OnboardingMigration {
                                 ScrollArea::new()
                                     .width(Size::fill())
                                     .height(Size::flex(1.0))
+                                    .scrollbar_gutter(true)
                                     .child(content),
                             ),
                     ),

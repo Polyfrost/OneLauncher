@@ -38,7 +38,7 @@ use oneclient_core::relocate::RelocationPlan;
 use oneclient_core::settings::LauncherSettings;
 use oneclient_core::settings::store::{save_current_settings_and_apply, save_global_profile};
 use oneclient_db::models::ClusterId;
-use oneclient_events::{Answer, Level};
+use oneclient_events::{Answer, Choice, Level, Prompt};
 use tokio::sync::mpsc;
 
 use crate::components::IconType;
@@ -2248,6 +2248,7 @@ impl Actions {
             .syncing_bundles = true;
 
         spawn_global(async move {
+            let prefetch_state = state.clone();
             off_ui(async move {
                 if let Err(err) = state.bundles.sync(&state.services.content()).await {
                     tracing::error!("bundle catalog sync failed: {err:#}");
@@ -2268,7 +2269,35 @@ impl Actions {
                 .launcher
                 .syncing_bundles = false;
             super::invalidate_cluster_queries().await;
+
+            off_ui(async move {
+                oneclient_core::game::prefetch_bundle_updates_for_last_played(&prefetch_state)
+                    .await;
+            })
+            .await;
         });
+    }
+
+    async fn wait_for_bundle_downloads(&self) -> bool {
+        let prompt = Prompt::new(
+            t("oneclient.actions.launch_updates_slow.title"),
+            t("oneclient.actions.launch_updates_slow.body"),
+        )
+        .option(
+            Choice::primary("wait", t("oneclient.actions.launch_updates_slow.wait")),
+            true,
+        )
+        .option(
+            Choice::new("play", t("oneclient.actions.launch_updates_slow.play")),
+            false,
+        );
+        match self.events().ask(prompt).await {
+            Ok(chosen) => chosen.is_some_and(|chosen| chosen.value),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not ask about slow bundle downloads");
+                false
+            }
+        }
     }
 
     async fn resolve_bundle_updates_before_launch(
@@ -2315,17 +2344,25 @@ impl Actions {
         // A failed update leaves the cluster half updated, e.g. a mod that
         // needs a newer library next to the old library, so one retry then
         // refuse to launch rather than hand Fabric a set that cannot load
-        let started = Instant::now();
+        let mut started = Instant::now();
+        let outcome = loop {
+            let outcome = off_ui({
+                let state = state.clone();
+                async move {
+                    oneclient_core::game::apply_bundle_updates_for_launch(
+                        &state, cluster_id, manual,
+                    )
+                    .await
+                }
+            })
+            .await;
+            if !outcome.timed_out || !self.wait_for_bundle_downloads().await {
+                break outcome;
+            }
+            started = Instant::now();
+        };
         let budget_left =
             || (!manual).then(|| BUNDLE_APPLY_BUDGET.saturating_sub(started.elapsed()));
-        let outcome = off_ui({
-            let state = state.clone();
-            async move {
-                oneclient_core::game::apply_bundle_updates_for_launch(&state, cluster_id, manual)
-                    .await
-            }
-        })
-        .await;
         if synced && outcome.settled {
             oneclient_core::game::record_bundle_check(cluster_id);
         }

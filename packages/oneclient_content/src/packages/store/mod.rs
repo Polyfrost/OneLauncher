@@ -42,7 +42,18 @@ use oneclient_common::paths as common_paths;
 use oneclient_common::strip_formatting;
 use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// What an install does with the project's other versions in the instance
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldVersions<'a> {
+    Keep,
+    Drop,
+    /// Also switches the ones listed here off in every instance sharing the
+    /// pack folder, or those would put them back
+    DropShared(&'a HashSet<String>),
+}
 
 pub struct PackageStore;
 
@@ -155,6 +166,7 @@ impl PackageStore {
             cluster_id,
             skip_compatibility,
             force_download,
+            OldVersions::Drop,
             None,
             false,
             false,
@@ -187,6 +199,7 @@ impl PackageStore {
             cluster_id,
             skip_compatibility,
             force_download,
+            OldVersions::Drop,
             meta,
             true,
             false,
@@ -216,6 +229,7 @@ impl PackageStore {
             cluster_id,
             skip_compatibility,
             force_download,
+            OldVersions::Drop,
             None,
             true,
             true,
@@ -234,6 +248,7 @@ impl PackageStore {
         cluster_id: i64,
         skip_compatibility: bool,
         force_download: bool,
+        old: OldVersions<'_>,
         meta: Option<&DownloadMeta>,
         guard_link: bool,
         record_undo: bool,
@@ -286,8 +301,17 @@ impl PackageStore {
             Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
         let added_at = added_at.filter(|_| undo_safe);
 
-        Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
+        if old != OldVersions::Keep {
+            Self::replace_other_versions(
+                cluster_id,
+                provider_id,
+                &project.id,
+                &artifact.hash,
+                old,
+                ctx,
+            )
             .await?;
+        }
 
         let live = if enabled {
             link::try_link_materialized(&cluster, &artifact, &artifact.file_name).await
@@ -306,6 +330,7 @@ impl PackageStore {
         provider: ProviderId,
         project_id: &str,
         keep_hash: &str,
+        old: OldVersions<'_>,
         ctx: &ContentCtx,
     ) -> ContentResult<()> {
         let others = artifact_dao::list_cluster_artifacts_for_project(
@@ -335,7 +360,7 @@ impl PackageStore {
                 hash = %link.hash,
                 "dropping a superseded version of the project"
             );
-            Self::unlink_superseded(cluster_id, &link.hash, ctx).await?;
+            Self::unlink_superseded(cluster_id, &link.hash, old, ctx).await?;
         }
 
         Ok(())
@@ -345,13 +370,25 @@ impl PackageStore {
     /// `packages` must not depend on `bundles` and its override reconciliation
     /// does not apply here
     #[tracing::instrument(level = "debug", skip(ctx))]
-    async fn unlink_superseded(cluster_id: i64, hash: &str, ctx: &ContentCtx) -> ContentResult<()> {
+    async fn unlink_superseded(
+        cluster_id: i64,
+        hash: &str,
+        old: OldVersions<'_>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<()> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
         let content_type = artifact_dao::get_artifact_by_hash(&ctx.db, hash)
             .await?
             .and_then(|artifact| ContentType::from_repr(artifact.content_type as u8));
         let link = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, hash).await?;
 
+        // Before the unlink, so stopping in between cannot leave the others on
+        if matches!(old, OldVersions::DropShared(hashes) if hashes.contains(hash))
+            && content_type.is_some_and(|content_type| link::shares_content(&cluster, content_type))
+        {
+            let sharing = sharing_with(&ctx.db, &cluster).await?;
+            artifact_dao::set_enabled_for_hash(&ctx.db, hash, 0, &sharing).await?;
+        }
         artifact_dao::unlink_cluster_artifact(&ctx.db, cluster_id, hash).await?;
 
         if let (Some(content_type), Some(link)) = (content_type, &link) {

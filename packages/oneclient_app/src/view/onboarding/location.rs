@@ -223,7 +223,8 @@ impl Component for OnboardingLocation {
             onboarding_illustration(IconType::OnboardingFolder),
             content.into_element(),
             onboarding_nav_action(
-                Some(Route::OnboardingWelcome {}),
+                // Coming back to this step mid-start would start the launcher twice
+                (!running).then_some(Route::OnboardingWelcome {}),
                 next_label,
                 !running,
                 confirm,

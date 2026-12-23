@@ -9,8 +9,6 @@ use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
 use oneclient_net::RequestClient;
 use oneclient_net::ResponseNotifyOptions;
 
-pub(crate) static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 #[tracing::instrument(level = "debug", skip(net, events, progress))]
 pub async fn install_package(
     package: &JavaPackage,
@@ -18,6 +16,7 @@ pub async fn install_package(
     events: &EventBus,
     progress: Option<&GroupedProgressSession>,
 ) -> JavaResult<PathBuf> {
+    static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _installing = INSTALLS.lock().await;
 
     let java_dir = paths::java_dir()?;
@@ -64,7 +63,7 @@ pub async fn install_package(
     )
     .await?;
 
-    let extract_root = unused_path(java_dir.join(stem_without_archive(&package.name)));
+    let extract_root = java_dir.join(stem_without_archive(&package.name));
 
     if let Some(child) = &child {
         child.set_phase(TaskPhase::Extracting);
@@ -91,6 +90,9 @@ pub async fn install_package(
                 .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?;
         }
 
+        if polyio::try_exists(&extract_root).await.unwrap_or(false) {
+            polyio::remove_dir_all(&extract_root).await?;
+        }
         polyio::rename(&staging, &extract_root).await?;
         renamed = true;
 
@@ -124,72 +126,22 @@ pub async fn install_package(
     Ok(executable)
 }
 
-pub(crate) fn unused_path(path: PathBuf) -> PathBuf {
-    let name = path.file_name().unwrap_or_default().to_os_string();
-    let mut unused = path.clone();
-    let mut n = 2;
-    while unused.exists() {
-        let mut numbered = name.clone();
-        numbered.push(format!("-{n}"));
-        unused = path.with_file_name(numbered);
-        n += 1;
-    }
-    unused
-}
-
-pub(crate) fn is_install_of(executable: &Path, package: &JavaPackage) -> bool {
+pub(crate) fn unused_package_name(package: &JavaPackage) -> JavaResult<String> {
+    let java_dir = paths::java_dir()?;
     let name = polyio::sanitize_path(&package.name)
         .to_string_lossy()
         .into_owned();
     let folder = match package.vendor {
-        JavaVendor::Mojang => name,
-        _ if package.java_version.len() > 1 => stem_without_archive(&name),
-        _ => return false,
+        JavaVendor::Mojang => name.clone(),
+        _ => stem_without_archive(&name),
     };
-    let Ok(Some(root)) = managed_install_root(executable) else {
-        return false;
-    };
-    let installed = root.file_name().unwrap_or_default().to_string_lossy();
-    installed
-        .strip_prefix(folder.as_str())
-        .is_some_and(|rest| match rest.strip_prefix('-') {
-            Some(copy) => copy.parse::<u32>().is_ok(),
-            None => rest.is_empty(),
-        })
-}
+    let extension = name.strip_prefix(folder.as_str()).unwrap_or_default();
 
-fn retired_path(root: &Path) -> PathBuf {
-    let mut name = root.file_name().unwrap_or_default().to_os_string();
-    name.push(".old");
-    unused_path(root.with_file_name(name))
-}
-
-pub(crate) struct RetiredInstall {
-    root: PathBuf,
-    retired: PathBuf,
-}
-
-impl RetiredInstall {
-    async fn new(root: PathBuf, retired: PathBuf) -> JavaResult<Self> {
-        polyio::rename(&root, &retired).await?;
-        Ok(Self { root, retired })
+    let mut n = 2;
+    while java_dir.join(format!("{folder}-{n}")).exists() {
+        n += 1;
     }
-
-    pub(crate) async fn restore(self) -> JavaResult<()> {
-        polyio::rename(&self.retired, &self.root).await?;
-        Ok(())
-    }
-
-    pub(crate) async fn delete(self) {
-        match polyio::remove_dir_all(&self.retired).await {
-            Ok(()) => {
-                tracing::info!(path = %self.root.display(), "removed installed Java runtime files");
-            }
-            Err(err) => {
-                tracing::warn!(path = %self.retired.display(), "could not remove the retired Java install: {err}");
-            }
-        }
-    }
+    Ok(format!("{folder}-{n}{extension}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,10 +367,14 @@ pub(crate) fn restore_executable_bits(executable: &Path) {
 /// their own folder is left on disk untouched
 #[tracing::instrument(level = "debug")]
 pub async fn remove_installed_package(executable: &Path) -> JavaResult<bool> {
-    let Some(retired) = retire_installed_package(executable).await? else {
+    let Some(install_root) = managed_install_root(executable)? else {
+        tracing::debug!("java runtime is not launcher-managed leaving its files alone");
         return Ok(false);
     };
-    retired.delete().await;
+
+    polyio::remove_dir_all(&install_root).await?;
+
+    tracing::info!(path = %install_root.display(), "removed installed Java runtime files");
     Ok(true)
 }
 
@@ -439,17 +395,6 @@ pub(crate) async fn discard_new_install(executable: &Path) {
     {
         tracing::warn!(path = %root.display(), "could not remove a rejected Java install: {err}");
     }
-}
-
-pub(crate) async fn retire_installed_package(
-    executable: &Path,
-) -> JavaResult<Option<RetiredInstall>> {
-    let Some(install_root) = managed_install_root(executable)? else {
-        tracing::debug!("java runtime is not launcher-managed leaving its files alone");
-        return Ok(None);
-    };
-    let retired = retired_path(&install_root);
-    RetiredInstall::new(install_root, retired).await.map(Some)
 }
 
 #[tracing::instrument(level = "debug")]
@@ -909,40 +854,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removal_that_cannot_move_the_install_leaves_it_whole() {
-        let java_dir = java_dir();
-        let (install, executable) = install_runtime(&java_dir);
-        let awt = library(executable.parent().unwrap(), "awt");
-
-        let unmovable = java_dir.join("no-such-dir").join("blocked.old");
-        assert!(
-            RetiredInstall::new(install.clone(), unmovable)
-                .await
-                .is_err()
-        );
-        assert!(executable.exists());
-
-        let retired = retire_installed_package(&executable)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!install.exists());
-        retired.restore().await.unwrap();
-        assert!(executable.exists());
-        assert!(awt.exists());
-
-        let mut kept = install.clone().into_os_string();
-        kept.push(".old");
-        let kept = PathBuf::from(kept);
-        std::fs::create_dir_all(&kept).unwrap();
-        let retired = retired_path(&install);
-        assert!(remove_installed_package(&executable).await.unwrap());
-        assert!(!install.exists());
-        assert!(kept.exists());
-        assert!(!retired.exists());
-    }
-
-    #[tokio::test]
     async fn a_user_runtime_missing_a_library_keeps_its_files() {
         let java_dir = java_dir();
         let elsewhere = java_dir.parent().unwrap().join("user-damaged-jdk");
@@ -999,72 +910,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rejected_install_leaves_no_folder() {
+    async fn a_rejected_replacement_leaves_no_folder() {
         let java_dir = java_dir();
-        let (kept, recorded) = install_runtime(&java_dir);
-        let (service, store) = service_with(&runtime_at(&recorded, JavaVendor::Zulu)).await;
-        let (install, executable) = install_runtime(&java_dir);
-
-        assert!(service.register_installed(&executable, 21).await.is_err());
-        assert!(!install.exists());
-
+        let (kept, _) = install_runtime(&java_dir);
         let (install, executable) = install_runtime(&java_dir);
         std::fs::remove_file(&executable).unwrap();
-        assert!(service.register_installed(&executable, 21).await.is_err());
-        assert!(!install.exists(), "the executable is already gone");
+
+        discard_new_install(&executable).await;
+        assert!(!install.exists(), "even when the executable is gone");
         assert!(kept.exists());
-        assert_eq!(
-            crate::store::JavaStore::list(&*store).await.unwrap().len(),
-            1
-        );
+
+        let elsewhere = java_dir.parent().unwrap().join("user-kept-jdk");
+        let (_, executable) = install_runtime(&elsewhere);
+        discard_new_install(&executable).await;
+        assert!(executable.exists());
+        std::fs::remove_dir_all(&elsewhere).unwrap();
     }
 
     #[test]
-    fn an_installed_copy_is_matched_by_its_exact_build() {
+    fn a_replacement_never_reuses_a_folder() {
         let java_dir = java_dir();
-        let package = |name: &str, java_version, vendor| JavaPackage {
+        let package = |name: &str, vendor| JavaPackage {
             download_url: String::new(),
             name: name.to_string(),
-            java_version,
+            java_version: vec![21],
             vendor,
-            archive: PackageArchive::Zip,
+            archive: PackageArchive::TarGz,
             checksum: None,
             size: None,
         };
-        let installed = |folder: &str| {
-            let bin = java_dir.join(folder).join("bin");
-            std::fs::create_dir_all(&bin).unwrap();
-            let executable = bin.join("java");
-            std::fs::write(&executable, b"").unwrap();
-            executable
-        };
-        let zulu = package("copy-21.0.11.tar.gz", vec![21, 0, 11], JavaVendor::Zulu);
 
-        assert!(is_install_of(&installed("copy-21.0.11"), &zulu));
-        assert!(is_install_of(&installed("copy-21.0.11-2"), &zulu));
-        assert!(!is_install_of(&installed("copy-21.0.11.1"), &zulu));
-        assert!(!is_install_of(&installed("copy-21.0.10"), &zulu));
+        let zulu = package("unused-21.0.11.tar.gz", JavaVendor::Zulu);
+        let name = unused_package_name(&zulu).unwrap();
+        assert_eq!(name, "unused-21.0.11-2.tar.gz");
+        assert_eq!(stem_without_archive(&name), "unused-21.0.11-2");
 
-        let mojang = package("mojang-copy-21.0.7", vec![21], JavaVendor::Mojang);
-        assert!(is_install_of(&installed("mojang-copy-21.0.7"), &mojang));
-        assert!(!is_install_of(&installed("mojang-copy-21.0"), &mojang));
+        std::fs::create_dir_all(java_dir.join("unused-21.0.11-2")).unwrap();
+        assert_eq!(
+            unused_package_name(&zulu).unwrap(),
+            "unused-21.0.11-3.tar.gz"
+        );
 
-        let graalvm = package("graalvm-copy-21.zip", vec![21], JavaVendor::GraalVm);
-        assert!(!is_install_of(&installed("graalvm-copy-21"), &graalvm));
-    }
-
-    #[test]
-    fn a_new_install_never_reuses_a_folder() {
-        let java_dir = java_dir();
-        let root = java_dir.join("zulu8-unused");
-        assert_eq!(unused_path(root.clone()), root);
-
-        std::fs::create_dir_all(&root).unwrap();
-        let second = java_dir.join("zulu8-unused-2");
-        assert_eq!(unused_path(root.clone()), second);
-
-        std::fs::create_dir_all(&second).unwrap();
-        assert_eq!(unused_path(root), java_dir.join("zulu8-unused-3"));
+        let mojang = package("mojang-unused-21.0.7", JavaVendor::Mojang);
+        assert_eq!(
+            unused_package_name(&mojang).unwrap(),
+            "mojang-unused-21.0.7-2"
+        );
     }
 
     #[test]

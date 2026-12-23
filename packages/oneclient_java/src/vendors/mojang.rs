@@ -144,10 +144,10 @@ impl JavaRuntimeProvider for MojangRuntimeProvider {
         events: &EventBus,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<PathBuf> {
-        let _installing = crate::install::INSTALLS.lock().await;
-        let root = crate::install::unused_path(
-            paths::java_dir()?.join(polyio::sanitize_path(&package.name)),
-        );
+        let root = paths::java_dir()?.join(polyio::sanitize_path(&package.name));
+        if root.exists() {
+            polyio::remove_dir_all(&root).await?;
+        }
 
         let result = install_files(package, &root, net, events, progress).await;
         if result.is_err() {

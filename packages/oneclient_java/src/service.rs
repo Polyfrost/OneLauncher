@@ -12,7 +12,7 @@ use crate::error::{JavaError, JavaResult};
 use crate::platform::{self, HostArch, HostTarget};
 use crate::resolve::resolve_java_executable;
 use crate::store::JavaStore;
-use crate::vendors::{self, JavaRuntimeProvider, JavaVendor};
+use crate::vendors::{self, JavaVendor};
 
 /// Choice ids for the "Java required" prompt front-ends match on these
 pub const JAVA_CHOICE_DOWNLOAD: &str = "java.download";
@@ -51,7 +51,6 @@ pub struct JavaService {
     events: EventBus,
     no_fixed_package: Mutex<BTreeSet<(String, u32, String)>>,
     repaired: Mutex<BTreeSet<(String, String)>>,
-    installing: tokio::sync::Mutex<()>,
 }
 
 impl JavaService {
@@ -63,7 +62,6 @@ impl JavaService {
             events,
             no_fixed_package: Mutex::default(),
             repaired: Mutex::default(),
-            installing: tokio::sync::Mutex::default(),
         }
     }
 
@@ -216,19 +214,18 @@ impl JavaService {
 
     #[tracing::instrument(skip(self))]
     pub async fn remove_runtime(&self, absolute_path: &str) -> JavaResult<()> {
-        let retired = crate::install::retire_installed_package(Path::new(absolute_path)).await?;
-        if let Err(err) = self.store.delete_by_path(absolute_path).await {
-            if let Some(retired) = retired {
-                retired.restore().await?;
-            }
-            return Err(err.into());
-        }
+        self.store.delete_by_path(absolute_path).await?;
 
-        let removed_files = retired.is_some();
-        if let Some(retired) = retired {
-            retired.delete().await;
-        }
         crate::platform::forget_dedicated_gpu(Path::new(absolute_path)).await;
+
+        let removed_files =
+            match crate::install::remove_installed_package(Path::new(absolute_path)).await {
+                Ok(removed) => removed,
+                Err(err) => {
+                    tracing::warn!("could not remove the installed Java files: {err:#}");
+                    false
+                }
+            };
 
         tracing::info!(removed_files, "removed Java runtime");
         Ok(())
@@ -310,15 +307,31 @@ impl JavaService {
     }
 
     #[tracing::instrument(skip(self, runtime), fields(path = %runtime.absolute_path))]
-    pub async fn reinstall(&self, runtime: &JavaRuntime) -> JavaResult<JavaRuntime> {
+    async fn reinstall(&self, runtime: &JavaRuntime) -> JavaResult<JavaRuntime> {
         let arches = HostArch::from_os_arch(&runtime.os_arch).map_or_else(
             || runtime_arches(platform::runs_natively(&runtime.os_arch)),
             |arch| vec![arch],
         );
-        let (provider, package) =
-            vendor_package(&runtime.vendor, runtime.major, &arches, false, &self.net).await?;
-        self.install_from(&*provider, &package, runtime.major, None)
-            .await
+        let major = runtime.major;
+        let not_found = || JavaError::PackageNotFound { major };
+        let provider = provider_for_vendor(&runtime.vendor).ok_or_else(not_found)?;
+        let mut package = provider
+            .latest_package_by_major(major, &arches, &self.net)
+            .await?
+            .ok_or_else(not_found)?;
+        package.name = crate::install::unused_package_name(&package)?;
+
+        let session =
+            GroupedProgressSession::start(&self.events, format!("Installing Java {major}"));
+        let executable = provider
+            .install_package(&package, &self.net, &self.events, Some(&session))
+            .await?;
+
+        let result = self.register_checked(&executable, Some(major)).await;
+        if result.is_err() {
+            crate::install::discard_new_install(&executable).await;
+        }
+        result
     }
 
     /// A recorded JRE is kept only as a fallback so a system scan gets its
@@ -597,66 +610,23 @@ impl JavaService {
         fixed_only: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<JavaRuntime> {
-        let (provider, package) =
-            vendor_package(vendor, major, arches, fixed_only, &self.net).await?;
-        let _installing = self.installing.lock().await;
-        if let Some(runtime) = self.installed_copy(&package, major).await? {
-            return Ok(runtime);
-        }
-        self.install_from(&*provider, &package, major, progress)
-            .await
-    }
+        let provider = provider_for_vendor(vendor).ok_or(JavaError::PackageNotFound { major })?;
+        let package = provider
+            .latest_package_by_major(major, arches, &self.net)
+            .await?
+            .filter(|package| !fixed_only || package_above_patch_floor(&package.java_version))
+            .ok_or(JavaError::PackageNotFound { major })?;
 
-    pub(crate) async fn installed_copy(
-        &self,
-        package: &JavaPackage,
-        major: u32,
-    ) -> JavaResult<Option<JavaRuntime>> {
-        for runtime in self.store.list().await? {
-            let executable = Path::new(&runtime.absolute_path);
-            if crate::install::is_install_of(executable, package)
-                && let Ok(runtime) = self.register_checked(executable, Some(major)).await
-            {
-                return Ok(Some(runtime));
-            }
-        }
-        Ok(None)
-    }
-
-    pub(crate) async fn register_installed(
-        &self,
-        executable: &Path,
-        major: u32,
-    ) -> JavaResult<JavaRuntime> {
-        let result = self.register_checked(executable, Some(major)).await;
-        match &result {
-            Ok(runtime) => {
-                if let Ok(mut repaired) = self.repaired.lock() {
-                    repaired.retain(|(path, _)| *path != runtime.absolute_path);
-                }
-            }
-            Err(_) => crate::install::discard_new_install(executable).await,
-        }
-        result
-    }
-
-    async fn install_from(
-        &self,
-        provider: &dyn JavaRuntimeProvider,
-        package: &JavaPackage,
-        major: u32,
-        progress: Option<&GroupedProgressSession>,
-    ) -> JavaResult<JavaRuntime> {
         let owned = progress.is_none().then(|| {
             GroupedProgressSession::start(&self.events, format!("Installing Java {major}"))
         });
         let session = progress.or(owned.as_ref()).expect("session present");
 
         let executable = provider
-            .install_package(package, &self.net, &self.events, Some(session))
+            .install_package(&package, &self.net, &self.events, Some(session))
             .await?;
 
-        self.register_installed(&executable, major).await
+        self.register_checked(&executable, Some(major)).await
     }
 
     /// Java 22+ builds need macOS 11 for AWT, so on 10.x the game starts and
@@ -844,17 +814,12 @@ impl JavaService {
                 }
             };
 
-            let _installing = self.installing.lock().await;
-            if let Some(runtime) = self.installed_copy(package, major).await? {
-                return Ok(runtime);
-            }
-
             tracing::info!(?vendor, major, ?arch, "downloading Java runtime");
             match provider
                 .install_package(package, &self.net, &self.events, progress)
                 .await
             {
-                Ok(executable) => return self.register_installed(&executable, major).await,
+                Ok(executable) => return self.register_checked(&executable, Some(major)).await,
                 Err(err) if err.is_transient() => return Err(err),
                 Err(err) => {
                     tracing::warn!(?vendor, major, "install failed: {err}");
@@ -920,22 +885,6 @@ impl JavaService {
 
         Ok(self.store.upsert(&runtime).await?)
     }
-}
-
-async fn vendor_package(
-    vendor: &JavaVendor,
-    major: u32,
-    arches: &[HostArch],
-    fixed_only: bool,
-    net: &RequestClient,
-) -> JavaResult<(Box<dyn JavaRuntimeProvider>, JavaPackage)> {
-    let provider = provider_for_vendor(vendor).ok_or(JavaError::PackageNotFound { major })?;
-    let package = provider
-        .latest_package_by_major(major, arches, net)
-        .await?
-        .filter(|package| !fixed_only || package_above_patch_floor(&package.java_version))
-        .ok_or(JavaError::PackageNotFound { major })?;
-    Ok((provider, package))
 }
 
 fn asks_again_after(err: &JavaError) -> bool {

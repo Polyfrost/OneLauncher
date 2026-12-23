@@ -141,7 +141,7 @@ pub async fn materialize_content(
     }
 
     if mods_in_cluster {
-        sync_mods_folder(services, bundles, cluster).await;
+        sync_mods_folder(services, bundles, cluster, true).await;
     }
     drop(mods_sync);
     let previous_mods = manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME).await;
@@ -1179,9 +1179,20 @@ async fn hand_removed_content(
     content_type: ContentType,
     previous: Option<&MaterializedManifest>,
 ) -> Vec<(String, String)> {
-    let (mut removed, renamed) = hand_removed_or_renamed(dir, content_type, previous).await;
+    let HandRemoved {
+        mut removed,
+        renamed,
+        ..
+    } = hand_removed_or_renamed(dir, content_type, previous, false).await;
     removed.extend(renamed);
     removed
+}
+
+#[derive(Default)]
+struct HandRemoved {
+    removed: Vec<(String, String)>,
+    renamed: Vec<(String, String)>,
+    vanished: Vec<ManifestEntry>,
 }
 
 // names in a manifest whose file is no longer on disk paired with the hash that identifies the row to disable
@@ -1189,7 +1200,8 @@ async fn hand_removed_or_renamed(
     dir: &Path,
     content_type: ContentType,
     previous: Option<&MaterializedManifest>,
-) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    user_added: bool,
+) -> HandRemoved {
     let Some(previous) = previous else {
         return Default::default();
     };
@@ -1224,16 +1236,27 @@ async fn hand_removed_or_renamed(
         }
     }
 
-    if renamed.is_empty() && removed.len() == considered && considered >= MASS_REMOVAL_FLOOR {
+    if !user_added
+        && renamed.is_empty()
+        && removed.len() == considered
+        && considered >= MASS_REMOVAL_FLOOR
+    {
         tracing::warn!(
             count = considered,
             dir = %dir.display(),
             "everything materialized here is missing; reading that as a folder problem, not as deletions"
         );
-        return Default::default();
+        return HandRemoved {
+            vanished: previous.entries.clone(),
+            ..Default::default()
+        };
     }
 
-    (removed, renamed)
+    HandRemoved {
+        removed,
+        renamed,
+        vanished: Vec::new(),
+    }
 }
 
 // turns hand-removed content off so the next launch stops putting it back
@@ -1367,7 +1390,7 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
     }
 
     if manifest::mods_live_in_cluster(&cluster_dir).await {
-        return sync_mods_folder(&state.services, &state.bundles, &cluster).await;
+        return sync_mods_folder(&state.services, &state.bundles, &cluster, false).await;
     }
 
     let dir = cluster_dir.join(ContentType::Mod.folder_name());
@@ -1454,6 +1477,7 @@ async fn sync_mods_folder(
     services: &LauncherServices,
     bundles: &BundlesManager,
     cluster: &Cluster,
+    launching: bool,
 ) -> bool {
     let Ok(cluster_dir) = cluster.dir() else {
         return false;
@@ -1475,6 +1499,7 @@ async fn sync_mods_folder(
     };
     let names_on_disk: HashSet<&str> = on_disk.iter().map(|(name, _)| name.as_str()).collect();
     let mut changed = false;
+    let mut user_added = false;
     let mut added = Vec::new();
     let mut replaced: Vec<(String, String, String)> = Vec::new();
 
@@ -1488,6 +1513,7 @@ async fn sync_mods_folder(
         if materialized {
             continue;
         }
+        user_added = true;
 
         replaced.extend(
             linked
@@ -1554,17 +1580,35 @@ async fn sync_mods_folder(
         }
     }
 
-    let (removed, renamed) = {
+    let HandRemoved {
+        mut removed,
+        renamed,
+        mut vanished,
+    } = {
         let _guard = manifest::lock().await;
         match manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME).await {
             Some(fresh) => {
                 let mut live = live_mod_entries(&previous, &linked);
                 live.entries.retain(|entry| fresh.entries.contains(entry));
-                hand_removed_or_renamed(&dir, ContentType::Mod, Some(&live)).await
+                hand_removed_or_renamed(&dir, ContentType::Mod, Some(&live), user_added).await
             }
             None => Default::default(),
         }
     };
+    let earlier = MaterializedManifest::new(cluster.id, previous.vanished.clone());
+    for entry in live_mod_entries(&earlier, &linked).entries {
+        if polyio::symlink_metadata(cluster_dir.join(&entry.path))
+            .await
+            .is_ok()
+        {
+            continue;
+        }
+        if !user_added {
+            vanished.push(entry);
+        } else if let Some((_, name)) = entry.path.split_once('/') {
+            removed.push((name.to_owned(), entry.hash));
+        }
+    }
     let removed = spare_hidden_libraries(services, bundles, cluster, &dir, removed).await;
     let disabled = disable_removed(
         services,
@@ -1597,6 +1641,9 @@ async fn sync_mods_folder(
         return changed;
     };
     let mut current = next_mods_manifest(&previous, on_disk, &linked);
+    if !launching {
+        current.vanished = vanished;
+    }
     for entry in parked {
         if !current.contains(&entry.path) {
             current.entries.push(entry);
@@ -4837,6 +4884,24 @@ mod tests {
                 .is_empty(),
             "an empty folder where everything was is not four deliberate deletions"
         );
+
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[tokio::test]
+    async fn a_wholesale_disappearance_next_to_an_added_jar_reads_as_deletions() {
+        let dir = mods_scratch("all_swapped", &["mine.jar"]).await;
+        let manifest = mods_manifest(&["a.jar", "b.jar", "c.jar", "d.jar"]);
+
+        let swapped =
+            hand_removed_or_renamed(dir.path(), ContentType::Mod, Some(&manifest), true).await;
+        assert_eq!(swapped.removed.len(), 4);
+        assert!(swapped.vanished.is_empty());
+
+        let unexplained =
+            hand_removed_or_renamed(dir.path(), ContentType::Mod, Some(&manifest), false).await;
+        assert!(unexplained.removed.is_empty());
+        assert_eq!(unexplained.vanished, manifest.entries);
 
         std::fs::remove_dir_all(dir.path()).ok();
     }

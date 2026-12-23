@@ -1049,3 +1049,179 @@ async fn downloading_an_external_file_replaces_a_damaged_cached_copy() {
     assert!(!damaged.exists());
     assert_eq!(std::fs::read(replacement).unwrap(), jar("extra"));
 }
+
+const OLD_MODS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
+
+async fn old_mods_cluster(state: &LauncherState, name: &str) -> (Cluster, std::path::PathBuf) {
+    let cluster = library_cluster(
+        state,
+        name,
+        &[
+            ("alpha", false, &[]),
+            ("beta", false, &[]),
+            ("gamma", false, &[]),
+            ("delta", false, &[]),
+            ("library", true, &[]),
+        ],
+    )
+    .await;
+    let mods = cluster.dir().unwrap().join("mods");
+    (cluster, mods)
+}
+
+fn delete_all_jars(mods: &std::path::Path) {
+    for entry in std::fs::read_dir(mods).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "jar") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+async fn launch(state: &LauncherState, cluster: &Cluster, copy_mod_files: bool) -> bool {
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        cluster,
+        &cluster.game_dir().unwrap(),
+        true,
+        copy_mod_files,
+    )
+    .await
+    .is_ok()
+}
+
+async fn assert_old_mods(
+    state: &LauncherState,
+    cluster: &Cluster,
+    mods: &std::path::Path,
+    on: bool,
+) {
+    for name in OLD_MODS {
+        let file = format!("{name}.jar");
+        assert_eq!(linked(state, cluster.id, &file).await.enabled, on, "{file}");
+        assert_eq!(mods.join(&file).exists(), on, "{file} on disk");
+    }
+}
+
+async fn swapping_every_mod_while_closed(name: &str, copy_mod_files: bool) {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = old_mods_cluster(&state, name).await;
+    assert!(launch(&state, &cluster, copy_mod_files).await);
+    assert_old_mods(&state, &cluster, &mods, true).await;
+
+    delete_all_jars(&mods);
+    fabric_jar(&mods.join("mine.jar"), "mine", &[]).await;
+
+    for _ in 0..2 {
+        assert!(launch(&state, &cluster, copy_mod_files).await);
+        assert_old_mods(&state, &cluster, &mods, false).await;
+        assert!(mods.join("mine.jar").exists());
+        assert!(linked(&state, cluster.id, "mine.jar").await.enabled);
+        assert!(
+            mods.join("library.jar").exists(),
+            "a hidden bundle library still comes back"
+        );
+    }
+}
+
+#[tokio::test]
+async fn swapping_every_linked_mod_while_the_launcher_is_closed_sticks() {
+    swapping_every_mod_while_closed("Swap Links", false).await;
+}
+
+#[tokio::test]
+async fn swapping_every_copied_mod_while_the_launcher_is_closed_sticks() {
+    swapping_every_mod_while_closed("Swap Copies", true).await;
+}
+
+#[tokio::test]
+async fn swapping_every_mod_sticks_when_a_sync_sees_the_folder_empty() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = old_mods_cluster(&state, "Swap Open").await;
+
+    delete_all_jars(&mods);
+    for _ in 0..2 {
+        assert!(!sync_cluster_mods(&state, cluster.id).await);
+        for name in OLD_MODS {
+            assert!(
+                linked(&state, cluster.id, &format!("{name}.jar"))
+                    .await
+                    .enabled,
+                "an empty folder alone switches nothing off"
+            );
+        }
+    }
+
+    fabric_jar(&mods.join("mine.jar"), "mine", &[]).await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_old_mods(&state, &cluster, &mods, false).await;
+
+    assert!(launch(&state, &cluster, false).await);
+    assert_old_mods(&state, &cluster, &mods, false).await;
+    assert!(mods.join("mine.jar").exists());
+}
+
+#[tokio::test]
+async fn an_emptied_folder_that_gets_its_own_mods_back_ends_with_all_of_them_on() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = old_mods_cluster(&state, "Restored").await;
+    let backup: Vec<(std::path::PathBuf, Vec<u8>)> = OLD_MODS
+        .iter()
+        .map(|name| mods.join(format!("{name}.jar")))
+        .map(|path| (path.clone(), std::fs::read(&path).unwrap()))
+        .collect();
+
+    delete_all_jars(&mods);
+    sync_cluster_mods(&state, cluster.id).await;
+    for (path, bytes) in backup {
+        std::fs::write(path, bytes).unwrap();
+        sync_cluster_mods(&state, cluster.id).await;
+    }
+
+    assert_old_mods(&state, &cluster, &mods, true).await;
+}
+
+#[tokio::test]
+async fn an_emptied_folder_is_filled_again_on_launch_when_nothing_was_added() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = old_mods_cluster(&state, "Emptied").await;
+
+    delete_all_jars(&mods);
+    sync_cluster_mods(&state, cluster.id).await;
+    assert!(launch(&state, &cluster, false).await);
+    assert_old_mods(&state, &cluster, &mods, true).await;
+
+    std::fs::remove_dir_all(&mods).unwrap();
+    assert!(!sync_cluster_mods(&state, cluster.id).await);
+    assert!(launch(&state, &cluster, false).await);
+    assert_old_mods(&state, &cluster, &mods, true).await;
+}
+
+#[tokio::test]
+async fn jars_from_a_launch_that_failed_halfway_do_not_switch_the_rest_off() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = old_mods_cluster(&state, "Half Placed").await;
+
+    delete_all_jars(&mods);
+    sync_cluster_mods(&state, cluster.id).await;
+    let blocker = mods.join(".delta.jar.oneclient-tmp");
+    std::fs::create_dir_all(blocker.join("held")).unwrap();
+    assert!(!launch(&state, &cluster, false).await);
+    assert!(
+        OLD_MODS
+            .iter()
+            .any(|name| mods.join(format!("{name}.jar")).exists()),
+        "the launch got part of the way"
+    );
+
+    sync_cluster_mods(&state, cluster.id).await;
+    std::fs::remove_dir_all(blocker).unwrap();
+    assert!(launch(&state, &cluster, false).await);
+    assert_old_mods(&state, &cluster, &mods, true).await;
+}

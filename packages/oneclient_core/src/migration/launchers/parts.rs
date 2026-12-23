@@ -167,9 +167,19 @@ impl Part {
                             .map(|(source, _)| source.clone()),
                     );
                 }
+                if part == Self::FarTerrain {
+                    for saves in Self::Worlds.locations(instance) {
+                        found.extend(world_terrain(&saves));
+                    }
+                }
                 found
             }
         }
+    }
+
+    /// Whether copying this part reads the shared folder at all
+    pub(super) fn needs_shared(self) -> bool {
+        self == Self::Other || self.reads_shared()
     }
 
     /// Parts a shared folder (Lunar's `.minecraft`, a Dawn sync group)
@@ -348,8 +358,37 @@ impl PartSet {
                 }
             }
         }
+        if !self.contains(Part::FarTerrain) {
+            plan.skip.push(WORLD_TERRAIN);
+        }
         plan
     }
+}
+
+/// Distant Horizons keeps a single-player world's far terrain inside the
+/// world, once per dimension; its database and the files beside it start so
+pub(super) const WORLD_TERRAIN: &str = "DistantHorizons.sqlite";
+
+/// The far terrain inside the worlds of a `saves` folder
+pub(super) fn world_terrain(saves: &Path) -> Vec<PathBuf> {
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries(saves)
+        .flat_map(|world| {
+            let world = world.path();
+            let dimensions = entries(&world.join("dimensions"))
+                .flat_map(|namespace| entries(&namespace.path()))
+                .map(|dimension| dimension.path());
+            [world.clone(), world.join("DIM-1"), world.join("DIM1")]
+                .into_iter()
+                .chain(dimensions)
+        })
+        .flat_map(|dimension| entries(&dimension.join("data")))
+        .filter(|file| {
+            let name = file.file_name();
+            name.to_string_lossy().starts_with(WORLD_TERRAIN)
+        })
+        .map(|file| file.path())
+        .collect()
 }
 
 /// What `copy_game` lays down, worked out from a [`PartSet`]

@@ -2,7 +2,7 @@
 
 use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
-use oneclient_core::{ExternalDetection, ExternalInstance, ExternalLauncher, same_external_folder};
+use oneclient_core::{ExternalDetection, ExternalInstance, ExternalLauncher};
 
 use crate::AppAssets;
 use crate::components::{Icon, IconType};
@@ -132,10 +132,7 @@ pub(crate) fn onboarding_sources(
 ) -> Vec<ExternalDetection> {
     let mut all = found.unwrap_or_default();
     for added in extra {
-        if !all
-            .iter()
-            .any(|d| same_external_folder(&d.root, &added.root))
-        {
+        if !all.iter().any(|d| d.covers(added)) {
             all.push(added.clone());
         }
     }
@@ -348,10 +345,7 @@ pub(crate) fn loader_pill(instance: &ExternalInstance) -> Option<Element> {
 /// `1.21.4 · 84 mods · 2 worlds`
 pub(crate) fn details_line(instance: &ExternalInstance) -> String {
     let hints = &instance.hints;
-    let mut parts = vec![instance.mc_version.clone()];
-    if instance.hints.client_profile || instance.loader == GameLoader::Vanilla {
-        parts.push(loader_text(instance));
-    }
+    let mut parts = vec![instance.mc_version.clone(), loader_text(instance)];
     if hints.mods > 0 {
         parts.push(count_text(
             hints.mods,
@@ -433,7 +427,6 @@ mod tests {
             root: PathBuf::from(launcher.id()),
             instances,
             problem: None,
-            settings: None,
         }
     }
 

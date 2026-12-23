@@ -391,7 +391,19 @@ pub struct ImportHints {
     pub drawn_icon: Option<PathBuf>,
 }
 
+/// See [`ExternalInstance::key`]
+pub type InstanceKey = (PathBuf, String);
+
 impl ExternalInstance {
+    /// Tells this profile from every other one found. The launcher is part of
+    /// it: Badlion and Feather both list `1.8.9` in the same `.minecraft`
+    pub fn key(&self) -> InstanceKey {
+        (
+            self.game_dir.clone(),
+            format!("{}/{}", self.launcher.id(), self.id),
+        )
+    }
+
     /// Where `content_type` lives for this profile
     pub fn content_dir(&self, content_type: ContentType) -> PathBuf {
         self.layout
@@ -467,9 +479,6 @@ pub struct ExternalDetection {
     pub instances: Vec<ExternalInstance>,
     #[serde(default)]
     pub problem: Option<String>,
-    /// The client's in-game settings profiles, for Lunar and Dawn
-    #[serde(default)]
-    pub settings: Option<client_settings::ClientSettingsSummary>,
 }
 
 impl ExternalDetection {
@@ -479,8 +488,26 @@ impl ExternalDetection {
             root,
             instances: Vec::new(),
             problem: Some(err.to_string()),
-            settings: None,
         }
+    }
+
+    /// Whether `other` is this same install, so one picked by hand is not
+    /// listed a second time next to its detected self. Several launchers
+    /// can be picked by more than one of their folders (`Instances` inside
+    /// CurseForge's, `.minecraft` inside PCL's), so holding nothing but
+    /// profiles already listed here counts too
+    pub fn covers(&self, other: &Self) -> bool {
+        self.launcher == other.launcher
+            && (same_folder(&self.root, &other.root)
+                || (!other.instances.is_empty() && other.instances.iter().all(|i| self.lists(i))))
+    }
+
+    /// Whether this install already lists that profile
+    fn lists(&self, instance: &ExternalInstance) -> bool {
+        self.launcher == instance.launcher
+            && self.instances.iter().any(|ours| {
+                ours.id == instance.id && same_folder(&ours.game_dir, &instance.game_dir)
+            })
     }
 }
 
@@ -694,8 +721,17 @@ fn push_detection(
     detected: LauncherResult<Option<ExternalDetection>>,
 ) {
     match detected {
-        Ok(Some(detection)) if !detection.instances.is_empty() => found.push(detection),
-        Ok(_) => {}
+        Ok(Some(mut detection)) => {
+            // HMCL's own list and the regular `.minecraft` can both name the
+            // same profiles
+            detection
+                .instances
+                .retain(|instance| !found.iter().any(|d| d.lists(instance)));
+            if !detection.instances.is_empty() {
+                found.push(detection);
+            }
+        }
+        Ok(None) => {}
         Err(err) => {
             tracing::warn!(root = %root.display(), error = %err, "could not read {} install", launcher.display_name());
             found.push(ExternalDetection::unreadable(launcher, root, &err));
@@ -774,10 +810,9 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
     Ok(detection)
 }
 
-/// Whether two install roots are the same folder however they are spelled
-/// (case, separators, a trailing slash, links), so one install picked by
-/// hand is not listed a second time next to its detected self
-pub fn same_folder(a: &Path, b: &Path) -> bool {
+/// Whether two paths are the same folder however they are spelled (case,
+/// separators, a trailing slash, links)
+fn same_folder(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -908,10 +943,42 @@ const CLIENT_LEFTOVERS: &[&str] = &[
     "GPUCache",
 ];
 
-/// The top-level entries to leave behind when a profile runs in a shared
-/// `.minecraft`
-pub(super) fn shared_game_exclude() -> Vec<String> {
-    CLIENT_LEFTOVERS.iter().map(|s| (*s).to_string()).collect()
+/// Whether the whole drive `dir` is on is missing. Windows loses the drive's
+/// root; elsewhere the folders drives are mounted in are what is left
+pub(super) fn drive_gone(dir: &Path) -> bool {
+    dir.is_absolute()
+        && match dir.ancestors().find(|ancestor| ancestor.exists()) {
+            Some(nearest) => !cfg!(windows) && nearest != dir && holds_drives(nearest),
+            None => true,
+        }
+}
+
+/// A folder a launcher was told to use: there, or on a drive that isn't. One
+/// on a missing drive is kept, so the import asks for the drive instead of
+/// reading some other folder
+pub(super) fn there_or_unplugged(dir: &Path) -> bool {
+    dir.is_dir() || drive_gone(dir) || broken_link(dir)
+}
+
+/// Whether `dir`, or a folder around it, is a link to something that isn't
+/// there, as when it leads to a drive that was unplugged
+pub(super) fn broken_link(dir: &Path) -> bool {
+    dir.ancestors()
+        .any(|part| part.is_symlink() && !part.exists())
+}
+
+/// Whether drives are mounted right inside `dir` on macOS or Linux
+fn holds_drives(dir: &Path) -> bool {
+    let parts: Vec<_> = dir
+        .iter()
+        .skip(1)
+        .map(|part| part.to_string_lossy())
+        .collect();
+    let parts: Vec<&str> = parts.iter().map(AsRef::as_ref).collect();
+    matches!(
+        parts[..],
+        [] | ["Volumes" | "mnt" | "media"] | ["media", _] | ["run", "media"] | ["run", "media", _]
+    )
 }
 
 /// Whether `dir` holds a mod jar, enabled or not
@@ -946,6 +1013,16 @@ fn env_dir(var: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drives_are_mounted_where_macos_and_linux_put_them() {
+        for dir in ["/", "/Volumes", "/mnt", "/media/sam", "/run/media/sam"] {
+            assert!(holds_drives(Path::new(dir)), "{dir}");
+        }
+        for dir in ["/home/sam", "/Volumes/Games", "/run/media/sam/Games"] {
+            assert!(!holds_drives(Path::new(dir)), "{dir}");
+        }
+    }
 
     #[test]
     fn every_launcher_is_a_client_or_a_launcher() {
@@ -989,6 +1066,44 @@ mod tests {
             29,
             "a new launcher needs a class"
         );
+    }
+
+    #[test]
+    fn a_profile_found_through_two_folders_is_listed_once() {
+        let detection = |launcher, root: &str, ids: &[&str]| ExternalDetection {
+            launcher,
+            root: root.into(),
+            instances: ids
+                .iter()
+                .map(|id| ExternalInstance::blank(launcher, *id, *id, "mc".into(), "1.21.1"))
+                .collect(),
+            problem: None,
+        };
+        let hmcl = ExternalLauncher::Hmcl;
+        let mut found = Vec::new();
+        let mut push = |detection: ExternalDetection| {
+            push_detection(
+                &mut found,
+                detection.launcher,
+                detection.root.clone(),
+                Ok(Some(detection)),
+            );
+        };
+        push(detection(hmcl, "config", &["a", "b"]));
+        push(detection(hmcl, "mc", &["a", "b"]));
+        push(detection(hmcl, "more", &["b", "c"]));
+        // Another launcher running the same folder keeps its own
+        push(detection(ExternalLauncher::Pcl, "mc", &["a"]));
+        let ids: Vec<Vec<&str>> = found
+            .iter()
+            .map(|d| d.instances.iter().map(|i| i.id.as_str()).collect())
+            .collect();
+        assert_eq!(ids, [vec!["a", "b"], vec!["c"], vec!["a"]]);
+        assert!(!detection(hmcl, "mc", &["a"]).covers(&detection(
+            ExternalLauncher::Pcl,
+            "mc",
+            &["a"]
+        )));
     }
 
     #[tokio::test]

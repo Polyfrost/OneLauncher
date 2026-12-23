@@ -62,7 +62,7 @@ async fn existing_world_is_never_combined_with_incoming_world() {
         .unwrap();
     let mut skipped = Vec::new();
     copy_tree(&src, &dst, &src, &[], &mut skipped).await;
-    assert_eq!(skipped, ["saves/World"]);
+    assert!(skipped.is_empty(), "{skipped:?}");
     assert_eq!(
         polyio::read(dst.join("saves/World/level.dat"))
             .await
@@ -70,6 +70,24 @@ async fn existing_world_is_never_combined_with_incoming_world() {
         original
     );
     assert!(!dst.join("saves/World/region/new.mca").exists());
+    assert!(dst.join("saves/World (2)/region/new.mca").is_file());
+
+    // Again, after a copy that stopped half way: finished, not added twice
+    std::fs::remove_file(dst.join("saves/World (2)/region/new.mca")).unwrap();
+    copy_tree(&src, &dst, &src, &[], &mut skipped).await;
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert!(dst.join("saves/World (2)/region/new.mca").is_file());
+    assert!(!dst.join("saves/World (3)").exists());
+
+    // A different file of the same size is not taken for the same one
+    let region = dst.join("saves/World (2)/region/new.mca");
+    let len = std::fs::metadata(&region).unwrap().len();
+    std::fs::write(&region, vec![b'x'; len as usize]).unwrap();
+    copy_tree(&src, &dst, &src, &[], &mut skipped).await;
+    assert_eq!(
+        std::fs::read(&region).unwrap(),
+        std::fs::read(src.join("saves/World/region/new.mca")).unwrap()
+    );
     let backup = std::fs::read_dir(&dst)
         .unwrap()
         .flatten()
@@ -122,7 +140,13 @@ async fn mods_screened_as_left_out_are_skipped_at_the_top_and_in_version_folders
     let skip: HashSet<String> = scan_mod_jars(&source)
         .await
         .into_iter()
-        .filter(|jar| jar.path.to_string_lossy().contains("bad"))
+        .filter(|jar| {
+            jar.path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("bad")
+        })
         .map(|jar| jar.hash)
         .collect();
     assert_eq!(skip.len(), 2);
@@ -352,6 +376,54 @@ fn layered_instance(root: &Path) -> ExternalInstance {
 }
 
 #[tokio::test]
+async fn a_fallback_comes_along_over_the_destinations_own_file() {
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    for file in [
+        "shared/feather/opts.txt",
+        "profile/servers.dat",
+        "dest/options.txt",
+    ] {
+        touch(root.join(file)).await;
+    }
+    let dest = root.join("dest");
+    let before = std::fs::read(dest.join("options.txt")).unwrap();
+    let mut skipped = Vec::new();
+    copy_game(
+        &layered_instance(root),
+        &dest,
+        &PartSet::all().copy_plan(),
+        false,
+        &mut skipped,
+    )
+    .await;
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert_eq!(
+        std::fs::read(dest.join("options.txt")).unwrap(),
+        std::fs::read(root.join("shared/feather/opts.txt")).unwrap()
+    );
+    assert!(std::fs::read_dir(&dest).unwrap().flatten().any(|e| {
+        e.path().extension().is_some_and(|ext| ext == "bak")
+            && std::fs::read(e.path()).unwrap() == before
+    }));
+}
+
+#[tokio::test]
+async fn a_pack_already_in_place_is_kept_beside_an_imported_one_of_its_name() {
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    touch(root.join("profile/shaders/bsl.zip")).await;
+    touch(root.join("dest/shaderpacks/bsl.zip")).await;
+    let mut scanned = scan_instance(&layered_instance(root), PartSet::all()).await;
+    let dest = root.join("dest");
+    let mut report = ExternalImportReport::default();
+    keep_packs_in_place(&dest, &mut scanned, &mut report).await;
+    assert!(report.files_skipped.is_empty());
+    let kept = std::fs::read_dir(dest.join("shaderpacks")).unwrap().count();
+    assert_eq!(kept, 2);
+}
+
+#[tokio::test]
 async fn layered_profiles_lay_their_own_files_over_the_shared_folder() {
     let tmp = polyio::tempdir().await.unwrap();
     let root = tmp.dir_path();
@@ -377,7 +449,7 @@ async fn layered_profiles_lay_their_own_files_over_the_shared_folder() {
     let instance = layered_instance(root);
     let dest = root.join("dest");
 
-    let scanned = scan_instance(&instance).await;
+    let scanned = scan_instance(&instance, PartSet::all()).await;
     let found: Vec<(ContentType, String)> = scanned
         .files
         .iter()
@@ -803,6 +875,49 @@ async fn disabled_files_reach_the_store_under_their_real_name() {
     assert!(disabled.import_path.ends_with("old.jar"));
 }
 
+#[tokio::test]
+async fn a_disabled_file_that_cannot_be_staged_is_still_known_as_disabled() {
+    let src = polyio::tempdir().await.unwrap();
+    touch(src.dir_path().join("mods/old.jar.disabled")).await;
+    touch(src.dir_path().join("mods/live.jar")).await;
+    let mut scanned = scan_content(src.dir_path()).await;
+
+    // A file where the staging folder should be: nothing can be put in it
+    stage_disabled(&mut scanned, &src.dir_path().join("mods/live.jar")).await;
+
+    assert_eq!(scanned.unreadable, ["mods/old.jar.disabled"]);
+    assert!(scanned.files.iter().all(|f| f.enabled));
+    assert_eq!(scanned.unstaged.len(), 1);
+    assert!(!scanned.unstaged[0].enabled);
+}
+
+#[test]
+fn a_manual_download_the_player_had_removed_is_not_asked_for() {
+    let file = |name: &str, sha1: &str| BlockedFile {
+        project_id: String::new(),
+        version_id: String::new(),
+        project_name: String::new(),
+        file_name: name.into(),
+        path: format!("mods/{name}"),
+        sha1: sha1.into(),
+        size: 1,
+        content_type: ContentType::Mod,
+        page_url: None,
+    };
+    let scanned = ScannedContent {
+        present: ["aa".to_string(), "bb".to_string()].into_iter().collect(),
+        unreadable: vec!["mods/locked.jar".into()],
+        ..ScannedContent::default()
+    };
+    let skip: HashSet<String> = ["bb".to_string()].into_iter().collect();
+
+    assert!(scanned.still_wants(&file("kept.jar", "AA"), &skip, false));
+    assert!(!scanned.still_wants(&file("left-out.jar", "bb"), &skip, false));
+    assert!(!scanned.still_wants(&file("removed.jar", "cc"), &skip, false));
+    assert!(scanned.still_wants(&file("locked.jar", "dd"), &skip, false));
+    assert!(scanned.still_wants(&file("removed.jar", "cc"), &skip, true));
+}
+
 #[test]
 fn only_what_could_not_be_read_stays_in_doubt() {
     let scanned = ScannedContent {
@@ -889,4 +1004,238 @@ fn overlong_groups_are_not_tags() {
         "A group name far too long to be a tag".into(),
     ]);
     assert_eq!(tags, vec!["Modded".to_string()]);
+}
+
+#[tokio::test]
+async fn an_unplugged_source_is_not_an_empty_instance() {
+    let source_gone =
+        |instance: &ExternalInstance| super::source_gone(instance, &ImportChoices::default());
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    let mut instance = layered_instance(root);
+    instance.layout.shared_dir = None;
+    instance.game_dir = root.join("instances/Survival/.minecraft");
+    assert!(source_gone(&instance));
+    // Never played: the launcher has only made the folder around it
+    std::fs::create_dir_all(root.join("instances/Survival")).unwrap();
+    assert!(!source_gone(&instance));
+    // The shared folder being there doesn't make up for the profile's own
+    let mut layered = layered_instance(root);
+    layered.game_dir = root.join("gone/Survival");
+    assert!(source_gone(&layered));
+    // Played, so its folder was there and has since gone
+    instance.hints.last_played = Some(1);
+    assert!(source_gone(&instance));
+}
+
+#[tokio::test]
+async fn a_mods_folder_linked_to_nowhere_stops_an_import_that_wants_mods() {
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    let mut instance = layered_instance(root);
+    instance.layout.content_dirs.clear();
+    for dir in ["profile", "shared", "elsewhere"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    polyio::symlink_dir(root.join("elsewhere"), root.join("profile/mods"))
+        .await
+        .unwrap();
+    let mut choices = ImportChoices::default();
+    assert!(!super::source_gone(&instance, &choices));
+    std::fs::remove_dir(root.join("elsewhere")).unwrap();
+    assert!(super::source_gone(&instance, &choices));
+    choices.parts.remove(Part::Mods);
+    assert!(!super::source_gone(&instance, &choices));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn an_unplugged_mods_drive_only_stops_an_import_that_wants_mods() {
+    let Some(drive) = ('D'..='Z').find(|d| !Path::new(&format!("{d}:\\")).exists()) else {
+        return;
+    };
+    let tmp = polyio::tempdir().await.unwrap();
+    let mut instance = layered_instance(tmp.dir_path());
+    std::fs::create_dir_all(&instance.game_dir).unwrap();
+    std::fs::create_dir_all(instance.layout.shared_dir.as_ref().unwrap()).unwrap();
+    instance.layout.content_dirs = vec![(ContentType::Mod, format!("{drive}:\\mods").into())];
+    let mut choices = ImportChoices::default();
+    assert!(super::source_gone(&instance, &choices));
+    // A pack Lunar hasn't finished installing can have its mods there too
+    instance.hints.not_installed = true;
+    assert!(super::source_gone(&instance, &choices));
+    choices.parts.remove(Part::Mods);
+    assert!(!super::source_gone(&instance, &choices));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worlds_folder_linked_to_a_missing_place_is_reported() {
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    std::fs::create_dir_all(root.join("profile")).unwrap();
+    std::os::unix::fs::symlink(root.join("gone"), root.join("profile/saves")).unwrap();
+    let mut skipped = Vec::new();
+    let plan = PartSet::all().for_destination(true).copy_plan();
+    let dest = root.join("dest");
+    copy_game(&layered_instance(root), &dest, &plan, false, &mut skipped).await;
+    assert_eq!(skipped, ["saves"]);
+}
+
+#[tokio::test]
+async fn schematics_linked_to_a_missing_drive_are_reported() {
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    std::fs::create_dir_all(root.join("profile/config/worldedit")).unwrap();
+    std::fs::create_dir_all(root.join("drive")).unwrap();
+    polyio::symlink_dir(
+        root.join("drive"),
+        root.join("profile/config/worldedit/schematics"),
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir(root.join("drive")).unwrap();
+    let mut skipped = Vec::new();
+    let plan = PartSet::all().for_destination(true).copy_plan();
+    let dest = root.join("dest");
+    copy_game(&layered_instance(root), &dest, &plan, false, &mut skipped).await;
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("schematics"), "{skipped:?}");
+}
+
+#[tokio::test]
+async fn a_world_open_in_the_game_is_left_out_and_named() {
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    for world in ["Open", "Closed"] {
+        touch(root.join(format!("profile/saves/{world}/level.dat"))).await;
+        touch(root.join(format!("profile/saves/{world}/session.lock"))).await;
+    }
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(root.join("profile/saves/Open/session.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let dest = root.join("dest");
+    let mut skipped = Vec::new();
+    let plan = PartSet::all().copy_plan();
+    copy_game(&layered_instance(root), &dest, &plan, false, &mut skipped).await;
+    assert_eq!(skipped, ["saves/Open (open in Minecraft)"]);
+    assert!(!dest.join("saves/Open").exists());
+    assert!(dest.join("saves/Closed/level.dat").is_file());
+}
+
+#[tokio::test]
+async fn a_worlds_far_terrain_stays_behind_with_the_rest_of_it() {
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    for file in [
+        "profile/saves/Home/level.dat",
+        "profile/saves/Home/data/DistantHorizons.sqlite",
+        "profile/saves/Home/DIM-1/data/DistantHorizons.sqlite-wal",
+        "profile/saves/Home/data/raids.dat",
+    ] {
+        touch(root.join(file)).await;
+    }
+    let instance = layered_instance(root);
+    let mut parts = PartSet::all();
+    for (dest, kept) in [("with", true), ("without", false)] {
+        parts.set(Part::FarTerrain, kept);
+        let dest = root.join(dest);
+        copy_game(&instance, &dest, &parts.copy_plan(), false, &mut Vec::new()).await;
+        let home = dest.join("saves/Home");
+        assert!(home.join("data/raids.dat").is_file());
+        assert_eq!(home.join("data/DistantHorizons.sqlite").exists(), kept);
+        assert_eq!(
+            home.join("DIM-1/data/DistantHorizons.sqlite-wal").exists(),
+            kept
+        );
+    }
+}
+
+#[tokio::test]
+async fn unticked_packs_are_not_read_and_client_leftovers_stay_behind() {
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    for file in [
+        "profile/shaders/bsl.zip",
+        "profile/labymod-neo/accounts.json",
+        "profile/other/mine.txt",
+    ] {
+        touch(root.join(file)).await;
+    }
+    let instance = layered_instance(root);
+    let worlds: PartSet = [Part::Worlds].into_iter().collect();
+    assert!(scan_instance(&instance, worlds).await.files.is_empty());
+
+    let dest = root.join("dest");
+    let mut skipped = Vec::new();
+    copy_game(
+        &instance,
+        &dest,
+        &PartSet::all().copy_plan(),
+        false,
+        &mut skipped,
+    )
+    .await;
+    assert!(dest.join("other/mine.txt").is_file());
+    assert!(!dest.join("labymod-neo").exists());
+}
+
+#[tokio::test]
+async fn worlds_with_numbered_names_never_share_a_folder() {
+    let temp = polyio::tempdir().await.unwrap();
+    let (src, dst) = (temp.dir_path().join("src"), temp.dir_path().join("dst"));
+    let world = |root: &Path, name: &str, level: &str| {
+        let dir = root.join("saves").join(name);
+        std::fs::create_dir_all(dir.join("region")).unwrap();
+        std::fs::write(dir.join("level.dat"), level).unwrap();
+        std::fs::write(dir.join("region").join(format!("{level}.mca")), level).unwrap();
+    };
+    world(&dst, "World", "here");
+    world(&src, "World", "first");
+    world(&src, "World (2)", "second");
+    // Names that mean something beside `saves`, not in it
+    world(&src, "Runtime", "third");
+    world(&src, "launcher_test", "fourth");
+    for _ in 0..2 {
+        let mut skipped = Vec::new();
+        copy_filtered(&src, &dst, &[], Some(&["saves"]), &[], &mut skipped).await;
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let mut levels = Vec::new();
+        for entry in std::fs::read_dir(dst.join("saves")).unwrap().flatten() {
+            let level = std::fs::read_to_string(entry.path().join("level.dat")).unwrap();
+            let regions: Vec<_> = std::fs::read_dir(entry.path().join("region"))
+                .unwrap()
+                .flatten()
+                .map(|region| region.file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(regions, [format!("{level}.mca")]);
+            levels.push(level);
+        }
+        levels.sort();
+        assert_eq!(levels, ["first", "fourth", "here", "second", "third"]);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_server_list_never_replaces_the_players_own() {
+    use super::super::nbt_peek::tests::servers_dat;
+    let temp = polyio::tempdir().await.unwrap();
+    let (src, dst) = (temp.dir_path().join("src"), temp.dir_path().join("dst"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    let own = servers_dat(&[("Hypixel", "mc.hypixel.net")]);
+    std::fs::write(dst.join("servers.dat"), &own).unwrap();
+    for (list, kept) in [
+        (servers_dat(&[]), true),
+        (servers_dat(&[("A", "a.net")]), false),
+    ] {
+        std::fs::write(src.join("servers.dat"), list).unwrap();
+        let mut skipped = Vec::new();
+        copy_filtered(&src, &dst, &[], Some(&["servers.dat"]), &[], &mut skipped).await;
+        assert!(skipped.is_empty());
+        let now = std::fs::read(dst.join("servers.dat")).unwrap();
+        assert_eq!(now == own, kept);
+    }
 }

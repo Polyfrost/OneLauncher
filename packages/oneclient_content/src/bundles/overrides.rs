@@ -858,8 +858,17 @@ async fn add_merge_part(root: &Path, rel: &str, bundle_name: &str, bytes: &[u8])
     let dest = root.join(polyio::sanitize_path(rel));
     if !polyio::try_exists(&base).await.unwrap_or(false) && merge_parts(&dir).await.is_empty() {
         remember_merge_target(&dir, rel).await;
-        if let Ok(existing) = polyio::read(&dest).await {
-            polyio::write_atomic(&base, existing).await.ok();
+        // The merge is written over this file, so without a copy of it the
+        // player's own settings would be gone
+        if polyio::try_exists(&dest).await.unwrap_or(true) {
+            let kept = match polyio::read(&dest).await {
+                Ok(existing) => polyio::write_atomic(&base, existing).await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = kept {
+                tracing::warn!(path = rel, bundle = bundle_name, error = %err, "could not keep the file a merge replaces");
+                return;
+            }
         }
     }
 

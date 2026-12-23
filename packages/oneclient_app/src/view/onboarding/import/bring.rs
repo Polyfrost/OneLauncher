@@ -142,6 +142,10 @@ fn count_line(finding: &PartFinding, source: &SourcePlan) -> String {
     let mains = source.selected().filter(|(_, p)| p.main.is_some()).count();
     let own = source.selected_count() - mains;
     match finding.part {
+        Part::Servers if !finding.counted => {
+            t("oneclient.onboarding.import.bring.server_list").to_string()
+        }
+        _ if n == 0 => t("oneclient.onboarding.import.bring.unavailable").to_string(),
         Part::Worlds => count_text(
             n,
             "oneclient.onboarding.import.bring.worlds.one",
@@ -157,9 +161,6 @@ fn count_line(finding: &PartFinding, source: &SourcePlan) -> String {
             "oneclient.onboarding.import.bring.places.one",
             "oneclient.onboarding.import.bring.places.other",
         ),
-        Part::Servers if !finding.counted => {
-            t("oneclient.onboarding.import.bring.server_list").to_string()
-        }
         Part::Servers => count_text(
             n,
             "oneclient.onboarding.import.bring.servers.one",
@@ -353,13 +354,25 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
     let all = on.len() == shown.len();
     let compact = onboarding_compact();
     let warning = copies_nothing_now(ctx, source).then(|| {
-        warning_line(tf(
-            "oneclient.onboarding.import.bring.nothing_copied",
-            &[&source.launcher.display_name()],
-        ))
+        warning_line(
+            tf(
+                "oneclient.onboarding.import.bring.nothing_copied",
+                &[&source.launcher.display_name()],
+            ),
+            UNDER_TOTAL,
+        )
     });
 
-    let disk = total.map(|bytes| DiskWarning { bytes }.into_element());
+    let others = ctx
+        .plan
+        .read()
+        .finished()
+        .filter(|s| s.id != source.id && s.selected_count() > 0)
+        .filter_map(|s| Some(copy_bytes(s.sizes.as_ref()?, s)))
+        .sum();
+    let disk = total
+        .filter(|bytes| *bytes > 0)
+        .map(|bytes| DiskWarning { bytes, others }.into_element());
     let summary = Summary {
         size: match total {
             _ if on.is_empty() => nothing_text(source),
@@ -572,11 +585,10 @@ impl Component for Summary {
                     .color(quiet)
             }));
         let compact = self.compact;
-        let button = move |text: &'static str, enabled: bool, press: EventHandler<()>| {
+        let button = move |text: &'static str, press: EventHandler<()>| {
             Button::new()
                 .secondary()
                 .width(if compact { Size::auto() } else { Size::fill() })
-                .enabled(enabled)
                 .on_press(move |_| press.call(()))
                 .text(text)
         };
@@ -586,14 +598,11 @@ impl Component for Summary {
             } else {
                 t("oneclient.onboarding.import.bring.all")
             },
-            true,
             on_all,
         );
-        let large = button(
-            t("oneclient.onboarding.import.bring.leave_large"),
-            self.any_large,
-            on_large,
-        );
+        let large = self.any_large.then(|| {
+            button(t("oneclient.onboarding.import.bring.leave_large"), on_large).into_element()
+        });
         let card = rect()
             .width(Size::fill())
             .corner_radius(rounded(14.))
@@ -615,7 +624,7 @@ impl Component for Summary {
                         .maybe_child(free.map(line)),
                 )
                 .child(all)
-                .child(large)
+                .maybe_child(large)
         } else {
             card.vertical()
                 .spacing(4.)
@@ -630,7 +639,7 @@ impl Component for Summary {
                         .spacing(8.)
                         .padding(Gaps::new(12., 0., 0., 0.))
                         .child(all)
-                        .child(large),
+                        .maybe_child(large),
                 )
         }
     }
@@ -648,27 +657,40 @@ fn free_space() -> Option<u64> {
 #[derive(PartialEq)]
 struct DiskWarning {
     bytes: u64,
+    /// What the other launchers finished before copy onto the same drive
+    others: u64,
 }
 
 impl Component for DiskWarning {
     fn render(&self) -> impl IntoElement {
         // Read once per visit: enough to catch a drive that is nearly full
         let free = use_hook(free_space);
-        let short = free.filter(|free| self.bytes > *free);
+        let bytes = self.bytes + self.others;
+        let short = free.filter(|free| bytes > *free);
         match short {
-            Some(free) => warning_line(tf(
-                "oneclient.onboarding.import.bring.no_room",
-                &[&size_text(self.bytes), &size_text(free)],
-            )),
+            Some(free) => warning_line(
+                tf(
+                    if self.others > 0 {
+                        "oneclient.onboarding.import.bring.no_room_together"
+                    } else {
+                        "oneclient.onboarding.import.bring.no_room"
+                    },
+                    &[&size_text(bytes), &size_text(free)],
+                ),
+                UNDER_TOTAL,
+            ),
             None => rect().into_element(),
         }
     }
 }
 
-pub(super) fn warning_line(text: String) -> Element {
+/// A warning's distance from the total above it
+const UNDER_TOTAL: Gaps = Gaps::new(10., 0., 0., 0.);
+
+pub(super) fn warning_line(text: String, margin: Gaps) -> Element {
     rect()
         .horizontal()
-        .margin(Gaps::new(10., 0., 0., 0.))
+        .margin(margin)
         .width(Size::fill())
         .content(Content::Flex)
         .cross_align(Alignment::Center)
@@ -856,12 +878,12 @@ pub(crate) fn bring_note(source: &SourcePlan) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use oneclient_core::PartSet;
 
     use super::*;
-    use crate::view::onboarding::import::plan::{InstancePick, Stage};
+    use crate::view::onboarding::import::plan::InstancePick;
 
     const MB: u64 = 1024 * 1024;
 
@@ -923,7 +945,8 @@ mod tests {
             parts: PartSet::all(),
             terrain_touched: false,
             done: false,
-            picked_on: Stage::Source,
+            sizes: None,
+            huds: HashSet::new(),
             found: None,
         }
     }

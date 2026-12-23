@@ -74,7 +74,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         .as_str()
         .filter(|dir| !dir.trim().is_empty())
         .map(super::tidy_path)
-        .filter(|dir| dir.is_dir());
+        .filter(|dir| super::there_or_unplugged(dir));
     let game_dir = match configured_dir {
         Some(dir) => dir,
         None => match logged_game_dir(root).await {
@@ -137,9 +137,9 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
             // folder; Badlion has none of its own to read
             content_dirs: vec![(ContentType::Mod, root.join(DATA_DIR).join("mods"))],
             shared_dir: None,
-            exclude: super::shared_game_exclude(),
             fallback_files: Vec::new(),
             settings_dir: None,
+            exclude: Vec::new(),
         };
         instance.hints = ImportHints {
             client_profile: true,
@@ -157,7 +157,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         root: root.to_path_buf(),
         instances,
         problem: None,
-        settings: None,
     }))
 }
 
@@ -206,7 +205,7 @@ async fn logged_game_dir(root: &Path) -> Option<PathBuf> {
             .rev()
             .find_map(|line| line.split_once(MC_DIR_MARKER).map(|(_, dir)| dir.trim()))
             .map(super::tidy_path)
-            .filter(|dir| dir.is_dir());
+            .filter(|dir| super::there_or_unplugged(dir));
         if found.is_some() {
             return found;
         }

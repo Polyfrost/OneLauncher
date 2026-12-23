@@ -16,7 +16,6 @@
 //! Only tests simulate the game applying that plan.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -27,8 +26,9 @@ use super::mods;
 /// The name OneConfig shows for `config/`
 pub(super) const DEFAULT_PROFILE: &str = "Default";
 
-/// What an import wrote, for the summary after setup
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What carrying a plan out wrote
+#[cfg(test)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppliedSettings {
     /// OneConfig profile names, the active one first
     pub profiles: Vec<String>,
@@ -36,7 +36,7 @@ pub struct AppliedSettings {
     pub huds: usize,
     pub unmatched: Vec<String>,
     /// Where the files this run replaced were copied, if any were
-    pub backup: Option<PathBuf>,
+    pub backup: Option<std::path::PathBuf>,
 }
 
 /// Every file one profile gets, relative to its folder
@@ -48,6 +48,8 @@ pub(super) struct ProfileFiles {
     pub known_huds: BTreeSet<String>,
     /// `<id>.json` → the keys to merge into it
     pub configs: BTreeMap<String, Map<String, Value>>,
+    /// `<id>.toml` → the lines (`key = value`) to set in it
+    pub toml: BTreeMap<String, Vec<(String, String)>>,
     /// Mods OneConfig switches through `disabled-mods`: `true` turns one off
     pub disabled_mods: BTreeMap<String, bool>,
     /// AutoText's macros, added to the ones there
@@ -65,8 +67,6 @@ pub(super) struct ProfileFiles {
 pub(super) struct Global {
     /// `config/<file>` JSON merged in
     pub json: BTreeMap<String, Map<String, Value>>,
-    /// `config/<file>` TOML lines (`key = value`) set
-    pub toml: BTreeMap<String, Vec<(String, String)>>,
     /// `options.txt` lines (`key:value`) set
     pub options: Vec<(String, String)>,
     /// Empty files under `config/` whose presence tells a mod it was set up
@@ -231,8 +231,9 @@ pub struct SettingsPlan {
     pub unmatched: Vec<String>,
 }
 
+#[cfg(test)]
 impl SettingsPlan {
-    /// What the plan brings, the way the summary after setup tells it
+    /// What the plan brings
     pub fn summary(&self) -> AppliedSettings {
         let mut names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
         names.sort_by_key(|name| *name != self.active);
@@ -302,6 +303,13 @@ fn profile_ops(dir: &str, files: &ProfileFiles) -> Vec<FileOp> {
             value: patch.clone(),
         });
     }
+    for (file, pairs) in &files.toml {
+        ops.push(FileOp::SetLines {
+            path: format!("{dir}/{file}"),
+            sep: " = ".into(),
+            pairs: pairs.clone(),
+        });
+    }
     // VanillaHUD keeps both per profile folder. Without its migration mark
     // it treats the files above as old ones and takes their positions away
     let vanilla_written = files
@@ -358,13 +366,6 @@ fn opening_ops(dir: &str, global: &Global) -> Vec<FileOp> {
         ops.push(FileOp::MergeJson {
             path: format!("config/{file}"),
             value: patch.clone(),
-        });
-    }
-    for (file, pairs) in &global.toml {
-        ops.push(FileOp::SetLines {
-            path: format!("config/{file}"),
-            sep: " = ".into(),
-            pairs: pairs.clone(),
         });
     }
     if !global.options.is_empty() {
@@ -643,6 +644,20 @@ mod tests {
                 matches!(op, FileOp::MergeJson { path, .. } if path.ends_with("/zoomify.json"))
             })
         );
+    }
+
+    #[test]
+    fn hurt_camera_goes_to_each_profiles_own_file() {
+        let mut named = profile("Main", false, true);
+        named.features.hurt_cam = Some(false);
+        let plan = plan(&[profile("Default", true, false), named], "1.8.9");
+        for (profile, value) in plan.profiles.iter().zip(["1.0", "0.0"]) {
+            let file = format!("{}/betterhurtcam.toml", profile.dir);
+            assert!(profile.ops.iter().any(|op| {
+                matches!(op, FileOp::SetLines { path, pairs, .. } if *path == file
+                    && pairs.contains(&("multiplier".into(), value.into())))
+            }));
+        }
     }
 
     #[test]

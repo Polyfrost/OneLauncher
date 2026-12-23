@@ -32,7 +32,7 @@ use crate::hooks::{
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, entrance_motion_layer, window_logical_size};
-use crate::view::onboarding::onboarding_dense;
+use crate::view::onboarding::{ScreenArrival, onboarding_dense};
 
 pub(crate) const BANNER_H: f32 = 104.;
 pub(crate) const BODY_H: f32 = 86.;
@@ -180,7 +180,9 @@ impl Component for InstanceCard {
         });
         let t_ms = entrance.get().value() * total;
         let p = ((t_ms - delay) / 220.).clamp(0., 1.);
-        let p = if reduce_motion || self.index > STAGGERED {
+        let arriving =
+            use_hook(|| try_consume_context::<ScreenArrival>().is_none_or(ScreenArrival::just_now));
+        let p = if reduce_motion || !arriving || self.index > STAGGERED {
             1.
         } else {
             1. - (1. - p).powi(3)
@@ -452,7 +454,14 @@ impl InstanceCard {
                             .spacing(3.)
                             .padding(Gaps::new(3., 0., 0., 0.))
                             .child(detail_label(poster_details(instance)))
-                            .child(detail_label(status_text(instance))),
+                            // A client doesn't always say when a build was last played
+                            .maybe_child(
+                                (!is_client_build(instance)
+                                    || instance.hints.last_played.is_some()
+                                    || instance.unsupported_loader.is_some()
+                                    || instance.hints.not_installed)
+                                    .then(|| detail_label(status_text(instance))),
+                            ),
                     ),
             )
             .child(rect().height(Size::flex(1.)))
@@ -1778,7 +1787,7 @@ mod tests {
         let state = features_state(false, Some(&switch));
         let text = features_explanation(&instance, &state, Some(&switch));
         assert!(
-            text.starts_with("Turning this on switches it to Fabric."),
+            text.starts_with("With features on, it runs on Fabric."),
             "{text}"
         );
     }

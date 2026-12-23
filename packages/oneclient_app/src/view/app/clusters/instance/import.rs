@@ -1,10 +1,7 @@
 use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
-use std::path::PathBuf;
 
-use oneclient_core::{
-    ExternalDetection, ExternalInstance, detect_external_folder, same_external_folder,
-};
+use oneclient_core::{ExternalDetection, ExternalInstance, detect_external_folder};
 
 use super::cards::{BUNDLE_CARD_H, CellCard, bundle_columns, cell_card};
 use crate::components::{Button, GRID_GAP, Icon, IconType, ScrollArea, centered_spinner};
@@ -48,7 +45,7 @@ impl Component for ImportStep {
             }
         }
 
-        let listed: Vec<PathBuf> = detections.iter().map(|d| d.root.clone()).collect();
+        let listed = detections.clone();
 
         if detections.is_empty() {
             return nothing_found(dispatch, extra, listed);
@@ -77,7 +74,7 @@ impl Component for ImportStep {
 fn nothing_found(
     dispatch: Actions,
     extra: State<Vec<ExternalDetection>>,
-    listed: Vec<PathBuf>,
+    listed: Vec<ExternalDetection>,
 ) -> Element {
     rect()
         .vertical()
@@ -127,7 +124,7 @@ fn nothing_found(
 fn not_listed_row(
     dispatch: Actions,
     extra: State<Vec<ExternalDetection>>,
-    listed: Vec<PathBuf>,
+    listed: Vec<ExternalDetection>,
 ) -> Element {
     rect()
         .horizontal()
@@ -149,13 +146,13 @@ fn not_listed_row(
         .into_element()
 }
 
-/// `listed` are the roots already on screen; picking one of them again,
+/// `listed` are the installs already on screen; picking one of them again,
 /// however the path is spelled, must not add a second copy of its section
 /// (ticking an instance in both would import it twice)
 fn choose_folder_button(
     dispatch: Actions,
     mut extra: State<Vec<ExternalDetection>>,
-    listed: Vec<PathBuf>,
+    listed: Vec<ExternalDetection>,
 ) -> Element {
     Button::new()
         .secondary()
@@ -175,9 +172,7 @@ fn choose_folder_button(
                 let found = off_ui(async move {
                     let detection = detect_external_folder(root).await?;
                     let already = detection.as_ref().is_some_and(|detection| {
-                        listed
-                            .iter()
-                            .any(|root| same_external_folder(root, &detection.root))
+                        listed.iter().any(|known| known.covers(detection))
                     });
                     Ok::<_, oneclient_core::LauncherError>((detection, already))
                 })
@@ -222,11 +217,7 @@ fn launcher_section(
         .instances
         .iter()
         .filter(|instance| instance.unsupported_loader.is_none())
-        .all(|instance| {
-            picked
-                .iter()
-                .any(|c| c.game_dir == instance.game_dir && c.id == instance.id)
-        });
+        .all(|instance| picked.iter().any(|c| same_instance(c, instance)));
 
     let cards: Vec<Element> = detection
         .instances
@@ -239,7 +230,12 @@ fn launcher_section(
                     .opacity(UNAVAILABLE_OPACITY)
                     .cursor(CursorIcon::NotAllowed)
                     .child(cell_card(CellCard {
-                        id: format!("{}|{}", instance.game_dir.display(), instance.id),
+                        id: format!(
+                            "{}|{}|{}",
+                            instance.launcher.id(),
+                            instance.game_dir.display(),
+                            instance.id
+                        ),
                         title: instance.name.clone(),
                         blurb: version_line(instance),
                         meta: Some(tf(
@@ -253,12 +249,15 @@ fn launcher_section(
                     }))
                     .into_element();
             }
-            let selected = picked
-                .iter()
-                .any(|c| c.game_dir == instance.game_dir && c.id == instance.id);
+            let selected = picked.iter().any(|c| same_instance(c, instance));
             let toggled = instance.clone();
             cell_card(CellCard {
-                id: format!("{}|{}", instance.game_dir.display(), instance.id),
+                id: format!(
+                    "{}|{}|{}",
+                    instance.launcher.id(),
+                    instance.game_dir.display(),
+                    instance.id
+                ),
                 title: instance.name.clone(),
                 blurb: version_line(instance),
                 meta: meta_line(instance),
@@ -267,10 +266,7 @@ fn launcher_section(
                 checkbox: true,
                 on_press: (move |()| {
                     let mut list = chosen.write();
-                    match list
-                        .iter()
-                        .position(|c| c.game_dir == toggled.game_dir && c.id == toggled.id)
-                    {
+                    match list.iter().position(|c| same_instance(c, &toggled)) {
                         Some(index) => {
                             list.remove(index);
                         }
@@ -302,17 +298,10 @@ fn launcher_section(
             .on_press(move |_| {
                 let mut list = chosen.write();
                 if all_picked {
-                    list.retain(|c| {
-                        !section_instances
-                            .iter()
-                            .any(|i| i.game_dir == c.game_dir && i.id == c.id)
-                    });
+                    list.retain(|c| !section_instances.iter().any(|i| same_instance(i, c)));
                 } else {
                     for instance in &section_instances {
-                        if !list
-                            .iter()
-                            .any(|c| c.game_dir == instance.game_dir && c.id == instance.id)
-                        {
+                        if !list.iter().any(|c| same_instance(c, instance)) {
                             list.push(instance.clone());
                         }
                     }
@@ -382,4 +371,8 @@ fn meta_line(instance: &ExternalInstance) -> Option<String> {
     }
     let hours = instance.played_secs / 3600;
     (hours > 0).then(|| tf("oneclient.clusters.instance.import.hours_played", &[&hours]))
+}
+
+fn same_instance(a: &ExternalInstance, b: &ExternalInstance) -> bool {
+    a.key() == b.key()
 }

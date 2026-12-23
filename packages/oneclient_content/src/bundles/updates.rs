@@ -596,6 +596,9 @@ pub(crate) fn past(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
+/// The caller holds the package mutation guard; taking it again here could
+/// wait behind a writer that is itself waiting for the caller
+///
 /// The caller owns `session`'s lifetime
 /// sharing one across clusters makes a batch surface as a single notification
 #[tracing::instrument(skip(bundles, ctx, session))]
@@ -606,7 +609,6 @@ pub async fn apply_bundle_updates_with(
     session: Option<&oneclient_events::GroupedProgressSession>,
     deadline: Option<Instant>,
 ) -> ContentResult<ApplyBundleUpdatesResult> {
-    let _mutation = crate::packages::package_mutation_guard().await;
     let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
         return Ok(ApplyBundleUpdatesResult::default());
     };

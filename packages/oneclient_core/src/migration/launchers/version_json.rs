@@ -286,7 +286,6 @@ pub(super) async fn version_instance(
     instance.skipped_parts = info.skipped_parts;
     instance.hints.client_profile = info.loader == GameLoader::Vanilla;
     instance.hints.last_played = version_last_used(versions_dir, id).await;
-    instance.layout.exclude = super::shared_game_exclude();
     Some(instance)
 }
 

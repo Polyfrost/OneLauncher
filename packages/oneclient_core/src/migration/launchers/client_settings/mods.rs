@@ -777,7 +777,8 @@ fn features(f: &Features, files: &mut ProfileFiles, legacy: bool) {
 
     // Hurt camera shake: BetterHurtCam on 1.8.9, ShakeTweaks on newer
     let hurt_cam = f.hurt_cam.unwrap_or(true);
-    files.global.toml.insert(
+    // Both, as 1.8.9 and a newer version can share this folder
+    files.toml.insert(
         "betterhurtcam.toml".to_string(),
         vec![
             ("configVersion".into(), "1".into()),
@@ -826,28 +827,27 @@ fn features(f: &Features, files: &mut ProfileFiles, legacy: bool) {
         set(files, file, key, json!(value.unwrap_or(default)));
     }
     let item_physics = f.item_physics.unwrap_or(false);
-    if legacy {
-        // O-ItemPhysicLite uses the OSL JSON serializer and a global config.
-        files.global.json.insert(
-            "oitemphysic.json".into(),
-            Map::from_iter([
-                ("config".into(), json!("ItemPhysicLite")),
-                ("version".into(), json!(0)),
-                (
-                    "options".into(),
-                    json!({"ItemPhysicConfig": {"Toggle mod": item_physics}}),
-                ),
-            ]),
-        );
-    } else {
-        // ItemPhysicLiteConfig is a OneConfig mod on modern versions.
-        set(
-            files,
-            "itemphysicliteconfig.mixins.json",
-            "enabled",
-            json!(item_physics),
-        );
-    }
+    // Versions can share a game folder, and the first to open takes the
+    // settings in for all: what 1.8.9's mods and the newer ones' read is
+    // written side by side. O-ItemPhysicLite (1.8.9) uses the OSL JSON
+    // serializer and a global config; later it is a OneConfig mod
+    files.global.json.insert(
+        "oitemphysic.json".into(),
+        Map::from_iter([
+            ("config".into(), json!("ItemPhysicLite")),
+            ("version".into(), json!(0)),
+            (
+                "options".into(),
+                json!({"ItemPhysicConfig": {"Toggle mod": item_physics}}),
+            ),
+        ]),
+    );
+    set(
+        files,
+        "itemphysicliteconfig.mixins.json",
+        "enabled",
+        json!(item_physics),
+    );
 
     // Old animations: OverflowAnimations as a whole; off, items and the
     // tab list move the way the game's own do
@@ -948,12 +948,9 @@ fn features(f: &Features, files: &mut ProfileFiles, legacy: bool) {
     }
     if let Some(cloth) = f.cloth_capes {
         // PolyPlus also keeps a per-profile mod toggle for WaveyCapes.
-        let id = if legacy {
-            "legacy-waveycapes"
-        } else {
-            "waveycapes"
-        };
-        files.disabled_mods.insert(id.into(), !cloth);
+        for id in ["legacy-waveycapes", "waveycapes"] {
+            files.disabled_mods.insert(id.into(), !cloth);
+        }
         files
             .global
             .polyplus
@@ -991,12 +988,9 @@ fn features(f: &Features, files: &mut ProfileFiles, legacy: bool) {
         );
     }
     if let Some(layers) = f.skin_layers_3d {
-        let id = if legacy {
-            "legacy-skin-layers"
-        } else {
-            "skinlayers3d"
-        };
-        files.disabled_mods.insert(id.into(), !layers);
+        for id in ["legacy-skin-layers", "skinlayers3d"] {
+            files.disabled_mods.insert(id.into(), !layers);
+        }
         files
             .global
             .polyplus
@@ -1258,9 +1252,8 @@ mod tests {
             assert_eq!(files.global.polyplus["onboardingSkinLayers"], enabled);
             assert_eq!(files.disabled_mods["waveycapes"], !enabled);
             assert_eq!(files.disabled_mods["skinlayers3d"], !enabled);
-            let legacy = super::render(&profile, true);
-            assert_eq!(legacy.disabled_mods["legacy-waveycapes"], !enabled);
-            assert_eq!(legacy.disabled_mods["legacy-skin-layers"], !enabled);
+            assert_eq!(files.disabled_mods["legacy-waveycapes"], !enabled);
+            assert_eq!(files.disabled_mods["legacy-skin-layers"], !enabled);
         }
     }
 

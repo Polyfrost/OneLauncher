@@ -586,10 +586,17 @@ impl Actions {
         source: oneclient_core::MigrationSource,
         folder_name: impl Into<String>,
         target: oneclient_core::ImportTarget,
+        // Started once this copy is over: both can write to the shared folder
+        then: Vec<ExternalImportJob>,
     ) {
         let folder_name = folder_name.into();
+        let actions = self.clone();
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
+            // A game started now would keep the imports after this one out
+            if !then.is_empty() {
+                actions.set_importing(true);
+            }
             let events = state.services.events.clone();
             match off_ui({
                 let state = state.clone();
@@ -616,6 +623,7 @@ impl Actions {
                     .error()
                     .send(),
             }
+            actions.import_external_instances(then);
         });
     }
 

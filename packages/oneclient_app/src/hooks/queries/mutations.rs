@@ -174,12 +174,13 @@ pub(crate) async fn take_bundles(
     state: &std::sync::Arc<oneclient_core::LauncherState>,
     cluster_id: ClusterId,
     name: &str,
+    batch: Option<(usize, usize)>,
     bundles: &[String],
 ) {
     if bundles.is_empty() {
         return;
     }
-    if let Err(reason) = set_up_bundles(state, cluster_id, name, Some(bundles)).await {
+    if let Err(reason) = set_up_bundles(state, cluster_id, name, batch, Some(bundles)).await {
         actions
             .notify(tf("oneclient.mutations.take_bundles_failed", &[&name]))
             .body(reason)
@@ -188,14 +189,26 @@ pub(crate) async fn take_bundles(
     }
 }
 
+/// "Setting up X", and which one of how many it is in a batch of imports
+pub(crate) fn setting_up_title(name: &str, batch: Option<(usize, usize)>) -> String {
+    match batch {
+        Some((position, total)) if total > 1 => tf(
+            "oneclient.mutations.setting_up_batch",
+            &[&name, &position, &total],
+        ),
+        _ => tf("oneclient.mutations.setting_up", &[&name]),
+    }
+}
+
 async fn set_up_bundles(
     state: &std::sync::Arc<oneclient_core::LauncherState>,
     cluster_id: ClusterId,
     name: &str,
+    batch: Option<(usize, usize)>,
     selected: Option<&[String]>,
 ) -> Result<(), String> {
     let state = state.clone();
-    let title = tf("oneclient.mutations.setting_up", &[&name]);
+    let title = setting_up_title(name, batch);
     let selection = match selected {
         Some(keys) => BundleSelection::Picked(keys.to_vec()),
         _ => BundleSelection::Defaults,
@@ -398,7 +411,7 @@ impl MutationCapability for ClusterMutation {
                 {
                     Err(syncing.to_owned())
                 } else if *on {
-                    set_up_bundles(&state, *cluster_id, &cluster.name, None).await
+                    set_up_bundles(&state, *cluster_id, &cluster.name, None, None).await
                 } else {
                     let state = state.clone();
                     let id = *cluster_id;
@@ -741,9 +754,15 @@ impl MutationCapability for ClusterMutation {
                         }
 
                         let bundle_failure = if cluster.uses_bundles() {
-                            set_up_bundles(&state, cluster.id, &cluster.name, bundles.as_deref())
-                                .await
-                                .err()
+                            set_up_bundles(
+                                &state,
+                                cluster.id,
+                                &cluster.name,
+                                None,
+                                bundles.as_deref(),
+                            )
+                            .await
+                            .err()
                         } else {
                             None
                         };

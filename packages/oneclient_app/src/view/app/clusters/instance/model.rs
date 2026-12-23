@@ -6,6 +6,7 @@ use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
 use oneclient_core::{
     ExternalDetection, ExternalInstance, FlaggedImportMod, GameVersionKind, ImportAlternative,
+    InstanceKey,
 };
 
 use super::details::DetailsState;
@@ -341,8 +342,8 @@ pub struct Wizard {
     pub import_extra: State<Vec<ExternalDetection>>,
     pub import_mode: State<ImportMode>,
     pub bundle_page: State<usize>,
-    pub import_picked: State<HashMap<(PathBuf, String), HashSet<String>>>,
-    pub import_bundles: State<HashMap<(PathBuf, String), Vec<String>>>,
+    pub import_picked: State<HashMap<InstanceKey, HashSet<String>>>,
+    pub import_bundles: State<HashMap<InstanceKey, Vec<String>>>,
     pub finishing: State<bool>,
     pub modpack_file: State<Option<PathBuf>>,
     pub folder: State<FolderChoice>,

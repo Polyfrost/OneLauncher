@@ -109,7 +109,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         root: root.to_path_buf(),
         instances,
         problem: None,
-        settings: None,
     }))
 }
 
@@ -235,7 +234,6 @@ async fn read_instance(entry: &Value, source: &Source<'_>) -> Option<ExternalIns
     }
 
     instance.layout.content_dirs = vec![(ContentType::Mod, mods_dir)];
-    instance.layout.exclude = super::shared_game_exclude();
     instance.groups = source.groups.get(uid).cloned().unwrap_or_default();
     instance.played_secs = entry["totalPlayTime"].as_u64().unwrap_or(0) / 1000;
     instance.hints.last_played = super::parse_time(&entry["lastPlayedAt"]);
@@ -356,7 +354,7 @@ mod tests {
         assert_eq!(laby.groups, ["PvP"]);
         assert_eq!(laby.settings.mem_max, Some(4096));
         assert_eq!(laby.hints.last_played, Some(1_764_000_000));
-        assert!(laby.layout.exclude.contains(&LABYMOD_DIR.to_string()));
+        assert!(super::super::import::never_copied().contains(&LABYMOD_DIR));
 
         let fo = &detection.instances[1];
         assert_eq!(fo.mc_version, "1.21.10");

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use freya::query::{Query, QueryCapability, UseQuery, use_query};
 use oneclient_common::domain::GameLoader;
 use oneclient_core::{
-    ExternalInstance, LauncherError, ScreenedInstance, screen_external_instances,
+    ExternalInstance, InstanceKey, LauncherError, ScreenedInstance, screen_external_instances,
     screen_modpack_file,
 };
 
@@ -15,7 +15,7 @@ pub struct ImportScreeningQuery {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImportScreeningKeys {
-    instances: Vec<(PathBuf, String)>,
+    instances: Vec<InstanceKey>,
     modpack: Option<PathBuf>,
 }
 
@@ -46,10 +46,7 @@ impl QueryCapability for ImportScreeningQuery {
 
 fn keys_for(instances: &[ExternalInstance], modpack: Option<&PathBuf>) -> ImportScreeningKeys {
     ImportScreeningKeys {
-        instances: instances
-            .iter()
-            .map(|i| (i.game_dir.clone(), i.id.clone()))
-            .collect(),
+        instances: instances.iter().map(ExternalInstance::key).collect(),
         modpack: modpack.cloned(),
     }
 }

@@ -175,11 +175,17 @@ impl Component for OnboardingSummary {
                         } else {
                             ImportTarget::Shared
                         };
-                        import_dispatch.import_launcher(detection.source, folder, target);
+                        import_dispatch.import_launcher(
+                            detection.source,
+                            folder,
+                            target,
+                            import_jobs.clone(),
+                        );
+                    } else {
+                        // Runs in the background after setup, one profile at
+                        // a time, with its own progress and a note when done
+                        import_dispatch.import_external_instances(import_jobs.clone());
                     }
-                    // Runs in the background after setup, one profile at a
-                    // time, with its own progress and a note when done
-                    import_dispatch.import_external_instances(import_jobs.clone());
                     attempted.set(true);
                 }
 
@@ -617,7 +623,7 @@ mod tests {
     mod imports {
         use super::super::import_rows;
         use crate::hooks::ClusterBundles;
-        use crate::view::onboarding::import::plan::{ImportPlan, Stage};
+        use crate::view::onboarding::import::plan::ImportPlan;
         use crate::view::onboarding::planned_imports;
         use crate::view::onboarding::test_support::cluster;
         use oneclient_common::domain::GameLoader;
@@ -672,7 +678,6 @@ mod tests {
                     .map(|id| instance(launcher, root, id, "1.21.11", client))
                     .collect(),
                 problem: None,
-                settings: None,
             }
         }
 
@@ -696,9 +701,9 @@ mod tests {
             let detections = vec![a.clone(), b.clone()];
             let items = items();
             let mut plan = ImportPlan::default();
-            let aid = plan.open_source(&a, &items, Stage::Source, NOW);
+            let aid = plan.open_source(&a, &items, NOW);
             plan.choose_first(Some(aid.clone()));
-            let bid = plan.open_source(&b, &items, Stage::Another, NOW);
+            let bid = plan.open_source(&b, &items, NOW);
             for id in [&aid, &bid] {
                 plan.source_mut(id).unwrap().done = true;
             }
@@ -744,9 +749,9 @@ mod tests {
             let detections = vec![l.clone(), p.clone()];
             let items = items();
             let mut plan = ImportPlan::default();
-            let lid = plan.open_source(&l, &items, Stage::Source, NOW);
+            let lid = plan.open_source(&l, &items, NOW);
             plan.choose_first(Some(lid.clone()));
-            let pid = plan.open_source(&p, &items, Stage::Another, NOW);
+            let pid = plan.open_source(&p, &items, NOW);
             for id in [&lid, &pid] {
                 plan.source_mut(id).unwrap().done = true;
             }
@@ -776,7 +781,7 @@ mod tests {
     mod features {
         use super::super::import_rows;
         use crate::hooks::ClusterBundles;
-        use crate::view::onboarding::import::plan::{ImportPlan, Stage};
+        use crate::view::onboarding::import::plan::ImportPlan;
         use crate::view::onboarding::planned_imports;
         use oneclient_common::domain::GameLoader;
         use oneclient_core::clusters::features::FeatureSupport;
@@ -819,11 +824,10 @@ mod tests {
                     instance("vanilla", GameLoader::Vanilla),
                 ],
                 problem: None,
-                settings: None,
             };
             let items: Vec<ClusterBundles> = Vec::new();
             let mut plan = ImportPlan::default();
-            let id = plan.open_source(&p, &items, Stage::Source, 2_000_000_000);
+            let id = plan.open_source(&p, &items, 2_000_000_000);
             plan.choose_first(Some(id.clone()));
             let keys: Vec<String> = plan.source(&id).unwrap().picks.keys().cloned().collect();
             for key in &keys {

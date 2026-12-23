@@ -52,16 +52,15 @@ pub use game::{
     launch_cluster_or_repair, launch_cluster_with,
 };
 pub use images::ImageCacheStore;
-pub use migration::launchers::client_settings::{AppliedSettings, ClientSettingsSummary};
 pub use migration::launchers::{
     ExternalDetection, ExternalImportReport, ExternalInstance, ExternalLauncher, FlaggedImportMod,
     GameLayout, ImportAlternative, ImportBadModCheck, ImportChoices, ImportHints, ImportSurvey,
-    InstanceArchive, Part, PartFinding, PartSet, ScreenedInstance, SourceKind, UnpublishedCheck,
-    UnpublishedFile, alternative_version_id, check_import_bad_mods,
+    InstanceArchive, InstanceKey, Part, PartFinding, PartSet, ScreenedInstance, SourceKind,
+    UnpublishedCheck, UnpublishedFile, alternative_version_id, check_import_bad_mods,
     detect_all as detect_external_launchers, detect_folder as detect_external_folder,
     discard_instance_archive, find_unpublished_mods, import_instance as import_external_instance,
     instance_mods_stamp, is_instance_archive, open_instance_archive,
-    same_folder as same_external_folder, screen_instances as screen_external_instances,
+    screen_instances as screen_external_instances,
     screen_modpack_file, survey_counts as survey_import_counts,
     survey_sizes as survey_import_sizes, sweep_instance_archives,
 };

@@ -22,10 +22,11 @@ use crate::clusters::modpack::{
     ModpackSource, PreparedModpack, create_modpack_instance, install_modpack_instance,
     instance_name, kind_for, prepare_modpack, unique_name,
 };
+use crate::game::SyncBlock;
 use crate::state::LauncherState;
 
-use super::parts::CopyPlan;
-use super::{ExternalInstance, ExternalSettings, LinkedPack, Part, PartSet};
+use super::parts::{CopyPlan, WORLD_TERRAIN};
+use super::{ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack, Part, PartSet};
 
 /// Content the package store manages; copied through the store rather than
 /// as plain files so it shows up (and updates) like anything else installed
@@ -134,8 +135,6 @@ pub struct ExternalImportReport {
     /// rather than stop the game from starting
     pub jvm_args_dropped_for: Option<u32>,
     pub parts_skipped: Vec<String>,
-    /// The client's HUD and mod settings, when they were handed to the game
-    pub settings: Option<super::client_settings::AppliedSettings>,
 }
 
 /// What the import does about Java, decided before any settings are written
@@ -207,10 +206,6 @@ pub struct ImportChoices {
     /// existing cluster instead of creating one. Its mods and its own mod
     /// configs stay behind: the cluster brings its own
     pub into_cluster: Option<i64>,
-    /// The client's settings profiles to bring, by name; `None` for all.
-    /// Only read when `parts` holds [`Part::ClientSettings`] and the
-    /// profile goes `into_cluster`
-    pub settings_profiles: Option<Vec<String>>,
     /// What comes along; narrowed to what fits the destination on import
     pub parts: PartSet,
     /// "Improve with OneClient": the instance stays on Automatic Java, which
@@ -244,6 +239,9 @@ pub(super) struct ScannedContent {
     /// Every content file the scan could hash, including ones the user chose
     /// to leave out or that could not be staged: what the source really holds
     present: HashSet<String>,
+    /// Disabled files that could not be staged: they stay behind, but a
+    /// linked pack's own copy is still switched off
+    unstaged: Vec<LocalContent>,
 }
 
 impl ScannedContent {
@@ -259,6 +257,18 @@ impl ScannedContent {
                     .and_then(|rest| rest.strip_prefix('/'))
                     .is_some_and(|name| strip_disabled(name).eq_ignore_ascii_case(file_name))
         })
+    }
+
+    /// Whether a pack file the player has to download by hand is one they
+    /// still had and did not leave out
+    fn still_wants(&self, file: &BlockedFile, skip: &HashSet<String>, not_installed: bool) -> bool {
+        let hash = polyio::normalize_hash(&file.sha1);
+        !skip.contains(&hash)
+            && (not_installed
+                || hash.is_empty()
+                || self.present.is_empty()
+                || self.present.contains(&hash)
+                || self.might_hold(file.content_type, &file.file_name))
     }
 }
 
@@ -291,6 +301,43 @@ impl<'a> ImportStatus<'a> {
     }
 }
 
+/// Whether the folders this import reads are no longer there, as on a drive
+/// that was unplugged. An instance that was never played may lack its game
+/// folder, but not the folder around it
+fn source_gone(instance: &ExternalInstance, choices: &ImportChoices) -> bool {
+    let parts = choices
+        .parts
+        .for_destination(choices.into_cluster.is_some());
+    // A folder of mods of its own can be on another drive altogether, set in
+    // the launcher or as a link
+    let mut content = [
+        ContentType::Mod,
+        ContentType::ResourcePack,
+        ContentType::Shader,
+    ]
+    .into_iter()
+    .filter(|kind| parts.wants(*kind))
+    .map(|kind| instance.content_dir(kind));
+    if content.any(|dir| super::drive_gone(&dir) || super::broken_link(&dir)) {
+        return true;
+    }
+    if instance.hints.not_installed {
+        return false;
+    }
+    let unplugged = |dir: &Path| {
+        super::drive_gone(dir)
+            || super::broken_link(dir)
+            || (!dir.exists() && !dir.parent().is_some_and(Path::exists))
+    };
+    let game = instance.game_dir.as_path();
+    match instance.layout.shared_dir.as_deref() {
+        Some(shared) => {
+            (parts.iter().any(Part::needs_shared) && unplugged(shared)) || unplugged(game)
+        }
+        None => unplugged(game) || (instance.hints.last_played.is_some() && !game.exists()),
+    }
+}
+
 /// Merge into the selected OneClient version or create an isolated instance.
 /// Only temporary archive extractions may be moved instead of copied.
 #[tracing::instrument(skip(state, instance, progress), fields(name = %instance.name, launcher = instance.launcher.id()))]
@@ -309,6 +356,15 @@ pub async fn import_instance(
         }
         .into());
     }
+    if source_gone(instance, choices) {
+        return Err(oneclient_content::ContentError::InvalidData {
+            reason: format!(
+                "{}'s folder can't be found. If it's on another drive, connect it and try again.",
+                instance.name
+            ),
+        }
+        .into());
+    }
 
     if let Some(cluster_id) = choices.into_cluster {
         return merge_into(state, instance, cluster_id, choices, progress).await;
@@ -318,7 +374,7 @@ pub async fn import_instance(
     status.stage(format!("Reading {}", instance.name));
     let staging = polyio::tempdir().await?;
 
-    let mut scanned = scan_instance(instance).await;
+    let mut scanned = scan_instance(instance, choices.parts).await;
     scanned.keep_parts(choices.parts);
     let found = scanned.files.len();
     scanned
@@ -339,9 +395,11 @@ pub async fn import_instance(
     // A modpack without its mods is no modpack; the files come as they are
     let linked = instance.linked_pack.as_ref().filter(|_| {
         // A linked pack would reinstall unchecked content from its manifest.
-        [Part::Mods, Part::ResourcePacks, Part::Shaders]
-            .into_iter()
-            .all(|part| choices.parts.contains(part))
+        // One that was never downloaded has nothing else to bring
+        instance.hints.not_installed
+            || [Part::Mods, Part::ResourcePacks, Part::Shaders]
+                .into_iter()
+                .all(|part| choices.parts.contains(part))
     });
     let prepared = match linked {
         Some(pack) => {
@@ -350,6 +408,15 @@ pub async fn import_instance(
         }
         None => None,
     };
+    if prepared.is_none() && instance.hints.not_installed {
+        return Err(oneclient_content::ContentError::InvalidData {
+            reason: format!(
+                "{} was never downloaded, and its modpack couldn't be fetched now. Check your connection and try again.",
+                instance.name
+            ),
+        }
+        .into());
+    }
 
     // Warm the store first so the modpack install below finds these files
     // by hash instead of downloading them again
@@ -498,8 +565,14 @@ async fn populate(
         report.blocked = installed.report.blocked;
         report.content_failed.extend(installed.report.failed);
         apply_linked_metadata(state, instance, cluster).await;
-        drop_pack_files_removed_locally(cluster.id, scanned, &content).await?;
+        // What a pack that was never downloaded lacks, nobody removed
+        if !instance.hints.not_installed {
+            drop_pack_files_removed_locally(cluster.id, scanned, &content).await?;
+        }
         drop_skipped_pack_files(cluster.id, &choices.skip, &content).await?;
+        report
+            .blocked
+            .retain(|file| scanned.still_wants(file, &choices.skip, instance.hints.not_installed));
     }
 
     report
@@ -517,6 +590,11 @@ async fn populate(
         &mut report.files_skipped,
     )
     .await;
+    if !choices.move_files && source_gone(instance, choices) {
+        report
+            .files_skipped
+            .push(instance.game_dir.display().to_string());
+    }
     copy_loose(
         scanned,
         &game_dir,
@@ -687,10 +765,10 @@ async fn import_content(
     content: &ContentCtx,
     merging: bool,
 ) -> LauncherResult<()> {
-    let linked: HashSet<String> = PackageStore::list_linked_artifacts(cluster.id, content)
-        .await?
-        .into_iter()
-        .map(|artifact| artifact.hash)
+    let before = PackageStore::list_linked_artifacts(cluster.id, content).await?;
+    let linked: HashSet<String> = before
+        .iter()
+        .map(|artifact| artifact.hash.clone())
         .collect();
 
     // Disabled files arrive staged under their real name (see
@@ -703,6 +781,18 @@ async fn import_content(
             continue;
         }
         if linked.contains(&file.hash) {
+            // The options that come along may have it picked
+            let off = before
+                .iter()
+                .any(|have| have.hash == file.hash && !have.enabled);
+            if merging
+                && file.enabled
+                && off
+                && let Err(err) =
+                    set_artifact_enabled_to(cluster.id, &file.hash, true, content).await
+            {
+                tracing::debug!(file = %file.path.display(), error = %err, "could not switch on the pack already there");
+            }
             continue;
         }
         if let Some(first) = seen.insert(file.hash.clone(), file.content_type) {
@@ -732,6 +822,35 @@ async fn import_content(
             }));
     }
 
+    // Two packs of one name would take turns in the game folder: the one that
+    // just came in is used, the other stays in the list, switched off
+    let in_use: HashSet<&str> = before
+        .iter()
+        .filter(|old| old.enabled)
+        .map(|old| old.hash.as_str())
+        .collect();
+    for old in before.iter().filter(|old| merging && old.enabled) {
+        let replaced = scanned.files.iter().any(|file| {
+            file.enabled
+                && file.content_type == old.content_type
+                && file.hash != old.hash
+                && !in_use.contains(file.hash.as_str())
+                && file.import_path.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .eq_ignore_ascii_case(&old.cluster_file_name)
+                        && !report
+                            .content_failed
+                            .iter()
+                            .any(|failed| *failed == name.to_string_lossy())
+                })
+        });
+        if replaced
+            && let Err(err) = set_artifact_enabled_to(cluster.id, &old.hash, false, content).await
+        {
+            tracing::debug!(file = %old.cluster_file_name, error = %err, "could not switch off the pack it replaces");
+        }
+    }
+
     let enabled: HashSet<&str> = scanned
         .files
         .iter()
@@ -741,6 +860,7 @@ async fn import_content(
     for file in scanned
         .files
         .iter()
+        .chain(&scanned.unstaged)
         .filter(|f| !f.enabled && !enabled.contains(f.hash.as_str()))
     {
         if file.content_type == ContentType::Mod && cluster.lacks_mod_loader() {
@@ -899,9 +1019,11 @@ async fn scan_content(game_dir: &Path) -> ScannedContent {
 
 /// Never fails: a file that cannot be read is listed in `unreadable` so one
 /// bad jar does not stop the rest of the instance from coming over
-async fn scan_instance(instance: &ExternalInstance) -> ScannedContent {
+async fn scan_instance(instance: &ExternalInstance, parts: PartSet) -> ScannedContent {
+    // Hashing packs that stay behind could take minutes
     let dirs: Vec<(ContentType, PathBuf)> = CONTENT_FOLDERS
         .iter()
+        .filter(|ty| **ty == ContentType::DataPack || parts.wants(**ty))
         .map(|ty| (*ty, instance.content_dir(*ty)))
         .collect();
     scan_dirs(&dirs).await
@@ -1159,9 +1281,6 @@ pub(super) async fn hash_mod_files_checked(files: Vec<ModFile>) -> (Vec<ModJar>,
     (jars, complete)
 }
 
-/// Gives every disabled file a copy under its real name for the store; one
-/// that cannot be copied is moved to `unreadable` rather than imported under
-/// the wrong name
 async fn hash_file(
     path: &Path,
     fingerprint: bool,
@@ -1183,6 +1302,9 @@ async fn hash_file(
     Ok(hashed)
 }
 
+/// Gives every disabled file a copy under its real name for the store; one
+/// that cannot be copied is moved to `unreadable` rather than imported under
+/// the wrong name
 async fn stage_disabled(scanned: &mut ScannedContent, staging: &Path) {
     let mut kept = Vec::with_capacity(scanned.files.len());
     for mut file in std::mem::take(&mut scanned.files) {
@@ -1209,6 +1331,7 @@ async fn stage_disabled(scanned: &mut ScannedContent, staging: &Path) {
                 scanned
                     .unreadable
                     .push(format!("{}/{file_name}", file.content_type.folder_name()));
+                scanned.unstaged.push(file);
             }
         }
     }
@@ -1226,16 +1349,16 @@ fn strip_disabled(name: &str) -> &str {
 
 async fn move_tree(source: &Path, dest: &Path, skipped: &mut Vec<String>) {
     let Ok(mut entries) = polyio::read_dir(source).await else {
-        copy_tree(source, dest, source, COPY_EXCLUDE_TOP, skipped).await;
+        copy_tree(source, dest, source, &never_copied(), skipped).await;
         return;
     };
+    let left_out = never_copied();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if COPY_EXCLUDE_TOP
+        if left_out
             .iter()
             .any(|pattern| name_matches(&name_str, pattern))
-            || is_launcher_private(&name_str)
         {
             continue;
         }
@@ -1402,6 +1525,9 @@ async fn copy_tree_except(
     }
 
     let mut visited = HashSet::new();
+    let mut worlds = Vec::new();
+    // Folders in `saves` this import fills, some not made yet
+    let mut taken = HashSet::new();
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf(), true)];
     while let Some((cur_src, cur_dst, top)) = stack.pop() {
         let (Ok(real), Ok(target)) = (
@@ -1445,11 +1571,10 @@ async fn copy_tree_except(
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if top
-                && (is_launcher_private(&name_str)
-                    || filter
-                        .exclude_top
-                        .iter()
-                        .any(|e| name_matches(&name_str, e)))
+                && filter
+                    .exclude_top
+                    .iter()
+                    .any(|e| name_matches(&name_str, e))
             {
                 continue;
             }
@@ -1467,13 +1592,29 @@ async fn copy_tree_except(
                 continue;
             }
             let child_src = entry.path();
-            let child_dst = cur_dst.join(&name);
-            // Never combine the level or region files of two distinct worlds.
-            if shown(&cur_src).eq_ignore_ascii_case("saves")
-                && child_dst.try_exists().unwrap_or(true)
-            {
-                skipped.push(shown(&child_src));
+            let mut child_dst = cur_dst.join(&name);
+            let in_saves = shown(&cur_src).eq_ignore_ascii_case("saves");
+            // The game is still writing it, so a copy would be half old, half new
+            if in_saves && world_is_open(&child_src) {
+                skipped.push(format!("{} (open in Minecraft)", shown(&child_src)));
                 continue;
+            }
+            if in_saves {
+                worlds.push(child_src.clone());
+            }
+            // Never combine the level or region files of two distinct worlds.
+            if in_saves
+                && (taken.contains(&name_str.to_lowercase())
+                    || child_dst.try_exists().unwrap_or(true))
+            {
+                let Some(free) = world_target(&child_src, &cur_dst, &name_str, &taken).await else {
+                    skipped.push(shown(&child_src));
+                    continue;
+                };
+                child_dst = free;
+            }
+            if in_saves && let Some(name) = child_dst.file_name() {
+                taken.insert(name.to_string_lossy().to_lowercase());
             }
             if !filter.skip_nested.is_empty() {
                 let relative = shown(&child_src);
@@ -1481,6 +1622,9 @@ async fn copy_tree_except(
                     .skip_nested
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case(&relative))
+                    || (relative.starts_with("saves/")
+                        && name_str.starts_with(WORLD_TERRAIN)
+                        && filter.skip_nested.contains(&WORLD_TERRAIN))
                 {
                     continue;
                 }
@@ -1511,6 +1655,54 @@ async fn copy_tree_except(
             }
         }
     }
+    // What came over of such a world can be from two moments
+    for world in worlds.iter().filter(|world| world_is_open(world)) {
+        skipped.push(format!(
+            "{} (opened in Minecraft while copying)",
+            shown(world)
+        ));
+    }
+}
+
+/// Whether a running game holds the world's lock, where the system tells
+fn world_is_open(world: &Path) -> bool {
+    std::fs::File::open(world.join("session.lock"))
+        .is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Where a world goes when its name is taken: the folder an earlier import
+/// of this very world went to, to finish it, or the first free "World (2)".
+/// `None` when it isn't a world that can be told apart
+/// `taken` are the folders, in lower case, other worlds of this import go to
+async fn world_target(
+    world: &Path,
+    saves: &Path,
+    name: &str,
+    taken: &HashSet<String>,
+) -> Option<PathBuf> {
+    let level = tokio::fs::read(world.join("level.dat")).await.ok()?;
+    for n in 1..100 {
+        let folder = if n == 1 {
+            name.to_string()
+        } else {
+            format!("{name} ({n})")
+        };
+        if taken.contains(&folder.to_lowercase()) {
+            continue;
+        }
+        let target = saves.join(folder);
+        match target.try_exists() {
+            Ok(false) => return Some(target),
+            Ok(true) => {
+                let there = tokio::fs::read(target.join("level.dat")).await;
+                if there.is_ok_and(|there| there == level) {
+                    return Some(target);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// `pattern` is a name, `prefix*`, or `*suffix`, compared ignoring case
@@ -1554,12 +1746,6 @@ pub(super) fn is_handoff(parent: &Path, name: &str) -> bool {
     parent.to_string_lossy().eq_ignore_ascii_case(dir) && child.eq_ignore_ascii_case(name)
 }
 
-fn is_launcher_private(name: &str) -> bool {
-    LAUNCHER_PRIVATE
-        .iter()
-        .any(|pattern| name_matches(name, pattern))
-}
-
 /// Lays an instance's game down in `dest`: the folder it shares with other
 /// profiles first, then its own files over it, then fallbacks for whatever
 /// it still lacks. `plan` says which parts of it come along
@@ -1571,7 +1757,7 @@ async fn copy_game(
     skipped: &mut Vec<String>,
 ) {
     let source = instance.game_dir.as_path();
-    let mut own_exclude: Vec<String> = COPY_EXCLUDE_TOP.iter().map(|s| (*s).to_string()).collect();
+    let mut own_exclude: Vec<String> = never_copied().iter().map(|s| (*s).to_string()).collect();
     own_exclude.extend(instance.layout.exclude.iter().cloned());
     own_exclude.extend(plan.exclude.iter().map(|s| (*s).to_string()));
     // A content folder redirected inside the profile is read through the
@@ -1595,6 +1781,12 @@ async fn copy_game(
         exclude.extend(SHARED_EXCLUDE);
         copy_filtered(shared, dest, &exclude, keep, &plan.skip, skipped).await;
         roots.push((shared.as_path(), exclude));
+    } else if let Some(shared) = &instance.layout.shared_dir
+        && instance.launcher == ExternalLauncher::Lunar
+        && instance.hints.last_played.is_some()
+    {
+        // Every Lunar profile keeps its worlds there, so say they are missing
+        skipped.push(shared.to_string_lossy().into_owned());
     }
 
     if source.is_dir() {
@@ -1616,7 +1808,7 @@ async fn copy_game(
                 None => !exclude.iter().any(|e| name_matches(top, e)),
             };
             let from = root.join(nested);
-            if !copied_whole && from.exists() {
+            if !copied_whole && (from.exists() || super::broken_link(&from)) {
                 copy_tree_except(
                     dest,
                     &from,
@@ -1636,7 +1828,10 @@ async fn copy_game(
             Some(keep) => keep.iter().any(|k| name_matches(relative, k)),
             None => !plan.exclude.iter().any(|k| name_matches(relative, k)),
         };
-        if wanted && !target.exists() && fallback.is_file() {
+        // What the profile lacks, not the destination, whose own file is
+        // kept beside it like any other
+        let has_own = roots.iter().any(|(root, _)| root.join(relative).is_file());
+        if wanted && !has_own && fallback.is_file() {
             copy_tree_except(
                 dest,
                 fallback,
@@ -1672,7 +1867,8 @@ async fn copy_filtered(
     };
     for name in keep {
         let from = source.join(name);
-        if from.exists() {
+        // A link to a folder that isn't there any more is reported below
+        if from.exists() || from.is_symlink() {
             copy_tree_except(
                 dest,
                 &from,
@@ -1708,11 +1904,12 @@ async fn merge_into(
 
     status.stage(format!("Reading {}", instance.name));
     let staging = polyio::tempdir().await?;
+    let parts = choices.parts.for_destination(true);
     let packs: Vec<(ContentType, PathBuf)> = [ContentType::ResourcePack, ContentType::Shader]
         .into_iter()
+        .filter(|ty| parts.wants(*ty))
         .map(|ty| (ty, instance.content_dir(ty)))
         .collect();
-    let parts = choices.parts.for_destination(true);
     let mut scanned = scan_dirs(&packs).await;
     scanned.keep_parts(parts);
     scanned
@@ -1724,12 +1921,21 @@ async fn merge_into(
         .len();
 
     let game_dir = cluster.game_dir()?;
-    if state.games.dir_in_use_by(&game_dir, None).is_some() {
-        return Err(oneclient_content::ContentError::InvalidData {
-            reason: "Close Minecraft before importing into its game folder.".into(),
-        }
-        .into());
-    }
+    // No other instance may sync from a folder with half a world in it
+    let _held = state
+        .games
+        .begin_sync(cluster_id, &instance.game_dir, &game_dir)
+        .map_err(|block| oneclient_content::ContentError::InvalidData {
+            reason: match block {
+                SyncBlock::Running | SyncBlock::SharedInUse => {
+                    "Close Minecraft before importing into its game folder."
+                }
+                SyncBlock::AlreadySyncing | SyncBlock::FolderSyncing => {
+                    "This instance's folder is syncing. Try again once it finishes."
+                }
+            }
+            .into(),
+        })?;
     polyio::create_dir_all(&game_dir).await?;
     status.stage("Copying worlds and settings");
     copy_game(
@@ -1740,6 +1946,11 @@ async fn merge_into(
         &mut report.files_skipped,
     )
     .await;
+    if source_gone(instance, choices) {
+        report
+            .files_skipped
+            .push(instance.game_dir.display().to_string());
+    }
     report
         .files_skipped
         .extend(scanned.unreadable.iter().cloned());
@@ -1752,30 +1963,25 @@ async fn merge_into(
         // the GUI scale there
         let target = game_dir.clone();
         let version = cluster.mc_version.clone();
-        let mut profiles = tokio::task::spawn_blocking(move || {
+        let profiles = tokio::task::spawn_blocking(move || {
             super::client_settings::read_for_game(launcher, &dir, &target, &version)
         })
         .await
         .unwrap_or_default();
-        if let Some(wanted) = &choices.settings_profiles {
-            super::client_settings::keep_profiles(&mut profiles, wanted);
-        }
         // The game's setup brings them in, where the player sees their HUD
         // arrive and can say no
-        match super::client_settings::hand_over(launcher, &profiles, &game_dir, &cluster.mc_version)
-            .await
+        // The worlds and options are in; a handoff that could not be
+        // written only means the in-game setup starts from defaults
+        if let Err(err) =
+            super::client_settings::hand_over(launcher, &profiles, &game_dir, &cluster.mc_version)
+                .await
         {
-            Ok(handed) => report.settings = Some(handed),
-            // The worlds and options are in; a handoff that could not be
-            // written only means the in-game setup starts from defaults
-            Err(err) => {
-                report.files_skipped.push(format!(
-                    "{}/{}.json",
-                    super::client_settings::HANDOFF_DIR,
-                    launcher.id()
-                ));
-                tracing::warn!(error = %err, "could not hand the client's settings to the game")
-            }
+            report.files_skipped.push(format!(
+                "{}/{}.json",
+                super::client_settings::HANDOFF_DIR,
+                launcher.id()
+            ));
+            tracing::warn!(error = %err, "could not hand the client's settings to the game")
         }
     }
     copy_loose(
@@ -1792,6 +1998,7 @@ async fn merge_into(
         1 => "Importing 1 pack".to_string(),
         n => format!("Importing {n} packs"),
     });
+    keep_packs_in_place(&game_dir, &mut scanned, &mut report).await;
     let result = import_content(&cluster, &scanned, &mut report, &content, true).await;
     status.finish();
     result?;
@@ -1808,11 +2015,9 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
     if let Some(parent) = dst.parent() {
         polyio::create_dir_all(parent).await?;
     }
+    let mut backup = false;
     match tokio::fs::symlink_metadata(dst).await {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            polyio::copy(src, dst).await?;
-            return Ok(());
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
         Ok(meta) if !meta.is_file() => {
             return Err(std::io::Error::other("Import target is not a regular file").into());
@@ -1823,17 +2028,27 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
             {
                 return Ok(());
             }
+            // An empty list would only put the player's own servers away
+            if dst.file_name().is_some_and(|name| name == "servers.dat")
+                && super::nbt_peek::server_addresses(&polyio::read(src).await?)
+                    .is_some_and(|servers| servers.is_empty())
+            {
+                return Ok(());
+            }
+            backup = true;
         }
     }
 
     // A profile can override a shared file. Keep both versions without
     // buffering large maps or replays, and never truncate a linked file.
+    // A copy that fails half way never takes the file's name
     let id = uuid::Uuid::new_v4();
-    let backup = dst.with_added_extension(format!("{id}.bak"));
     let incoming = dst.with_file_name(format!(".{id}.import"));
     let result = async {
         polyio::copy(src, &incoming).await?;
-        polyio::copy(dst, backup).await?;
+        if backup {
+            keep_existing(dst).await?;
+        }
         polyio::rename(&incoming, dst).await
     }
     .await;
@@ -1841,6 +2056,53 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
         let _ = polyio::remove_file(&incoming).await;
     }
     result
+}
+
+/// A copy of `file` beside it, before something takes its place
+async fn keep_existing(file: &Path) -> Result<(), polyio::IOError> {
+    let id = uuid::Uuid::new_v4();
+    let kept = file.with_added_extension(format!("{id}.bak"));
+    let copied = polyio::copy(file, &kept).await;
+    if copied.is_err() {
+        let _ = polyio::remove_file(&kept).await;
+    }
+    copied.map(|_| ())
+}
+
+/// The next launch puts imported packs in the game folder by name, over
+/// whatever is there: keeps packs of the player's own that share a name. One
+/// that can't be kept stays, and the incoming pack is left out
+async fn keep_packs_in_place(
+    game_dir: &Path,
+    scanned: &mut ScannedContent,
+    report: &mut ExternalImportReport,
+) {
+    let mut left_out = HashSet::new();
+    for file in &scanned.files {
+        let Some(name) = file.import_path.file_name() else {
+            continue;
+        };
+        let there = game_dir.join(file.content_type.folder_name()).join(name);
+        if !tokio::fs::symlink_metadata(&there)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            continue;
+        }
+        let same = polyio::sha1_file(&there)
+            .await
+            .is_ok_and(|hash| polyio::normalize_hash(&hash) == file.hash);
+        if !same && let Err(err) = keep_existing(&there).await {
+            tracing::warn!(file = %there.display(), error = %err, "could not keep the pack already there");
+            report
+                .files_skipped
+                .push(name.to_string_lossy().into_owned());
+            left_out.insert(file.import_path.clone());
+        }
+    }
+    scanned
+        .files
+        .retain(|file| !left_out.contains(&file.import_path));
 }
 
 #[cfg(test)]

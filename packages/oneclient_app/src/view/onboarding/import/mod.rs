@@ -42,8 +42,8 @@ use crate::view::onboarding::{
     StageSlide, onboarding_dense, use_onboarding_flow, use_step_direction,
 };
 
-pub(crate) use frame::FadedScroll;
-use frame::{BodyFit, crumbs, import_nav, note_line, stage_frame};
+use frame::{BodyFit, crumbs, note_line, stage_frame};
+pub(crate) use frame::{FadedScroll, SCROLL_GUTTER, STAGE_MAX_WIDTH, import_nav, side_padding};
 use freya::prelude::ScrollController;
 use plan::{ImportKey, ImportPlan, SourcePlan, Stage};
 use source::{Starter, more_page, source_grid};
@@ -298,11 +298,11 @@ impl Component for OnboardingImport {
 }
 
 /// A short note under the grid after a card's choice moved another card,
-/// with the plan as it was before, for Undo
+/// with what Undo takes back
 #[derive(Clone, PartialEq)]
 pub(crate) struct Toast {
     pub(crate) text: String,
-    pub(crate) undo: ImportPlan,
+    pub(crate) undo: plan::MainUndo,
 }
 
 /// The screen-local state that is not part of the plan
@@ -392,7 +392,9 @@ pub(crate) fn import_screen(
         match (screen.stage, &current, &source_plan) {
             (Stage::Instances, Some(detection), Some(source)) => {
                 let name = detection.launcher.display_name();
-                let client = detection.launcher.kind() == SourceKind::Client;
+                // Only when a pick really goes into one of OneClient's versions
+                let client = detection.launcher.kind() == SourceKind::Client
+                    && source.selected().any(|(_, pick)| pick.main.is_some());
                 (
                     tf("oneclient.onboarding.import.instances.title", &[&name]),
                     if client {
@@ -588,12 +590,16 @@ pub(crate) fn import_screen(
                     // the tile and the total showed
                     source.settle_terrain(far);
                     source.done = true;
+                    source.sizes = ctx.sizes.clone();
                     // What was offered, so later screens only speak of what
                     // was really found
                     source.found = ctx
                         .counts
                         .as_ref()
                         .map(|survey| bring::carried_parts(survey, source).into_iter().collect());
+                }
+                if let Some(id) = id.as_deref() {
+                    plan.settle_claims(id);
                 }
                 plan.go(screen.then(Stage::Another));
             }

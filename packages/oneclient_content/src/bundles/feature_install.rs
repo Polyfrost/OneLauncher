@@ -1,4 +1,7 @@
-use std::time::Instant;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Instant, SystemTime};
 
 use oneclient_common::{domain::ContentType, paths};
 use oneclient_db::dao::{artifact as artifact_dao, cluster_bundle as bundle_dao, cluster_feature};
@@ -265,6 +268,30 @@ async fn link_prepared(
     Ok(linked.then_some(artifact.hash))
 }
 
+type ModIds = HashMap<PathBuf, (SystemTime, u64, Option<String>)>;
+
+/// The mod id a jar declares. Kept while the file is unchanged: every feature
+/// mod is compared with every mod there, which can be hundreds
+async fn mod_id(jar: &Path) -> Option<String> {
+    static KNOWN: LazyLock<Mutex<ModIds>> = LazyLock::new(Mutex::default);
+    let meta = tokio::fs::metadata(jar).await.ok()?;
+    let (at, size) = (meta.modified().ok()?, meta.len());
+    if let Some((_, _, id)) = KNOWN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(jar)
+        .filter(|(known, length, _)| (*known, *length) == (at, size))
+    {
+        return id.clone();
+    }
+    let id = read_jar_manifest(jar).await.mod_id;
+    KNOWN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(jar.to_path_buf(), (at, size, id.clone()));
+    id
+}
+
 async fn duplicates_existing_mod(
     cluster: &ClusterRow,
     artifact_path: &str,
@@ -273,7 +300,7 @@ async fn duplicates_existing_mod(
     ctx: &ContentCtx,
 ) -> ContentResult<bool> {
     let artifact = artifact_absolute_path(artifact_path)?;
-    let Some(mod_id) = read_jar_manifest(&artifact).await.mod_id else {
+    let Some(incoming) = mod_id(&artifact).await else {
         return Ok(false);
     };
     for row in linked
@@ -281,16 +308,19 @@ async fn duplicates_existing_mod(
         .filter(|row| row.content_type == ContentType::Mod as i64)
     {
         if let Some(existing) = artifact_dao::get_artifact_by_hash(&ctx.db, &row.hash).await?
-            && read_jar_manifest(&artifact_absolute_path(&existing.path)?)
+            && mod_id(&artifact_absolute_path(&existing.path)?)
                 .await
-                .mod_id
-                .is_some_and(|id| id.eq_ignore_ascii_case(&mod_id))
+                .is_some_and(|id| id.eq_ignore_ascii_case(&incoming))
         {
             return Ok(true);
         }
     }
     let mods = paths::cluster_dir(&cluster.folder_name)?.join(ContentType::Mod.folder_name());
-    if let Ok(mut files) = polyio::read_dir(mods).await {
+    // Forge also loads what sits in a folder named after the game version
+    for dir in [mods.join(&cluster.mc_version), mods] {
+        let Ok(mut files) = polyio::read_dir(dir).await else {
+            continue;
+        };
         while let Some(file) = files.next_entry().await? {
             let path = file.path();
             if previous == Some(path.as_path()) {
@@ -299,10 +329,9 @@ async fn duplicates_existing_mod(
             if path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
-                && read_jar_manifest(&path)
+                && mod_id(&path)
                     .await
-                    .mod_id
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&mod_id))
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&incoming))
             {
                 return Ok(true);
             }

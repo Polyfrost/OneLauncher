@@ -1,10 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 use freya::prelude::*;
 use oneclient_cluster::naming::{MAX_NAME_CHARS, validate_instance_name};
 use oneclient_core::clusters::DirTarget;
-use oneclient_core::{BundleArchive, BundleFile};
+use oneclient_core::{BundleArchive, BundleFile, InstanceKey};
 
 use super::cards::{
     BUNDLE_CARD_H, CARD_RADIUS, CellCard, LOADER_CARD_H, LOADER_COLUMNS, LOADER_MARK_SIZE,
@@ -918,7 +917,7 @@ pub(crate) fn bundle_blurb<'a>(
 
 fn update_picked(
     mut wizard: Wizard,
-    target: Option<(PathBuf, String)>,
+    target: Option<InstanceKey>,
     defaults: &HashSet<String>,
     change: impl FnOnce(&mut HashSet<String>),
 ) {

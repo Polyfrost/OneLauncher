@@ -55,7 +55,7 @@ impl TransferMeter {
         Some(TransferStats {
             speed_bps: self.speed_bps,
             // No total means no estimate the denominator may still be climbing
-            eta_secs: (total > 0).then(|| (remaining as f64 / self.speed_bps) as u64),
+            eta_secs: (remaining > 0).then(|| (remaining as f64 / self.speed_bps).ceil() as u64),
         })
     }
 }

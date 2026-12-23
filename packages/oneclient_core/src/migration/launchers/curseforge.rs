@@ -123,7 +123,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         root: root.to_path_buf(),
         instances,
         problem: None,
-        settings: None,
     }))
 }
 
@@ -303,6 +302,12 @@ mod tests {
         assert!(looks_like_root(&root.join(INSTANCES_DIR)));
         let detection = detect_at(root).await.unwrap().unwrap();
         assert_eq!(detection.instances.len(), 2);
+
+        // Its `Instances` folder picked by hand is the same install
+        let mut inner = detect_at(&root.join(INSTANCES_DIR)).await.unwrap().unwrap();
+        assert!(detection.covers(&inner));
+        inner.instances[0].id = "Another".into();
+        assert!(!detection.covers(&inner));
 
         let craft = &detection.instances[0];
         assert_eq!(craft.name, "144Craft The Second");

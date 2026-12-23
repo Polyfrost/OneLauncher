@@ -730,7 +730,7 @@ fn grid(
                 let target = main_target(instance, &ctx.items)
                     .map(|cb| (cb.cluster.id, cb.cluster.mc_version.clone()));
                 let claimed_by = target.as_ref().and_then(|(id, _)| {
-                    plan.claims(Some(&key))
+                    plan.claims(&source.id, &key)
                         .get(id)
                         .and_then(|other| ctx.name_of(other))
                 });
@@ -880,7 +880,14 @@ fn client_split(
         .filter(|i| !i.hints.client_profile)
         .map(|i| import_key(i))
         .collect();
-    let (parts, packs_text) = client_split_parts(source, &packs);
+    let (mut parts, packs_text) = client_split_parts(source, &packs);
+    // Nothing goes into a OneClient version: a plain count says more
+    if packs.is_empty() && source.selected().all(|(_, p)| p.main.is_none()) {
+        parts = vec![tf(
+            "oneclient.onboarding.import.instances.counter",
+            &[&source.selected_count(), &supported.len()],
+        )];
+    }
     // No modpacks to point at: the line ends with what is already said
     let lead = match (parts.is_empty(), packs.is_empty()) {
         (true, _) => String::new(),
@@ -986,6 +993,7 @@ pub(crate) fn instances_note(ctx: &ImportCtx, source: &SourcePlan) -> Element {
             .child(tally)
             .child(super::bring::warning_line(
                 t("oneclient.onboarding.import.features_off").to_string(),
+                Gaps::new(10., 0., 0., 0.),
             ))
             .into_element()
     } else {
@@ -1032,7 +1040,7 @@ pub(crate) fn instances_note(ctx: &ImportCtx, source: &SourcePlan) -> Element {
                 .child(text_action(
                     t("oneclient.onboarding.import.card.undo").to_string(),
                     move || {
-                        plan.set(undo.clone());
+                        plan.write().undo_main(&undo);
                         toast_state.set(None);
                     },
                 )),

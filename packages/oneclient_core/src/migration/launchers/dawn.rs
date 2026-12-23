@@ -98,26 +98,11 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     instances.sort_by_key(|i| std::cmp::Reverse(i.hints.last_played));
     tracing::info!(instances = instances.len(), "detected Dawn");
 
-    // The most recently played profile's settings are what the player
-    // knows; other sync groups usually hold the same file
-    let newest = instances
-        .iter()
-        .find_map(|instance| instance.layout.settings_dir.clone());
-    let settings = match newest {
-        Some(dir) => tokio::task::spawn_blocking(move || {
-            super::client_settings::read(ExternalLauncher::Dawn, &dir)
-        })
-        .await
-        .unwrap_or_default(),
-        None => Vec::new(),
-    };
-
     Ok(Some(ExternalDetection {
         launcher: ExternalLauncher::Dawn,
         root: root.to_path_buf(),
         instances,
         problem: None,
-        settings: super::client_settings::ClientSettingsSummary::of(&settings),
     }))
 }
 
@@ -173,7 +158,12 @@ async fn read_profile(
         });
     // Dawn's own features ride on Fabric; the profile only needs a loader
     // here when the player added mods of their own
-    let loader = if has_jars(&game_dir.join("mods")).await {
+    let mods = game_dir.join("mods");
+    let loader = if super::has_jars(&mods).await
+        // Forge also loads the folder named after the version
+        || (declared == GameLoader::Forge
+            && super::has_jars(&mods.join(&profile.minecraft_version)).await)
+    {
         declared
     } else {
         GameLoader::Vanilla
@@ -298,23 +288,6 @@ fn settings_dir(dir: &Path, group: Option<&Path>, game_dir: &Path) -> Option<Pat
     .find(|feather| feather.join("configuration").join("profiles").is_dir())
 }
 
-async fn has_jars(dir: &Path) -> bool {
-    let Ok(mut entries) = polyio::read_dir(dir).await else {
-        return false;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(".jar")
-        {
-            return true;
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +349,26 @@ mod tests {
         assert_eq!(modded.loader, GameLoader::Fabric);
         assert_eq!(modded.game_dir, root.join("profiles/modded/.minecraft"));
         assert!(modded.layout.shared_dir.is_none());
+    }
+
+    #[tokio::test]
+    async fn forge_mods_in_the_version_folder_keep_the_loader() {
+        let tmp = polyio::tempdir().await.unwrap();
+        let root = tmp.dir_path();
+        write(root.join("launcher-settings.json"), "{}").await;
+        write(
+            root.join("profiles/old/profile.json"),
+            r#"{"schemaVersion":4,"profile":{"id":"old","name":"Old","minecraftVersion":"1.12.2",
+               "loader":{"kind":"Forge","version":"14.23.5.2860"},"settings":{}}}"#,
+        )
+        .await;
+        write(
+            root.join("profiles/old/.minecraft/mods/1.12.2/map.jar"),
+            "x",
+        )
+        .await;
+
+        let detection = detect_at(root).await.unwrap().unwrap();
+        assert_eq!(detection.instances[0].loader, GameLoader::Forge);
     }
 }

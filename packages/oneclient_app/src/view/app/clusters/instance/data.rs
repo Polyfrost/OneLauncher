@@ -8,7 +8,8 @@ use oneclient_content::packages::ProviderId;
 use oneclient_core::clusters::features::BundleSelection;
 use oneclient_core::clusters::{ClusterKind, PackChoices};
 use oneclient_core::{
-    BundleArchive, ExternalInstance, GameVersionKind, ImportAlternative, ScreenedInstance,
+    BundleArchive, ExternalInstance, GameVersionKind, ImportAlternative, InstanceKey,
+    ScreenedInstance,
 };
 
 use super::model::*;
@@ -70,7 +71,7 @@ impl BundlePicks {
 
 #[derive(Clone)]
 pub struct BundleTarget {
-    pub key: (PathBuf, String),
+    pub key: InstanceKey,
     pub name: String,
     pub mc_version: String,
     pub loader: GameLoader,
@@ -498,7 +499,7 @@ pub fn resolve(w: Wizard) -> Picks {
                 .iter()
                 .filter(|instance| catalogue.offers(&instance.mc_version, instance.loader))
                 .map(|instance| BundleTarget {
-                    key: (instance.game_dir.clone(), instance.id.clone()),
+                    key: instance.key(),
                     name: instance.name.clone(),
                     mc_version: instance.mc_version.clone(),
                     loader: instance.loader,
@@ -599,7 +600,7 @@ pub fn resolve(w: Wizard) -> Picks {
 pub fn import_jobs(
     screening: &[ScreenedInstance],
     chosen: &[ExternalInstance],
-    bundles: &HashMap<(PathBuf, String), Vec<String>>,
+    bundles: &HashMap<InstanceKey, Vec<String>>,
     improve: bool,
 ) -> Vec<ExternalImportJob> {
     chosen
@@ -607,12 +608,11 @@ pub fn import_jobs(
         .map(|instance| {
             let mut job = ExternalImportJob::as_is(instance.clone());
             job.choices.improve = improve;
-            let screened = screening.iter().find(|screened| {
-                screened.game_dir == instance.game_dir && screened.mc_version == instance.mc_version
-            });
+            let key = instance.key();
+            let screened = screening.iter().find(|screened| screened.key == key);
             job.features = improve.then(|| {
                 bundles
-                    .get(&(instance.game_dir.clone(), instance.id.clone()))
+                    .get(&key)
                     .cloned()
                     .map(BundleSelection::Picked)
                     .unwrap_or(BundleSelection::Defaults)
@@ -709,7 +709,7 @@ mod tests {
     #[test]
     fn flagged_mods_are_replaced_automatically_and_kept_without_a_build() {
         let screened = ScreenedInstance {
-            game_dir: PathBuf::from("pack.mrpack"),
+            key: (PathBuf::from("pack.mrpack"), String::new()),
             name: "Pack".to_string(),
             mc_version: "1.21.1".to_string(),
             flagged: vec![
@@ -762,7 +762,7 @@ mod tests {
 
     fn screened(dir: &str, unconfirmed: usize) -> ScreenedInstance {
         ScreenedInstance {
-            game_dir: PathBuf::from(dir),
+            key: instance(dir).key(),
             name: dir.to_string(),
             mc_version: "1.21.1".to_string(),
             flagged: vec![flagged(dir, vec![alternative("better", true, false)])],
@@ -777,16 +777,34 @@ mod tests {
         let a = instance("first");
         let mut b = instance("second");
         b.game_dir = a.game_dir.clone();
-        let choices = HashMap::from([((a.game_dir.clone(), a.id.clone()), vec![])]);
+        let choices = HashMap::from([(a.key(), vec![])]);
         let jobs = import_jobs(&[], &[a, b], &choices, true);
         assert_eq!(jobs[0].features, Some(BundleSelection::Picked(vec![])));
         assert_eq!(jobs[1].features, Some(BundleSelection::Defaults));
     }
 
     #[test]
+    fn two_launchers_sharing_a_folder_keep_their_own_check() {
+        let badlion = instance("1.8.9");
+        let mut feather = instance("1.8.9");
+        feather.launcher = oneclient_core::ExternalLauncher::Feather;
+        let empty = ScreenedInstance {
+            flagged: Vec::new(),
+            ..screened("1.8.9", 0)
+        };
+        let own = ScreenedInstance {
+            key: feather.key(),
+            ..screened("1.8.9", 0)
+        };
+        let jobs = import_jobs(&[empty, own], &[badlion, feather], &HashMap::new(), true);
+        assert!(jobs[0].choices.skip.is_empty());
+        assert!(jobs[1].choices.skip.contains("1.8.9"));
+    }
+
+    #[test]
     fn each_import_gets_its_own_bundles_and_only_a_confirmed_check_is_reused() {
         let screening = [screened("a", 0), screened("b", 2)];
-        let bundles = HashMap::from([((PathBuf::from("a"), "a".into()), vec!["Core".to_string()])]);
+        let bundles = HashMap::from([(instance("a").key(), vec!["Core".to_string()])]);
 
         let jobs = import_jobs(&screening, &[instance("a"), instance("b")], &bundles, true);
 

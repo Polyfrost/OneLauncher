@@ -97,17 +97,21 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The `ip` of one server entry, skipping everything else in it
+    /// The `ip` of one server entry the game lists, skipping everything else
+    /// in it. Addresses joined directly are kept too, marked `hidden`
     fn server_ip(&mut self) -> Option<Option<String>> {
         let mut ip = None;
+        let mut hidden = false;
         loop {
             let tag = self.u8()?;
             if tag == TAG_END {
-                return Some(ip);
+                return Some(ip.filter(|_| !hidden));
             }
             let name = self.string()?;
             if tag == TAG_STRING && name == "ip" {
                 ip = Some(self.string()?);
+            } else if tag == TAG_BYTE && name == "hidden" {
+                hidden = self.u8()? != 0;
             } else {
                 self.skip_payload(tag, 1)?;
             }
@@ -157,7 +161,8 @@ pub(super) mod tests {
         out.extend(text.as_bytes());
     }
 
-    /// An uncompressed `servers.dat` the way the game writes it
+    /// An uncompressed `servers.dat` the way the game writes it; one joined
+    /// directly goes by "Minecraft Server"
     pub(crate) fn servers_dat(servers: &[(&str, &str)]) -> Vec<u8> {
         let mut out = vec![TAG_COMPOUND];
         string(&mut out, "");
@@ -168,7 +173,7 @@ pub(super) mod tests {
         for (name, ip) in servers {
             out.push(TAG_BYTE);
             string(&mut out, "hidden");
-            out.push(0);
+            out.push(u8::from(*name == "Minecraft Server"));
             out.push(TAG_STRING);
             string(&mut out, "name");
             string(&mut out, name);
@@ -191,6 +196,10 @@ pub(super) mod tests {
         assert_eq!(
             server_addresses(&servers_dat(&[("Hypixel", "mc.hypixel.net")])),
             Some(vec!["mc.hypixel.net".to_string()])
+        );
+        assert_eq!(
+            server_addresses(&servers_dat(&[("Minecraft Server", "direct.example")])),
+            Some(Vec::new())
         );
         let many: Vec<(String, String)> = (0..40)
             .map(|i| (format!("Server {i}"), format!("play{i}.example.org")))

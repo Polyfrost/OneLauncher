@@ -28,7 +28,7 @@ pub(crate) enum BodyFit {
     Fill,
 }
 
-fn side_padding() -> f32 {
+pub(crate) fn side_padding() -> f32 {
     if onboarding_dense() { 28. } else { 48. }
 }
 
@@ -66,7 +66,10 @@ pub(crate) fn stage_frame(
         .maybe_child(crumbs)
         .child(heading(title, subtitle))
         .child(
+            // Keyed so it keeps its scroll when the breadcrumb above it
+            // comes or goes with the window's size
             rect()
+                .key("body")
                 .vertical()
                 .width(Size::fill())
                 .height(Size::flex(1.0))
@@ -166,7 +169,9 @@ impl Component for BottomFade {
         }
         rect()
             .position(Position::new_absolute().left(0.).bottom(0.))
-            .layer(Layer::Relative(6))
+            // Over everything in the cards, which stack up to 18 deep; under
+            // the scrollbar
+            .layer(Layer::Relative(60))
             .interactive(false)
             .width(Size::fill())
             .height(Size::px(28.))
@@ -306,7 +311,8 @@ pub(crate) fn import_nav(
                 .maybe_child(next.map(|(enabled, label)| {
                     Button::new()
                         .primary()
-                        .min_width(Size::px(140.))
+                        // Without the icon and padding: 140 in all for "Next", like the other steps
+                        .min_width(Size::px(90.))
                         .enabled(enabled)
                         .on_press(move |_| on_next())
                         .text(label)

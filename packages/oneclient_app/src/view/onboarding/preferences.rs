@@ -59,7 +59,7 @@ impl Component for OnboardingPreferences {
             .child(if dense {
                 label()
                     .text(t("oneclient.onboarding.preferences.title"))
-                    .font_size(text_size(28.))
+                    .font_size(text_size(24.))
                     .font_weight(FontWeight::BOLD)
                     .color(colors::fg_primary())
                     .into_element()

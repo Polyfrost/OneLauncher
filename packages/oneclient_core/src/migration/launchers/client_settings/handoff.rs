@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::model::{Hud, HudKind, SettingsProfile};
-use super::oneconfig::{self, AppliedSettings, FileOp, PlannedProfile};
+use super::oneconfig::{self, FileOp, PlannedProfile};
 use crate::LauncherResult;
 use crate::migration::launchers::ExternalLauncher;
 
@@ -196,6 +196,7 @@ const KEPT_OPTIONS: &[&str] = &[
     "entityShadows",
     "inactivityFpsLimit",
     "textureFiltering",
+    "guiScale",
 ];
 
 /// The other client's `options.txt` was copied over before the handoff; its
@@ -224,9 +225,9 @@ pub async fn hand_over(
     profiles: &[SettingsProfile],
     game_dir: &Path,
     mc_version: &str,
-) -> LauncherResult<AppliedSettings> {
+) -> LauncherResult<()> {
     if profiles.is_empty() {
-        return Ok(AppliedSettings::default());
+        return Ok(());
     }
     let mut handoff = handoff(launcher, profiles, mc_version);
     if let Ok(options) = polyio::read_to_string(game_dir.join("options.txt")).await {
@@ -257,18 +258,12 @@ pub async fn hand_over(
         wire["global"] = serde_json::to_value(legacy)?;
     }
     polyio::write_atomic(&path, serde_json::to_vec_pretty(&wire)?).await?;
-    let plan = oneconfig::SettingsPlan {
-        profiles: handoff.profiles.iter().map(|p| p.plan.clone()).collect(),
-        global: handoff.global,
-        active: handoff.active,
-        unmatched: handoff.unmatched,
-    };
     tracing::info!(
         path = %path.display(),
-        profiles = plan.profiles.len(),
+        profiles = handoff.profiles.len(),
         "handed the client's HUD and mod settings to the game"
     );
-    Ok(plan.summary())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -366,18 +361,19 @@ mod tests {
     async fn the_game_gets_one_file_per_client_naming_every_profile() {
         let dir = polyio::tempdir().await.unwrap();
         let game = dir.dir_path();
-        polyio::write(game.join("options.txt"), b"maxFps:120\n".to_vec())
-            .await
-            .unwrap();
+        polyio::write(
+            game.join("options.txt"),
+            b"maxFps:120\nguiScale:0\n".to_vec(),
+        )
+        .await
+        .unwrap();
         let fps = hud(HudKind::Fps, Some(Placement::at(Anchor::TopLeft, 4., 4.)));
         let mut hypixel = profile("Hypixel", false, true, vec![fps.clone()]);
         hypixel.features.toggle_sprint = Some(true);
         let profiles = vec![profile("Default", true, false, vec![fps]), hypixel];
-        let summary = hand_over(ExternalLauncher::Lunar, &profiles, game, "26.2")
+        hand_over(ExternalLauncher::Lunar, &profiles, game, "26.2")
             .await
             .unwrap();
-        assert_eq!(summary.active, "Hypixel");
-        assert_eq!(summary.profiles, vec!["Hypixel", "Default"]);
 
         let path = game.join("oneclient/client-import/lunar.json");
         let text = polyio::read_to_string(&path).await.unwrap();
@@ -412,7 +408,7 @@ mod tests {
         }));
         assert_eq!(
             raw["global"][0]["pairs"],
-            serde_json::json!([["maxFps", "120"]])
+            serde_json::json!([["maxFps", "120"], ["guiScale", "0"]])
         );
         for (profile, sprint) in raw["profiles"]
             .as_array()

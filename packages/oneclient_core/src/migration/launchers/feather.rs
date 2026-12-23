@@ -57,8 +57,8 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     let game_dir = settings["mcPath"]
         .as_str()
         .filter(|dir| !dir.trim().is_empty())
+        // One that isn't there now is still not the default folder
         .map(super::tidy_path)
-        .filter(|dir| dir.is_dir())
         .or_else(super::super::vanilla::old_root)
         .unwrap_or_else(|| root.to_path_buf());
 
@@ -102,8 +102,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     } else {
         Vec::new()
     };
-    let summary = super::client_settings::ClientSettingsSummary::of(&settings);
-    if summary.is_some() {
+    if !settings.is_empty() {
         for instance in &mut instances {
             instance.layout.settings_dir = Some(feather.clone());
         }
@@ -114,7 +113,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         root: root.to_path_buf(),
         instances,
         problem: None,
-        settings: summary,
     }))
 }
 
@@ -202,9 +200,9 @@ async fn read_version(
         layout: GameLayout {
             content_dirs: vec![(ContentType::Mod, mods_dir)],
             shared_dir: None,
-            exclude: super::shared_game_exclude(),
             fallback_files: Vec::new(),
             settings_dir: None,
+            exclude: Vec::new(),
         },
         hints: ImportHints {
             client_profile: true,

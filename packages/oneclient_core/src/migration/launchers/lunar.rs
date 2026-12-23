@@ -105,8 +105,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         .await
         .unwrap_or_default()
     };
-    let summary = super::client_settings::ClientSettingsSummary::of(&settings);
-    if summary.is_some() {
+    if !settings.is_empty() {
         for instance in &mut instances {
             if instance.hints.client_profile {
                 instance.layout.settings_dir = Some(settings_dir.clone());
@@ -119,7 +118,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         root: root.to_path_buf(),
         instances,
         problem: None,
-        settings: summary,
     }))
 }
 
@@ -181,7 +179,8 @@ async fn version_profiles(row: &SqliteRow, current: ExternalInstance) -> Vec<Ext
 fn mods_root(row: &SqliteRow, profile_dir: &Path) -> PathBuf {
     text(row, "mods_directory")
         .map(PathBuf::from)
-        .filter(|dir| dir.is_dir())
+        // One whose drive is missing is kept, so the import can say so
+        .filter(|dir| super::there_or_unplugged(dir))
         .unwrap_or_else(|| profile_dir.join("mods"))
 }
 
@@ -195,6 +194,10 @@ async fn shader_source(profile: &Path, shared: Option<&Path>) -> PathBuf {
     .into_iter()
     .flatten()
     {
+        // Kept, so the import can say its drive is missing
+        if super::broken_link(&dir) {
+            return dir;
+        }
         let Ok(mut entries) = polyio::read_dir(&dir).await else {
             continue;
         };
@@ -222,9 +225,8 @@ async fn default_game_dir(root: &Path) -> Option<PathBuf> {
             .map(PathBuf::from)
     }
     .await;
-    configured
-        .filter(|dir| dir.is_dir())
-        .or_else(super::super::vanilla::old_root)
+    // One that isn't there now is still not the default folder
+    configured.or_else(super::super::vanilla::old_root)
 }
 
 fn text(row: &SqliteRow, column: &str) -> Option<String> {
@@ -308,12 +310,18 @@ async fn read_profile(
                 .then(|| default_game_dir.map(Path::to_path_buf))
                 .flatten()
         })
-        .filter(|dir| dir.is_dir() && *dir != profile_dir);
+        .filter(|dir| *dir != profile_dir);
 
-    let not_installed = linked.is_some() && !has_jars(&mods_dir).await;
+    let last_played = newest_log(&profile_dir.join("logs")).await;
+    // A pack can be played without a mod left in it; what was played is there.
+    // An options.txt says nothing, as Lunar copies that into other profiles
+    let not_installed = linked.is_some()
+        && last_played.is_none()
+        && !profile_dir.join("saves").is_dir()
+        && !has_jars(&mods_dir).await;
     let shaders_dir = shader_source(&profile_dir, shared_dir.as_deref()).await;
     let mut content_dirs = vec![(ContentType::Mod, mods_dir)];
-    if shaders_dir.is_dir() {
+    if shaders_dir.is_dir() || super::broken_link(&shaders_dir) {
         content_dirs.push((ContentType::Shader, shaders_dir));
     }
 
@@ -345,7 +353,7 @@ async fn read_profile(
         },
         hints: ImportHints {
             client_profile: client,
-            last_played: newest_log(&profile_dir.join("logs")).await,
+            last_played,
             banner: picture(row, "featured_image_path", &profile_dir, "featured_image"),
             not_installed,
             badge: match kind.as_str() {
@@ -754,6 +762,31 @@ mod tests {
             wanted.linked_pack.as_ref().map(|p| p.project_id.as_str()),
             Some("cqIwxyhH")
         );
+
+        // Lunar can leave an options.txt in a profile that was never opened
+        let wynncraft = root.join("profiles/wynncraft");
+        std::fs::create_dir_all(&wynncraft).unwrap();
+        std::fs::write(wynncraft.join("options.txt"), b"fov:0.5").unwrap();
+        let found = || async { detect_at(root).await.unwrap().unwrap().instances };
+        let copied = found().await;
+        let copied = copied.iter().find(|i| i.id == "e").unwrap();
+        assert!(copied.hints.not_installed);
+        // Played, then emptied of its mods: its worlds are there
+        std::fs::create_dir_all(wynncraft.join("saves/Island")).unwrap();
+        let played = found().await;
+        let played = played.iter().find(|i| i.id == "e").unwrap();
+        assert!(!played.hints.not_installed);
+
+        // Shaders linked to a drive that was unplugged stay listed
+        let hoplite = root.join("profiles/hoplite/shaders");
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        polyio::symlink_dir(root.join("elsewhere"), &hoplite)
+            .await
+            .unwrap();
+        std::fs::remove_dir(root.join("elsewhere")).unwrap();
+        let linked = found().await;
+        let linked = linked.iter().find(|i| i.id == "c").unwrap();
+        assert_eq!(linked.content_dir(ContentType::Shader), hoplite);
     }
 
     #[test]

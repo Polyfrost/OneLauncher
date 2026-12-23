@@ -4,7 +4,8 @@ use freya::query::{Query, QueryCapability, UseQuery, use_query};
 use oneclient_common::domain::GameLoader;
 use oneclient_core::clusters::features::{FeatureSupport, support_for};
 use oneclient_core::{
-    ExternalInstance, ImportSurvey, LauncherError, survey_import_counts, survey_import_sizes,
+    ExternalInstance, ImportSurvey, InstanceKey, LauncherError, survey_import_counts,
+    survey_import_sizes,
 };
 
 /// What the picked instances of one source hold, part by part
@@ -15,7 +16,7 @@ pub struct ImportSurveyQuery {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImportSurveyKeys {
-    instances: Vec<(std::path::PathBuf, String)>,
+    instances: Vec<InstanceKey>,
     sizes: bool,
 }
 
@@ -46,13 +47,10 @@ pub fn use_import_survey(
     sizes: bool,
 ) -> UseQuery<ImportSurveyQuery> {
     let mut sorted = instances;
-    sorted.sort_by(|a, b| a.game_dir.cmp(&b.game_dir).then(a.id.cmp(&b.id)));
+    sorted.sort_by_cached_key(ExternalInstance::key);
     use_query(Query::new(
         ImportSurveyKeys {
-            instances: sorted
-                .iter()
-                .map(|i| (i.game_dir.clone(), i.id.clone()))
-                .collect(),
+            instances: sorted.iter().map(ExternalInstance::key).collect(),
             sizes,
         },
         ImportSurveyQuery { instances: sorted },
@@ -103,7 +101,7 @@ pub fn use_import_feature_support(
         .iter()
         .map(|i| (i.mc_version.clone(), i.loader, i.hints.mods > 0))
         .collect();
-    wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+    wanted.sort_by(|a, b| (&a.0, a.1 as u8, a.2).cmp(&(&b.0, b.1 as u8, b.2)));
     wanted.dedup();
     use_query(Query::new(
         FeatureSupportKeys(wanted, revision),

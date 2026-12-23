@@ -84,7 +84,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         root: runtime,
         instances,
         problem: None,
-        settings: None,
     }))
 }
 
@@ -232,7 +231,6 @@ pub async fn detect_legacy_at(root: &Path) -> LauncherResult<Option<ExternalDete
         root: root.to_path_buf(),
         instances,
         problem: None,
-        settings: None,
     }))
 }
 

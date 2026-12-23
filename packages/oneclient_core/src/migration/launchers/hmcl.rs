@@ -149,7 +149,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         root: root.to_path_buf(),
         instances,
         problem: None,
-        settings: None,
     }))
 }
 
@@ -184,7 +183,7 @@ async fn read_version(game_dir: &Path, id: &str) -> Option<ExternalInstance> {
     let run_dir = match setup.run_dir {
         _ if modpack => version_dir.clone(),
         RunDir::Isolated => version_dir.clone(),
-        RunDir::Custom(dir) if dir.is_dir() => dir,
+        RunDir::Custom(dir) if super::there_or_unplugged(&dir) => dir,
         RunDir::Shared | RunDir::Custom(_) => game_dir.to_path_buf(),
         RunDir::Unknown => {
             if version_json::holds_game(&version_dir) {

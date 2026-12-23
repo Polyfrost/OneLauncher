@@ -34,6 +34,9 @@ impl QueryCapability for Check {
     }
 }
 
+/// Level with the list's own inset on every side
+const ABOVE_PARTS: Gaps = Gaps::new(0., 0., 6., 0.);
+
 #[derive(PartialEq)]
 pub(super) struct ModWarning(pub Vec<ExternalInstance>);
 
@@ -44,15 +47,20 @@ impl Component for ModWarning {
         let state = reader.state();
         if let Some(check) = state.ok() {
             return notice(check)
-                .map(warning_line)
+                .map(|text| warning_line(text, ABOVE_PARTS))
                 .unwrap_or_else(|| rect().into_element());
         }
         if crate::hooks::query_error(&query).is_some() {
-            return warning_line(t("oneclient.onboarding.import.mods.incomplete").to_string());
+            return warning_line(
+                t("oneclient.onboarding.import.mods.incomplete").to_string(),
+                ABOVE_PARTS,
+            );
         }
         label()
             .text(t("oneclient.onboarding.import.mods.checking"))
             .font_size(crate::theme::text_size(12.))
+            .color(crate::theme::colors::fg_secondary_readable())
+            .margin(Gaps::new(6., 10., 6., 10.))
             .into_element()
     }
 }
@@ -61,7 +69,11 @@ fn notice(check: &ImportBadModCheck) -> Option<String> {
     let mut lines = Vec::new();
     if !check.names.is_empty() {
         lines.push(tf(
-            "oneclient.onboarding.import.mods.flagged",
+            if check.names.len() == 1 {
+                "oneclient.onboarding.import.mods.flagged_one"
+            } else {
+                "oneclient.onboarding.import.mods.flagged"
+            },
             &[&check.names.join(", ")],
         ));
     }

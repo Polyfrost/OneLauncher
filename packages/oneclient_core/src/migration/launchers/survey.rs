@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 pub use tokio_util::sync::CancellationToken;
 
+use super::parts::world_terrain;
 use super::{ExternalInstance, Part};
 
 /// One part as found in the picked instances
@@ -63,7 +64,14 @@ impl ImportSurvey {
 const NAMES_SHOWN: usize = 8;
 /// Folders deep enough for schematics and jars in version folders
 const ITEM_DEPTH: usize = 4;
-const MODS_SKIP: &[&str] = &[".index", ".connector", "dependencies"];
+const MODS_SKIP: &[&str] = &[
+    ".index",
+    ".connector",
+    "dependencies",
+    // VoxelMap's, which [`Part::MapData`] counts
+    "mamiyaotaru",
+    "voxelmods",
+];
 
 /// Counts only: folder listings, no sizes
 pub async fn survey_counts(instances: &[ExternalInstance]) -> ImportSurvey {
@@ -162,6 +170,12 @@ fn items_in(part: Part, location: &Path) -> Vec<String> {
             .filter(|e| e.path().join("level.dat").is_file())
             .map(|e| path_key(&e.path()))
             .collect(),
+        // Distant Horizons' own, inside a world: that world, once
+        Part::FarTerrain if location.is_file() => location
+            .ancestors()
+            .find(|dir| dir.parent().is_some_and(|p| p.ends_with("saves")))
+            .map(|world| vec![key(world).to_string_lossy().into_owned()])
+            .unwrap_or_default(),
         // One per world or server, whichever map mod drew it
         Part::MapData | Part::FarTerrain => {
             let name = location
@@ -200,13 +214,17 @@ fn items_in(part: Part, location: &Path) -> Vec<String> {
             })
             .map(|e| path_key(&e.path()))
             .collect(),
-        Part::Screenshots => entries(location)
-            .into_iter()
-            .filter(|e| {
-                let name = lower_name(e);
-                name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg")
+        // Some players sort them into folders
+        Part::Screenshots => files_under(location, ITEM_DEPTH, &[])
+            .iter()
+            .filter(|p| {
+                p.extension().is_some_and(|ext| {
+                    ["png", "jpg", "jpeg"]
+                        .iter()
+                        .any(|known| ext.eq_ignore_ascii_case(known))
+                })
             })
-            .map(|e| path_key(&e.path()))
+            .map(|p| path_key(p))
             .collect(),
         Part::Replays => entries(location)
             .into_iter()
@@ -230,7 +248,9 @@ fn items_in(part: Part, location: &Path) -> Vec<String> {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_ascii_lowercase())
                     .unwrap_or_default();
-                name.ends_with(".jar") || name.ends_with(".jar.disabled")
+                let name = name.strip_suffix(".disabled").unwrap_or(&name);
+                // The game reads a zip only right in the mods folder
+                name.ends_with(".jar") || (name.ends_with(".zip") && p.parent() == Some(location))
             })
             .map(|p| path_key(&p))
             .collect(),
@@ -249,7 +269,8 @@ fn files_under(root: &Path, depth: usize, skip: &[&str]) -> Vec<PathBuf> {
             if skip.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
                 continue;
             }
-            let Ok(kind) = entry.file_type() else {
+            // Follows links, as the import does; `depth` ends a loop
+            let Ok(kind) = std::fs::metadata(entry.path()) else {
                 continue;
             };
             if kind.is_dir() {
@@ -302,9 +323,6 @@ fn count_part(part: Part, instances: &[ExternalInstance]) -> Option<PartFinding>
                 finding.instances += usize::from(has);
             }
             finding.count = addresses.len();
-            if finding.count == 0 && finding.counted {
-                return None;
-            }
         }
         Part::Settings | Part::ModSettings => {
             for instance in instances {
@@ -356,6 +374,17 @@ fn count_part(part: Part, instances: &[ExternalInstance]) -> Option<PartFinding>
         }
     }
 
+    // A folder linked to a drive that isn't plugged in holds something that
+    // can't be seen: listed, so the import tries it and says what is missing
+    let unplugged = instances
+        .iter()
+        .filter(|i| part.locations(i).iter().any(|l| super::broken_link(l)))
+        .count();
+    if unplugged > 0 {
+        finding.counted = false;
+        finding.instances = finding.instances.max(unplugged);
+    }
+
     (finding.count > 0 || !finding.counted).then_some(finding)
 }
 
@@ -366,14 +395,17 @@ fn largest_other(
     sizes: &HashMap<PathBuf, u64>,
 ) -> Vec<(String, u64)> {
     let mut by_name: Vec<(String, u64)> = Vec::new();
-    for location in instances.iter().flat_map(|i| Part::Other.locations(i)) {
+    for (instance, location) in instances
+        .iter()
+        .flat_map(|i| Part::Other.locations(i).into_iter().map(move |l| (i, l)))
+    {
         let Some(name) = location
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
         else {
             continue;
         };
-        let size = sizes.get(&location).copied().unwrap_or(0);
+        let size = own_size(Part::Other, &location, instance, sizes);
         match by_name
             .iter_mut()
             .find(|(n, _)| n.eq_ignore_ascii_case(&name))
@@ -544,6 +576,38 @@ fn walk_worker(
 
 /// What a part copies: every instance's folders, a folder two instances
 /// share counted for each, as it is copied for each
+/// The bytes under `location` that count for `part`: what another part takes
+/// from inside it, as replays from Flashback's folder, is that part's
+fn own_size(
+    part: Part,
+    location: &Path,
+    instance: &ExternalInstance,
+    sizes: &HashMap<PathBuf, u64>,
+) -> u64 {
+    let size = |path: &Path| sizes.get(path).copied().unwrap_or(0);
+    let nested: u64 = if part == Part::Worlds {
+        world_terrain(location).iter().map(|path| size(path)).sum()
+    } else {
+        [
+            Some(&instance.game_dir),
+            instance.layout.shared_dir.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|root| {
+            Part::ALL
+                .into_iter()
+                .filter(|other| *other != part)
+                .flat_map(|other| other.paths())
+                .map(|path| root.join(path))
+        })
+        .filter(|path| path != location && path.starts_with(location))
+        .map(|path| size(&path))
+        .sum()
+    };
+    size(location).saturating_sub(nested)
+}
+
 fn part_bytes(part: Part, instances: &[ExternalInstance], sizes: &HashMap<PathBuf, u64>) -> u64 {
     let mut total = 0u64;
     for instance in instances {
@@ -555,7 +619,7 @@ fn part_bytes(part: Part, instances: &[ExternalInstance], sizes: &HashMap<PathBu
                     .sum(),
                 // The handoff is a few small files, read where they sit
                 Part::ClientSettings => 0,
-                _ => sizes.get(&location).copied().unwrap_or(0),
+                _ => own_size(part, &location, instance, sizes),
             };
             total = total.saturating_add(size);
         }
@@ -595,6 +659,21 @@ mod tests {
     }
 
     #[test]
+    fn far_terrain_inside_worlds_is_its_own_part() {
+        let tmp = tempfile_dir();
+        let world = tmp.path().join(".minecraft/saves/Home");
+        touch(world.join("level.dat"));
+        touch(world.join("data/DistantHorizons.sqlite"));
+        touch(world.join("dimensions/twilight/forest/data/DistantHorizons.sqlite"));
+        touch(world.join("data/DistantHorizons.sqlite-wal"));
+        let instances = [lunar_profile(tmp.path(), "a")];
+        let survey = survey_blocking(&instances, Some(&CancellationToken::new()));
+        let terrain = survey.get(Part::FarTerrain).unwrap();
+        assert_eq!((terrain.count, terrain.bytes), (1, Some(30)));
+        assert_eq!(survey.get(Part::Worlds).unwrap().bytes, Some(10));
+    }
+
+    #[test]
     fn other_file_sizes_use_the_same_spelling_as_the_walk() {
         let tmp = tempfile_dir();
         let mut instance = lunar_profile(tmp.path(), "a");
@@ -619,6 +698,22 @@ mod tests {
         assert!(Part::Other.locations(&instance).is_empty());
         touch(dir.join("keep.txt"));
         assert_eq!(Part::Other.locations(&instance), [dir.join("keep.txt")]);
+    }
+
+    #[test]
+    fn recordings_inside_another_folder_are_sized_once() {
+        let tmp = tempfile_dir();
+        let root = tmp.path();
+        touch(root.join(".minecraft/flashback/replays/match.zip"));
+        touch(root.join(".minecraft/flashback/settings.json"));
+        std::fs::create_dir_all(root.join("profiles/a")).unwrap();
+        let instances = [lunar_profile(root, "a")];
+        let survey = survey_blocking(&instances, Some(&CancellationToken::new()));
+        assert_eq!(survey.get(Part::Replays).unwrap().bytes, Some(10));
+        let other = survey.get(Part::Other).unwrap();
+        assert_eq!(other.bytes, Some(10));
+        assert_eq!(other.largest, [("flashback".to_string(), 10)]);
+        assert_eq!(survey.total_bytes, Some(20));
     }
 
     #[test]
@@ -774,6 +869,43 @@ mod tests {
         assert_eq!(survey.get(Part::Worlds).unwrap().count, 1);
         assert_eq!(survey.get(Part::Worlds).unwrap().bytes, None);
         assert_eq!(survey.total_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn folders_linked_to_a_missing_drive_are_listed() {
+        let dir = tempfile_dir();
+        let root = dir.path();
+        let profile = lunar_profile(root, "survival");
+        touch(profile.game_dir.join("mods/sodium.jar"));
+        std::fs::create_dir_all(root.join("drive")).unwrap();
+        std::fs::create_dir_all(root.join(".minecraft")).unwrap();
+        polyio::symlink_dir(root.join("drive"), root.join(".minecraft/saves"))
+            .await
+            .unwrap();
+        // Linked, and only empty
+        let survey = survey_counts(std::slice::from_ref(&profile)).await;
+        assert!(survey.get(Part::Worlds).is_none());
+
+        std::fs::remove_dir(root.join("drive")).unwrap();
+        let survey = survey_counts(&[profile]).await;
+        let worlds = survey.get(Part::Worlds).unwrap();
+        assert_eq!((worlds.count, worlds.counted), (0, false));
+        assert!(survey.get(Part::Screenshots).is_none());
+    }
+
+    #[tokio::test]
+    async fn voxelmaps_data_among_the_mods_is_sized_once() {
+        let dir = tempfile_dir();
+        let profile = lunar_profile(dir.path(), "survival");
+        touch(profile.game_dir.join("mods/voxelmap.jar"));
+        touch(
+            profile
+                .game_dir
+                .join("mods/mamiyaotaru/voxelmap/hypixel.points"),
+        );
+        let survey = survey_sizes(&[profile], CancellationToken::new()).await;
+        assert_eq!(survey.get(Part::Mods).unwrap().bytes, Some(10));
+        assert_eq!(survey.get(Part::MapData).unwrap().bytes, Some(10));
     }
 
     struct TempDir(PathBuf);

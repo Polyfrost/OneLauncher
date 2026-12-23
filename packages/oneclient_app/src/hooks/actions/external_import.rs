@@ -11,9 +11,10 @@ use oneclient_core::busy::{claim_import, import_running, modpack_job_idle, set_i
 use oneclient_core::clusters::ModpackSource;
 use oneclient_core::clusters::features::{self, BundleSelection};
 use oneclient_core::{
-    ExternalImportReport, ExternalInstance, ImportChoices, InstanceArchive, UnpublishedCheck,
-    UnpublishedFile, alternative_version_id, discard_instance_archive, find_unpublished_mods,
-    import_external_instance, instance_mods_stamp, is_instance_archive, open_instance_archive,
+    ExternalImportReport, ExternalInstance, ImportChoices, InstanceArchive, InstanceKey,
+    UnpublishedCheck, UnpublishedFile, alternative_version_id, discard_instance_archive,
+    find_unpublished_mods, import_external_instance, instance_mods_stamp, is_instance_archive,
+    open_instance_archive,
 };
 use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
 
@@ -184,6 +185,7 @@ async fn enable_features(
     state: &std::sync::Arc<oneclient_core::LauncherState>,
     report: &ExternalImportReport,
     selection: BundleSelection,
+    batch: (usize, usize),
 ) {
     match selection {
         BundleSelection::Picked(bundles) => {
@@ -192,12 +194,14 @@ async fn enable_features(
                 state,
                 report.cluster_id,
                 &report.cluster_name,
+                Some(batch),
                 &bundles,
             )
             .await;
         }
         BundleSelection::Defaults => {
             let cluster_id = report.cluster_id;
+            let title = crate::hooks::setting_up_title(&report.cluster_name, Some(batch));
             let outcome = off_ui({
                 let state = state.clone();
                 async move {
@@ -207,7 +211,16 @@ async fn enable_features(
                     ) {
                         return Ok(());
                     }
-                    features::enable(&state, cluster_id, BundleSelection::Defaults).await
+                    let progress = GroupedProgressSession::start(&state.services.events, title);
+                    let result = features::enable_with_progress(
+                        &state,
+                        cluster_id,
+                        BundleSelection::Defaults,
+                        &progress,
+                    )
+                    .await;
+                    progress.finish();
+                    result
                 }
             })
             .await;
@@ -241,7 +254,7 @@ fn discard_workdir_set(workdirs: HashSet<PathBuf>) {
 }
 
 impl Actions {
-    fn set_importing(&self, importing: bool) {
+    pub(super) fn set_importing(&self, importing: bool) {
         self.station
             .clone()
             .write_channel(super::AppChannel::Game)
@@ -254,6 +267,8 @@ impl Actions {
             return;
         }
 
+        // No launch may take a destination's folder while the check runs
+        self.set_importing(true);
         let actions = self.clone();
         spawn_global(async move {
             let mut held = HeldForCheck {
@@ -261,6 +276,7 @@ impl Actions {
                 jobs: Some(jobs),
             };
             let Ok(state) = launcher::state() else {
+                actions.set_importing(import_running());
                 actions.start_external_imports(held.jobs.take().unwrap_or_default());
                 return;
             };
@@ -303,6 +319,7 @@ impl Actions {
             })
             .await;
             let jobs = held.jobs.take().unwrap_or_default();
+            actions.set_importing(import_running());
 
             if found.is_empty() {
                 actions.start_external_imports(jobs);
@@ -310,21 +327,15 @@ impl Actions {
             }
             let warned: HashMap<_, Vec<String>> = found
                 .iter()
-                .map(|(game_dir, view)| {
+                .map(|(key, view)| {
                     let hashes = view.mods.iter().map(|file| file.hash.clone()).collect();
-                    (game_dir.clone(), hashes)
+                    (key.clone(), hashes)
                 })
                 .collect();
             let held: Vec<HeldImport> = jobs
                 .into_iter()
                 .map(|job| {
-                    let unpublished = warned
-                        .get(&(
-                            job.instance.game_dir.clone(),
-                            job.instance.id.clone(),
-                            job.instance.launcher,
-                        ))
-                        .cloned();
+                    let unpublished = warned.get(&job.instance.key()).cloned();
                     (job, unpublished)
                 })
                 .collect();
@@ -503,7 +514,14 @@ impl Actions {
                                 });
                             }
                             if let Some(selection) = features {
-                                enable_features(&actions, &state, &report, selection).await;
+                                enable_features(
+                                    &actions,
+                                    &state,
+                                    &report,
+                                    selection,
+                                    (position, total),
+                                )
+                                .await;
                                 crate::hooks::invalidate_cluster_queries().await;
                             }
                             unavailable.extend(
@@ -541,7 +559,10 @@ impl Actions {
 
             discard_workdir_set(std::mem::take(&mut running.workdirs));
             notify_summary(&actions, &imported, &unavailable);
-            if let [only] = imported.as_slice() {
+            // Never out of setup, which may still be finishing
+            if let [only] = imported.as_slice()
+                && state.settings.read().seen_onboarding
+            {
                 actions.open_cluster_page(only.cluster_id);
             }
             actions.resume_imports();
@@ -707,10 +728,7 @@ impl Actions {
 fn unpublished_view(
     instance: &ExternalInstance,
     check: UnpublishedCheck,
-) -> (
-    (PathBuf, String, oneclient_core::ExternalLauncher),
-    UnpublishedInstance,
-) {
+) -> (InstanceKey, UnpublishedInstance) {
     let loader = match &instance.loader_version {
         Some(version) => format!("{} {version}", instance.loader),
         None => instance.loader.to_string(),
@@ -721,14 +739,7 @@ fn unpublished_view(
         mods: check.mods,
         unconfirmed: check.unconfirmed,
     };
-    (
-        (
-            instance.game_dir.clone(),
-            instance.id.clone(),
-            instance.launcher,
-        ),
-        view,
-    )
+    (instance.key(), view)
 }
 
 struct HeldForCheck {
@@ -742,6 +753,7 @@ impl Drop for HeldForCheck {
             return;
         };
         discard_workdir_set(jobs.into_iter().filter_map(|job| job.workdir).collect());
+        self.actions.set_importing(import_running());
         self.actions
             .notify(t("oneclient.actions.external_import.stopped.title"))
             .body(t("oneclient.actions.external_import.stopped.check_failed"))
@@ -833,6 +845,17 @@ fn notify_summary(actions: &Actions, imported: &[ExternalImportReport], unavaila
                 ],
             ));
         }
+        if !report.files_skipped.is_empty() {
+            tracing::warn!(instance = %report.cluster_name, files = ?report.files_skipped, "import skipped files it could not copy");
+            body.push(' ');
+            body.push_str(&tf(
+                "oneclient.actions.external_import.summary.unreadable",
+                &[
+                    &report.cluster_name,
+                    &listed(report.files_skipped.iter().cloned()),
+                ],
+            ));
+        }
         if let Some(major) = report.java_pinned {
             body.push(' ');
             body.push_str(&tf(
@@ -847,18 +870,6 @@ fn notify_summary(actions: &Actions, imported: &[ExternalImportReport], unavaila
                 &[&report.cluster_name, &major],
             ));
         }
-    }
-    let unreadable: Vec<String> = imported
-        .iter()
-        .flat_map(|r| r.files_skipped.iter().cloned())
-        .collect();
-    if !unreadable.is_empty() {
-        tracing::warn!(files = ?unreadable, "import skipped files it could not read");
-        body.push(' ');
-        body.push_str(&tf(
-            "oneclient.actions.external_import.summary.unreadable",
-            &[&listed(unreadable.into_iter())],
-        ));
     }
 
     let title = match imported.len() {

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use freya::prelude::*;
+use freya::router::RouterContext;
 use oneclient_content::packages::ProviderId;
 use oneclient_core::BundleArchive;
 
@@ -18,8 +19,9 @@ use crate::view::app::cluster::package_manager::make_row;
 use crate::view::app::{
     BUNDLE_CARD_H, BUNDLE_COLUMNS, CellCard, bundle_blurb, cell_card, file_keys, package_names,
 };
+use crate::view::onboarding::import::{SCROLL_GUTTER, STAGE_MAX_WIDTH, import_nav, side_padding};
 use crate::view::onboarding::{
-    UNCREATED_CLUSTER, bundle_taken, is_default_file, onboarding_nav, onboarding_slide,
+    UNCREATED_CLUSTER, bundle_taken, is_default_file, onboarding_dense, onboarding_slide,
     step_heading, use_onboarding_flow, version_chip,
 };
 
@@ -561,6 +563,9 @@ impl Component for OnboardingBundlePicker {
                 .into_element()
         };
 
+        // The import step's column and buttons, which come right before this
+        let side = side_padding();
+        let top = if onboarding_dense() { 16. } else { 32. };
         rect()
             .vertical()
             .width(Size::fill())
@@ -568,33 +573,47 @@ impl Component for OnboardingBundlePicker {
             .content(Content::Flex)
             .child(onboarding_slide(
                 rect()
-                    .vertical()
+                    .horizontal()
                     .width(Size::fill())
                     .height(Size::fill())
-                    .content(Content::Flex)
-                    .padding(Gaps::new(40., 80., 12., 80.))
-                    .spacing(16.)
-                    .child(step_heading(
-                        t("oneclient.onboarding.bundle_picker.title"),
-                        t("oneclient.onboarding.bundle_picker.subtitle"),
-                    ))
+                    .main_align(Alignment::Center)
+                    .padding(Gaps::new(top, side, 12., side))
                     .child(
                         rect()
                             .vertical()
                             .width(Size::fill())
-                            .height(Size::flex(1.0))
+                            .max_width(Size::px(STAGE_MAX_WIDTH))
+                            .height(Size::fill())
                             .content(Content::Flex)
-                            .corner_radius(rounded(12.))
-                            .background(colors::page_elevated())
-                            .border(border_all_color(1., colors::component_border()))
-                            .padding(Gaps::new_all(12.))
-                            .child(body),
+                            .padding(Gaps::new(0., SCROLL_GUTTER, 0., 0.))
+                            .spacing(16.)
+                            .child(step_heading(
+                                t("oneclient.onboarding.bundle_picker.title"),
+                                t("oneclient.onboarding.bundle_picker.subtitle"),
+                            ))
+                            .child(
+                                rect()
+                                    .vertical()
+                                    .width(Size::fill())
+                                    .height(Size::flex(1.0))
+                                    .content(Content::Flex)
+                                    .corner_radius(rounded(12.))
+                                    .background(colors::page_elevated())
+                                    .border(border_all_color(1., colors::component_border()))
+                                    .padding(Gaps::new_all(12.))
+                                    .child(body),
+                            ),
                     ),
             ))
-            .child(onboarding_nav(
-                Some(back),
-                Route::OnboardingPreferences {},
-                bundles_loaded,
+            .child(import_nav(
+                None,
+                Some((bundles_loaded, t("oneclient.common.next").to_string())),
+                move || {
+                    let _ = RouterContext::get().replace(back.clone());
+                },
+                || {
+                    let _ = RouterContext::get().replace(Route::OnboardingPreferences {});
+                },
             ))
     }
 }

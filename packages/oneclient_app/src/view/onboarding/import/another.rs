@@ -8,7 +8,7 @@ use super::ImportCtx;
 use super::bring::part_label;
 use super::frame::keyboard_ring;
 use super::plan::{Screen, SourcePlan, Stage};
-use super::source::{GRID_GAP, PickCard, PickLogo, card_rows, logo_tile};
+use super::source::{GRID_GAP, PickCard, PickLogo, card_rows, logo_tile, many_launchers};
 use super::sources::{
     install_folder, install_folder_of, instances_text, launcher_logo, newest_of, played_ago,
     source_id, with_folder,
@@ -134,7 +134,7 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
         .collect();
 
     let left = remaining(ctx);
-    let cards: Vec<Element> = left
+    let cards: Vec<PickCard> = left
         .iter()
         .map(|d| {
             let starter = ctx.starter();
@@ -153,7 +153,6 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
                 disabled: false,
                 on_press: EventHandler::new(move |()| starter.start(&detection, Stage::Another)),
             }
-            .into_element()
         })
         .collect();
     // Every other launcher OneClient reads, and a folder of one, are a
@@ -207,7 +206,7 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
                         "oneclient.onboarding.import.another.also_here",
                     ))),
             )
-            .children(card_rows(cards));
+            .children(card_rows(cards, many_launchers(ctx.sources.len())));
     }
     body.child(
         rect()

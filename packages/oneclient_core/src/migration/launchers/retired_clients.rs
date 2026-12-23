@@ -110,7 +110,6 @@ pub async fn detect_salwyrr_at(root: &Path) -> LauncherResult<Option<ExternalDet
         root: root.to_path_buf(),
         instances,
         problem: None,
-        settings: None,
     }))
 }
 
@@ -155,7 +154,6 @@ pub async fn detect_pvplounge_at(root: &Path) -> LauncherResult<Option<ExternalD
         root: root.to_path_buf(),
         instances: vec![instance],
         problem: None,
-        settings: None,
     }))
 }
 

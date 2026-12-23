@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use oneclient_core::clusters::features::{BundleSelection, FeatureSupport};
 use oneclient_core::{
-    ExternalDetection, ExternalInstance, ExternalLauncher, Part, PartSet, SourceKind,
+    ExternalDetection, ExternalInstance, ExternalLauncher, ImportSurvey, Part, PartSet, SourceKind,
 };
 
 use super::sources::{import_key, merge_target, source_id};
@@ -81,13 +81,25 @@ impl Screen {
 }
 
 /// What happens to one instance
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct InstancePick {
     pub(crate) selected: bool,
     /// Goes into this OneClient version instead of becoming an instance
     pub(crate) main: Option<i64>,
     /// OneClient's features on top, for an instance of its own
     pub(crate) features: bool,
+}
+
+/// A version that moved from one instance to another, for Undo
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct MainUndo {
+    source: SourceId,
+    key: ImportKey,
+    /// The instance that took the version, as it was
+    was: InstancePick,
+    main: i64,
+    /// Who had the version
+    pub(crate) other: ImportKey,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,8 +116,10 @@ pub(crate) struct SourcePlan {
     pub(crate) terrain_touched: bool,
     /// Walked to the end (or skipped with nothing picked)
     pub(crate) done: bool,
-    /// The page it was picked on
-    pub(crate) picked_on: Stage,
+    /// How big what was found is, once measured
+    pub(crate) sizes: Option<ImportSurvey>,
+    /// The instances with HUD settings to hand over
+    pub(crate) huds: HashSet<ImportKey>,
     /// What "What should come along?" found and offered, once it was left;
     /// `None` until then, when every part counts
     pub(crate) found: Option<PartSet>,
@@ -118,6 +132,41 @@ impl SourcePlan {
 
     pub(crate) fn selected_count(&self) -> usize {
         self.selected().count()
+    }
+
+    /// The OneClient versions its picks fill, apart from `except`
+    fn filled(&self, except: &str) -> HashMap<i64, ImportKey> {
+        let mut claims = self.claims(except);
+        claims.retain(|_, key| self.fills_version(key));
+        claims
+    }
+
+    /// The OneClient versions its picks go into, apart from `except`
+    fn claims(&self, except: &str) -> HashMap<i64, ImportKey> {
+        self.selected()
+            .filter(|(key, _)| *key != except)
+            .filter_map(|(key, pick)| Some((pick.main?, key.clone())))
+            .collect()
+    }
+
+    /// Whether an instance going into one of OneClient's versions brings
+    /// anything there. When not it is no import at all, and neither holds the
+    /// version nor loses it
+    fn fills_version(&self, key: &str) -> bool {
+        let found = self.found.unwrap_or_else(PartSet::all);
+        let on = |parts: PartSet| parts.iter().any(|p| found.contains(p));
+        // A HUD is only listed as found when nothing else is (see
+        // `carried_parts`), but comes along either way
+        let hud =
+            self.huds.contains(key) && self.parts.contains(Part::ClientSettings) && on(self.parts);
+        hud || on(self.parts.for_destination(true))
+    }
+
+    /// What was found holds for the picks it was looked up for: once they
+    /// change, every part counts again until the list is left anew
+    fn forget_survey(&mut self) {
+        self.found = None;
+        self.sizes = None;
     }
 
     /// The parts offered for this source that the player turned off
@@ -163,8 +212,6 @@ impl SourcePlan {
 pub struct ImportPlan {
     /// The source picked on the first page; `None` is "Start fresh"
     pub(crate) first: Option<SourceId>,
-    /// "Start fresh" was the answer, rather than no answer yet
-    pub(crate) fresh: bool,
     /// Every source the player went into, in the order they did
     pub(crate) sources: Vec<SourcePlan>,
     /// The screens walked so far; the last one is showing
@@ -195,7 +242,7 @@ impl ImportPlan {
         if self.history.len() <= 1 {
             return false;
         }
-        self.history.pop();
+        self.history.pop().inspect(|left| self.settle_left(left));
         true
     }
 
@@ -205,10 +252,23 @@ impl ImportPlan {
         let behind = self.history.len().saturating_sub(1);
         match self.history[..behind].iter().rposition(|s| s == screen) {
             Some(at) => {
+                let left = self.screen();
                 self.history.truncate(at + 1);
+                self.settle_left(&left);
                 true
             }
             None => false,
+        }
+    }
+
+    /// A finished launcher's changes count however its screens are left
+    fn settle_left(&mut self, screen: &Screen) {
+        if let Some(source) = screen
+            .source
+            .as_deref()
+            .filter(|id| self.source(id).is_some_and(|s| s.done))
+        {
+            self.settle_claims(source);
         }
     }
 
@@ -276,19 +336,23 @@ impl ImportPlan {
         self.sources.iter_mut().find(|s| s.id == id)
     }
 
-    /// OneClient versions already taken by a picked instance, apart from
-    /// `except`
-    pub(crate) fn claims(&self, except: Option<&str>) -> HashMap<i64, ImportKey> {
-        let mut claims = HashMap::new();
-        for source in &self.sources {
-            for (key, pick) in source.selected() {
-                if Some(key.as_str()) == except {
-                    continue;
-                }
-                if let Some(main) = pick.main {
-                    claims.insert(main, key.clone());
-                }
-            }
+    /// OneClient versions the finished launchers' picks go into. One only
+    /// looked into, or that brings nothing, never holds a version
+    pub(crate) fn finished_claims(&self) -> HashMap<i64, ImportKey> {
+        self.sources
+            .iter()
+            .filter(|s| s.done)
+            .flat_map(|s| s.filled(""))
+            .collect()
+    }
+
+    /// Who has each OneClient version while choosing for `key` of `source`:
+    /// that launcher's other picks, then the finished launchers'
+    pub(crate) fn claims(&self, source: &str, key: &str) -> HashMap<i64, ImportKey> {
+        let mut claims = self.finished_claims();
+        claims.retain(|_, holder| holder != key);
+        if let Some(source) = self.source(source) {
+            claims.extend(source.claims(key));
         }
         claims
     }
@@ -298,14 +362,23 @@ impl ImportPlan {
         &mut self,
         detection: &ExternalDetection,
         items: &[ClusterBundles],
-        picked_on: Stage,
         now: i64,
     ) -> SourceId {
         let id = source_id(detection);
-        if self.source(&id).is_none() {
-            let claimed: HashSet<i64> = self.claims(None).into_keys().collect();
-            let plan = default_source_plan(detection, items, &claimed, picked_on, now);
-            self.sources.push(plan);
+        let claimed: HashSet<i64> = self.finished_claims().into_keys().collect();
+        match self.source_mut(&id) {
+            None => {
+                let plan = default_source_plan(detection, items, &claimed, now);
+                self.sources.push(plan);
+            }
+            // Left unfinished before: versions another launcher was finished
+            // with since are no longer its to take
+            Some(plan) if !plan.done => {
+                for pick in plan.picks.values_mut() {
+                    pick.main = pick.main.filter(|main| !claimed.contains(main));
+                }
+            }
+            Some(_) => {}
         }
         id
     }
@@ -315,11 +388,10 @@ impl ImportPlan {
     pub(crate) fn choose_first(&mut self, first: Option<SourceId>) {
         self.sources
             .retain(|s| s.done || Some(&s.id) == first.as_ref());
-        self.fresh = first.is_none();
         self.first = first;
     }
 
-    /// "Start fresh": nothing comes along, and the first page remembers it
+    /// "Start fresh": nothing comes along
     pub(crate) fn start_fresh(&mut self) {
         self.choose_first(None);
     }
@@ -327,13 +399,22 @@ impl ImportPlan {
     /// Ticks or unticks an instance; a ticked one that would take a version
     /// someone else has becomes an instance of its own instead
     pub(crate) fn set_selected(&mut self, source: &str, key: &str, on: bool) {
-        let taken = self.claims(Some(key));
-        let Some(pick) = self.source_mut(source).and_then(|s| s.picks.get_mut(key)) else {
+        let taken = self.claims(source, key);
+        let Some(plan) = self.source_mut(source) else {
             return;
         };
+        let Some(pick) = plan.picks.get_mut(key) else {
+            return;
+        };
+        let added = on && !pick.selected;
         pick.selected = on;
         if on && pick.main.is_some_and(|main| taken.contains_key(&main)) {
             pick.main = None;
+        }
+        // One fewer has nothing new to find
+        plan.sizes = None;
+        if added {
+            plan.forget_survey();
         }
     }
 
@@ -345,26 +426,95 @@ impl ImportPlan {
     }
 
     /// Where an instance goes. Taking a version moves it away from whoever
-    /// had it, who becomes an instance of their own; returns that one's key
+    /// had it, who becomes an instance of their own: at once within the
+    /// source, and in another source once this one is finished, so one only
+    /// looked into changes nothing. Returns what Undo needs when it did
     pub(crate) fn set_main(
         &mut self,
         source: &str,
         key: &str,
         main: Option<i64>,
-    ) -> Option<ImportKey> {
-        let displaced = main.and_then(|main| self.claims(Some(key)).remove(&main));
-        if let Some(other) = &displaced {
-            for plan in &mut self.sources {
-                if let Some(pick) = plan.picks.get_mut(other) {
+    ) -> Option<MainUndo> {
+        let now = self.source(source)?.picks.get(key)?;
+        if now.selected && now.main == main {
+            return None;
+        }
+        let displaced = main.and_then(|main| {
+            let other = self.claims(source, key).remove(&main)?;
+            Some((main, other))
+        });
+        let plan = self.source_mut(source)?;
+        let was = *plan.picks.get(key)?;
+        plan.forget_survey();
+        if let Some(main) = main {
+            for (other, pick) in &mut plan.picks {
+                if other != key && pick.selected && pick.main == Some(main) {
                     pick.main = None;
                 }
             }
         }
-        if let Some(pick) = self.source_mut(source).and_then(|s| s.picks.get_mut(key)) {
+        if let Some(pick) = plan.picks.get_mut(key) {
             pick.main = main;
             pick.selected = true;
         }
-        displaced
+        if plan.done {
+            self.settle_claims(source);
+        }
+        displaced.map(|(main, other)| MainUndo {
+            source: source.to_string(),
+            key: key.to_string(),
+            was,
+            main,
+            other,
+        })
+    }
+
+    /// Takes the versions a finished source's picks go into away from every
+    /// other source, unless it brings nothing into them
+    pub(crate) fn settle_claims(&mut self, source: &str) {
+        let Some(plan) = self.source(source) else {
+            return;
+        };
+        let taken: HashSet<i64> = plan.filled("").into_keys().collect();
+        for plan in self.sources.iter_mut().filter(|s| s.id != source) {
+            for (main, key) in plan.filled("") {
+                if taken.contains(&main)
+                    && let Some(pick) = plan.picks.get_mut(&key)
+                {
+                    pick.main = None;
+                }
+            }
+        }
+    }
+
+    /// Takes back one [`Self::set_main`], leaving every other choice made
+    /// since alone
+    pub(crate) fn undo_main(&mut self, undo: &MainUndo) {
+        let Some(plan) = self.source_mut(&undo.source) else {
+            return;
+        };
+        plan.forget_survey();
+        let taken = plan.claims(&undo.key);
+        if let Some(pick) = plan.picks.get_mut(&undo.key) {
+            pick.main = undo.was.main.filter(|main| !taken.contains_key(main));
+            // Unticked since, it stays that way
+            pick.selected &= undo.was.selected;
+        }
+        // Within the launcher only its own picks stand in the way; another
+        // launcher's are settled once this one is finished
+        let taken = if plan.picks.contains_key(&undo.other) {
+            plan.claims(&undo.other)
+        } else {
+            self.claims(&undo.source, &undo.other)
+        };
+        if taken.contains_key(&undo.main) {
+            return;
+        }
+        for plan in &mut self.sources {
+            if let Some(pick) = plan.picks.get_mut(&undo.other) {
+                pick.main = Some(undo.main);
+            }
+        }
     }
 
     pub(crate) fn set_features(&mut self, source: &str, key: &str, on: bool) {
@@ -440,7 +590,6 @@ pub(crate) fn default_source_plan(
     detection: &ExternalDetection,
     items: &[ClusterBundles],
     claimed: &HashSet<i64>,
-    picked_on: Stage,
     now: i64,
 ) -> SourcePlan {
     let client = detection.launcher.kind() == SourceKind::Client;
@@ -545,7 +694,13 @@ pub(crate) fn default_source_plan(
         parts: PartSet::all(),
         terrain_touched: false,
         done: false,
-        picked_on,
+        sizes: None,
+        huds: detection
+            .instances
+            .iter()
+            .filter(|i| i.layout.settings_dir.is_some())
+            .map(import_key)
+            .collect(),
         found: None,
     }
 }
@@ -610,12 +765,17 @@ pub(crate) fn planned_imports<'a>(
             let into = pick
                 .main
                 .and_then(|id| items.iter().find(|cb| cb.cluster.id == id));
-            let parts = source.parts.for_destination(into.is_some());
+            let mut parts = source.parts.for_destination(into.is_some());
             // Into a OneClient version with nothing found to copy is no
             // import at all
-            let found = source.found.unwrap_or_else(PartSet::all);
-            if into.is_some() && !parts.iter().any(|p| found.contains(p)) {
+            if into.is_some() && !source.fills_version(&import_key(instance)) {
                 continue;
+            }
+            let found = source.found.unwrap_or_else(PartSet::all);
+            // Everything listed was turned off: what wasn't listed stays too.
+            // Otherwise it comes, so nothing is left behind without a word
+            if found != PartSet::none() && !source.parts.iter().any(|p| found.contains(p)) {
+                parts = PartSet::none();
             }
             let support = support(instance);
             let requested = into.is_none() && pick.features && features_possible(support.as_ref());
@@ -724,7 +884,6 @@ mod tests {
             root: PathBuf::from(launcher.id()),
             instances,
             problem: None,
-            settings: None,
         }
     }
 
@@ -785,7 +944,7 @@ mod tests {
         for instance in &mut d.instances {
             instance.hints.last_played = None;
         }
-        let plan = default_source_plan(&d, &items(), &HashSet::new(), Stage::Source, NOW);
+        let plan = default_source_plan(&d, &items(), &HashSet::new(), NOW);
         assert_eq!(plan.selected_count(), 1);
         assert!(pick(&plan, &d, "lunar-262").selected);
     }
@@ -793,7 +952,7 @@ mod tests {
     #[test]
     fn a_clients_versions_become_oneclients_own_one_per_version() {
         let d = lunar();
-        let plan = default_source_plan(&d, &items(), &HashSet::new(), Stage::Source, NOW);
+        let plan = default_source_plan(&d, &items(), &HashSet::new(), NOW);
 
         assert_eq!(pick(&plan, &d, "lunar-262").main, Some(3));
         assert_eq!(pick(&plan, &d, "lunar-189").main, Some(1));
@@ -821,7 +980,7 @@ mod tests {
     #[test]
     fn a_launchers_recent_instances_come_along_as_their_own() {
         let d = prism();
-        let plan = default_source_plan(&d, &items(), &HashSet::new(), Stage::Source, NOW);
+        let plan = default_source_plan(&d, &items(), &HashSet::new(), NOW);
 
         assert!(pick(&plan, &d, "fabulously-optimized").selected);
         assert!(pick(&plan, &d, "atm9").selected);
@@ -846,7 +1005,7 @@ mod tests {
                 instance(p, "b", "1.20.1", false, None),
             ],
         );
-        let plan = default_source_plan(&stale, &items(), &HashSet::new(), Stage::Source, NOW);
+        let plan = default_source_plan(&stale, &items(), &HashSet::new(), NOW);
         assert_eq!(plan.selected_count(), 2);
     }
 
@@ -856,14 +1015,18 @@ mod tests {
         let p = prism();
         let prism_first = {
             let mut plan = ImportPlan::default();
-            plan.open_source(&p, &items(), Stage::Source, NOW);
-            plan.open_source(&l, &items(), Stage::Another, NOW);
+            for d in [&p, &l] {
+                let id = plan.open_source(d, &items(), NOW);
+                plan.source_mut(&id).unwrap().done = true;
+            }
             plan
         };
         let lunar_first = {
             let mut plan = ImportPlan::default();
-            plan.open_source(&l, &items(), Stage::Source, NOW);
-            plan.open_source(&p, &items(), Stage::Another, NOW);
+            for d in [&l, &p] {
+                let id = plan.open_source(d, &items(), NOW);
+                plan.source_mut(&id).unwrap().done = true;
+            }
             plan
         };
         let id = source_id(&p);
@@ -873,7 +1036,7 @@ mod tests {
         );
         // Lunar gets its version either way
         assert_eq!(
-            prism_first.claims(None).get(&2),
+            prism_first.finished_claims().get(&2),
             Some(&key_of(&l, "lunar-12111"))
         );
     }
@@ -883,27 +1046,141 @@ mod tests {
         let mut plan = ImportPlan::default();
         let l = lunar();
         let p = prism();
-        plan.open_source(&l, &items(), Stage::Source, NOW);
-        plan.open_source(&p, &items(), Stage::Another, NOW);
+        let lid = plan.open_source(&l, &items(), NOW);
+        plan.source_mut(&lid).unwrap().done = true;
+        plan.open_source(&p, &items(), NOW);
 
         let prism_plan = plan.source(&source_id(&p)).unwrap();
         let survival = pick(prism_plan, &p, "survival");
         assert!(survival.selected);
         assert_eq!(survival.main, None);
 
-        // Taking it moves the claim and says who lost it
-        let displaced = plan.set_main(&source_id(&p), &key_of(&p, "survival"), Some(2));
-        assert_eq!(displaced, Some(key_of(&l, "lunar-12111")));
-        let lunar_plan = plan.source(&source_id(&l)).unwrap();
-        assert_eq!(pick(lunar_plan, &l, "lunar-12111").main, None);
-        assert_eq!(plan.claims(None).get(&2), Some(&key_of(&p, "survival")));
+        // Taking it says who will lose it, which only happens once this
+        // source is finished
+        let undo = plan
+            .set_main(&source_id(&p), &key_of(&p, "survival"), Some(2))
+            .unwrap();
+        assert_eq!(undo.other, key_of(&l, "lunar-12111"));
+        let had =
+            |plan: &ImportPlan| pick(plan.source(&source_id(&l)).unwrap(), &l, "lunar-12111").main;
+        assert_eq!(had(&plan), Some(2));
+
+        // Undo takes back this move and nothing else
+        let mut undone = plan.clone();
+        undone.settle_claims(&source_id(&p));
+        assert_eq!(had(&undone), None);
+        undone.set_selected(&source_id(&l), &key_of(&l, "hoplite"), false);
+        undone.undo_main(&undo);
+        assert_eq!(had(&undone), Some(2));
+        let prism_plan = undone.source(&source_id(&p)).unwrap();
+        assert_eq!(pick(prism_plan, &p, "survival").main, None);
+        let lunar_plan = undone.source(&source_id(&l)).unwrap();
+        assert!(!pick(lunar_plan, &l, "hoplite").selected);
+
+        // Left without finishing, it has nothing and Lunar still shows as the
+        // holder when it is opened again
+        let mut left = plan.clone();
+        let pid = left.open_source(&p, &items(), NOW);
+        assert_eq!(pick(left.source(&pid).unwrap(), &p, "survival").main, None);
+        assert_eq!(
+            left.finished_claims().get(&2),
+            Some(&key_of(&l, "lunar-12111"))
+        );
+
+        // Finished with nothing at all left on, it takes nothing either
+        let mut empty = plan.clone();
+        let source = empty.source_mut(&pid).unwrap();
+        for (key, pick) in &mut source.picks {
+            pick.selected = *key == key_of(&p, "survival");
+        }
+        source.parts = PartSet::none();
+        source.done = true;
+        assert!(source.copies_nothing());
+        empty.settle_claims(&pid);
+        assert_eq!(had(&empty), Some(2));
+
+        // Nor with an instance of its own beside it that brings only mods
+        let mut mods = empty.clone();
+        let source = mods.source_mut(&pid).unwrap();
+        source.parts.insert(Part::Mods);
+        source.picks.get_mut(&key_of(&p, "atm9")).unwrap().selected = true;
+        assert!(!source.copies_nothing());
+        mods.settle_claims(&pid);
+        assert_eq!(had(&mods), Some(2));
+
+        // And a launcher skipped that way isn't turned into an instance
+        let mut skipped = plan.clone();
+        skipped.source_mut(&lid).unwrap().parts = PartSet::none();
+        skipped.source_mut(&pid).unwrap().done = true;
+        skipped.settle_claims(&pid);
+        assert_eq!(had(&skipped), Some(2));
+
+        // Nor does unticking another of its profiles change that
+        let mut fewer = skipped.clone();
+        let source = fewer.source_mut(&lid).unwrap();
+        source.found = Some([Part::Settings].into_iter().collect());
+        source.parts = PartSet::all();
+        source.parts.remove(Part::Settings);
+        fewer.go(Screen::new(Stage::Another, Some(pid.clone())));
+        fewer.reopen(&lid);
+        fewer.source_mut(&lid).unwrap().sizes = Some(ImportSurvey::default());
+        fewer.set_selected(&lid, &key_of(&l, "hoplite"), false);
+        assert_eq!(fewer.source(&lid).unwrap().sizes, None);
+        // Nor picking the place it already has
+        let same = key_of(&l, "lunar-12111");
+        assert!(fewer.set_main(&lid, &same, Some(2)).is_none());
+        assert!(fewer.back());
+        let survival = pick(fewer.source(&pid).unwrap(), &p, "survival");
+        assert_eq!(survival.main, Some(2));
+
+        // Until an edit turns something back on: leaving with Back counts as
+        // much as Next, and only one of the two ends up in the version
+        skipped.go(Screen::new(Stage::Another, Some(pid.clone())));
+        skipped.reopen(&lid);
+        skipped.source_mut(&lid).unwrap().parts = PartSet::all();
+        assert!(skipped.back());
+        assert_eq!(had(&skipped), Some(2));
+        let survival = pick(skipped.source(&pid).unwrap(), &p, "survival");
+        assert_eq!(survival.main, None);
+
+        plan.source_mut(&pid).unwrap().done = true;
+        plan.settle_claims(&pid);
+        assert_eq!(had(&plan), None);
+        assert_eq!(
+            plan.finished_claims().get(&2),
+            Some(&key_of(&p, "survival"))
+        );
+    }
+
+    #[test]
+    fn undo_gives_a_version_back_within_the_launcher() {
+        let mut plan = ImportPlan::default();
+        let (l, p) = (lunar(), prism());
+        let lid = plan.open_source(&l, &items(), NOW);
+        plan.source_mut(&lid).unwrap().done = true;
+        let pid = plan.open_source(&p, &items(), NOW);
+        let (a, b) = (key_of(&p, "survival"), key_of(&p, "atm9"));
+        plan.set_main(&pid, &a, Some(2));
+        let undo = plan.set_main(&pid, &b, Some(2)).unwrap();
+        assert_eq!(undo.other, a);
+        plan.undo_main(&undo);
+        let picks = &plan.source(&pid).unwrap().picks;
+        assert_eq!(picks[&a].main, Some(2));
+        assert_eq!(picks[&b].main, None);
+
+        // Unticked while the notice was still up, it isn't ticked again
+        plan.set_selected(&pid, &b, true);
+        let undo = plan.set_main(&pid, &b, Some(2)).unwrap();
+        plan.set_selected(&pid, &b, false);
+        plan.undo_main(&undo);
+        assert!(!plan.source(&pid).unwrap().picks[&b].selected);
     }
 
     #[test]
     fn ticking_an_instance_whose_version_is_taken_makes_it_its_own() {
         let mut plan = ImportPlan::default();
         let l = lunar();
-        let id = plan.open_source(&l, &items(), Stage::Source, NOW);
+        let id = plan.open_source(&l, &items(), NOW);
         let vanilla = key_of(&l, "vanilla-12111");
         plan.source_mut(&id)
             .unwrap()
@@ -917,7 +1194,7 @@ mod tests {
         assert!(p.selected);
         assert_eq!(p.main, None);
         assert_eq!(
-            plan.claims(None).get(&2),
+            plan.claims(&id, "").get(&2),
             Some(&key_of(&l, "lunar-12111")),
             "the version keeps its first claim"
         );
@@ -967,13 +1244,13 @@ mod tests {
         let mut plan = ImportPlan::default();
         let l = lunar();
         let p = prism();
-        let lid = plan.open_source(&l, &items(), Stage::Source, NOW);
+        let lid = plan.open_source(&l, &items(), NOW);
         plan.choose_first(Some(lid.clone()));
         plan.begin_visit(&lid);
         walk_to_another(&mut plan);
         let from = plan.screen();
         // Prism, added from Lunar's "Any other launchers?"
-        let pid = plan.open_source(&p, &items(), Stage::Another, NOW);
+        let pid = plan.open_source(&p, &items(), NOW);
         plan.begin_visit(&pid);
         let prism_visit = plan.screen().visit;
         assert_eq!(plan.opener(prism_visit), Some(&from));
@@ -1010,7 +1287,7 @@ mod tests {
     fn an_edit_then_back_leaves_the_first_visits_crumb_where_it_was() {
         let mut plan = ImportPlan::default();
         let l = lunar();
-        let a = plan.open_source(&l, &items(), Stage::Source, NOW);
+        let a = plan.open_source(&l, &items(), NOW);
         plan.choose_first(Some(a.clone()));
         // Bring A from Source, reach Another
         plan.begin_visit(&a);
@@ -1036,7 +1313,7 @@ mod tests {
     fn an_unrelated_tile_never_stops_the_terrain_default() {
         let l = lunar();
         let mut plan = ImportPlan::default();
-        let id = plan.open_source(&l, &items(), Stage::Source, NOW);
+        let id = plan.open_source(&l, &items(), NOW);
         let source = plan.source_mut(&id).unwrap();
         // Screenshots switched off while terrain is still being measured
         source.parts.remove(Part::Screenshots);
@@ -1053,13 +1330,13 @@ mod tests {
         assert!(!source.terrain_pending(true, true, true));
 
         // Small terrain stays on
-        let mut small = default_source_plan(&l, &items(), &HashSet::new(), Stage::Source, NOW);
+        let mut small = default_source_plan(&l, &items(), &HashSet::new(), NOW);
         small.settle_terrain(Some(LARGE_TERRAIN_BYTES / 2));
         assert!(small.parts.contains(Part::FarTerrain));
 
         // Decided on its own tile (or the master switch): the size no
         // longer changes it, and Next no longer waits
-        let mut kept = default_source_plan(&l, &items(), &HashSet::new(), Stage::Source, NOW);
+        let mut kept = default_source_plan(&l, &items(), &HashSet::new(), NOW);
         kept.terrain_touched = true;
         assert!(!kept.terrain_pending(true, true, false));
         kept.settle_terrain(Some(3 * LARGE_TERRAIN_BYTES));
@@ -1069,14 +1346,14 @@ mod tests {
     #[test]
     fn changing_the_first_answer_forgets_unfinished_sources_only() {
         let mut plan = ImportPlan::default();
-        let l = plan.open_source(&lunar(), &items(), Stage::Source, NOW);
+        let l = plan.open_source(&lunar(), &items(), NOW);
         plan.choose_first(Some(l.clone()));
-        let p = plan.open_source(&prism(), &items(), Stage::Source, NOW);
+        let p = plan.open_source(&prism(), &items(), NOW);
         plan.choose_first(Some(p.clone()));
         assert!(plan.source(&l).is_none());
 
         plan.source_mut(&p).unwrap().done = true;
-        let l = plan.open_source(&lunar(), &items(), Stage::Source, NOW);
+        let l = plan.open_source(&lunar(), &items(), NOW);
         plan.choose_first(Some(l));
         assert!(plan.source(&p).is_some(), "a finished source stays");
     }
@@ -1091,9 +1368,9 @@ mod tests {
         let detections = vec![l.clone(), p.clone()];
         let items = items();
         let mut plan = ImportPlan::default();
-        let lid = plan.open_source(&l, &items, Stage::Source, NOW);
+        let lid = plan.open_source(&l, &items, NOW);
         plan.choose_first(Some(lid.clone()));
-        let pid = plan.open_source(&p, &items, Stage::Another, NOW);
+        let pid = plan.open_source(&p, &items, NOW);
         plan.set_features(&pid, &key_of(&p, "survival"), false);
         // Badlion 1.8.9 as an instance of its own, with features
         plan.set_selected(&lid, &key_of(&l, "badlion-189"), true);
@@ -1179,7 +1456,7 @@ mod tests {
         }
         let detections = vec![l.clone()];
         let mut plan = ImportPlan::default();
-        let id = plan.open_source(&l, &items(), Stage::Source, NOW);
+        let id = plan.open_source(&l, &items(), NOW);
         plan.choose_first(Some(id.clone()));
         plan.source_mut(&id).unwrap().done = true;
 
@@ -1207,7 +1484,7 @@ mod tests {
     fn nothing_found_left_on_copies_nothing() {
         let l = lunar();
         let mut plan = ImportPlan::default();
-        let id = plan.open_source(&l, &items(), Stage::Source, NOW);
+        let id = plan.open_source(&l, &items(), NOW);
         plan.choose_first(Some(id.clone()));
         // Only Lunar's own versions, all into OneClient's
         plan.set_selected(&id, &key_of(&l, "hoplite"), false);
@@ -1226,6 +1503,33 @@ mod tests {
         assert!(planned_imports(&plan, &detections, &items, &|_| None).is_empty());
         assert!(left_out_by_source(&plan).is_empty());
 
+        // Beside them, an instance that comes without files brings none
+        let mut beside = plan.clone();
+        beside.set_selected(&id, &key_of(&l, "hoplite"), true);
+        let source = beside.source_mut(&id).unwrap();
+        source.found = Some(found);
+        source.parts = PartSet::none();
+        source.parts.insert(Part::Replays);
+        let jobs = planned_imports(&beside, &detections, &items, &|_| None);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].parts, PartSet::none());
+
+        // Packs weren't listed, so turning off all that was leaves them too
+        let mut off = beside.clone();
+        off.source_mut(&id).unwrap().parts.insert(Part::Shaders);
+        let jobs = planned_imports(&off, &detections, &items, &|_| None);
+        assert_eq!(jobs[0].parts, PartSet::none());
+
+        // Sent to a place of its own after its list was made for one of
+        // OneClient's versions, it still brings what that list had no room for
+        let source = beside.source_mut(&id).unwrap();
+        source.parts = PartSet::all();
+        source.parts.remove(Part::Screenshots);
+        let jobs = planned_imports(&beside, &detections, &items, &|_| None);
+        let own = jobs.iter().find(|job| job.into.is_none()).unwrap();
+        assert!(own.parts.contains(Part::ModSettings));
+        assert!(!own.parts.contains(Part::Screenshots));
+
         // One part back on and it is an import again; what was never found
         // is never said to be left behind
         plan.source_mut(&id).unwrap().parts.insert(Part::Worlds);
@@ -1234,10 +1538,52 @@ mod tests {
             planned_imports(&plan, &detections, &items, &|_| None).len(),
             3
         );
+
+        // Only mods found, for an instance beside them: the main versions
+        // still hand their HUD over
+        let mut mixed = plan.clone();
+        mixed.set_selected(&id, &key_of(&l, "hoplite"), true);
+        let source = mixed.source_mut(&id).unwrap();
+        let mut mods = PartSet::none();
+        mods.insert(Part::Mods);
+        source.found = Some(mods);
+        source.parts = PartSet::all();
+        let mut with_hud = l.clone();
+        for instance in &mut with_hud.instances {
+            instance.layout.settings_dir = Some(PathBuf::from("lunar/settings/game"));
+        }
+        mixed.source_mut(&id).unwrap().huds = with_hud.instances.iter().map(import_key).collect();
+        let detections = vec![with_hud];
+        let jobs = planned_imports(&mixed, &detections, &items, &|_| None);
+        assert_eq!(jobs.iter().filter(|job| job.into.is_some()).count(), 3);
         assert_eq!(
             left_out_by_source(&plan),
             vec![(id.clone(), vec![Part::Servers, Part::Screenshots])]
         );
+    }
+
+    #[test]
+    fn an_edit_left_with_back_still_brings_what_it_added() {
+        let p = prism();
+        let mut plan = ImportPlan::default();
+        let id = plan.open_source(&p, &items(), NOW);
+        plan.choose_first(Some(id.clone()));
+        plan.set_selected(&id, &key_of(&p, "atm9"), false);
+        let source = plan.source_mut(&id).unwrap();
+        source.found = Some([Part::Settings].into_iter().collect());
+        source.parts.remove(Part::Settings);
+        source.done = true;
+
+        plan.go(Screen::new(Stage::Another, Some(id.clone())));
+        plan.reopen(&id);
+        plan.set_selected(&id, &key_of(&p, "atm9"), true);
+        assert!(plan.back());
+
+        let (detections, items) = (vec![p], items());
+        let jobs = planned_imports(&plan, &detections, &items, &|_| None);
+        let added = jobs.iter().find(|j| j.instance.id == "atm9").unwrap();
+        assert!(added.parts.contains(Part::Worlds));
+        assert!(!added.parts.contains(Part::Settings));
     }
 
     #[test]
@@ -1249,7 +1595,8 @@ mod tests {
             parts: PartSet::default(),
             terrain_touched: false,
             done: true,
-            picked_on: Stage::Source,
+            sizes: None,
+            huds: HashSet::new(),
             found: None,
         };
         let lunar = source("lunar|C:/l", ExternalLauncher::Lunar);

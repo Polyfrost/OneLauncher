@@ -3,7 +3,7 @@ use super::super::keys;
 use super::*;
 use crate::LauncherResult;
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Merges `patch` over `base`, objects key by key
 pub(super) fn merge(base: &mut Map<String, Value>, patch: &Map<String, Value>) {

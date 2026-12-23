@@ -6,7 +6,8 @@ use oneclient_content::bundles::{self, BundleArchive};
 use oneclient_content::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
 use oneclient_content::{ContentCtx, ContentError};
 use oneclient_db::dao::{
-    artifact as artifact_dao, bundle as catalog_dao, cluster_bundle as bundle_dao,
+    artifact as artifact_dao, bundle as catalog_dao, cluster_bisect as bisect_dao,
+    cluster_bundle as bundle_dao,
     cluster_feature::{self as feature_dao, FeatureState},
     cluster_flag::{self as flag_dao, ClusterFlag},
     setting_profile as profile_dao,
@@ -168,6 +169,7 @@ pub async fn enable_with_progress(
         return super::apply_bundle_java_override(state, cluster_id, true, true, Some(progress))
             .await;
     }
+    ensure_not_diagnosing(state, cluster_id).await?;
     if let Some(pending) = feature_dao::get(&ctx.db, cluster_id).await? {
         if pending.phase == "active" && cluster.takes_bundles {
             return Ok(());
@@ -365,23 +367,6 @@ async fn feature_owned_hashes(ctx: &ContentCtx, id: ClusterId) -> LauncherResult
         .collect())
 }
 
-/// The loader turning the features off would put the instance back on, when
-/// turning them on switched it: what `disable` restores, as long as the
-/// player has not added mods of their own since
-pub async fn loader_before(
-    state: &LauncherState,
-    cluster_id: ClusterId,
-) -> LauncherResult<Option<GameLoader>> {
-    let cluster = state.clusters.get(cluster_id).await?;
-    let Some(previous) = feature_dao::get(&state.services.db, cluster_id).await? else {
-        return Ok(None);
-    };
-    Ok((previous.loader_set == Some(cluster.mc_loader as i64))
-        .then_some(previous.loader_before)
-        .flatten()
-        .and_then(|loader| GameLoader::from_repr(loader as u8)))
-}
-
 pub async fn disable(state: &LauncherState, cluster_id: ClusterId) -> LauncherResult<()> {
     if state.games.is_active(cluster_id) {
         return Err(invalid(
@@ -397,6 +382,7 @@ pub async fn disable(state: &LauncherState, cluster_id: ClusterId) -> LauncherRe
         ));
     }
     ensure_idle(state, &cluster)?;
+    ensure_not_diagnosing(state, cluster_id).await?;
 
     if let Some(previous) = feature_dao::get(&state.services.db, cluster_id).await? {
         feature_dao::set_phase(&state.services.db, cluster_id, "disabling").await?;
@@ -505,8 +491,12 @@ async fn has_mods(
         .map(|artifact| artifact.cluster_file_name.to_ascii_lowercase())
         .collect();
     let mods = cluster.game_dir()?.join(ContentType::Mod.folder_name());
-    if polyio::try_exists(&mods).await? {
-        let mut entries = polyio::read_dir(mods).await?;
+    // Older Forge also loads the folder named for the game's version
+    for dir in [mods.join(&cluster.mc_version), mods] {
+        if !polyio::try_exists(&dir).await? {
+            continue;
+        }
+        let mut entries = polyio::read_dir(dir).await?;
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             let jar = name.strip_suffix(".disabled").unwrap_or(&name);
@@ -533,6 +523,16 @@ fn ensure_idle(state: &LauncherState, cluster: &Cluster) -> LauncherResult<()> {
     {
         return Err(invalid(
             "Wait for the current instance operation to finish.",
+        ));
+    }
+    Ok(())
+}
+
+/// Running mod diagnostics decide which mods are on until they finish
+async fn ensure_not_diagnosing(state: &LauncherState, cluster_id: ClusterId) -> LauncherResult<()> {
+    if bisect_dao::is_active(&state.services.db, cluster_id).await? {
+        return Err(invalid(
+            "Finish mod diagnostics before changing OneClient features.",
         ));
     }
     Ok(())

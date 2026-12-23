@@ -61,7 +61,9 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     for (id, profile) in file["profiles"].as_object().into_iter().flatten() {
         if let Some(instance) = read_profile(&base, id, profile).await
             && !instances.iter().any(|known| {
-                known.game_dir == instance.game_dir && known.mc_version == instance.mc_version
+                known.game_dir == instance.game_dir
+                    && known.mc_version == instance.mc_version
+                    && known.loader == instance.loader
             })
         {
             instances.push(instance);
@@ -75,7 +77,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         root: base,
         instances,
         problem: None,
-        settings: None,
     }))
 }
 
@@ -96,7 +97,7 @@ async fn read_profile(base: &Path, id: &str, profile: &Value) -> Option<External
                 .collect();
             base.join(parts)
         })
-        .filter(|dir| dir.is_dir())
+        // One left out of the copy from the phone is still not the default
         .unwrap_or_else(|| mc.clone());
 
     let versions_dir = mc.join("versions");

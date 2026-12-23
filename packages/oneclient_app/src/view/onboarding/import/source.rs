@@ -2,9 +2,7 @@
 //! first source, and the cards and choices other screens reuse
 
 use freya::prelude::*;
-use oneclient_core::{
-    ExternalDetection, ExternalLauncher, detect_external_folder, same_external_folder,
-};
+use oneclient_core::{ExternalDetection, ExternalLauncher, detect_external_folder};
 
 use super::frame::{FadedScroll, SCROLL_GUTTER, keyboard_ring};
 use super::plan::importable;
@@ -58,7 +56,7 @@ impl Starter {
         if !self.ready {
             return;
         }
-        plan.open_source(detection, &self.items, on, now_secs());
+        plan.open_source(detection, &self.items, now_secs());
         direction.set(Some(1.));
         plan.begin_visit(&id);
     }
@@ -117,8 +115,29 @@ fn grid_card_height() -> f32 {
 }
 
 /// Cards in rows, the last row's cards from the left like any other
-pub(crate) fn card_rows(cards: Vec<Element>) -> Vec<Element> {
-    rows_at_height(cards, grid_card_height())
+/// `cards` in rows, slim ones when there are many launchers to keep in view
+pub(crate) fn card_rows(cards: Vec<PickCard>, compact: bool) -> Vec<Element> {
+    let height = if compact {
+        SLIM_CARD_HEIGHT
+    } else {
+        grid_card_height()
+    };
+    let cards = cards
+        .into_iter()
+        .map(|card| {
+            if compact {
+                card.slim().into_element()
+            } else {
+                card.into_element()
+            }
+        })
+        .collect();
+    rows_at_height(cards, height)
+}
+
+/// Keeps more detected installs visible without shortening their names
+pub(crate) fn many_launchers(count: usize) -> bool {
+    count > 5
 }
 
 fn rows_at_height(cards: Vec<Element>, height: f32) -> Vec<Element> {
@@ -199,28 +218,19 @@ pub(crate) fn source_grid(
     let latest = played_last(sources).map(source_id);
     let nothing_found = scanned && sources.is_empty();
 
-    // Keep more detected installs visible without shortening their names.
-    let compact = sources.len() > 5;
-    let tile = |card: PickCard| {
-        if compact {
-            card.slim().into_element()
-        } else {
-            card.into_element()
-        }
-    };
-    let mut cards: Vec<Element> = sources
+    let mut cards: Vec<PickCard> = sources
         .iter()
         .map(|d| {
             let starter = starter.clone();
             let detection = (*d).clone();
             let id = source_id(d);
-            tile(launcher_card(
+            launcher_card(
                 d,
                 install_folder(d, sources),
                 highlighted.as_deref() == Some(id.as_str()),
                 latest.as_deref() == Some(id.as_str()),
                 move |()| starter.start(&detection, Stage::Source),
-            ))
+            )
         })
         .collect();
     let mut more_plan = plan;
@@ -254,12 +264,8 @@ pub(crate) fn source_grid(
                 .into_element(),
         ]
     } else {
-        cards.push(tile(find));
-        if compact {
-            rows_at_height(cards, SLIM_CARD_HEIGHT)
-        } else {
-            card_rows(cards)
-        }
+        cards.push(find);
+        card_rows(cards, many_launchers(sources.len()))
     };
 
     let mut fresh_plan = plan;
@@ -1070,10 +1076,7 @@ pub(crate) fn pick_launcher_folder(
             return;
         };
         // The same install picked by hand is the one already listed
-        let known = listed
-            .iter()
-            .find(|d| same_external_folder(&d.root, &detection.root))
-            .cloned();
+        let known = listed.iter().find(|d| d.covers(&detection)).cloned();
         let detection = match known {
             Some(known) => known,
             None => {
@@ -1198,7 +1201,6 @@ mod tests {
             root: PathBuf::from("x"),
             instances,
             problem: None,
-            settings: None,
         }
     }
 

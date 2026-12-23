@@ -1,7 +1,7 @@
 use freya::prelude::*;
 use oneclient_core::ExternalInstance;
 
-use super::{ImportKey, ImportPlan, SourceId, Toast, bottom_reserve, keyboard_ring};
+use super::{ImportKey, ImportPlan, SourceId, Toast, bottom_reserve, count_text, keyboard_ring};
 use crate::components::{Icon, IconType};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
@@ -195,7 +195,11 @@ impl Destination {
         }
         let mods = self.instance.hints.mods;
         if mods > 0 {
-            notes.push(tf("oneclient.onboarding.import.card.main_mods", &[&mods]));
+            notes.push(count_text(
+                mods,
+                "oneclient.onboarding.import.card.main_mods.one",
+                "oneclient.onboarding.import.card.main_mods.other",
+            ));
         }
         if self.instance.mc_version != version {
             notes.push(tf(
@@ -232,14 +236,13 @@ impl Destination {
             let names = self.names.clone();
             move |e: Event<PressEventData>| {
                 e.stop_propagation();
-                let before = plan.peek().clone();
-                let displaced = plan.write().set_main(&source, &key, main);
-                if let Some(other) = displaced
-                    && let Some((_, name)) = names.iter().find(|(k, _)| *k == other)
+                let undo = plan.write().set_main(&source, &key, main);
+                if let Some(undo) = undo
+                    && let Some((_, name)) = names.iter().find(|(k, _)| *k == undo.other)
                 {
                     toast.set(Some(Toast {
                         text: tf("oneclient.onboarding.import.card.now_separate", &[name]),
-                        undo: before,
+                        undo,
                     }));
                 }
                 menu.set(None);

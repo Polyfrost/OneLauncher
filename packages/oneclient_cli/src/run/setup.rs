@@ -319,10 +319,7 @@ async fn detections(from: Option<PathBuf>) -> anyhow::Result<Vec<ExternalDetecti
                     root.display()
                 )
             })?;
-        if !found
-            .iter()
-            .any(|detection| oneclient_core::same_external_folder(&detection.root, &extra.root))
-        {
+        if !found.iter().any(|detection| detection.covers(&extra)) {
             found.push(extra);
         }
     }
@@ -551,7 +548,7 @@ async fn import_external(
         let mut replacements: Vec<(ProviderId, String, String)> = Vec::new();
         let flagged = screened
             .iter()
-            .find(|screened| screened.game_dir == instance.game_dir)
+            .find(|screened| screened.key == instance.key())
             .map(|screened| screened.flagged.as_slice())
             .unwrap_or_default();
         for item in flagged {

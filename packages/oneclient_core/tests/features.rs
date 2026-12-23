@@ -16,7 +16,9 @@ use oneclient_core::clusters::features::{
     self, BundleSelection, FeatureSupport, UnsupportedReason,
 };
 use oneclient_core::clusters::{Cluster, ClusterUpdate, CreateClusterOptions};
-use oneclient_db::dao::{artifact, cluster_bundle, cluster_feature, setting_profile};
+use oneclient_db::dao::{
+    artifact, cluster_bisect, cluster_bundle, cluster_feature, setting_profile,
+};
 use oneclient_db::models::ClusterKind;
 
 const VERSION: &str = "1.21.1";
@@ -351,10 +353,36 @@ async fn vanilla_loader_round_trips_and_built_in_is_always_on() {
         state.clusters.get(vanilla.id).await.unwrap().mc_loader,
         GameLoader::Fabric
     );
+    // Mod diagnostics own the mods and the loader until they finish
+    let db = &state.services.db;
+    cluster_bisect::start(db, vanilla.id, &[], "")
+        .await
+        .unwrap();
+    assert!(features::disable(&state, vanilla.id).await.is_err());
+    assert_eq!(
+        state.clusters.get(vanilla.id).await.unwrap().mc_loader,
+        GameLoader::Fabric
+    );
+    cluster_bisect::end(db, vanilla.id).await.unwrap();
     features::disable(&state, vanilla.id).await.unwrap();
     assert_eq!(
         state.clusters.get(vanilla.id).await.unwrap().mc_loader,
         GameLoader::Vanilla
+    );
+
+    // A mod put in the version's own folder since still needs the loader
+    features::enable(&state, vanilla.id, BundleSelection::Defaults)
+        .await
+        .unwrap();
+    let folder = vanilla.game_dir().unwrap().join("mods").join(VERSION);
+    polyio::create_dir_all(&folder).await.unwrap();
+    polyio::write(folder.join("mine.jar"), b"mod")
+        .await
+        .unwrap();
+    features::disable(&state, vanilla.id).await.unwrap();
+    assert_eq!(
+        state.clusters.get(vanilla.id).await.unwrap().mc_loader,
+        GameLoader::Fabric
     );
 
     let builtin = instance(

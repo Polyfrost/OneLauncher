@@ -413,6 +413,16 @@ pub async fn copy_content_state(pool: &SqlitePool, from: i64, to: i64) -> Result
         SELECT ?, hash, provider, project_id, installed_version_id, installed_version_name, latest_version_id, latest_version_name, display_name, checked_at, skipped FROM browser_package_updates WHERE cluster_id = ?"#,
         r#"INSERT INTO release_migration_waitlist (target_cluster_id, provider, project_id, content_type, source_hash, display_name, added_at, expires_at, enabled)
         SELECT ?, provider, project_id, content_type, source_hash, display_name, added_at, expires_at, enabled FROM release_migration_waitlist WHERE target_cluster_id = ?"#,
+        // Which mods and settings the features brought, so they can be turned
+        // off in the copy too. The copy has its own settings profile
+        r#"INSERT INTO cluster_feature_state (cluster_id, java_before, java_set, java_profile, loader_before, loader_version_before, loader_set, stage_before, phase)
+        SELECT ?1, java_before, java_set, CASE WHEN java_profile IS NOT NULL THEN (SELECT setting_profile_name FROM clusters WHERE id = ?1) END, loader_before, loader_version_before, loader_set, stage_before, phase FROM cluster_feature_state WHERE cluster_id = ?2"#,
+        r#"INSERT INTO cluster_feature_existing_artifacts (cluster_id, hash, enabled)
+        SELECT ?, hash, enabled FROM cluster_feature_existing_artifacts WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_feature_displaced_packages (cluster_id, bundle_name, package_id, previous_override)
+        SELECT ?, bundle_name, package_id, previous_override FROM cluster_feature_displaced_packages WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_feature_bundle_names (cluster_id, name)
+        SELECT ?, name FROM cluster_feature_bundle_names WHERE cluster_id = ?"#,
     ] {
         sqlx::query(statement)
             .bind(to)
@@ -434,6 +444,43 @@ mod tests {
             .expect("in-memory sqlite");
         sqlx::migrate!().run(&pool).await.expect("migrations run");
         pool
+    }
+
+    #[tokio::test]
+    async fn a_copy_knows_what_its_features_brought() {
+        use crate::dao::cluster_feature as feature;
+        let pool = pool().await;
+        let source = seed(&pool, "1.21.1", "source").await;
+        let copy = seed(&pool, "1.21.1", "copy").await;
+        let state = feature::FeatureState {
+            java_before: None,
+            java_set: None,
+            java_profile: Some("source".into()),
+            loader_before: Some(0),
+            loader_version_before: None,
+            loader_set: Some(1),
+            stage_before: None,
+            phase: String::new(),
+        };
+        feature::begin(&pool, source.id, &state).await.unwrap();
+        feature::record_bundle(&pool, source.id, "HUD")
+            .await
+            .unwrap();
+        feature::set_phase(&pool, source.id, "active")
+            .await
+            .unwrap();
+
+        copy_content_state(&pool, source.id, copy.id).await.unwrap();
+
+        let copied = feature::get(&pool, copy.id).await.unwrap().unwrap();
+        assert_eq!(copied.phase, "active");
+        assert_eq!(copied.loader_before, Some(0));
+        // Never the source's own settings
+        assert_ne!(copied.java_profile.as_deref(), Some("source"));
+        assert_eq!(
+            feature::bundle_names(&pool, copy.id).await.unwrap(),
+            ["HUD"]
+        );
     }
 
     async fn seed(pool: &SqlitePool, mc_version: &str, folder: &str) -> ClusterRow {

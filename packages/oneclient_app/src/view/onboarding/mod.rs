@@ -50,13 +50,13 @@ use crate::hooks::{
 use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, entrance_motion_layer};
-use oneclient_core::MigrationSource;
+use oneclient_core::{ExternalLauncher, MigrationSource};
 
 /// Which optional steps this run shows
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OnboardingFlow {
-    /// OneClient's own earlier install (or a bare `.minecraft` when no
-    /// launcher with profiles was found)
+    /// OneClient's own earlier install, or a bare `.minecraft` without the
+    /// Minecraft Launcher's profiles
     pub migration: bool,
     /// Profiles from other launchers to bring over
     pub imports: bool,
@@ -65,13 +65,16 @@ pub struct OnboardingFlow {
 pub(crate) fn use_onboarding_flow() -> OnboardingFlow {
     let migration_query = use_migration();
     let imports_query = use_external_launchers();
-    let imports =
-        external_launchers(&imports_query).is_some_and(|found| !import_sources(found).is_empty());
+    let minecraft = external_launchers(&imports_query).is_some_and(|found| {
+        import_sources(found)
+            .iter()
+            .any(|source| source.launcher == ExternalLauncher::MinecraftLauncher)
+    });
     // The import step lists the Minecraft Launcher's profiles itself, so the
     // plain folder copy is only the fallback
     let migration = migration_detection(&migration_query).is_some_and(|detection| {
         !detection.instances.is_empty()
-            && (detection.source != MigrationSource::Vanilla || !imports)
+            && (detection.source != MigrationSource::Vanilla || !minecraft)
     });
     // Manual folder selection is available even when the scan finds nothing.
     OnboardingFlow {
@@ -127,6 +130,17 @@ pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
     slide_in(direction, content)
 }
 
+/// When the current screen came in. A card built long after that (the window
+/// was resized, a search was cleared) is simply there instead of arriving
+#[derive(Clone, Copy)]
+pub(crate) struct ScreenArrival(std::time::Instant);
+
+impl ScreenArrival {
+    pub(crate) fn just_now(self) -> bool {
+        self.0.elapsed() < std::time::Duration::from_millis(500)
+    }
+}
+
 /// The same entrance for pages inside a step (the import step's screens);
 /// remount it with a new key to play it again
 #[derive(PartialEq)]
@@ -138,6 +152,7 @@ pub(crate) struct StageSlide {
 impl Component for StageSlide {
     fn render(&self) -> impl IntoElement {
         let direction = use_hook(|| self.direction);
+        use_hook(|| provide_context(ScreenArrival(std::time::Instant::now())));
         slide_in(direction, self.content.clone())
     }
 }
@@ -212,6 +227,9 @@ const DETAILS_PAD_LEFT: f32 = 24.;
 const DETAILS_PAD_RIGHT: f32 = 80.;
 /// The buttons' own space at either side
 const NAV_INSET: f32 = 40.;
+/// Either side of a step on narrow windows: the import step's column
+const COMPACT_LEFT: f32 = 28.;
+const COMPACT_RIGHT: f32 = 44.;
 
 /// A step whose column, buttons included, is at most `max` wide beside the illustration
 pub(crate) fn onboarding_page_capped(
@@ -234,7 +252,7 @@ pub(crate) fn onboarding_page_capped(
                 rect()
                     .vertical()
                     .width(Size::fill())
-                    .padding(Gaps::new(16., 40., 20., 40.))
+                    .padding(Gaps::new(16., COMPACT_RIGHT, 20., COMPACT_LEFT))
                     .child(content),
             )
             .into_element()
@@ -294,6 +312,7 @@ pub(crate) fn onboarding_page_capped(
             rect()
                 .width(Size::fill())
                 .height(Size::px(1.))
+                .margin(Gaps::new(0., 0., 16., 0.))
                 .background(colors::component_border())
                 .into_element()
         }))
@@ -355,7 +374,16 @@ pub(crate) fn onboarding_nav_action(
         .main_align(Alignment::End)
         .cross_align(Alignment::Center)
         .spacing(12.)
-        .padding(Gaps::new(0., NAV_INSET, 32., NAV_INSET))
+        .padding(Gaps::new(
+            0.,
+            if onboarding_compact() {
+                COMPACT_RIGHT
+            } else {
+                NAV_INSET
+            },
+            if onboarding_dense() { 20. } else { 32. },
+            NAV_INSET,
+        ))
         .maybe_child(back.map(|route| {
             Button::new()
                 .secondary()
@@ -488,22 +516,24 @@ pub(crate) fn version_chip(
 }
 
 pub(crate) fn step_heading(title: &str, subtitle: &str) -> impl IntoElement {
+    // The import step's heading, so steps keep their shape
+    let dense = onboarding_dense();
     rect()
         .vertical()
         .width(Size::fill())
-        .spacing(8.)
+        .spacing(if dense { 4. } else { 8. })
         .child(
             label()
                 .text(title.to_string())
-                .font_size(text_size(36.))
+                .font_size(text_size(if dense { 24. } else { 36. }))
                 .font_weight(FontWeight::BOLD)
                 .color(colors::fg_primary()),
         )
         .child(
             label()
                 .text(subtitle.to_string())
-                .font_size(text_size(16.))
-                .color(colors::fg_secondary()),
+                .font_size(text_size(if dense { 13. } else { 16. }))
+                .color(colors::fg_secondary_readable()),
         )
         .into_element()
 }

@@ -94,7 +94,6 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         root: root.to_path_buf(),
         instances,
         problem: None,
-        settings: None,
     }))
 }
 
@@ -165,9 +164,9 @@ async fn read_profile(
 
     let game_dir = profile["gameDir"]
         .as_str()
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_dir())
-        .unwrap_or_else(|| root.to_path_buf());
+        .filter(|dir| !dir.trim().is_empty())
+        // One that isn't there now is still not the default folder
+        .map_or_else(|| root.to_path_buf(), PathBuf::from);
 
     let builtin_icon = profile["icon"]
         .as_str()

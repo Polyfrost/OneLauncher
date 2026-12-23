@@ -144,7 +144,7 @@ pub fn marker(selected: bool, checkbox: bool) -> Element {
             if selected {
                 colors::brand()
             } else {
-                colors::control_border()
+                colors::control_outline()
             },
         ))
         .maybe_child(selected.then(|| {
@@ -307,7 +307,7 @@ pub fn cell_card(card: CellCard) -> Element {
                         .font_size(text_size(12.))
                         .line_height(1.4)
                         .max_lines(3)
-                        .color(colors::fg_secondary()),
+                        .color(colors::fg_secondary_readable()),
                 ),
         )
         .maybe_child(meta.map(|meta| {
@@ -315,7 +315,7 @@ pub fn cell_card(card: CellCard) -> Element {
                 .text(meta)
                 .font_size(text_size(11.))
                 .max_lines(1)
-                .color(colors::fg_secondary())
+                .color(colors::fg_secondary_readable())
                 .into_element()
         }))
         .into_element();

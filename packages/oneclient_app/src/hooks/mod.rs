@@ -122,7 +122,7 @@ pub use queries::{
 pub use queries::{external_launchers, use_external_launchers};
 pub use queries::{feature_support, import_survey, use_import_feature_support, use_import_survey};
 pub use queries::{import_screening, use_import_screening, use_modpack_header};
-pub(crate) use queries::{take_bundles, use_feature_support, use_folder_watch};
+pub(crate) use queries::{setting_up_title, take_bundles, use_feature_support, use_folder_watch};
 
 use crate::chat::{ChatInbox, ChatRoster, ChatThread};
 use crate::notifications::NotificationSnapshot;

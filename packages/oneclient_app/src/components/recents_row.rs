@@ -73,7 +73,14 @@ impl Component for RecentsRow {
         // engine reuse a card's cached area freezing survivors at pre-resize widths
         let items = intro_items(sorted.len());
 
-        let display = sorted.into_iter().take(slots).collect::<Vec<_>>();
+        // The instance shown above keeps a card, even when newer ones fill the row
+        let active = *use_active_cluster_id().read();
+        let chosen = sorted.iter().position(|c| Some(c.id) == active);
+        let mut display = sorted;
+        if let Some(at) = chosen.filter(|at| slots > 0 && *at >= slots) {
+            display.swap(slots - 1, at);
+        }
+        display.truncate(slots);
 
         let intro = use_animation_with_dependencies(&items, |conf, items| {
             conf.on_creation(OnCreation::Run);

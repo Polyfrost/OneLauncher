@@ -7,17 +7,17 @@ use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::view::onboarding::import::FadedScroll;
+use crate::view::onboarding::import::{FadedScroll, SCROLL_GUTTER};
 use crate::view::onboarding::{
-    onboarding_compact, onboarding_illustration, onboarding_slide, step_heading,
+    DETAILS_PAD_RIGHT, onboarding_compact, onboarding_illustration, onboarding_slide, step_heading,
 };
 
 /// The review column's widest, and its right edge's distance from the
 /// window on wide windows; Back/Finish line up with it
-const COLUMN_MAX: f32 = 760. + 104.;
-const COLUMN_RIGHT: f32 = 80.;
+const COLUMN_MAX: f32 = 760. + 24. + COLUMN_RIGHT;
+const COLUMN_RIGHT: f32 = DETAILS_PAD_RIGHT - GUTTER;
 /// Keeps the scrollbar off the cards
-const GUTTER: f32 = 12.;
+const GUTTER: f32 = SCROLL_GUTTER;
 
 pub(super) struct SummaryView<'a> {
     pub items: &'a [ClusterBundles],
@@ -379,7 +379,7 @@ fn summary_section(title: &str, note: Option<&str>, rows: Vec<Element>) -> impl 
                 .text(title.to_string())
                 .font_size(text_size(13.))
                 .font_weight(FontWeight::SEMI_BOLD)
-                .color(colors::fg_secondary()),
+                .color(colors::fg_primary()),
         )
         .maybe_child(note.map(|text| {
             label()
@@ -424,7 +424,7 @@ fn import_line(label_text: &str, value: &str) -> Element {
                 .text(value.to_string())
                 .font_size(text_size(13.5))
                 .font_weight(FontWeight::MEDIUM)
-                .max_width(Size::percent(55.))
+                .max_width(Size::percent(68.))
                 .text_align(TextAlign::End)
                 .color(colors::fg_primary()),
         )

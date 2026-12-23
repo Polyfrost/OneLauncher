@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use oneclient_common::domain::{ContentType, GameLoader};
@@ -16,8 +16,8 @@ use crate::clusters::modpack::{ModpackSource, PreparedModpack, kind_for, prepare
 use crate::state::LauncherState;
 use crate::{LauncherError, LauncherResult};
 
-use super::ExternalInstance;
 use super::import::{ModJar, hash_mod_files, list_mods_in, mod_files_stamp};
+use super::{ExternalInstance, InstanceKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlaggedImportMod {
@@ -44,7 +44,8 @@ pub struct UnpublishedFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenedInstance {
-    pub game_dir: PathBuf,
+    /// The instance's own, or the modpack file with no name
+    pub key: InstanceKey,
     pub name: String,
     pub mc_version: String,
     pub flagged: Vec<FlaggedImportMod>,
@@ -157,7 +158,7 @@ async fn screen_instance(
 ) -> ScreenedInstance {
     let files = list_mods_in(&instance.content_dir(ContentType::Mod)).await;
     let mut screened = ScreenedInstance {
-        game_dir: instance.game_dir.clone(),
+        key: instance.key(),
         name: instance.name.clone(),
         mc_version: instance.mc_version.clone(),
         flagged: Vec::new(),
@@ -231,7 +232,7 @@ pub async fn screen_modpack_file(
     let manifest = &prepared.manifest;
 
     let mut screened = ScreenedInstance {
-        game_dir: path.to_path_buf(),
+        key: (path.to_path_buf(), String::new()),
         name: prepared.instance_name.clone(),
         mc_version: manifest.mc_version.clone(),
         flagged: Vec::new(),
@@ -514,7 +515,7 @@ mod tests {
 
     fn jar(name: &str, enabled: bool) -> ModJar {
         ModJar {
-            path: PathBuf::from(name),
+            path: name.into(),
             name: name.to_string(),
             enabled,
             hash: format!("sha-{name}"),

@@ -372,7 +372,9 @@ pub async fn install_package_from_bundle(
             let version =
                 resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
 
-            let (artifact, _, _) = PackageStore::install_to_cluster_recording_link(
+            // The caller holds the mutation guard for the whole bundle; a
+            // second one here would wait behind any queued writer for good
+            let (artifact, _, _) = PackageStore::install_to_cluster_inner(
                 *provider,
                 &project,
                 &version,
@@ -380,6 +382,8 @@ pub async fn install_package_from_bundle(
                 skip_compatibility,
                 false,
                 Some(&meta),
+                false,
+                false,
                 child,
                 ctx,
             )

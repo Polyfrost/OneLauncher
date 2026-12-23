@@ -98,8 +98,6 @@ pub async fn read_jar_manifest(jar: &Path) -> JarManifest {
     out
 }
 
-/// Mods can carry a `pack.mcmeta` and old ones ship as `.zip`, so a zip only
-/// counts as a pack when nothing in it could be a mod or a data pack
 #[tracing::instrument(level = "debug", fields(archive = %archive.display()))]
 pub async fn is_resource_pack_zip(archive: &Path) -> bool {
     if !archive

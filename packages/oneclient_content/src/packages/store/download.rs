@@ -49,8 +49,6 @@ pub(crate) async fn cached_copy(hash: &str, ctx: &ContentCtx) -> ContentResult<C
     Ok(CachedCopy::Damaged(cached))
 }
 
-/// The type is stored once per file, so a pack that was filed as a mod would
-/// stay one wherever it is added again
 pub(super) async fn refile_pack(row: ArtifactRow, ctx: &ContentCtx) -> ContentResult<ArtifactRow> {
     if row.content_type != ContentType::Mod as i64
         || !local_manifest::is_resource_pack_zip(&artifact_absolute_path(&row.path)?).await
@@ -59,7 +57,7 @@ pub(super) async fn refile_pack(row: ArtifactRow, ctx: &ContentCtx) -> ContentRe
     }
 
     tracing::info!(file = %row.file_name, "filing a resource pack that was stored as a mod");
-    Ok(artifact_dao::insert_artifact(
+    let row = artifact_dao::insert_artifact(
         &ctx.db,
         &row.hash,
         ContentType::ResourcePack as i64,
@@ -67,7 +65,11 @@ pub(super) async fn refile_pack(row: ArtifactRow, ctx: &ContentCtx) -> ContentRe
         &row.file_name,
         row.size_bytes,
     )
-    .await?)
+    .await?;
+    if let Err(err) = super::record_manifest(&row, ContentType::ResourcePack, ctx).await {
+        tracing::debug!("could not read {} for metadata: {err}", row.file_name);
+    }
+    Ok(row)
 }
 
 /// What a file is downloaded for. Modrinth reads it from the
@@ -301,7 +303,7 @@ pub async fn download_external(
         cached_copy(&hash, ctx).await?
     };
     if let CachedCopy::Intact(row) = cached {
-        return Ok(row);
+        return refile_pack(row, ctx).await;
     }
 
     let dest = cache_file_path(

@@ -210,7 +210,7 @@ async fn packs_added_as_mods_are_filed_as_packs_and_mods_stay_mods() {
         ),
         (
             "g jar without a manifest.jar",
-            &[meta, TEXTURE],
+            &[meta, TEXTURE, ("pack.png", PNG)],
             ContentType::Mod,
         ),
     ];
@@ -258,6 +258,13 @@ async fn adding_a_pack_again_moves_it_out_of_mods() {
             .execute(&state.services.db)
             .await
             .unwrap();
+        sqlx::query(
+            "UPDATE package_metadata SET summary = '', icon_url = NULL WHERE project_id = ?",
+        )
+        .bind(&row.hash)
+        .execute(&state.services.db)
+        .await
+        .unwrap();
         let name = "Cobweb Outline.zip".to_string();
         assert_eq!(
             types_of(&state, &cluster).await,
@@ -290,6 +297,13 @@ async fn adding_a_pack_again_moves_it_out_of_mods() {
             types_of(&state, &cluster).await,
             [(name, ContentType::ResourcePack)]
         );
+        let meta = fetch_package_meta(&ctx, ProviderId::Local, std::slice::from_ref(&row.hash))
+            .await
+            .unwrap()
+            .remove(&row.hash)
+            .expect("a moved pack is described");
+        assert_eq!(meta.summary, "Water by ptil");
+        assert_eq!(icon_bytes(meta.icon_url.as_deref().unwrap()), PNG);
         materialize().await;
         assert!(in_packs.exists());
         assert!(!in_mods.exists());

@@ -385,6 +385,8 @@ pub async fn disable(state: &LauncherState, cluster_id: ClusterId) -> LauncherRe
     ensure_not_diagnosing(state, cluster_id).await?;
 
     if let Some(previous) = feature_dao::get(&state.services.db, cluster_id).await? {
+        // Before the switch-off is recorded, which every launch would then retry
+        super::modpack_import::check_imported(&cluster).await?;
         feature_dao::set_phase(&state.services.db, cluster_id, "disabling").await?;
         return release(state, &cluster, &previous).await;
     }
@@ -426,6 +428,9 @@ async fn release(
         .await?
         .into_iter()
         .collect();
+    for name in owners.iter().filter(|name| feature_bundle(name)) {
+        super::modpack_import::keep_for_packs(cluster, name, &ctx).await?;
+    }
     for hash in feature_owned_hashes(&ctx, id).await? {
         bundles::unlink_feature_artifact(id, &hash, &ctx).await?;
     }

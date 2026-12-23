@@ -47,10 +47,14 @@ async fn instance(
 }
 
 async fn bundle(state: &LauncherState, files: Vec<BundleFile>) {
+    named_bundle(state, BUNDLE, files).await;
+}
+
+async fn named_bundle(state: &LauncherState, name: &str, files: Vec<BundleFile>) {
     oneclient_core::dev::seed_bundle_archive(
         state,
         BundleManifest {
-            name: BUNDLE.into(),
+            name: name.into(),
             version_id: "1".into(),
             category: "test".into(),
             mc_version: VERSION.into(),
@@ -66,7 +70,7 @@ async fn bundle(state: &LauncherState, files: Vec<BundleFile>) {
 
     let archive = oneclient_common::paths::data_dir()
         .unwrap()
-        .join(format!("bundles/{BUNDLE}.mrpack"));
+        .join(format!("bundles/{name}.mrpack"));
     write_zip(
         &archive,
         &[
@@ -325,10 +329,157 @@ async fn turning_features_offline_off_preserves_preexisting_links_and_edited_fil
 }
 
 #[tokio::test]
+async fn installing_one_bundle_keeps_player_mods_and_owns_only_new_links() {
+    let _fixtures = FIXTURES.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = instance(&state, "Mine", GameLoader::Fabric, ClusterKind::Modded).await;
+    let db = &state.services.db;
+    let ctx = state.services.content();
+    let mine = cached_mod(&state, "mine.jar", b"player bytes").await;
+    artifact::link_cluster_artifact(db, cluster.id, hash(&mine), "mine.jar")
+        .await
+        .unwrap();
+    bundle(&state, vec![mine.clone()]).await;
+    features::enable(&state, cluster.id, BundleSelection::Defaults)
+        .await
+        .unwrap();
+
+    let install = || {
+        oneclient_content::bundles::install_bundle(cluster.id, BUNDLE, true, &state.bundles, &ctx)
+    };
+    assert!(install().await.unwrap().is_empty());
+    let tracked = || cluster_bundle::get_bundle_tracked(db, cluster.id, hash(&mine));
+    assert!(tracked().await.unwrap().is_none(), "still the player's");
+
+    // Deleted by the player and brought back by the bundle: OneClient's now
+    artifact::unlink_cluster_artifact(db, cluster.id, hash(&mine))
+        .await
+        .unwrap();
+    assert_eq!(install().await.unwrap(), [hash(&mine).to_string()]);
+    assert!(tracked().await.unwrap().is_some());
+    features::disable(&state, cluster.id).await.unwrap();
+    assert!(
+        artifact::get_cluster_artifact(db, cluster.id, hash(&mine))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_download_links_none_of_the_new_files() {
+    let _fixtures = FIXTURES.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = instance(&state, "Partial", GameLoader::Fabric, ClusterKind::Modded).await;
+    bundle(&state, vec![]).await;
+    features::enable(&state, cluster.id, BundleSelection::Defaults)
+        .await
+        .unwrap();
+
+    let ready = cached_mod(&state, "ready.jar", b"ready bytes").await;
+    let mut missing = ready.clone();
+    missing.path = "mods/library.jar".into();
+    if let BundleFileKind::External { file, .. } = &mut missing.kind {
+        file.name = "library.jar".into();
+        file.sha1 = polyio::sha1_bytes(b"never served");
+    }
+    bundle(&state, vec![ready.clone(), missing]).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let _ = oneclient_content::bundles::install_cluster_bundles(
+        cluster.id,
+        &state.bundles,
+        None,
+        &state.services.content(),
+        Some(deadline),
+    )
+    .await;
+    assert!(
+        artifact::get_cluster_artifact(&state.services.db, cluster.id, hash(&ready))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_second_bundles_copy_of_a_mod_is_not_needed() {
+    let _fixtures = FIXTURES.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = instance(&state, "Twice", GameLoader::Fabric, ClusterKind::Modded).await;
+    let with_id = |mut file: BundleFile| {
+        if let BundleFileKind::External { id, .. } = &mut file.kind {
+            *id = Some("shared-mod".into());
+        }
+        file
+    };
+    let first = with_id(cached_mod(&state, "first.jar", b"first bytes").await);
+    let mut second = first.clone();
+    if let BundleFileKind::External { file, .. } = &mut second.kind {
+        file.name = "second.jar".into();
+        file.sha1 = polyio::sha1_bytes(b"gone from the server");
+    }
+    bundle(&state, vec![first.clone()]).await;
+    named_bundle(&state, "Second fixture", vec![second]).await;
+    features::enable(&state, cluster.id, BundleSelection::Defaults)
+        .await
+        .unwrap();
+    let linked = artifact::list_cluster_artifacts_detailed(&state.services.db, cluster.id)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].hash, hash(&first));
+}
+
+#[tokio::test]
+async fn a_feature_mod_an_added_pack_relies_on_stays_with_the_pack() {
+    let _fixtures = FIXTURES.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = instance(&state, "Packed", GameLoader::Fabric, ClusterKind::Modded).await;
+    let library = cached_mod(&state, "library.jar", b"library bytes").await;
+    bundle(&state, vec![library.clone()]).await;
+    features::enable(&state, cluster.id, BundleSelection::Defaults)
+        .await
+        .unwrap();
+
+    let pack = "modpack:file:pack";
+    let list = serde_json::json!([{
+        "bundle_name": pack,
+        "name": "Pack",
+        "version": "1",
+        "wanted": [{ "sha1": hash(&library), "package_id": "library", "version_id": "1" }],
+    }]);
+    let data = cluster.dir().unwrap().join(".oneclient");
+    tokio::fs::create_dir_all(&data).await.unwrap();
+    tokio::fs::write(data.join("modpacks.json"), list.to_string())
+        .await
+        .unwrap();
+    // Which files the packs rely on can't be read: nothing may go
+    tokio::fs::write(data.join("modpacks.json"), "{damaged")
+        .await
+        .unwrap();
+    assert!(features::disable(&state, cluster.id).await.is_err());
+    let left = cluster_feature::get(&state.services.db, cluster.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(left.phase, "active", "still plays as before");
+    tokio::fs::write(data.join("modpacks.json"), list.to_string())
+        .await
+        .unwrap();
+    features::disable(&state, cluster.id).await.unwrap();
+    let kept = cluster_bundle::get_bundle_tracked(&state.services.db, cluster.id, hash(&library))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.bundle_name.as_deref(), Some(pack));
+}
+
+#[tokio::test]
 async fn vanilla_loader_round_trips_and_built_in_is_always_on() {
     let _fixtures = FIXTURES.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    bundle(&state, vec![]).await;
+    let shipped = cached_mod(&state, "parked.jar", b"parked bytes").await;
+    bundle(&state, vec![shipped.clone()]).await;
     let vanilla = instance(
         &state,
         "Vanilla instance",
@@ -364,7 +515,21 @@ async fn vanilla_loader_round_trips_and_built_in_is_always_on() {
         GameLoader::Fabric
     );
     cluster_bisect::end(db, vanilla.id).await.unwrap();
+    // A feature mod the player switched off, as a launch leaves it
+    oneclient_content::packages::PackageStore::set_artifact_enabled_to(
+        vanilla.id,
+        hash(&shipped),
+        false,
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+    let mods = vanilla.game_dir().unwrap().join("mods");
+    polyio::create_dir_all(&mods).await.unwrap();
+    let parked = mods.join("parked.jar.disabled");
+    polyio::write(&parked, b"parked bytes").await.unwrap();
     features::disable(&state, vanilla.id).await.unwrap();
+    assert!(!parked.exists());
     assert_eq!(
         state.clusters.get(vanilla.id).await.unwrap().mc_loader,
         GameLoader::Vanilla

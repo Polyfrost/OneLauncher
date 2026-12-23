@@ -196,6 +196,9 @@ fn items_in(part: Part, location: &Path) -> Vec<String> {
                 "xaero" => vec![location.join("world-map"), location.join("minimap")],
                 "journeymap" => vec![location.join("data/sp"), location.join("data/mp")],
                 "voxelmap" => vec![location.join("cache")],
+                "wwaypoints" => vec![location.join("worlds")],
+                // One folder per version of its cache
+                "wworldmap" => entries(location).iter().map(|e| e.path()).collect(),
                 ".voxy" if location.join("saves").is_dir() => vec![location.join("saves")],
                 "mamiyaotaru" => vec![location.join("voxelmap")],
                 _ => vec![location.to_path_buf()],
@@ -364,23 +367,19 @@ fn count_part(part: Part, instances: &[ExternalInstance]) -> Option<PartFinding>
                 for location in part.locations(instance) {
                     let items = items_in(part, &location);
                     has |= !items.is_empty();
-                    for item in items {
-                        if seen.insert(item) && part == Part::Other {
-                            let name = other_name(instance, &location);
-                            if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-                                names.push(name);
-                            }
+                    if part != Part::Other {
+                        seen.extend(items);
+                    } else if !items.is_empty() {
+                        // Picked by name, one for every instance's copy
+                        let name = other_name(instance, &location);
+                        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                            names.push(name);
                         }
                     }
                 }
                 finding.instances += usize::from(has);
             }
-            // "Other files" are picked by name, one for every instance's copy
-            finding.count = if part == Part::Other {
-                names.len()
-            } else {
-                seen.len()
-            };
+            finding.count = seen.len() + names.len();
             names.sort_by_key(|n| n.to_ascii_lowercase());
             finding.names = names;
         }
@@ -693,6 +692,25 @@ mod tests {
         assert_eq!((terrain.count, terrain.bytes), (3, Some(30)));
         assert_eq!(survey.get(Part::Worlds).unwrap().bytes, Some(10));
         assert!(survey.get(Part::Other).is_none());
+    }
+
+    #[test]
+    fn wwaypoints_and_wworldmap_are_map_data_for_oneclient_versions_too() {
+        let tmp = tempfile_dir();
+        let instance = lunar_profile(tmp.path(), "a");
+        for file in [
+            "wwaypoints/worlds/one.example/overworld.json",
+            "wwaypoints/worlds/two.example/overworld.json",
+            "wwaypoints/config/wwaypoints.json",
+            "wworldmap/surface-cache-v5/5526e8/tile",
+        ] {
+            touch(instance.game_dir.join(file));
+        }
+        let survey = survey_blocking(&[instance], Some(&CancellationToken::new()));
+        let maps = survey.get(Part::MapData).unwrap();
+        assert_eq!((maps.count, maps.bytes), (3, Some(40)));
+        assert!(survey.get(Part::Other).is_none());
+        assert!(Part::MapData.fits_main());
     }
 
     #[test]

@@ -76,6 +76,8 @@ impl Part {
                 "XaeroWaypoints",
                 "journeymap",
                 "voxelmap",
+                "wwaypoints",
+                "wworldmap",
                 // VoxelMap before 1.13 kept its waypoints next to the mods
                 "mods/mamiyaotaru",
                 "mods/VoxelMods",
@@ -493,6 +495,9 @@ mod tests {
             assert!(!is_world_terrain(path), "{path}");
         }
         assert_eq!(Part::owning(".voxy/saves/a"), Some(Part::FarTerrain));
+        for path in ["wwaypoints/worlds/a", "wworldmap/surface-cache-v5"] {
+            assert_eq!(Part::owning(path), Some(Part::MapData));
+        }
     }
 
     #[test]

@@ -130,7 +130,8 @@ pub(crate) fn onboarding_sources(
     found: Option<Vec<ExternalDetection>>,
     extra: &[ExternalDetection],
 ) -> Vec<ExternalDetection> {
-    let mut all = found.unwrap_or_default();
+    // One that could not be read would hide the same folder picked by hand
+    let mut all = import_sources(found.unwrap_or_default());
     for added in extra {
         if !all.iter().any(|d| d.covers(added)) {
             all.push(added.clone());
@@ -498,6 +499,21 @@ mod tests {
                 ExternalLauncher::Prism,
                 ExternalLauncher::MinecraftLauncher
             ]
+        );
+    }
+
+    #[test]
+    fn a_folder_picked_by_hand_replaces_an_unreadable_detection() {
+        let picked = detection(
+            ExternalLauncher::Prism,
+            vec![instance(ExternalLauncher::Prism, "a", "1.21.4")],
+        );
+        let mut unreadable = picked.clone();
+        unreadable.instances.clear();
+        unreadable.problem = Some("locked".into());
+        assert_eq!(
+            onboarding_sources(Some(vec![unreadable]), &[picked.clone()]),
+            [picked]
         );
     }
 

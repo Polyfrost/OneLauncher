@@ -792,11 +792,12 @@ async fn import_content(
             continue;
         }
         if linked.contains(&file.hash) {
-            // The options that come along may have it picked
+            // The options that come along may have a pack picked, and an
+            // optional mod of a linked modpack arrives switched off
             let off = before
                 .iter()
                 .any(|have| have.hash == file.hash && !have.enabled);
-            if merging
+            if (merging || file.content_type == ContentType::Mod)
                 && file.enabled
                 && off
                 && let Err(err) =

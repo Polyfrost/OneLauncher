@@ -155,6 +155,7 @@ pub async fn link_artifact(
     package: &str,
 ) -> Result<bool, sqlx::Error> {
     let now = chrono::Utc::now().to_rfc3339();
+    let mut tx = pool.begin().await?;
     let result = sqlx::query(
         "INSERT INTO cluster_artifacts
          (cluster_id, hash, cluster_file_name, bundle_name, bundle_version_id, package_id, installed_at, added_at)
@@ -169,7 +170,19 @@ pub async fn link_artifact(
     .bind(package)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(result.rows_affected() == 1)
+    let linked = result.rows_affected() == 1;
+    if linked {
+        // The player's own copy of this file is gone: the new one is not theirs
+        sqlx::query(
+            "DELETE FROM cluster_feature_existing_artifacts WHERE cluster_id = ? AND hash = ?",
+        )
+        .bind(id)
+        .bind(hash)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(linked)
 }

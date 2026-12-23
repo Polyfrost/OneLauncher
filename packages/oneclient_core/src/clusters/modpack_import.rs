@@ -495,6 +495,24 @@ async fn remove_pack(
     Ok(failed)
 }
 
+/// Fails when the list of added packs can't be read
+pub(super) async fn check_imported(cluster: &Cluster) -> LauncherResult<()> {
+    read_imported_strict(cluster).await.map(|_| ())
+}
+
+/// Before a feature bundle leaves: what a pack here relies on becomes that
+/// pack's, so it stays
+pub(super) async fn keep_for_packs(
+    cluster: &Cluster,
+    bundle_name: &str,
+    content: &ContentCtx,
+) -> LauncherResult<()> {
+    let packs = read_imported_strict(cluster).await?;
+    hand_over_files(cluster, bundle_name, packs, content)
+        .await
+        .map(|_| ())
+}
+
 async fn hand_over_files(
     cluster: &Cluster,
     bundle_name: &str,

@@ -235,10 +235,14 @@ impl SourcePlan {
     }
 
     /// Distant terrain over a gigabyte starts left out (it fills in again),
-    /// until the player decides about it themselves
+    /// until the player decides about it themselves. Measured again for other
+    /// picks, it follows the new size
     pub(crate) fn settle_terrain(&mut self, bytes: Option<u64>) {
-        if !self.terrain_touched && bytes.is_some_and(|b| b > LARGE_TERRAIN_BYTES) {
-            self.parts.remove(Part::FarTerrain);
+        if !self.terrain_touched
+            && let Some(bytes) = bytes
+        {
+            self.parts
+                .set(Part::FarTerrain, bytes <= LARGE_TERRAIN_BYTES);
         }
     }
 
@@ -465,7 +469,7 @@ impl ImportPlan {
         };
         let added = on && !pick.selected;
         pick.selected = on;
-        if on && pick.main.is_some_and(|main| taken.contains_key(&main)) {
+        if added && pick.main.is_some_and(|main| taken.contains_key(&main)) {
             pick.main = None;
         }
         if added && pick.main.is_none() {
@@ -661,8 +665,10 @@ fn fitting_version(instance: &ExternalInstance, items: &[ClusterBundles]) -> Opt
         return None;
     }
     if !client
-        && (instance.launcher == ExternalLauncher::Technic
-            || !matches!(instance.loader, GameLoader::Vanilla | GameLoader::Fabric))
+        && (matches!(
+            instance.launcher,
+            ExternalLauncher::Technic | ExternalLauncher::FtbApp
+        ) || !matches!(instance.loader, GameLoader::Vanilla | GameLoader::Fabric))
     {
         return None;
     }
@@ -1118,11 +1124,12 @@ mod tests {
         let d = detection(p, vec![forge]);
         let plan = default_source_plan(&d, &items(), &HashSet::new(), NOW);
         assert_eq!(pick(&plan, &d, "pack").main, None);
-        // So is anything from Technic, which lists only packs
-        let t = ExternalLauncher::Technic;
-        let d = detection(t, vec![instance(t, "pack", "1.21.11", false, Some(1))]);
-        let plan = default_source_plan(&d, &items(), &HashSet::new(), NOW);
-        assert_eq!(pick(&plan, &d, "pack").main, None);
+        // So is anything from Technic and FTB, which list only packs
+        for t in [ExternalLauncher::Technic, ExternalLauncher::FtbApp] {
+            let d = detection(t, vec![instance(t, "pack", "1.21.11", false, Some(1))]);
+            let plan = default_source_plan(&d, &items(), &HashSet::new(), NOW);
+            assert_eq!(pick(&plan, &d, "pack").main, None);
+        }
     }
 
     #[test]
@@ -1230,6 +1237,12 @@ mod tests {
             .set_main(&source_id(&p), &key_of(&p, "survival"), Some(2))
             .unwrap();
         assert_eq!(undo.other, key_of(&l, "lunar-12111"));
+        // "Select all" leaves that choice alone
+        let keys: Vec<ImportKey> = p.instances.iter().map(import_key).collect();
+        let mut all = plan.clone();
+        all.set_all(&source_id(&p), &keys, true);
+        let prism_plan = all.source(&source_id(&p)).unwrap();
+        assert_eq!(pick(prism_plan, &p, "survival").main, Some(2));
         let had =
             |plan: &ImportPlan| pick(plan.source(&source_id(&l)).unwrap(), &l, "lunar-12111").main;
         assert_eq!(had(&plan), Some(2));
@@ -1555,6 +1568,9 @@ mod tests {
         );
         assert!(!source.parts.contains(Part::Screenshots));
         assert!(!source.terrain_pending(true, true, true));
+        // The instance with most of it was unticked
+        source.settle_terrain(Some(LARGE_TERRAIN_BYTES / 2));
+        assert!(source.parts.contains(Part::FarTerrain));
 
         // Small terrain stays on
         let mut small = default_source_plan(&l, &items(), &HashSet::new(), NOW);

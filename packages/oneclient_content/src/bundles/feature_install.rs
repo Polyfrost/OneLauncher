@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
@@ -74,37 +74,42 @@ pub async fn install_feature_bundles(
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
-    install(cluster_id, bundles, archives, progress, ctx, None).await
+    install(cluster_id, bundles, archives, None, progress, ctx, None)
+        .await
+        .map(|_| ())
 }
 
+/// `only` installs that one bundle, even one the instance does not take by
+/// itself. Links nothing until everything is downloaded, so a mod never
+/// arrives without its library. Returns the hashes it linked
 pub(super) async fn install(
     cluster_id: i64,
     bundles: &super::manager::BundlesManager,
     archives: &[BundleArchive],
+    only: Option<&str>,
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
     deadline: Option<Instant>,
-) -> ContentResult<()> {
+) -> ContentResult<Vec<String>> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let meta = bundles.download_meta(&cluster).await;
     let accepted = accepted_bundles(cluster_id, ctx).await?;
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let suppressors =
         overrides_outside_declined(cluster_id, archives, overrides.clone(), ctx).await?;
+    let present = PresentContent::load(cluster_id, ctx).await?;
+    let mut ready = Vec::new();
+    // What an earlier bundle brings is not fetched again in another version
+    let mut planned: HashSet<String> = HashSet::new();
     for archive in archives {
         let bundle = &archive.manifest.name;
         if bundle == crate::modpacks::MODPACK_BUNDLE_NAME
             || crate::modpacks::is_imported_bundle(bundle)
+            || only.is_some_and(|only| only != bundle)
         {
             continue;
         }
-        oneclient_db::dao::cluster_feature::record_bundle(&ctx.db, cluster_id, bundle).await?;
-        let taken = takes_bundle(archive, &accepted);
-        if taken {
-            overrides::sync_feature_overrides(&archive.bundle.path, bundle, &cluster).await?;
-        }
-
-        let present = PresentContent::load(cluster_id, ctx).await?;
+        let taken = only.is_some() || takes_bundle(archive, &accepted);
         let files = archive.manifest.files.iter().filter(|file| {
             let package = file.kind.package_id();
             wants_file(
@@ -114,8 +119,10 @@ pub(super) async fn install(
                 taken,
             ) && find_user_suppression(&overrides, &package) != Some(OverrideType::Removed)
                 && !present.contains(file)
+                && !planned.contains(&package)
         });
         let files: Vec<_> = files.collect();
+        planned.extend(files.iter().map(|file| file.kind.package_id()));
         if let Some(progress) = progress {
             progress.expect(
                 TaskCategory::Packages,
@@ -123,29 +130,43 @@ pub(super) async fn install(
                 files.iter().map(|file| file.size.max(1)).sum(),
             );
         }
+        let mut downloads = Vec::with_capacity(files.len());
         for file in files {
             let child = file_child(file, progress);
             let download = fetch(file, &meta, child.as_ref(), ctx);
             let downloaded = match deadline {
                 Some(deadline) => match tokio::time::timeout_at(deadline.into(), download).await {
                     Ok(result) => result,
-                    Err(_) => return Ok(()),
+                    Err(_) => return Ok(Vec::new()),
                 },
                 None => download.await,
-            };
-            let result = match downloaded {
-                Ok((artifact, name)) => {
-                    link_prepared(&cluster, bundle, file, artifact, name, ctx, None).await
-                }
-                Err(err) => Err(err),
             };
             if let Some(child) = child {
                 child.finish();
             }
-            result?;
+            downloads.push((file, downloaded?));
+        }
+        ready.push((archive, taken, downloads));
+    }
+
+    let mut installed = Vec::new();
+    for (archive, taken, downloads) in ready {
+        let bundle = &archive.manifest.name;
+        cluster_feature::record_bundle(&ctx.db, cluster_id, bundle).await?;
+        if taken {
+            overrides::sync_feature_overrides(&archive.bundle.path, bundle, &cluster).await?;
+        }
+        // An earlier bundle may have brought it by now
+        let present = PresentContent::load(cluster_id, ctx).await?;
+        for (file, (artifact, name)) in downloads {
+            if !present.contains(file) {
+                installed.extend(
+                    link_prepared(&cluster, bundle, file, artifact, name, ctx, None).await?,
+                );
+            }
         }
     }
-    Ok(())
+    Ok(installed)
 }
 
 /// Removes a feature's cluster link without evicting its cached artifact or
@@ -160,22 +181,12 @@ pub async fn unlink_feature_artifact(
     let link = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, hash).await?;
     artifact_dao::unlink_cluster_artifact(&ctx.db, cluster_id, hash).await?;
     if let (Some(content_type), Some(link)) = (content_type, link) {
-        drop_unmanaged_mod(
-            &cluster,
-            content_type,
-            &link.cluster_file_name,
-            hash,
-            &ctx.db,
-        )
-        .await;
-        unlink_materialized(
-            &cluster,
-            content_type,
-            &link.cluster_file_name,
-            &ctx.db,
-            Some(hash),
-        )
-        .await;
+        // A mod switched off is left there under the second name by a launch
+        let parked = format!("{}.disabled", link.cluster_file_name);
+        for name in [&link.cluster_file_name, &parked] {
+            drop_unmanaged_mod(&cluster, content_type, name, hash, &ctx.db).await;
+            unlink_materialized(&cluster, content_type, name, &ctx.db, Some(hash)).await;
+        }
     }
     Ok(())
 }

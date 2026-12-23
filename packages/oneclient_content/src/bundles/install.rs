@@ -552,6 +552,19 @@ pub async fn install_bundle(
         .find(|a| a.manifest.name == bundle_name)
         .ok_or(BundleError::NotFound(bundle_name.to_string()))?;
 
+    if feature_managed(cluster_id, ctx).await? {
+        return super::feature_install::install(
+            cluster_id,
+            bundles,
+            &archives,
+            Some(bundle_name),
+            None,
+            ctx,
+            None,
+        )
+        .await;
+    }
+
     let meta = bundles.download_meta(&cluster).await;
     let installed = install_enabled_bundle_files(
         archive,
@@ -1684,9 +1697,10 @@ pub async fn install_cluster_bundles(
     }
     if feature_managed(cluster_id, ctx).await? {
         return super::feature_install::install(
-            cluster_id, bundles, &archives, progress, ctx, deadline,
+            cluster_id, bundles, &archives, None, progress, ctx, deadline,
         )
-        .await;
+        .await
+        .map(|_| ());
     }
     tracing::info!(
         cluster_id,

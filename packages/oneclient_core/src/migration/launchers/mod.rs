@@ -432,13 +432,22 @@ impl ExternalInstance {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
             name.ends_with(".jar") || name.ends_with(".jar.disabled")
         };
+        // The game also reads a zip right in the mods folder
+        let is_mod = |e: &std::fs::DirEntry| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            let name = name.strip_suffix(".disabled").unwrap_or(&name);
+            name.ends_with(".jar") || name.ends_with(".zip")
+        };
         let is_pack = |e: &std::fs::DirEntry| {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
             name.ends_with(".zip") || name.ends_with(".zip.disabled") || e.path().is_dir()
         };
         let is_world = |e: &std::fs::DirEntry| e.path().join("level.dat").is_file();
 
-        self.hints.mods = count(self.content_dir(ContentType::Mod), is_jar).await;
+        // Older Forge also loads the folder named for the game's version
+        let mods = self.content_dir(ContentType::Mod);
+        self.hints.mods =
+            count(mods.join(&self.mc_version), is_jar).await + count(mods, is_mod).await;
         self.hints.resource_packs =
             count(self.content_dir(ContentType::ResourcePack), is_pack).await;
         self.hints.shaders = count(self.content_dir(ContentType::Shader), is_pack).await;

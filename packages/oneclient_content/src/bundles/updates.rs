@@ -67,11 +67,15 @@ impl Default for Prefetches {
 pub const BUNDLE_APPLY_BUDGET: Duration = Duration::from_secs(60);
 pub(crate) const FIRST_BUNDLE_INSTALL_BUDGET: Duration = Duration::from_secs(5 * 60);
 
-fn prefetch_key(file: &BundleFile) -> String {
-    let sha1 = match &file.kind {
+fn file_sha1(file: &BundleFile) -> &str {
+    match &file.kind {
         BundleFileKind::Managed { sha1, .. } => sha1,
         BundleFileKind::External { file, .. } => &file.sha1,
-    };
+    }
+}
+
+fn prefetch_key(file: &BundleFile) -> String {
+    let sha1 = file_sha1(file);
     format!(
         "{}@{}@{sha1}",
         file.kind.bundle_key(),
@@ -131,10 +135,7 @@ fn shared_prefetch(
 }
 
 async fn is_cached(file: &BundleFile, ctx: &ContentCtx) -> bool {
-    let sha1 = match &file.kind {
-        BundleFileKind::Managed { sha1, .. } => sha1,
-        BundleFileKind::External { file, .. } => &file.sha1,
-    };
+    let sha1 = file_sha1(file);
     matches!(
         cached_copy(&polyio::normalize_hash(sha1), ctx).await,
         Ok(CachedCopy::Intact(_))
@@ -641,22 +642,12 @@ pub async fn apply_bundle_updates(
     result
 }
 
-/// Downloads the cluster's pending bundle files into the package cache without
-/// installing them, so the launch finds them there. Returns how many failed
-#[tracing::instrument(level = "debug", skip(bundles, ctx))]
-pub async fn prefetch_bundle_updates(
-    cluster_id: i64,
+async fn pending_bundle_files(
+    cluster: &ClusterRow,
     bundles: &BundlesManager,
     ctx: &ContentCtx,
-) -> ContentResult<usize> {
-    let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
-        return Ok(0);
-    };
-    if bisect_dao::is_active(&ctx.db, cluster_id).await? {
-        return Ok(0);
-    }
-
-    let check = check_bundle_updates(cluster_id, bundles, ctx).await?;
+) -> ContentResult<Vec<BundleFile>> {
+    let check = check_bundle_updates(cluster.id, bundles, ctx).await?;
     let mut files: Vec<BundleFile> = check
         .updates_available
         .into_iter()
@@ -672,9 +663,44 @@ pub async fn prefetch_bundle_updates(
     let archives = bundles
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
-    files.extend(never_installed_files(cluster_id, &archives, ctx).await?);
+    files.extend(never_installed_files(cluster.id, &archives, ctx).await?);
     let mut seen = HashSet::new();
     files.retain(|file| seen.insert(prefetch_key(file)));
+    Ok(files)
+}
+
+/// The hashes of the files the next launch of this instance installs
+pub async fn pending_bundle_hashes(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<HashSet<String>> {
+    let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
+        return Ok(HashSet::new());
+    };
+    Ok(pending_bundle_files(&cluster, bundles, ctx)
+        .await?
+        .iter()
+        .map(|file| polyio::normalize_hash(file_sha1(file)))
+        .collect())
+}
+
+/// Downloads the cluster's pending bundle files into the package cache without
+/// installing them, so the launch finds them there. Returns how many failed
+#[tracing::instrument(level = "debug", skip(bundles, ctx))]
+pub async fn prefetch_bundle_updates(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<usize> {
+    let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
+        return Ok(0);
+    };
+    if bisect_dao::is_active(&ctx.db, cluster_id).await? {
+        return Ok(0);
+    }
+
+    let mut files = pending_bundle_files(&cluster, bundles, ctx).await?;
     if files.is_empty() {
         return Ok(0);
     }

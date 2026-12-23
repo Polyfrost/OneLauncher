@@ -3699,6 +3699,51 @@ async fn a_bundle_the_last_played_instance_never_got_downloads_before_launch() {
 
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert!(!linked(&state, cluster_id, &sha1).await);
+
+    // The startup cleanup of a later day
+    let cached = |hash: String| {
+        let db = state.services.db.clone();
+        async move {
+            artifact_dao::get_artifact_by_hash(&db, &hash)
+                .await
+                .unwrap()
+        }
+    };
+    let row = cached(sha1.clone()).await.unwrap();
+    let root = oneclient_common::paths::data_dir().unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86400);
+    let age = |path: &std::path::Path| {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(old).unwrap();
+    };
+    age(&root.join(&row.path));
+    let unused = "9".repeat(40);
+    let unused_path = std::path::Path::new(&row.path).with_file_name("unused.jar");
+    std::fs::write(root.join(&unused_path), b"unused").unwrap();
+    age(&root.join(&unused_path));
+    let unused_row = unused_path.to_string_lossy().replace('\\', "/");
+    let kind = ContentType::Mod as i64;
+    artifact_dao::insert_artifact(
+        &state.services.db,
+        &unused,
+        kind,
+        &unused_row,
+        "unused.jar",
+        Some(6),
+    )
+    .await
+    .unwrap();
+
+    oneclient_core::storage::clean_package_cache(&state)
+        .await
+        .unwrap();
+
+    assert!(
+        cached(sha1.clone()).await.is_some(),
+        "it still waits to be installed"
+    );
+    assert!(root.join(&row.path).exists());
+    assert!(cached(unused).await.is_none(), "nothing needs this one");
 }
 
 #[tokio::test]

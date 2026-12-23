@@ -38,11 +38,18 @@ pub async fn evict_if_unused(hash: &str, ctx: &ContentCtx) -> ContentResult<bool
     Ok(true)
 }
 
-#[tracing::instrument(level = "debug", skip(ctx))]
-pub async fn collect_unused_artifacts(ctx: &ContentCtx) -> ContentResult<GcReport> {
+/// `keep` holds the hashes of downloads that are still waiting to be installed
+#[tracing::instrument(level = "debug", skip(keep, ctx))]
+pub async fn collect_unused_artifacts(
+    keep: &HashSet<String>,
+    ctx: &ContentCtx,
+) -> ContentResult<GcReport> {
     let mut report = GcReport::default();
 
     for row in artifact_dao::list_unused_artifacts(&ctx.db).await? {
+        if keep.contains(&row.hash) {
+            continue;
+        }
         let path = artifact_absolute_path(&row.path).ok();
 
         // An install inserts the row then links it

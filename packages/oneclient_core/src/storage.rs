@@ -10,7 +10,9 @@ use crate::state::LauncherState;
 use oneclient_common::domain::ContentType;
 use oneclient_common::paths;
 use oneclient_content::packages::store::manifest;
-use oneclient_content::packages::store::{find_unreferenced_files, remove_unreferenced_files};
+use oneclient_content::packages::store::{
+    collect_unused_artifacts, find_unreferenced_files, remove_unreferenced_files,
+};
 use oneclient_events::EventBus;
 use oneclient_mc::{NATIVES_RECEIPTS, is_native_file};
 
@@ -667,6 +669,27 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+/// Drops cached packages no instance uses, sparing what a launch downloaded but
+/// did not get to install
+pub async fn clean_package_cache(state: &LauncherState) -> LauncherResult<()> {
+    let content = state.services.content();
+    let mut keep = HashSet::new();
+    for cluster in state.clusters.list().await? {
+        if cluster.uses_bundles() && cluster.last_played.is_some() {
+            keep.extend(
+                oneclient_content::bundles::pending_bundle_hashes(
+                    cluster.id,
+                    state.bundles.as_ref(),
+                    &content,
+                )
+                .await?,
+            );
+        }
+    }
+    collect_unused_artifacts(&keep, &content).await?;
+    Ok(())
 }
 
 #[cfg(test)]

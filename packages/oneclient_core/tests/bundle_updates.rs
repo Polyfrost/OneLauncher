@@ -3618,6 +3618,89 @@ async fn first_launch_install_waits_past_the_deadline() {
     assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
 
+async fn seed_bundle_never_installed(state: &LauncherState, url: &str, sha1: &str) {
+    let mut file = github_mod_served(url, sha1, 64 * 1024);
+    file.path = "mods/never-had.jar".to_string();
+    if let BundleFileKind::External { file: ext, id, .. } = &mut file.kind {
+        ext.name = "never-had.jar".to_string();
+        *id = Some("never-had".to_string());
+    }
+    let mut late = named_manifest("Never Had", vec![file]);
+    late.category = "QoL".to_string();
+    seed_bundle_with_pack(state, late).await;
+    seed_bundle_with_pack(state, manifest(vec![managed_file(true)])).await;
+}
+
+/// The first launch ran out of time after other bundles were in, and later
+/// launches had none left either
+#[tokio::test]
+async fn a_downloaded_bundle_installs_even_with_no_time_left() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 191) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let (url, connections) = serve_jar(body, Some(std::time::Duration::from_millis(300))).await;
+    seed_bundle_never_installed(&state, &url, &sha1).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+    let launch = || async {
+        let now = Some(std::time::Instant::now());
+        install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, now)
+            .await
+            .unwrap()
+    };
+
+    let missing = launch().await;
+    assert_eq!(missing.late, ["QoL"]);
+    assert!(!linked(&state, cluster_id, &sha1).await);
+
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let missing = launch().await;
+    assert!(missing.is_empty(), "{missing:?}");
+    assert!(linked(&state, cluster_id, &sha1).await);
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_bundle_whose_download_fails_is_reported_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 181) as u8).collect();
+    let wrong_sha1 = polyio::sha1_bytes(b"not what the server sends");
+    let (url, _) = serve_jar(body, None).await;
+    seed_bundle_never_installed(&state, &url, &wrong_sha1).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    let missing = install_cluster_bundles(
+        cluster_id,
+        state.bundles.as_ref(),
+        None,
+        &state.services.content(),
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+    )
+    .await
+    .unwrap();
+
+    assert!(missing.late.is_empty());
+    assert_eq!(missing.failed, ["QoL"]);
+}
+
+#[tokio::test]
+async fn a_bundle_the_last_played_instance_never_got_downloads_before_launch() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 179) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let (url, connections) = serve_jar(body, None).await;
+    seed_bundle_never_installed(&state, &url, &sha1).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    cluster_dao::touch_last_played(&state.services.db, cluster_id)
+        .await
+        .unwrap();
+
+    oneclient_core::game::prefetch_bundle_updates_for_last_played(&state).await;
+
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert!(!linked(&state, cluster_id, &sha1).await);
+}
+
 #[tokio::test]
 async fn launch_install_links_nothing_while_part_of_the_bundle_is_downloading() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
@@ -5046,12 +5129,9 @@ async fn bundles_never_update_mods_from_an_imported_modpack() {
     if let BundleFileKind::Managed { version_id, .. } = &mut newer.kind {
         *version_id = "v2".to_string();
     }
-    oneclient_core::dev::seed_bundle_archive(
-        &state,
-        named_manifest("Sibling Bundle", vec![newer]),
-    )
-    .await
-    .unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, named_manifest("Sibling Bundle", vec![newer]))
+        .await
+        .unwrap();
 
     for (tracked_under, updates) in [
         (BUNDLE, 1),
@@ -5086,7 +5166,11 @@ async fn launch_refills_a_retired_version_from_its_last_bundles() {
     for (name, id, synced_at) in [
         (BUNDLE, "kept", "2026-12-17T04:46:04.845330+00:00"),
         (SHARED_BUNDLE, "removed", "2026-12-17T04:46:04.845853+00:00"),
-        ("Dropped Earlier", "stale", "2026-12-09T21:15:02.948638+00:00"),
+        (
+            "Dropped Earlier",
+            "stale",
+            "2026-12-09T21:15:02.948638+00:00",
+        ),
     ] {
         let body = id.repeat(64).into_bytes();
         let sha1 = polyio::sha1_bytes(&body);
@@ -5094,7 +5178,10 @@ async fn launch_refills_a_retired_version_from_its_last_bundles() {
         let (url, _) = serve_jar(body, None).await;
         let mut file = github_mod_served(&url, &sha1, size);
         file.path = format!("mods/{id}.jar");
-        if let BundleFileKind::External { file: ext, id: key, .. } = &mut file.kind {
+        if let BundleFileKind::External {
+            file: ext, id: key, ..
+        } = &mut file.kind
+        {
             ext.name = format!("{id}.jar");
             *key = Some(id.to_string());
         }

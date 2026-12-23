@@ -21,7 +21,8 @@ use super::install::{
     overrides_outside_declined, removable_content_type, resolve_bundle_version, takes_bundle,
     wants_file,
 };
-use super::{BundleArchive, BundleFile, BundleFileKind, overrides};
+use super::updates::prefetch_until;
+use super::{BundleArchive, BundleFile, BundleFileKind, MissingBundles, overrides};
 
 async fn fetch(
     file: &BundleFile,
@@ -90,7 +91,7 @@ pub(super) async fn install(
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
     deadline: Option<Instant>,
-) -> ContentResult<Vec<String>> {
+) -> ContentResult<(Vec<String>, MissingBundles)> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let meta = bundles.download_meta(&cluster).await;
     let accepted = accepted_bundles(cluster_id, ctx).await?;
@@ -99,6 +100,7 @@ pub(super) async fn install(
         overrides_outside_declined(cluster_id, archives, overrides.clone(), ctx).await?;
     let present = PresentContent::load(cluster_id, ctx).await?;
     let mut ready = Vec::new();
+    let mut missing = MissingBundles::default();
     // What an earlier bundle brings is not fetched again in another version
     let mut planned: HashSet<String> = HashSet::new();
     for archive in archives {
@@ -131,22 +133,42 @@ pub(super) async fn install(
             );
         }
         let mut downloads = Vec::with_capacity(files.len());
+        let (mut late, mut failed) = (false, false);
         for file in files {
             let child = file_child(file, progress);
-            let download = fetch(file, &meta, child.as_ref(), ctx);
-            let downloaded = match deadline {
-                Some(deadline) => match tokio::time::timeout_at(deadline.into(), download).await {
-                    Ok(result) => result,
-                    Err(_) => return Ok(Vec::new()),
-                },
-                None => download.await,
-            };
+            if deadline.is_some() {
+                // Goes on in the background when the deadline cuts the wait
+                match prefetch_until(file, Some(&meta), child.as_ref(), deadline, ctx).await {
+                    Some(Ok(())) => {}
+                    None => {
+                        late = true;
+                        continue;
+                    }
+                    Some(Err(err)) => {
+                        tracing::warn!(cluster_id, bundle = %bundle, file = %file.display_name(), error = %err, "bundle download failed");
+                        failed = true;
+                        if let Some(child) = child {
+                            child.finish();
+                        }
+                        continue;
+                    }
+                }
+            }
+            let downloaded = fetch(file, &meta, child.as_ref(), ctx).await;
             if let Some(child) = child {
                 child.finish();
             }
             downloads.push((file, downloaded?));
         }
+        if late {
+            missing.late.push(archive.display_name());
+        } else if failed {
+            missing.failed.push(archive.display_name());
+        }
         ready.push((archive, taken, downloads));
+    }
+    if !missing.is_empty() {
+        return Ok((Vec::new(), missing));
     }
 
     let mut installed = Vec::new();
@@ -166,7 +188,7 @@ pub(super) async fn install(
             }
         }
     }
-    Ok(installed)
+    Ok((installed, missing))
 }
 
 /// Removes a feature's cluster link without evicting its cached artifact or

@@ -215,14 +215,32 @@ pub async fn prefetch_bundle_updates_for_last_played(state: &LauncherState) {
         return;
     };
 
-    if let Err(err) = oneclient_content::bundles::prefetch_bundle_updates(
-        cluster.id,
-        state.bundles.as_ref(),
-        &state.services.content(),
-    )
-    .await
-    {
-        tracing::warn!(cluster_id = cluster.id, error = %err, "bundle prefetch failed");
+    prefetch_bundles(state, cluster.id).await;
+}
+
+const PREFETCH_ATTEMPTS: u32 = 3;
+const PREFETCH_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// Gets everything the next launch of this instance installs, trying again
+/// later when some of it fails
+pub(crate) async fn prefetch_bundles(state: &LauncherState, cluster_id: i64) {
+    for attempt in 1..=PREFETCH_ATTEMPTS {
+        match oneclient_content::bundles::prefetch_bundle_updates(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content(),
+        )
+        .await
+        {
+            Ok(0) => return,
+            Ok(failed) => tracing::warn!(cluster_id, attempt, failed, "bundle prefetch incomplete"),
+            Err(err) => {
+                tracing::warn!(cluster_id, attempt, error = %err, "bundle prefetch failed");
+            }
+        }
+        if attempt < PREFETCH_ATTEMPTS {
+            tokio::time::sleep(PREFETCH_RETRY_DELAY * attempt).await;
+        }
     }
 }
 

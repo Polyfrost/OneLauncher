@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::DateTime;
 use futures_util::StreamExt;
@@ -6,14 +6,16 @@ use oneclient_db::dao::applied_migration as migration_dao;
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
-use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 use oneclient_db::models::OverrideType;
+use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 
 use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
-use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
-use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
+use crate::bundles::types::{
+    BundleArchive, BundleFile, BundleFileKind, BundleManifest, MissingBundles,
+};
+use crate::bundles::updates::{BUNDLE_APPLY_BUDGET, FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
@@ -562,7 +564,8 @@ pub async fn install_bundle(
             ctx,
             None,
         )
-        .await;
+        .await
+        .map(|(installed, _)| installed);
     }
 
     let meta = bundles.download_meta(&cluster).await;
@@ -579,7 +582,7 @@ pub async fn install_bundle(
     )
     .await?;
     restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
-    Ok(installed)
+    Ok(installed.hashes)
 }
 
 /// `suppression` comes from [`find_user_suppression`] so a choice filed under a
@@ -1119,9 +1122,75 @@ pub(crate) fn heal_restores<'a>(
     ))
 }
 
+#[derive(Default)]
+struct InstalledBundle {
+    hashes: Vec<String>,
+    late: bool,
+    failed: bool,
+}
+
+/// The files of `archive` the player wants and the instance does not have
+fn absent_bundle_files(
+    archive: &BundleArchive,
+    overrides: &[oneclient_db::models::ClusterBundleOverrideRow],
+    suppressors: &[oneclient_db::models::ClusterBundleOverrideRow],
+    taken: bool,
+    present: &PresentContent,
+) -> Vec<BundleFile> {
+    archive
+        .manifest
+        .files
+        .iter()
+        .filter(|file| {
+            let package_id = file.kind.package_id();
+            wants_file(
+                file,
+                find_override(overrides, &archive.manifest.name, &package_id)
+                    .or_else(|| find_user_suppression(suppressors, &package_id)),
+                taken,
+            ) && find_user_suppression(overrides, &package_id) != Some(OverrideType::Removed)
+                && !present.contains(file)
+        })
+        .cloned()
+        .collect()
+}
+
+/// What launch would install of the taken bundles this instance never had.
+/// The update check leaves those out, having no copy of theirs to compare
+pub(super) async fn never_installed_files(
+    cluster_id: i64,
+    archives: &[BundleArchive],
+    ctx: &ContentCtx,
+) -> ContentResult<Vec<BundleFile>> {
+    let accepted = accepted_bundles(cluster_id, ctx).await?;
+    let installed = installed_bundle_names(cluster_id, ctx).await?;
+    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    let suppressors =
+        overrides_outside_declined(cluster_id, archives, overrides.clone(), ctx).await?;
+    let present = PresentContent::load(cluster_id, ctx).await?;
+    Ok(archives
+        .iter()
+        .filter(|archive| {
+            takes_bundle(archive, &accepted) && !installed.contains(&archive.manifest.name)
+        })
+        .flat_map(|archive| absent_bundle_files(archive, &overrides, &suppressors, true, &present))
+        .collect())
+}
+
+async fn installed_bundle_names(
+    cluster_id: i64,
+    ctx: &ContentCtx,
+) -> ContentResult<std::collections::HashSet<String>> {
+    Ok(bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .filter_map(|row| row.bundle_name)
+        .collect())
+}
+
 #[tracing::instrument(level = "debug", skip(archive, all_archives, progress, meta, ctx), fields(bundle = %archive.manifest.name))]
 #[allow(clippy::too_many_arguments)]
-pub async fn install_enabled_bundle_files(
+async fn install_enabled_bundle_files(
     archive: &BundleArchive,
     all_archives: &[BundleArchive],
     cluster_id: i64,
@@ -1131,7 +1200,7 @@ pub async fn install_enabled_bundle_files(
     meta: Option<&DownloadMeta>,
     ctx: &ContentCtx,
     deadline: Option<Instant>,
-) -> ContentResult<Vec<String>> {
+) -> ContentResult<InstalledBundle> {
     if taken {
         extract_bundle_overrides_for_cluster(archive, cluster_id, ctx).await?;
     }
@@ -1143,29 +1212,14 @@ pub async fn install_enabled_bundle_files(
     let suppressors =
         overrides_outside_declined(cluster_id, all_archives, overrides.clone(), ctx).await?;
     let bundle_name = archive.manifest.name.clone();
-    let mut installed = Vec::new();
+    let mut installed = InstalledBundle::default();
 
     // "Already installed" means the database not disk
     // content lives in the cache between sessions so probing the folder would
     // reinstall everything
     let present = PresentContent::load_without(cluster_id, &outdated, ctx).await?;
 
-    let to_install: Vec<BundleFile> = archive
-        .manifest
-        .files
-        .iter()
-        .filter(|file| {
-            let package_id = file.kind.package_id();
-            wants_file(
-                file,
-                find_override(&overrides, &bundle_name, &package_id)
-                    .or_else(|| find_user_suppression(&suppressors, &package_id)),
-                taken,
-            ) && find_user_suppression(&overrides, &package_id) != Some(OverrideType::Removed)
-                && !present.contains(file)
-        })
-        .cloned()
-        .collect();
+    let to_install = absent_bundle_files(archive, &overrides, &suppressors, taken, &present);
 
     tracing::info!(
         cluster_id,
@@ -1189,8 +1243,11 @@ pub async fn install_enabled_bundle_files(
 
     for (file, result) in results {
         match result {
-            Ok(hash) => installed.push(hash),
+            Ok(hash) => installed.hashes.push(hash),
+            Err(ContentError::Bundle(BundleError::StillDownloading)) => installed.late = true,
             Err(err) => {
+                installed.failed |=
+                    matches!(err, ContentError::Bundle(BundleError::DownloadFailed(_)));
                 tracing::warn!(file = %file.display_name(), error = %err, "failed to install bundle file");
             }
         }
@@ -1254,32 +1311,41 @@ pub(crate) async fn install_bundle_files(
             bundle = %bundle_name,
             "bundle files still downloading at the deadline, linking none of them until all are ready"
         );
-        for (_, child, fetched) in fetched {
-            if let (Some(child), Some(_)) = (child, fetched) {
-                child.finish();
-            }
-        }
-        return Vec::new();
+        return fetched
+            .into_iter()
+            .map(|(file, child, fetched)| {
+                if let (Some(child), Some(_)) = (child, fetched) {
+                    child.finish();
+                }
+                (file, Err(BundleError::StillDownloading.into()))
+            })
+            .collect();
     }
 
-    futures_util::stream::iter(fetched.into_iter().filter_map(|(file, child, fetched)| {
-        if let Some(Err(err)) = fetched {
-            tracing::warn!(file = %file.display_name(), error = %err, "bundle download failed, leaving it for later");
-            if let Some(child) = child {
-                child.finish();
+    futures_util::stream::iter(fetched)
+        .map(|(file, child, fetched)| async move {
+            if let Some(Err(err)) = fetched {
+                if let Some(child) = child {
+                    child.finish();
+                }
+                return (file, Err(BundleError::DownloadFailed(err).into()));
             }
-            return None;
-        }
-        Some((file, child))
-    }))
-    .map(|(file, child)| async move {
-        let result =
-            link_file(&file, cluster_id, bundle_name, skip_compatibility, old, meta, child, ctx).await;
-        (file, result)
-    })
-    .buffer_unordered(BUNDLE_INSTALL_CONCURRENCY)
-    .collect::<Vec<_>>()
-    .await
+            let result = link_file(
+                &file,
+                cluster_id,
+                bundle_name,
+                skip_compatibility,
+                old,
+                meta,
+                child,
+                ctx,
+            )
+            .await;
+            (file, result)
+        })
+        .buffer_unordered(BUNDLE_INSTALL_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await
 }
 
 pub(super) fn file_child(
@@ -1666,19 +1732,60 @@ pub(super) async fn feature_managed(cluster_id: i64, ctx: &ContentCtx) -> Conten
         .is_some())
 }
 
-#[tracing::instrument(skip(bundles, progress, ctx))]
+/// How long to wait for bundles the instance never had before asking. Longest while
+/// it has no bundle files at all, so it doesn't start with an empty mods folder
+pub async fn first_install_budget(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<Duration> {
+    Ok(
+        if bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? {
+            BUNDLE_APPLY_BUDGET
+        } else {
+            FIRST_BUNDLE_INSTALL_BUDGET
+        },
+    )
+}
+
 pub async fn install_cluster_bundles(
     cluster_id: i64,
     bundles: &BundlesManager,
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
     deadline: Option<Instant>,
-) -> ContentResult<()> {
+) -> ContentResult<MissingBundles> {
+    let first_install = match deadline {
+        Some(given) if !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? => {
+            Some(given.max(Instant::now() + FIRST_BUNDLE_INSTALL_BUDGET))
+        }
+        deadline => deadline,
+    };
+    // Boxed, both together are a lot of stack for the callers' own futures
+    Box::pin(install_cluster_bundles_until(
+        cluster_id,
+        bundles,
+        progress,
+        ctx,
+        deadline,
+        first_install,
+    ))
+    .await
+}
+
+/// `first_install` is the deadline of bundles the instance never had. Kept apart
+/// from `deadline`, which updates may already have used up
+#[tracing::instrument(skip(bundles, progress, ctx))]
+pub async fn install_cluster_bundles_until(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    progress: Option<&GroupedProgressSession>,
+    ctx: &ContentCtx,
+    deadline: Option<Instant>,
+    first_install: Option<Instant>,
+) -> ContentResult<MissingBundles> {
+    let mut missing = MissingBundles::default();
     let _mutation = crate::packages::package_mutation_guard().await;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     if !cluster.uses_bundles() {
         tracing::debug!(cluster_id, "instance does not take bundle content");
-        return Ok(());
+        return Ok(missing);
     }
 
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).ok_or_else(|| {
@@ -1697,10 +1804,16 @@ pub async fn install_cluster_bundles(
     }
     if feature_managed(cluster_id, ctx).await? {
         return super::feature_install::install(
-            cluster_id, bundles, &archives, None, progress, ctx, deadline,
+            cluster_id,
+            bundles,
+            &archives,
+            None,
+            progress,
+            ctx,
+            first_install,
         )
         .await
-        .map(|_| ());
+        .map(|(_, missing)| missing);
     }
     tracing::info!(
         cluster_id,
@@ -1708,20 +1821,12 @@ pub async fn install_cluster_bundles(
         bundles = archives.len(),
         "installing enabled bundle content"
     );
-    let deadline = match deadline {
-        Some(given) if !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? => {
-            tracing::info!(
-                cluster_id,
-                "first bundle install, allowing extra time before launch"
-            );
-            Some(given.max(Instant::now() + FIRST_BUNDLE_INSTALL_BUDGET))
-        }
-        deadline => deadline,
-    };
+    let installed_before = installed_bundle_names(cluster_id, ctx).await?;
     let accepted = accepted_bundles(cluster_id, ctx).await?;
     let meta = bundles.download_meta(&cluster).await;
     for archive in &archives {
         let taken = takes_bundle(archive, &accepted);
+        let first = taken && !installed_before.contains(&archive.manifest.name);
         let installed = install_enabled_bundle_files(
             archive,
             &archives,
@@ -1731,17 +1836,25 @@ pub async fn install_cluster_bundles(
             progress,
             Some(&meta),
             ctx,
-            deadline,
+            if first { first_install } else { deadline },
         )
         .await?;
         tracing::info!(
             cluster_id,
             bundle = %archive.manifest.name,
-            installed = installed.len(),
+            installed = installed.hashes.len(),
+            late = installed.late,
+            failed = installed.failed,
             "installed bundle files"
         );
+        if first && installed.late {
+            missing.late.push(archive.display_name());
+        } else if first && installed.failed {
+            missing.failed.push(archive.display_name());
+        }
     }
-    restore_needed_hidden_libraries(cluster_id, &archives, ctx).await
+    restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
+    Ok(missing)
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
@@ -1915,10 +2028,12 @@ pub async fn can_undo_artifact(
     added_at: &str,
     ctx: &ContentCtx,
 ) -> ContentResult<bool> {
-    Ok(artifact_dao::matches_manual_artifact_link(&ctx.db, cluster_id, hash, added_at).await?
-        && clusters_sharing_artifact(cluster_id, hash, ctx)
-            .await?
-            .is_none_or(|count| count <= 1))
+    Ok(
+        artifact_dao::matches_manual_artifact_link(&ctx.db, cluster_id, hash, added_at).await?
+            && clusters_sharing_artifact(cluster_id, hash, ctx)
+                .await?
+                .is_none_or(|count| count <= 1),
+    )
 }
 
 /// The caller holds the exclusive package mutation guard through planning and
@@ -1942,7 +2057,8 @@ pub async fn detach_undo_artifacts(
                 staged.stage(&cluster, &link, content_type, ctx).await?;
             }
             ContentResult::Ok(())
-        }.await;
+        }
+        .await;
         if let Err(err) = prepared {
             staged.rollback().await;
             return Err(err);

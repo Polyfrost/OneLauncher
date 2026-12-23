@@ -206,7 +206,7 @@ pub(super) async fn launch(
         true,
         None,
         None,
-        &oneclient_core::RepairText::ENGLISH,
+        &oneclient_core::LaunchText::ENGLISH,
     )
     .await?;
     drop(claim);

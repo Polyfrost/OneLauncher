@@ -16,4 +16,10 @@ pub enum BundleError {
 
     #[error("bundle not found: {0}")]
     NotFound(String),
+
+    #[error("still downloading")]
+    StillDownloading,
+
+    #[error("download failed: {0}")]
+    DownloadFailed(String),
 }

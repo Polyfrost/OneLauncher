@@ -25,7 +25,7 @@ use crate::bundles::install::{
     BUNDLE_INSTALL_CONCURRENCY, accepted_bundles, bundle_cluster, decline_unasked_skyblock,
     disable_was_deliberate, external_ids_by_sha1, find_override, find_user_suppression,
     heal_bundle_activity, heal_restores, hidden_flags, install_package_from_bundle,
-    outdated_user_copies, overrides_outside_declined, prefetch_bundle_file,
+    never_installed_files, outdated_user_copies, overrides_outside_declined, prefetch_bundle_file,
     remove_artifact_from_cluster, set_artifact_enabled_to, takes_bundle,
 };
 use crate::bundles::manager::BundlesManager;
@@ -38,7 +38,7 @@ use crate::bundles::types::{
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
 use crate::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
-use crate::packages::store::{DownloadMeta, OldVersions, PackageStore};
+use crate::packages::store::{CachedCopy, DownloadMeta, OldVersions, PackageStore, cached_copy};
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 
@@ -65,7 +65,6 @@ impl Default for Prefetches {
 }
 
 pub const BUNDLE_APPLY_BUDGET: Duration = Duration::from_secs(60);
-/// Longer launch budget for an instance with no bundle files yet, so it doesn't start with an empty mods folder
 pub(crate) const FIRST_BUNDLE_INSTALL_BUDGET: Duration = Duration::from_secs(5 * 60);
 
 fn prefetch_key(file: &BundleFile) -> String {
@@ -117,7 +116,11 @@ fn shared_prefetch(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&key);
-            fetched.map_err(|err| format!("{err:#}"))
+            fetched.map_err(|err| {
+                // Whoever asked for it may have stopped waiting
+                tracing::info!(file = %file.display_name(), error = %format!("{err:#}"), "bundle file download failed");
+                format!("{err:#}")
+            })
         }
     });
     let task = async move { task.await.map_err(|err| err.to_string())? }
@@ -127,6 +130,19 @@ fn shared_prefetch(
     task
 }
 
+async fn is_cached(file: &BundleFile, ctx: &ContentCtx) -> bool {
+    let sha1 = match &file.kind {
+        BundleFileKind::Managed { sha1, .. } => sha1,
+        BundleFileKind::External { file, .. } => &file.sha1,
+    };
+    matches!(
+        cached_copy(&polyio::normalize_hash(sha1), ctx).await,
+        Ok(CachedCopy::Intact(_))
+    )
+}
+
+/// `None` when the file is not there by the deadline. One that already is counts
+/// as fetched however late it is
 pub(crate) async fn prefetch_until(
     file: &BundleFile,
     meta: Option<&DownloadMeta>,
@@ -134,7 +150,10 @@ pub(crate) async fn prefetch_until(
     deadline: Option<Instant>,
     ctx: &ContentCtx,
 ) -> Option<Result<(), String>> {
-    let skip = || {
+    let expired = || async {
+        if is_cached(file, ctx).await {
+            return Some(Ok(()));
+        }
         if let Some(child) = child {
             child.finish();
         }
@@ -142,13 +161,13 @@ pub(crate) async fn prefetch_until(
     };
     let task = shared_prefetch(file, meta, child, ctx);
     if past(deadline) {
-        return skip();
+        return expired().await;
     }
     match deadline {
         Some(deadline) => {
             match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task).await {
                 Ok(fetched) => Some(fetched),
-                Err(_) => skip(),
+                Err(_) => expired().await,
             }
         }
         None => Some(task.await),
@@ -623,18 +642,18 @@ pub async fn apply_bundle_updates(
 }
 
 /// Downloads the cluster's pending bundle files into the package cache without
-/// installing them, so the launch finds them there
+/// installing them, so the launch finds them there. Returns how many failed
 #[tracing::instrument(level = "debug", skip(bundles, ctx))]
 pub async fn prefetch_bundle_updates(
     cluster_id: i64,
     bundles: &BundlesManager,
     ctx: &ContentCtx,
-) -> ContentResult<()> {
+) -> ContentResult<usize> {
     let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
-        return Ok(());
+        return Ok(0);
     };
     if bisect_dao::is_active(&ctx.db, cluster_id).await? {
-        return Ok(());
+        return Ok(0);
     }
 
     let check = check_bundle_updates(cluster_id, bundles, ctx).await?;
@@ -649,8 +668,15 @@ pub async fn prefetch_bundle_updates(
                 .map(|addition| addition.new_file),
         )
         .collect();
+    let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
+    let archives = bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    files.extend(never_installed_files(cluster_id, &archives, ctx).await?);
+    let mut seen = HashSet::new();
+    files.retain(|file| seen.insert(prefetch_key(file)));
     if files.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     files.sort_by_key(|file| std::cmp::Reverse(file.size));
 
@@ -660,20 +686,16 @@ pub async fn prefetch_bundle_updates(
         "downloading bundle updates ahead of the next launch"
     );
     let meta = &bundles.download_meta(&cluster).await;
-    futures_util::stream::iter(files)
-        .for_each_concurrent(None, |file| async move {
+    let failed = futures_util::stream::iter(files)
+        .map(|file| async move {
             let _slot = ctx.prefetches.background.acquire().await;
-            if let Err(err) = shared_prefetch(&file, Some(meta), None, ctx).await {
-                tracing::debug!(
-                    cluster_id,
-                    package_id = %file.kind.package_id(),
-                    error = %err,
-                    "background bundle download failed"
-                );
-            }
+            shared_prefetch(&file, Some(meta), None, ctx).await
         })
+        .buffer_unordered(usize::MAX)
+        .filter(|fetched| std::future::ready(fetched.is_err()))
+        .count()
         .await;
-    Ok(())
+    Ok(failed)
 }
 
 pub(crate) fn past(deadline: Option<Instant>) -> bool {
@@ -1861,6 +1883,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use crate::bundles::BundleError;
     use crate::bundles::types::BundleFileType;
     use crate::packages::provider::PackageProviderRegistry;
     use crate::packages::types::ExternalFile;
@@ -2056,7 +2079,13 @@ mod tests {
         )
         .await;
 
-        assert!(results.is_empty());
+        assert!(matches!(
+            results.as_slice(),
+            [(
+                _,
+                Err(crate::ContentError::Bundle(BundleError::StillDownloading))
+            )]
+        ));
         assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 1);
         let finished = std::iter::from_fn(|| rx.try_recv().ok())
             .filter(|event| {

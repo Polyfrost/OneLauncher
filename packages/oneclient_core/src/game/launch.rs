@@ -27,7 +27,9 @@ use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_discord::Presence;
-use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
+use oneclient_events::{
+    Choice, CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage, Prompt,
+};
 use oneclient_mc::{
     self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
     game_files_missing, get_loader_version, resolve_minecraft_version,
@@ -50,10 +52,19 @@ pub async fn launch_cluster(
     account: &MinecraftAccount,
     search_for_java: bool,
 ) -> LauncherResult<LaunchedGame> {
-    launch_cluster_with(state, cluster_id, account, search_for_java, None, None).await
+    launch_cluster_with(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        None,
+        None,
+        &LaunchText::ENGLISH,
+    )
+    .await
 }
 
-#[tracing::instrument(skip(state, account))]
+#[tracing::instrument(skip(state, account, text))]
 pub async fn launch_cluster_with(
     state: &Arc<LauncherState>,
     cluster_id: i64,
@@ -61,6 +72,7 @@ pub async fn launch_cluster_with(
     search_for_java: bool,
     extra_jvm_arg: Option<&str>,
     bundle_budget: Option<Duration>,
+    text: &LaunchText,
 ) -> LauncherResult<LaunchedGame> {
     tracing::info!(cluster_id, search_for_java, "launching cluster");
 
@@ -81,6 +93,7 @@ pub async fn launch_cluster_with(
         search_for_java,
         extra_jvm_arg,
         bundle_budget,
+        text,
     )
     .await;
 
@@ -95,14 +108,22 @@ pub async fn launch_cluster_with(
     result
 }
 
-pub struct RepairText {
+pub struct LaunchText {
     pub started_title: fn() -> String,
     pub started_body: fn() -> String,
     pub complete_title: fn() -> String,
     pub failed: fn(&str, &str) -> String,
+    pub bundles_late_title: fn() -> String,
+    /// Takes the names of the bundles
+    pub bundles_late_body: fn(&str) -> String,
+    pub bundles_late_wait: fn() -> String,
+    pub bundles_late_play: fn() -> String,
+    pub bundles_missing_title: fn() -> String,
+    /// Takes the names of the bundles
+    pub bundles_missing_body: fn(&str) -> String,
 }
 
-impl RepairText {
+impl LaunchText {
     pub const ENGLISH: Self = Self {
         started_title: || "Repairing installation".to_string(),
         started_body: || {
@@ -110,6 +131,20 @@ impl RepairText {
         },
         complete_title: || "Repair complete".to_string(),
         failed: |original, repair| format!("{original} (repair also failed: {repair})"),
+        bundles_late_title: || "Some mods are still downloading".to_string(),
+        bundles_late_body: |names| {
+            format!(
+                "Not ready yet: {names}. Keep waiting to start with all your mods, or play now without these. They get added at a later launch, once they have downloaded."
+            )
+        },
+        bundles_late_wait: || "Keep waiting".to_string(),
+        bundles_late_play: || "Play now".to_string(),
+        bundles_missing_title: || "Playing without some mods".to_string(),
+        bundles_missing_body: |names| {
+            format!(
+                "Not fully installed: {names}. Leave OneClient open to finish the download, then launch again to add them."
+            )
+        },
     };
 }
 
@@ -122,7 +157,7 @@ pub async fn launch_cluster_or_repair(
     search_for_java: bool,
     extra_jvm_arg: Option<&str>,
     bundle_budget: Option<Duration>,
-    text: &RepairText,
+    text: &LaunchText,
 ) -> anyhow::Result<LaunchedGame> {
     let original = match launch_cluster_with(
         state,
@@ -131,6 +166,7 @@ pub async fn launch_cluster_or_repair(
         search_for_java,
         extra_jvm_arg,
         bundle_budget,
+        text,
     )
     .await
     {
@@ -184,6 +220,7 @@ pub async fn launch_cluster_or_repair(
         search_for_java,
         extra_jvm_arg,
         None,
+        text,
     )
     .await
     .inspect_err(|err| {
@@ -200,6 +237,65 @@ fn jvm_args_with(profile_args: Option<&str>, extra: Option<&str>) -> String {
     }
 }
 
+/// Asks before a bundle this instance never had is left out for being slow
+async fn install_bundles(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    progress: &GroupedProgressSession,
+    budget: Duration,
+    first_install_budget: Duration,
+    text: &LaunchText,
+) -> LauncherResult<()> {
+    let ctx = state.services.content();
+    let events = &state.services.events;
+    let deadline = Instant::now() + budget;
+    let missing = loop {
+        let first_install = Instant::now() + first_install_budget;
+        let missing = oneclient_content::bundles::install_cluster_bundles_until(
+            cluster_id,
+            state.bundles.as_ref(),
+            Some(progress),
+            &ctx,
+            Some(deadline),
+            Some(first_install.max(deadline)),
+        )
+        .await?;
+        if missing.late.is_empty() {
+            break missing;
+        }
+        let prompt = Prompt::new(
+            (text.bundles_late_title)(),
+            (text.bundles_late_body)(&missing.late.join(", ")),
+        )
+        .option(Choice::primary("wait", (text.bundles_late_wait)()), true)
+        .option(Choice::new("play", (text.bundles_late_play)()), false);
+        let wait = match events.ask(prompt).await {
+            Ok(chosen) => chosen.is_some_and(|chosen| chosen.value),
+            Err(err) => {
+                tracing::warn!(cluster_id, error = %err, "could not ask about slow bundle downloads");
+                false
+            }
+        };
+        if !wait {
+            break missing;
+        }
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let names = missing.names().cloned().collect::<Vec<_>>().join(", ");
+    tracing::warn!(cluster_id, bundles = %names, "launching without some bundles");
+    events
+        .notify((text.bundles_missing_title)())
+        .body((text.bundles_missing_body)(&names))
+        .error()
+        .send();
+    let state = state.clone();
+    tokio::spawn(async move { super::preflight::prefetch_bundles(&state, cluster_id).await });
+    Ok(())
+}
+
 async fn start(
     state: &Arc<LauncherState>,
     cluster_id: i64,
@@ -207,6 +303,7 @@ async fn start(
     search_for_java: bool,
     extra_jvm_arg: Option<&str>,
     bundle_budget: Option<Duration>,
+    text: &LaunchText,
 ) -> LauncherResult<LaunchedGame> {
     let events = state.services.events.clone();
     let stage = |s: LaunchStage| {
@@ -332,13 +429,16 @@ async fn start(
         }
     };
     if cluster.uses_bundles()
-        && let Err(err) = oneclient_content::bundles::install_cluster_bundles(
+        && let Err(err) = Box::pin(install_bundles(
+            state,
             cluster_id,
-            state.bundles.as_ref(),
-            Some(&progress),
-            &state.services.content(),
-            Some(Instant::now() + bundle_budget.unwrap_or(BUNDLE_APPLY_BUDGET)),
-        )
+            &progress,
+            bundle_budget.unwrap_or(BUNDLE_APPLY_BUDGET),
+            oneclient_content::bundles::first_install_budget(cluster_id, &state.services.content())
+                .await
+                .unwrap_or(BUNDLE_APPLY_BUDGET),
+            text,
+        ))
         .await
     {
         tracing::warn!(cluster_id, error = %err, "failed to install bundle content");
@@ -1516,6 +1616,155 @@ fn stderr_detail(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oneclient_content::bundles::{BundleFile, BundleFileKind, BundleFileType, BundleManifest};
+    use oneclient_content::packages::ExternalFile;
+    use oneclient_events::{Answer, Event, EventBus, Notification};
+
+    /// Serves one jar, holding back its second half for `stall`
+    async fn serve(body: Vec<u8>, stall: Duration) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/late.jar", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let _ = stream.read(&mut [0u8; 1024]).await;
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let (first, rest) = body.split_at(body.len() / 2);
+                    let _ = stream.write_all(first).await;
+                    tokio::time::sleep(stall).await;
+                    let _ = stream.write_all(rest).await;
+                });
+            }
+        });
+        url
+    }
+
+    /// Launches past a slow bundle answering every question with `answer`.
+    /// Returns the questions, the messages and whether its mod got installed
+    async fn launch_with_a_slow_bundle(
+        answer: &'static str,
+    ) -> (Vec<String>, Vec<(String, String)>, bool) {
+        let mut state = crate::dev::ephemeral_state().await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::get_mut(&mut state).unwrap().services.events = EventBus::new(tx);
+        let seen = Arc::new(std::sync::Mutex::new((Vec::new(), Vec::new())));
+        tokio::spawn({
+            let seen = seen.clone();
+            async move {
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        Event::Notification(Notification::Prompt(request)) => {
+                            seen.lock().unwrap().0.push(request.body);
+                            let _ = request.reply.send(Some(Answer::new(answer)));
+                        }
+                        Event::Notification(Notification::Message(message)) => {
+                            seen.lock().unwrap().1.push((message.title, message.body));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let body: Vec<u8> = (0..64 * 1024)
+            .map(|i| (i % 223) as u8)
+            .chain(answer.bytes())
+            .collect();
+        let sha1 = polyio::sha1_bytes(&body);
+        let size = body.len() as u64;
+        let url = serve(body, Duration::from_millis(900)).await;
+        crate::dev::seed_bundle_archive(
+            &state,
+            BundleManifest {
+                name: "Late".to_string(),
+                version_id: "1".to_string(),
+                category: "QoL".to_string(),
+                mc_version: "1.21.1".to_string(),
+                loader: GameLoader::Fabric,
+                loader_version: "0.16.0".to_string(),
+                enabled: true,
+                java_version_override: None,
+                files: vec![BundleFile {
+                    enabled: true,
+                    hidden: false,
+                    path: "mods/late.jar".to_string(),
+                    size,
+                    file_type: BundleFileType::Normal,
+                    kind: BundleFileKind::External {
+                        file: ExternalFile {
+                            name: "late.jar".to_string(),
+                            url,
+                            sha1: sha1.clone(),
+                            size,
+                            content_type: oneclient_common::domain::ContentType::Mod,
+                        },
+                        id: Some("late".to_string()),
+                        meta: None,
+                    },
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let dir = paths::data_dir().unwrap().join("bundles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut empty_zip = b"PK\x05\x06".to_vec();
+        empty_zip.extend([0u8; 18]);
+        std::fs::write(dir.join("Late.mrpack"), empty_zip).unwrap();
+
+        let global = state.settings.read().global_game_settings.clone();
+        let cluster = state
+            .clusters
+            .create(
+                &global,
+                crate::CreateClusterOptions::new("Late", "1.21.1", GameLoader::Fabric),
+            )
+            .await
+            .unwrap();
+
+        let progress = GroupedProgressSession::start(&state.services.events, "test");
+        install_bundles(
+            &state,
+            cluster.id,
+            &progress,
+            Duration::ZERO,
+            Duration::from_millis(250),
+            &LaunchText::ENGLISH,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let installed = oneclient_db::dao::artifact::get_cluster_artifact(
+            &state.services.db,
+            cluster.id,
+            &sha1,
+        )
+        .await
+        .unwrap()
+        .is_some();
+        let (questions, messages) = seen.lock().unwrap().clone();
+        (questions, messages, installed)
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_slow_bundle_starts_the_game_with_it() {
+        let (questions, messages, installed) = launch_with_a_slow_bundle("wait").await;
+        assert!(!questions.is_empty());
+        assert!(questions[0].contains("QoL"), "{questions:?}");
+        assert!(installed);
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[tokio::test]
+    async fn playing_without_a_slow_bundle_says_what_is_missing() {
+        let (questions, messages, installed) = launch_with_a_slow_bundle("play").await;
+        assert_eq!(questions.len(), 1);
+        assert!(!installed);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].1.contains("QoL"), "{messages:?}");
+    }
 
     fn clean() -> Exit {
         Exit::Observed {

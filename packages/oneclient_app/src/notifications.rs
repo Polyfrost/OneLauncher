@@ -35,7 +35,7 @@ pub enum NotificationActionKind {
     OpenUrl(String),
     OpenChat(Option<i32>),
     /// Takes back exactly what one install added, once
-    UndoInstall(crate::install::InstallUndo),
+    UndoInstall(crate::install::InstallUndo, String),
 }
 
 /// Carries core updates whole not a display projection the modal's Update button
@@ -294,12 +294,12 @@ impl InboxEntry {
     fn offers_any_undo(&self) -> bool {
         self.actions
             .iter()
-            .any(|action| matches!(action.kind, NotificationActionKind::UndoInstall(_)))
+            .any(|action| matches!(action.kind, NotificationActionKind::UndoInstall(..)))
     }
 
     pub(crate) fn offers_undo(&self, undo: &crate::install::InstallUndo) -> bool {
         self.actions.iter().any(
-            |action| matches!(&action.kind, NotificationActionKind::UndoInstall(u) if u == undo),
+            |action| matches!(&action.kind, NotificationActionKind::UndoInstall(u, _) if u == undo),
         )
     }
 }
@@ -420,6 +420,8 @@ impl NotificationSnapshot {
 pub struct NotificationState {
     next_id: u64,
     active_toasts: Vec<ActiveToast>,
+    /// Running downloads whose toast was closed. Only their result shows again
+    closed_progress: HashSet<u64>,
     progress_entries: HashMap<Uuid, u64>,
     grouped_entries: HashMap<Uuid, u64>,
     grouped_tasks: HashMap<Uuid, GroupedTasks>,
@@ -613,9 +615,26 @@ impl NotificationState {
         self.active_toasts.iter().map(|t| t.entry_id).collect()
     }
 
-    pub fn open_cluster_update(&mut self, summaries: Vec<ClusterUpdateSummary>, from_toast: bool) {
+    pub fn open_cluster_update(
+        &mut self,
+        inbox: &[InboxEntry],
+        summaries: Vec<ClusterUpdateSummary>,
+        from_toast: bool,
+    ) {
         if summaries.is_empty() {
             return;
+        }
+        // The update toast would cover the details it just opened. The entry stays in the list,
+        // and other results keep their toasts
+        if from_toast {
+            self.active_toasts.retain(|toast| {
+                !inbox.iter().any(|entry| {
+                    entry.id == toast.entry_id
+                        && entry.actions.iter().any(|action| {
+                            matches!(action.kind, NotificationActionKind::OpenClusterUpdate(_))
+                        })
+                })
+            });
         }
         let generation = self
             .cluster_update
@@ -955,6 +974,8 @@ impl NotificationState {
         };
         let entry = inbox.iter().find(|e| e.id == entry_id);
         if entry.is_some_and(|e| !e.dismissable()) {
+            self.active_toasts.remove(pos);
+            self.closed_progress.insert(entry_id);
             return;
         }
         let has_progress = entry.is_some_and(|e| e.progress.is_some());
@@ -999,8 +1020,34 @@ impl NotificationState {
         self.consume_undos_where(inbox, |candidate| candidate == undo);
     }
 
-    pub fn consume_cluster_undos(&mut self, inbox: &mut Vec<InboxEntry>, cluster_id: i64) {
-        self.consume_undos_where(inbox, |undo| undo.cluster_id == cluster_id);
+    /// `keep_packs` after a reset that leaves the shared resource packs and shaders installed
+    pub fn consume_cluster_undos(
+        &mut self,
+        inbox: &mut Vec<InboxEntry>,
+        cluster_id: i64,
+        keep_packs: bool,
+    ) {
+        use oneclient_content::packages::ContentType::{ResourcePack, Shader};
+        self.consume_undos_where(inbox, |undo| {
+            undo.cluster_id == cluster_id
+                && !(keep_packs
+                    && undo
+                        .packages
+                        .first()
+                        .is_some_and(|p| matches!(p.content_type, ResourcePack | Shader)))
+        });
+    }
+
+    pub(crate) fn consume_shared_undos(
+        &mut self,
+        inbox: &mut Vec<InboxEntry>,
+        hash: &str,
+        owners: &[i64],
+    ) {
+        self.consume_undos_where(inbox, |undo| {
+            owners.contains(&undo.cluster_id)
+                && undo.packages.first().is_some_and(|p| p.hash == hash)
+        });
     }
 
     fn consume_undos_where(
@@ -1012,7 +1059,7 @@ impl NotificationState {
             .iter()
             .filter(|entry| {
                 entry.actions.iter().any(
-                    |action| matches!(&action.kind, NotificationActionKind::UndoInstall(undo) if matches_undo(undo)),
+                    |action| matches!(&action.kind, NotificationActionKind::UndoInstall(undo, _) if matches_undo(undo)),
                 )
             })
             .map(|entry| entry.id)
@@ -1053,11 +1100,14 @@ impl NotificationState {
     }
 
     pub fn dismiss_notification(&mut self, inbox: &mut Vec<InboxEntry>, entry_id: u64) {
-        if inbox
-            .iter()
-            .find(|e| e.id == entry_id)
-            .is_some_and(|e| e.dismissable())
-        {
+        let Some(entry) = inbox.iter().find(|e| e.id == entry_id && e.dismissable()) else {
+            return;
+        };
+        // Dismissing the persistent action also retires any matching retry toast.
+        if !entry.toast_only && entry.offers_any_undo() {
+            let entry = entry.clone();
+            self.consume_undos_where(inbox, |undo| entry.offers_undo(undo));
+        } else {
             self.forget_entry(inbox, entry_id);
         }
     }
@@ -1065,6 +1115,7 @@ impl NotificationState {
     fn forget_entry(&mut self, inbox: &mut Vec<InboxEntry>, entry_id: u64) {
         inbox.retain(|e| e.id != entry_id);
         self.active_toasts.retain(|t| t.entry_id != entry_id);
+        self.closed_progress.remove(&entry_id);
         self.progress_entries.retain(|_, &mut v| v != entry_id);
         self.grouped_entries.retain(|_, &mut v| v != entry_id);
     }
@@ -1173,10 +1224,11 @@ impl NotificationState {
     }
 
     fn ensure_progress_toast(&mut self, entry_id: u64) {
-        if self
-            .active_toasts
-            .iter()
-            .any(|toast| toast.entry_id == entry_id)
+        if self.closed_progress.contains(&entry_id)
+            || self
+                .active_toasts
+                .iter()
+                .any(|toast| toast.entry_id == entry_id)
         {
             return;
         }
@@ -1237,6 +1289,7 @@ impl NotificationState {
             }
             // Progress ticks leave a hovered card read but its outcome is news
             self.mark_unread(inbox, entry_id);
+            self.closed_progress.remove(&entry_id);
             self.ensure_progress_toast(entry_id);
         } else {
             let entry_id = self.push_inbox(inbox, title, body, level, None, false);
@@ -1422,6 +1475,7 @@ impl NotificationState {
                 entry.toast_only = toast_only;
                 // Keeping it in `active_toasts` lets the loop arm a dismiss timer
                 // now that the entry is no longer loading
+                self.closed_progress.remove(&entry.id);
                 self.ensure_progress_toast(entry.id);
             }
             None => {
@@ -1580,396 +1634,7 @@ mod message_link_tests {
 }
 
 #[cfg(test)]
-mod package_update_tests {
-    use super::*;
-    use oneclient_common::domain::ProviderId;
-
-    fn update(hash: &str) -> BrowserPackageUpdate {
-        BrowserPackageUpdate {
-            cluster_id: 1,
-            hash: hash.into(),
-            provider: ProviderId::Modrinth,
-            project_id: "sodium".into(),
-            installed_version_id: "v1".into(),
-            installed_version_name: "1.0".into(),
-            latest_version_id: "v2".into(),
-            latest_version_name: "2.0".into(),
-            display_name: "Sodium".into(),
-            skipped: false,
-        }
-    }
-
-    fn group(hashes: &[&str]) -> PackageUpdateGroup {
-        PackageUpdateGroup {
-            cluster_id: 1,
-            cluster_name: "Test".into(),
-            packages: hashes.iter().map(|hash| update(hash)).collect(),
-        }
-    }
-
-    #[test]
-    fn the_launch_resumes_once_every_row_is_answered() {
-        let mut state = NotificationState::default();
-        let (done, mut wait) = oneshot::channel();
-        state.open_package_updates(vec![group(&["a", "b"])], Some(done));
-
-        state.resolve_package_update(1, "a");
-        assert!(
-            wait.try_recv().is_err(),
-            "a launch must wait while rows are still unanswered"
-        );
-
-        state.resolve_package_update(1, "b");
-        assert!(
-            wait.try_recv().is_ok(),
-            "the last answer releases the launch"
-        );
-        assert!(state.package_updates.is_none());
-    }
-
-    #[test]
-    fn dismissing_the_modal_still_releases_the_launch() {
-        let mut state = NotificationState::default();
-        let (done, mut wait) = oneshot::channel();
-        state.open_package_updates(vec![group(&["a"])], Some(done));
-
-        state.close_package_updates();
-
-        assert!(
-            wait.try_recv().is_ok(),
-            "\"Not now\" declines the updates, not the launch"
-        );
-    }
-
-    #[test]
-    fn nothing_to_show_releases_the_launch_immediately() {
-        let mut state = NotificationState::default();
-        let (done, mut wait) = oneshot::channel();
-
-        state.open_package_updates(vec![group(&[])], Some(done));
-
-        assert!(
-            wait.try_recv().is_ok(),
-            "a modal that never opens cannot be answered"
-        );
-        assert!(state.package_updates.is_none());
-    }
-
-    #[test]
-    fn a_second_modal_does_not_strand_the_first_launch() {
-        let mut state = NotificationState::default();
-        let (first, mut first_wait) = oneshot::channel();
-        let (second, mut second_wait) = oneshot::channel();
-
-        state.open_package_updates(vec![group(&["a"])], Some(first));
-        state.open_package_updates(vec![group(&["b"])], Some(second));
-
-        assert!(
-            first_wait.try_recv().is_ok(),
-            "the replaced launch is let go"
-        );
-        assert!(second_wait.try_recv().is_err(), "the new one still waits");
-    }
-
-    #[test]
-    fn resolving_an_unknown_package_is_a_no_op() {
-        let mut state = NotificationState::default();
-        let (done, mut wait) = oneshot::channel();
-        state.open_package_updates(vec![group(&["a"])], Some(done));
-
-        state.resolve_package_update(1, "not-here");
-        state.resolve_package_update(99, "a");
-
-        assert!(wait.try_recv().is_err());
-        assert!(state.package_updates.is_some());
-    }
-
-    fn cluster(cluster_id: ClusterId) -> BlockedTarget {
-        BlockedTarget::Cluster {
-            cluster_id,
-            bundle_name: oneclient_content::modpacks::MODPACK_BUNDLE_NAME.into(),
-        }
-    }
-
-    #[test]
-    fn only_one_scan_claims_a_found_pack_download() {
-        let pack = BlockedTarget::Pack(PackRetry::Install(ModpackSource::Provider {
-            provider: ProviderId::CurseForge,
-            project_id: "1".into(),
-            version_id: "2".into(),
-        }));
-        let mut state = NotificationState::default();
-        state.open_blocked_downloads(BlockedDownloads {
-            target: pack.clone(),
-            cluster_name: "Pack".into(),
-            files: vec![blocked_file("aa")],
-            added: HashSet::new(),
-            open_when_done: false,
-        });
-
-        assert!(!state.take_blocked_downloads_for(&cluster(1)));
-        assert!(state.take_blocked_downloads_for(&pack));
-        assert!(!state.take_blocked_downloads_for(&pack));
-    }
-
-    fn blocked_file(sha1: &str) -> BlockedFile {
-        BlockedFile {
-            project_id: "1".into(),
-            version_id: "2".into(),
-            project_name: sha1.into(),
-            file_name: format!("{sha1}.jar"),
-            path: format!("mods/{sha1}.jar"),
-            sha1: sha1.into(),
-            size: 1,
-            content_type: oneclient_content::packages::ContentType::Mod,
-            page_url: None,
-        }
-    }
-
-    #[test]
-    fn manual_downloads_for_a_second_instance_wait_their_turn() {
-        let mut state = NotificationState::default();
-        for (cluster_id, sha1) in [(1, "aa"), (2, "bb")] {
-            state.open_blocked_downloads(BlockedDownloads {
-                target: cluster(cluster_id),
-                cluster_name: "Pack".into(),
-                files: vec![blocked_file(sha1)],
-                added: HashSet::new(),
-                open_when_done: false,
-            });
-        }
-
-        assert_eq!(state.take_blocked_downloads().unwrap().target, cluster(1));
-        assert_eq!(state.take_blocked_downloads().unwrap().target, cluster(2));
-        assert!(state.take_blocked_downloads().is_none());
-    }
-
-    #[test]
-    fn a_found_manual_download_stays_listed_as_added() {
-        let mut state = NotificationState::default();
-        state.open_blocked_downloads(BlockedDownloads {
-            target: cluster(7),
-            cluster_name: "Pack".into(),
-            files: vec![blocked_file("aa"), blocked_file("bb")],
-            added: HashSet::new(),
-            open_when_done: true,
-        });
-
-        state.resolve_blocked_downloads(&cluster(8), &["aa".to_string()]);
-        state.resolve_blocked_downloads(&cluster(7), &["aa".to_string()]);
-
-        let blocked = state.take_blocked_downloads().unwrap();
-        assert_eq!(blocked.files.len(), 2);
-        assert!(blocked.is_added(&blocked.files[0]));
-        assert!(!blocked.is_added(&blocked.files[1]));
-        assert_eq!(
-            blocked
-                .remaining()
-                .iter()
-                .map(|file| file.sha1.as_str())
-                .collect::<Vec<_>>(),
-            vec!["bb"]
-        );
-    }
-
-    fn spec(title: &str) -> NotificationSpec {
-        NotificationSpec {
-            title: title.to_string(),
-            body: String::new(),
-            level: Level::Info,
-            icon: None,
-            progress: None,
-            actions: Vec::new(),
-            toast_only: false,
-        }
-    }
-
-    fn toast_only(title: &str) -> NotificationSpec {
-        NotificationSpec {
-            toast_only: true,
-            ..spec(title)
-        }
-    }
-
-    #[test]
-    fn progress_arriving_while_the_center_is_open_only_shows_in_the_panel() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-        let open = state.toggle_center(&mut inbox, false);
-        state.handle_progress(&mut inbox, Uuid::new_v4(), "Importing".into(), 1, 3);
-        let panel = state.snapshot(&inbox, open, None);
-        assert_eq!(panel.inbox.len(), 1);
-        assert!(panel.active_toast_entry_ids.is_empty());
-        let closed = state.snapshot(&inbox, false, None);
-        assert_eq!(closed.active_toast_entry_ids.len(), 1);
-    }
-
-    #[test]
-    fn a_hovered_download_stays_read_until_it_finishes() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-        let id = Uuid::new_v4();
-
-        state.handle_progress(&mut inbox, id, "Downloading".into(), 1, 10);
-        let entry_id = inbox[0].id;
-        state.mark_read(&mut inbox, entry_id);
-
-        state.handle_progress(&mut inbox, id, "Downloading".into(), 5, 10);
-        assert_eq!(
-            NotificationState::unread_count(&inbox),
-            0,
-            "progress ticks must not undo the hover"
-        );
-
-        state.handle_progress_complete(&mut inbox, id, "Done".into(), String::new(), Level::Info);
-        assert_eq!(
-            NotificationState::unread_count(&inbox),
-            1,
-            "the finished result is new again"
-        );
-    }
-
-    #[test]
-    fn a_failed_task_finishes_as_an_error() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-        let id = Uuid::new_v4();
-
-        state.handle_progress(&mut inbox, id, "Syncing".into(), 1, 4);
-        state.handle_progress_complete(
-            &mut inbox,
-            id,
-            "Failed".into(),
-            String::new(),
-            Level::Error,
-        );
-
-        assert_eq!(inbox.len(), 1, "the progress card turns into the result");
-        assert_eq!(inbox[0].level, Level::Error);
-    }
-
-    #[test]
-    fn a_normal_notice_survives_its_toast_expiring() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-
-        let id = state.push_custom(&mut inbox, spec("kept"));
-        state.expire_toast(&mut inbox, id);
-
-        assert!(
-            inbox.iter().any(|e| e.id == id),
-            "the inbox entry must stay"
-        );
-    }
-
-    #[test]
-    fn a_toast_only_notice_is_dropped_when_its_toast_expires() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-
-        let id = state.push_custom(&mut inbox, toast_only("gone"));
-        state.expire_toast(&mut inbox, id);
-
-        assert!(
-            inbox.iter().all(|e| e.id != id),
-            "a toast-only notice must not linger in the inbox"
-        );
-    }
-
-    fn undo_spec(undo: &crate::install::InstallUndo) -> NotificationSpec {
-        NotificationSpec {
-            actions: vec![NotificationAction {
-                label: "Undo".into(),
-                kind: NotificationActionKind::UndoInstall(undo.clone()),
-            }],
-            ..spec("Installed")
-        }
-    }
-
-    #[test]
-    fn an_install_keeps_its_undo_in_the_center_after_the_toast_goes() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-        let undo = crate::install::InstallUndo::new(3, Vec::new());
-
-        let expired = state.push_custom(&mut inbox, undo_spec(&undo));
-        state.expire_toast(&mut inbox, expired);
-        let dismissed = state.push_custom(&mut inbox, undo_spec(&undo));
-        state.dismiss_toast(&mut inbox, dismissed);
-
-        assert!(inbox.iter().any(|e| e.id == expired));
-        assert!(inbox.iter().any(|e| e.id == dismissed));
-        assert!(state.active_toast_entry_ids().is_empty());
-    }
-
-    #[test]
-    fn a_running_undo_hides_its_toast_and_a_successful_one_is_consumed() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-        let undo = crate::install::InstallUndo::new(3, Vec::new());
-        let other = crate::install::InstallUndo::new(3, Vec::new());
-
-        let id = state.push_custom(&mut inbox, undo_spec(&undo));
-        let kept = state.push_custom(&mut inbox, undo_spec(&other));
-        let mut retry_spec = undo_spec(&undo);
-        retry_spec.toast_only = true;
-        let retry_id = state.push_custom(&mut inbox, retry_spec);
-        state.hide_undo_toasts(&mut inbox, &undo);
-        assert_eq!(state.active_toast_entry_ids(), vec![kept]);
-        assert!(
-            inbox.iter().any(|e| e.id == id),
-            "a failed attempt can still be retried from the center"
-        );
-        assert!(
-            inbox.iter().all(|e| e.id != retry_id),
-            "transient toast_only retry errors should not remain stranded in inbox"
-        );
-
-        state.consume_undo(&mut inbox, &undo);
-        assert!(inbox.iter().all(|e| e.id != id));
-        assert!(
-            inbox.iter().any(|e| e.id == kept),
-            "only that install's undo is spent"
-        );
-    }
-
-    #[test]
-    fn a_toast_only_notice_is_dropped_when_its_toast_is_dismissed() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-
-        let id = state.push_custom(&mut inbox, toast_only("gone"));
-        state.dismiss_toast(&mut inbox, id);
-
-        assert!(
-            inbox.iter().all(|e| e.id != id),
-            "a toast-only notice must not linger in the inbox"
-        );
-    }
-
-    #[test]
-    fn deleting_an_instance_consumes_only_its_undos() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-        let deleted = crate::install::InstallUndo::new(3, Vec::new());
-        let other = crate::install::InstallUndo::new(4, Vec::new());
-        let original = state.push_custom(&mut inbox, undo_spec(&deleted));
-        let retry = state.push_custom(&mut inbox, undo_spec(&deleted));
-        let kept = state.push_custom(&mut inbox, undo_spec(&other));
-        let regular = state.push_custom(&mut inbox, spec("Regular notice"));
-
-        state.consume_cluster_undos(&mut inbox, 3);
-
-        for id in [original, retry] {
-            assert!(!inbox.iter().any(|entry| entry.id == id));
-            assert!(!state.active_toast_entry_ids().contains(&id));
-        }
-        for id in [kept, regular] {
-            assert!(inbox.iter().any(|entry| entry.id == id));
-            assert!(state.active_toast_entry_ids().contains(&id));
-        }
-    }
-}
+mod package_update_tests;
 
 #[cfg(test)]
 mod grouped_body_tests {
@@ -2021,6 +1686,29 @@ mod grouped_body_tests {
 mod grouped_abort_tests {
     use super::*;
 
+    #[test]
+    fn a_closed_download_toast_stays_closed_until_the_result() {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+        let id = Uuid::new_v4();
+        state.handle_progress(&mut inbox, id, "Sodium".into(), 1, 10);
+        let entry = inbox[0].id;
+
+        state.dismiss_toast(&mut inbox, entry);
+        state.handle_progress(&mut inbox, id, "Sodium".into(), 2, 10);
+        assert!(state.active_toast_entry_ids().is_empty());
+        assert_eq!(inbox.len(), 1);
+
+        state.handle_progress_complete(
+            &mut inbox,
+            id,
+            "Installed".into(),
+            String::new(),
+            Level::Info,
+        );
+        assert_eq!(state.active_toast_entry_ids(), vec![entry]);
+    }
+
     fn run(finish: GroupedProgressEvent) -> Vec<InboxEntry> {
         let mut state = NotificationState::default();
         let mut inbox = Vec::new();
@@ -2062,5 +1750,36 @@ mod grouped_abort_tests {
         });
         assert!(aborted.iter().all(|entry| entry.body != "Complete"));
         assert!(aborted.is_empty());
+    }
+
+    #[test]
+    // The group only knows it ended, not whether it worked. Each task reports its own result
+    fn a_closed_grouped_download_stays_closed_at_its_end() {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+        let session_id = Uuid::new_v4();
+        state.handle_grouped_progress(
+            &mut inbox,
+            GroupedProgressEvent::Start {
+                session_id,
+                title: "Downloading".into(),
+            },
+        );
+        state.handle_grouped_progress(
+            &mut inbox,
+            GroupedProgressEvent::AddChild {
+                session_id,
+                child_id: Uuid::new_v4(),
+                label: "Sodium".into(),
+                total: 10,
+                category: TaskCategory::Packages,
+            },
+        );
+        let entry = inbox[0].id;
+        state.dismiss_toast(&mut inbox, entry);
+        assert!(state.active_toast_entry_ids().is_empty());
+
+        state.handle_grouped_progress(&mut inbox, GroupedProgressEvent::End { session_id });
+        assert!(state.active_toast_entry_ids().is_empty());
     }
 }

@@ -202,14 +202,7 @@ pub(crate) fn section_with_action(
                 .width(Size::fill())
                 .content(Content::Flex)
                 .cross_align(Alignment::Center)
-                .child(
-                    label()
-                        .text(title.to_string())
-                        .width(Size::flex(1.))
-                        .font_size(text_size(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .color(colors::fg_primary()),
-                )
+                .child(super::section_text(title).width(Size::flex(1.)))
                 .maybe_child(action),
         )
         .child(body)
@@ -226,18 +219,36 @@ fn quiet_outline() -> Color {
 /// Settings also exposes the file actions for each displayed preview.
 /// Narrowest a style card gets before the list drops a column
 const STYLE_CARD_MIN_W: f32 = 280.;
-
-/// Narrowest a style card can be and still fit its sample's picture beside the whole name
-const STYLE_ICON_MIN_W: f32 = 185.;
+const STYLE_CARD_MAX_W: f32 = 420.;
 
 fn style_columns(width: f32, gap: f32) -> usize {
     (((width + gap) / (STYLE_CARD_MIN_W + gap)).floor() as usize).max(1)
 }
 
+// A row appearing halfway through a transition pushes the toggle out from
+// under the pointer. Keep the same wrapping at both ends and let a complete
+// row grow to fill the pane until its previews reach their maximum width.
+fn settings_grid(
+    widths: crate::layout::SettingsPaneWidths,
+    gap: f32,
+    count: usize,
+) -> (usize, f32) {
+    let popup = style_columns(widths.popup, gap);
+    let page = style_columns(widths.page, gap);
+    let shared = popup.min(page);
+    if count > shared {
+        return (shared, 0.);
+    }
+    let columns = count.max(1);
+    let width = widths.popup + (widths.page - widths.popup) * widths.amount;
+    let max_width = (STYLE_CARD_MAX_W + gap) * columns as f32 - gap;
+    (columns, (width - max_width).max(0.))
+}
+
 pub(crate) fn style_picker(
     theme_id: &str,
     dense: bool,
-    settings_width: Option<f32>,
+    settings_width: Option<crate::layout::SettingsPaneWidths>,
 ) -> impl IntoElement {
     let manage = settings_width.is_some();
     let (family, mode) = split_theme(theme_id);
@@ -253,17 +264,6 @@ pub(crate) fn style_picker(
     let selected_index = styles.iter().position(|theme| theme.id == family);
     let families: Rc<[String]> = styles.iter().map(|theme| theme.id.clone()).collect();
     let radio = RadioGroup::use_options(styles.iter().map(|_| true));
-    let gap = if dense { 10. } else { 12. };
-    // As many equal columns as fit, so a wide window fills its row instead of leaving space
-    let mut width = use_state(|| settings_width.unwrap_or_default());
-    let columns = if manage {
-        style_columns(*width.read(), gap)
-    } else {
-        // All side by side, so none is left alone on a row of its own
-        style_count.clamp(1, 3)
-    };
-    let card_width = (*width.read() - gap * (columns - 1) as f32) / columns as f32;
-    let icon = !dense && card_width >= STYLE_ICON_MIN_W;
     let cards = styles.into_iter().enumerate().map(|(index, dark)| {
         let preview = show_light
             .then(|| light_variant(&dark.id))
@@ -276,13 +276,17 @@ pub(crate) fn style_picker(
             radio: radio.clone(),
             preview,
             dense,
-            icon,
             manage,
         }
         .into_element()
     });
     let mut tiles = cards.collect::<Vec<_>>().into_iter();
 
+    let gap = if dense { 10. } else { 12. };
+    let (columns, trailing) = settings_width.map_or_else(
+        || (style_count.clamp(1, 3), 0.),
+        |widths| settings_grid(widths, gap, style_count),
+    );
     let rows = std::iter::from_fn(move || {
         let row: Vec<Element> = tiles.by_ref().take(columns).collect();
         if row.is_empty() {
@@ -295,6 +299,7 @@ pub(crate) fn style_picker(
                 .width(Size::fill())
                 .content(Content::Flex)
                 .spacing(gap)
+                .padding(Gaps::new(0., trailing, 0., 0.))
                 .children(row)
                 .children((0..filler).map(|_| rect().width(Size::flex(1.)).into_element()))
                 .into_element(),
@@ -304,9 +309,6 @@ pub(crate) fn style_picker(
     rect()
         .vertical()
         .width(Size::fill())
-        .on_sized(move |event: Event<SizedEventData>| {
-            width.set_if_modified(event.data().area.width());
-        })
         .a11y_role(AccessibilityRole::RadioGroup)
         .a11y_alt(t("oneclient.settings.appearance.style"))
         .spacing(gap)
@@ -470,8 +472,6 @@ struct StyleCard {
     preview: String,
     selected_index: Option<usize>,
     dense: bool,
-    /// Whether the sample has room for its picture
-    icon: bool,
     manage: bool,
 }
 
@@ -601,7 +601,7 @@ impl Component for StyleCard {
                     .corner_radius(CornerRadius::new_all((outer_radius - CARD_RING).max(0.)))
                     .overflow(Overflow::Clip)
                     .background(colors::card())
-                    .child(miniature(theme, pixel, dense, self.icon, self.manage))
+                    .child(miniature(theme, pixel, dense, self.manage))
                     .child(
                         rect()
                             .width(Size::fill())
@@ -674,7 +674,7 @@ fn preview_padding(dense: bool) -> f32 {
 
 /// Drawn with the previewed theme rather than the active one, so both cards stay honest
 /// whichever style is currently applied
-fn miniature(theme: &Theme, pixel: bool, dense: bool, icon: bool, manage: bool) -> Element {
+fn miniature(theme: &Theme, pixel: bool, dense: bool, manage: bool) -> Element {
     let palette = theme.colors;
     let radius = |r: f32| CornerRadius::new_all(r * theme.radius_scale);
     let font = theme.font.clone();
@@ -711,46 +711,47 @@ fn miniature(theme: &Theme, pixel: bool, dense: bool, icon: bool, manage: bool) 
             }),
         );
 
-    let instance =
-        glass::panel(
-            rect().corner_radius(radius(8.)),
-            theme,
-            8. * theme.radius_scale,
-            palette.card.0,
-        )
-        .horizontal()
-        .width(Size::fill())
-        .height(Size::flex(1.))
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(6.)
-        // Keeps the labels and the Play button off the panel's rounded edge
-        .padding(Gaps::new_symmetric(0., if dense { 7. } else { 9. }))
-        .maybe(!theme.liquid_glass, |el| {
-            el.border(border_all_color(1., palette.border.0))
-        })
-        .maybe_child(icon.then(|| {
-            rect()
-                .width(Size::px(30.))
-                .height(Size::px(30.))
-                .center()
-                .corner_radius(radius(6.))
-                .background(colors::brand_for(theme).with_a(60))
-                .child(theme_icon(theme, "cube-01", 16., colors::brand_for(theme)))
-                .into_element()
-        }))
-        .child(
-            rect()
-                .vertical()
-                .width(Size::flex(1.))
-                .overflow(Overflow::Clip)
-                .spacing(if pixel { 1. } else { 2. })
-                .child(text("Survival", body_size, palette.text.0))
-                .maybe_child((!dense).then(|| {
-                    text("26.1 Fabric", meta_size, palette.text_secondary.0).into_element()
-                })),
-        )
-        .child(play_button(theme, pixel, dense));
+    let instance = glass::panel(
+        rect().corner_radius(radius(8.)),
+        theme,
+        8. * theme.radius_scale,
+        palette.card.0,
+    )
+    .horizontal()
+    .width(Size::fill())
+    .height(Size::flex(1.))
+    .content(Content::Flex)
+    .cross_align(Alignment::Center)
+    .spacing(6.)
+    // Keeps the labels and the Play button off the panel's rounded edge
+    .padding(Gaps::new_symmetric(0., if dense { 7. } else { 9. }))
+    .maybe(!theme.liquid_glass, |el| {
+        el.border(border_all_color(1., palette.border.0))
+    })
+    // Setup's cards can be half as wide as the ones in Settings, leaving no room for an icon
+    .maybe_child((manage && !dense).then(|| {
+        rect()
+            .width(Size::px(30.))
+            .height(Size::px(30.))
+            .center()
+            .corner_radius(radius(6.))
+            .background(colors::brand_for(theme).with_a(60))
+            .child(theme_icon(theme, "cube-01", 16., colors::brand_for(theme)))
+            .into_element()
+    }))
+    .child(
+        rect()
+            .vertical()
+            .width(Size::flex(1.))
+            .overflow(Overflow::Clip)
+            .spacing(if pixel { 1. } else { 2. })
+            .child(text("Modded", body_size, palette.text.0))
+            .maybe_child(
+                (!dense)
+                    .then(|| text("Fabric", meta_size, palette.text_secondary.0).into_element()),
+            ),
+    )
+    .child(play_button(theme, pixel, dense));
 
     rect()
         .background(palette.page.0)
@@ -802,6 +803,29 @@ fn play_button(theme: &Theme, pixel: bool, dense: bool) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_grid_never_adds_a_row_at_the_handoff() {
+        for amount in [0., 0.49, 0.5, 0.51, 1.] {
+            let grid = |popup, page, count| {
+                settings_grid(
+                    crate::layout::SettingsPaneWidths {
+                        popup,
+                        page,
+                        amount,
+                    },
+                    12.,
+                    count,
+                )
+            };
+            assert_eq!(grid(901., 858., 3), (2, 0.));
+            assert_eq!(grid(858., 901., 3), (2, 0.));
+            assert_eq!(grid(1071., 1184., 3), (3, 0.));
+            assert_eq!(grid(1184., 1240., 3), (3, 0.));
+            assert_eq!(grid(1484., 1484., 3), (3, 200.));
+            assert_eq!(grid(1071., 1184., 5), (3, 0.));
+        }
+    }
 
     #[test]
     fn unpaired_themes_only_offer_their_installed_mode() {

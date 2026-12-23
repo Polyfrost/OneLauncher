@@ -2,4 +2,4 @@
 default: minor
 ---
 
-Open instances, launcher settings and statistics in dialogs. Instance content tabs now have simpler toolbars and direct folder access.
+Instances, launcher settings and statistics now open as full pages by default. You can switch to dialogs in Appearance. Instance content tabs now have simpler toolbars and direct folder access.

@@ -4,7 +4,12 @@ use std::rc::Rc;
 use freya::prelude::*;
 
 #[derive(Clone, Default)]
-pub struct OverlayClaims(Rc<RefCell<Vec<ScopeId>>>);
+pub struct OverlayClaims(Rc<RefCell<Vec<Claim>>>);
+
+struct Claim {
+    owner: ScopeId,
+    dialog: bool,
+}
 
 /// The claiming components around the current one.
 #[derive(Clone, Default)]
@@ -17,7 +22,7 @@ impl EnclosingOverlays {
             .0
             .borrow()
             .last()
-            .is_none_or(|top| self.0.contains(top))
+            .is_none_or(|top| self.0.contains(&top.owner))
     }
 }
 
@@ -27,13 +32,18 @@ impl OverlayClaims {
         !self.0.borrow().is_empty()
     }
 
-    fn acquire(&self, owner: ScopeId) {
-        self.0.borrow_mut().push(owner);
+    /// Whether a dialog is open, not just a menu or a panel beside its button
+    pub fn any_dialog(&self) -> bool {
+        self.0.borrow().iter().any(|claim| claim.dialog)
+    }
+
+    fn acquire(&self, owner: ScopeId, dialog: bool) {
+        self.0.borrow_mut().push(Claim { owner, dialog });
     }
 
     fn release(&self, owner: ScopeId) {
         let mut open = self.0.borrow_mut();
-        let held = open.iter().rposition(|&other| other == owner);
+        let held = open.iter().rposition(|claim| claim.owner == owner);
         debug_assert!(
             held.is_some(),
             "overlay claim released without a matching acquire"
@@ -73,11 +83,15 @@ pub fn use_overlay_claim() {
     let claims = use_hook(use_overlay_claims);
     let released = claims.clone();
 
-    use_hook(move || claims.acquire(owner));
+    use_hook(move || claims.acquire(owner, false));
     use_drop(move || released.release(owner));
 }
 
 pub fn use_overlay_claim_when(active: bool) {
+    use_popup_claim_when(active, false);
+}
+
+pub fn use_popup_claim_when(active: bool, dialog: bool) {
     let owner = use_overlay_owner();
     let claims = use_hook(use_overlay_claims);
     let held = use_hook(|| Rc::new(Cell::new(false)));
@@ -85,7 +99,7 @@ pub fn use_overlay_claim_when(active: bool) {
     if held.get() != active {
         held.set(active);
         if active {
-            claims.acquire(owner);
+            claims.acquire(owner, dialog);
         } else {
             claims.release(owner);
         }

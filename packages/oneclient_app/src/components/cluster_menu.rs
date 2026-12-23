@@ -25,7 +25,7 @@ impl ClusterMenuTarget {
     pub fn for_cluster(cluster: &Cluster, deletable: bool) -> Self {
         Self {
             cluster_id: cluster.id,
-            title: cluster_title(cluster),
+            title: cluster.display_name(),
             mod_tabs: !cluster.lacks_mod_loader(),
             deletable: deletable && cluster.user_created,
             uses_bundles: cluster.uses_bundles(),
@@ -33,19 +33,15 @@ impl ClusterMenuTarget {
     }
 }
 
-pub fn cluster_title(cluster: &Cluster) -> String {
-    crate::utils::instance_display_name(cluster)
-}
-
 pub(crate) fn cluster_menu_entries(cluster_id: i64) -> [(IconType, &'static str, Route); 7] {
     [
         (
-            IconType::InfoCircle,
+            IconType::LayoutTop,
             t("oneclient.components.cluster_menu.overview"),
             Route::ClusterOverview { cluster_id },
         ),
         (
-            IconType::Terminal,
+            IconType::File02,
             t("oneclient.components.cluster_menu.logs"),
             Route::ClusterLogs { cluster_id },
         ),
@@ -55,7 +51,7 @@ pub(crate) fn cluster_menu_entries(cluster_id: i64) -> [(IconType, &'static str,
             Route::ClusterScreenshots { cluster_id },
         ),
         (
-            IconType::CodeSnippet02,
+            IconType::Cube01,
             t("oneclient.components.cluster_menu.mods"),
             Route::ClusterMods { cluster_id },
         ),
@@ -65,7 +61,7 @@ pub(crate) fn cluster_menu_entries(cluster_id: i64) -> [(IconType, &'static str,
             Route::ClusterShaders { cluster_id },
         ),
         (
-            IconType::Colors,
+            IconType::LayersThree01,
             t("oneclient.components.cluster_menu.textures"),
             Route::ClusterTextures { cluster_id },
         ),
@@ -110,14 +106,15 @@ fn instance_actions(mut menu: ContextMenu, id: i64, mod_tabs: bool) -> ContextMe
     menu
 }
 
-pub(crate) fn open_menu_at<T: From<(f32, f32)> + 'static>(
-    mut position: State<Option<T>>,
+pub(crate) fn open_menu_at(
+    mut position: State<Option<(f32, f32)>>,
 ) -> impl FnMut(Event<PressEventData>) {
     move |e: Event<PressEventData>| {
         if let PressEventData::Mouse(m) = e.data() {
-            position.set(Some(
-                (m.global_location.x as f32, m.global_location.y as f32).into(),
-            ));
+            position.set(Some((
+                m.global_location.x as f32,
+                m.global_location.y as f32,
+            )));
         }
     }
 }
@@ -181,6 +178,10 @@ impl Component for InstanceOverviewButton {
             .min_width(Size::px(OVERVIEW_BUTTON_PX))
             .center();
 
+        let hidden = matches!(
+            self.surface,
+            InstanceOverviewSurface::Artwork { reveal: false }
+        );
         let button = match self.surface {
             InstanceOverviewSurface::Artwork { reveal } if theme.liquid_glass => {
                 if reveal || hot {
@@ -214,7 +215,7 @@ impl Component for InstanceOverviewButton {
                 } else {
                     Color::from_rgb(31, 33, 40)
                 };
-                let radius = rounded(if theme.liquid_glass { 16. } else { 7. });
+                let radius = rounded(7.);
                 base.corner_radius(radius)
                     .background(bg.with_a(if hot { 255 } else { 236 }))
                     .border(border_all_color(1., colors::component_border_hover()))
@@ -247,6 +248,10 @@ impl Component for InstanceOverviewButton {
                     // The tooltip owns pointer-leave on this rect; use pointer-out for the face.
                     .on_pointer_out(move |_| hovered.set_if_modified(false))
                     .on_press(move |e: Event<PressEventData>| {
+                        // A first tap on an unrevealed action belongs to the card.
+                        if hidden && matches!(e.data(), PressEventData::Touch(_)) {
+                            return;
+                        }
                         e.stop_propagation();
                         let _ = RouterContext::get().push(Route::ClusterOverview { cluster_id });
                     })
@@ -316,7 +321,7 @@ impl Component for OpenClusterMenu {
         let syncing = launch_syncing(&launcher, target.uses_bundles);
         let (_, can_launch) = launch_button_state(&game, cluster_id, syncing, dir_taken);
         let can_delete =
-            target.deletable && !game.is_running(cluster_id) && !modpack_job_running(cluster_id);
+            target.deletable && !game.is_in_use(cluster_id) && !modpack_job_running(cluster_id);
 
         let mut context = ContextMenu::new(self.x, self.y)
             .title(target.title.clone())
@@ -418,6 +423,29 @@ mod tests {
         }
         test.move_cursor((70., 70.));
         assert_eq!(button_pixel(&mut test), skia_safe::Color::BLUE);
+    }
+
+    #[tokio::test]
+    async fn first_touch_on_hidden_overview_selects_the_card() {
+        let selected = Rc::new(Cell::new(false));
+        let pressed = selected.clone();
+        let mut runner = launch_test(move || {
+            crate::components::use_provide_tooltips();
+            let pressed = pressed.clone();
+            rect()
+                .expanded()
+                .on_press(move |_| pressed.set(true))
+                .child(InstanceOverviewButton {
+                    cluster_id: 42,
+                    surface: InstanceOverviewSurface::Artwork { reveal: false },
+                    name: "Artwork instance".into(),
+                })
+        });
+        runner.press_touch((16., 16.));
+        runner.sync_and_update();
+        runner.release_touch((16., 16.));
+        runner.sync_and_update();
+        assert!(selected.get());
     }
 
     #[test]

@@ -288,12 +288,16 @@ impl PackageEntry {
         self.installed && self.hash.is_some() && self.is_remote() && !self.in_bundle()
     }
 
-    pub fn recency_badge(&self) -> Option<Element> {
-        match self.seen_status {
-            SeenStatus::New => Some(new_badge()),
-            SeenStatus::Updated => Some(updated_badge()),
-            SeenStatus::Seen => None,
-        }
+    fn recency_badge(&self) -> Option<TitleBadge> {
+        let (key, element) = match self.seen_status {
+            SeenStatus::New => ("oneclient.components.package_row.new", new_badge()),
+            SeenStatus::Updated => ("oneclient.components.package_row.updated", updated_badge()),
+            SeenStatus::Seen => return None,
+        };
+        Some(TitleBadge {
+            text: t(key).into(),
+            element,
+        })
     }
 
     pub fn added_label(&self) -> Option<String> {
@@ -305,21 +309,24 @@ impl PackageEntry {
         ))
     }
 
-    pub fn copy_badge(&self) -> Option<Element> {
-        match self.copy_status? {
-            CopyStatus::Loaded => Some(status_tag(
-                t("oneclient.components.package_row.loaded"),
-                colors::success(),
-            )),
-            CopyStatus::Skipped => Some(pill(
-                None,
-                t("oneclient.components.package_row.skipped").to_string(),
-                colors::fg_secondary(),
-            )),
-        }
+    fn copy_badge(&self) -> Option<TitleBadge> {
+        let (text, element) = match self.copy_status? {
+            CopyStatus::Loaded => {
+                let text = t("oneclient.components.package_row.loaded");
+                (text, status_tag(text, colors::success()))
+            }
+            CopyStatus::Skipped => {
+                let text = t("oneclient.components.package_row.skipped");
+                (text, pill(None, text.to_string(), colors::fg_secondary()))
+            }
+        };
+        Some(TitleBadge {
+            text: text.into(),
+            element,
+        })
     }
 
-    pub fn bisect_badge(&self) -> Option<Element> {
+    fn bisect_badge(&self) -> Option<TitleBadge> {
         let role = self.bisect_role?;
         let accent = match role {
             BisectRole::Testing | BisectRole::Helper | BisectRole::Required => colors::brand(),
@@ -329,7 +336,10 @@ impl PackageEntry {
             BisectRole::Cleared => colors::success(),
             BisectRole::Found | BisectRole::Problem | BisectRole::Unresolvable => colors::danger(),
         };
-        Some(status_tag(role.label(), accent))
+        Some(TitleBadge {
+            text: role.label().into(),
+            element: status_tag(role.label(), accent),
+        })
     }
 }
 
@@ -776,6 +786,18 @@ pub fn package_context_menu(
         );
     }
 
+    if !hidden_badges.is_empty() {
+        menu = menu.separator();
+        for text in hidden_badges {
+            let label = tf("oneclient.components.package_row.copy_badge", &[&text]);
+            menu = menu.action(IconType::Copy01, label, move |()| {
+                if let Err(err) = Clipboard::set(text.clone()) {
+                    tracing::warn!("clipboard copy failed: {err:?}");
+                }
+            });
+        }
+    }
+
     if let Some(on_bundled) =
         on_bundled.filter(|_| item.in_bundle() && item.opted_in && !item.locked)
     {
@@ -792,18 +814,6 @@ pub fn package_context_menu(
                 on_bundled,
             )
         };
-    }
-
-    if !hidden_badges.is_empty() {
-        menu = menu.separator();
-        for text in hidden_badges {
-            let label = text.clone();
-            menu = menu.action(IconType::Copy01, label, move |()| {
-                if let Err(err) = Clipboard::set(text.clone()) {
-                    tracing::warn!("clipboard copy failed: {err:?}");
-                }
-            });
-        }
     }
 
     let delete_key = item.hash.clone().or_else(|| {
@@ -879,7 +889,6 @@ pub(crate) fn grid_card(
     navigable: bool, // if true, it takes the user to the mod page
     on_context: Option<EventHandler<(f32, f32)>>,
     on_copies: Option<EventHandler<()>>,
-    hovered: State<bool>,
 ) -> Element {
     render_grid_card(
         item,
@@ -892,7 +901,6 @@ pub(crate) fn grid_card(
         on_context,
         on_copies,
     )
-    .surface(hovered)
     .into_element()
 }
 
@@ -979,9 +987,9 @@ fn render_grid_card(
             .maybe_child(on_copies.map(|on_press| copies_button(copies, on_press)))
             .maybe_child(item.modpack.as_deref().map(modpack_badge))
             .maybe_child(item.is_outdated().then(outdated_badge))
-            .maybe_child(item.copy_badge())
-            .maybe_child(item.bisect_badge())
-            .maybe_child(item.recency_badge())
+            .maybe_child(item.copy_badge().map(|badge| badge.element))
+            .maybe_child(item.bisect_badge().map(|badge| badge.element))
+            .maybe_child(item.recency_badge().map(|badge| badge.element))
             .into_element()
     });
 
@@ -1019,8 +1027,9 @@ impl ChildrenExt for PackageSurface {
     }
 }
 
-impl PackageSurface {
-    fn surface(&self, hovered: State<bool>) -> Rect {
+impl Component for PackageSurface {
+    fn render(&self) -> impl IntoElement {
+        let hovered = use_state(|| false);
         let surface = match &self.style {
             PackageSurfaceStyle::List { skipped } => {
                 row_surface(hovered).maybe(*skipped, |row| row.opacity(0.5))
@@ -1035,12 +1044,6 @@ impl PackageSurface {
         surface
             .on_secondary_down(on_secondary(self.on_context.clone()))
             .children(self.children.iter().cloned())
-    }
-}
-
-impl Component for PackageSurface {
-    fn render(&self) -> impl IntoElement {
-        self.surface(use_state(|| false))
     }
 }
 
@@ -1281,18 +1284,29 @@ fn reveal_in_cluster(cluster_id: i64, content_type: ContentType, file_name: Stri
 }
 
 const TITLE_BADGE_GAP: f32 = 8.;
+/// Share of the row a long title keeps when status badges need room
+const TITLE_MIN_SHARE: f32 = 0.6;
 
 fn title_badge_budget(
     info_width: f32,
     desired_title_width: f32,
     badges: &[f32],
+    attention: usize,
 ) -> (f32, Vec<bool>) {
+    // Statuses shorten a long title rather than disappear. Other badges need the whole title to fit
+    let shortened = desired_title_width.min(info_width * TITLE_MIN_SHARE);
     let mut title_width = info_width;
     let visible = badges
         .iter()
-        .map(|&width| {
+        .enumerate()
+        .map(|(index, &width)| {
             let cost = width + TITLE_BADGE_GAP;
-            let fits = width > 0. && title_width >= desired_title_width + cost;
+            let title = if index < attention {
+                shortened
+            } else {
+                desired_title_width
+            };
+            let fits = width > 0. && title_width >= title + cost;
             if fits {
                 title_width -= cost;
             }
@@ -1332,28 +1346,9 @@ fn title_badges(item: &PackageEntry) -> Vec<TitleBadge> {
             outdated_badge(),
         );
     }
-    if let Some(status) = item.copy_status
-        && let Some(badge) = item.copy_badge()
-    {
-        let text = match status {
-            CopyStatus::Loaded => t("oneclient.components.package_row.loaded"),
-            CopyStatus::Skipped => t("oneclient.components.package_row.skipped"),
-        };
-        add(text.into(), badge);
-    }
-    if let Some(role) = item.bisect_role
-        && let Some(badge) = item.bisect_badge()
-    {
-        add(role.label().into(), badge);
-    }
-    if let Some(badge) = item.recency_badge() {
-        let text = if item.seen_status == SeenStatus::New {
-            t("oneclient.components.package_row.new")
-        } else {
-            t("oneclient.components.package_row.updated")
-        };
-        add(text.into(), badge);
-    }
+    badges.extend(item.copy_badge());
+    badges.extend(item.bisect_badge());
+    badges.extend(item.recency_badge());
     badges
 }
 
@@ -1412,7 +1407,17 @@ impl Component for PackageTitle {
                 .collect()
         };
         let available_width = info_width();
-        let (title_budget, visible) = title_badge_budget(available_width, title_width(), &widths);
+        // Where it came from is also on the package page. What needs attention keeps its place first
+        let origins = 1 + usize::from(item.modpack.is_some());
+        let mut by_need = widths.clone();
+        by_need.rotate_left(origins);
+        let (title_budget, mut visible) = title_badge_budget(
+            available_width,
+            title_width(),
+            &by_need,
+            by_need.len() - origins,
+        );
+        visible.rotate_right(origins);
         // Let the first layout pass size the title inside its column. Badge measurements
         // arrive after that pass, and a zero-width budget would flash an empty title.
         let title_max_width = if available_width > 0. {
@@ -1745,16 +1750,28 @@ mod title_tests {
     #[test]
     fn title_budget_reserves_only_visible_badge_widths_and_gaps() {
         assert_eq!(
-            title_badge_budget(252., 190., &[54., 60.]),
+            title_badge_budget(252., 190., &[54., 60.], 0),
             (190., vec![true, false])
         );
         assert_eq!(
-            title_badge_budget(251., 190., &[54., 30.]),
+            title_badge_budget(251., 190., &[54., 30.], 0),
             (213., vec![false, true])
         );
         assert_eq!(
-            title_badge_budget(180., 190., &[54., 30.]),
+            title_badge_budget(180., 190., &[54., 30.], 0),
             (180., vec![false, false])
+        );
+    }
+
+    #[test]
+    fn a_long_title_shortens_for_statuses_but_not_for_the_source() {
+        assert_eq!(
+            title_badge_budget(200., 400., &[54., 30.], 1),
+            (138., vec![true, false])
+        );
+        assert_eq!(
+            title_badge_budget(120., 400., &[54.], 1),
+            (120., vec![false])
         );
     }
 }

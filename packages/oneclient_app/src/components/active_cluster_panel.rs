@@ -16,7 +16,7 @@ use crate::theme::{colors, text_size};
 use crate::utils::{builtin_oneclient_title, sort_clusters_for_home};
 use crate::view::app::{folder_in_use, launch_button_state, launch_syncing};
 
-const HOME_LAUNCH_WIDTH: f32 = 120.;
+const HOME_LAUNCH_WIDTH: f32 = 132.;
 const HOME_LAUNCH_INSET: f32 = 10.;
 const HOME_LAUNCH_ICON: f32 = 16.;
 const HOME_LAUNCH_GAP: f32 = 4.;

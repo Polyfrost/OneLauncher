@@ -4,7 +4,7 @@ use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_core::WorldInfo;
 
-use crate::components::{CardLayout, ContextMenu, IconType};
+use crate::components::{CardLayout, ContextMenu, IconType, reset_key_for};
 use crate::hooks::{
     delete_world, query_is_loading, spawn_world_task, try_cluster_worlds, try_world_size,
     use_cluster, use_cluster_worlds, use_datapack_world, use_dispatch, use_saves_folder_watch,
@@ -18,7 +18,7 @@ use crate::ui::fmt_date;
 use super::cluster_not_found;
 use super::folder_list::{
     CardIcon, FolderCard, confirm_dialog, content_box, content_empty, content_loading,
-    content_toolbar, layout_toggle, matches_search, notify_in_use, open_folder_action,
+    content_toolbar, folder_hint, layout_toggle, matches_search, notify_in_use, open_folder_action,
     open_folder_button, supports_datapacks, use_content_view, use_game_folder_in_use,
 };
 
@@ -38,7 +38,7 @@ impl Component for ClusterWorlds {
         let cluster = use_cluster(cluster_id);
         let saves = cluster
             .as_ref()
-            .and_then(|c| c.game_dir().ok())
+            .and_then(super::available_game_dir)
             .map(|d| d.join("saves"));
 
         let query = use_cluster_worlds(cluster_id);
@@ -106,7 +106,7 @@ impl Component for ClusterWorlds {
 
         let controls = vec![open_folder_action(
             saves,
-            t("oneclient.cluster.folder.tip.worlds").to_string(),
+            folder_hint(t("oneclient.cluster.folder.tip.worlds"), shared),
         )];
 
         let menu_overlay = menu.read().clone().map(|(x, y, info)| {
@@ -184,6 +184,7 @@ impl Component for ClusterWorlds {
                 row,
                 Some(empty),
                 Vec::new(),
+                reset_key_for(&needle),
             ))
             .maybe_child(menu_overlay)
             .maybe_child(confirm_overlay)

@@ -1,7 +1,7 @@
 //! [`AppChannel`] gives per-concern subscription a single `watch` channel woke every
 //! consumer and deep-cloned the inbox on every event
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use freya::radio::RadioChannel;
@@ -290,8 +290,9 @@ pub struct InstallState {
     package_requests: HashSet<PackageInstallKey>,
     missing_lookups: HashSet<(i64, String)>,
     missing_found: HashMap<(i64, String), String>,
-    pub flagged: Option<FlaggedInstallPrompt>,
-    pub incompatible: Option<IncompatibleInstallPrompt>,
+    /// Installs waiting for an answer, oldest first, so a second one never replaces the first
+    pub flagged: VecDeque<FlaggedInstallPrompt>,
+    pub incompatible: VecDeque<IncompatibleInstallPrompt>,
     pub modpack_busy: bool,
     pub modpack_project: Option<(ProviderId, String)>,
     pub modpack_cluster: Option<i64>,
@@ -308,6 +309,7 @@ pub(crate) struct PackageInstallKey {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct IncompatibleInstallPrompt {
+    pub offer_undo: bool,
     pub cluster_id: i64,
     pub provider: ProviderId,
     pub project_id: String,
@@ -319,6 +321,7 @@ pub struct IncompatibleInstallPrompt {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlaggedInstallPrompt {
+    pub offer_undo: bool,
     pub cluster_id: i64,
     pub provider: ProviderId,
     pub project_id: String,
@@ -647,6 +650,12 @@ impl GameState {
         self.pending.contains(&cluster_id)
     }
 
+    /// Running, or anywhere between pressing Launch and that
+    #[must_use]
+    pub fn is_in_use(&self, cluster_id: i64) -> bool {
+        self.block_for(cluster_id).is_some()
+    }
+
     #[must_use]
     pub fn is_busy(&self, cluster_id: i64) -> bool {
         self.stage(cluster_id).is_some_and(LaunchStage::is_busy)
@@ -722,6 +731,21 @@ mod tests {
         assert!(game.begin_launch(1));
         assert!(!game.begin_launch(1));
         assert!(game.begin_launch(2));
+    }
+
+    #[test]
+    fn an_instance_is_in_use_from_the_press_until_the_game_exits() {
+        let mut game = GameState::default();
+        assert!(!game.is_in_use(1));
+        assert!(game.begin_launch(1));
+        assert!(game.is_in_use(1));
+        game.finish_launch(1);
+        for stage in [LaunchStage::Downloading, LaunchStage::Running] {
+            game.stages.insert(1, stage);
+            assert!(game.is_in_use(1));
+        }
+        game.stages.insert(1, LaunchStage::Exited);
+        assert!(!game.is_in_use(1));
     }
 
     #[test]

@@ -44,7 +44,8 @@ impl ResetClaim {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(cluster_id)
-            .then_some(Self(cluster_id))
+            // Lazily: a claim built and dropped here would release the one already held
+            .then(|| Self(cluster_id))
     }
 
     #[must_use]
@@ -104,6 +105,8 @@ pub async fn reset_cluster(
     };
 
     {
+        // Installs already running finish first, so the reset clears what they add
+        let _instance = oneclient_content::packages::instance_package_guard(cluster_id).await;
         let _mutation = oneclient_content::packages::package_mutation_guard().await;
         super::modpack_import::drop_imported_modpacks(state, &cluster).await;
         let _mods_sync = crate::game::lock_mods_sync(cluster_id).await;
@@ -333,4 +336,18 @@ async fn copy_over_link(target: &Path, link: &Path) -> Result<(), polyio::IOErro
     polyio::copy(target, &staging).await?;
     polyio::remove_file(link).await?;
     polyio::rename(&staging, link).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_claim_is_refused_and_leaves_the_first_in_place() {
+        let first = ResetClaim::take(-4242).expect("first claim");
+        assert!(ResetClaim::take(-4242).is_none());
+        assert!(is_resetting(-4242));
+        drop(first);
+        assert!(!is_resetting(-4242));
+    }
 }

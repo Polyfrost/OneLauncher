@@ -10,7 +10,7 @@ fn skeleton_block(width: Size, height: f32) -> impl IntoElement {
         .width(width)
         .height(Size::px(height))
         .corner_radius(rounded(6.))
-        .background(colors::component_bg())
+        .background(colors::with_alpha(colors::fg_primary(), 30))
         .into_element()
 }
 
@@ -36,6 +36,7 @@ impl Component for SkeletonCard {
             .vertical()
             .width(Size::flex(1.0))
             .height(Size::px(CARD_H))
+            .content(Content::Flex)
             .corner_radius(rounded(8.))
             .background(colors::component_bg())
             .border(border_all_color(1., colors::component_border()))
@@ -65,11 +66,11 @@ impl Component for SkeletonCard {
                     .vertical()
                     .width(Size::fill())
                     .height(Size::flex(1.0))
+                    .content(Content::Flex)
                     .padding(Gaps::new(10., 14., 12., 14.))
                     .spacing(6.)
                     .child(skeleton_block(Size::fill(), 10.))
                     .child(skeleton_block(Size::percent(90.), 10.))
-                    .child(skeleton_block(Size::percent(65.), 10.))
                     .child(rect().width(Size::fill()).height(Size::flex(1.0)))
                     .child(skeleton_block(Size::px(76.), 28.)),
             )

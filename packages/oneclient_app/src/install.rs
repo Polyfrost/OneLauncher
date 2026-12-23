@@ -10,6 +10,10 @@ use crate::notifications::{
     NotificationSpec, OptionalModsGroup, PackageUpdateGroup,
 };
 
+fn instance_fallback(cluster_id: i64) -> String {
+    format!("{} #{cluster_id}", t("oneclient.install.cluster_fallback"))
+}
+
 /// Falls back to a placeholder a missing row must not lose the whole message
 pub async fn cluster_display_name(
     cluster_id: i64,
@@ -18,8 +22,8 @@ pub async fn cluster_display_name(
     oneclient_core::clusters::ClusterManager::new(services.db.clone())
         .get(cluster_id)
         .await
-        .map(|cluster| crate::utils::instance_display_name(&cluster))
-        .unwrap_or_else(|_| t("oneclient.install.cluster_fallback").to_string())
+        .map(|cluster| cluster.display_name())
+        .unwrap_or_else(|_| instance_fallback(cluster_id))
 }
 
 pub async fn package_update_group(
@@ -112,11 +116,7 @@ async fn cluster_update_summary(
         return None;
     }
 
-    let cluster_name =
-        oneclient_content::packages::PackageStore::get_cluster(cluster_id, &services.content())
-            .await
-            .map(|c| c.name)
-            .unwrap_or_else(|_| t("oneclient.install.cluster_fallback").to_string());
+    let cluster_name = cluster_display_name(cluster_id, services).await;
 
     Some(ClusterUpdateSummary {
         cluster_id,
@@ -209,6 +209,80 @@ pub async fn pending_optional_group(
     })
 }
 
+/// The instance's name, with its version and unique folder when another has the same name
+async fn undo_destination(cluster: &oneclient_cluster::Cluster, state: &LauncherState) -> String {
+    let name = cluster.display_name();
+    let shared = state.clusters.list().await.is_ok_and(|all| {
+        all.iter()
+            .any(|other| other.id != cluster.id && other.display_name() == name)
+    });
+    if shared {
+        format!(
+            "{name} ({} {}, {})",
+            cluster.mc_version, cluster.mc_loader, cluster.folder_name
+        )
+    } else {
+        name
+    }
+}
+
+/// Persistent Undo entries must distinguish the same package in different instances.
+pub(crate) async fn install_notification(
+    install: &PackageInstall,
+    cluster_id: i64,
+    state: &LauncherState,
+) -> NotificationSpec {
+    let destination = if install.undo.is_some() {
+        match state.clusters.get(cluster_id).await {
+            Ok(cluster) => Some(undo_destination(&cluster, state).await),
+            Err(oneclient_cluster::ClusterError::NotFound(_)) => None,
+            Err(err) => {
+                tracing::warn!(cluster_id, %err, "could not read install destination");
+                Some(instance_fallback(cluster_id))
+            }
+        }
+    } else {
+        None
+    };
+    let undo = install.undo.as_ref().zip(destination.as_ref());
+    match &install.result {
+        Ok(name) => NotificationSpec {
+            title: match &destination {
+                Some(instance) => format!("{} · {instance}", t("oneclient.actions.installed")),
+                None => t("oneclient.actions.installed").to_string(),
+            },
+            body: oneclient_core::install::install_body(
+                &TEXT,
+                name,
+                &install.dependencies,
+                &install.missing_dependencies,
+                install.live_deferred,
+            ),
+            level: Level::Info,
+            icon: Some(IconType::Download01),
+            progress: None,
+            actions: undo
+                .into_iter()
+                .map(|(undo, destination)| NotificationAction {
+                    label: t("oneclient.actions.undo.label").to_string(),
+                    kind: NotificationActionKind::UndoInstall(undo.clone(), destination.clone()),
+                })
+                .collect(),
+            // An install that can be undone stays in Notifications with its Undo after the
+            // toast goes, until the undo is used
+            toast_only: undo.is_none(),
+        },
+        Err(err) => NotificationSpec {
+            title: t("oneclient.actions.install_failed").to_string(),
+            body: err.to_string(),
+            level: Level::Error,
+            icon: None,
+            progress: None,
+            actions: Vec::new(),
+            toast_only: false,
+        },
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct UndoReport {
@@ -216,7 +290,7 @@ pub struct UndoReport {
     pub target_removed: bool,
     /// Names, in the order they were taken out
     pub removed: Vec<String>,
-    /// Dependencies something else now needs or that changed since the install
+    /// Dependencies something else now needs
     pub kept: Vec<String>,
     pub error: Option<String>,
 }
@@ -228,7 +302,7 @@ pub async fn undo_install(state: &LauncherState, undo: &InstallUndo) -> UndoRepo
         target: undo.target_name().to_string(),
         ..UndoReport::default()
     };
-    let result = remove_install_group(undo, &content, &mut report).await;
+    let result = remove_install_group(undo, &content, &state.games, &mut report).await;
     if let Err(err) = &result {
         tracing::warn!(cluster_id = undo.cluster_id, %err, "failed to undo a package install");
     }
@@ -267,6 +341,7 @@ fn undo_failure_message(result: anyhow::Result<()>, link: anyhow::Result<bool>) 
 async fn remove_install_group(
     undo: &InstallUndo,
     content: &oneclient_content::ContentCtx,
+    games: &oneclient_core::game::GameProcessManager,
     report: &mut UndoReport,
 ) -> anyhow::Result<()> {
     use oneclient_content::{bundles, packages};
@@ -281,11 +356,31 @@ async fn remove_install_group(
     }
 
     // Don't undo a dependency between resolution and linking in this instance.
-    let _instance = oneclient_content::packages::instance_package_guard(cluster_id).await;
+    let Some(_instance) = packages::idle_instance_package_guard(cluster_id).await else {
+        anyhow::bail!(t("oneclient.actions.undo.busy"));
+    };
+    // Checked with the guard held: a copy claims the instance, then waits for this guard
+    if oneclient_core::clusters::is_resetting(cluster_id) {
+        anyhow::bail!(t("oneclient.mutations.blocked.reset_before_content"));
+    }
     // Provider requests can be slow. Backfill before taking the global guard, then
     // verify that every currently linked remote package can be checked.
-    packages::ensure_cluster_dependencies(cluster_id, content).await?;
-    let _exclusive = packages::exclusive_package_mutation_guard().await;
+    // Whatever an unreachable provider leaves missing is refused below.
+    if let Ok(checked) = tokio::time::timeout(
+        packages::dependents::BACKFILL_BUDGET,
+        packages::ensure_cluster_dependencies(cluster_id, content),
+    )
+    .await
+    {
+        checked?;
+    }
+    let Some(_exclusive) = packages::try_exclusive_package_mutation_guard() else {
+        anyhow::bail!(t("oneclient.actions.undo.busy"));
+    };
+    // A starting game has its folder filled before its session is on record
+    if games.is_active(cluster_id) && !games.is_running(cluster_id) {
+        anyhow::bail!(t("oneclient.actions.undo.starting"));
+    }
 
     let mut candidates = HashSet::new();
     for package in &undo.packages {
@@ -306,27 +401,40 @@ async fn remove_install_group(
         anyhow::bail!(t("oneclient.actions.undo.dependencies_unverified"));
     }
 
-    let mut blocked =
-        packages::dependents::removal_blockers(cluster_id, &candidates, content).await?;
-    let candidate_mods: HashSet<_> = undo
-        .packages
-        .iter()
-        .filter(|package| {
-            package.content_type == packages::ContentType::Mod
-                && candidates.contains(package.hash.as_str())
-                && !blocked.contains_key(&package.hash)
-        })
-        .map(|package| package.hash.as_str())
-        .collect();
-    if !candidate_mods.is_empty()
-        && packages::store::undo::local_mods_may_need(cluster_id, &candidate_mods, content).await?
-    {
-        if candidate_mods.contains(target.hash.as_str()) {
+    let removable = candidates.clone();
+    // Each retained library can itself have both provider and local requirements.
+    let mut local = None;
+    let blocked = loop {
+        let blocked =
+            packages::dependents::removal_blockers(cluster_id, &candidates, content).await?;
+        let mods: HashSet<_> = undo
+            .packages
+            .iter()
+            .filter(|p| {
+                p.content_type == packages::ContentType::Mod
+                    && candidates.contains(p.hash.as_str())
+                    && !blocked.contains_key(&p.hash)
+            })
+            .map(|p| p.hash.as_str())
+            .collect();
+        if mods.is_empty() || blocked.contains_key(&target.hash) {
+            break blocked;
+        }
+        let requirements = match &mut local {
+            Some(snapshot) => snapshot,
+            None => local.insert(
+                packages::store::undo::LocalModRequirements::load(cluster_id, content).await?,
+            ),
+        };
+        let needed = requirements.required(&mods);
+        if needed.contains(&target.hash) {
             anyhow::bail!(t("oneclient.actions.undo.local_dependencies_unverified"));
         }
-        candidates.retain(|hash| !candidate_mods.contains(hash));
-        blocked = packages::dependents::removal_blockers(cluster_id, &candidates, content).await?;
-    }
+        if needed.is_empty() {
+            break blocked;
+        }
+        candidates.retain(|hash| !needed.contains(*hash));
+    };
 
     if let Some(dependents) = blocked.get(&target.hash) {
         let names = dependents
@@ -353,8 +461,10 @@ async fn remove_install_group(
             .into_iter()
             .map(|package| package.name.clone())
             .collect();
+        // One that was removed or changed since the install was not kept for anything
         report.kept = keep
             .into_iter()
+            .filter(|package| removable.contains(package.hash.as_str()))
             .map(|package| package.name.clone())
             .collect();
     }
@@ -442,15 +552,7 @@ mod tests {
         assert_eq!(installed_label("Sodium", "sodium-0.6.0"), "sodium-0.6.0");
         assert_eq!(installed_label("Sodium", " "), "Sodium");
     }
-    #[tokio::test]
-    async fn undo_waits_for_in_flight_package_mutations() {
-        let install = oneclient_content::packages::package_mutation_guard().await;
-        let mut undo =
-            std::pin::pin!(oneclient_content::packages::exclusive_package_mutation_guard());
-        assert!(futures_util::poll!(&mut undo).is_pending());
-
-        drop(install);
-        let _undo = undo.await;
-    }
-
 }
+
+#[cfg(test)]
+mod undo_tests;

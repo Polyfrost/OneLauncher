@@ -1,4 +1,5 @@
 use freya::prelude::*;
+use oneclient_common::GameLoader;
 use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::clusters::Cluster;
 
@@ -6,8 +7,7 @@ use crate::components::{BundledInstallWarning, Button, PendingBundledInstall, ce
 use crate::hooks::{
     ClusterAction, VERSIONS_PAGE_SIZE, bundle_overrides_map, bundles_with_status_items,
     cluster_content_items, mutation_error, mutation_is_running, mutation_ok, query_error,
-    query_is_busy, settled_or_loading, use_bundle_overrides, use_bundles_with_status,
-    use_cluster_content, use_cluster_mutation, use_clusters, use_dispatch, use_installs_snapshot,
+    settled_or_loading, use_cluster_mutation, use_clusters, use_dispatch, use_installs_snapshot,
     use_package_versions_when,
 };
 use crate::i18n::{t, tf};
@@ -18,7 +18,7 @@ use crate::view::app::cluster::dialog;
 
 use super::{
     DATAPACK_VERSION_LIMIT, InstallSource, Installed, WorldInstallPrompt, installed_map,
-    ownership_ready, preferred_version,
+    ownership_ready, preferred_version, use_ownership_queries,
 };
 
 #[derive(Clone, PartialEq)]
@@ -26,6 +26,8 @@ pub(super) struct InstallRequest {
     pub project_id: String,
     pub project_name: String,
     pub version: Option<(String, String)>,
+    /// A card only says Install, so it never swaps a version the instance already has
+    pub keep_installed: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -46,6 +48,13 @@ impl Component for BrowseInstallPicker {
                 .iter()
                 .filter(|cluster| {
                     super::browsable_type(&self.package_type, cluster) == self.package_type
+                })
+                // CurseForge can't list Ornithe builds, so the newest match would be a Forge one
+                .filter(|cluster| {
+                    cluster.mc_loader != GameLoader::Ornithe
+                        || self.provider != ProviderId::CurseForge
+                        || self.content_type != ContentType::Mod
+                        || self.install.version.is_some()
                 })
                 .map(|cluster| cluster.id)
                 .collect()
@@ -106,6 +115,33 @@ fn installing_on(
     kind != ContentType::DataPack && installs.is_installing(cluster_id, provider, project_id)
 }
 
+/// What to install on the chosen instance, once known. "Install latest" means the newest release
+/// for that instance, and from then on goes like picking that release by hand.
+fn resolved_request(
+    install: &InstallRequest,
+    latest: Option<&(String, String)>,
+    installed: Option<&Installed>,
+) -> Option<InstallRequest> {
+    // A bundle pin that is only a version label can't be fetched. The newest release stands in,
+    // as a picked release, so the bundle warning still asks first
+    let label_pin = installed.is_some_and(|installed| {
+        installed.source == InstallSource::Bundled
+            && !installed.has_link()
+            && installed.disabled_bundled().is_none()
+            && installed
+                .bundled_version
+                .as_deref()
+                .is_some_and(|pin| !oneclient_content::bundles::is_base62(pin))
+    });
+    if install.version.is_some() || (install.keep_installed && !label_pin) {
+        return Some(install.clone());
+    }
+    latest.map(|latest| InstallRequest {
+        version: Some(latest.clone()),
+        ..install.clone()
+    })
+}
+
 fn target_intent(
     request: &InstallRequest,
     provider: ProviderId,
@@ -125,10 +161,14 @@ fn target_intent(
                 if version.bundle.is_some() && !version.enabled {
                     return Some(TargetIntent::OtherVersionEnabled);
                 }
-                return Some(if version.hash.is_some() {
+                return Some(if version.hash.is_none() {
+                    TargetIntent::Install(id.clone())
+                } else if let Some(action) = installed.disabled_manual(version, cluster_id) {
+                    TargetIntent::Enable(action)
+                } else if version.enabled {
                     TargetIntent::AlreadyInstalled
                 } else {
-                    TargetIntent::Install(id.clone())
+                    TargetIntent::OtherVersionEnabled
                 });
             }
             if installed.conflicts_with_bundle(id) {
@@ -153,12 +193,30 @@ fn target_intent(
             if installed.has_link() {
                 return Some(TargetIntent::AlreadyInstalled);
             }
-            if let Some(pin) = &installed.bundled_version {
+            // A label is not a release id the provider knows, so that falls through to the release
+            if let Some(pin) = installed
+                .bundled_version
+                .as_ref()
+                .filter(|pin| oneclient_content::bundles::is_base62(pin))
+            {
                 return Some(TargetIntent::Install(pin.clone()));
             }
-        }
-        if version.is_some_and(|version| installed.is_version(version)) {
-            return Some(TargetIntent::AlreadyInstalled);
+        } else if installed.has_link() {
+            let mut copies = installed.versions.iter().filter(|v| v.hash.is_some());
+            let wanted = version
+                .and_then(|id| installed.find_version(id))
+                .filter(|entry| entry.hash.is_some());
+            let Some(action) = wanted
+                .or_else(|| copies.clone().next())
+                .and_then(|entry| installed.disabled_manual(entry, cluster_id))
+            else {
+                return Some(TargetIntent::AlreadyInstalled);
+            };
+            // With several copies off and none of them the one this instance would get, which to
+            // turn on is a guess. Installing is what was asked for
+            if wanted.is_some() || copies.nth(1).is_none() {
+                return Some(TargetIntent::Enable(action));
+            }
         }
     }
     version.map(|version| TargetIntent::Install(version.to_string()))
@@ -172,7 +230,7 @@ impl Component for SelectedInstall {
         let project_id = self.install.project_id.clone();
         let dispatch = use_dispatch();
         let enable = use_cluster_mutation();
-        let mut pending_world = use_state(|| None::<(String, IncompatibleMode)>);
+        let mut pending_world = use_state(|| None::<String>);
         let mut pending_conflict = use_state(|| None::<PendingBundledInstall>);
         let mut followup = use_state(|| false);
         let mut started = use_state(|| false);
@@ -199,70 +257,57 @@ impl Component for SelectedInstall {
                 VERSIONS_PAGE_SIZE
             },
         );
-        let result = self
-            .install
-            .version
-            .as_ref()
-            .map(|(id, _)| Ok(id.clone()))
-            .or_else(|| {
-                if let Some(error) = query_error(&versions) {
-                    return Some(Err(error));
-                }
-                settled_or_loading(&versions).map(|versions| {
-                    preferred_version(&versions.items, kind, None)
-                        .map(|version| version.version_id.clone())
-                        .ok_or_else(|| t("oneclient.browser.package.versions.none").to_string())
-                })
-            });
-
-        let content = use_cluster_content(cluster_id, kind);
-        let bundles = use_bundles_with_status(cluster_id);
-        let overrides = use_bundle_overrides(cluster_id);
+        let ownership = use_ownership_queries(cluster_id, kind);
         let datapack = kind == ContentType::DataPack;
-        let ownership_error = (!datapack)
-            .then(|| {
-                query_error(&content)
-                    .or_else(|| query_error(&bundles))
-                    .or_else(|| query_error(&overrides))
-            })
-            .flatten();
-        let ownership_ready = ownership_ready(
-            !datapack,
-            query_is_busy(&content) || query_is_busy(&bundles) || query_is_busy(&overrides),
-            ownership_error.is_some(),
-        );
+        let ownership_error = (!datapack).then(|| ownership.error()).flatten();
+        let ownership_ready =
+            ownership_ready(!datapack, ownership.is_busy(), ownership_error.is_some());
         let installed = if ownership_ready && !datapack {
             installed_map(
-                cluster_content_items(&content),
-                &bundles_with_status_items(&bundles),
-                &bundle_overrides_map(&overrides),
+                cluster_content_items(&ownership.content),
+                &bundles_with_status_items(&ownership.bundles),
+                &bundle_overrides_map(&ownership.overrides),
             )
             .remove(&(provider, project_id.clone()))
         } else {
             None
         };
+        let result = self
+            .install
+            .version
+            .as_ref()
+            .map(|version| Ok(version.clone()))
+            .or_else(|| {
+                if let Some(error) = query_error(&versions) {
+                    return Some(Err(error));
+                }
+                settled_or_loading(&versions).map(|versions| {
+                    // Knowing what is installed keeps a beta user off an older stable version
+                    preferred_version(&versions.items, kind, installed.as_ref())
+                        .map(|version| (version.version_id.clone(), version.version_number.clone()))
+                        .ok_or_else(|| t("oneclient.browser.package.versions.none").to_string())
+                })
+            });
         let intent = if busy {
             Some(TargetIntent::Busy)
         } else {
-            ownership_ready
-                .then(|| {
+            let version = result.as_ref().and_then(|value| value.as_ref().ok());
+            resolved_request(&self.install, version, installed.as_ref())
+                .filter(|_| ownership_ready)
+                .and_then(|request| {
                     target_intent(
-                        &self.install,
+                        &request,
                         provider,
                         cluster_id,
                         installed.as_ref(),
-                        result
-                            .as_ref()
-                            .and_then(|value| value.as_ref().ok())
-                            .map(String::as_str),
+                        version.map(|(id, _)| id.as_str()),
                     )
                 })
-                .flatten()
         };
         let on_close = self.on_close.clone();
         let install_close = on_close.clone();
         let install_project = project_id.clone();
-        let instance_name = crate::utils::instance_display_name(&self.cluster);
+        let instance_name = self.cluster.display_name();
         let toast_instance = instance_name.clone();
         let press_dispatch = dispatch.clone();
         use_side_effect_with_deps(&intent, move |intent| {
@@ -304,7 +349,7 @@ impl Component for SelectedInstall {
                     followup.set(true);
                 }
                 TargetIntent::Install(version) if datapack => {
-                    pending_world.set(Some((version.clone(), IncompatibleMode::Ask)));
+                    pending_world.set(Some(version.clone()));
                     followup.set(true);
                 }
                 TargetIntent::Install(version) => {
@@ -372,6 +417,7 @@ impl Component for SelectedInstall {
                 let close = self.on_close.clone();
                 let button = Button::new()
                     .primary()
+                    .enabled(!running)
                     .text(t("oneclient.common.install"))
                     .on_press(move |_| {
                         started.set(true);
@@ -385,9 +431,32 @@ impl Component for SelectedInstall {
                         );
                         close.call(());
                     });
-                (instance_name, None, button)
+                (
+                    mutation_error(&enable).unwrap_or(instance_name),
+                    None,
+                    button,
+                )
+            }
+            // A failed restore of a labelled pin: the newest release replaces it after the warning
+            Some(TargetIntent::BundleConflict(warning)) if waited() => {
+                let button = Button::new()
+                    .primary()
+                    .enabled(!running)
+                    .text(t("oneclient.common.install"))
+                    .on_press(move |_| {
+                        pending_conflict.set(Some(warning.clone()));
+                        followup.set(true);
+                    });
+                (
+                    mutation_error(&enable).unwrap_or(instance_name),
+                    None,
+                    button,
+                )
             }
             Some(TargetIntent::Enable(action)) => {
+                let enables_bundled = installed
+                    .as_ref()
+                    .is_some_and(|installed| installed.enables_bundled(&action, cluster_id));
                 let button = Button::new()
                     .primary()
                     .enabled(!running)
@@ -398,12 +467,18 @@ impl Component for SelectedInstall {
                     })
                     .on_press(move |_| {
                         started.set(true);
+                        // A bundled mod whose download fails comes back as an install to retry
+                        waited.set(true);
                         enable.mutate(action.clone());
                     });
                 (
                     mutation_error(&enable).unwrap_or_else(|| {
                         tf(
-                            "oneclient.browser.install.enable_bundled",
+                            if enables_bundled {
+                                "oneclient.browser.install.enable_bundled"
+                            } else {
+                                "oneclient.browser.install.enable"
+                            },
                             &[&self.install.project_name, &instance_name],
                         )
                     }),
@@ -419,15 +494,7 @@ impl Component for SelectedInstall {
                         if latest {
                             versions.invalidate();
                         }
-                        if query_error(&content).is_some() {
-                            content.invalidate();
-                        }
-                        if query_error(&bundles).is_some() {
-                            bundles.invalidate();
-                        }
-                        if query_error(&overrides).is_some() {
-                            overrides.invalidate();
-                        }
+                        ownership.retry();
                     });
                 let change = Button::new()
                     .ghost()
@@ -485,6 +552,7 @@ mod tests {
             project_id: "sodium".into(),
             project_name: "Sodium".into(),
             version: version.map(|id| (id.into(), format!("Version {id}"))),
+            keep_installed: false,
         }
     }
 
@@ -505,7 +573,6 @@ mod tests {
                     removed: !enabled,
                 }),
             }],
-            unversioned_enabled: None,
         }
     }
 
@@ -568,22 +635,24 @@ mod tests {
 
     #[test]
     fn disabled_bundled_version_can_be_enabled_for_latest_or_exact_requests() {
+        let mut installed = bundled(true);
+        installed.versions[0].enabled = false;
         for version in [None, Some("1")] {
             assert!(matches!(
                 target_intent(
                     &request(version),
                     ProviderId::Modrinth,
                     3,
-                    Some(&bundled(false)),
+                    Some(&installed),
                     version
                 ),
                 Some(TargetIntent::Enable(
-                    ClusterAction::SetBundlePackageRemoved {
+                    ClusterAction::SetArtifactEnabled {
                         cluster_id: 3,
-                        removed: false,
-                        ..
+                        enabled: true,
+                        ref hash
                     }
-                ))
+                )) if hash == "one"
             ));
         }
     }
@@ -608,6 +677,191 @@ mod tests {
                     }
                 ))
             ));
+        }
+    }
+
+    #[test]
+    fn install_latest_warns_about_an_older_bundled_version() {
+        let latest = ("2".to_string(), "Two".to_string());
+        assert!(resolved_request(&request(None), None, None).is_none());
+        let resolved = resolved_request(&request(None), Some(&latest), None).unwrap();
+        assert!(matches!(
+            target_intent(
+                &resolved,
+                ProviderId::Modrinth,
+                3,
+                Some(&bundled(true)),
+                Some("2")
+            ),
+            Some(TargetIntent::BundleConflict(warning)) if warning.version_label == "Two"
+        ));
+    }
+
+    #[test]
+    fn a_card_install_over_a_labelled_bundle_pin_asks_first() {
+        let mut installed = bundled(true);
+        installed.bundled_version = Some("0.5.8".into());
+        installed.versions[0].version_id = "0.5.8".into();
+        installed.versions[0].hash = None;
+        let card = InstallRequest {
+            keep_installed: true,
+            ..request(None)
+        };
+        let latest = ("2".to_string(), "Two".to_string());
+
+        let resolved = resolved_request(&card, Some(&latest), Some(&installed)).unwrap();
+        assert!(matches!(
+            target_intent(
+                &resolved,
+                ProviderId::Modrinth,
+                3,
+                Some(&installed),
+                Some("2")
+            ),
+            Some(TargetIntent::BundleConflict(warning))
+                if warning.version_id == "2" && warning.version_label == "Two"
+        ));
+    }
+
+    #[test]
+    fn a_disabled_copy_is_not_reported_as_installed_while_another_runs() {
+        let mut installed = bundled(true);
+        let mut manual = installed.versions[0].clone();
+        manual.version_id = "2".into();
+        manual.bundle = None;
+        manual.enabled = false;
+        installed.versions.push(manual);
+        assert!(matches!(
+            target_intent(
+                &request(Some("2")),
+                ProviderId::Modrinth,
+                3,
+                Some(&installed),
+                Some("2")
+            ),
+            Some(TargetIntent::OtherVersionEnabled)
+        ));
+    }
+
+    #[test]
+    fn a_card_keeps_the_installed_version_and_install_latest_updates_it() {
+        let mut installed = bundled(true);
+        installed.source = InstallSource::Manual;
+        installed.bundled_version = None;
+        installed.versions[0].bundle = None;
+        let intent = |keep_installed, installed: &Installed| {
+            let request = resolved_request(
+                &InstallRequest {
+                    keep_installed,
+                    ..request(None)
+                },
+                Some(&("2".into(), "Two".into())),
+                Some(installed),
+            )
+            .unwrap();
+            target_intent(
+                &request,
+                ProviderId::Modrinth,
+                3,
+                Some(installed),
+                Some("2"),
+            )
+        };
+        assert!(matches!(
+            intent(true, &installed),
+            Some(TargetIntent::AlreadyInstalled)
+        ));
+        assert!(matches!(intent(false, &installed), Some(TargetIntent::Install(id)) if id == "2"));
+        installed.versions[0].enabled = false;
+        assert!(matches!(
+            intent(true, &installed),
+            Some(TargetIntent::Enable(_))
+        ));
+
+        let mut newer = installed.versions[0].clone();
+        newer.version_id = "2".into();
+        newer.hash = Some("newer".into());
+        installed.versions.push(newer);
+        assert!(matches!(
+            target_intent(
+                &InstallRequest {
+                    keep_installed: true,
+                    ..request(None)
+                },
+                ProviderId::Modrinth,
+                3,
+                Some(&installed),
+                Some("3")
+            ),
+            Some(TargetIntent::Install(id)) if id == "3"
+        ));
+        // Which copy to turn on depends on the lookup, so nothing is offered before it
+        assert!(
+            target_intent(
+                &InstallRequest {
+                    keep_installed: true,
+                    ..request(None)
+                },
+                ProviderId::Modrinth,
+                3,
+                Some(&installed),
+                None
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            intent(true, &installed),
+            Some(TargetIntent::Enable(ClusterAction::SetArtifactEnabled { hash, .. })) if hash == "newer"
+        ));
+    }
+
+    #[test]
+    fn a_package_turned_off_by_hand_can_be_turned_back_on() {
+        let mut installed = bundled(true);
+        installed.source = InstallSource::Manual;
+        installed.bundled_version = None;
+        installed.versions[0].bundle = None;
+        installed.versions[0].enabled = false;
+        for requested in [None, Some("1")] {
+            assert!(matches!(
+                target_intent(
+                    &request(requested),
+                    ProviderId::Modrinth,
+                    3,
+                    Some(&installed),
+                    Some("1")
+                ),
+                Some(TargetIntent::Enable(ClusterAction::SetArtifactEnabled {
+                    enabled: true,
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_manual_copy_beside_an_off_bundle_is_not_called_bundled() {
+        let mut installed = bundled(false);
+        installed.versions.push(InstalledVersion {
+            version_id: "2".into(),
+            display_version: None,
+            hash: Some("two".into()),
+            enabled: false,
+            source: InstallSource::Manual,
+            bundle: None,
+        });
+        for (id, from_bundle) in [("1", true), ("2", false)] {
+            let intent = target_intent(
+                &request(Some(id)),
+                ProviderId::Modrinth,
+                3,
+                Some(&installed),
+                Some(id),
+            );
+            let Some(TargetIntent::Enable(action)) = intent else {
+                panic!("version {id} should be offered to be turned on");
+            };
+            assert_eq!(installed.enables_bundled(&action, 3), from_bundle);
         }
     }
 

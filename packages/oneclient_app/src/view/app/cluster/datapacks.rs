@@ -6,7 +6,7 @@ use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_core::{DataPackInfo, PackIcon};
 
-use crate::components::{CardLayout, ContextMenu, Dropdown, Icon, IconType};
+use crate::components::{CardLayout, ContextMenu, Dropdown, Icon, IconType, reset_key_for};
 use crate::hooks::{
     add_world_datapacks, delete_world_datapack, query_is_loading, spawn_world_task,
     try_cluster_worlds, try_world_datapacks, use_cluster, use_cluster_worlds, use_datapack_world,
@@ -21,8 +21,7 @@ use super::cluster_not_found;
 use super::folder_list::{
     CONTROL_H, CardIcon, FolderCard, confirm_dialog, content_box, content_empty, content_loading,
     content_toolbar, layout_toggle, matches_search, notify_in_use, open_folder_action,
-    open_folder_button, toolbar_action, toolbar_secondary, use_content_view,
-    use_game_folder_in_use,
+    toolbar_action, toolbar_secondary, use_content_view, use_game_folder_in_use,
 };
 use super::package_manager::copy_list_button;
 
@@ -125,8 +124,7 @@ impl Component for ClusterDataPacks {
                             t("oneclient.cluster.datapacks.no_worlds.worlds"),
                         )
                         .on_press(move |_| {
-                            let _ =
-                                RouterContext::get().replace(Route::ClusterWorlds { cluster_id });
+                            crate::layout::replace_route(Route::ClusterWorlds { cluster_id });
                         })
                         .into_element(),
                     ],
@@ -140,13 +138,12 @@ impl Component for ClusterDataPacks {
                     |_| rect().into_element(),
                     Some(empty),
                     Vec::new(),
+                    0,
                 ))
                 .into_element();
         };
 
-        let folder: Option<PathBuf> = cluster
-            .game_dir()
-            .ok()
+        let folder: Option<PathBuf> = super::available_game_dir(&cluster)
             .map(|d| d.join("saves").join(&world).join("datapacks"));
 
         let all: Rc<[DataPackInfo]> = try_world_datapacks(&packs_query).unwrap_or_default().into();
@@ -193,30 +190,11 @@ impl Component for ClusterDataPacks {
         let empty = if query_is_loading(&packs_query) {
             content_loading()
         } else if all.is_empty() {
-            let add_world = world.clone();
-            let add_dispatch = dispatch.clone();
-            let browse_world = add_world.clone();
             content_empty(
                 IconType::Database01,
                 t("oneclient.cluster.datapacks.empty.title"),
                 Some(t("oneclient.cluster.datapacks.empty.hint").to_string()),
-                vec![
-                    toolbar_action(
-                        IconType::SearchMd,
-                        t("oneclient.cluster.package_manager.browse_content"),
-                    )
-                    .on_press(move |_| browse(cluster_id, browse_world.clone(), remembered))
-                    .into_element(),
-                    toolbar_secondary(
-                        IconType::FilePlus02,
-                        t("oneclient.cluster.package_manager.add_from_file"),
-                    )
-                    .on_press(move |_| {
-                        pick_and_add(cluster_id, add_world.clone(), add_dispatch.clone())
-                    })
-                    .into_element(),
-                    open_folder_button(folder.clone()),
-                ],
+                Vec::new(),
             )
         } else {
             content_empty(
@@ -229,7 +207,6 @@ impl Component for ClusterDataPacks {
 
         let picker_names = names.clone();
         let picker = Dropdown::new(world.clone(), names)
-            .outlined()
             .solid_menu()
             .width(Size::px(WORLD_PICKER_W))
             .height(Size::px(CONTROL_H))
@@ -341,6 +318,7 @@ impl Component for ClusterDataPacks {
                 row,
                 Some(empty),
                 Vec::new(),
+                reset_key_for((&world, &needle)),
             ))
             .maybe_child(menu_overlay)
             .maybe_child(confirm_overlay)

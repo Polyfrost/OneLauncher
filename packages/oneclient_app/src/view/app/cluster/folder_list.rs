@@ -34,8 +34,6 @@ const SEARCH_MAX_W: f32 = 280.;
 const CONTROL_GAP: f32 = 8.;
 /// Between the toolbar and the list below it
 const GROUP_GAP: f32 = 12.;
-const CONTENT_TOOLBAR_BREAKPOINT: f32 = SEARCH_MIN_W + CONTROL_GAP + 298. + CONTROL_GAP + 294.;
-const STACKED_TOOLBAR_H: f32 = CONTROL_H * 2. + CONTROL_GAP;
 const IMAGE_EDGE: u32 = 128;
 const FIRST_DATAPACK_MAJOR: u32 = 13;
 pub(crate) fn supports_datapacks(mc_version: &str) -> bool {
@@ -105,28 +103,14 @@ impl Component for ContentToolbar {
                 .cross_align(Alignment::Center)
                 .spacing(CONTROL_GAP)
         };
-        let toolbar = rect().width(Size::fill());
-        let toolbar = if available < CONTENT_TOOLBAR_BREAKPOINT {
-            // Giving the actions their own row prevents intrinsic labels from being measured
-            // against the narrow remainder of the search row.
-            toolbar
-                .vertical()
-                .spacing(CONTROL_GAP)
-                .height(Size::px(if self.actions.is_empty() {
-                    CONTROL_H
-                } else {
-                    STACKED_TOOLBAR_H
-                }))
-        } else {
-            toolbar
-                .horizontal()
-                .content(Content::Wrap {
-                    wrap_spacing: Some(CONTROL_GAP),
-                })
-                .spacing(CONTROL_GAP)
-                .min_height(Size::px(CONTROL_H))
-        };
-        toolbar
+        rect()
+            .width(Size::fill())
+            .horizontal()
+            .content(Content::Wrap {
+                wrap_spacing: Some(CONTROL_GAP),
+            })
+            .spacing(CONTROL_GAP)
+            .min_height(Size::px(CONTROL_H))
             .child(group().child(search).children(self.filters.clone()))
             .maybe_child((!self.actions.is_empty()).then(|| group().children(self.actions.clone())))
     }
@@ -167,9 +151,19 @@ pub(super) fn open_folder_action(folder: Option<PathBuf>, tooltip: String) -> El
 }
 
 fn open_folder(folder: Option<&PathBuf>) {
-    if let Some(folder) = folder {
-        std::fs::create_dir_all(folder).ok();
+    if let Some(folder) = folder
+        && crate::utils::create_content_dir(folder).is_ok()
+    {
         crate::platform::open_path(&folder.to_string_lossy());
+    }
+}
+
+/// A folder button's hint, saying so when the folder is shared with other instances
+pub(super) fn folder_hint(hint: &str, shared: bool) -> String {
+    if shared {
+        format!("{hint}. {}", t("oneclient.cluster.folder.tip.shared"))
+    } else {
+        hint.to_string()
     }
 }
 
@@ -262,7 +256,7 @@ pub(super) fn toolbar_secondary(icon: IconType, text: &str) -> Button {
 
 /// The surface the empty, loading and no-results states share: it takes the list's place and puts
 /// its message about 30% of the way down
-fn state_panel(body: Rect) -> Element {
+pub(crate) fn state_panel(body: Rect) -> Element {
     rect()
         .vertical()
         .width(Size::fill())
@@ -490,6 +484,7 @@ pub(super) fn content_box(
     row: impl Fn(usize) -> Element + 'static,
     empty: Option<Element>,
     notices: Vec<String>,
+    reset_key: u64,
 ) -> Element {
     let initial_viewport = ClusterShell::workspace_pane_size();
     let scroll = (count > 0).then(|| {
@@ -506,6 +501,7 @@ pub(super) fn content_box(
                 |_| rect().into_element(),
             ),
         }
+        .reset_key(reset_key)
         .initial_viewport(initial_viewport)
         .into_element()
     });
@@ -610,7 +606,15 @@ impl Component for FolderCard {
                 .into_element(),
             CardLayout::Grid => {
                 let size = (self.size > 0).then(|| crate::utils::format_size(self.size));
-                let meta = joined_line([self.meta.as_str(), size.as_deref().unwrap_or("")]);
+                // Cards without a description have space for a separate size line.
+                let (meta, size_line) = if description.is_none() {
+                    (self.meta.clone(), size)
+                } else {
+                    (
+                        joined_line([self.meta.as_str(), size.as_deref().unwrap_or("")]),
+                        None,
+                    )
+                };
                 let header = rect()
                     .horizontal()
                     .width(Size::fill())
@@ -624,11 +628,15 @@ impl Component for FolderCard {
                             .width(Size::flex(1.0))
                             .spacing(2.)
                             .child(row_title(self.title.clone(), colors::fg_strong()))
-                            .child(row_line(meta, colors::fg_secondary())),
+                            .child(row_line(meta, colors::fg_secondary()))
+                            .maybe_child(
+                                size_line.map(|text| row_line(text, colors::fg_secondary())),
+                            ),
                     )
                     .child(kebab_button(self.on_context.clone()));
 
                 card_surface(hovered, CardTone::Neutral)
+                    .maybe(description.is_none(), |el| el.main_align(Alignment::Center))
                     .maybe(pressable, |el| el.cursor(CursorIcon::Pointer))
                     .on_press(press)
                     .on_secondary_down(on_secondary(on_context))

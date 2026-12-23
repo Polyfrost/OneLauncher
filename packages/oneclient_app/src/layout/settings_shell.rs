@@ -15,27 +15,59 @@ use crate::hooks::{latest_changelog_version, use_changelog, use_settings_snapsho
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, glass, rounded, text_size};
+use crate::ui::divider;
 
-use super::workspace_dialog::{CONTENT_TOP, WorkspaceLayout, close_button, header_divider};
+use super::workspace_dialog::{
+    CONTENT_TOP, PAGE_BACK_HEIGHT, WorkspaceLayout, WorkspaceProgress, close_button, header_opacity,
+};
 use super::workspace_rail;
 use crate::use_dispatch;
 
 const SEARCH_RESULTS_MAX: usize = 12;
 const FULL_PAGE_SCROLL_INSET: f32 = 8.;
+const PAGE_TOP: f32 = 8.;
+const TITLE_GAP: f32 = 18.;
 
-pub(crate) fn settings_content_width() -> f32 {
-    let layout = WorkspaceLayout::current();
-    if layout.fullscreen {
-        layout.pane_width()
-            - layout.padding
-            - FULL_PAGE_SCROLL_INSET
-            - crate::components::SCROLLBAR_GUTTER
-    } else {
-        layout.pane_width()
+// Both presentations share the same rail and rows. Give them the same bounds
+// on either side of the handoff instead of cropping two unrelated fixed sizes.
+fn settings_layout(width: f32, height: f32, fullscreen: bool, amount: f32) -> WorkspaceLayout {
+    let popup = WorkspaceLayout::for_size(width, height, false);
+    let page = WorkspaceLayout::for_size(width, height, true);
+    let mix = |a: f32, b: f32| a + (b - a) * amount;
+    WorkspaceLayout {
+        width: mix(popup.width, page.width),
+        padding: mix(popup.padding, page.padding),
+        rail_width: mix(popup.rail_width, page.rail_width),
+        row_height: mix(popup.row_height, page.row_height),
+        row_gap: mix(popup.row_gap, page.row_gap),
+        // The popup divider takes the last pixel above the rail.
+        header_height: mix(
+            popup.header_height,
+            PAGE_BACK_HEIGHT + 2. * PAGE_TOP + SEARCH_HEIGHT - 1.,
+        ),
+        ..if fullscreen { page } else { popup }
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+pub(crate) struct SettingsPaneWidths {
+    pub popup: f32,
+    pub page: f32,
+    pub amount: f32,
+}
+
+pub(crate) fn settings_content_widths() -> SettingsPaneWidths {
+    let size = *Platform::get().current_window().root_size.read();
+    let pane = |full| WorkspaceLayout::for_size(size.width, size.height, full).pane_width();
+    SettingsPaneWidths {
+        popup: pane(false),
+        // pane_width already subtracts both outer gutters.
+        page: pane(true) - FULL_PAGE_SCROLL_INSET - crate::components::SCROLLBAR_GUTTER,
+        amount: *consume_context::<WorkspaceProgress>().0.read(),
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub(crate) struct SearchItem {
     pub id: &'static str,
     pub icon: IconType,
@@ -105,18 +137,18 @@ impl SettingsTab {
         }
     }
 
-    fn route(self) -> Option<Route> {
+    fn route(self) -> Route {
         match self {
-            Self::MinecraftSettings => Some(Route::SettingsMinecraft {}),
-            Self::Accounts => Some(Route::SettingsAccounts {}),
-            Self::LauncherSettings => Some(Route::SettingsLauncher {}),
-            Self::Java => Some(Route::SettingsJava {}),
-            Self::Storage => Some(Route::SettingsStorage {}),
-            Self::Appearance => Some(Route::SettingsAppearance {}),
-            Self::Apis => Some(Route::SettingsApis {}),
-            Self::Language => Some(Route::SettingsLanguage {}),
-            Self::DeveloperOptions => Some(Route::SettingsDeveloper {}),
-            Self::Changelog => Some(Route::SettingsChangelog {}),
+            Self::MinecraftSettings => Route::SettingsMinecraft {},
+            Self::Accounts => Route::SettingsAccounts {},
+            Self::LauncherSettings => Route::SettingsLauncher {},
+            Self::Java => Route::SettingsJava {},
+            Self::Storage => Route::SettingsStorage {},
+            Self::Appearance => Route::SettingsAppearance {},
+            Self::Apis => Route::SettingsApis {},
+            Self::Language => Route::SettingsLanguage {},
+            Self::DeveloperOptions => Route::SettingsDeveloper {},
+            Self::Changelog => Route::SettingsChangelog {},
         }
     }
 }
@@ -153,8 +185,9 @@ fn groups() -> [SettingsGroup; 3] {
 #[derive(PartialEq)]
 pub struct SettingsShell;
 
-fn route_tab(route: &Route) -> SettingsTab {
-    match route {
+pub(super) fn route_tab(route: &Route) -> Option<SettingsTab> {
+    Some(match route {
+        Route::SettingsAppearance {} | Route::SettingsThemeEditor { .. } => SettingsTab::Appearance,
         Route::SettingsMinecraft {} => SettingsTab::MinecraftSettings,
         Route::SettingsAccounts {} => SettingsTab::Accounts,
         Route::SettingsLauncher {} => SettingsTab::LauncherSettings,
@@ -164,15 +197,31 @@ fn route_tab(route: &Route) -> SettingsTab {
         Route::SettingsLanguage {} => SettingsTab::Language,
         Route::SettingsDeveloper {} => SettingsTab::DeveloperOptions,
         Route::SettingsChangelog {} => SettingsTab::Changelog,
-        _ => SettingsTab::Appearance,
-    }
+        _ => return None,
+    })
 }
 
 impl Component for SettingsShell {
     fn render(&self) -> impl IntoElement {
         let route = use_route::<Route>();
-        let active = route_tab(&route);
-        let layout = WorkspaceLayout::current();
+        let active = route_tab(&route).unwrap_or(SettingsTab::Appearance);
+        let amount = *consume_context::<WorkspaceProgress>().0.read();
+        let window = *Platform::get().current_window().root_size.read();
+        let layout = settings_layout(
+            window.width,
+            window.height,
+            WorkspaceLayout::current().fullscreen,
+            amount,
+        );
+        let header_alpha = header_opacity(amount);
+        let rail_top = layout.header_height + 1. - PAGE_BACK_HEIGHT * amount;
+        let page_inset = FULL_PAGE_SCROLL_INSET + crate::components::SCROLLBAR_GUTTER;
+        // Reserve the gutter continuously, including the first layout pass
+        // before the scroll area has measured its content.
+        let scrollbar_inset = layout.padding * amount;
+        let right = layout.padding + page_inset * amount - scrollbar_inset;
+        // The rail already leaves PAGE_TOP below Search. Complete the title gap over the pane.
+        let pane_inset = (TITLE_GAP - PAGE_TOP) * amount;
 
         let changelog_unread = has_unread_changelog();
 
@@ -183,9 +232,6 @@ impl Component for SettingsShell {
             crate::view::app::settings::clear_pending_setting_focus();
         }
         let scroll = use_scroll_controller(ScrollConfig::default);
-        use_hook(move || {
-            crate::view::app::settings::restore_settings_scroll_for_presentation(scroll)
-        });
         crate::view::app::settings::provide_settings_scroll(scroll);
 
         let mut last_route = use_state(|| route.clone());
@@ -218,123 +264,95 @@ impl Component for SettingsShell {
             search,
         )
         .into_element();
-        let pane = if layout.fullscreen {
-            ScrollArea::new()
-        } else {
-            crate::view::app::settings::settings_pane()
-        }
-        .spacing(6.)
-        .reset_key(u64::from(searching))
-        .scroll_controller(scroll)
-        .on_ctx(crate::view::app::settings::provide_settings_scroll_ctx)
-        .children(children);
-
-        if layout.fullscreen {
-            let search_width = (layout.pane_width() * 0.40).clamp(130., 256.);
-            return rect()
-                .horizontal()
-                .content(Content::Flex)
-                .width(Size::fill())
-                .height(Size::fill())
-                .padding(Gaps::new(
-                    8.,
-                    layout.padding,
-                    layout.padding,
-                    layout.padding,
+        let mut pane = ScrollArea::new();
+        if !colors::active_theme().liquid_glass && amount < 1. {
+            pane = pane
+                .bottom_fade(colors::with_alpha(
+                    colors::page_elevated(),
+                    (255. * (1. - amount)) as u8,
                 ))
-                .overflow(Overflow::Clip)
-                .child(rail)
-                .child(
-                    rect()
-                        .vertical()
-                        .content(Content::Flex)
-                        .width(Size::flex(1.))
-                        .height(Size::fill())
-                        .spacing(18.)
-                        .child(
-                            rect()
-                                .horizontal()
-                                .content(Content::Flex)
-                                .cross_align(Alignment::Center)
-                                .width(Size::fill())
-                                .padding(Gaps::new(0., 0., 0., pane_left))
-                                .spacing(12.)
-                                .child(
-                                    label()
-                                        .text(title)
-                                        .width(Size::flex(1.))
-                                        .font_size(text_size(30.))
-                                        .font_weight(FontWeight::SEMI_BOLD)
-                                        .max_lines(1)
-                                        .text_overflow(TextOverflow::Ellipsis)
-                                        .color(colors::fg_primary()),
-                                )
-                                .child(
-                                    rect()
-                                        .width(Size::px(search_width))
-                                        .child(search_box(search)),
-                                ),
-                        )
-                        .child(
-                            rect()
-                                .width(Size::fill())
-                                .height(Size::flex(1.))
-                                .overflow(Overflow::Clip)
-                                .child(SettingsTabPane {
-                                    route,
-                                    searching,
-                                    left: pane_left,
-                                    pane: pane
-                                        .height(Size::fill())
-                                        .scrollbar_gutter(true)
-                                        .padding(Gaps::new(0., FULL_PAGE_SCROLL_INSET, 8., 0.))
-                                        .into_element(),
-                                }),
-                        ),
-                );
+                .bottom_fade_height(crate::view::app::settings::SCROLL_FADE_HEIGHT);
         }
+        if amount > 0. && amount < 1. {
+            let popup = WorkspaceLayout::for_size(window.width, window.height, false);
+            let page = WorkspaceLayout::for_size(window.width, window.height, true);
+            pane = pane.viewport_transition(
+                popup.height - popup.header_height - 1. - CONTENT_TOP - popup.padding,
+                page.height - PAGE_TOP - SEARCH_HEIGHT - TITLE_GAP - page.padding - 8.,
+                amount,
+            );
+        }
+        let pane = pane
+            .spacing(6.)
+            .reset_key(u64::from(searching))
+            .scroll_controller(scroll)
+            .on_ctx(crate::view::app::settings::provide_settings_scroll_ctx)
+            .children(children);
 
-        rect()
-            .vertical()
-            .content(Content::Flex)
+        let popup = 1. - amount;
+        let title_left = layout.padding + layout.rail_width + layout.pane_gap();
+        let title_right = layout.padding + 44. * popup;
+        let popup_height =
+            WorkspaceLayout::for_size(window.width, window.height, false).header_height;
+        let title_top = (popup_height - SEARCH_HEIGHT) * 0.5 * popup + PAGE_TOP * amount;
+        let header = rect()
+            .position(Position::new_absolute().top(title_top))
             .width(Size::fill())
-            .height(Size::fill())
-            .overflow(Overflow::Clip)
+            .height(Size::px(SEARCH_HEIGHT))
             .child(
-                layout
-                    .header()
-                    .spacing(workspace_rail::rail_gap(layout) + pane_left)
-                    .child(
-                        rect()
-                            .width(Size::px(layout.rail_width))
-                            .child(search_box(search)),
-                    )
+                rect()
+                    .position(Position::new_absolute().left(title_left))
+                    .width(Size::px((layout.width - title_left - title_right).max(0.)))
+                    .height(Size::fill())
+                    .main_align(Alignment::Center)
                     .child(
                         label()
                             .text(title)
-                            .font_size(text_size(18.))
+                            .font_size(text_size(18. + 12. * amount))
                             .font_weight(FontWeight::SEMI_BOLD)
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
-                            .width(Size::flex(1.))
+                            .width(Size::fill())
                             .color(colors::fg_primary()),
-                    )
-                    .child(close_button()),
+                    ),
             )
-            .child(header_divider())
+            .child(
+                rect()
+                    .position(Position::new_absolute().left(layout.padding))
+                    .width(Size::px(layout.rail_width))
+                    .child(search_box(search)),
+            )
+            .maybe_child((!layout.fullscreen).then(|| {
+                rect()
+                    .position(Position::new_absolute().right(layout.padding).top(1.))
+                    .opacity(header_alpha)
+                    .child(close_button())
+            }));
+        // Keep both scroll controllers and their measured viewports mounted.
+        // Only the insets move, so there is no midpoint reset or scroll replay.
+        rect()
+            .width(Size::fill())
+            .height(Size::fill())
+            .overflow(Overflow::Clip)
+            .child(header)
+            .child(
+                divider()
+                    .position(Position::new_absolute().top(rail_top - 1.))
+                    .opacity(if layout.fullscreen { 0. } else { header_alpha }),
+            )
             .child(
                 rect()
                     .horizontal()
                     .content(Content::Flex)
                     .width(Size::fill())
-                    .height(Size::flex(1.))
-                    .padding(Gaps::new(0., 0., layout.padding, layout.padding))
+                    .height(Size::fill())
+                    .padding(Gaps::new(rail_top, 0., layout.padding, layout.padding))
                     .child(rail)
                     .child(
                         rect()
                             .width(Size::flex(1.))
                             .height(Size::fill())
-                            .padding(Gaps::new(0., 0., layout.padding, 0.))
+                            .padding(Gaps::new(pane_inset, scrollbar_inset, 0., 0.))
                             .overflow(Overflow::Clip)
                             .child(SettingsTabPane {
                                 route,
@@ -342,7 +360,7 @@ impl Component for SettingsShell {
                                 left: pane_left,
                                 pane: pane
                                     .height(Size::fill())
-                                    .padding(Gaps::new(CONTENT_TOP, layout.padding, 0., 0.))
+                                    .padding(Gaps::new(CONTENT_TOP * popup, right, 8. * amount, 0.))
                                     .into_element(),
                             }),
                     ),
@@ -393,10 +411,19 @@ fn settings_score(item: &SearchItem, query: &SearchQuery) -> Option<(u8, MatchSc
     if let Some(score) = query.best_score(item.keywords.iter().copied()) {
         return Some((1, score));
     }
+    // A loose subsequence across a whole sentence can match "theme" in "the game".
+    let description = item.description.to_lowercase();
+    if !query
+        .as_str()
+        .split_whitespace()
+        .all(|term| description.contains(term))
+    {
+        return None;
+    }
     query.score(item.description).map(|score| (0, score))
 }
 
-fn search_results(query: &SearchQuery, mut search: State<String>) -> Vec<Element> {
+fn search_results(query: &SearchQuery, search: State<String>) -> Vec<Element> {
     let mut scored: Vec<(u8, MatchScore, SearchItem)> = search_index()
         .iter()
         .filter_map(|item| settings_score(item, query).map(|(f, s)| (f, s, item.clone())))
@@ -430,65 +457,97 @@ fn search_results(query: &SearchQuery, mut search: State<String>) -> Vec<Element
         ];
     }
 
-    let mut out = Vec::with_capacity(matches.len());
+    matches
+        .into_iter()
+        .map(|item| SearchResult { item, search }.into_element())
+        .collect()
+}
 
-    for item in matches {
+#[derive(PartialEq)]
+struct SearchResult {
+    item: SearchItem,
+    search: State<String>,
+}
+
+impl Component for SearchResult {
+    fn render(&self) -> impl IntoElement {
+        let item = &self.item;
+        let id = use_a11y();
+        let keyboard = use_focus(id)() == Focus::Keyboard;
+        let mut hovered = use_state(|| false);
+        let mut search = self.search;
         let route = item.route.clone();
-        let focus = item.clone();
+        let setting_id = item.id;
         let title = item.title;
         let desc = item.description;
-        out.push(
-            rect()
-                .horizontal()
-                .width(Size::fill())
-                .content(Content::Flex)
-                .cross_align(Alignment::Center)
-                .spacing(12.)
-                .min_height(Size::px(64.))
-                .padding(Gaps::new_symmetric(14., 16.))
-                .corner_radius(rounded(12.))
-                .background(colors::card())
-                .cursor(CursorIcon::Pointer)
-                .on_press(move |_| {
-                    crate::view::app::settings::set_pending_setting_focus(
-                        focus.id,
-                        focus.title,
-                        focus.description,
-                        route.clone(),
-                    );
-                    search.set(String::new());
-                    let _ = RouterContext::get().replace(route.clone());
-                })
-                .child(Icon::new(item.icon))
-                .child(
-                    rect()
-                        .vertical()
-                        .width(Size::flex(1.0))
-                        .spacing(2.)
-                        .child(
-                            label()
-                                .text(title)
-                                .font_size(text_size(14.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .color(colors::fg_primary()),
-                        )
-                        .child(
-                            label()
-                                .text(desc)
-                                .font_size(text_size(11.))
-                                .max_lines(2)
-                                .color(colors::fg_secondary()),
-                        ),
-                )
-                .child(
-                    Icon::new(IconType::ChevronRight)
-                        .size(18.)
-                        .color(colors::fg_secondary()),
-                )
-                .into_element(),
-        );
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(12.)
+            .min_height(Size::px(64.))
+            .padding(Gaps::new_symmetric(14., 16.))
+            .corner_radius(rounded(12.))
+            .background(colors::card())
+            .a11y_id(id)
+            .a11y_role(AccessibilityRole::Button)
+            .a11y_focusable(true)
+            .a11y_alt(title)
+            .on_pointer_enter(move |_| hovered.set_if_modified(true))
+            .on_pointer_leave(move |_| hovered.set_if_modified(false))
+            .maybe(keyboard || hovered(), |row| {
+                row.border(crate::ui::border_all_color(
+                    1.,
+                    if keyboard {
+                        colors::fg_primary()
+                    } else {
+                        colors::component_border_hover()
+                    },
+                ))
+            })
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| {
+                crate::view::app::settings::set_pending_setting_focus(
+                    setting_id,
+                    title,
+                    desc,
+                    route.clone(),
+                );
+                search.set(String::new());
+                let _ = RouterContext::get().replace(route.clone());
+            })
+            .child(Icon::new(item.icon))
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::flex(1.0))
+                    .spacing(2.)
+                    .child(
+                        label()
+                            .text(title)
+                            .font_size(text_size(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .color(colors::fg_primary()),
+                    )
+                    .child(
+                        label()
+                            .text(desc)
+                            .font_size(text_size(11.))
+                            .max_lines(2)
+                            .color(colors::fg_secondary()),
+                    ),
+            )
+            .child(
+                Icon::new(IconType::ChevronRight)
+                    .size(18.)
+                    .color(colors::fg_secondary()),
+            )
     }
-    out
+
+    fn render_key(&self) -> DiffKey {
+        DiffKey::from(&self.item.id)
+    }
 }
 
 /// False while the changelog is loading or failed rather than guessing
@@ -516,7 +575,12 @@ fn sidebar(
         .collect();
     let track = glass::use_vertical_pill_track(tabs.len());
     let lens = colors::active_theme().liquid_glass.then_some(track);
-    let selected = tabs.iter().position(|tab| *tab == active);
+    // Search results come from every tab, so none of them is the open one
+    let searching = !SearchQuery::new(&search.read()).is_empty();
+    let selected = tabs
+        .iter()
+        .position(|tab| *tab == active)
+        .filter(|_| !searching);
     let mut available = use_state(|| 0f32);
     let sections: Vec<_> = groups.iter().map(|group| group.tabs.len()).collect();
     let measured = *available.read();
@@ -553,20 +617,20 @@ fn sidebar(
         .width(Size::fill())
         .maybe_child(lens.map(|track| track.indicator(selected)))
         .children(groups.into_iter().scan(0, move |index, group| {
-            let rows = group.tabs.iter().filter_map(|tab| {
-                let route = tab.route()?;
+            let rows = group.tabs.iter().map(|tab| {
+                let route = tab.route();
                 let tab_row = workspace_rail::Tab {
                     label: tab.label(),
                     icon: tab.icon(),
                     route,
-                    active: *tab == active,
+                    active: !searching && *tab == active,
                     has_dot: *tab == SettingsTab::Changelog && changelog_unread,
                     height: layout.row_height,
                     lens: lens.map(|track| (track, *index)),
                     search: Some(search),
                 };
                 *index += 1;
-                Some(tab_row.into_element())
+                tab_row.into_element()
             });
             Some(
                 rect()
@@ -590,11 +654,7 @@ fn sidebar(
         .map(lens, |el, track| {
             track.events(el, move |index| {
                 workspace_rail::clear_search(search);
-                if Some(index) != selected
-                    && let Some(route) = tabs[index].route()
-                {
-                    workspace_rail::select(&route);
-                }
+                workspace_rail::select(&tabs[index].route());
             })
         })
         .child(
@@ -724,6 +784,45 @@ impl Component for SidebarInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_presentation_keeps_the_rail_and_pane_aligned() {
+        for (w, h) in [(800., 600.), (1100., 700.), (1536., 816.), (2048., 1104.)] {
+            let popup = settings_layout(w, h, false, 0.);
+            let page = settings_layout(w, h, true, 1.);
+            assert_eq!(
+                popup.header_height,
+                WorkspaceLayout::for_size(w, h, false).header_height
+            );
+            assert_eq!(
+                page.header_height + 1. - PAGE_BACK_HEIGHT,
+                PAGE_TOP + SEARCH_HEIGHT + PAGE_TOP
+            );
+            let left = settings_layout(w, h, false, 0.5);
+            let right = settings_layout(w, h, true, 0.5);
+            assert_eq!(left.header_height, right.header_height);
+            assert_eq!(left.rail_width, right.rail_width);
+            assert_eq!(left.pane_width(), right.pane_width());
+            assert_eq!(left.width, (popup.width + page.width) * 0.5);
+        }
+    }
+
+    #[test]
+    fn description_hits_require_literal_terms_but_titles_and_keywords_allow_typos() {
+        let item = SearchItem {
+            id: "minecraft.wrapper",
+            icon: IconType::ParagraphWrap,
+            title: "Wrapper command",
+            description: "Command to run when launching the game.",
+            keywords: &["gamescope"],
+            route: Route::SettingsMinecraft {},
+        };
+        let score = |text| settings_score(&item, &SearchQuery::new(text)).map(|(field, _)| field);
+        assert_eq!(score("theme"), None);
+        assert_eq!(score("game launching"), Some(0));
+        assert_eq!(score("wraper command"), Some(2));
+        assert_eq!(score("gamescpe"), Some(1));
+    }
 
     #[test]
     fn search_entries_have_unique_ids_and_known_keys() {

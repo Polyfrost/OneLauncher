@@ -39,6 +39,49 @@ const DATAPACK_VERSION_LIMIT: usize = 200;
 
 pub use package::BrowserPackage;
 
+/// What an instance has installed and what its bundles say about it
+#[derive(Clone, Copy)]
+struct OwnershipQueries {
+    content: UseQuery<ClusterContentQuery>,
+    bundles: UseQuery<BundlesWithStatusQuery>,
+    overrides: UseQuery<BundleOverridesQuery>,
+}
+
+fn use_ownership_queries(cluster_id: i64, content_type: ContentType) -> OwnershipQueries {
+    OwnershipQueries {
+        content: use_cluster_content(cluster_id, content_type),
+        bundles: use_bundles_with_status(cluster_id),
+        overrides: use_bundle_overrides(cluster_id),
+    }
+}
+
+impl OwnershipQueries {
+    fn error(&self) -> Option<String> {
+        query_error(&self.content)
+            .or_else(|| query_error(&self.bundles))
+            .or_else(|| query_error(&self.overrides))
+    }
+
+    fn is_busy(&self) -> bool {
+        query_is_busy(&self.content)
+            || query_is_busy(&self.bundles)
+            || query_is_busy(&self.overrides)
+    }
+
+    /// Refetches whichever of the queries failed
+    fn retry(&self) {
+        if query_error(&self.content).is_some() {
+            self.content.invalidate();
+        }
+        if query_error(&self.bundles).is_some() {
+            self.bundles.invalidate();
+        }
+        if query_error(&self.overrides).is_some() {
+            self.overrides.invalidate();
+        }
+    }
+}
+
 fn ownership_ready(required: bool, busy: bool, failed: bool) -> bool {
     !required || (!busy && !failed)
 }
@@ -133,6 +176,7 @@ pub(crate) fn use_version_filter(
 use std::collections::{HashMap, HashSet};
 
 use freya::prelude::*;
+use freya::query::UseQuery;
 use oneclient_common::domain::GameLoader;
 use oneclient_content::packages::types::ReleaseType;
 use oneclient_content::packages::{ContentType, ProviderId};
@@ -143,9 +187,11 @@ use oneclient_db::models::OverrideType;
 
 use crate::components::{Button, Icon, IconType, set_enabled_action};
 use crate::hooks::{
-    ALL_VERSIONS, ClusterAction, SearchOverride, VERSIONS_PAGE_SIZE, loaded_image,
-    mutation_is_running, use_browser_compat, use_browser_state_store, use_cached_image,
-    use_cluster, use_cluster_mutation,
+    ALL_VERSIONS, BundleOverridesQuery, BundlesWithStatusQuery, ClusterAction, ClusterContentQuery,
+    SearchOverride, VERSIONS_PAGE_SIZE, loaded_image, mutation_is_running, query_error,
+    query_is_busy, use_browser_compat, use_browser_state_store, use_bundle_overrides,
+    use_bundles_with_status, use_cached_image, use_cluster, use_cluster_content,
+    use_cluster_mutation,
 };
 use crate::i18n::t;
 use crate::install::IncompatibleMode;
@@ -201,6 +247,7 @@ pub(crate) fn load_failed(message: &'static str, on_retry: impl FnMut(()) + 'sta
         .child(
             label()
                 .text(message)
+                .width(Size::fill())
                 .text_align(TextAlign::Center)
                 .font_size(text_size(13.))
                 .color(colors::fg_primary()),
@@ -289,7 +336,6 @@ pub(crate) struct Installed {
     pub source: InstallSource,
     pub bundled_version: Option<String>,
     pub versions: Vec<InstalledVersion>,
-    unversioned_enabled: Option<bool>,
 }
 
 impl Installed {
@@ -300,7 +346,7 @@ impl Installed {
     }
 
     fn has_link(&self) -> bool {
-        self.unversioned_enabled.is_some() || self.versions.iter().any(|v| v.hash.is_some())
+        self.versions.iter().any(|v| v.hash.is_some())
     }
 
     pub fn find_version(&self, version_id: &str) -> Option<&InstalledVersion> {
@@ -326,8 +372,31 @@ impl Installed {
         self.versions.iter().filter(|v| v.hash.is_some()).count() > 1
     }
 
+    /// Switches a copy the user installed by hand back on, unless another version already runs
+    pub fn disabled_manual(
+        &self,
+        version: &InstalledVersion,
+        cluster_id: i64,
+    ) -> Option<ClusterAction> {
+        let off = version.bundle.is_none() && self.versions.iter().all(|v| !v.enabled);
+        off.then(|| version.hash.clone())
+            .flatten()
+            .map(|hash| ClusterAction::SetArtifactEnabled {
+                cluster_id,
+                hash,
+                enabled: true,
+            })
+    }
+
+    /// Whether turning on this copy turns on the bundle's, not one installed beside it
+    pub fn enables_bundled(&self, action: &ClusterAction, cluster_id: i64) -> bool {
+        self.disabled_bundled()
+            .and_then(|entry| entry.enable_action(cluster_id))
+            .is_some_and(|bundled| bundled == *action)
+    }
+
     pub fn disabled_bundled(&self) -> Option<&InstalledVersion> {
-        if self.unversioned_enabled == Some(true) || self.versions.iter().any(|v| v.enabled) {
+        if self.versions.iter().any(|v| v.enabled) {
             return None;
         }
         self.versions.iter().find(|v| v.bundle.is_some())
@@ -335,9 +404,9 @@ impl Installed {
 }
 
 /// What the cluster's bundles say about each package whichever bundle lists it, indexed once so every
-/// bundled package is a lookup. Reads the same as the Mods page: a declined bundle's overrides say
-/// nothing, and Disabled wins over Removed
-fn package_overrides<'a>(
+/// bundled package is a lookup. A declined bundle's overrides say nothing, and Disabled wins over
+/// Removed
+pub(crate) fn package_overrides<'a>(
     bundles: &'a [BundleWithUpdateStatus],
     overrides: &'a HashMap<(String, String), String>,
 ) -> HashMap<&'a str, OverrideType> {
@@ -375,31 +444,26 @@ pub(crate) fn installed_map(
     let mut map: HashMap<(ProviderId, String), Installed> = HashMap::new();
 
     for item in content {
-        let (Some(provider), Some(project_id)) = (item.provider, item.project_id) else {
+        let (Some(provider), Some(project_id), Some(version_id)) =
+            (item.provider, item.project_id, item.version_id)
+        else {
             continue;
         };
 
-        // Created even without a recorded version the package is in the cluster it just cannot be tied to a version row
         let installed = map.entry((provider, project_id)).or_insert(Installed {
             source: InstallSource::Manual,
             bundled_version: None,
             versions: Vec::new(),
-            unversioned_enabled: None,
         });
 
-        if let Some(version_id) = item.version_id {
-            installed.versions.push(InstalledVersion {
-                version_id,
-                display_version: item.display_version,
-                hash: Some(item.hash),
-                enabled: item.enabled,
-                source: InstallSource::Manual,
-                bundle: None,
-            });
-        } else {
-            installed.unversioned_enabled =
-                Some(installed.unversioned_enabled.unwrap_or(false) || item.enabled);
-        }
+        installed.versions.push(InstalledVersion {
+            version_id,
+            display_version: item.display_version,
+            hash: Some(item.hash),
+            enabled: item.enabled,
+            source: InstallSource::Manual,
+            bundle: None,
+        });
     }
 
     // Look up the bundle's tracked release when it differs from the current
@@ -448,7 +512,6 @@ pub(crate) fn installed_map(
                     source: InstallSource::Bundled,
                     bundled_version: None,
                     versions: Vec::new(),
-                    unversioned_enabled: None,
                 });
             installed.source = InstallSource::Bundled;
             installed.bundled_version = Some(bundle_version.clone());
@@ -525,8 +588,7 @@ impl Component for EnableButton {
                             } else {
                                 IconType::CheckCircle
                             })
-                            .size(12.)
-                            .color(colors::fg_primary()),
+                            .size(12.),
                         )
                         .child(
                             label()
@@ -537,8 +599,7 @@ impl Component for EnableButton {
                                 })
                                 .font_size(text_size(11.))
                                 .font_weight(FontWeight::SEMI_BOLD)
-                                .max_lines(1)
-                                .color(colors::fg_primary()),
+                                .max_lines(1),
                         ),
                 )
                 .into_element(),
@@ -835,7 +896,6 @@ mod tests {
         );
 
         let installed = Installed {
-            unversioned_enabled: None,
             source: InstallSource::Manual,
             bundled_version: None,
             versions: vec![InstalledVersion {
@@ -1174,18 +1234,6 @@ mod tests {
         assert!(sodium.is_duplicated());
         assert_eq!(sodium.find_version("v1").map(|v| v.enabled), Some(false));
         assert_eq!(sodium.find_version("v2").map(|v| v.enabled), Some(true));
-    }
-
-    #[test]
-    fn an_artifact_with_no_recorded_version_still_marks_the_project() {
-        let map = installed_map(vec![linked("sodium", None, "hash-1")], &[]);
-
-        let sodium = entry(&map, "sodium");
-        assert!(
-            sodium.versions.is_empty(),
-            "there is no version to tie to a row in the list"
-        );
-        assert_eq!(sodium.source, InstallSource::Manual);
     }
 
     #[test]

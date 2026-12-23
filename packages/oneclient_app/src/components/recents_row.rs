@@ -9,7 +9,7 @@ use oneclient_core::clusters::Cluster;
 use freya::elements::image::{AspectRatio, ImageCover, ImageHandle, image};
 
 use super::cluster_menu::{
-    InstanceOverviewButton, InstanceOverviewSurface, cluster_title, use_instance_menu_trigger,
+    InstanceOverviewButton, InstanceOverviewSurface, use_instance_menu_trigger,
 };
 use super::dynamic_art::use_art_bytes;
 use super::local_image::decode;
@@ -28,7 +28,7 @@ use crate::utils::{builtin_oneclient_title, sort_clusters_for_home};
 const ROW_HEIGHT_PX: f32 = 208.0;
 const CARD_GAP_PX: f32 = 24.0;
 const MORE_TILE_WIDTH_PX: f32 = 96.0;
-const MIN_CARD_WIDTH_PX: f32 = 300.0;
+const MIN_CARD_WIDTH_PX: f32 = 280.0;
 const MAX_CARD_WIDTH_PX: f32 = 480.0;
 const CARD_MS: u64 = 460;
 const STAGGER_MS: u64 = 85;
@@ -53,19 +53,21 @@ impl Component for RecentsRow {
         let clusters_query = use_clusters();
         let root_size = Platform::get().current_window().root_size;
 
-        let reader = clusters_query.read();
-        let state = reader.state();
-        let clusters = state.ok().cloned().unwrap_or_default();
-        // A refresh can restore a missing icon at the same path.
-        let refreshed = match &*state {
-            QueryStateData::Settled {
-                settlement_instant, ..
-            } => Some(*settlement_instant),
-            _ => None,
-        };
-
-        let sorted: Vec<Cluster> = sort_clusters_for_home(clusters);
-
+        // The intro animates every frame. Sort only when the query changes.
+        let recent = use_memo(move || {
+            let reader = clusters_query.read();
+            let state = reader.state();
+            // Cluster equality only compares IDs. A refresh can change names or restore art.
+            let refreshed = match &*state {
+                QueryStateData::Settled {
+                    settlement_instant, ..
+                } => Some(*settlement_instant),
+                _ => None,
+            };
+            let sorted = sort_clusters_for_home(state.ok().cloned().unwrap_or_default());
+            (sorted, refreshed)
+        });
+        let (sorted, refreshed) = &*recent.read();
         let slots =
             recent_card_slots_for_width(root_size.read().width - theme::HOME_PADDING_PX * 2.);
 
@@ -75,12 +77,12 @@ impl Component for RecentsRow {
 
         // The instance shown above keeps a card, even when newer ones fill the row
         let active = *use_active_cluster_id().read();
-        let chosen = sorted.iter().position(|c| Some(c.id) == active);
-        let mut display = sorted;
-        if let Some(at) = chosen.filter(|at| slots > 0 && *at >= slots) {
-            display.swap(slots - 1, at);
+        let mut display = sorted.iter().take(slots).collect::<Vec<_>>();
+        if let Some(chosen) = sorted.iter().skip(slots).find(|c| Some(c.id) == active)
+            && let Some(last) = display.last_mut()
+        {
+            *last = chosen;
         }
-        display.truncate(slots);
 
         let intro = use_animation_with_dependencies(&items, |conf, items| {
             conf.on_creation(OnCreation::Run);
@@ -99,8 +101,8 @@ impl Component for RecentsRow {
             .spacing(CARD_GAP_PX)
             .children(display.iter().enumerate().map(|(index, cluster)| {
                 ClusterCard {
-                    cluster: cluster.clone(),
-                    refreshed,
+                    cluster: (*cluster).clone(),
+                    refreshed: *refreshed,
                     index,
                     items,
                     progress,
@@ -180,12 +182,13 @@ impl Component for ClusterCard {
         let focused = focus().is_focused();
         let hovered = *hovering.read();
 
+        let reveal_actions = hovered || focus() == Focus::Keyboard || (active && opened_by_touch());
         let eased = stagger_eased(self.progress, self.index, self.items);
         let rise = (1.0 - eased) * CARD_RISE_PX;
 
         let branded_title = builtin_oneclient_title(&self.cluster);
         let branded = branded_title.is_some();
-        let title = branded_title.unwrap_or_else(|| cluster_title(&self.cluster));
+        let title = branded_title.unwrap_or_else(|| self.cluster.display_name());
 
         let cluster_id = self.cluster.id;
         let mut target = ClusterMenuTarget::for_cluster(&self.cluster, true);
@@ -294,7 +297,7 @@ impl Component for ClusterCard {
                                     .child(InstanceOverviewButton {
                                         cluster_id,
                                         surface: InstanceOverviewSurface::Artwork {
-                                            reveal: hovered || focus() == Focus::Keyboard,
+                                            reveal: reveal_actions,
                                         },
                                         name: title.clone(),
                                     }),
@@ -308,9 +311,7 @@ impl Component for ClusterCard {
                                         uses_bundles: self.cluster.uses_bundles(),
                                         name: title,
                                         list: false,
-                                        reveal: hovered
-                                            || focus() == Focus::Keyboard
-                                            || (active && opened_by_touch()),
+                                        reveal: reveal_actions,
                                     }),
                             ),
                     ),

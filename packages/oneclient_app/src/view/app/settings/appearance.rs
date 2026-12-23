@@ -19,8 +19,7 @@ use crate::theme::{
 };
 use crate::ui::border_all_color;
 use crate::view::app::settings::appearance_picker::{
-    compose_theme, section, section_with_action, split_theme, style_picker, theme_icon,
-    theme_mode_picker,
+    compose_theme, section_with_action, split_theme, style_picker, theme_icon, theme_mode_picker,
 };
 use crate::view::app::settings::{
     confirm_dialog, readable_secondary, resettable, section_header, settings_row,
@@ -80,27 +79,28 @@ impl Component for SettingsAppearance {
         // Same pickers as the onboarding Appearance step. The style cards add columns as the page
         // widens, so they keep their proportions
         settings_page()
-            .child(super::focus_anchor(
-                "appearance.theme",
+            .child(
                 rect()
                     .vertical()
                     .width(Size::fill())
                     .spacing(20.)
                     .padding(Gaps::new(0., 0., 12., 0.))
-                    .child(section(
-                        t("oneclient.settings.appearance.mode"),
-                        theme_mode_picker(&settings.theme, &dispatch),
-                    ))
+                    .child(super::FocusAnchor {
+                        id: "appearance.theme",
+                        inline: false,
+                        heading: Some(t("oneclient.settings.appearance.mode")),
+                        child: theme_mode_picker(&settings.theme, &dispatch).into_element(),
+                    })
                     .child(section_with_action(
                         t("oneclient.settings.appearance.style"),
                         Some(theme_actions(&dispatch)),
                         style_picker(
                             &settings.theme,
                             dense,
-                            Some(crate::layout::settings_content_width()),
+                            Some(crate::layout::settings_content_widths()),
                         ),
                     )),
-            ))
+            )
             .child(section_header(t(
                 "oneclient.settings.appearance.section.effects",
             )))
@@ -379,7 +379,6 @@ impl Component for ThemeFileMenu {
                     ),
                     t("oneclient.settings.appearance.theme.delete_confirm.body"),
                     t("oneclient.common.delete"),
-                    true,
                     (move |()| deleting.set(false)).into(),
                     (move |()| {
                         deleting.set(false);

@@ -8,12 +8,12 @@ use oneclient_common::{VersionKey, parse_mc_version};
 use oneclient_core::clusters::Cluster;
 use oneclient_core::settings::ViewLayout;
 
-use crate::components::ClusterMenuTarget;
 use crate::components::{
     ART_PREVIEW_EDGE, Button, Dropdown, DynamicArt, FilterMenu, FilterOption, Icon, IconType,
     InstanceRow, ScrollArea, Segment, SegmentedControl, TabBar, TabItem, TextInput, VersionCard,
     open_folder_button,
 };
+use crate::components::{ClusterMenuTarget, reset_key_for};
 use crate::hooks::{
     settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_game_snapshot,
     use_launcher, use_version_metadata, use_view_state,
@@ -102,8 +102,11 @@ pub(crate) fn cluster_matches(cluster: &Cluster, loaders: &[String], needle: &st
     (loaders.is_empty() || loaders.contains(&cluster.mc_loader.to_string()))
         && (needle.is_empty()
             || format!(
-                "{} {} {}",
-                cluster.name, cluster.mc_version, cluster.mc_loader
+                "{} {} {} {}",
+                cluster.name,
+                cluster.display_name(),
+                cluster.mc_version,
+                cluster.mc_loader
             )
             .to_lowercase()
             .contains(needle))
@@ -456,6 +459,7 @@ impl Component for Clusters {
                                     .width(Size::fill())
                                     .height(Size::flex(1.0))
                                     .keyboard_paging()
+                                    .reset_key(reset_key_for((&needle, active_filter as u8)))
                                     .scrollbar_gutter(true)
                                     .spacing(22.)
                                     .append_children((!shown_lines.is_empty()).then(|| {
@@ -777,7 +781,6 @@ fn line_picker(
             )
             .child(
                 Dropdown::new(picker_caption(cluster), options)
-                    .outlined()
                     .width(Size::fill())
                     .height(Size::px(40.))
                     .on_select(move |idx: usize| {
@@ -815,7 +818,7 @@ impl Sidebar {
             menu: ClusterMenuTarget::for_cluster(cluster, true),
             art: DynamicArt::for_cluster(cluster).max_edge(ART_PREVIEW_EDGE),
             type_label: "OneClient",
-            title: crate::utils::instance_display_name(cluster),
+            title: cluster.display_name(),
             subtitle: if !cluster.is_isolated() && !cluster.user_created {
                 format!("OneClient {}", cluster.mc_loader)
             } else {
@@ -1148,8 +1151,8 @@ fn page_header(mut show_create: State<bool>, show_description: bool) -> impl Int
                     label()
                         .text(t("oneclient.clusters.page.title"))
                         .font_size(text_size(32.))
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .color(colors::fg_strong()),
+                        .font_weight(FontWeight::BOLD)
+                        .color(colors::fg_primary()),
                 )
                 .maybe_child(show_description.then(|| {
                     label()

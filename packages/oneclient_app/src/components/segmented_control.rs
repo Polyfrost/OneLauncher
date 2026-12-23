@@ -123,6 +123,7 @@ impl<T: Copy + PartialEq + 'static> Component for SegmentedControl<T> {
         let equal_width = self.equal_width;
         let disabled = self.disabled;
         let liquid = colors::active_theme().liquid_glass && !self.static_indicator;
+        let rounded_track = colors::active_theme().liquid_glass;
         let track = glass::use_pill_track(self.segments.len());
         let index = self.segments.iter().position(|seg| seg.value == active);
         let draggable = liquid
@@ -140,7 +141,7 @@ impl<T: Copy + PartialEq + 'static> Component for SegmentedControl<T> {
             .cross_align(Alignment::Center)
             .spacing(2.)
             .padding(Gaps::new_all(3.))
-            .corner_radius(if liquid {
+            .corner_radius(if rounded_track {
                 CornerRadius::new_all(self.height / 2.)
             } else {
                 rounded(9.)
@@ -241,7 +242,7 @@ impl<T: Copy + PartialEq + 'static> Component for SegmentButton<T> {
             .height(Size::fill())
             .cross_align(Alignment::Center)
             .spacing(6.)
-            .corner_radius(if liquid {
+            .corner_radius(if colors::active_theme().liquid_glass {
                 CornerRadius::new_all(128.)
             } else {
                 rounded(6.)

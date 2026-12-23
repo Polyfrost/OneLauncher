@@ -7,7 +7,7 @@ use crate::LauncherState;
 
 mod undo_plan;
 
-use undo_plan::{ClusterSnapshot, plan_undo};
+use undo_plan::{ClusterSnapshot, plan_linked_undo};
 pub use undo_plan::{InstallUndo, UndoPackage};
 
 /// What an install says to the user, so each frontend can word it in its own language
@@ -65,6 +65,8 @@ pub struct PackageInstall {
     pub live_deferred: bool,
     /// Exact new links from an install whose frontend requested Undo.
     pub undo: Option<InstallUndo>,
+    /// Recheck earlier Undo offers when a second instance links this pack.
+    pub global_pack_hash: Option<String>,
 }
 
 pub struct FlaggedInstall {
@@ -108,6 +110,7 @@ impl PackageInstall {
             missing_dependencies: Vec::new(),
             live_deferred: false,
             undo: None,
+            global_pack_hash: None,
         }
     }
 }
@@ -200,10 +203,11 @@ pub async fn install_package_with(
     text: &InstallText,
 ) -> Result<PackageInstall, InstallBlocked> {
     let _write = crate::busy::ClusterWrite::take(cluster_id);
+    let _instance = oneclient_content::packages::instance_install_guard(cluster_id).await;
+    // Checked last: a reset may have started while this waited for the instance
     if crate::clusters::is_resetting(cluster_id) {
         return Ok(PackageInstall::failed(anyhow::anyhow!((text.resetting)())));
     }
-    let _instance = oneclient_content::packages::instance_package_guard(cluster_id).await;
     let lookup = async {
         let provider_impl = state.services.packages.get(provider)?;
         let project = provider_impl
@@ -311,6 +315,7 @@ pub async fn install_package_with(
 
     let baseline = if offer_undo
         && project.content_type != oneclient_content::packages::ContentType::Modpack
+        && undo_plan::can_verify(&project.content_type, cluster_id, state).await
     {
         ClusterSnapshot::take(cluster_id, state).await
     } else {
@@ -442,12 +447,24 @@ pub async fn install_package_with(
                 content_type: project.content_type,
                 added_at: added_at.clone(),
             };
-            undo = plan_undo(baseline.as_ref(), cluster_id, target, undo_dependencies);
+            undo = plan_linked_undo(
+                baseline.as_ref(),
+                cluster_id,
+                target,
+                undo_dependencies,
+                &content,
+            )
+            .await;
         }
     }
 
     Ok(PackageInstall {
         session_id: Some(session.detach()),
+        global_pack_hash: result
+            .as_ref()
+            .ok()
+            .filter(|_| project.content_type.is_global())
+            .map(|(artifact, _, _)| artifact.hash.clone()),
         // Names the version that was picked, so an install resolved for the chosen instance says which
         result: result
             .map(|_| (text.installed_label)(&project.name, &version.version_number))
@@ -516,6 +533,7 @@ async fn install_datapack(
         missing_dependencies: Vec::new(),
         live_deferred: false,
         undo: None,
+        global_pack_hash: None,
     }
 }
 

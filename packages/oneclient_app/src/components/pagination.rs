@@ -15,11 +15,34 @@ fn page_window(current: usize, total: usize, window: usize) -> (usize, usize) {
 }
 
 const BUTTON: f32 = 32.;
+const ELLIPSIS_W: f32 = 20.;
+const GAP: f32 = 6.;
 
 /// Wide enough for the digits, a four digit page used to be cut off by the square button
 fn number_width(page: usize) -> f32 {
     let digits = (page + 1).to_string().len() as f32;
     (18. + digits * text_size(12.) * 0.62).max(BUTTON)
+}
+
+/// The room all buttons take for `current`, gaps included
+pub fn pager_width(current: usize, total_pages: usize, window: usize) -> f32 {
+    let last = total_pages.saturating_sub(1);
+    let (start, end) = page_window(current.min(last), total_pages, window);
+    let mut widths = vec![BUTTON; 4];
+    widths.extend((start..end).map(number_width));
+    if start > 0 {
+        widths.push(number_width(0));
+    }
+    if start > 1 {
+        widths.push(ELLIPSIS_W);
+    }
+    if end < total_pages {
+        widths.push(number_width(last));
+    }
+    if end < last {
+        widths.push(ELLIPSIS_W);
+    }
+    widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * GAP
 }
 
 /// Round under the glass theme so the pager matches the capsule controls around it
@@ -138,7 +161,7 @@ impl Component for Pagination {
         let ellipsis = || {
             rect()
                 .center()
-                .width(Size::px(20.))
+                .width(Size::px(ELLIPSIS_W))
                 .height(Size::px(BUTTON))
                 .child(
                     label()
@@ -157,7 +180,7 @@ impl Component for Pagination {
             .height(Size::px(BUTTON))
             .main_align(Alignment::Center)
             .cross_align(Alignment::Center)
-            .spacing(6.)
+            .spacing(GAP)
             .child(icon_btn(
                 0,
                 current > 0,

@@ -12,16 +12,17 @@ mod updates;
 pub use error::BundleError;
 pub use feature_install::{install_feature_bundles, unlink_feature_artifact};
 pub use install::{
-    can_undo_artifact, clusters_sharing_artifact, clusters_sharing_global_folders, delete_artifact,
-    detach_undo_artifacts, effective_enabled, enabled_bundle_bytes, enabled_bundle_projects,
-    extract_bundle_overrides_for_cluster, heal_bundle_activity, first_install_budget, hidden_bundle_hashes,
-    inherit_bundle_choices, install_bundle, install_cluster_bundles, install_cluster_bundles_until,
-        install_package_from_bundle, list_cluster_bundle_overrides, on_user_disable_artifact,
-    on_user_enable_artifact, on_user_remove_artifact, pending_bundle_choices,
-    remove_artifact_from_cluster, set_artifact_enabled_to, set_bundle_choices,
-    set_bundle_package_enabled, set_bundle_package_opt_in, set_bundle_package_override,
-    set_bundle_package_overrides, set_bundle_package_removed, taken_bundle_names,
-    wanted_bundle_files,
+    bundle_package_type, can_undo_artifact, clusters_sharing_artifact,
+    clusters_sharing_global_folders, delete_artifact, detach_undo_artifacts, effective_enabled,
+    enabled_bundle_bytes, enabled_bundle_projects, extract_bundle_overrides_for_cluster,
+    first_install_budget, heal_bundle_activity, hidden_bundle_hashes, inherit_bundle_choices,
+    install_bundle, install_cluster_bundles, install_cluster_bundles_until,
+    install_package_from_bundle, is_base62, list_cluster_bundle_overrides,
+    on_user_disable_artifact, on_user_enable_artifact, on_user_remove_artifact,
+    pending_bundle_choices, remove_artifact_from_cluster, set_artifact_enabled_to,
+    set_bundle_choices, set_bundle_package_enabled, set_bundle_package_opt_in,
+    set_bundle_package_override, set_bundle_package_overrides, set_bundle_package_removed,
+    sharing_clusters, taken_bundle_names, wanted_bundle_files,
 };
 pub use manager::{Bundle, BundlesManager};
 pub use manifest::BundleManifest as RemoteBundleManifest;

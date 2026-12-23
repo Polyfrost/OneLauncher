@@ -279,13 +279,13 @@ pub async fn ensure_cluster_dependencies(cluster_id: i64, ctx: &ContentCtx) -> C
 	Ok(())
 }
 
-/// How long the dependency backfill may hold up a disable.
+/// How long the dependency backfill may hold up a disable or an Undo.
 ///
 /// Only packages installed before the launcher recorded dependency lists need
 /// it, and only once each, but that first toggle should not sit on an
 /// unreachable provider. Past the budget the impact is worked out from what is
 /// stored, which is the same answer an offline launcher gives.
-const BACKFILL_BUDGET: Duration = Duration::from_secs(5);
+pub const BACKFILL_BUDGET: Duration = Duration::from_secs(5);
 
 /// A disable that has been worked out but not written yet.
 #[derive(Debug, Clone, PartialEq, Eq)]

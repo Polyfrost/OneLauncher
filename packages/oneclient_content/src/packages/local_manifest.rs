@@ -578,7 +578,7 @@ fn normalize_dependencies(out: &mut JarDependencies) {
 /// Returns no dependency proof when a relevant archive or manifest can't be verified.
 pub(crate) async fn verified_jar_dependencies(jar: &Path) -> Option<JarDependencies> {
     let mut reader = polyio::open_bounded_zip_file(jar).await.ok()?;
-    // Bound total decompression across the tree as well as each individual entry.
+    // Bounds total decompression across the tree. Manifests have a smaller limit of their own.
     let mut budget = polyio::MAX_METADATA_ENTRY_BYTES;
     let mut nested = Vec::new();
     let mut out = read_verified_archive(&mut reader, &mut nested, &mut budget).await?;
@@ -621,7 +621,8 @@ async fn read_verified_archive<R: AsyncBufRead + AsyncSeek + Unpin>(
         let Some(&index) = indices.get(name) else {
             continue;
         };
-        let bytes = read_verified_entry(reader, index?, budget).await?;
+        let bytes =
+            read_verified_entry(reader, index?, polyio::MAX_ZIP_ENTRY_BYTES, budget).await?;
         let text = std::str::from_utf8(&bytes).ok()?;
         if matches!(name, FABRIC | QUILT | JARJAR_METADATA) {
             let json: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -649,7 +650,8 @@ async fn read_verified_archive<R: AsyncBufRead + AsyncSeek + Unpin>(
         out.requires.extend(parsed.requires);
     }
     for name in jars {
-        nested.push(read_verified_entry(reader, (*indices.get(&name)?)?, budget).await?);
+        let index = (*indices.get(&name)?)?;
+        nested.push(read_verified_entry(reader, index, u64::MAX, budget).await?);
     }
     Some(out)
 }
@@ -657,11 +659,11 @@ async fn read_verified_archive<R: AsyncBufRead + AsyncSeek + Unpin>(
 async fn read_verified_entry<R: AsyncBufRead + AsyncSeek + Unpin>(
     reader: &mut ZipArchiveReader<R>,
     index: usize,
+    limit: u64,
     budget: &mut u64,
 ) -> Option<Vec<u8>> {
-    let cap = polyio::MAX_ZIP_ENTRY_BYTES.min(*budget);
     let size = reader.cdrs()[index].uncompressed_size().ok()?;
-    if size > cap {
+    if size > limit.min(*budget) {
         return None;
     }
     let mut entry = reader.file(index).await.ok()?;
@@ -859,7 +861,9 @@ fn quilt_id(value: &serde_json::Value) -> Option<String> {
 fn forge_required(dep: &toml::Value) -> bool {
     match dep.get("type").and_then(|v| v.as_str()) {
         Some(kind) => kind.eq_ignore_ascii_case("required"),
-        None => dep.get("mandatory").and_then(|v| v.as_bool()) == Some(true),
+        // NeoForge allows the type to be omitted. Only an explicit opt-out
+        // lets Undo treat an untyped dependency as optional.
+        None => dep.get("mandatory").and_then(|v| v.as_bool()) != Some(false),
     }
 }
 
@@ -921,11 +925,23 @@ mod tests {
             Err(polyio::IOError::AsyncZipError(ZipError::CDSizeAboveMax(_)))
         ));
 
+        // Bigger than a manifest may be, which says nothing about a library
+        let mut writer = async_zip::base::write::ZipFileWriter::new(Vec::new());
+        for (name, bytes) in [
+            (FABRIC, br#"{"id":"library"}"#.to_vec()),
+            ("natives.bin", vec![0; 17 * 1024 * 1024]),
+        ] {
+            let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+            writer.write_entry_whole(entry, &bytes).await.unwrap();
+        }
+        let large = writer.close().await.unwrap();
+
         let dir = polyio::testing::ScratchDir::new("undo_nested_zip64");
         polyio::create_dir_all(dir.path()).await.unwrap();
         let jar = dir.path().join("outer.jar");
         for (bytes, verified) in [
             (&valid, true),
+            (&large, true),
             (&excessive_count, false),
             (&excessive_size, false),
         ] {
@@ -1282,6 +1298,24 @@ credits="Thanks to everyone"
         .unwrap();
         assert_eq!(parsed.provides, ["a"]);
         assert_eq!(parsed.requires, ["b", "c"]);
+    }
+
+    #[test]
+    fn implicit_neoforge_dependency_is_required_unless_marked_optional() {
+        let parsed = parse_dependencies(
+            NEOFORGE,
+            r#"
+            [[mods]]
+            modId = "dependent"
+            [[dependencies.dependent]]
+            modId = "library"
+            [[dependencies.dependent]]
+            modId = "extra"
+            type = "optional"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.requires, ["library"]);
     }
 
     #[test]

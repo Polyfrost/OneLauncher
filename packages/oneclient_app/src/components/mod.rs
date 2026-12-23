@@ -86,7 +86,6 @@ pub use bundle_choices_popup::BundleChoicesPopup;
 pub use bundled_install_warning::{BundledInstallWarning, PendingBundledInstall};
 pub use button::{
     Button, ButtonSize, ButtonVariant, copy_button, link_button, open_folder_button,
-    sized_open_folder_button,
 };
 pub use charts::{BarChart, PieChart, ValueUnit, slice_color};
 pub use checkbox::checkbox_labeled;
@@ -150,7 +149,7 @@ pub use package_row::{
     CardLayout, CopyStatus, PackageEntry, PackageRow, package_context_menu, parse_folder_pack_id,
 };
 pub use package_update_popup::PackageUpdatePopup;
-pub use pagination::Pagination;
+pub use pagination::{Pagination, pager_width};
 pub use pill_switch::{SwitchSide, inset_border, pill_switch};
 pub use player_model::PlayerModel;
 pub use progress_track::progress_track;
@@ -159,7 +158,7 @@ pub use release_migration_popup::ReleaseMigrationPopup;
 pub use screenshot_viewer::{ScreenshotViewer, copy_screenshot, screenshot_context_menu};
 pub(crate) use scrollview::SCROLLBAR_GUTTER;
 pub use scrollview::{LazySection, PageWheelInput, PrimaryList, ScrollArea, ScrollAreaCtx};
-pub(crate) use scrollview::{corrected_scroll, normalize_wheel_delta};
+pub(crate) use scrollview::{corrected_scroll, normalize_wheel_delta, reset_key_for};
 pub use segmented_control::{Segment, SegmentedControl};
 pub use settings_files::{FileChoice, file_choice_header, note, settings_file_picker};
 pub use spinner::{Spinner, centered_spinner};

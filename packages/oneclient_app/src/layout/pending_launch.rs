@@ -122,7 +122,7 @@ async fn blocker_name(cluster: &Cluster, block: LaunchBlock) -> Option<String> {
 
     Some(state.clusters.get(block.cluster_id()).await.map_or_else(
         |_| t("oneclient.layout.pending_launch.another_version").to_string(),
-        |other| crate::utils::instance_display_name(&other),
+        |other| other.display_name(),
     ))
 }
 
@@ -147,7 +147,7 @@ fn report_already_open(
         t("oneclient.layout.pending_launch.already_starting")
     };
 
-    let instance_name = crate::utils::instance_display_name(cluster);
+    let instance_name = cluster.display_name();
     let body = match (blocker, running) {
         (None, true) => tf(
             "oneclient.layout.pending_launch.open_already",

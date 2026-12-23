@@ -4,8 +4,8 @@ use freya::router::*;
 
 use super::app_shell::{appshell_overlay, back_button, hides_overlay, navigate_back};
 use super::workspace_dialog::{
-    PAGE_BACK_HEIGHT, RoutedPage, WorkspaceDialog, WorkspacePage, WorkspacePopup, dismiss,
-    full_page_frame, page_gutter, render_full_page, use_workspace_presentation_motion,
+    RoutedPage, WorkspaceDialog, WorkspaceProgress, WorkspaceSurface, dismiss, render_full_page,
+    use_workspace_presentation_motion,
 };
 use crate::Route;
 use crate::hooks::{use_fullscreen_workspaces, use_overlay_claims, use_search_targets};
@@ -44,7 +44,8 @@ fn escape_action(route: &Route, fullscreen: bool) -> EscapeAction {
     }
 }
 
-fn mouse_history_allowed(
+/// Whether nothing is open above the page, or above the workspace popup showing it
+fn page_is_topmost(
     modal_workspace: bool,
     has_claim: bool,
     workspace_is_topmost: bool,
@@ -56,18 +57,21 @@ fn mouse_history_allowed(
     workspace_is_topmost && mounted_dialog_count == 1
 }
 
-/// Where Ctrl/Cmd+, goes: nowhere while a popup is open or Settings is already showing.
-fn settings_shortcut(dialog: Option<WorkspaceDialog>, overlay_open: bool) -> Option<Route> {
-    (!overlay_open && dialog != Some(WorkspaceDialog::Settings))
-        .then_some(Route::SettingsLauncher {})
+/// Where Ctrl/Cmd+, goes: nowhere while something covers the page or Settings is already showing.
+fn settings_shortcut(dialog: Option<WorkspaceDialog>, covered: bool) -> Option<Route> {
+    (!covered && dialog != Some(WorkspaceDialog::Settings)).then_some(Route::SettingsLauncher {})
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct BackTrail {
     router: RouterContext,
-    trail: State<Vec<Route>>,
-    going_forward: State<bool>,
-    replacing: State<bool>,
+    history: State<RouteHistory>,
+}
+
+#[derive(Default)]
+struct RouteHistory {
+    current: Option<Route>,
+    trail: Vec<Route>,
 }
 
 impl BackTrail {
@@ -75,33 +79,98 @@ impl BackTrail {
         consume_context()
     }
 
-    pub(crate) fn replace(mut self, route: Route) {
-        if self.router.current::<Route>() != route {
-            self.replacing.set(true);
-            let _ = self.router.replace(route);
+    fn new(router: RouterContext) -> Self {
+        Self {
+            router,
+            history: State::create(RouteHistory::default()),
         }
     }
 
-    fn go_forward(mut self) {
-        if self.router.can_go_forward() {
-            self.going_forward.set(true);
-            self.router.go_forward();
+    fn mount(mut self, route: &Route) -> Self {
+        self.history.write().current = Some(route.clone());
+        self
+    }
+
+    pub(crate) fn replace(mut self, route: Route) {
+        if self.router.current::<Route>() != route && self.router.replace(route.clone()).is_ok() {
+            self.history.write().current = Some(route);
         }
+    }
+
+    fn go_forward(self) {
+        if self.router.can_go_forward() {
+            self.router.go_forward();
+            self.observe(&self.router.current::<Route>(), true);
+        }
+    }
+
+    // The router drives rendering. Peek at the history so recording a destination
+    // never schedules a second render or leaves an action pending across remounts.
+    fn observe(mut self, route: &Route, went_forward: bool) {
+        if self.history.peek().current.as_ref() == Some(route) {
+            return;
+        }
+        let mut history = self.history.write();
+        if let Some(from) = history.current.replace(route.clone()) {
+            track_back_trail(
+                &mut history.trail,
+                &from,
+                route,
+                self.router.can_go_forward(),
+                went_forward,
+            );
+        }
+    }
+
+    /// Whether Back stays inside a workspace instead of closing it
+    pub(super) fn previous_is_workspace(self) -> bool {
+        self.history
+            .peek()
+            .trail
+            .last()
+            .is_some_and(|route| WorkspaceDialog::for_route(route).is_some())
+    }
+
+    /// The instance Settings or Stats was opened over, which closing them returns to
+    fn covered_instance(self, current: &Route) -> Option<Route> {
+        if WorkspaceDialog::for_route(current) == Some(WorkspaceDialog::Instance) {
+            return None;
+        }
+        self.history
+            .peek()
+            .trail
+            .iter()
+            .rev()
+            .map_while(|route| WorkspaceDialog::for_route(route).map(|kind| (route, kind)))
+            .find(|(_, kind)| *kind == WorkspaceDialog::Instance)
+            .map(|(route, _)| route.clone())
+    }
+
+    pub(super) fn returned_to(mut self, route: &Route) {
+        let mut history = self.history.write();
+        while history.trail.pop().is_some_and(|left| left != *route) {}
+        history.current = Some(route.clone());
+    }
+
+    pub(super) fn dismissed(mut self, origin: &Route) {
+        // The navbar can push another route before the outlet renders again.
+        let mut history = self.history.write();
+        while history
+            .trail
+            .last()
+            .is_some_and(|route| WorkspaceDialog::for_route(route).is_some())
+        {
+            history.trail.pop();
+        }
+        if history.trail.last() == Some(origin) {
+            history.trail.pop();
+        }
+        history.current = Some(origin.clone());
     }
 }
 
 pub(crate) fn use_provide_back_trail() {
-    let trail = use_state(Vec::new);
-    let going_forward = use_state(|| false);
-    let replacing = use_state(|| false);
-    use_hook(|| {
-        provide_context(BackTrail {
-            router: RouterContext::get(),
-            trail,
-            going_forward,
-            replacing,
-        })
-    });
+    use_hook(|| provide_context(BackTrail::new(RouterContext::get())));
 }
 
 pub(crate) fn replace_route(route: Route) {
@@ -123,6 +192,27 @@ fn track_back_trail(
         trail.pop();
     } else {
         trail.push(from.clone());
+    }
+}
+
+fn page_back_target<'a>(trail: &'a [Route], page: &Route, covered: bool) -> &'a Route {
+    // Keep the mounted page's own Back label stable under the dialog.
+    let mut entries = trail
+        .iter()
+        .rev()
+        .skip_while(|route| covered && WorkspaceDialog::for_route(route).is_some())
+        .peekable();
+    if covered {
+        entries.next_if(|route| *route == page);
+    }
+    entries.next().unwrap_or(&Route::Home {})
+}
+
+fn back_destination(route: &Route, on_versions: bool) -> &Route {
+    if on_versions && matches!(route, Route::Home {}) {
+        &Route::Clusters {}
+    } else {
+        route
     }
 }
 
@@ -162,62 +252,50 @@ impl Component for AnimatedAppOutlet {
         let animations = crate::motion::use_animations_enabled();
         let presentation = use_workspace_presentation_motion(&route, preferred, animations);
         let fullscreen = render_full_page(preferred, presentation);
-        let mut rendered = use_state(|| (route.clone(), fullscreen));
-        let layout_changed = {
-            let previous = rendered.peek();
-            previous.0 == route && previous.1 != fullscreen
-        };
-        if layout_changed && matches!(route, Route::SettingsAppearance {}) {
-            crate::view::app::settings::preserve_settings_scroll_for_presentation();
-        }
-        rendered.set_if_modified((route.clone(), fullscreen));
+        let amount = presentation.unwrap_or(if fullscreen { 1. } else { 0. });
+        let super::DisplayedWorkspace(mut displayed) = consume_context();
+        displayed.set_if_modified(amount);
+        use_provide_context(|| WorkspaceProgress(displayed));
         let modal_workspace = workspace.is_some() && !fullscreen;
         let at_home = matches!(&route, Route::Home {});
         let escape = escape_action(&route, fullscreen);
         let search_targets = use_search_targets();
 
-        let back_trail = use_hook(BackTrail::get);
-        let mut last_route = use_state(|| page.clone());
+        let back_trail = use_hook(|| BackTrail::get().mount(&route));
+        back_trail.observe(&route, false);
 
+        // The mounted page stays put while routes change inside a workspace.
+        let mut last_page = use_state(|| page.clone());
         use_side_effect_with_deps(&page, move |current| {
-            let BackTrail {
-                router,
-                mut trail,
-                mut going_forward,
-                mut replacing,
-            } = back_trail;
-            let went_forward = *going_forward.peek();
-            let replaced = *replacing.peek();
-            if went_forward {
-                going_forward.set(false);
-            }
-            if replaced {
-                replacing.set(false);
-            } else {
-                track_back_trail(
-                    &mut trail.write(),
-                    &last_route.peek(),
-                    current,
-                    router.can_go_forward(),
-                    went_forward,
-                );
-            }
-            last_route.set(current.clone());
+            last_page.set_if_modified(current.clone());
         });
 
-        let back_title = back_trail
-            .trail
-            .read()
-            .last()
-            .unwrap_or(&Route::Home {})
-            .title();
+        let on_versions = home_stack.is_some_and(|stack| *stack.open.read());
+        let back_title = {
+            let history = back_trail.history.peek();
+            let target = page_back_target(&history.trail, &page, workspace.is_some());
+            back_destination(target, on_versions).title()
+        };
 
         let window = Platform::get().current_window();
         let focused_node = window.focused_accessibility_node;
         let focused_id = window.focused_accessibility_id;
 
         let key_claims = use_overlay_claims();
-        let pointer_claims = key_claims.clone();
+        let top_claims = key_claims.clone();
+        let is_topmost = move || {
+            page_is_topmost(
+                modal_workspace,
+                top_claims.any(),
+                modal_workspace && crate::components::overlay_is_topmost(7),
+                if modal_workspace {
+                    crate::components::mounted_dialogs(window.id).len()
+                } else {
+                    0
+                },
+            )
+        };
+        let settings_allowed = is_topmost.clone();
         let workspace_origin = page.clone();
 
         let on_global_key = move |e: Event<KeyboardEventData>| {
@@ -233,7 +311,12 @@ impl Component for AnimatedAppOutlet {
 
             match app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta()) {
                 Some(AppShortcut::OpenSettings) => {
-                    if let Some(settings) = settings_shortcut(workspace, key_claims.any()) {
+                    if let Some(settings) = settings_shortcut(workspace, !settings_allowed()) {
+                        // A full page hides the field, which would still swallow the next Escape
+                        if prefer_fullscreen && crate::ui::is_text_entry(focused_node.peek().role())
+                        {
+                            focused_id.peek().request_unfocus();
+                        }
                         let _ = RouterContext::get().push(settings);
                     }
                     return;
@@ -272,16 +355,7 @@ impl Component for AnimatedAppOutlet {
             if !matches!(e.button(), Some(MouseButton::Back | MouseButton::Forward)) {
                 return;
             }
-            if !mouse_history_allowed(
-                modal_workspace,
-                pointer_claims.any(),
-                modal_workspace && crate::components::overlay_is_topmost(7),
-                if modal_workspace {
-                    crate::components::mounted_dialogs(window.id).len()
-                } else {
-                    0
-                },
-            ) {
+            if !is_topmost() {
                 return;
             }
             match e.button() {
@@ -309,7 +383,7 @@ impl Component for AnimatedAppOutlet {
             if !animations
                 || (!prefer_fullscreen
                     && WorkspaceDialog::for_route(from).is_some()
-                    && last_route.peek().eq(to))
+                    && last_page.peek().eq(to))
             {
                 Enter::None
             } else {
@@ -426,41 +500,6 @@ impl Component for AnimatedAppOutlet {
                     )),
             );
 
-        let full_page = fullscreen.then(|| {
-            let size = *window.root_size.read();
-            let origin = page.clone();
-            let body = rect()
-                .vertical()
-                .content(Content::Flex)
-                .width(Size::fill())
-                .height(Size::fill())
-                .child(
-                    rect()
-                        .width(Size::fill())
-                        .height(Size::px(PAGE_BACK_HEIGHT))
-                        .horizontal()
-                        .cross_align(Alignment::Center)
-                        .padding(Gaps::new_symmetric(0., page_gutter(size.width)))
-                        .child(back_button(&page.title(), move || dismiss(&origin))),
-                )
-                .child(
-                    rect()
-                        .width(Size::fill())
-                        .height(Size::flex(1.))
-                        .overflow(Overflow::Clip)
-                        .child(entrance_motion_layer(
-                            0.,
-                            content_dy,
-                            content_opacity,
-                            WorkspacePage {
-                                route: route.clone(),
-                                fullscreen: true,
-                            },
-                        )),
-                );
-            full_page_frame(size.width, size.height, presentation.unwrap_or(1.), body)
-        });
-
         rect()
             .width(Size::fill())
             .height(Size::fill())
@@ -471,11 +510,20 @@ impl Component for AnimatedAppOutlet {
             // index and remounts the page, which resets Home's scroll stack mid-scroll
             .child(overlay.map_or_else(|| rect().into_element(), IntoElement::into_element))
             .child(column)
-            .maybe_child(full_page)
-            .maybe_child(modal_workspace.then_some(WorkspacePopup {
-                route,
-                origin: page,
-                presentation,
+            .maybe_child(workspace.map(|_| {
+                WorkspaceSurface {
+                    back_title: back_trail
+                        .covered_instance(&route)
+                        .as_ref()
+                        .unwrap_or_else(|| back_destination(&page, on_versions))
+                        .title(),
+                    route,
+                    origin: page,
+                    fullscreen,
+                    presentation,
+                    content_dy,
+                    content_opacity,
+                }
             }))
     }
 }
@@ -543,13 +591,193 @@ mod tests {
     }
 
     #[test]
-    fn mouse_history_is_limited_to_the_uncovered_workspace() {
-        assert!(mouse_history_allowed(true, true, true, 1));
-        assert!(!mouse_history_allowed(true, true, false, 1));
-        assert!(!mouse_history_allowed(true, true, true, 2));
-        assert!(!mouse_history_allowed(false, true, true, 0));
-        assert!(mouse_history_allowed(false, false, true, 0));
-        assert!(mouse_history_allowed(false, false, false, 0));
+    fn mouse_history_and_settings_are_limited_to_the_uncovered_instance() {
+        assert!(page_is_topmost(true, true, true, 1));
+        assert!(!page_is_topmost(true, true, false, 1));
+        assert!(!page_is_topmost(true, true, true, 2));
+        assert!(!page_is_topmost(false, true, true, 0));
+        assert!(page_is_topmost(false, false, true, 0));
+        assert!(page_is_topmost(false, false, false, 0));
+    }
+
+    fn with_router(test: impl FnOnce(BackTrail)) {
+        use freya_testing::prelude::TestingRunner;
+
+        let (runner, back) = TestingRunner::new(
+            rect,
+            (100., 100.).into(),
+            |runner| {
+                let router = runner.provide_root_context(|| {
+                    RouterContext::create_global::<Route>(
+                        RouterConfig::default().with_initial_path(Route::Home {}),
+                    )
+                });
+                runner.provide_root_context(|| BackTrail::new(router))
+            },
+            1.,
+        );
+        runner.run_in(|| test(back.mount(&Route::Home {})));
+    }
+
+    #[test]
+    fn dismiss_then_push_before_render_records_the_restored_page() {
+        with_router(|back| {
+            let origin = Route::Browser {
+                cluster_id: 0,
+                package_type: "mod".into(),
+                pick_cluster: true,
+                in_instance: false,
+            };
+            for route in [origin.clone(), Route::SettingsLauncher {}] {
+                back.router.push(route.clone()).unwrap();
+                back.observe(&route, false);
+            }
+            dismiss(&origin);
+            back.router.push(Route::Wardrobe {}).unwrap();
+            back.observe(&Route::Wardrobe {}, false);
+            assert_eq!(back.history.peek().trail, [Route::Home {}, origin.clone()]);
+            back.router.go_back();
+            assert_eq!(back.router.current::<Route>(), origin);
+        });
+    }
+
+    #[test]
+    fn replacement_across_remount_and_shortcut_dismissal_leave_no_pending_action() {
+        with_router(|back| {
+            back.replace(Route::Relocating {});
+            back.replace(Route::SettingsLauncher {});
+            let back = back.mount(&back.router.current::<Route>());
+            back.router.push(Route::Wardrobe {}).unwrap();
+            back.observe(&Route::Wardrobe {}, false);
+            assert_eq!(back.history.peek().trail, [Route::SettingsLauncher {}]);
+
+            back.replace(Route::ClusterOverview { cluster_id: 1 });
+            let origin = Route::Clusters {};
+            dismiss(&origin);
+            back.router.push(Route::Wardrobe {}).unwrap();
+            back.observe(&Route::Wardrobe {}, false);
+            assert_eq!(back.history.peek().trail.last(), Some(&origin));
+            back.router.go_back();
+            assert_eq!(back.router.current::<Route>(), origin);
+        });
+    }
+
+    #[test]
+    fn dismissing_a_shortcut_does_not_leave_browse_in_back_history() {
+        with_router(|back| {
+            back.replace(Route::ClusterOverview { cluster_id: 1 });
+            for route in [
+                Route::Browser {
+                    cluster_id: 1,
+                    package_type: "mod".into(),
+                    pick_cluster: false,
+                    in_instance: true,
+                },
+                Route::BrowserPackage {
+                    cluster_id: 1,
+                    package_type: "mod".into(),
+                    package_id: "1:example".into(),
+                    add_to_cluster: false,
+                    in_instance: true,
+                },
+            ] {
+                back.router.push(route.clone()).unwrap();
+                back.observe(&route, false);
+            }
+            dismiss(&Route::Clusters {});
+            assert_eq!(back.router.current::<Route>(), Route::Clusters {});
+            assert!(!back.router.can_go_back());
+            assert!(back.history.peek().trail.is_empty());
+        });
+    }
+
+    #[test]
+    fn instance_navigation_preserves_the_covered_pages_back_target() {
+        with_router(|back| {
+            let origin = Route::Clusters {};
+            for route in [origin.clone(), Route::ClusterOverview { cluster_id: 1 }] {
+                back.router.push(route.clone()).unwrap();
+                back.observe(&route, false);
+            }
+            let mods = Route::ClusterMods { cluster_id: 1 };
+            back.replace(mods.clone());
+            let package = Route::BrowserPackage {
+                cluster_id: 1,
+                package_type: "mod".into(),
+                package_id: "1:example".into(),
+                add_to_cluster: false,
+                in_instance: true,
+            };
+            back.router.push(package.clone()).unwrap();
+            back.observe(&package, false);
+            {
+                let history = back.history.peek();
+                assert_eq!(history.trail.last(), Some(&mods));
+                assert_eq!(
+                    page_back_target(&history.trail, &origin, true),
+                    &Route::Home {}
+                );
+            }
+            dismiss(&origin);
+            assert_eq!(back.history.peek().trail, [Route::Home {}]);
+            back.go_forward();
+            assert_eq!(back.history.peek().trail.last(), Some(&origin));
+            back.router.go_back();
+            back.observe(&origin, false);
+            assert_eq!(back.history.peek().trail, [Route::Home {}]);
+        });
+    }
+
+    #[test]
+    fn closing_settings_returns_to_the_instance_it_was_opened_over() {
+        with_router(|back| {
+            let mods = Route::ClusterMods { cluster_id: 1 };
+            for route in [Route::Clusters {}, mods.clone(), Route::SettingsLauncher {}] {
+                back.router.push(route.clone()).unwrap();
+                back.observe(&route, false);
+            }
+            assert_eq!(
+                back.covered_instance(&Route::SettingsLauncher {}),
+                Some(mods.clone())
+            );
+            dismiss(&Route::Clusters {});
+            assert_eq!(back.router.current::<Route>(), mods);
+            assert_eq!(
+                back.history.peek().trail,
+                [Route::Home {}, Route::Clusters {}]
+            );
+            assert_eq!(back.covered_instance(&mods), None);
+            dismiss(&Route::Clusters {});
+            assert_eq!(back.router.current::<Route>(), Route::Clusters {});
+        });
+    }
+
+    #[test]
+    fn leaving_for_another_page_also_closes_the_covered_instance() {
+        with_router(|back| {
+            for route in [
+                Route::Clusters {},
+                Route::ClusterMods { cluster_id: 1 },
+                Route::SettingsLauncher {},
+            ] {
+                back.router.push(route.clone()).unwrap();
+                back.observe(&route, false);
+            }
+            super::super::workspace_dialog::dismiss_all(&Route::Clusters {});
+            assert_eq!(back.router.current::<Route>(), Route::Clusters {});
+            assert_eq!(back.history.peek().trail, [Route::Home {}]);
+        });
+    }
+
+    #[test]
+    fn home_stack_names_the_page_that_will_be_restored() {
+        let home = Route::Home {};
+        assert_eq!(back_destination(&home, true), &Route::Clusters {});
+        assert_eq!(back_destination(&home, false), &home);
+        assert_eq!(
+            back_destination(&Route::Wardrobe {}, true),
+            &Route::Wardrobe {}
+        );
     }
 
     #[test]

@@ -1,11 +1,12 @@
 use freya::prelude::*;
 use freya::radio::use_radio;
+use oneclient_core::clusters::Cluster;
 
 use super::tooltip::use_tooltip_anchor;
 use crate::components::{Icon, IconType, TooltipPlacement};
 use crate::hooks::{use_clusters, use_dispatch, use_launcher};
-use crate::i18n::{t, tf};
-use crate::state::AppChannel;
+use crate::i18n::tf;
+use crate::state::{AppChannel, GameState, LauncherInit};
 use crate::theme::{self, colors, rounded};
 use crate::ui::border_all_color;
 use crate::view::app::{launch_button_state, launch_syncing, shared_dir_taken};
@@ -56,6 +57,19 @@ fn direct_play(
     }
 }
 
+/// What the button says and whether it starts the game, shown and checked again on press
+fn play_state(
+    game: &GameState,
+    launcher: &LauncherInit,
+    clusters: Option<&[Cluster]>,
+    cluster_id: i64,
+    uses_bundles: bool,
+) -> (&'static str, bool) {
+    let syncing = launch_syncing(launcher, uses_bundles);
+    let dir_taken = clusters.is_some_and(|list| shared_dir_taken(game, list, cluster_id));
+    launch_button_state(game, cluster_id, syncing, dir_taken)
+}
+
 /// Spoken name and tooltip. A blocked button says why instead of only going dim.
 pub(crate) fn instance_play_label(name: &str, state: &str, enabled: bool) -> String {
     if enabled {
@@ -93,23 +107,14 @@ impl Component for InstancePlay {
 
         let cluster_id = self.cluster_id;
         let uses_bundles = self.uses_bundles;
-        let syncing = launch_syncing(&launcher, uses_bundles);
 
         // Both stores are read in place: a clone of the library per card adds up on a full grid
         let (state_label, enabled) = {
             let app = radio.read();
             let reader = clusters_query.read();
             let query = reader.state();
-            let dir_taken = match query.ok() {
-                Some(clusters) => shared_dir_taken(&app.game, clusters, cluster_id),
-                None => false,
-            };
-            let (label, enabled) = launch_button_state(&app.game, cluster_id, syncing, dir_taken);
-            if syncing && label == t("oneclient.app.launch.launch") {
-                (t("oneclient.app.launch.syncing"), enabled)
-            } else {
-                (label, enabled)
-            }
+            let clusters = query.ok().map(Vec::as_slice);
+            play_state(&app.game, &launcher, clusters, cluster_id, uses_bundles)
         };
 
         let text = instance_play_label(&self.name, state_label, enabled);
@@ -258,13 +263,10 @@ impl Component for InstancePlay {
                 cluster_id,
                 move || {
                     let app = radio.read();
-                    let syncing = launch_syncing(&app.launcher, uses_bundles);
                     let reader = clusters_query.read();
                     let query = reader.state();
-                    let taken = query
-                        .ok()
-                        .is_some_and(|list| shared_dir_taken(&app.game, list, cluster_id));
-                    launch_button_state(&app.game, cluster_id, syncing, taken).1
+                    let clusters = query.ok().map(Vec::as_slice);
+                    play_state(&app.game, &app.launcher, clusters, cluster_id, uses_bundles).1
                 },
                 move |id| dispatch.launch_cluster(id),
             ))

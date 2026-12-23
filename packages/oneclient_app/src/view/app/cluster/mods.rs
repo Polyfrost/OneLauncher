@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use freya::prelude::*;
 use oneclient_content::packages::ContentType;
+use oneclient_core::clusters::Cluster;
 use oneclient_core::game::DuplicateMods;
 
 use crate::components::{CopyStatus, PackageEntry};
@@ -70,10 +71,7 @@ impl Component for ClusterMods {
         let items = fold_mod_copies(items, &shadowed);
 
         cluster_content()
-            .child(ModsFolderSync {
-                cluster_id: self.cluster_id,
-                folder: oneclient_common::paths::cluster_mods_dir(&cluster.folder_name).ok(),
-            })
+            .child(ModsFolderSync::new(&cluster))
             .child(
                 PackageManager::new(
                     t("oneclient.cluster.mods.title"),
@@ -156,9 +154,18 @@ pub(super) fn fold_mod_copies(
 }
 
 #[derive(PartialEq)]
-struct ModsFolderSync {
+pub(super) struct ModsFolderSync {
     cluster_id: i64,
     folder: Option<PathBuf>,
+}
+
+impl ModsFolderSync {
+    pub(super) fn new(cluster: &Cluster) -> Self {
+        Self {
+            cluster_id: cluster.id,
+            folder: oneclient_common::paths::cluster_mods_dir(&cluster.folder_name).ok(),
+        }
+    }
 }
 
 impl Component for ModsFolderSync {

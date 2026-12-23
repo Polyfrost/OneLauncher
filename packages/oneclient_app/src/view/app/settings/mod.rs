@@ -12,7 +12,7 @@ mod minecraft;
 mod storage;
 mod theme_editor;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use freya::prelude::*;
 
@@ -57,7 +57,6 @@ const FOCUS_FLASH: std::time::Duration = std::time::Duration::from_millis(1600);
 thread_local! {
     static SETTINGS_SCROLL_CTX: RefCell<Option<ScrollAreaCtx>> = const { RefCell::new(None) };
     static SETTINGS_SCROLL_CONTROLLER: RefCell<Option<ScrollController>> = const { RefCell::new(None) };
-    static PRESENTATION_SCROLL: Cell<Option<i32>> = const { Cell::new(None) };
     static PENDING_SETTING_FOCUS: RefCell<Option<PendingFocus>> = const { RefCell::new(None) };
 }
 
@@ -79,15 +78,6 @@ impl PendingFocus {
 
 /// Called when a Settings search result is picked, before its page opens
 pub(crate) fn set_pending_setting_focus(
-    id: &'static str,
-    title: &'static str,
-    description: &'static str,
-    route: Route,
-) {
-    store_pending_focus(id, title, description, route);
-}
-
-fn store_pending_focus(
     id: &'static str,
     title: &'static str,
     description: &'static str,
@@ -167,6 +157,7 @@ pub(crate) fn focus_anchor(id: &'static str, child: impl IntoElement) -> Element
     FocusAnchor {
         id,
         inline: false,
+        heading: None,
         child: child.into_element(),
     }
     .into_element()
@@ -177,6 +168,7 @@ pub(crate) fn inline_focus_anchor(id: &'static str, child: impl IntoElement) -> 
     FocusAnchor {
         id,
         inline: true,
+        heading: None,
         child: child.into_element(),
     }
     .into_element()
@@ -186,30 +178,54 @@ pub(crate) fn inline_focus_anchor(id: &'static str, child: impl IntoElement) -> 
 struct FocusAnchor {
     id: &'static str,
     inline: bool,
+    heading: Option<&'static str>,
     child: Element,
 }
 
 impl Component for FocusAnchor {
     fn render(&self) -> impl IntoElement {
         let flash = use_state(|| false);
+        let mut control_height = use_state(|| 0f32);
         let id = self.id;
+        // Scroll the heading into view, but flash only the control. Paint the ring last
+        // so a control with an opaque background cannot cover it.
+        let control = rect()
+            .width(if self.inline {
+                Size::auto()
+            } else {
+                Size::fill()
+            })
+            .on_sized(move |event: Event<SizedEventData>| {
+                control_height.set_if_modified(event.area.height());
+            })
+            .child(self.child.clone())
+            .maybe_child((*flash.read()).then(|| {
+                rect()
+                    .position(Position::new_absolute().top(0.).left(0.))
+                    .width(Size::percent(100.))
+                    // A percentage would resolve against the page and run past the control
+                    .height(Size::px(*control_height.read()))
+                    .interactive(false)
+                    .corner_radius(rounded(12.))
+                    .border(border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner))
+            }));
+        let content = match self.heading {
+            Some(title) => appearance_picker::section(title, control).into_element(),
+            None => control.into_element(),
+        };
         rect()
             .width(if self.inline {
                 Size::auto()
             } else {
                 Size::fill()
             })
-            .corner_radius(rounded(12.))
             .on_sized(move |event: Event<SizedEventData>| {
                 if take_pending_focus_id(id) {
                     scroll_settings_to(event.area.min_y());
                     flash_for(flash);
                 }
             })
-            .maybe(*flash.read(), |el| {
-                el.border(border_all_color(2., colors::brand()).alignment(BorderAlignment::Outer))
-            })
-            .child(self.child.clone())
+            .child(content)
     }
 }
 
@@ -247,18 +263,6 @@ pub(crate) fn provide_settings_scroll(controller: ScrollController) {
     SETTINGS_SCROLL_CONTROLLER.with(|cell| *cell.borrow_mut() = Some(controller));
 }
 
-pub(crate) fn preserve_settings_scroll_for_presentation() {
-    PRESENTATION_SCROLL.set(
-        SETTINGS_SCROLL_CTX.with(|ctx| ctx.borrow().map(|ctx| ctx.corrected_y.round() as i32)),
-    );
-}
-
-pub(crate) fn restore_settings_scroll_for_presentation(mut controller: ScrollController) {
-    if let Some(y) = PRESENTATION_SCROLL.take() {
-        controller.scroll_to_y(y);
-    }
-}
-
 pub(crate) fn provide_settings_scroll_ctx(ctx: ScrollAreaCtx) {
     SETTINGS_SCROLL_CTX.with(|cell| *cell.borrow_mut() = Some(ctx));
 }
@@ -274,43 +278,13 @@ pub(crate) fn settings_control_width() -> Size {
     ))
 }
 
-fn channel_luminance(channel: u8) -> f32 {
-    let c = f32::from(channel) / 255.;
-    if c <= 0.039_28 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn luminance(color: Color) -> f32 {
-    0.2126 * channel_luminance(color.r())
-        + 0.7152 * channel_luminance(color.g())
-        + 0.0722 * channel_luminance(color.b())
-}
-
-fn contrast(a: Color, b: Color) -> f32 {
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-
-pub(super) fn mix(from: Color, to: Color, amount: f32) -> Color {
-    let channel =
-        |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * amount).round() as u8;
-    Color::from_rgb(
-        channel(from.r(), to.r()),
-        channel(from.g(), to.g()),
-        channel(from.b(), to.b()),
-    )
-}
-
 /// `secondary` moved toward `primary` just far enough to reach 4.5:1 on `surface`
 fn readable_on(secondary: Color, primary: Color, surface: Color) -> Color {
     let mut amount = 0.;
     let mut ink = secondary;
-    while contrast(ink, surface) < READABLE_CONTRAST && amount < 1. {
+    while colors::contrast_ratio(ink, surface) < READABLE_CONTRAST && amount < 1. {
         amount = (amount + 0.05_f32).min(1.);
-        ink = mix(secondary, primary, amount);
+        ink = colors::interpolate(secondary, primary, amount);
     }
     ink
 }
@@ -447,15 +421,9 @@ pub(crate) fn confirm_dialog(
     title: impl Into<String>,
     body: impl Into<String>,
     confirm: &'static str,
-    danger: bool,
     on_cancel: EventHandler<()>,
     on_confirm: EventHandler<()>,
 ) -> Element {
-    let confirm_button = if danger {
-        Button::new().danger()
-    } else {
-        Button::new().primary()
-    };
     let cancel = on_cancel.clone();
     crate::view::app::cluster::dialog(
         title.into(),
@@ -468,7 +436,8 @@ pub(crate) fn confirm_dialog(
                 .on_press(move |_| cancel.call(()))
                 .text(t("oneclient.common.cancel"))
                 .into_element(),
-            confirm_button
+            Button::new()
+                .danger()
                 .on_press(move |_| on_confirm.call(()))
                 .text(confirm)
                 .into_element(),
@@ -767,7 +736,7 @@ mod tests {
 
     #[test]
     fn a_search_result_focuses_its_row_once() {
-        store_pending_focus(
+        set_pending_setting_focus(
             "x.row",
             "Search title",
             "The row's description.",
@@ -786,14 +755,14 @@ mod tests {
             "The row's description."
         ));
 
-        store_pending_focus("y.row", "Discord RPC", "", Route::SettingsJava {});
+        set_pending_setting_focus("y.row", "Discord RPC", "", Route::SettingsJava {});
         assert!(!take_pending_setting_focus("Other", ""));
         assert!(take_pending_setting_focus("Discord RPC", "Enable it."));
     }
 
     #[test]
     fn a_section_or_action_target_takes_the_focus_by_id() {
-        store_pending_focus(
+        set_pending_setting_focus(
             "storage.cleanup",
             "Free up space",
             "Remove unused files.",
@@ -810,7 +779,7 @@ mod tests {
     #[test]
     fn pending_focus_survives_loading_but_is_cleared_when_abandoned_or_failed() {
         let storage = Route::SettingsStorage {};
-        store_pending_focus(
+        set_pending_setting_focus(
             "storage.cleanup",
             "Free up space",
             "Remove unused files.",
@@ -819,7 +788,7 @@ mod tests {
         retain_pending_setting_focus_for(&storage);
         assert!(take_pending_focus_id("storage.cleanup"));
 
-        store_pending_focus(
+        set_pending_setting_focus(
             "storage.cleanup",
             "Free up space",
             "Remove unused files.",
@@ -828,7 +797,7 @@ mod tests {
         retain_pending_setting_focus_for(&Route::SettingsJava {});
         assert!(!take_pending_focus_id("storage.cleanup"));
 
-        store_pending_focus(
+        set_pending_setting_focus(
             "storage.cleanup",
             "Free up space",
             "Remove unused files.",
@@ -853,7 +822,7 @@ mod tests {
         let card = Color::from_rgb(0x1A, 0x22, 0x29);
         let primary = Color::from_rgb(0xD5, 0xDB, 0xFF);
         let dark = readable_on(Color::from_rgb(0x75, 0x78, 0x83), primary, card);
-        assert!(contrast(dark, card) >= READABLE_CONTRAST);
+        assert!(colors::contrast_ratio(dark, card) >= READABLE_CONTRAST);
         // close to #8B929F, not all the way to the primary ink
         assert!(dark.r() < 0x95 && dark.r() > 0x80, "{dark:?}");
 

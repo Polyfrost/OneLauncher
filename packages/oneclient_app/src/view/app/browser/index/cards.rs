@@ -319,15 +319,22 @@ impl Component for PackageCard {
                                     .color(colors::fg_primary().with_a(190)),
                             ),
                     )
-                    .child(InstallButton::new(
-                        &self.item,
-                        self.cluster_id,
-                        &self.package_type,
-                        self.installed.clone(),
-                        self.ownership_ready,
-                        self.add_to_cluster,
-                        self.search_override.clone(),
-                    )),
+                    // Right edge, where list rows put it too
+                    .child(
+                        rect()
+                            .horizontal()
+                            .width(Size::fill())
+                            .main_align(Alignment::End)
+                            .child(InstallButton::new(
+                                &self.item,
+                                self.cluster_id,
+                                &self.package_type,
+                                self.installed.clone(),
+                                self.ownership_ready,
+                                self.add_to_cluster,
+                                self.search_override.clone(),
+                            )),
+                    ),
             )
     }
 }
@@ -683,7 +690,7 @@ impl Component for InstallButton {
         }
         .map(|v| v.version_id.clone());
         let is_datapack = self.content_type == ContentType::DataPack;
-        let mut world_prompt = use_state(|| None::<(String, crate::install::IncompatibleMode)>);
+        let mut world_prompt = use_state(|| None::<String>);
         let mut modpack_prompt = use_state(|| false);
         let mut choices = use_state(Vec::new);
         let mut install_target = use_consume::<State<Option<BrowseInstallPicker>>>();
@@ -754,6 +761,7 @@ impl Component for InstallButton {
                                 project_id: project_id.clone(),
                                 project_name: self.project_name.clone(),
                                 version: None,
+                                keep_installed: true,
                             },
                             on_close: (move |()| install_target.set(None)).into(),
                         };
@@ -775,8 +783,7 @@ impl Component for InstallButton {
                                     },
                                 );
                             } else if is_datapack {
-                                world_prompt
-                                    .set(Some((version_id, crate::install::IncompatibleMode::Ask)));
+                                world_prompt.set(Some(version_id));
                             } else if is_modpack {
                                 let picks = minecraft_choices(&versions, target_version.as_deref());
                                 if picks.len() > 1 {
@@ -808,8 +815,7 @@ impl Component for InstallButton {
                         } else {
                             IconType::Plus
                         })
-                        .size(12.)
-                        .color(colors::fg_primary()),
+                        .size(12.),
                     )
                     .child(
                         label()
@@ -827,8 +833,7 @@ impl Component for InstallButton {
                             })
                             .font_size(text_size(11.))
                             .font_weight(FontWeight::SEMI_BOLD)
-                            .max_lines(1)
-                            .color(colors::fg_primary()),
+                            .max_lines(1),
                     ),
             )
             .maybe_child(world_prompt.read().is_some().then_some(WorldInstallPrompt {
@@ -900,19 +905,6 @@ pub(super) fn ownership_banner(on_retry: EventHandler<()>) -> Element {
         .into_element()
 }
 
-pub(super) fn empty_state() -> impl IntoElement {
-    rect()
-        .width(Size::fill())
-        .height(Size::fill())
-        .center()
-        .child(
-            label()
-                .text(t("oneclient.browser.index.no_results"))
-                .font_size(text_size(14.))
-                .color(colors::fg_secondary()),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,7 +928,6 @@ mod tests {
                     removed: false,
                 }),
             }],
-            unversioned_enabled: None,
         };
         let waiting = card_installed(&installed, 7);
         assert_eq!(waiting.source, InstallSource::Bundled);

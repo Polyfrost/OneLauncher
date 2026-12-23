@@ -332,15 +332,13 @@ fn dialog(
         .map(Path::to_path_buf)
         .or_else(|| downloads.map(Path::to_path_buf));
 
-    rect()
+    crate::theme::glass::popup_panel(rect(), 16., colors::card())
         .vertical()
         .width(Size::px(DIALOG_W))
         .height(Size::Inner)
         .max_width(Size::window_percent(95.))
         .max_height(Size::window_percent(85.))
         .overflow(Overflow::Clip)
-        .corner_radius(rounded(16.))
-        .background(colors::card())
         .border(border_all_color(1., colors::component_border()))
         .shadow(Shadow::from((
             0.,

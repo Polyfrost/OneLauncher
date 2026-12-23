@@ -28,6 +28,17 @@ impl Component for SettingsStorage {
         let Some(report) = try_storage_report(&report_query) else {
             if crate::hooks::query_error(&report_query).is_some() {
                 super::clear_failed_setting_focus(&Route::SettingsStorage {});
+                return settings_page()
+                    .child(super::status_card(
+                        IconType::AlertTriangle,
+                        colors::code_warn(),
+                        t("oneclient.settings.storage.error.title"),
+                        t("oneclient.settings.storage.error.hint"),
+                        super::retry_button(EventHandler::new(move |()| {
+                            report_query.invalidate();
+                        })),
+                    ))
+                    .into_element();
             }
             return settings_page()
                 .child(scan_card(scan.as_ref()))

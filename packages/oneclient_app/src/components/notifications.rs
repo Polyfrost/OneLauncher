@@ -506,7 +506,9 @@ pub(crate) fn run_action(
             dispatch.close_notification_center();
             dispatch.show_chat(*group_id);
         }
-        NotificationActionKind::UndoInstall(undo) => dispatch.undo_install(undo.clone(), None),
+        NotificationActionKind::UndoInstall(undo, destination) => {
+            dispatch.undo_install(undo.clone(), destination.clone())
+        }
     }
 }
 

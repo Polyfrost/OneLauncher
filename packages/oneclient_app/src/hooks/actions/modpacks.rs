@@ -428,7 +428,11 @@ impl Actions {
                         t("oneclient.actions.modpacks.reading"),
                     );
                     let prepared = prepare_modpack(&state, &source, Some(&session)).await;
-                    session.finish();
+                    if prepared.is_ok() {
+                        session.finish();
+                    } else {
+                        session.abort();
+                    }
                     prepared
                 }
             })
@@ -511,7 +515,11 @@ impl Actions {
                     );
                     let prepared =
                         prepare_modpack_import(&state, cluster_id, &source, Some(&session)).await;
-                    session.finish();
+                    if prepared.is_ok() {
+                        session.finish();
+                    } else {
+                        session.abort();
+                    }
                     prepared
                 }
             })
@@ -772,7 +780,11 @@ impl Actions {
                             repair_modpack_cluster(&state, cluster_id, Some(&session)).await
                         }
                     };
-                    session.finish();
+                    if outcome.is_ok() {
+                        session.finish();
+                    } else {
+                        session.abort();
+                    }
                     (job, outcome)
                 }
             })

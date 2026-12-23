@@ -26,6 +26,8 @@ pub struct InstanceRow {
     subtitle: String,
     played: String,
     play_id: i64,
+    /// The instance Play starts, which a group title does not say
+    play_name: String,
     uses_bundles: bool,
     art: DynamicArt,
     selected: bool,
@@ -44,18 +46,13 @@ impl InstanceRow {
         selected: bool,
         on_press: impl Into<EventHandler<Event<PressEventData>>>,
     ) -> Self {
-        let branded = crate::utils::builtin_oneclient_title(cluster);
-        let subtitle = if branded.is_some() {
-            cluster.mc_loader.to_string()
-        } else {
-            super::VersionCard::instance_caption(cluster)
-        };
         Self {
             key: GridSelection::Instance(cluster.id),
             play_id: cluster.id,
+            play_name: cluster.display_name(),
             uses_bundles: cluster.uses_bundles(),
-            title: branded.unwrap_or_else(|| cluster.name.clone()),
-            subtitle,
+            title: cluster.name.clone(),
+            subtitle: super::VersionCard::instance_caption(cluster),
             played: last_played_label(cluster.last_played),
             art: DynamicArt::for_cluster(cluster).max_edge(ART_PREVIEW_EDGE),
             selected,
@@ -74,6 +71,7 @@ impl InstanceRow {
         Self {
             key: GridSelection::Line(line),
             play_id: target.id,
+            play_name: target.display_name(),
             uses_bundles: target.uses_bundles(),
             title: line_title(line, clusters),
             subtitle: if clusters.len() > 1 {
@@ -102,6 +100,7 @@ impl PartialEq for InstanceRow {
             && self.subtitle == other.subtitle
             && self.played == other.played
             && self.play_id == other.play_id
+            && self.play_name == other.play_name
             && self.uses_bundles == other.uses_bundles
             && self.art == other.art
             && self.selected == other.selected
@@ -236,7 +235,7 @@ impl Component for InstanceRow {
                                 Some(target) => InstanceOverviewButton {
                                     surface: InstanceOverviewSurface::List,
                                     cluster_id: target.cluster_id,
-                                    name: self.title.clone(),
+                                    name: self.play_name.clone(),
                                 }
                                 .into_element(),
                                 None => rect()
@@ -248,7 +247,7 @@ impl Component for InstanceRow {
                             .child(super::InstancePlay {
                                 cluster_id: self.play_id,
                                 uses_bundles: self.uses_bundles,
-                                name: self.title.clone(),
+                                name: self.play_name.clone(),
                                 list: true,
                                 reveal: true,
                             }),

@@ -586,14 +586,12 @@ fn panel_frame(
                 .height(Size::window_percent(100.))
                 .center()
                 .child(
-                    rect()
+                    crate::theme::glass::popup_panel(rect(), 14., colors::card())
                         .vertical()
                         .width(Size::px(560.))
                         .max_width(Size::window_percent(92.))
                         .spacing(12.)
                         .padding(Gaps::new_all(20.))
-                        .corner_radius(rounded(14.))
-                        .background(colors::card())
                         .border(border_all_color(1., colors::component_border()))
                         .child(
                             label()
@@ -1289,14 +1287,12 @@ impl Component for BisectQuestion {
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
-                        rect()
+                        crate::theme::glass::popup_panel(rect(), 14., colors::card())
                             .vertical()
                             .width(Size::px(440.))
                             .max_width(Size::window_percent(90.))
                             .spacing(14.)
                             .padding(Gaps::new_all(20.))
-                            .corner_radius(rounded(14.))
-                            .background(colors::card())
                             .border(border_all_color(1., colors::component_border()))
                             .child(
                                 rect()

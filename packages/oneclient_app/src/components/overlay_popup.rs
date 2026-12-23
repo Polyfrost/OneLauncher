@@ -8,7 +8,7 @@ use freya::{
     prelude::*,
 };
 
-use crate::hooks::use_overlay_claim;
+use crate::hooks::use_popup_claim_when;
 use crate::theme::{colors, rounded};
 
 const SCRIM_ALPHA: f32 = 90.;
@@ -42,7 +42,11 @@ enum EscapeScope {
 }
 
 #[derive(Clone, Copy)]
-struct ContainingDialog(AccessibilityId);
+struct ContainingDialog(State<Option<AccessibilityId>>);
+
+fn containing_dialog() -> Option<AccessibilityId> {
+    try_consume_context::<ContainingDialog>().and_then(|dialog| *dialog.0.read())
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct MountedDialog {
@@ -117,8 +121,6 @@ pub(super) fn popup_animations_enabled() -> bool {
 /// Chrome shared by the panels anchored inside an [`OverlayPopup`]. The caller
 /// owns the size, padding and children.
 pub fn popup_surface() -> Rect {
-    let theme = colors::active_theme();
-    let radius = crate::theme::rounded_px(PANEL_RADIUS_PX);
     let rect = rect()
         .vertical()
         .corner_radius(rounded(PANEL_RADIUS_PX))
@@ -129,9 +131,8 @@ pub fn popup_surface() -> Rect {
             0.,
             Color::from_argb(120, 0, 0, 0),
         )));
-    if theme.liquid_glass {
-        let tint = colors::card().with_a(if theme.colors.light { 178 } else { 163 });
-        crate::theme::glass::panel(rect, &theme, radius, tint)
+    if colors::active_theme().liquid_glass {
+        crate::theme::glass::popup_panel(rect, PANEL_RADIUS_PX, colors::card())
     } else {
         rect.border(
             Border::new()
@@ -169,11 +170,11 @@ pub(crate) fn mounted_dialogs(window: u64) -> Vec<(AccessibilityId, Accessibilit
 }
 
 pub(super) fn is_inside_popup() -> bool {
-    try_consume_context::<ContainingDialog>().is_some()
+    containing_dialog().is_some()
 }
 
 pub(crate) fn use_transient_escape(level: u8, open: bool) -> (bool, EscapeOwner) {
-    let dialog = try_consume_context::<ContainingDialog>().map(|dialog| dialog.0);
+    let dialog = containing_dialog();
     let top = try_consume_root_context::<MountedDialog>();
     // When a workspace opens over a retained page, remove the page's popover
     // and its input claim before the workspace starts handling input.
@@ -301,6 +302,8 @@ pub struct OverlayPopup {
     a11y_label: Option<String>,
     position: Position,
     positioned: bool,
+    page: bool,
+    navbar_height: f32,
     backdrop: bool,
     enter_shift: f32,
     intro_progress: Option<f32>,
@@ -323,12 +326,25 @@ impl OverlayPopup {
             a11y_label: None,
             position: Position::new_global().top(0.).left(0.),
             positioned: false,
+            page: false,
+            navbar_height: 0.,
             backdrop: true,
             enter_shift: 16.,
             intro_progress: None,
             overlay_level: OVERLAY_BASE_LEVEL,
             key: DiffKey::None,
         }
+    }
+
+    /// Keep the workspace subtree mounted when the dialog becomes an inline page.
+    pub(crate) fn page_mode(mut self, page: bool) -> Self {
+        self.page = page;
+        self
+    }
+
+    pub(crate) fn under_navbar(mut self, height: f32) -> Self {
+        self.navbar_height = height;
+        self
     }
 
     pub fn position(mut self, position: Position) -> Self {
@@ -399,33 +415,56 @@ impl Component for OverlayPopup {
     }
 
     fn render(&self) -> impl IntoElement {
-        use_overlay_claim();
+        use_popup_claim_when(!self.page, !self.positioned);
 
         let a11y_id = use_a11y();
         let window = Platform::get().current_window();
         let previous_focus = use_hook(|| *window.focused_accessibility_id.peek());
         let parent = use_hook(try_consume_context::<ContainingDialog>);
-        use_provide_context(|| ContainingDialog(a11y_id));
+        let dialog = (!self.page).then_some(a11y_id);
+        let mut current = use_state(|| dialog);
+        current.set_if_modified(dialog);
+        use_provide_context(|| ContainingDialog(current));
         let scrim_close = self.on_close.clone();
         let key_close = self.on_close.clone();
         let level = OPEN_LEVELS.with_borrow(|open| {
-            let parent = parent.and_then(|parent| {
-                open.iter().find(|entry| {
-                    entry.window == window.id
-                        && matches!(entry.scope, EscapeScope::Dialog(id, _) if id == parent.0)
-                })
-            });
+            let parent = parent
+                .and_then(|parent| *parent.0.read())
+                .and_then(|parent| {
+                    open.iter().find(|entry| {
+                        entry.window == window.id
+                            && matches!(entry.scope, EscapeScope::Dialog(id, _) if id == parent)
+                    })
+                });
             parent.map_or(self.overlay_level, |entry| {
                 self.overlay_level
                     .max((entry.level + 1).min(OVERLAY_MAX_LEVEL))
             })
         });
 
-        let escape =
-            use_overlay_level_id(level, Some(EscapeScope::Dialog(a11y_id, previous_focus)));
+        let escape = use_overlay_level_id(
+            level,
+            dialog.map(|id| EscapeScope::Dialog(id, previous_focus)),
+        );
         let offset = escape.dialog_offset(level);
 
         let progress = popup_intro_progress(self.intro_progress);
+
+        if self.page {
+            // Match the scrim and panel slots below. No modal focus, input claim,
+            // escape handler or backdrop survives into the page presentation.
+            return rect()
+                .layer(Layer::OverlayLevel(1))
+                .position(Position::new_global().top(0.).left(0.))
+                .width(Size::px(0.))
+                .height(Size::px(0.))
+                .child(rect())
+                .child(
+                    rect()
+                        .position(self.position.clone())
+                        .children(self.children.clone()),
+                );
+        }
 
         let scrim_alpha = if self.backdrop {
             if colors::active_theme().liquid_glass {
@@ -438,27 +477,36 @@ impl Component for OverlayPopup {
         };
         let alpha = ((progress * scrim_alpha) as u8).max(SCRIM_MIN_ALPHA);
 
+        // Dim the whole origin below the panel. A transparent input shield
+        // keeps navbar controls modal without painting over the moving panel.
+        let covered = self.navbar_height > 0.;
+        let scrim = |height, layer, alpha| {
+            let close = scrim_close.clone();
+            rect()
+                .position(Position::new_global().top(0.).left(0.))
+                .width(Size::window_percent(100.))
+                .height(height)
+                .layer(layer)
+                .background(Color::from_argb(alpha, 0, 0, 0))
+                .on_all_press(move |e: Event<PressEventData>| {
+                    e.stop_propagation();
+                    if escape.is_topmost()
+                        && let Some(close) = close.as_ref()
+                    {
+                        close.call(());
+                    }
+                })
+        };
         rect()
-            .layer(Layer::OverlayLevel(level))
+            .layer(Layer::OverlayLevel(if covered { 1 } else { level }))
             .position(Position::new_global().top(0.).left(0.))
             .width(Size::px(0.))
             .height(Size::px(0.))
-            .child(
-                rect()
-                    .position(Position::new_global().top(0.).left(0.))
-                    .width(Size::window_percent(100.))
-                    .height(Size::window_percent(100.))
-                    .layer(Layer::Relative(offset - 1))
-                    .background(Color::from_argb(alpha, 0, 0, 0))
-                    .on_all_press(move |e: Event<PressEventData>| {
-                        e.stop_propagation();
-                        if escape.is_topmost()
-                            && let Some(on_close) = scrim_close.as_ref()
-                        {
-                            on_close.call(());
-                        }
-                    }),
-            )
+            .child(scrim(
+                Size::window_percent(100.),
+                Layer::Relative(offset - 1),
+                alpha,
+            ))
             .child(
                 rect()
                     .position(self.position.clone())
@@ -495,6 +543,9 @@ impl Component for OverlayPopup {
                     })
                     .children(self.children.clone()),
             )
+            .maybe_child(
+                covered.then(|| scrim(Size::px(self.navbar_height), Layer::OverlayLevel(level), 0)),
+            )
     }
 }
 
@@ -509,6 +560,59 @@ mod tests {
             app.settings.settings.animations_enabled = false;
             app
         });
+    }
+
+    #[test]
+    fn switching_to_page_keeps_children_mounted_and_releases_modal_input() {
+        use freya_testing::TestingRunner;
+
+        #[derive(PartialEq)]
+        struct Probe;
+        impl Component for Probe {
+            fn render(&self) -> impl IntoElement {
+                let mounts = consume_context::<Rc<Cell<usize>>>();
+                use_hook(|| mounts.set(mounts.get() + 1));
+                label().text(if is_inside_popup() { "dialog" } else { "page" })
+            }
+        }
+
+        let (mut runner, (mut page, mounts)) = TestingRunner::new(
+            || {
+                without_motion();
+                let page = *consume_context::<State<bool>>().read();
+                OverlayPopup::new().page_mode(page).child(Probe)
+            },
+            (300., 180.).into(),
+            |runner| {
+                runner.provide_root_context(crate::hooks::OverlayClaims::default);
+                (
+                    runner.provide_root_context(|| State::create(false)),
+                    runner.provide_root_context(|| Rc::new(Cell::new(0usize))),
+                )
+            },
+            1.,
+        );
+        for inline in [false, true, false, true] {
+            runner.run_in(|| page.set(inline));
+            runner.poll_n(Duration::ZERO, 4);
+            assert_eq!(mounts.get(), 1);
+            runner.run_in(|| {
+                assert_eq!(crate::hooks::use_overlay_claims().any(), !inline);
+                assert_eq!(
+                    mounted_dialogs(Platform::get().current_window().id).len(),
+                    usize::from(!inline)
+                );
+            });
+            assert!(
+                runner
+                    .find(|_, element| Label::try_downcast(element)
+                        .filter(
+                            |label| label.text.as_ref() == if inline { "page" } else { "dialog" }
+                        )
+                        .map(|_| ()))
+                    .is_some()
+            );
+        }
     }
 
     #[test]

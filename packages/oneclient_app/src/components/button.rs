@@ -324,7 +324,7 @@ impl Component for Button {
             palette.pressed_border
         } else if hovering() {
             palette.hover_border
-        } else if focus().is_focused() {
+        } else if focus() == Focus::Keyboard {
             palette.focus_border.or(Some(colors::fg_strong()))
         } else {
             palette.border
@@ -417,8 +417,9 @@ fn variant_colors(variant: ButtonVariant) -> ButtonColors {
             hover_background: colors::danger_hover(),
             pressed_background: colors::danger_pressed(),
             disabled_background: colors::danger_disabled(),
-            foreground: colors::on_color(colors::danger()),
-            disabled_foreground: colors::on_color(colors::danger_disabled()),
+            // The same red in every theme, so the same white on it
+            foreground: Color::WHITE,
+            disabled_foreground: Color::WHITE,
             border: None,
             hover_border: None,
             pressed_border: None,
@@ -484,11 +485,6 @@ pub fn link_button() -> Button {
 }
 
 pub fn open_folder_button(folder: std::path::PathBuf) -> Button {
-    sized_open_folder_button(folder, 16.)
-}
-
-/// [`open_folder_button`] with a custom icon size, for buttons resized away from the icon default
-pub fn sized_open_folder_button(folder: std::path::PathBuf, icon_size: f32) -> Button {
     Button::new()
         .secondary()
         .icon()
@@ -497,7 +493,7 @@ pub fn sized_open_folder_button(folder: std::path::PathBuf, icon_size: f32) -> B
             std::fs::create_dir_all(&folder).ok();
             crate::platform::open_path(&folder.to_string_lossy());
         })
-        .child(Icon::new(IconType::Folder).size(icon_size))
+        .child(Icon::new(IconType::Folder).size(16.))
 }
 
 pub fn copy_button(text: String, copied_body: &'static str, dispatch: crate::Actions) -> Button {

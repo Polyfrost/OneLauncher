@@ -9,11 +9,9 @@ use crate::components::{
     BundledInstallWarning, PendingBundledInstall, ScrollArea, use_shared_delete,
 };
 use crate::hooks::{
-    ALL_VERSIONS, VERSIONS_PAGE_SIZE, bundle_overrides_map, bundles_with_status_items,
-    cluster_content_items, content_type_for_slug, package_meta_batch, project_detail,
-    use_bundle_overrides, use_bundles_with_status, use_cluster_content, use_dispatch,
-    use_installs_snapshot, use_link_confirm, use_package_meta_batch, use_package_project,
-    use_package_versions_when, version_list, versions_total,
+    ALL_VERSIONS, VERSIONS_PAGE_SIZE, content_type_for_slug, package_meta_batch, project_detail,
+    use_dispatch, use_installs_snapshot, use_link_confirm, use_package_meta_batch,
+    use_package_project, use_package_versions_when, version_list, versions_total,
 };
 use crate::hooks::{
     query_error, query_is_busy, query_is_loading, settled_or_loading, use_cluster, use_clusters,
@@ -30,7 +28,8 @@ use super::{
     ModpackLoaderPrompt, ModpackVersionPrompt, PackageBanner, Thumbnail, WorldInstallPrompt,
     activity_badge, cluster_version, cluster_versions, installed_badge, installed_map,
     instance_choices, loader_options, minecraft_choices, ownership_ready, preferred_version,
-    settled_page, use_saved_override, use_version_filter, uses_loader, versions_request,
+    settled_page, use_ownership_queries, use_saved_override, use_version_filter, uses_loader,
+    versions_request,
 };
 use crate::utils::abbreviate_number;
 
@@ -52,7 +51,7 @@ struct Installer {
     dispatch: crate::Actions,
     cluster_id: i64,
     provider: ProviderId,
-    world_prompt: Option<State<Option<(String, IncompatibleMode)>>>,
+    world_prompt: Option<State<Option<String>>>,
     modpack: bool,
     datapack: bool,
     ownership_ready: bool,
@@ -78,11 +77,12 @@ impl Installer {
                 project_id,
                 project_name: self.project_name.clone(),
                 version: None,
+                keep_installed: false,
             }));
             return;
         }
         if let Some(mut prompt) = self.world_prompt {
-            prompt.set(Some((version_id, IncompatibleMode::Ask)));
+            prompt.set(Some(version_id));
             return;
         }
         if let Some(mut prompt) = self.loader_prompt {
@@ -104,6 +104,7 @@ impl Installer {
                 project_id,
                 project_name: self.project_name.clone(),
                 version: Some((version_id, version_label)),
+                keep_installed: false,
             }));
             return;
         }
@@ -147,7 +148,7 @@ impl Installer {
         }
 
         match self.world_prompt {
-            Some(mut prompt) => prompt.set(Some((version_id, IncompatibleMode::Ask))),
+            Some(mut prompt) => prompt.set(Some(version_id)),
             None => self.dispatch.install_package(
                 self.cluster_id,
                 self.provider,
@@ -242,7 +243,7 @@ impl Component for BrowserPackage {
         let versions_page = use_state(|| 0usize);
         let dispatch = use_dispatch();
         let confirm = use_link_confirm();
-        let world_prompt = use_state(|| None::<(String, IncompatibleMode)>);
+        let world_prompt = use_state(|| None::<String>);
         let bundled_warning = use_state(|| None::<PendingBundledInstall>);
         let modpack_prompt = use_state(|| false);
         let loader_prompt = use_state(|| false);
@@ -342,35 +343,28 @@ impl Component for BrowserPackage {
             &project_id,
         );
 
-        let content = use_cluster_content(cluster_id, content_type);
-        let bundles = use_bundles_with_status(cluster_id);
-        let overrides = use_bundle_overrides(cluster_id);
+        let ownership = use_ownership_queries(cluster_id, content_type);
         let needs_ownership = cluster_id != 0 && !is_datapack && !is_modpack;
-        let ownership_error = needs_ownership
+        let ownership_error = needs_ownership.then(|| ownership.error()).flatten();
+        // A retry in flight reports no error and holds nothing yet
+        let owned = needs_ownership
             .then(|| {
-                query_error(&content)
-                    .or_else(|| query_error(&bundles))
-                    .or_else(|| query_error(&overrides))
+                Some((
+                    settled_or_loading(&ownership.content)?,
+                    settled_or_loading(&ownership.bundles)?,
+                    settled_or_loading(&ownership.overrides)?,
+                ))
             })
             .flatten();
-        let ownership_ready = ownership_ready(
-            needs_ownership,
-            query_is_loading(&content)
-                || query_is_loading(&bundles)
-                || query_is_loading(&overrides),
-            ownership_error.is_some(),
-        );
-        let installed = ownership_ready
-            .then(|| {
-                installed_map(
-                    cluster_content_items(&content),
-                    &bundles_with_status_items(&bundles),
-                    &bundle_overrides_map(&overrides),
-                )
-                .remove(&(provider, project_id.clone()))
-            })
-            .flatten()
-            .filter(|_| !is_datapack);
+        let ownership_ready =
+            ownership_ready(needs_ownership, owned.is_none(), ownership_error.is_some());
+        let installed =
+            owned
+                .filter(|_| ownership_ready)
+                .and_then(|(content, bundles, overrides)| {
+                    installed_map(content, &bundles, &overrides)
+                        .remove(&(provider, project_id.clone()))
+                });
 
         let project = project_detail(&project_query);
 
@@ -430,7 +424,7 @@ impl Component for BrowserPackage {
         };
         let settled = !query_is_busy(&shown_query)
             && query_error(&shown_query).is_none()
-            && settled_or_loading(&shown_query).is_some();
+            && shown_query.read().state().ok().is_some();
         let clamped = settled_page(
             *versions_page_state.peek(),
             total_versions,
@@ -491,17 +485,7 @@ impl Component for BrowserPackage {
         let latest = if ownership_error.is_some() {
             Err(super::load_failed(
                 t("oneclient.browser.package.load_failed"),
-                move |()| {
-                    if query_error(&content).is_some() {
-                        content.invalidate();
-                    }
-                    if query_error(&bundles).is_some() {
-                        bundles.invalidate();
-                    }
-                    if query_error(&overrides).is_some() {
-                        overrides.invalidate();
-                    }
-                },
+                move |()| ownership.retry(),
             ))
         } else if !ownership_ready {
             Err(loading_body().into_element())
@@ -607,7 +591,7 @@ impl Component for BrowserPackage {
                         label()
                             .text(tf(
                                 // With no instance yet, Install latest resolves for the one picked then
-                                if cluster_id == 0 {
+                                if cluster_id == 0 && !is_modpack {
                                     "oneclient.browser.package.override_active_global"
                                 } else {
                                     "oneclient.browser.package.override_active"

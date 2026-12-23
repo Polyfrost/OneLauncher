@@ -48,17 +48,16 @@ impl Component for Navbar {
         let theme = theme::colors::active_theme();
         let route = crate::layout::use_app_page();
         let workspace_open = use_route::<Route>() != route;
-        let fullscreen = crate::hooks::use_fullscreen_workspaces();
-        let full_page_menu = fullscreen && workspace_open;
+        let amount = *consume_context::<crate::layout::DisplayedWorkspace>()
+            .0
+            .read();
+        let amount = if workspace_open { amount } else { 0. };
         let stack = use_home_stack();
-        let home_visible = !full_page_menu && home_page_in_view(&route, stack);
-        // While a workspace dialog is open the page stays mounted under it, so the routed page
-        // and the app page differ. The light band would show through above the dialog then, so
-        // the bar drops it and draws its controls in the on-art ink over the dimmed page.
-        let dialog_open = workspace_open && !fullscreen;
+        let home_visible = home_page_in_view(&route, stack);
+        // Versions and other light pages already have a light background.
+        // Switching to white ink over them makes the bar flash as the scrim lifts.
         let light_band = theme.colors.light && !theme.liquid_glass;
-        let over_art = (!theme.liquid_glass && !theme.colors.light && home_visible)
-            || (light_band && dialog_open);
+        let over_art = !theme.liquid_glass && home_visible && !theme.colors.light;
         let measured = Platform::get().current_window().root_size.read().width;
         let show_logo = measured <= 0. || measured > LOGO_HIDE_NAVBAR_W;
 
@@ -66,14 +65,26 @@ impl Component for Navbar {
             .width(Size::fill())
             .height(Size::px(theme::NAVBAR_HEIGHT_PX))
             .position(Position::new_absolute().top(0.).left(0.))
-            .layer(Layer::OverlayLevel(2))
-            .maybe(light_band && !dialog_open, |bar| {
+            // The origin band belongs below the workspace scrim. Only the controls
+            // and the incoming page band sit above the expanding panel.
+            .layer(if workspace_open && light_band {
+                Layer::Relative(30)
+            } else {
+                Layer::OverlayLevel(2)
+            })
+            .maybe(light_band, |bar| {
                 bar.background(theme::colors::component_bg())
             })
             .child(
                 rect()
                     .width(Size::fill())
                     .height(Size::fill())
+                    .layer(Layer::OverlayLevel(2))
+                    .maybe(light_band && amount > 0., |bar| {
+                        bar.background(
+                            theme::colors::component_bg().with_a((255. * amount).round() as u8),
+                        )
+                    })
                     .horizontal()
                     .content(Content::Flex)
                     .cross_align(Alignment::Center)
@@ -93,7 +104,7 @@ impl Component for Navbar {
                         show_logo,
                         over_art || (theme.liquid_glass && home_visible),
                         theme.liquid_glass,
-                        full_page_menu,
+                        amount,
                     ))
                     .child(
                         rect()
@@ -109,12 +120,7 @@ impl Component for Navbar {
                             })
                             .child(navbar_group(
                                 &theme,
-                                navbar_center(
-                                    !show_logo,
-                                    over_art,
-                                    *compact_room.read(),
-                                    full_page_menu,
-                                ),
+                                navbar_center(!show_logo, over_art, *compact_room.read(), amount),
                                 false,
                                 Alignment::Center,
                                 GLASS_NAV_INSET,
@@ -133,6 +139,7 @@ impl Component for Navbar {
             )
             .child(
                 rect()
+                    .layer(Layer::OverlayLevel(2))
                     .window_drag()
                     .width(Size::window_percent(100.))
                     .height(Size::px(theme::NAVBAR_HEIGHT_PX))
@@ -179,22 +186,49 @@ fn navbar_group(
         .into_element()
 }
 
-fn navbar_left(
-    show_logo: bool,
-    over_art: bool,
-    glass: bool,
-    full_page_menu: bool,
-) -> impl IntoElement {
+fn navbar_left(show_logo: bool, over_art: bool, glass: bool, amount: f32) -> impl IntoElement {
     let mut brand = crate::layout::ArtworkBrand::get();
     let stack = use_home_stack();
     let page = crate::layout::use_app_page();
     let id = use_a11y();
     let keyboard = use_focus(id)() == Focus::Keyboard;
     let on_art = over_art && glass;
+    let brand_color = theme::colors::interpolate(Color::WHITE, primary_color(false), amount);
     let symbol_size = match (glass, show_logo) {
         (true, true) => 28.,
         (true, false) => GLASS_COMPACT_LOGO_PX,
         (false, _) => COMPACT_LOGO_PX,
+    };
+    let brand_asset = |wordmark: bool, width, height, plain: Element| {
+        if !on_art || amount == 1. {
+            return plain;
+        }
+        let shadowed = BrandOnArtwork {
+            wordmark,
+            color: brand_color,
+            compact: !show_logo,
+        };
+        if amount == 0. {
+            return shadowed.into_element();
+        }
+        // The artwork variant includes a baked-in contrast shadow. Crossfade
+        // the two assets in the same slot so that shadow disappears gradually.
+        rect()
+            .width(Size::px(width))
+            .height(Size::px(height))
+            .child(
+                rect()
+                    .position(Position::new_absolute().left(0.).top(0.))
+                    .opacity(1. - amount)
+                    .child(shadowed),
+            )
+            .child(
+                rect()
+                    .position(Position::new_absolute().left(0.).top(0.))
+                    .opacity(amount)
+                    .child(plain),
+            )
+            .into_element()
     };
     let content = rect()
         .horizontal()
@@ -214,7 +248,7 @@ fn navbar_left(
         .on_press(move |event: Event<PressEventData>| {
             event.prevent_default();
             event.stop_propagation();
-            NavTarget::Home.activate(false, stack, &page, full_page_menu);
+            NavTarget::Home.activate(false, stack, &page, amount >= 0.5);
         })
         .maybe(on_art, |el| {
             el.on_sized(move |event: Event<SizedEventData>| {
@@ -229,27 +263,35 @@ fn navbar_left(
                     )));
             })
         })
-        .child(if on_art {
-            BrandOnArtwork {
-                wordmark: false,
-                compact: !show_logo,
-            }
-            .into_element()
-        } else {
+        .child(brand_asset(
+            false,
+            symbol_size,
+            symbol_size,
             Icon::new(IconType::IconLogo)
                 .size(symbol_size)
-                .color(primary_color(over_art))
-                .into_element()
-        })
+                .color(if on_art {
+                    brand_color
+                } else {
+                    primary_color(over_art)
+                })
+                .into_element(),
+        ))
         .maybe(show_logo, |rect| {
-            rect.child(if on_art {
-                BrandOnArtwork {
-                    wordmark: true,
-                    compact: false,
-                }
-                .into_element()
-            } else if glass {
-                theme::wordmark(168., 35., primary_color(false))
+            rect.child(if glass {
+                brand_asset(
+                    true,
+                    168.,
+                    35.,
+                    theme::wordmark(
+                        168.,
+                        35.,
+                        if on_art {
+                            brand_color
+                        } else {
+                            primary_color(false)
+                        },
+                    ),
+                )
             } else {
                 NavbarLogo { over_art }.into_element()
             })
@@ -278,6 +320,7 @@ fn navbar_left(
 
 #[derive(PartialEq)]
 struct BrandOnArtwork {
+    color: Color,
     wordmark: bool,
     compact: bool,
 }
@@ -321,7 +364,7 @@ impl Component for BrandOnArtwork {
                 .child(
                     SvgViewer::new((("navbar-brand-contrast", asset, self.compact), bytes))
                         .show_loader(false)
-                        .color(Color::WHITE)
+                        .color(self.color)
                         .width(Size::px(w + 10.))
                         .height(Size::px(h + 10.)),
                 ),
@@ -370,12 +413,8 @@ impl Component for NavbarLogo {
     }
 }
 
-fn navbar_center(
-    is_small: bool,
-    over_art: bool,
-    room: f32,
-    full_page_menu: bool,
-) -> impl IntoElement {
+fn navbar_center(is_small: bool, over_art: bool, room: f32, amount: f32) -> impl IntoElement {
+    let full_page_menu = amount >= 0.5;
     let route = crate::layout::use_app_page();
     let stack = use_home_stack();
     let at_home = route == Route::Home {};
@@ -412,8 +451,8 @@ fn navbar_center(
     ];
     // The origin remains visible through the glass, but the menu owns the page.
     let active = links.iter().position(|(active, _, _)| *active);
-    let indicator =
-        (theme.liquid_glass && !full_page_menu).then(|| track.indicator_following_layout(active));
+    let indicator = (theme.liquid_glass && amount < 1.)
+        .then(|| track.indicator_following_layout(active, 1. - amount));
     let routes = links.each_ref().map(|(_, route, _)| route.clone());
     let mut natural_width = use_state(|| 0f32);
     let room = if theme.liquid_glass {
@@ -470,7 +509,7 @@ fn navbar_center(
                 .map(|(index, (active, target, nav_label))| {
                     NavLink {
                         active,
-                        full_page_menu,
+                        amount,
                         target,
                         nav_label,
                         over_art,
@@ -514,7 +553,7 @@ enum NavTarget {
 impl NavTarget {
     fn activate(&self, active: bool, stack: Option<HomeStack>, page: &Route, full_page_menu: bool) {
         if full_page_menu {
-            crate::layout::dismiss_workspace(page);
+            crate::layout::dismiss_workspaces(page);
         }
         let router = RouterContext::get();
         let at_home = matches!(router.current::<Route>(), Route::Home {});
@@ -549,8 +588,8 @@ impl NavTarget {
 
 #[derive(PartialEq)]
 struct NavLink {
+    amount: f32,
     active: bool,
-    full_page_menu: bool,
     target: NavTarget,
     nav_label: &'static str,
     over_art: bool,
@@ -567,8 +606,11 @@ impl Component for NavLink {
         let focused = use_focus(a11y_id);
 
         let origin_active = self.active;
-        let full_page_menu = self.full_page_menu;
-        let active = origin_active && !full_page_menu;
+        let full_page_menu = self.amount >= 0.5;
+        let active = origin_active && self.amount < 1.;
+        let fade = |color: Color| {
+            theme::colors::with_alpha(color, (f32::from(color.a()) * (1. - self.amount)) as u8)
+        };
         let target = self.target.clone();
         let stack = use_home_stack();
         let page = crate::layout::use_app_page();
@@ -579,17 +621,23 @@ impl Component for NavLink {
             .pill
             .map_or(active, |(track, index)| track.highlights(index, active));
 
-        let color = if lit || hovering() || focused().is_focused() {
+        let color = if hovering() || focused().is_focused() || (lit && !origin_active) {
             primary_color(over_art)
+        } else if lit {
+            theme::colors::interpolate(
+                primary_color(over_art),
+                secondary_color(over_art),
+                self.amount,
+            )
         } else {
             secondary_color(over_art)
         };
 
         let glass = self.pill.is_some();
         let background = if active && !glass && theme::colors::is_light() && !over_art {
-            Color::WHITE
+            fade(Color::WHITE)
         } else if active && !glass {
-            theme::colors::ghost_overlay()
+            fade(theme::colors::ghost_overlay())
         } else if !glass && (hovering() || focused().is_focused()) {
             theme::colors::ghost_overlay_hover()
         } else {
@@ -625,7 +673,7 @@ impl Component for NavLink {
                             .fill(if glass {
                                 theme::colors::brand()
                             } else {
-                                theme::colors::component_border()
+                                fade(theme::colors::component_border())
                             })
                             .width(1.)
                             .alignment(BorderAlignment::Inner),

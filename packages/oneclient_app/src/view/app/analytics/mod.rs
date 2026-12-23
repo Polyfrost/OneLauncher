@@ -15,16 +15,11 @@ use servers::servers_section;
 use tiles::{personas_row, tiles_row};
 
 pub fn analytics_body(analytics: &Analytics) -> Element {
-    analytics_body_inner(analytics, false)
-}
-
-/// `force_all` keeps the normally-hidden sections (session length servers) on screen
-fn analytics_body_inner(analytics: &Analytics, force_all: bool) -> Element {
     let stats = &analytics.playtime;
 
     let mut root = rect().vertical().width(Size::fill()).spacing(24.);
 
-    root = root.child(tiles_row(analytics, force_all));
+    root = root.child(tiles_row(analytics));
 
     if !analytics.personas.is_empty() {
         root = root.child(personas_row(&analytics.personas));
@@ -33,12 +28,12 @@ fn analytics_body_inner(analytics: &Analytics, force_all: bool) -> Element {
     root = root.child(DailyChart::new(stats.daily.clone()));
 
     let mut charts: Vec<Element> = vec![PlaytimeChart::from_stats(stats).into_element()];
-    if let Some(dist) = distribution_card(&stats.session_secs, force_all) {
+    if let Some(dist) = distribution_card(&stats.session_secs) {
         charts.push(dist);
     }
     root = root.child(charts_grid(charts));
 
-    if force_all || !analytics.servers.is_empty() {
+    if !analytics.servers.is_empty() {
         root = root.child(servers_section(&analytics.servers));
     }
 

@@ -54,7 +54,7 @@ impl Component for OnboardingPreferences {
         let content = rect()
             .vertical()
             .width(Size::fill())
-            .spacing(if dense { 12. } else { 24. })
+            .spacing(if dense { 12. } else { 16. })
             // Short windows keep just the title so Style and Theme both fit before scrolling
             .child(if dense {
                 label()

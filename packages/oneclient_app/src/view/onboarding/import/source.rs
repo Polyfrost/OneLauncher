@@ -904,8 +904,9 @@ impl Component for FreshChoice {
                             .height(Size::px(if compact { 64. } else { 80. }))
                             .content(Content::Flex)
                             .cross_align(Alignment::Center)
-                            .spacing(14.)
-                            .padding(Gaps::new_symmetric(0., 18.))
+                            // The launcher cards' own insets, so the logos and names line up
+                            .spacing(if compact { 12. } else { 14. })
+                            .padding(Gaps::new_symmetric(0., if compact { 14. } else { 18. }))
                             .corner_radius(rounded(16.))
                             .background(bg)
                             .border(
@@ -924,7 +925,7 @@ impl Component for FreshChoice {
                                     .size(if compact { 18. } else { 22. })
                                     .color(colors::fg_primary())
                                     .into_element(),
-                                if compact { 40. } else { 48. },
+                                if compact { 42. } else { 48. },
                             ))
                             .child(
                                 rect()

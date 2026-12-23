@@ -227,6 +227,9 @@ fn quiet_outline() -> Color {
 /// Narrowest a style card gets before the list drops a column
 const STYLE_CARD_MIN_W: f32 = 280.;
 
+/// Narrowest a style card can be and still fit its sample's picture beside the whole name
+const STYLE_ICON_MIN_W: f32 = 185.;
+
 fn style_columns(width: f32, gap: f32) -> usize {
     (((width + gap) / (STYLE_CARD_MIN_W + gap)).floor() as usize).max(1)
 }
@@ -250,6 +253,17 @@ pub(crate) fn style_picker(
     let selected_index = styles.iter().position(|theme| theme.id == family);
     let families: Rc<[String]> = styles.iter().map(|theme| theme.id.clone()).collect();
     let radio = RadioGroup::use_options(styles.iter().map(|_| true));
+    let gap = if dense { 10. } else { 12. };
+    // As many equal columns as fit, so a wide window fills its row instead of leaving space
+    let mut width = use_state(|| settings_width.unwrap_or_default());
+    let columns = if manage {
+        style_columns(*width.read(), gap)
+    } else {
+        // All side by side, so none is left alone on a row of its own
+        style_count.clamp(1, 3)
+    };
+    let card_width = (*width.read() - gap * (columns - 1) as f32) / columns as f32;
+    let icon = !dense && card_width >= STYLE_ICON_MIN_W;
     let cards = styles.into_iter().enumerate().map(|(index, dark)| {
         let preview = show_light
             .then(|| light_variant(&dark.id))
@@ -262,21 +276,13 @@ pub(crate) fn style_picker(
             radio: radio.clone(),
             preview,
             dense,
+            icon,
             manage,
         }
         .into_element()
     });
     let mut tiles = cards.collect::<Vec<_>>().into_iter();
 
-    let gap = if dense { 10. } else { 12. };
-    // As many equal columns as fit, so a wide window fills its row instead of leaving space
-    let mut width = use_state(|| settings_width.unwrap_or_default());
-    let columns = if manage {
-        style_columns(*width.read(), gap)
-    } else {
-        // All side by side, so none is left alone on a row of its own
-        style_count.clamp(1, 3)
-    };
     let rows = std::iter::from_fn(move || {
         let row: Vec<Element> = tiles.by_ref().take(columns).collect();
         if row.is_empty() {
@@ -464,6 +470,8 @@ struct StyleCard {
     preview: String,
     selected_index: Option<usize>,
     dense: bool,
+    /// Whether the sample has room for its picture
+    icon: bool,
     manage: bool,
 }
 
@@ -538,7 +546,12 @@ impl Component for StyleCard {
                             .line_height(1.3)
                             .text_overflow(TextOverflow::Ellipsis)
                             .font_size(text_size(11.))
-                            .color(colors::fg_secondary())
+                            // The accent behind the picked card's text needs a stronger ink
+                            .color(if selected {
+                                colors::fg_primary().with_a(190)
+                            } else {
+                                colors::fg_secondary_readable()
+                            })
                             .into_element()
                     })),
             )
@@ -588,7 +601,7 @@ impl Component for StyleCard {
                     .corner_radius(CornerRadius::new_all((outer_radius - CARD_RING).max(0.)))
                     .overflow(Overflow::Clip)
                     .background(colors::card())
-                    .child(miniature(theme, pixel, dense, self.manage))
+                    .child(miniature(theme, pixel, dense, self.icon, self.manage))
                     .child(
                         rect()
                             .width(Size::fill())
@@ -661,7 +674,7 @@ fn preview_padding(dense: bool) -> f32 {
 
 /// Drawn with the previewed theme rather than the active one, so both cards stay honest
 /// whichever style is currently applied
-fn miniature(theme: &Theme, pixel: bool, dense: bool, manage: bool) -> Element {
+fn miniature(theme: &Theme, pixel: bool, dense: bool, icon: bool, manage: bool) -> Element {
     let palette = theme.colors;
     let radius = |r: f32| CornerRadius::new_all(r * theme.radius_scale);
     let font = theme.font.clone();
@@ -716,7 +729,7 @@ fn miniature(theme: &Theme, pixel: bool, dense: bool, manage: bool) -> Element {
         .maybe(!theme.liquid_glass, |el| {
             el.border(border_all_color(1., palette.border.0))
         })
-        .maybe_child((!dense).then(|| {
+        .maybe_child(icon.then(|| {
             rect()
                 .width(Size::px(30.))
                 .height(Size::px(30.))

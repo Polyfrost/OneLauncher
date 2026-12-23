@@ -51,6 +51,7 @@ impl Component for OnboardingLanguage {
                     .width(Size::fill())
                     .max_height(Size::px(LIST_MAX_H))
                     .show_scrollbar(true)
+                    .scrollbar_gutter(true)
                     .spacing(4.)
                     .children(rows),
             )

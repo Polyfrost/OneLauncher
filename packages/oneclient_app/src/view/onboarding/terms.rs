@@ -15,7 +15,9 @@ use crate::platform::open_url;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::view::onboarding::{onboarding_illustration, onboarding_page, step_heading};
+use crate::view::onboarding::{
+    nav_padding, onboarding_illustration, onboarding_page, step_heading,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum LegalTab {
@@ -298,7 +300,7 @@ fn terms_nav(
         .main_align(Alignment::End)
         .cross_align(Alignment::Center)
         .spacing(12.)
-        .padding(Gaps::new(0., 40., 32., 40.))
+        .padding(nav_padding())
         .maybe_child(back.map(|route| {
             Button::new()
                 .secondary()

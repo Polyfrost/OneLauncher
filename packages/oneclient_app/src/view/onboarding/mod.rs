@@ -350,6 +350,20 @@ pub(crate) fn onboarding_illustration(icon: IconType) -> impl IntoElement {
     Icon::new(icon).size(240.).color(colors::fg_strong())
 }
 
+/// Around a step's buttons, the same on every step so they stay put from one to the next
+pub(crate) fn nav_padding() -> Gaps {
+    Gaps::new(
+        0.,
+        if onboarding_compact() {
+            COMPACT_RIGHT
+        } else {
+            NAV_INSET
+        },
+        if onboarding_dense() { 20. } else { 32. },
+        NAV_INSET,
+    )
+}
+
 pub(crate) fn onboarding_nav(
     back: Option<Route>,
     next: Route,
@@ -374,16 +388,7 @@ pub(crate) fn onboarding_nav_action(
         .main_align(Alignment::End)
         .cross_align(Alignment::Center)
         .spacing(12.)
-        .padding(Gaps::new(
-            0.,
-            if onboarding_compact() {
-                COMPACT_RIGHT
-            } else {
-                NAV_INSET
-            },
-            if onboarding_dense() { 20. } else { 32. },
-            NAV_INSET,
-        ))
+        .padding(nav_padding())
         .maybe_child(back.map(|route| {
             Button::new()
                 .secondary()

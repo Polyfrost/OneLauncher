@@ -164,12 +164,32 @@ fn retired_path(root: &Path) -> PathBuf {
     unused_path(root.with_file_name(name))
 }
 
-async fn retire_and_remove(root: &Path, retired: &Path) -> JavaResult<()> {
-    polyio::rename(root, retired).await?;
-    if let Err(err) = polyio::remove_dir_all(retired).await {
-        tracing::warn!(path = %retired.display(), "could not remove the retired Java install: {err}");
+pub(crate) struct RetiredInstall {
+    root: PathBuf,
+    retired: PathBuf,
+}
+
+impl RetiredInstall {
+    async fn new(root: PathBuf, retired: PathBuf) -> JavaResult<Self> {
+        polyio::rename(&root, &retired).await?;
+        Ok(Self { root, retired })
     }
-    Ok(())
+
+    pub(crate) async fn restore(self) -> JavaResult<()> {
+        polyio::rename(&self.retired, &self.root).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete(self) {
+        match polyio::remove_dir_all(&self.retired).await {
+            Ok(()) => {
+                tracing::info!(path = %self.root.display(), "removed installed Java runtime files");
+            }
+            Err(err) => {
+                tracing::warn!(path = %self.retired.display(), "could not remove the retired Java install: {err}");
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,16 +259,19 @@ pub(crate) fn damaged_install_root(
 
 fn java_home(executable: &Path) -> Option<PathBuf> {
     let executable = polyio::canonicalize(executable).ok()?;
-    Some(executable.parent()?.parent()?.to_path_buf())
+    let home = executable.parent()?.parent()?;
+    let jre = home.join("jre");
+    Some(if jre.is_dir() {
+        jre
+    } else {
+        home.to_path_buf()
+    })
 }
 
 fn bundled_library_dirs(executable: &Path) -> Vec<PathBuf> {
     let Some(home) = java_home(executable) else {
         return Vec::new();
     };
-    let jre = home.join("jre");
-    let home = if jre.is_dir() { jre } else { home };
-
     if cfg!(windows) {
         return vec![home.join("bin")];
     }
@@ -392,15 +415,41 @@ pub(crate) fn restore_executable_bits(executable: &Path) {
 /// their own folder is left on disk untouched
 #[tracing::instrument(level = "debug")]
 pub async fn remove_installed_package(executable: &Path) -> JavaResult<bool> {
-    let Some(install_root) = managed_install_root(executable)? else {
-        tracing::debug!("java runtime is not launcher-managed leaving its files alone");
+    let Some(retired) = retire_installed_package(executable).await? else {
         return Ok(false);
     };
-
-    retire_and_remove(&install_root, &retired_path(&install_root)).await?;
-
-    tracing::info!(path = %install_root.display(), "removed installed Java runtime files");
+    retired.delete().await;
     Ok(true)
+}
+
+pub(crate) async fn discard_new_install(executable: &Path) {
+    let root = paths::java_dir().ok().and_then(|java_dir| {
+        match executable
+            .strip_prefix(&java_dir)
+            .ok()?
+            .components()
+            .next()?
+        {
+            std::path::Component::Normal(name) => Some(java_dir.join(name)),
+            _ => None,
+        }
+    });
+    if let Some(root) = root
+        && let Err(err) = polyio::remove_dir_all(&root).await
+    {
+        tracing::warn!(path = %root.display(), "could not remove a rejected Java install: {err}");
+    }
+}
+
+pub(crate) async fn retire_installed_package(
+    executable: &Path,
+) -> JavaResult<Option<RetiredInstall>> {
+    let Some(install_root) = managed_install_root(executable)? else {
+        tracing::debug!("java runtime is not launcher-managed leaving its files alone");
+        return Ok(None);
+    };
+    let retired = retired_path(&install_root);
+    RetiredInstall::new(install_root, retired).await.map(Some)
 }
 
 #[tracing::instrument(level = "debug")]
@@ -866,7 +915,19 @@ mod tests {
         let awt = library(executable.parent().unwrap(), "awt");
 
         let unmovable = java_dir.join("no-such-dir").join("blocked.old");
-        assert!(retire_and_remove(&install, &unmovable).await.is_err());
+        assert!(
+            RetiredInstall::new(install.clone(), unmovable)
+                .await
+                .is_err()
+        );
+        assert!(executable.exists());
+
+        let retired = retire_installed_package(&executable)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!install.exists());
+        retired.restore().await.unwrap();
         assert!(executable.exists());
         assert!(awt.exists());
 
@@ -924,6 +985,17 @@ mod tests {
         std::fs::write(lib.join("tzdb.dat"), b"").unwrap();
         assert_eq!(damaged_install_root(&fresh, &moved), None);
         assert!(damaged_install_root(&damaged, &missing).is_some());
+
+        let nested = install.join("zulu21.0.13").join("jre").join("lib");
+        std::fs::create_dir_all(&nested).unwrap();
+        let moved = missing.moved_to(&damaged, &fresh);
+        assert!(damaged_install_root(&fresh, &moved).is_some());
+        std::fs::write(nested.join("tzdb.dat"), b"").unwrap();
+        assert_eq!(
+            damaged_install_root(&fresh, &moved),
+            None,
+            "a JDK 8 replacing a JRE 8 keeps its runtime in jre"
+        );
     }
 
     #[tokio::test]
@@ -935,6 +1007,11 @@ mod tests {
 
         assert!(service.register_installed(&executable, 21).await.is_err());
         assert!(!install.exists());
+
+        let (install, executable) = install_runtime(&java_dir);
+        std::fs::remove_file(&executable).unwrap();
+        assert!(service.register_installed(&executable, 21).await.is_err());
+        assert!(!install.exists(), "the executable is already gone");
         assert!(kept.exists());
         assert_eq!(
             crate::store::JavaStore::list(&*store).await.unwrap().len(),

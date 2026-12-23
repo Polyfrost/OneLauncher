@@ -51,6 +51,7 @@ pub struct JavaService {
     events: EventBus,
     no_fixed_package: Mutex<BTreeSet<(String, u32, String)>>,
     repaired: Mutex<BTreeSet<(String, String)>>,
+    installing: tokio::sync::Mutex<()>,
 }
 
 impl JavaService {
@@ -62,6 +63,7 @@ impl JavaService {
             events,
             no_fixed_package: Mutex::default(),
             repaired: Mutex::default(),
+            installing: tokio::sync::Mutex::default(),
         }
     }
 
@@ -214,19 +216,18 @@ impl JavaService {
 
     #[tracing::instrument(skip(self))]
     pub async fn remove_runtime(&self, absolute_path: &str) -> JavaResult<()> {
-        let recorded = self.store.get_by_path(absolute_path).await?;
-        self.store.delete_by_path(absolute_path).await?;
+        let retired = crate::install::retire_installed_package(Path::new(absolute_path)).await?;
+        if let Err(err) = self.store.delete_by_path(absolute_path).await {
+            if let Some(retired) = retired {
+                retired.restore().await?;
+            }
+            return Err(err.into());
+        }
 
-        let removed_files =
-            match crate::install::remove_installed_package(Path::new(absolute_path)).await {
-                Ok(removed) => removed,
-                Err(err) => {
-                    if let Some(runtime) = &recorded {
-                        self.store.upsert(runtime).await?;
-                    }
-                    return Err(err);
-                }
-            };
+        let removed_files = retired.is_some();
+        if let Some(retired) = retired {
+            retired.delete().await;
+        }
         crate::platform::forget_dedicated_gpu(Path::new(absolute_path)).await;
 
         tracing::info!(removed_files, "removed Java runtime");
@@ -267,11 +268,12 @@ impl JavaService {
         let unusable = match &result {
             Ok(fresh) => {
                 let fresh = Path::new(&fresh.absolute_path);
-                crate::install::damaged_install_root(
-                    fresh,
-                    &missing.moved_to(Path::new(absolute_path), fresh),
-                )
-                .is_some()
+                !fresh.is_file()
+                    || crate::install::damaged_install_root(
+                        fresh,
+                        &missing.moved_to(Path::new(absolute_path), fresh),
+                    )
+                    .is_some()
             }
             Err(err) => err.is_invalid_installation(),
         };
@@ -286,10 +288,9 @@ impl JavaService {
         }
 
         if unusable {
-            if let Ok(fresh) = &result
-                && let Err(err) = self.remove_runtime(&fresh.absolute_path).await
-            {
-                tracing::warn!(path = %fresh.absolute_path, "could not remove the damaged replacement: {err}");
+            if let Ok(fresh) = &result {
+                self.forget_runtime(&fresh.absolute_path).await?;
+                crate::install::discard_new_install(Path::new(&fresh.absolute_path)).await;
             }
             return Err(still_damaged());
         }
@@ -598,6 +599,7 @@ impl JavaService {
     ) -> JavaResult<JavaRuntime> {
         let (provider, package) =
             vendor_package(vendor, major, arches, fixed_only, &self.net).await?;
+        let _installing = self.installing.lock().await;
         if let Some(runtime) = self.installed_copy(&package, major).await? {
             return Ok(runtime);
         }
@@ -627,10 +629,13 @@ impl JavaService {
         major: u32,
     ) -> JavaResult<JavaRuntime> {
         let result = self.register_checked(executable, Some(major)).await;
-        if result.is_err()
-            && let Err(err) = crate::install::remove_installed_package(executable).await
-        {
-            tracing::warn!(path = %executable.display(), "could not remove a rejected Java install: {err}");
+        match &result {
+            Ok(runtime) => {
+                if let Ok(mut repaired) = self.repaired.lock() {
+                    repaired.retain(|(path, _)| *path != runtime.absolute_path);
+                }
+            }
+            Err(_) => crate::install::discard_new_install(executable).await,
         }
         result
     }
@@ -839,6 +844,7 @@ impl JavaService {
                 }
             };
 
+            let _installing = self.installing.lock().await;
             if let Some(runtime) = self.installed_copy(package, major).await? {
                 return Ok(runtime);
             }

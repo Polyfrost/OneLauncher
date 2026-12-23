@@ -858,8 +858,11 @@ async fn repair_damaged_java(
     missing: &MissingJavaFile,
 ) {
     let launch_slot = state.games.try_launch_slot();
-    if launch_slot.is_none() || !state.games.active_ids().is_empty() {
-        tracing::info!(path = %java_path, file = %missing.name(), "another game is running or launching; leaving the damaged Java for the next crash");
+    if launch_slot.is_none()
+        || !state.games.active_ids().is_empty()
+        || crate::relocate::in_progress()
+    {
+        tracing::info!(path = %java_path, file = %missing.name(), "a game is running or launching, or the data folder is moving; leaving the damaged Java for the next crash");
         return;
     }
 
@@ -870,9 +873,20 @@ async fn repair_damaged_java(
         .await
     {
         Ok(Some(fresh)) => {
-            if retarget_java(state, java_path, &fresh.absolute_path).await
-                && let Err(err) = state.java.forget_runtime(java_path).await
-            {
+            let retargeted = retarget_java(state, java_path, &fresh.absolute_path).await;
+            if !retargeted {
+                events.signal(Signal::JavaChanged);
+                events
+                    .notify("Could not switch to the repaired Java")
+                    .body(format!(
+                        "Java {} was downloaded again, but your settings could not be saved. Pick this Java in this cluster's settings: {}",
+                        fresh.major, fresh.absolute_path
+                    ))
+                    .error()
+                    .send();
+                return;
+            }
+            if let Err(err) = state.java.forget_runtime(java_path).await {
                 tracing::warn!(path = %java_path, "could not forget the damaged Java runtime: {err}");
             }
             events.signal(Signal::JavaChanged);

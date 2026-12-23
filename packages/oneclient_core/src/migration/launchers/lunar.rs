@@ -19,7 +19,7 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 
 use super::{
     ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, GameLayout,
-    ImportHints, LinkedPack,
+    ImportHints, LinkedPack, has_jars,
 };
 
 const DB_FILE: &str = "profiles.db";
@@ -87,7 +87,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     let mut instances = Vec::with_capacity(rows.len());
     for row in &rows {
         if let Some(instance) = read_profile(root, row, default_game_dir.as_deref()).await {
-            instances.push(instance);
+            instances.extend(version_profiles(row, instance).await);
         }
     }
 
@@ -121,6 +121,91 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         problem: None,
         settings: summary,
     }))
+}
+
+// Lunar stores one database row for the whole 26 series. Only use a
+// sibling version when the disk has its own mods or downloaded pack.
+async fn version_profiles(row: &SqliteRow, current: ExternalInstance) -> Vec<ExternalInstance> {
+    if text(row, "type").as_deref() != Some("lunar")
+        || !current.mc_version.starts_with("26.")
+        || current.linked_pack.is_some()
+    {
+        return vec![current];
+    }
+    let root = mods_root(row, &current.game_dir);
+    let mut versions = std::collections::BTreeSet::new();
+    if let Ok(mut dirs) = polyio::read_dir(&root).await {
+        while let Ok(Some(dir)) = dirs.next_entry().await {
+            let name = dir.file_name();
+            let Some(version) = name.to_str().and_then(|s| s.strip_prefix("fabric-26.")) else {
+                continue;
+            };
+            let version = format!("26.{version}");
+            if version != current.mc_version
+                && super::version_json::looks_like_game_version(&version)
+                && dir.path().is_dir()
+                && (has_jars(&dir.path()).await
+                    || current
+                        .game_dir
+                        .join(format!("lunar-modpack-fabric-{version}.mrpack"))
+                        .is_file())
+            {
+                versions.insert(version);
+            }
+        }
+    }
+    let mut profiles = vec![current];
+    for version in versions {
+        let mut profile = profiles[0].clone();
+        profile.id = format!("{}@{version}", profile.id);
+        profile.name = format!("Lunar {version}");
+        profile.loader_version = None;
+        profile.hints.last_played = None;
+        let mods = root.join(format!("fabric-{version}"));
+        profile.loader = if has_jars(&mods).await {
+            GameLoader::Fabric
+        } else {
+            GameLoader::Vanilla
+        };
+        for (kind, path) in &mut profile.layout.content_dirs {
+            if *kind == ContentType::Mod {
+                path.clone_from(&mods);
+            }
+        }
+        profile.mc_version = version;
+        profiles.push(profile);
+    }
+    profiles
+}
+
+fn mods_root(row: &SqliteRow, profile_dir: &Path) -> PathBuf {
+    text(row, "mods_directory")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| profile_dir.join("mods"))
+}
+
+async fn shader_source(profile: &Path, shared: Option<&Path>) -> PathBuf {
+    let lunar = profile.join("shaders");
+    for dir in [
+        Some(lunar.clone()),
+        Some(profile.join("shaderpacks")),
+        shared.map(|d| d.join("shaderpacks")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Ok(mut entries) = polyio::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".zip") || name.ends_with(".zip.disabled") || entry.path().is_dir() {
+                return dir;
+            }
+        }
+    }
+    lunar
 }
 
 /// The folder the built-in profiles run in: the launcher's game directory
@@ -188,13 +273,17 @@ async fn read_profile(
 
     // Lunar's version profiles record `profiles/<path>/mods` but keep one
     // folder per game version inside it, `fabric-1.21.11` and so on
-    let mods_root = text(row, "mods_directory")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_dir())
-        .unwrap_or_else(|| profile_dir.join("mods"));
-    let mods_dir = Some(mods_root.join(format!("fabric-{game_version}")))
-        .filter(|dir| client && dir.is_dir())
-        .unwrap_or(mods_root);
+    let mods_root = mods_root(row, &profile_dir);
+    let version_mods = mods_root.join(format!("fabric-{game_version}"));
+    // Never import other versions' subfolders when this version has no mods.
+    let mods_dir = if client
+        && (version_mods.is_dir()
+            || (kind == "lunar" && game_version.starts_with("26.") && !has_jars(&mods_root).await))
+    {
+        version_mods
+    } else {
+        mods_root
+    };
 
     let modded_loader = [
         ("fabric", GameLoader::Fabric),
@@ -222,7 +311,7 @@ async fn read_profile(
         .filter(|dir| dir.is_dir() && *dir != profile_dir);
 
     let not_installed = linked.is_some() && !has_jars(&mods_dir).await;
-    let shaders_dir = profile_dir.join("shaders");
+    let shaders_dir = shader_source(&profile_dir, shared_dir.as_deref()).await;
     let mut content_dirs = vec![(ContentType::Mod, mods_dir)];
     if shaders_dir.is_dir() {
         content_dirs.push((ContentType::Shader, shaders_dir));
@@ -271,9 +360,12 @@ async fn read_profile(
 }
 
 /// What players call Lunar's own profiles: what Lunar's version cards say,
-/// "Lunar 26", "Lunar 1.21". Lunar names them "Minecraft 26", which says
+/// "Lunar 26.2", "Lunar 1.21". Lunar names them "Minecraft 26", which says
 /// nothing about which client runs them; the exact version is shown beside
 fn profile_name(kind: &str, name: &str, game_version: &str) -> String {
+    if kind == "lunar" && name.eq_ignore_ascii_case("Lunar 26") && game_version.starts_with("26.") {
+        return format!("Lunar {game_version}");
+    }
     let built_in = name
         .get(..9)
         .is_some_and(|start| start.eq_ignore_ascii_case("minecraft"));
@@ -285,12 +377,17 @@ fn profile_name(kind: &str, name: &str, game_version: &str) -> String {
     };
     if built_in {
         let series = name[9..].trim();
-        let series = if series.is_empty() {
+        let series = if series.is_empty() || (series == "26" && game_version.starts_with("26.")) {
             game_version
         } else {
             series
         };
         format!("{client} {series}")
+    } else if name
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case(client))
+    {
+        name.to_string()
     } else {
         format!("{name} ({client})")
     }
@@ -308,19 +405,6 @@ fn picture(row: &SqliteRow, column: &str, profile_dir: &Path, stem: &str) -> Opt
                 .map(|ext| profile_dir.join(format!("{stem}.{ext}"))),
         )
         .find(|path| path.is_file())
-}
-
-async fn has_jars(dir: &Path) -> bool {
-    let Ok(mut entries) = polyio::read_dir(dir).await else {
-        return false;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.ends_with(".jar") {
-            return true;
-        }
-    }
-    false
 }
 
 /// Lunar records no play times; the newest game log is the next best thing
@@ -485,6 +569,7 @@ mod tests {
         .await
         .unwrap();
         for file in [
+            "1.21/shaders/test.zip",
             "hoplite/mods/fabric-api.jar",
             "hoplite/icon.webp",
             "hoplite/featured_image.png",
@@ -493,6 +578,119 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn lunar_26_imports_both_versions_with_separate_mods_and_shared_shaders() {
+        use super::super::{CancellationToken, ImportChoices, Part, import_instance, survey_sizes};
+        let dir = polyio::tempdir().await.unwrap();
+        let root = dir.dir_path();
+        fixture(root).await;
+        let shared = root.join("shared");
+        let profile = root.join("profiles/26");
+        for sub in ["saves/Island", "shaderpacks"] {
+            std::fs::create_dir_all(shared.join(sub)).unwrap();
+        }
+        std::fs::write(shared.join("saves/Island/level.dat"), b"world").unwrap();
+        let zip = |tag: &str| {
+            let mut bytes = b"PK\x05\x06".to_vec();
+            bytes.extend([0; 16]);
+            bytes.extend((tag.len() as u16).to_le_bytes());
+            bytes.extend(tag.as_bytes());
+            bytes
+        };
+        std::fs::write(shared.join("shaderpacks/light.zip"), zip("light")).unwrap();
+        std::fs::create_dir_all(profile.join("shaders")).unwrap();
+        for version in ["26.1.2", "26.2", "26.3"] {
+            let mods = profile.join(format!("mods/fabric-{version}"));
+            std::fs::create_dir_all(&mods).unwrap();
+            if version != "26.3" {
+                std::fs::write(mods.join("example.jar"), zip(version)).unwrap();
+            }
+        }
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(root.join("db").join(DB_FILE)))
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"INSERT INTO profiles (id,name,path,type,game_version,loaders,game_directory)
+            VALUES ('26','Minecraft 26','26','lunar','26.1.2','["fabric"]',?)"#,
+        )
+        .bind(shared.to_string_lossy().to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        let profiles: Vec<_> = detect_at(root)
+            .await
+            .unwrap()
+            .unwrap()
+            .instances
+            .into_iter()
+            .filter(|p| p.game_dir == profile)
+            .collect();
+        assert_eq!(profiles.len(), 2);
+        assert_ne!(profiles[0].id, profiles[1].id);
+        assert_ne!(profiles[0].name, profiles[1].name);
+        let survey = survey_sizes(&profiles, CancellationToken::new()).await;
+        assert_eq!(survey.get(Part::Shaders).unwrap().count, 1);
+        let worlds = survey.get(Part::Worlds).unwrap();
+        assert_eq!(worlds.count, 1);
+        assert_eq!(worlds.bytes, Some(10));
+        assert_eq!(survey.get(Part::Mods).unwrap().count, 2);
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        for instance in &profiles {
+            let report = import_instance(&state, instance, &ImportChoices::default(), None)
+                .await
+                .unwrap();
+            let cluster = state.clusters.get(report.cluster_id).await.unwrap();
+            let dest = cluster.game_dir().unwrap();
+            crate::game::materialize_content(
+                &state.services,
+                &state.bundles,
+                &cluster,
+                &dest,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                std::fs::read(dest.join("shaderpacks/light.zip")).unwrap(),
+                zip("light")
+            );
+            assert_eq!(
+                std::fs::read(dest.join("mods/example.jar")).unwrap(),
+                zip(&instance.mc_version)
+            );
+            assert_eq!(
+                std::fs::read(dest.join("saves/Island/level.dat")).unwrap(),
+                b"world"
+            );
+        }
+        let mut choices = ImportChoices::default();
+        choices.parts.remove(Part::Shaders);
+        let report = import_instance(&state, &profiles[0], &choices, None)
+            .await
+            .unwrap();
+        let linked = oneclient_content::packages::PackageStore::list_linked_artifacts(
+            report.cluster_id,
+            &state.services.content(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            linked
+                .iter()
+                .all(|file| file.content_type != ContentType::Shader)
+        );
+        std::fs::create_dir_all(profile.join("shaderpacks")).unwrap();
+        std::fs::write(profile.join("shaderpacks/local.zip"), zip("local")).unwrap();
+        assert_eq!(
+            shader_source(&profile, Some(&shared)).await,
+            profile.join("shaderpacks")
+        );
     }
 
     #[tokio::test]
@@ -559,8 +757,29 @@ mod tests {
     }
 
     #[test]
+    fn profile_names_identify_the_client_once() {
+        for name in ["Lunar 1.21.1", "LUNAR PvP", "Survival (Lunar)"] {
+            assert_eq!(profile_name("lunar", name, "1.21.1"), name);
+        }
+        assert_eq!(
+            profile_name("lunar", "Lunaria", "1.21.1"),
+            "Lunaria (Lunar)"
+        );
+        assert_eq!(
+            profile_name("vanilla", "Vanilla 1.8", "1.8.9"),
+            "Vanilla 1.8"
+        );
+        for version in ["26.1.2", "26.2"] {
+            assert_eq!(
+                profile_name("lunar", "Lunar 26", version),
+                format!("Lunar {version}")
+            );
+        }
+    }
+
+    #[test]
     fn built_in_profiles_are_named_as_lunar_names_them() {
-        assert_eq!(profile_name("lunar", "Minecraft 26", "26.2"), "Lunar 26");
+        assert_eq!(profile_name("lunar", "Minecraft 26", "26.2"), "Lunar 26.2");
         assert_eq!(
             profile_name("vanilla", "Minecraft 1.21", "1.21.11"),
             "Vanilla 1.21"

@@ -2,4 +2,4 @@
 default: minor
 ---
 
-# Turn OneClient features on or off in instance settings
+OneClient Features are on by default for eligible imports. You can turn them off before importing or change them later in instance settings.

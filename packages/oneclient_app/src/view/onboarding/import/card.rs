@@ -135,7 +135,7 @@ pub(crate) struct InstanceCard {
     /// A short note under the grid
     pub(crate) toast: State<Option<Toast>>,
     /// Names by import key, for saying who lost a version
-    pub(crate) names: Vec<(ImportKey, String)>,
+    pub(crate) names: std::sync::Arc<[(ImportKey, String)]>,
     pub(crate) index: usize,
     /// How the source's own launcher draws it
     pub(crate) look: CardLook,
@@ -1570,7 +1570,9 @@ impl Component for InfoTip {
 
         // Below the button, its right edge on the button's, or above it when
         // the window's bottom (and Back/Next) would cut it off
-        let (offset_x, offset_y) = match (*trigger.read(), *panel.read()) {
+        // Closed hints don't need a render on every scroll position change.
+        let anchor = if is_open { *trigger.read() } else { None };
+        let (offset_x, offset_y) = match (anchor, *panel.read()) {
             (Some(trigger), Some(panel)) => {
                 let window = window_logical_size();
                 let below = window.height - bottom_reserve() - trigger.max_y();

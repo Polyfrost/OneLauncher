@@ -10,7 +10,7 @@ use crate::error::ContentResult;
 use crate::packages::read_jar_manifest;
 use crate::packages::store::{
     DownloadMeta, PackageStore, artifact_absolute_path, download_external, drop_unmanaged_mod,
-    ensure_mods_unlocked, try_unlink_materialized,
+    ensure_mods_unlocked, unlink_materialized,
 };
 
 use super::install::{
@@ -42,9 +42,16 @@ async fn fetch(
             .await;
             let version =
                 resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
-            let artifact =
-                PackageStore::download_and_cache(*provider, &project, &version, false, Some(meta), child, ctx)
-                    .await?;
+            let artifact = PackageStore::download_and_cache(
+                *provider,
+                &project,
+                &version,
+                false,
+                Some(meta),
+                child,
+                ctx,
+            )
+            .await?;
             let name = artifact.file_name.clone();
             Ok((artifact, name))
         }
@@ -158,7 +165,14 @@ pub async fn unlink_feature_artifact(
             &ctx.db,
         )
         .await;
-        try_unlink_materialized(&cluster, content_type, &link.cluster_file_name, &ctx.db).await;
+        unlink_materialized(
+            &cluster,
+            content_type,
+            &link.cluster_file_name,
+            &ctx.db,
+            Some(hash),
+        )
+        .await;
     }
     Ok(())
 }

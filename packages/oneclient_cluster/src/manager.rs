@@ -1334,7 +1334,9 @@ mod tests {
         )
         .await
         .unwrap();
-        cluster_dao::set_takes_bundles(&db, row.id, true).await.unwrap();
+        cluster_dao::set_takes_bundles(&db, row.id, true)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO cluster_flags (cluster_id, key, value) VALUES (?, 'k', 'v')")
             .bind(row.id)
             .execute(&db)

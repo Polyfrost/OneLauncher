@@ -240,7 +240,7 @@ pub struct ScrollArea {
     on_user_scroll: Option<EventHandler<()>>,
     on_overscroll_bottom: Option<EventHandler<()>>,
     on_ctx: Option<EventHandler<ScrollAreaCtx>>,
-    children: Vec<Element>,
+    children: Rc<Vec<Element>>,
     builder: Option<Box<dyn Fn(ScrollAreaCtx) -> Element>>,
 }
 
@@ -275,7 +275,7 @@ impl ScrollArea {
             on_user_scroll: None,
             on_overscroll_bottom: None,
             on_ctx: None,
-            children: Vec::new(),
+            children: Rc::new(Vec::new()),
             builder: None,
         }
     }
@@ -389,17 +389,17 @@ impl ScrollArea {
     }
 
     pub fn children(mut self, children: impl IntoIterator<Item = Element>) -> Self {
-        self.children = children.into_iter().collect();
+        self.children = Rc::new(children.into_iter().collect());
         self
     }
 
     pub fn child(mut self, child: impl IntoElement) -> Self {
-        self.children.push(child.into_element());
+        Rc::make_mut(&mut self.children).push(child.into_element());
         self
     }
 
     pub fn append_children(mut self, children: impl IntoIterator<Item = Element>) -> Self {
-        self.children.extend(children);
+        Rc::make_mut(&mut self.children).extend(children);
         self
     }
 
@@ -802,13 +802,12 @@ impl ScrollArea {
                 inner
             }
         } else {
-            rect()
-                .vertical()
-                .width(Size::fill())
-                .spacing(spacing)
-                .padding(padding)
-                .children(self.children.clone())
-                .into_element()
+            ScrollContent {
+                padding,
+                spacing,
+                children: self.children.clone(),
+            }
+            .into_element()
         };
 
         let us_wheel = on_user_scroll.clone();
@@ -1325,6 +1324,34 @@ impl Component for ScrollArea {
     }
 }
 
+/// Scroll ticks move the same children. Comparing their props would rerender
+/// every row with an event handler, since Freya handlers never compare equal.
+/// A new child list from the parent still replaces the rows and their handlers.
+struct ScrollContent {
+    padding: Gaps,
+    spacing: f32,
+    children: Rc<Vec<Element>>,
+}
+
+impl PartialEq for ScrollContent {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.children, &other.children)
+            && self.padding == other.padding
+            && self.spacing == other.spacing
+    }
+}
+
+impl Component for ScrollContent {
+    fn render(&self) -> impl IntoElement {
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .spacing(self.spacing)
+            .padding(self.padding)
+            .children(self.children.as_ref().clone())
+    }
+}
+
 #[derive(PartialEq)]
 struct ScrollThumb {
     vertical: bool,
@@ -1460,6 +1487,9 @@ impl Component for ScrollThumb {
             )
     }
 }
+
+#[cfg(test)]
+mod content_tests;
 
 #[cfg(test)]
 mod tests {

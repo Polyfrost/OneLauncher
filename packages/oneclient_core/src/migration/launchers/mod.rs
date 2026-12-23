@@ -60,8 +60,9 @@ pub use archive::{
 pub use import::{ExternalImportReport, ImportChoices, alternative_version_id, import_instance};
 pub use parts::{Part, PartSet};
 pub use screen::{
-    FlaggedImportMod, ImportAlternative, ScreenedInstance, UnpublishedCheck, UnpublishedFile,
-    find_unpublished_mods, instance_mods_stamp, screen_instances, screen_modpack_file,
+    FlaggedImportMod, ImportAlternative, ImportBadModCheck, ScreenedInstance, UnpublishedCheck,
+    UnpublishedFile, check_import_bad_mods, find_unpublished_mods, instance_mods_stamp,
+    screen_instances, screen_modpack_file,
 };
 pub use survey::{CancellationToken, ImportSurvey, PartFinding, survey_counts, survey_sizes};
 
@@ -421,7 +422,7 @@ impl ExternalInstance {
         };
         let is_pack = |e: &std::fs::DirEntry| {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            name.ends_with(".zip") || e.path().is_dir()
+            name.ends_with(".zip") || name.ends_with(".zip.disabled") || e.path().is_dir()
         };
         let is_world = |e: &std::fs::DirEntry| e.path().join("level.dat").is_file();
 
@@ -733,8 +734,10 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
         norisk::detect_at(&root).await?
     } else if xmcl::looks_like_root(&root) {
         xmcl::detect_at(&root).await?
-    } else if labymod::looks_like_root(&root) {
-        labymod::detect_at(&root).await?
+    } else if labymod::looks_like_root(&root)
+        && let Some(detection) = labymod::detect_at(&root).await?
+    {
+        Some(detection)
     } else if polymerium::looks_like_root(&root) {
         polymerium::detect_at(&root).await?
     } else if crystal::looks_like_root(&root) {
@@ -981,7 +984,11 @@ mod tests {
             assert_eq!(launcher.kind(), SourceKind::Launcher);
         }
         assert_eq!(ExternalLauncher::Badlion.kind(), SourceKind::Client);
-        assert_eq!(ExternalLauncher::ALL.len(), 29, "a new launcher needs a class");
+        assert_eq!(
+            ExternalLauncher::ALL.len(),
+            29,
+            "a new launcher needs a class"
+        );
     }
 
     #[tokio::test]

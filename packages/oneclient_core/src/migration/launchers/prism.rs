@@ -592,13 +592,19 @@ mod tests {
 
         assert!(find_icon(&icons, "custom").is_some());
         // A modpack icon saved without an extension is found by its bytes
-        polyio::write(icons.join("modrinth_pack"), b"\x89PNG\r\n\x1a\n0000".to_vec())
-            .await
-            .unwrap();
+        polyio::write(
+            icons.join("modrinth_pack"),
+            b"\x89PNG\r\n\x1a\n0000".to_vec(),
+        )
+        .await
+        .unwrap();
         write(icons.join("not_a_picture"), "text").await;
         assert!(find_icon(&icons, "modrinth_pack").is_some());
         assert!(find_icon(&icons, "not_a_picture").is_none());
-        assert!(find_icon(&icons, "default").is_none(), "built-in icons have no file");
+        assert!(
+            find_icon(&icons, "default").is_none(),
+            "built-in icons have no file"
+        );
         assert!(find_icon(&icons, "../secret").is_none());
         assert!(find_icon(&icons, &outside.to_string_lossy()).is_none());
     }

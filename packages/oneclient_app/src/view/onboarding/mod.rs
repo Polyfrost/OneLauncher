@@ -1,6 +1,5 @@
 mod account;
 mod bundle_picker;
-mod bundles;
 mod import;
 mod language;
 mod location;
@@ -21,7 +20,6 @@ pub(crate) use selection::{
 
 pub use account::OnboardingAccount;
 pub use bundle_picker::OnboardingBundlePicker;
-pub use bundles::OnboardingBundles;
 pub use import::OnboardingImport;
 pub(crate) use import::plan::ImportPlan;
 pub(crate) use import::{
@@ -83,7 +81,7 @@ pub(crate) fn use_onboarding_flow() -> OnboardingFlow {
 }
 
 pub fn onboarding_total(flow: OnboardingFlow, picks_location: bool) -> usize {
-    8 + usize::from(flow.migration) + usize::from(flow.imports) + usize::from(picks_location)
+    7 + usize::from(flow.migration) + usize::from(flow.imports) + usize::from(picks_location)
 }
 
 pub fn onboarding_step_index(route: &Route, flow: OnboardingFlow, picks_location: bool) -> usize {
@@ -100,9 +98,8 @@ pub fn onboarding_step_index(route: &Route, flow: OnboardingFlow, picks_location
         Route::OnboardingMigration {} => 4 + location,
         Route::OnboardingImport {} => 4 + location + migration,
         Route::OnboardingBundlePicker {} => 4 + shift,
-        Route::OnboardingBundles {} => 5 + shift,
-        Route::OnboardingPreferences {} => 6 + shift,
-        Route::OnboardingSummary {} => 7 + shift,
+        Route::OnboardingPreferences {} => 5 + shift,
+        Route::OnboardingSummary {} => 6 + shift,
         _ => 0,
     }
 }
@@ -544,7 +541,6 @@ mod tests {
 
         routes.extend([
             Route::OnboardingBundlePicker {},
-            Route::OnboardingBundles {},
             Route::OnboardingPreferences {},
             Route::OnboardingSummary {},
         ]);

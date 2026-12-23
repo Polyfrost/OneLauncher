@@ -168,6 +168,7 @@ impl ExternalImportJob {
             .map(|instance| {
                 let mut job = Self::as_is(instance);
                 job.choices.move_files = true;
+                job.features = Some(BundleSelection::Defaults);
                 job.workdir = Some(workdir.clone());
                 job
             })
@@ -199,7 +200,15 @@ async fn enable_features(
             let cluster_id = report.cluster_id;
             let outcome = off_ui({
                 let state = state.clone();
-                async move { features::enable(&state, cluster_id, BundleSelection::Defaults).await }
+                async move {
+                    if matches!(
+                        features::cluster_support(&state, cluster_id).await,
+                        Ok(features::FeatureSupport::Unsupported(_))
+                    ) {
+                        return Ok(());
+                    }
+                    features::enable(&state, cluster_id, BundleSelection::Defaults).await
+                }
             })
             .await;
             if let Err(err) = outcome {
@@ -299,7 +308,7 @@ impl Actions {
                 actions.start_external_imports(jobs);
                 return;
             }
-            let warned: HashMap<PathBuf, Vec<String>> = found
+            let warned: HashMap<_, Vec<String>> = found
                 .iter()
                 .map(|(game_dir, view)| {
                     let hashes = view.mods.iter().map(|file| file.hash.clone()).collect();
@@ -309,7 +318,13 @@ impl Actions {
             let held: Vec<HeldImport> = jobs
                 .into_iter()
                 .map(|job| {
-                    let unpublished = warned.get(&job.instance.game_dir).cloned();
+                    let unpublished = warned
+                        .get(&(
+                            job.instance.game_dir.clone(),
+                            job.instance.id.clone(),
+                            job.instance.launcher,
+                        ))
+                        .cloned();
                     (job, unpublished)
                 })
                 .collect();
@@ -692,7 +707,10 @@ impl Actions {
 fn unpublished_view(
     instance: &ExternalInstance,
     check: UnpublishedCheck,
-) -> (PathBuf, UnpublishedInstance) {
+) -> (
+    (PathBuf, String, oneclient_core::ExternalLauncher),
+    UnpublishedInstance,
+) {
     let loader = match &instance.loader_version {
         Some(version) => format!("{} {version}", instance.loader),
         None => instance.loader.to_string(),
@@ -703,7 +721,14 @@ fn unpublished_view(
         mods: check.mods,
         unconfirmed: check.unconfirmed,
     };
-    (instance.game_dir.clone(), view)
+    (
+        (
+            instance.game_dir.clone(),
+            instance.id.clone(),
+            instance.launcher,
+        ),
+        view,
+    )
 }
 
 struct HeldForCheck {

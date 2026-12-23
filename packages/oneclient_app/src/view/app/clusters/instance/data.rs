@@ -70,7 +70,7 @@ impl BundlePicks {
 
 #[derive(Clone)]
 pub struct BundleTarget {
-    pub key: PathBuf,
+    pub key: (PathBuf, String),
     pub name: String,
     pub mc_version: String,
     pub loader: GameLoader,
@@ -485,7 +485,7 @@ pub fn resolve(w: Wizard) -> Picks {
                         .file_stem()
                         .map(|stem| stem.to_string_lossy().into_owned())
                         .unwrap_or_default(),
-                    key,
+                    key: (key, String::new()),
                     mc_version,
                     loader,
                 })
@@ -498,7 +498,7 @@ pub fn resolve(w: Wizard) -> Picks {
                 .iter()
                 .filter(|instance| catalogue.offers(&instance.mc_version, instance.loader))
                 .map(|instance| BundleTarget {
-                    key: instance.game_dir.clone(),
+                    key: (instance.game_dir.clone(), instance.id.clone()),
                     name: instance.name.clone(),
                     mc_version: instance.mc_version.clone(),
                     loader: instance.loader,
@@ -599,7 +599,7 @@ pub fn resolve(w: Wizard) -> Picks {
 pub fn import_jobs(
     screening: &[ScreenedInstance],
     chosen: &[ExternalInstance],
-    bundles: &HashMap<PathBuf, Vec<String>>,
+    bundles: &HashMap<(PathBuf, String), Vec<String>>,
     improve: bool,
 ) -> Vec<ExternalImportJob> {
     chosen
@@ -607,13 +607,16 @@ pub fn import_jobs(
         .map(|instance| {
             let mut job = ExternalImportJob::as_is(instance.clone());
             job.choices.improve = improve;
-            let screened = screening
-                .iter()
-                .find(|screened| screened.game_dir == instance.game_dir);
-            job.features = bundles
-                .get(&instance.game_dir)
-                .cloned()
-                .map(BundleSelection::Picked);
+            let screened = screening.iter().find(|screened| {
+                screened.game_dir == instance.game_dir && screened.mc_version == instance.mc_version
+            });
+            job.features = improve.then(|| {
+                bundles
+                    .get(&(instance.game_dir.clone(), instance.id.clone()))
+                    .cloned()
+                    .map(BundleSelection::Picked)
+                    .unwrap_or(BundleSelection::Defaults)
+            });
             job.reviewed = screened
                 .filter(|screened| screened.unconfirmed == 0)
                 .map(|screened| (screened.mods_stamp, screened.unpublished.clone()));
@@ -770,9 +773,20 @@ mod tests {
     }
 
     #[test]
+    fn shared_directories_keep_separate_feature_choices() {
+        let a = instance("first");
+        let mut b = instance("second");
+        b.game_dir = a.game_dir.clone();
+        let choices = HashMap::from([((a.game_dir.clone(), a.id.clone()), vec![])]);
+        let jobs = import_jobs(&[], &[a, b], &choices, true);
+        assert_eq!(jobs[0].features, Some(BundleSelection::Picked(vec![])));
+        assert_eq!(jobs[1].features, Some(BundleSelection::Defaults));
+    }
+
+    #[test]
     fn each_import_gets_its_own_bundles_and_only_a_confirmed_check_is_reused() {
         let screening = [screened("a", 0), screened("b", 2)];
-        let bundles = HashMap::from([(PathBuf::from("a"), vec!["Core".to_string()])]);
+        let bundles = HashMap::from([((PathBuf::from("a"), "a".into()), vec!["Core".to_string()])]);
 
         let jobs = import_jobs(&screening, &[instance("a"), instance("b")], &bundles, true);
 
@@ -780,7 +794,9 @@ mod tests {
             jobs[0].features,
             Some(BundleSelection::Picked(vec!["Core".to_string()]))
         );
-        assert_eq!(jobs[1].features, None);
+        assert_eq!(jobs[1].features, Some(BundleSelection::Defaults));
+        let original = import_jobs(&[], &[instance("a")], &bundles, false);
+        assert_eq!(original[0].features, None);
         assert_eq!(jobs[0].reviewed, Some((7, Vec::new())));
         assert_eq!(jobs[1].reviewed, None);
         assert!(jobs[0].choices.skip.contains("a"));

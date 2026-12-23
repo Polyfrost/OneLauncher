@@ -16,12 +16,12 @@ use crate::components::{
     toggle_controlled, validate_number,
 };
 use crate::hooks::{
-    ClusterAction, java_runtimes, load_is_shared, loader_versions,
-    mutation_is_running, query_error, settled_or_loading, try_game_profile,
-    use_cloud_sync, use_cluster_mutation, use_clusters, use_dispatch, use_game_profile,
-    use_game_snapshot, use_graphics_backend, use_is_migration_source,
-    use_java_runtimes, use_launcher, use_loader_versions, use_migratable_routes,
-    use_release_migration_checking, use_settings_snapshot, use_shared_groups,
+    ClusterAction, java_runtimes, load_is_shared, loader_versions, mutation_is_running,
+    query_error, settled_or_loading, try_game_profile, use_cloud_sync, use_cluster_mutation,
+    use_clusters, use_dispatch, use_game_profile, use_game_snapshot, use_graphics_backend,
+    use_is_migration_source, use_java_runtimes, use_launcher, use_loader_versions,
+    use_migratable_routes, use_release_migration_checking, use_settings_snapshot,
+    use_shared_groups,
 };
 use crate::i18n::{t, tf};
 use crate::layout::{ClusterShell, cluster_content};

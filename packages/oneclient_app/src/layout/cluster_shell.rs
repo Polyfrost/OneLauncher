@@ -425,9 +425,10 @@ impl Component for InstanceHeader {
                                     })
                                     .color(colors::fg_primary()),
                             )
-                            .maybe_child(features.then(|| {
-                                crate::view::app::cluster::features_chip(cluster_id)
-                            })),
+                            .maybe_child(
+                                features
+                                    .then(|| crate::view::app::cluster::features_chip(cluster_id)),
+                            ),
                     )
                     .child(
                         label()

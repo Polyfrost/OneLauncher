@@ -12,7 +12,6 @@ use oneclient_db::models::ClusterId;
 
 use crate::launcher::off_ui;
 
-
 #[derive(Clone, Debug)]
 pub struct ClusterBundles {
     pub cluster: Cluster,

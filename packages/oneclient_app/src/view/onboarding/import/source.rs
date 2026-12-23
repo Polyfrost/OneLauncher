@@ -10,8 +10,7 @@ use super::frame::{FadedScroll, SCROLL_GUTTER, keyboard_ring};
 use super::plan::importable;
 use super::plan::{ImportKey, ImportPlan, Screen, SourceId, Stage};
 use super::sources::{
-    install_folder, instances_text, is_featured, launcher_logo, newest_of, played_ago, source_id,
-    with_folder,
+    install_folder, instances_text, launcher_logo, newest_of, played_ago, source_id, with_folder,
 };
 use crate::components::{Icon, IconType};
 use crate::hooks::ClusterBundles;
@@ -30,7 +29,7 @@ const SUPPORTED_PAD: f32 = 10.;
 pub(crate) struct Starter {
     pub(crate) plan: State<ImportPlan>,
     pub(crate) direction: State<Option<f32>>,
-    pub(crate) items: Vec<ClusterBundles>,
+    pub(crate) items: std::sync::Arc<[ClusterBundles]>,
     /// OneClient's versions are known, so defaults can be worked out
     pub(crate) ready: bool,
     /// Why the last folder picked could not be read
@@ -119,7 +118,10 @@ fn grid_card_height() -> f32 {
 
 /// Cards in rows, the last row's cards from the left like any other
 pub(crate) fn card_rows(cards: Vec<Element>) -> Vec<Element> {
-    let height = grid_card_height();
+    rows_at_height(cards, grid_card_height())
+}
+
+fn rows_at_height(cards: Vec<Element>, height: f32) -> Vec<Element> {
     let width = Platform::get().current_window().root_size.read().width;
     // Keep four choices balanced instead of leaving a single card on its own.
     let per_row = if width < 1000. || cards.len() == 4 {
@@ -156,13 +158,13 @@ pub(crate) fn card_rows(cards: Vec<Element>) -> Vec<Element> {
 
 /// A launcher found on this PC, as a card to pick; `folder` tells two
 /// installs of one launcher apart
-pub(crate) fn launcher_card(
+fn launcher_card(
     detection: &ExternalDetection,
     folder: Option<String>,
     active: bool,
     latest: bool,
     on_press: impl FnMut(()) + 'static,
-) -> Element {
+) -> PickCard {
     let launcher = detection.launcher;
     let unreadable = detection.problem.is_some();
     let mut meta = if unreadable {
@@ -183,20 +185,6 @@ pub(crate) fn launcher_card(
         disabled: unreadable,
         on_press: on_press.into(),
     }
-    .into_element()
-}
-
-/// The cards the first page shows: the featured launchers found, and the
-/// one Next goes into even when it is not featured, so Next never opens a
-/// launcher the page does not show
-pub(crate) fn shown_sources<'a>(
-    sources: &'a [ExternalDetection],
-    highlighted: Option<&str>,
-) -> Vec<&'a ExternalDetection> {
-    sources
-        .iter()
-        .filter(|d| is_featured(d.launcher) || highlighted == Some(source_id(d).as_str()))
-        .collect()
 }
 
 pub(crate) fn source_grid(
@@ -207,25 +195,32 @@ pub(crate) fn source_grid(
     scanned: bool,
     forward: EventHandler<bool>,
 ) -> Element {
-    let featured = shown_sources(sources, highlighted.as_deref());
     // The one install played last, not every install of its launcher
     let latest = played_last(sources).map(source_id);
-    let others = sources.len() - featured.len();
     let nothing_found = scanned && sources.is_empty();
 
-    let mut cards: Vec<Element> = featured
+    // Keep more detected installs visible without shortening their names.
+    let compact = sources.len() > 5;
+    let tile = |card: PickCard| {
+        if compact {
+            card.slim().into_element()
+        } else {
+            card.into_element()
+        }
+    };
+    let mut cards: Vec<Element> = sources
         .iter()
         .map(|d| {
             let starter = starter.clone();
             let detection = (*d).clone();
             let id = source_id(d);
-            launcher_card(
+            tile(launcher_card(
                 d,
                 install_folder(d, sources),
                 highlighted.as_deref() == Some(id.as_str()),
                 latest.as_deref() == Some(id.as_str()),
                 move |()| starter.start(&detection, Stage::Source),
-            )
+            ))
         })
         .collect();
     let mut more_plan = plan;
@@ -237,11 +232,7 @@ pub(crate) fn source_grid(
         } else {
             t("oneclient.onboarding.import.source.other.title").to_string()
         },
-        meta: if others == 0 {
-            t("oneclient.onboarding.import.source.other.description").to_string()
-        } else {
-            tf("oneclient.onboarding.import.source.other.found", &[&others])
-        },
+        meta: t("oneclient.onboarding.import.source.other.description").to_string(),
         active: false,
         badge: None,
         ghost: true,
@@ -263,8 +254,12 @@ pub(crate) fn source_grid(
                 .into_element(),
         ]
     } else {
-        cards.push(find.into_element());
-        card_rows(cards)
+        cards.push(tile(find));
+        if compact {
+            rows_at_height(cards, SLIM_CARD_HEIGHT)
+        } else {
+            card_rows(cards)
+        }
     };
 
     let mut fresh_plan = plan;
@@ -286,17 +281,12 @@ pub(crate) fn source_grid(
         .into_element()
 }
 
-/// Past this many found launchers, they scroll with the list instead of
-/// staying above it
-const PINNED_CARDS: usize = 4;
-
 pub(crate) fn more_page(
     sources: &[ExternalDetection],
     plan: State<ImportPlan>,
     extra: State<Vec<ExternalDetection>>,
     starter: Starter,
 ) -> Element {
-    let first = plan.read().first.clone();
     // Opened from "Any other launchers?", which lists every launcher found
     // itself: here only the ways to the ones that weren't, and what is
     // picked joins the import instead of starting it over
@@ -306,26 +296,6 @@ pub(crate) fn more_page(
     } else {
         Stage::More
     };
-    let lit = highlighted(sources, &plan.read());
-    let on_first_page: Vec<SourceId> = shown_sources(sources, lit.as_deref())
-        .into_iter()
-        .map(source_id)
-        .collect();
-    let cards: Vec<Element> = sources
-        .iter()
-        .filter(|d| !from_another && !on_first_page.contains(&source_id(d)))
-        .map(|d| {
-            let starter = starter.clone();
-            let detection = d.clone();
-            launcher_card(
-                d,
-                install_folder(d, sources),
-                first.as_deref() == Some(source_id(d).as_str()),
-                false,
-                move |()| starter.start(&detection, on),
-            )
-        })
-        .collect();
     let error = starter.folder_error.read().clone();
     let pick_folder: EventHandler<Option<ExternalLauncher>> = {
         let listed = sources.to_vec();
@@ -333,20 +303,6 @@ pub(crate) fn more_page(
             pick_launcher_folder(extra, listed.clone(), starter.clone(), on, wanted);
         })
         .into()
-    };
-    let found = cards.len();
-    let rows = card_rows(cards);
-    // Small windows pin one row of them at most, so the folder button, its
-    // alert and the list below keep their room
-    let pinned_cards = if onboarding_dense() {
-        rows.len() <= 1
-    } else {
-        found <= PINNED_CARDS
-    };
-    let (pinned, scrolled) = if pinned_cards {
-        (rows, Vec::new())
-    } else {
-        (Vec::new(), rows)
     };
     let on_folder = pick_folder.clone();
 
@@ -364,7 +320,6 @@ pub(crate) fn more_page(
                 .width(Size::fill())
                 .spacing(GRID_GAP)
                 .padding(Gaps::new(2., SCROLL_GUTTER, 0., 0.))
-                .children(pinned)
                 .child(folder_action(
                     EventHandler::new(move |()| on_folder.call(None)),
                     error,
@@ -380,7 +335,6 @@ pub(crate) fn more_page(
                         .width(Size::fill())
                         .spacing(GRID_GAP)
                         .padding(Gaps::new(0., SCROLL_GUTTER, 12., 0.))
-                        .children(scrolled)
                         .maybe_child(supported_section(sources, pick_folder))
                         .into_element(),
                 }),
@@ -1151,6 +1105,60 @@ mod tests {
     use oneclient_core::ExternalInstance;
 
     use super::*;
+
+    #[test]
+    fn source_card_uses_the_current_action_even_when_its_label_is_unchanged() {
+        use std::{cell::Cell, rc::Rc, time::Duration};
+        fn app() -> impl IntoElement {
+            let action = use_consume::<Rc<Cell<usize>>>();
+            let mut phase = use_state(|| 0usize);
+            let i = *phase.read();
+            let card = PickCard {
+                logo: PickLogo::Launcher(ExternalLauncher::Prism),
+                title: "Prism Launcher".into(),
+                meta: "1 instance".into(),
+                active: i == 3,
+                badge: None,
+                ghost: false,
+                disabled: i == 2,
+                on_press: (move |()| action.set(i)).into(),
+            };
+            rect()
+                .width(Size::fill())
+                .height(Size::fill())
+                .vertical()
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::px(36.))
+                        .on_press(move |_| phase.set(i + 1)),
+                )
+                .child(FadedScroll {
+                    content: rect()
+                        .width(Size::fill())
+                        .height(Size::px(76.))
+                        .child(card.slim())
+                        .into_element(),
+                })
+        }
+        let (mut runner, result) = freya_testing::TestingRunner::new(
+            app,
+            Size2D::new(480., 240.),
+            |runner| runner.provide_root_context(|| Rc::new(Cell::new(99usize))),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 5);
+        // Same label with a new action, then disabled, then selected.
+        for (i, expected) in [0, 1, 1, 3].into_iter().enumerate() {
+            if i > 0 {
+                runner.click_cursor((32., 12.));
+                runner.poll_n(Duration::ZERO, 5);
+            }
+            runner.click_cursor((60., 67.));
+            runner.poll_n(Duration::ZERO, 5);
+            assert_eq!(result.get(), expected, "phase {i}");
+        }
+    }
 
     #[test]
     fn two_launcher_rows_fit_above_start_fresh_at_default_size() {

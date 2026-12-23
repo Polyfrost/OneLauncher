@@ -54,8 +54,8 @@ pub use actions::{
     load_sync_left_out, measure_share, remove_collaborator,
 };
 pub use queries::ALL_VERSIONS;
+pub use queries::ClusterSchematicsQuery;
 pub use queries::PackageUpdatesQuery;
-pub(crate) use queries::{take_bundles, use_feature_support, use_folder_watch};
 pub use queries::wardrobe;
 pub use queries::{
     AddOfflineAccountKeys, AvailableBundlesQuery, BROWSE_PAGE_SIZE, BeginMicrosoftLoginMutation,
@@ -110,7 +110,6 @@ pub use queries::{
     BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation,
 };
 pub use queries::{GraphicsBackendQuery, use_graphics_backend, use_has_game_options};
-pub use queries::ClusterSchematicsQuery;
 pub(crate) use queries::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,
 };
@@ -121,12 +120,9 @@ pub use queries::{
     use_world_size,
 };
 pub use queries::{external_launchers, use_external_launchers};
-pub use queries::{
-    feature_support, import_survey, use_import_feature_support, use_import_survey,
-};
-pub use queries::{
-    import_screening, use_import_screening, use_modpack_header,
-};
+pub use queries::{feature_support, import_survey, use_import_feature_support, use_import_survey};
+pub use queries::{import_screening, use_import_screening, use_modpack_header};
+pub(crate) use queries::{take_bundles, use_feature_support, use_folder_watch};
 
 use crate::chat::{ChatInbox, ChatRoster, ChatThread};
 use crate::notifications::NotificationSnapshot;

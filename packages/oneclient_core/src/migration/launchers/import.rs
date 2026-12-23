@@ -262,11 +262,6 @@ impl ScannedContent {
     }
 }
 
-/// Creates a new isolated cluster from a third-party instance
-///
-/// Nothing in the source folder is modified, so the other launcher keeps
-/// working. A failure after the cluster exists removes it again rather than
-/// leaving a half-imported instance behind
 struct ImportStatus<'a> {
     session: Option<&'a GroupedProgressSession>,
     current: Option<GroupedProgressChild>,
@@ -296,6 +291,8 @@ impl<'a> ImportStatus<'a> {
     }
 }
 
+/// Merge into the selected OneClient version or create an isolated instance.
+/// Only temporary archive extractions may be moved instead of copied.
 #[tracing::instrument(skip(state, instance, progress), fields(name = %instance.name, launcher = instance.launcher.id()))]
 pub async fn import_instance(
     state: &Arc<LauncherState>,
@@ -520,22 +517,12 @@ async fn populate(
         &mut report.files_skipped,
     )
     .await;
-    for (source, relative) in &scanned.loose {
-        copy_tree_except(
-            &game_dir,
-            source,
-            &game_dir.join(relative),
-            &instance.game_dir,
-            &[],
-            &[],
-            &mut report.files_skipped,
-        )
-        .await;
-    }
-    report.mods_left_out = drop_skipped_nested_mods(
-        &instance.content_dir(ContentType::Mod),
+    copy_loose(
+        scanned,
         &game_dir,
+        &instance.game_dir,
         &choices.skip,
+        &mut report,
     )
     .await;
 
@@ -653,35 +640,6 @@ async fn drop_pack_files_removed_locally(
     }
 
     Ok(())
-}
-
-async fn drop_skipped_nested_mods(mods: &Path, game_dir: &Path, skip: &HashSet<String>) -> usize {
-    if skip.is_empty() {
-        return 0;
-    }
-    let mut dropped = 0;
-    for file in list_mods_in(mods).await {
-        let Ok(relative) = file.path.strip_prefix(mods) else {
-            continue;
-        };
-        if relative.components().count() < 2 {
-            continue;
-        }
-        let Ok(hash) = polyio::sha1_file(&file.path).await else {
-            continue;
-        };
-        if !skip.contains(&polyio::normalize_hash(&hash)) {
-            continue;
-        }
-        let copied = game_dir.join(ContentType::Mod.folder_name()).join(relative);
-        match polyio::remove_file(&copied).await {
-            Ok(()) => dropped += 1,
-            Err(err) => {
-                tracing::warn!(path = %copied.display(), error = %err, "could not leave out a mod in a version folder");
-            }
-        }
-    }
-    dropped
 }
 
 async fn drop_skipped_pack_files(
@@ -1064,16 +1022,50 @@ pub(super) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
 
 /// Every jar under a mods folder, version subfolders included
 pub(super) async fn list_mods_in(root: &Path) -> Vec<ModFile> {
+    list_mods_checked(root).await.0
+}
+
+impl ModFile {
+    pub(super) fn active_for(&self, instance: &ExternalInstance) -> bool {
+        use oneclient_common::domain::GameLoader;
+        if matches!(instance.loader, GameLoader::Fabric | GameLoader::Ornithe)
+            && (self.name.starts_with('.') || !self.name.ends_with(".jar"))
+        {
+            return false;
+        }
+        self.enabled
+            && match self.name.split_once('/') {
+                None => true,
+                Some((dir, name)) => {
+                    instance.loader == GameLoader::Forge
+                        && dir == instance.mc_version
+                        && !name.contains('/')
+                }
+            }
+    }
+}
+
+pub(super) async fn list_mods_checked(root: &Path) -> (Vec<ModFile>, bool) {
+    let mut complete = true;
     let root = root.to_path_buf();
     let mut pending = vec![(root.clone(), 0usize)];
     let mut files = Vec::new();
 
     while let Some((dir, depth)) = pending.pop() {
         let Ok(mut entries) = polyio::read_dir(&dir).await else {
+            complete &= matches!(dir.try_exists(), Ok(false));
             tracing::debug!(folder = %dir.display(), "could not list a mods folder");
             continue;
         };
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            };
             let name = entry.file_name().to_string_lossy().into_owned();
             if MODS_SKIP
                 .iter()
@@ -1083,6 +1075,7 @@ pub(super) async fn list_mods_in(root: &Path) -> Vec<ModFile> {
             }
             let path = entry.path();
             let Ok(metadata) = tokio::fs::metadata(&path).await else {
+                complete = false;
                 continue;
             };
             if metadata.is_dir() {
@@ -1113,7 +1106,7 @@ pub(super) async fn list_mods_in(root: &Path) -> Vec<ModFile> {
             });
         }
     }
-    files
+    (files, complete)
 }
 
 #[cfg(test)]
@@ -1135,6 +1128,11 @@ pub(super) fn mod_files_stamp(files: &[ModFile]) -> u64 {
 }
 
 pub(super) async fn hash_mod_files(files: Vec<ModFile>) -> Vec<ModJar> {
+    hash_mod_files_checked(files).await.0
+}
+
+pub(super) async fn hash_mod_files_checked(files: Vec<ModFile>) -> (Vec<ModJar>, bool) {
+    let mut complete = true;
     let mut seen = HashSet::new();
     let mut jars = Vec::new();
     for file in files {
@@ -1153,11 +1151,12 @@ pub(super) async fn hash_mod_files(files: Vec<ModFile>) -> Vec<ModJar> {
                 });
             }
             Err(err) => {
+                complete = false;
                 tracing::debug!(path = %file.path.display(), error = %err, "could not hash a mod");
             }
         }
     }
-    jars
+    (jars, complete)
 }
 
 /// Gives every disabled file a copy under its real name for the store; one
@@ -1225,12 +1224,6 @@ fn strip_disabled(name: &str) -> &str {
     }
 }
 
-/// Copies `src` into `dst`, carrying on past anything it cannot read or
-/// write and listing it (relative to `display_root`) in `skipped`
-///
-/// Links are followed, since a linked `saves` or `screenshots` folder holds
-/// the user's real files; a folder already visited is not entered twice, so
-/// a link pointing back up the tree cannot loop
 async fn move_tree(source: &Path, dest: &Path, skipped: &mut Vec<String>) {
     let Ok(mut entries) = polyio::read_dir(source).await else {
         copy_tree(source, dest, source, COPY_EXCLUDE_TOP, skipped).await;
@@ -1239,17 +1232,40 @@ async fn move_tree(source: &Path, dest: &Path, skipped: &mut Vec<String>) {
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if COPY_EXCLUDE_TOP.contains(&name_str.as_ref()) || is_launcher_private(&name_str) {
+        if COPY_EXCLUDE_TOP
+            .iter()
+            .any(|pattern| name_matches(&name_str, pattern))
+            || is_launcher_private(&name_str)
+        {
             continue;
         }
         let target = dest.join(&name);
-        if !target.exists() && polyio::rename(entry.path(), &target).await.is_ok() {
+        // Walk the handoff parent so a pending import cannot ride along
+        // inside a wholesale directory rename.
+        if !is_handoff_parent(&name_str)
+            && !target.exists()
+            && polyio::rename(entry.path(), &target).await.is_ok()
+        {
             continue;
         }
-        copy_tree_except(dest, &entry.path(), &target, source, &[], &[], skipped).await;
+        copy_tree_except(
+            dest,
+            &entry.path(),
+            &target,
+            source,
+            &mut CopyFilter::default(),
+            skipped,
+        )
+        .await;
     }
 }
 
+/// Copies `src` into `dst`, carrying on past anything it cannot read or
+/// write and listing it (relative to `display_root`) in `skipped`
+///
+/// Links are followed, since a linked `saves` or `screenshots` folder holds
+/// the user's real files; a folder already visited is not entered twice, so
+/// a link pointing back up the tree cannot loop
 async fn copy_tree(
     src: &Path,
     dst: &Path,
@@ -1257,7 +1273,15 @@ async fn copy_tree(
     exclude_top: &[&str],
     skipped: &mut Vec<String>,
 ) {
-    copy_tree_except(dst, src, dst, display_root, exclude_top, &[], skipped).await;
+    copy_tree_except(
+        dst,
+        src,
+        dst,
+        display_root,
+        &mut CopyFilter::paths(exclude_top, &[]),
+        skipped,
+    )
+    .await;
 }
 
 pub(super) async fn resolved_output(path: &Path) -> std::io::Result<PathBuf> {
@@ -1273,15 +1297,73 @@ pub(super) async fn resolved_output(path: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::ErrorKind::NotFound.into())
 }
 
-/// [`copy_tree`] that also leaves out `skip_nested`, paths relative to
-/// `display_root`
+#[derive(Default)]
+struct CopyFilter<'a> {
+    exclude_top: &'a [&'a str],
+    skip_nested: &'a [&'a str],
+    mod_hashes: Option<&'a HashSet<String>>,
+    omitted: usize,
+}
+
+impl<'a> CopyFilter<'a> {
+    fn paths(exclude_top: &'a [&'a str], skip_nested: &'a [&'a str]) -> Self {
+        Self {
+            exclude_top,
+            skip_nested,
+            ..Self::default()
+        }
+    }
+
+    // Check before touching the destination. It may already contain a pack
+    // file with the same name, even if copying this entry would fail.
+    async fn omit_mod(&mut self, path: &Path) -> Result<bool, polyio::IOError> {
+        let Some(hashes) = self.mod_hashes else {
+            return Ok(false);
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if !strip_disabled(&name).to_ascii_lowercase().ends_with(".jar") {
+            return Ok(false);
+        }
+        let hash = polyio::sha1_file(path).await?;
+        if hashes.contains(&polyio::normalize_hash(&hash)) {
+            self.omitted += 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+async fn copy_loose(
+    scanned: &ScannedContent,
+    game_dir: &Path,
+    source: &Path,
+    skip: &HashSet<String>,
+    report: &mut ExternalImportReport,
+) {
+    for (from, relative) in &scanned.loose {
+        let mut filter = CopyFilter::default();
+        if !skip.is_empty() && relative.starts_with(ContentType::Mod.folder_name()) {
+            filter.mod_hashes = Some(skip);
+        }
+        copy_tree_except(
+            game_dir,
+            from,
+            &game_dir.join(relative),
+            source,
+            &mut filter,
+            &mut report.files_skipped,
+        )
+        .await;
+        report.mods_left_out += filter.omitted;
+    }
+}
+
 async fn copy_tree_except(
     game_dir: &Path,
     src: &Path,
     dst: &Path,
     display_root: &Path,
-    exclude_top: &[&str],
-    skip_nested: &[&str],
+    filter: &mut CopyFilter<'_>,
     skipped: &mut Vec<String>,
 ) {
     let shown = |path: &Path| {
@@ -1364,7 +1446,10 @@ async fn copy_tree_except(
             let name_str = name.to_string_lossy();
             if top
                 && (is_launcher_private(&name_str)
-                    || exclude_top.iter().any(|e| name_matches(&name_str, e)))
+                    || filter
+                        .exclude_top
+                        .iter()
+                        .any(|e| name_matches(&name_str, e)))
             {
                 continue;
             }
@@ -1375,6 +1460,12 @@ async fn copy_tree_except(
                 continue;
             }
 
+            if cur_dst
+                .strip_prefix(game_dir)
+                .is_ok_and(|parent| is_handoff(parent, &name_str))
+            {
+                continue;
+            }
             let child_src = entry.path();
             let child_dst = cur_dst.join(&name);
             // Never combine the level or region files of two distinct worlds.
@@ -1384,9 +1475,10 @@ async fn copy_tree_except(
                 skipped.push(shown(&child_src));
                 continue;
             }
-            if !skip_nested.is_empty() {
+            if !filter.skip_nested.is_empty() {
                 let relative = shown(&child_src);
-                if skip_nested
+                if filter
+                    .skip_nested
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case(&relative))
                 {
@@ -1396,6 +1488,15 @@ async fn copy_tree_except(
             match tokio::fs::metadata(&child_src).await {
                 Ok(metadata) if metadata.is_dir() => stack.push((child_src, child_dst, false)),
                 Ok(metadata) if metadata.is_file() => {
+                    match filter.omit_mod(&child_src).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::debug!(path = %child_src.display(), error = %err, "could not check nested mod");
+                            skipped.push(shown(&child_src));
+                            continue;
+                        }
+                    }
                     if let Err(err) = copy_file(&child_src, &child_dst).await {
                         tracing::debug!(path = %child_src.display(), error = %err, "could not copy file");
                         skipped.push(shown(&child_src));
@@ -1437,6 +1538,20 @@ pub(super) fn never_copied() -> Vec<&'static str> {
     all.extend(super::CLIENT_LEFTOVERS);
     all.extend(COPY_SKIP_FILES);
     all
+}
+
+pub(super) fn is_handoff_parent(name: &str) -> bool {
+    super::client_settings::HANDOFF_DIR
+        .split('/')
+        .next()
+        .is_some_and(|p| p.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn is_handoff(parent: &Path, name: &str) -> bool {
+    let Some((dir, child)) = super::client_settings::HANDOFF_DIR.split_once('/') else {
+        return false;
+    };
+    parent.to_string_lossy().eq_ignore_ascii_case(dir) && child.eq_ignore_ascii_case(name)
 }
 
 fn is_launcher_private(name: &str) -> bool {
@@ -1502,7 +1617,15 @@ async fn copy_game(
             };
             let from = root.join(nested);
             if !copied_whole && from.exists() {
-                copy_tree_except(dest, &from, &dest.join(nested), root, &[], &[], skipped).await;
+                copy_tree_except(
+                    dest,
+                    &from,
+                    &dest.join(nested),
+                    root,
+                    &mut CopyFilter::default(),
+                    skipped,
+                )
+                .await;
             }
         }
     }
@@ -1514,7 +1637,15 @@ async fn copy_game(
             None => !plan.exclude.iter().any(|k| name_matches(relative, k)),
         };
         if wanted && !target.exists() && fallback.is_file() {
-            copy_tree_except(dest, fallback, &target, fallback, &[], &[], skipped).await;
+            copy_tree_except(
+                dest,
+                fallback,
+                &target,
+                fallback,
+                &mut CopyFilter::default(),
+                skipped,
+            )
+            .await;
         }
     }
 }
@@ -1528,7 +1659,15 @@ async fn copy_filtered(
     skipped: &mut Vec<String>,
 ) {
     let Some(keep) = keep else {
-        copy_tree_except(dest, source, dest, source, exclude, skip_nested, skipped).await;
+        copy_tree_except(
+            dest,
+            source,
+            dest,
+            source,
+            &mut CopyFilter::paths(exclude, skip_nested),
+            skipped,
+        )
+        .await;
         return;
     };
     for name in keep {
@@ -1539,8 +1678,7 @@ async fn copy_filtered(
                 &from,
                 &dest.join(name),
                 source,
-                &[],
-                skip_nested,
+                &mut CopyFilter::paths(&[], skip_nested),
                 skipped,
             )
             .await;
@@ -1640,18 +1778,14 @@ async fn merge_into(
             }
         }
     }
-    for (source, relative) in &scanned.loose {
-        copy_tree_except(
-            &game_dir,
-            source,
-            &game_dir.join(relative),
-            &instance.game_dir,
-            &[],
-            &[],
-            &mut report.files_skipped,
-        )
-        .await;
-    }
+    copy_loose(
+        &scanned,
+        &game_dir,
+        &instance.game_dir,
+        &choices.skip,
+        &mut report,
+    )
+    .await;
 
     status.stage(match scanned.files.len() {
         0 => "Importing packs".to_string(),
@@ -1710,829 +1844,4 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn conflicting_personal_files_keep_the_original_once_even_on_repeat_import() {
-        let temp = polyio::tempdir().await.unwrap();
-        let src = temp.dir_path().join("source");
-        let dst = temp.dir_path().join("target");
-        let files = [
-            "screenshots/shot.png",
-            "schematics/farm.litematic",
-            "maps/server/region/data.bin",
-            "optionsof.txt",
-            "servers.dat_old",
-            "options.txt",
-            "servers.dat",
-        ];
-        for file in files {
-            touch(src.join(file)).await;
-            touch(dst.join(file)).await;
-        }
-        let mut skipped = Vec::new();
-        for _ in 0..2 {
-            copy_tree(&src, &dst, &src, &[], &mut skipped).await;
-        }
-        assert!(skipped.is_empty(), "{skipped:?}");
-        for file in files {
-            let target = dst.join(file);
-            let name = target.file_name().unwrap().to_string_lossy();
-            let backups: Vec<_> = std::fs::read_dir(target.parent().unwrap())
-                .unwrap()
-                .flatten()
-                .filter(|entry| {
-                    let entry = entry.file_name();
-                    let entry = entry.to_string_lossy();
-                    entry.starts_with(&format!("{name}.")) && entry.ends_with(".bak")
-                })
-                .collect();
-            assert_eq!(backups.len(), 1, "{file}");
-            assert_eq!(
-                std::fs::read_to_string(backups[0].path()).unwrap(),
-                target.to_string_lossy()
-            );
-            assert_eq!(
-                std::fs::read_to_string(&target).unwrap(),
-                src.join(file).to_string_lossy()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn existing_world_is_never_combined_with_incoming_world() {
-        let temp = polyio::tempdir().await.unwrap();
-        let src = temp.dir_path().join("source");
-        let dst = temp.dir_path().join("target");
-        touch(src.join("saves/World/level.dat")).await;
-        touch(src.join("saves/World/region/new.mca")).await;
-        touch(dst.join("saves/World/level.dat")).await;
-        touch(src.join("options.txt")).await;
-        touch(dst.join("options.txt")).await;
-        let original = polyio::read(dst.join("saves/World/level.dat"))
-            .await
-            .unwrap();
-        let mut skipped = Vec::new();
-        copy_tree(&src, &dst, &src, &[], &mut skipped).await;
-        assert_eq!(skipped, ["saves/World"]);
-        assert_eq!(
-            polyio::read(dst.join("saves/World/level.dat"))
-                .await
-                .unwrap(),
-            original
-        );
-        assert!(!dst.join("saves/World/region/new.mca").exists());
-        let backup = std::fs::read_dir(&dst)
-            .unwrap()
-            .flatten()
-            .find(|e| e.path().extension().is_some_and(|ext| ext == "bak"))
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(backup.path()).unwrap(),
-            dst.join("options.txt").to_string_lossy()
-        );
-        assert_eq!(
-            polyio::read(dst.join("options.txt")).await.unwrap(),
-            polyio::read(src.join("options.txt")).await.unwrap()
-        );
-    }
-
-    #[test]
-    fn leaving_maps_behind_also_excludes_maps_in_mods() {
-        let mut scan = ScannedContent::default();
-        scan.loose
-            .push(("source".into(), "mods/mamiyaotaru".into()));
-        let mut parts = PartSet::all();
-        parts.remove(Part::MapData);
-        scan.keep_parts(parts);
-        assert!(scan.loose.is_empty());
-    }
-
-    async fn touch(path: PathBuf) {
-        polyio::create_dir_all(path.parent().unwrap())
-            .await
-            .unwrap();
-        polyio::write(&path, path.to_string_lossy().as_bytes())
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn mods_screened_as_left_out_are_skipped_at_the_top_and_in_version_folders() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let source = tmp.dir_path().join("source");
-        let dest = tmp.dir_path().join("dest");
-        let files = [
-            "mods/1.20.1/bad.jar",
-            "mods/1.20.1/good.jar",
-            "mods/bad-top.jar",
-            "mods/good-top.jar",
-        ];
-        for file in files {
-            touch(source.join(file)).await;
-            touch(dest.join(file)).await;
-        }
-        let skip: HashSet<String> = scan_mod_jars(&source)
-            .await
-            .into_iter()
-            .filter(|jar| jar.path.to_string_lossy().contains("bad"))
-            .map(|jar| jar.hash)
-            .collect();
-        assert_eq!(skip.len(), 2);
-
-        let mut scanned = scan_content(&source).await;
-        scanned.files.retain(|file| !skip.contains(&file.hash));
-        let dropped = drop_skipped_nested_mods(&source.join("mods"), &dest, &skip).await;
-
-        let kept: Vec<String> = scanned
-            .files
-            .iter()
-            .map(|file| {
-                file.path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        assert_eq!(kept, ["good-top.jar"]);
-        assert_eq!(dropped, 1);
-        assert!(!dest.join("mods/1.20.1/bad.jar").exists());
-        assert!(dest.join("mods/1.20.1/good.jar").exists());
-    }
-
-    #[tokio::test]
-    async fn mod_jars_are_found_in_version_folders_and_named_by_their_path() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let root = tmp.dir_path();
-        for file in [
-            "mods/sodium.jar",
-            "mods/legacy.zip",
-            "mods/old.jar.disabled",
-            "mods/1.20.1/nested.jar",
-            "mods/1.20.1/bundle.zip",
-            "mods/.index/sodium.jar",
-            "mods/.connector/remapped.jar",
-            "mods/a/b/c/d/deep.jar",
-            "mods/a/b/c/d/e/too-deep.jar",
-            "config/elsewhere.jar",
-        ] {
-            touch(root.join(file)).await;
-        }
-
-        let mut found: Vec<(String, bool)> = scan_mod_jars(root)
-            .await
-            .into_iter()
-            .map(|jar| (jar.name, jar.enabled))
-            .collect();
-        found.sort();
-
-        assert_eq!(
-            found,
-            [
-                ("1.20.1/nested.jar".to_string(), true),
-                ("a/b/c/d/deep.jar".to_string(), true),
-                ("legacy.zip".to_string(), true),
-                ("old.jar".to_string(), false),
-                ("sodium.jar".to_string(), true),
-            ]
-        );
-        assert!(scan_mod_jars(&root.join("missing")).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn the_mods_stamp_changes_only_when_the_mods_do() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let root = tmp.dir_path();
-        touch(root.join("mods/a.jar")).await;
-        touch(root.join("config/settings.json")).await;
-
-        let first = mod_files_stamp(&list_mod_files(root).await);
-        assert_eq!(mod_files_stamp(&list_mod_files(root).await), first);
-
-        touch(root.join("config/other.json")).await;
-        assert_eq!(mod_files_stamp(&list_mod_files(root).await), first);
-
-        touch(root.join("mods/1.20.1/b.jar")).await;
-        assert_ne!(mod_files_stamp(&list_mod_files(root).await), first);
-    }
-
-    #[tokio::test]
-    async fn scan_splits_store_content_from_loose_files() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let root = tmp.dir_path();
-        for file in [
-            "mods/sodium.jar",
-            "mods/old.jar.disabled",
-            "mods/.index/sodium.pw.toml",
-            "mods/notes.txt",
-            "resourcepacks/faithful.zip",
-            "resourcepacks/Folder Pack/pack.mcmeta",
-            "shaderpacks/bsl.zip",
-            "shaderpacks/bsl.zip.txt",
-            "options.txt",
-        ] {
-            touch(root.join(file)).await;
-        }
-
-        let scanned = scan_content(root).await;
-
-        let mut stored: Vec<(String, bool)> = scanned
-            .files
-            .iter()
-            .map(|f| {
-                (
-                    f.path
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                    f.enabled,
-                )
-            })
-            .collect();
-        stored.sort();
-        assert_eq!(
-            stored,
-            vec![
-                ("mods/old.jar.disabled".to_string(), false),
-                ("mods/sodium.jar".to_string(), true),
-                ("resourcepacks/faithful.zip".to_string(), true),
-                ("shaderpacks/bsl.zip".to_string(), true),
-            ]
-        );
-
-        let mut loose: Vec<String> = scanned
-            .loose
-            .iter()
-            .map(|(_, p)| p.to_string_lossy().replace('\\', "/"))
-            .collect();
-        loose.sort();
-        assert_eq!(
-            loose,
-            vec![
-                "mods/notes.txt".to_string(),
-                "resourcepacks/Folder Pack".to_string(),
-                "shaderpacks/bsl.zip.txt".to_string(),
-            ]
-        );
-    }
-
-    fn layered_instance(root: &Path) -> ExternalInstance {
-        ExternalInstance {
-            launcher: super::super::ExternalLauncher::Lunar,
-            id: "p".into(),
-            name: "Profile".into(),
-            game_dir: root.join("profile"),
-            mc_version: "1.21.11".into(),
-            loader: oneclient_common::domain::GameLoader::Fabric,
-            loader_version: None,
-            icon: None,
-            notes: None,
-            groups: Vec::new(),
-            played_secs: 0,
-            settings: ExternalSettings::default(),
-            linked_pack: None,
-            unsupported_loader: None,
-            skipped_parts: Vec::new(),
-            layout: super::super::GameLayout {
-                content_dirs: vec![
-                    (ContentType::Mod, root.join("profile/mods/fabric-1.21.11")),
-                    (ContentType::Shader, root.join("profile/shaders")),
-                ],
-                shared_dir: Some(root.join("shared")),
-                exclude: vec!["logs".into(), "*.mrpack".into()],
-                fallback_files: vec![(root.join("shared/feather/opts.txt"), "options.txt".into())],
-                settings_dir: None,
-            },
-            hints: super::super::ImportHints::default(),
-        }
-    }
-
-    #[tokio::test]
-    async fn layered_profiles_lay_their_own_files_over_the_shared_folder() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let root = tmp.dir_path();
-        for file in [
-            "shared/saves/World/level.dat",
-            "shared/servers.dat",
-            "shared/config/shared.json",
-            "shared/mods/vanilla-launcher-mod.jar",
-            "shared/launcher_accounts.json",
-            "shared/launcher_msa_credentials.bin",
-            "shared/feather/opts.txt",
-            "shared/shaders/wrong.zip",
-            "profile/servers.dat",
-            "profile/logs/latest.log",
-            "profile/pack.mrpack",
-            "profile/mods/fabric-1.21.11/sodium.jar",
-            "profile/mods/fabric-1.21.11/dependencies/lib.jar",
-            "profile/shaders/bsl.zip",
-            "profile/accounts.json",
-        ] {
-            touch(root.join(file)).await;
-        }
-        let instance = layered_instance(root);
-        let dest = root.join("dest");
-
-        let scanned = scan_instance(&instance).await;
-        let found: Vec<(ContentType, String)> = scanned
-            .files
-            .iter()
-            .map(|f| {
-                (
-                    f.content_type,
-                    f.path.file_name().unwrap().to_string_lossy().into_owned(),
-                )
-            })
-            .collect();
-        assert!(found.contains(&(ContentType::Mod, "sodium.jar".into())));
-        assert!(found.contains(&(ContentType::Shader, "bsl.zip".into())));
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert!(scanned.loose.is_empty(), "{:?}", scanned.loose);
-
-        let mut skipped = Vec::new();
-        copy_game(
-            &instance,
-            &dest,
-            &PartSet::all().copy_plan(),
-            true,
-            &mut skipped,
-        )
-        .await;
-        assert!(skipped.is_empty(), "{skipped:?}");
-
-        assert!(dest.join("saves/World/level.dat").is_file());
-        assert!(dest.join("config/shared.json").is_file());
-        assert!(dest.join("options.txt").is_file());
-        let servers = polyio::read_to_string(dest.join("servers.dat"))
-            .await
-            .unwrap();
-        assert!(servers.contains("profile"), "the profile's own file wins");
-        for left_out in [
-            "mods",
-            "shaders",
-            "logs",
-            "pack.mrpack",
-            "launcher_accounts.json",
-            "launcher_msa_credentials.bin",
-            "accounts.json",
-            "feather",
-        ] {
-            assert!(
-                !dest.join(left_out).exists(),
-                "{left_out} should stay behind"
-            );
-        }
-        assert!(
-            root.join("profile/servers.dat").is_file(),
-            "a layered profile is copied, never moved"
-        );
-    }
-
-    fn main_plan(parts: PartSet) -> CopyPlan {
-        parts.for_destination(true).copy_plan()
-    }
-
-    #[tokio::test]
-    async fn merging_keeps_only_the_players_game() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let root = tmp.dir_path();
-        for file in [
-            "shared/saves/World/level.dat",
-            "shared/config/other-client.json",
-            "shared/screenshots/a.png",
-            "profile/options.txt",
-            "profile/config/mod.json",
-            "profile/config/worldedit/schematics/house.schem",
-            "profile/xaero/world-map/Multiplayer_hypixel/region.zip",
-            "profile/journeymap/data/sp/World/waypoints.json",
-            "profile/replay_recordings/a.mcpr",
-            "profile/schematics/base.litematic",
-            "profile/mods/mamiyaotaru/voxelmap/hypixel.points",
-            "profile/mods/fabric-1.21.11/sodium.jar",
-            "profile/unknown-mod-folder/data.bin",
-        ] {
-            touch(root.join(file)).await;
-        }
-        let instance = layered_instance(root);
-        let dest = root.join("dest");
-
-        let mut skipped = Vec::new();
-        copy_game(
-            &instance,
-            &dest,
-            &main_plan(PartSet::all()),
-            false,
-            &mut skipped,
-        )
-        .await;
-
-        assert!(dest.join("saves/World/level.dat").is_file());
-        assert!(dest.join("screenshots/a.png").is_file());
-        assert!(dest.join("options.txt").is_file());
-        // Map data, replays and builds come into OneClient's versions too
-        assert!(
-            dest.join("xaero/world-map/Multiplayer_hypixel/region.zip")
-                .is_file()
-        );
-        assert!(
-            dest.join("journeymap/data/sp/World/waypoints.json")
-                .is_file()
-        );
-        assert!(dest.join("replay_recordings/a.mcpr").is_file());
-        assert!(dest.join("schematics/base.litematic").is_file());
-        assert!(
-            dest.join("config/worldedit/schematics/house.schem")
-                .is_file()
-        );
-        assert!(
-            dest.join("mods/mamiyaotaru/voxelmap/hypixel.points")
-                .is_file()
-        );
-        // Never the other client's mods, their settings or unknown files
-        assert!(!dest.join("config/mod.json").exists());
-        assert!(!dest.join("config/other-client.json").exists());
-        assert!(!dest.join("mods/fabric-1.21.11").exists());
-        assert!(!dest.join("unknown-mod-folder").exists());
-    }
-
-    #[tokio::test]
-    async fn parts_left_out_stay_behind() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let root = tmp.dir_path();
-        for file in [
-            "shared/saves/World/level.dat",
-            "shared/screenshots/a.png",
-            "shared/servers.dat",
-            "profile/options.txt",
-            "profile/config/mod.json",
-            "profile/config/worldedit/schematics/house.schem",
-            "profile/flashback/replays/a.zip",
-            "profile/flashback/config.json",
-        ] {
-            touch(root.join(file)).await;
-        }
-        let instance = layered_instance(root);
-        let mut parts = PartSet::all();
-        parts.remove(Part::Worlds);
-        parts.remove(Part::Screenshots);
-
-        let merged = root.join("merged");
-        let mut skipped = Vec::new();
-        copy_game(&instance, &merged, &main_plan(parts), false, &mut skipped).await;
-        assert!(!merged.join("saves").exists());
-        assert!(!merged.join("screenshots").exists());
-        assert!(merged.join("servers.dat").is_file());
-        assert!(merged.join("options.txt").is_file());
-
-        let own = root.join("own");
-        let mut settings_out = PartSet::all();
-        settings_out.remove(Part::Settings);
-        settings_out.remove(Part::Servers);
-        settings_out.remove(Part::Schematics);
-        settings_out.remove(Part::Replays);
-        copy_game(
-            &instance,
-            &own,
-            &settings_out.for_destination(false).copy_plan(),
-            false,
-            &mut skipped,
-        )
-        .await;
-        assert!(own.join("saves/World/level.dat").is_file());
-        assert!(!own.join("options.txt").exists());
-        assert!(!own.join("servers.dat").exists());
-        assert!(own.join("config/mod.json").is_file());
-        assert!(
-            !own.join("config/worldedit/schematics").exists(),
-            "a build left out stays behind even inside the mod settings"
-        );
-        assert!(own.join("flashback/config.json").is_file());
-        assert!(!own.join("flashback/replays").exists());
-
-        // Without "Other files", only what a part names comes along
-        let tidy = root.join("tidy");
-        let mut known_only = PartSet::all();
-        known_only.remove(Part::Other);
-        known_only.remove(Part::ModSettings);
-        copy_game(
-            &instance,
-            &tidy,
-            &known_only.for_destination(false).copy_plan(),
-            false,
-            &mut skipped,
-        )
-        .await;
-        assert!(tidy.join("options.txt").is_file());
-        assert!(tidy.join("flashback/replays/a.zip").is_file());
-        assert!(!tidy.join("flashback/config.json").exists());
-        assert!(!tidy.join("config/mod.json").exists());
-        assert!(
-            tidy.join("config/worldedit/schematics/house.schem")
-                .is_file()
-        );
-    }
-
-    #[test]
-    fn content_follows_the_parts_chosen() {
-        let mut parts = PartSet::all();
-        parts.remove(Part::Mods);
-        parts.remove(Part::ResourcePacks);
-        parts.remove(Part::Shaders);
-        assert!(!parts.wants(ContentType::Mod));
-        assert!(!parts.wants(ContentType::ResourcePack));
-        assert!(!parts.wants(ContentType::Shader));
-        assert!(parts.wants(ContentType::DataPack));
-        let everything = PartSet::all().copy_plan();
-        assert!(everything.exclude.is_empty() && everything.skip.is_empty());
-    }
-
-    #[tokio::test]
-    async fn other_launchers_sign_ins_never_come_along() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let root = tmp.dir_path();
-        let game = root.join("game");
-        for file in [
-            "options.txt",
-            "saves/World/level.dat",
-            "TlauncherProfiles.json",
-            "tlauncher_profiles.json",
-            "account.txt",
-            "accounts.dat",
-            "launcher_profile.dat",
-            ".auth_cache.json",
-            "launcher-tokens.json",
-            "hmcl.json",
-            "labymod-neo/tokens.json",
-            "BLClient-Mod-Profiles/a.json",
-        ] {
-            touch(game.join(file)).await;
-        }
-        let mut instance = ExternalInstance::blank(
-            super::super::ExternalLauncher::TLauncher,
-            "v",
-            "v",
-            game,
-            "1.21.4",
-        );
-        instance.layout.exclude = vec!["labymod-neo".into(), "BLClient-*".into()];
-        let dest = root.join("dest");
-
-        let mut skipped = Vec::new();
-        copy_game(
-            &instance,
-            &dest,
-            &PartSet::all().copy_plan(),
-            false,
-            &mut skipped,
-        )
-        .await;
-
-        let mut copied: Vec<String> = std::fs::read_dir(&dest)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        copied.sort();
-        assert_eq!(copied, ["options.txt", "saves"]);
-    }
-
-    #[tokio::test]
-    async fn copy_tree_skips_excluded_and_lock_files() {
-        let src = polyio::tempdir().await.unwrap();
-        let dst = polyio::tempdir().await.unwrap();
-        let (src, dst) = (src.dir_path(), dst.dir_path());
-        for file in [
-            "options.txt",
-            "saves/World/level.dat",
-            "saves/World/session.lock",
-            "logs/latest.log",
-        ] {
-            touch(src.join(file)).await;
-        }
-
-        let mut skipped = Vec::new();
-        copy_tree(src, dst, src, &["logs"], &mut skipped).await;
-
-        assert!(skipped.is_empty(), "{skipped:?}");
-        assert!(dst.join("options.txt").is_file());
-        assert!(dst.join("saves/World/level.dat").is_file());
-        assert!(!dst.join("saves/World/session.lock").exists());
-        assert!(!dst.join("logs").exists());
-    }
-
-    #[tokio::test]
-    async fn moving_into_an_existing_folder_keeps_its_nested_folders() {
-        let src = polyio::tempdir().await.unwrap();
-        let dst = polyio::tempdir().await.unwrap();
-        let (src, dst) = (src.dir_path(), dst.dir_path());
-        touch(src.join("kubejs/assets/pack/texture.png")).await;
-        touch(src.join("logs/latest.log")).await;
-        touch(dst.join("kubejs/startup_scripts/main.js")).await;
-
-        let mut skipped = Vec::new();
-        move_tree(src, dst, &mut skipped).await;
-
-        assert!(skipped.is_empty(), "{skipped:?}");
-        assert!(dst.join("kubejs/assets/pack/texture.png").is_file());
-        assert!(dst.join("kubejs/startup_scripts/main.js").is_file());
-        assert!(!dst.join("logs").exists());
-    }
-
-    #[tokio::test]
-    async fn copy_tree_reports_a_missing_source() {
-        let src = polyio::tempdir().await.unwrap();
-        let dst = polyio::tempdir().await.unwrap();
-        let mut skipped = Vec::new();
-        copy_tree(
-            &src.dir_path().join("resourcepacks/Gone"),
-            &dst.dir_path().join("resourcepacks/Gone"),
-            src.dir_path(),
-            &[],
-            &mut skipped,
-        )
-        .await;
-        assert_eq!(skipped, vec!["resourcepacks/Gone".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn filtered_and_single_file_copies_stay_inside_the_game_folder() {
-        let temp = polyio::tempdir().await.unwrap();
-        let src = temp.dir_path().join("source");
-        let dst = temp.dir_path().join("target");
-        let outside = temp.dir_path().join("other");
-        touch(src.join("screenshots/shot.png")).await;
-        touch(outside.join("shot.png")).await;
-        polyio::create_dir_all(&dst).await.unwrap();
-        polyio::symlink_dir(&outside, dst.join("screenshots"))
-            .await
-            .unwrap();
-        let mut skipped = Vec::new();
-        copy_filtered(
-            &src,
-            &dst,
-            &[],
-            Some(&["screenshots", "screenshots/shot.png"]),
-            &[],
-            &mut skipped,
-        )
-        .await;
-        assert_eq!(skipped, ["screenshots", "screenshots/shot.png"]);
-        assert_eq!(
-            polyio::read_to_string(outside.join("shot.png"))
-                .await
-                .unwrap(),
-            outside.join("shot.png").to_string_lossy()
-        );
-        assert_eq!(std::fs::read_dir(outside).unwrap().count(), 1);
-    }
-
-    #[tokio::test]
-    async fn redirected_source_never_copies_the_destination_into_itself() {
-        let temp = polyio::tempdir().await.unwrap();
-        let src = temp.dir_path().join("source");
-        let dst = temp.dir_path().join("target");
-        let shared = temp.dir_path().join("shared");
-        touch(src.join("options.txt")).await;
-        touch(dst.join("original.txt")).await;
-        touch(shared.join("Farm/level.dat")).await;
-        polyio::symlink_dir(&dst, src.join("screenshots"))
-            .await
-            .unwrap();
-        polyio::symlink_dir(&shared, src.join("saves"))
-            .await
-            .unwrap();
-        let mut skipped = Vec::new();
-        copy_tree(&src, &dst, &src, &[], &mut skipped).await;
-        assert_eq!(skipped, ["screenshots"]);
-        assert!(!dst.join("screenshots").exists());
-        assert!(dst.join("saves/Farm/level.dat").is_file());
-        assert!(dst.join("options.txt").is_file());
-        skipped.clear();
-        copy_tree(&src, &src.join("nested/new"), &src, &[], &mut skipped).await;
-        assert!(!src.join("nested").exists());
-        assert_eq!(skipped.len(), 1);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn copy_tree_follows_links_without_looping() {
-        let shared = polyio::tempdir().await.unwrap();
-        let src = polyio::tempdir().await.unwrap();
-        let dst = polyio::tempdir().await.unwrap();
-        touch(shared.dir_path().join("World/level.dat")).await;
-        std::os::unix::fs::symlink(shared.dir_path(), src.dir_path().join("saves")).unwrap();
-        // Points back at the instance itself
-        std::os::unix::fs::symlink(src.dir_path(), src.dir_path().join("loop")).unwrap();
-
-        let mut skipped = Vec::new();
-        copy_tree(
-            src.dir_path(),
-            dst.dir_path(),
-            src.dir_path(),
-            &[],
-            &mut skipped,
-        )
-        .await;
-
-        assert!(skipped.is_empty(), "{skipped:?}");
-        assert!(dst.dir_path().join("saves/World/level.dat").is_file());
-    }
-
-    #[tokio::test]
-    async fn disabled_files_reach_the_store_under_their_real_name() {
-        let src = polyio::tempdir().await.unwrap();
-        let staging = polyio::tempdir().await.unwrap();
-        touch(src.dir_path().join("mods/old.jar.DISABLED")).await;
-        touch(src.dir_path().join("mods/live.jar")).await;
-
-        let mut scanned = scan_content(src.dir_path()).await;
-        stage_disabled(&mut scanned, staging.dir_path()).await;
-
-        assert!(scanned.unreadable.is_empty());
-        for file in &scanned.files {
-            let name = file.import_path.file_name().unwrap().to_string_lossy();
-            assert!(!name.to_ascii_lowercase().ends_with(".disabled"), "{name}");
-            assert!(file.import_path.is_file());
-        }
-        let disabled = scanned.files.iter().find(|f| !f.enabled).unwrap();
-        assert!(disabled.import_path.ends_with("old.jar"));
-    }
-
-    #[test]
-    fn only_what_could_not_be_read_stays_in_doubt() {
-        let scanned = ScannedContent {
-            unreadable: vec!["mods/Broken.jar.disabled".into(), "shaderpacks".into()],
-            ..ScannedContent::default()
-        };
-
-        assert!(scanned.might_hold(ContentType::Mod, "broken.jar"));
-        assert!(scanned.might_hold(ContentType::Shader, "anything.zip"));
-        assert!(!scanned.might_hold(ContentType::Mod, "deleted.jar"));
-        assert!(!scanned.might_hold(ContentType::ResourcePack, "broken.jar"));
-    }
-
-    #[test]
-    fn strip_disabled_only_strips_the_suffix() {
-        assert_eq!(strip_disabled("a.jar.disabled"), "a.jar");
-        assert_eq!(strip_disabled("a.jar.Disabled"), "a.jar");
-        assert_eq!(strip_disabled("a.jar"), "a.jar");
-        assert_eq!(strip_disabled(".disabled"), ".disabled");
-    }
-
-    #[test]
-    fn only_a_newer_recorded_java_is_pinned() {
-        assert_eq!(java_plan(Some(21), Some(17), true, false), JavaPlan::Pin(21));
-        assert_eq!(java_plan(Some(17), Some(17), true, false), JavaPlan::Default);
-        assert_eq!(java_plan(Some(8), Some(17), true, false), JavaPlan::Default);
-        assert_eq!(java_plan(None, Some(17), true, false), JavaPlan::Default);
-        assert_eq!(java_plan(Some(21), None, true, false), JavaPlan::Default);
-        // Nothing to protect: a Forge 1.16.5 instance stays on Java 8
-        assert_eq!(java_plan(Some(21), Some(8), false, false), JavaPlan::Default);
-    }
-
-    #[test]
-    fn improve_drops_the_arguments_a_pin_would_have_kept() {
-        assert_eq!(java_plan(Some(17), Some(8), true, true), JavaPlan::DropArgs(17));
-        assert_eq!(java_plan(Some(17), Some(17), true, true), JavaPlan::Default);
-        assert_eq!(java_plan(Some(17), Some(8), false, true), JavaPlan::Default);
-    }
-
-    #[test]
-    fn a_pinned_runtime_lands_in_the_profile() {
-        let update = profile_update(&ExternalSettings::default(), Some("/jdk21/bin/java".into()));
-        assert_eq!(update.java_path, Patch::Set("/jdk21/bin/java".to_string()));
-        assert!(
-            profile_update(&ExternalSettings::default(), None)
-                .java_path
-                .is_unchanged()
-        );
-    }
-
-    #[test]
-    fn env_values_with_spaces_are_dropped() {
-        let settings = ExternalSettings {
-            env: vec![
-                ("GOOD".into(), "1".into()),
-                ("BAD".into(), "two words".into()),
-            ],
-            mem_max: Some(4096),
-            ..Default::default()
-        };
-        let update = profile_update(&settings, None);
-        assert_eq!(update.launch_env, Patch::Set("GOOD=1".to_string()));
-        assert_eq!(update.mem_max, Patch::Set(4096));
-        assert!(update.launch_args.is_unchanged());
-    }
-
-    #[test]
-    fn overlong_groups_are_not_tags() {
-        let tags = valid_tags(&[
-            "Modded".into(),
-            "  ".into(),
-            "A group name far too long to be a tag".into(),
-        ]);
-        assert_eq!(tags, vec!["Modded".to_string()]);
-    }
-}
+mod tests;

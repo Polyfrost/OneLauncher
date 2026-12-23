@@ -147,8 +147,7 @@ pub(crate) use package_row::{
     set_enabled_action, toggle_action,
 };
 pub use package_row::{
-    CardLayout, CopyStatus, PackageEntry, PackageRow, github_badge, package_context_menu,
-    parse_folder_pack_id, provider_badge,
+    CardLayout, CopyStatus, PackageEntry, PackageRow, package_context_menu, parse_folder_pack_id,
 };
 pub use package_update_popup::PackageUpdatePopup;
 pub use pagination::Pagination;

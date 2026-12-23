@@ -15,7 +15,7 @@ pub struct ImportScreeningQuery {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImportScreeningKeys {
-    game_dirs: Vec<PathBuf>,
+    instances: Vec<(PathBuf, String)>,
     modpack: Option<PathBuf>,
 }
 
@@ -46,7 +46,10 @@ impl QueryCapability for ImportScreeningQuery {
 
 fn keys_for(instances: &[ExternalInstance], modpack: Option<&PathBuf>) -> ImportScreeningKeys {
     ImportScreeningKeys {
-        game_dirs: instances.iter().map(|i| i.game_dir.clone()).collect(),
+        instances: instances
+            .iter()
+            .map(|i| (i.game_dir.clone(), i.id.clone()))
+            .collect(),
         modpack: modpack.cloned(),
     }
 }

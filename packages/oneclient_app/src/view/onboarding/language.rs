@@ -1,9 +1,7 @@
 use freya::prelude::*;
 
 use crate::components::{IconType, ScrollArea};
-use crate::hooks::{
-    Actions, use_dispatch, use_onboarding_selection, use_settings_snapshot,
-};
+use crate::hooks::{Actions, use_dispatch, use_onboarding_selection, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};

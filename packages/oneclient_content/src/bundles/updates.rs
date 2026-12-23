@@ -834,7 +834,9 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(Some(hash)) => reconcile_addition(&addition, &hash, &suppressing, &on_before, ctx).await,
+            Ok(Some(hash)) => {
+                reconcile_addition(&addition, &hash, &suppressing, &on_before, ctx).await
+            }
             Ok(None) => continue,
             Err(err) => Err(err),
         };

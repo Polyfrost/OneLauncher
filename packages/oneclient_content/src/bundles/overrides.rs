@@ -11,6 +11,9 @@ use crate::error::ContentResult;
 use oneclient_events::{EventBus, GroupedProgressSession, TaskCategory, TaskPhase};
 use polyio::{ZipEntryCursor, sha1_bytes, sha1_file};
 
+mod boundary;
+use boundary::{local, local_merge, lock_path};
+
 const ALWAYS_UPDATE_GLOBS: &[&str] = &["config/fabric_loader_dependencies.json"];
 
 const OVERRIDES_PREFIX: &str = "overrides/";
@@ -32,7 +35,9 @@ struct OverrideLock {
 
 impl OverrideLock {
     async fn load(root: &Path) -> Self {
-        let path = root.join(LOCK_REL_PATH);
+        let Ok(path) = lock_path(root).await else {
+            return Self::default();
+        };
         match polyio::read(&path).await {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
                 tracing::warn!(error = %err, "corrupt bundle override lock; starting fresh");
@@ -43,7 +48,7 @@ impl OverrideLock {
     }
 
     async fn save(&self, root: &Path) -> ContentResult<()> {
-        let path = root.join(LOCK_REL_PATH);
+        let path = lock_path(root).await?;
         if let Some(parent) = path.parent() {
             polyio::create_dir_all(parent).await.ok();
         }
@@ -113,19 +118,22 @@ pub struct ReleaseReport {
     pub kept_edited: Vec<String>,
 }
 
-async fn merged_targets(root: &Path) -> ContentResult<Vec<(String, PathBuf)>> {
+async fn merged_targets(root: &Path) -> ContentResult<Vec<String>> {
     let merged = root.join(MERGED_DIR);
-    if !polyio::try_exists(&merged).await? {
+    if !local(root, &merged).await || !polyio::try_exists(&merged).await? {
         return Ok(Vec::new());
     }
     let mut entries = polyio::read_dir(merged).await?;
     let mut targets = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
         let dir = entry.path();
-        if let Ok(path) = polyio::read(dir.join(MERGED_TARGET)).await {
+        let marker = dir.join(MERGED_TARGET);
+        if local(root, &marker).await
+            && let Ok(path) = polyio::read(marker).await
+        {
             let rel = String::from_utf8_lossy(&path).trim().to_owned();
             if !rel.is_empty() && merged_dir(root, &rel) == dir {
-                targets.push((rel, dir));
+                targets.push(rel);
             }
         }
     }
@@ -136,6 +144,7 @@ pub async fn release_bundle_overrides(
     root: &Path,
     bundle_name: &str,
 ) -> ContentResult<ReleaseReport> {
+    lock_path(root).await?;
     let mut lock = OverrideLock::load(root).await;
     let mut report = ReleaseReport::default();
     for (rel, hash) in lock.bundles.remove(bundle_name).unwrap_or_default() {
@@ -143,6 +152,10 @@ pub async fn release_bundle_overrides(
             continue;
         }
         let dest = root.join(polyio::sanitize_path(&rel));
+        if !local(root, &dest).await {
+            report.kept_edited.push(rel);
+            continue;
+        }
         if !polyio::try_exists(&dest).await? {
             continue;
         }
@@ -154,7 +167,11 @@ pub async fn release_bundle_overrides(
         }
     }
 
-    for (rel, _) in merged_targets(root).await? {
+    for rel in merged_targets(root).await? {
+        if !local_merge(root, &rel, bundle_name).await {
+            report.kept_edited.push(rel);
+            continue;
+        }
         let part = merge_part_path(root, &rel, bundle_name);
         if !polyio::try_exists(&part).await? {
             continue;
@@ -288,6 +305,7 @@ pub(crate) async fn sync_layered_overrides_tracked(
     events: Option<&EventBus>,
     progress: Option<&GroupedProgressSession>,
 ) -> ContentResult<OverrideSyncReport> {
+    lock_path(root).await?;
     let mut layers = OverrideLayers::open(archive_path, prefixes).await?;
     let entries: Vec<(String, String)> = layers
         .entries()
@@ -338,7 +356,26 @@ pub(crate) async fn sync_layered_overrides_tracked(
 
         let new_sha1 = sha1_bytes(&bytes);
         let dest = root.join(polyio::sanitize_path(rel));
-        let disk_sha1 = current_sha1(&dest).await;
+        let safe = if matches_always_update(rel) {
+            local_merge(root, rel, bundle_name).await
+        } else {
+            local(root, &dest).await
+        };
+        let disk_sha1 = if safe {
+            current_sha1(&dest).await
+        } else {
+            None
+        };
+        if !safe || (disk_sha1.is_none() && polyio::try_exists(&dest).await.unwrap_or(true)) {
+            report.conflicts.push(rel.to_string());
+            if let Some(base) = previous.get(rel) {
+                next.insert(rel.to_string(), base.clone());
+            }
+            if merges {
+                merged_parts.insert(rel.to_string());
+            }
+            continue;
+        }
         let base = previous.get(rel).cloned();
 
         if merges {
@@ -428,6 +465,14 @@ pub(crate) async fn sync_layered_overrides_tracked(
         if next.contains_key(rel) {
             continue;
         }
+        let dest = root.join(polyio::sanitize_path(rel));
+        if !local(root, &dest).await
+            || (matches_always_update(rel) && !local_merge(root, rel, bundle_name).await)
+        {
+            report.conflicts.push(rel.clone());
+            next.insert(rel.clone(), base_sha1.clone());
+            continue;
+        }
         if matches_always_update(rel) {
             if merged_parts.contains(rel) {
                 continue;
@@ -440,8 +485,6 @@ pub(crate) async fn sync_layered_overrides_tracked(
         if claimed_elsewhere(&lock, rel) {
             continue;
         }
-        let dest = root.join(polyio::sanitize_path(rel));
-
         if current_sha1(&dest).await.as_deref() == Some(base_sha1.as_str())
             && polyio::remove_file(&dest).await.is_ok()
         {
@@ -520,7 +563,8 @@ pub(crate) async fn sync_file_lock(
         }
 
         let dest = root.join(polyio::sanitize_path(&rel));
-        if current_sha1(&dest).await.as_deref() == Some(base_sha1.as_str())
+        if local(root, &dest).await
+            && current_sha1(&dest).await.as_deref() == Some(base_sha1.as_str())
             && polyio::remove_file(&dest).await.is_ok()
         {
             deleted.push(rel);
@@ -842,19 +886,13 @@ pub(crate) async fn move_lock_entries(root: &Path, from: &str, to: &str) {
 }
 
 pub(crate) async fn move_merge_parts(root: &Path, from: &str, to: &str) {
-    let Ok(mut entries) = polyio::read_dir(root.join(MERGED_DIR)).await else {
+    let Ok(targets) = merged_targets(root).await else {
         return;
     };
-    let mut dirs = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        dirs.push(entry.path());
-    }
-
-    for dir in dirs {
-        let Ok(rel) = polyio::read(dir.join(MERGED_TARGET)).await else {
+    for rel in targets {
+        if !local_merge(root, &rel, from).await || !local_merge(root, &rel, to).await {
             continue;
-        };
-        let rel = String::from_utf8_lossy(&rel).trim().to_string();
+        }
         let from_part = merge_part_path(root, &rel, from);
         let Ok(bytes) = polyio::read(&from_part).await else {
             continue;
@@ -869,24 +907,16 @@ pub(crate) async fn move_merge_parts(root: &Path, from: &str, to: &str) {
 }
 
 pub(crate) async fn prune_merge_parts(root: &Path, bundle_name: &str, keep: &HashSet<String>) {
-    let Ok(mut entries) = polyio::read_dir(root.join(MERGED_DIR)).await else {
+    let Ok(targets) = merged_targets(root).await else {
         return;
     };
-    let mut dirs = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        dirs.push(entry.path());
-    }
-
-    for dir in dirs {
-        let Ok(rel) = polyio::read(dir.join(MERGED_TARGET)).await else {
-            continue;
-        };
-        let rel = String::from_utf8_lossy(&rel).trim().to_string();
-        if rel.is_empty() || keep.contains(&rel) {
+    for rel in targets {
+        if keep.contains(&rel) || !local_merge(root, &rel, bundle_name).await {
             continue;
         }
         let part = merge_part_path(root, &rel, bundle_name);
-        if polyio::try_exists(&part).await.unwrap_or(false) && polyio::remove_file(&part).await.is_ok()
+        if polyio::try_exists(&part).await.unwrap_or(false)
+            && polyio::remove_file(&part).await.is_ok()
         {
             apply_merged(root, &rel).await;
         }
@@ -997,6 +1027,9 @@ fn segment_match(pattern: &str, segment: &str) -> bool {
 }
 
 #[cfg(test)]
+mod boundary_tests;
+
+#[cfg(test)]
 mod tests {
 
     use super::*;
@@ -1068,7 +1101,7 @@ mod tests {
         assert!(!glob_match("config/mod-*.cfg", "config/other-foo.cfg"));
     }
 
-    async fn write_bundle(path: &Path, entries: &[(&str, &[u8])]) {
+    pub(super) async fn write_bundle(path: &Path, entries: &[(&str, &[u8])]) {
         let file = tokio::fs::File::create(path).await.unwrap();
         let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
         for (name, data) in entries {

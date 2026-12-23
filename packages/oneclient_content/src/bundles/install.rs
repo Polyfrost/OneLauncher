@@ -21,7 +21,7 @@ use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
     CachedCopy, DownloadMeta, LiveSync, PackageStore, cached_copy, drop_unmanaged_mod,
-    evict_if_unused, try_unlink_materialized,
+    evict_if_unused, unlink_materialized,
 };
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -1638,8 +1638,10 @@ pub async fn install_cluster_bundles(
             .await?;
     }
     if feature_managed(cluster_id, ctx).await? {
-        return super::feature_install::install(cluster_id, bundles, &archives, progress, ctx, deadline)
-            .await;
+        return super::feature_install::install(
+            cluster_id, bundles, &archives, progress, ctx, deadline,
+        )
+        .await;
     }
     tracing::info!(
         cluster_id,
@@ -1930,7 +1932,8 @@ async fn finish_detach(
         (Some(content_type), Some(link)) => {
             let name = &link.cluster_file_name;
             drop_unmanaged_mod(cluster, content_type, name, hash, &ctx.db).await;
-            try_unlink_materialized(cluster, content_type, name, &ctx.db).await
+            let expected = (cluster.is_isolated() && cluster.uses_bundles()).then_some(hash);
+            unlink_materialized(cluster, content_type, name, &ctx.db, expected).await
                 == LiveSync::Deferred
         }
         _ => false,

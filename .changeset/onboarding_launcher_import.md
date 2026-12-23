@@ -2,4 +2,4 @@
 default: minor
 ---
 
-Onboarding can bring your setup over from Lunar Client, Dawn, the Modrinth App, Prism and the Minecraft Launcher: client profiles go straight into OneClient's own versions with their worlds, settings, servers and packs, and everything else comes along as its own instance
+Choose which profiles to bring over during setup, where they go and which files to copy. You can import into a compatible OneClient version or create a separate instance. When importing mods, OneClient warns about known issues and tells you if it couldn't finish checking.

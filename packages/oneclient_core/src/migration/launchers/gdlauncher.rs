@@ -36,13 +36,18 @@ const LEGACY_EXCLUDE: &[&str] = &[
 /// Linux uses the XDG data folder
 pub fn default_root() -> Option<PathBuf> {
     let user_data = directories::BaseDirs::new()?.data_dir().join(CARBON_DIR);
-    let runtime = super::env_dir("GDL_RUNTIME_PATH")
-        .or_else(|| {
-            let text = std::fs::read_to_string(user_data.join("runtime_path_override")).ok()?;
-            Some(PathBuf::from(text.trim())).filter(|path| path.is_absolute())
-        })
-        .unwrap_or_else(|| user_data.join("data"));
-    looks_like_root(&runtime).then_some(runtime)
+    carbon_location(&user_data, super::env_dir("GDL_RUNTIME_PATH"))
+}
+
+fn carbon_location(user_data: &Path, configured: Option<PathBuf>) -> Option<PathBuf> {
+    let saved = std::fs::read_to_string(user_data.join("runtime_path_override"))
+        .ok()
+        .map(|text| PathBuf::from(text.trim()));
+    [configured, saved, Some(user_data.join("data"))]
+        .into_iter()
+        .flatten()
+        .filter(|path| path.is_absolute())
+        .find_map(|path| carbon_runtime(&path))
 }
 
 /// The runtime folder (`.../data`), or the `gdlauncher_carbon` folder above it
@@ -345,6 +350,12 @@ mod tests {
         .await;
         write(runtime.join("instances/fo/icon.png"), "png").await;
         write(runtime.join("instances/fo/instance/mods/sodium.jar"), "x").await;
+
+        write(user_data.join("runtime_path_override"), "missing").await;
+        assert_eq!(
+            carbon_location(&user_data, Some(user_data.join("gone"))),
+            Some(runtime.clone())
+        );
 
         // Picked by hand at the folder above the runtime
         let detection = detect_at(&user_data).await.unwrap().unwrap();

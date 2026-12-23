@@ -222,7 +222,11 @@ fn launcher_section(
         .instances
         .iter()
         .filter(|instance| instance.unsupported_loader.is_none())
-        .all(|instance| picked.iter().any(|c| c.game_dir == instance.game_dir));
+        .all(|instance| {
+            picked
+                .iter()
+                .any(|c| c.game_dir == instance.game_dir && c.id == instance.id)
+        });
 
     let cards: Vec<Element> = detection
         .instances
@@ -235,7 +239,7 @@ fn launcher_section(
                     .opacity(UNAVAILABLE_OPACITY)
                     .cursor(CursorIcon::NotAllowed)
                     .child(cell_card(CellCard {
-                        id: instance.game_dir.to_string_lossy().into_owned(),
+                        id: format!("{}|{}", instance.game_dir.display(), instance.id),
                         title: instance.name.clone(),
                         blurb: version_line(instance),
                         meta: Some(tf(
@@ -249,10 +253,12 @@ fn launcher_section(
                     }))
                     .into_element();
             }
-            let selected = picked.iter().any(|c| c.game_dir == instance.game_dir);
+            let selected = picked
+                .iter()
+                .any(|c| c.game_dir == instance.game_dir && c.id == instance.id);
             let toggled = instance.clone();
             cell_card(CellCard {
-                id: instance.game_dir.to_string_lossy().into_owned(),
+                id: format!("{}|{}", instance.game_dir.display(), instance.id),
                 title: instance.name.clone(),
                 blurb: version_line(instance),
                 meta: meta_line(instance),
@@ -261,7 +267,10 @@ fn launcher_section(
                 checkbox: true,
                 on_press: (move |()| {
                     let mut list = chosen.write();
-                    match list.iter().position(|c| c.game_dir == toggled.game_dir) {
+                    match list
+                        .iter()
+                        .position(|c| c.game_dir == toggled.game_dir && c.id == toggled.id)
+                    {
                         Some(index) => {
                             list.remove(index);
                         }
@@ -293,10 +302,17 @@ fn launcher_section(
             .on_press(move |_| {
                 let mut list = chosen.write();
                 if all_picked {
-                    list.retain(|c| !section_instances.iter().any(|i| i.game_dir == c.game_dir));
+                    list.retain(|c| {
+                        !section_instances
+                            .iter()
+                            .any(|i| i.game_dir == c.game_dir && i.id == c.id)
+                    });
                 } else {
                     for instance in &section_instances {
-                        if !list.iter().any(|c| c.game_dir == instance.game_dir) {
+                        if !list
+                            .iter()
+                            .any(|c| c.game_dir == instance.game_dir && c.id == instance.id)
+                        {
                             list.push(instance.clone());
                         }
                     }

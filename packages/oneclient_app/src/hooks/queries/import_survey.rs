@@ -15,7 +15,7 @@ pub struct ImportSurveyQuery {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImportSurveyKeys {
-    game_dirs: Vec<std::path::PathBuf>,
+    instances: Vec<(std::path::PathBuf, String)>,
     sizes: bool,
 }
 
@@ -49,7 +49,10 @@ pub fn use_import_survey(
     sorted.sort_by(|a, b| a.game_dir.cmp(&b.game_dir).then(a.id.cmp(&b.id)));
     use_query(Query::new(
         ImportSurveyKeys {
-            game_dirs: sorted.iter().map(|i| i.game_dir.clone()).collect(),
+            instances: sorted
+                .iter()
+                .map(|i| (i.game_dir.clone(), i.id.clone()))
+                .collect(),
             sizes,
         },
         ImportSurveyQuery { instances: sorted },
@@ -113,7 +116,10 @@ pub fn feature_support(
     query: &UseQuery<FeatureSupportQuery>,
     instance: &ExternalInstance,
 ) -> Option<FeatureSupport> {
-    super::state::settled_or_loading(query)?
+    query
+        .read()
+        .state()
+        .ok()?
         .get(&(
             instance.mc_version.clone(),
             instance.loader,

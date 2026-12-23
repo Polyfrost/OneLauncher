@@ -17,6 +17,7 @@ mod bring;
 mod card;
 mod frame;
 mod instances;
+mod mod_warning;
 pub(crate) mod plan;
 mod poster;
 mod source;
@@ -56,7 +57,7 @@ pub(crate) use sources::{import_sources, onboarding_sources};
 #[derive(Clone)]
 pub(crate) struct ImportCtx {
     pub(crate) sources: Vec<ExternalDetection>,
-    pub(crate) items: Vec<ClusterBundles>,
+    pub(crate) items: std::sync::Arc<[ClusterBundles]>,
     pub(crate) plan: State<ImportPlan>,
     pub(crate) direction: State<Option<f32>>,
     pub(crate) menu: State<Option<ImportKey>>,
@@ -79,7 +80,7 @@ pub(crate) struct ImportCtx {
     pub(crate) counts: Option<ImportSurvey>,
     /// The same, measured
     pub(crate) sizes: Option<ImportSurvey>,
-    pub(crate) names: Vec<(ImportKey, String)>,
+    pub(crate) names: std::sync::Arc<[(ImportKey, String)]>,
     /// OneClient's versions and the scan are in
     pub(crate) ready: bool,
 }
@@ -223,7 +224,7 @@ impl Component for OnboardingImport {
                 .collect(),
             sources,
             ready: scanned && !items.is_empty(),
-            items,
+            items: items.into(),
             plan,
             direction: ui.direction,
             menu: ui.menu,

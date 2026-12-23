@@ -177,19 +177,6 @@ pub(crate) fn merge_target<'a>(
         .max_by_key(|cb| version_parts(&cb.cluster.mc_version))
 }
 
-/// The launchers most players come from; everything else waits on the
-/// "Don't see your launcher?" page
-pub(crate) fn is_featured(launcher: ExternalLauncher) -> bool {
-    matches!(
-        launcher,
-        ExternalLauncher::Lunar
-            | ExternalLauncher::Dawn
-            | ExternalLauncher::ModrinthApp
-            | ExternalLauncher::Prism
-            | ExternalLauncher::MinecraftLauncher
-    )
-}
-
 pub(crate) fn newest_of(detection: &ExternalDetection) -> Option<i64> {
     detection
         .instances

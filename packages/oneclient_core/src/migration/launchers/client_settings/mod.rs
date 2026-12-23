@@ -142,15 +142,6 @@ pub fn keep_profiles(profiles: &mut Vec<SettingsProfile>, wanted: &[String]) {
     }
 }
 
-/// Writes `profiles` into the OneConfig files of `game_dir`
-pub async fn apply(
-    profiles: &[SettingsProfile],
-    game_dir: &Path,
-    mc_version: &str,
-) -> crate::LauncherResult<AppliedSettings> {
-    oneconfig::write(profiles, game_dir, mc_version).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,7 +233,8 @@ mod tests {
         hand_over(launcher, &profiles, Path::new(&to), &version)
             .await
             .unwrap();
-        let applied = apply(&profiles, Path::new(&to), &version).await.unwrap();
+        let plan = oneconfig::plan(&profiles, &version);
+        let applied = oneconfig::execute(&plan, Path::new(&to)).await.unwrap();
         println!("{applied:#?}");
     }
 }

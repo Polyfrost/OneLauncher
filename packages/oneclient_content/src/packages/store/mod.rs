@@ -13,6 +13,7 @@ pub use gc::{
     GcReport, collect_unused_artifacts, evict_if_unused, find_unreferenced_files,
     remove_unreferenced_files,
 };
+pub(crate) use link::unlink_materialized;
 pub use link::{
     LiveSync, drop_unmanaged_mod, link_or_copy, materialize_file, materialized_root, remove_entry,
     sharing_cluster_ids, sharing_with, sweep_staging_files, try_link_materialized,

@@ -12,8 +12,7 @@ use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::view::onboarding::{
-    choice_row_sized, onboarding_illustration, onboarding_slide, step_heading,
-    use_onboarding_flow,
+    choice_row_sized, onboarding_illustration, onboarding_slide, step_heading, use_onboarding_flow,
 };
 
 fn migrated_categories(source: &[SourceInstance]) -> Vec<String> {

@@ -373,7 +373,7 @@ fn largest_other(
         else {
             continue;
         };
-        let size = sizes.get(&key(&location)).copied().unwrap_or(0);
+        let size = sizes.get(&location).copied().unwrap_or(0);
         match by_name
             .iter_mut()
             .find(|(n, _)| n.eq_ignore_ascii_case(&name))
@@ -592,6 +592,33 @@ mod tests {
             ..GameLayout::default()
         };
         instance
+    }
+
+    #[test]
+    fn other_file_sizes_use_the_same_spelling_as_the_walk() {
+        let tmp = tempfile_dir();
+        let mut instance = lunar_profile(tmp.path(), "a");
+        instance.game_dir = tmp.path().join("alias/../game");
+        std::fs::create_dir_all(tmp.path().join("alias")).unwrap();
+        let file = instance.game_dir.join("recording.bin");
+        touch(file.clone());
+        let sizes = HashMap::from([(file, 10)]);
+        assert_eq!(
+            largest_other(&[instance], &sizes),
+            [("recording.bin".to_string(), 10)]
+        );
+    }
+
+    #[test]
+    fn other_files_exclude_pending_and_applied_client_imports() {
+        let tmp = tempfile_dir();
+        let instance = lunar_profile(tmp.path(), "a");
+        let dir = instance.game_dir.join("oneclient");
+        touch(dir.join("client-import/lunar.json"));
+        touch(dir.join("client-import/applied/old.json"));
+        assert!(Part::Other.locations(&instance).is_empty());
+        touch(dir.join("keep.txt"));
+        assert_eq!(Part::Other.locations(&instance), [dir.join("keep.txt")]);
     }
 
     #[test]

@@ -214,7 +214,23 @@ fn other_entries(instance: &ExternalInstance) -> Vec<PathBuf> {
             {
                 continue;
             }
-            found.push(entry.path());
+            if super::import::is_handoff_parent(&name) && entry.path().is_dir() {
+                if let Ok(children) = std::fs::read_dir(entry.path()) {
+                    found.extend(
+                        children
+                            .flatten()
+                            .filter(|child| {
+                                !super::import::is_handoff(
+                                    Path::new(&name),
+                                    &child.file_name().to_string_lossy(),
+                                )
+                            })
+                            .map(|child| child.path()),
+                    );
+                }
+            } else {
+                found.push(entry.path());
+            }
         }
     };
     if let Some(shared) = &instance.layout.shared_dir {

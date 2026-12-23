@@ -121,6 +121,7 @@ pub(super) fn from_glfw(code: i64) -> Option<String> {
 }
 
 /// `key.keyboard.v` → GLFW's code for it, the inverse of [`from_glfw`]
+#[cfg(test)]
 pub(super) fn to_glfw(name: &str) -> Option<i64> {
     (1..=348).find(|code| from_glfw(*code).as_deref() == Some(name))
 }

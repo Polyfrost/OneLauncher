@@ -712,8 +712,16 @@ mod tests {
                         "1 new instance".to_string()
                     ),
                     (
+                        "solo".into(),
+                        "OneClient features requested · availability unconfirmed".into()
+                    ),
+                    (
                         "From Prism Launcher (PrismLauncher-2)".to_string(),
                         "2 new instances".to_string()
+                    ),
+                    (
+                        "2 instances".into(),
+                        "OneClient features requested · availability unconfirmed".into()
                     ),
                 ]
             );
@@ -756,7 +764,9 @@ mod tests {
                 vec![
                     "lunar-12111 → into OneClient 1.21.11",
                     "From Lunar Client → 1 new instance",
+                    "hoplite → OneClient features requested · availability unconfirmed",
                     "From Prism Launcher → 1 new instance",
+                    "fo → OneClient features requested · availability unconfirmed",
                     "Left behind from Prism Launcher → Screenshots",
                 ]
             );

@@ -918,7 +918,7 @@ pub(crate) fn bundle_blurb<'a>(
 
 fn update_picked(
     mut wizard: Wizard,
-    target: Option<PathBuf>,
+    target: Option<(PathBuf, String)>,
     defaults: &HashSet<String>,
     change: impl FnOnce(&mut HashSet<String>),
 ) {

@@ -593,7 +593,7 @@ impl Component for OnboardingBundlePicker {
             ))
             .child(onboarding_nav(
                 Some(back),
-                Route::OnboardingBundles {},
+                Route::OnboardingPreferences {},
                 bundles_loaded,
             ))
     }

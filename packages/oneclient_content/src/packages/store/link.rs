@@ -215,6 +215,16 @@ pub async fn try_unlink_materialized(
     file_name: &str,
     db: &DbPool,
 ) -> LiveSync {
+    unlink_materialized(cluster, content_type, file_name, db, None).await
+}
+
+pub(crate) async fn unlink_materialized(
+    cluster: &ClusterRow,
+    content_type: ContentType,
+    file_name: &str,
+    db: &DbPool,
+    expected_hash: Option<&str>,
+) -> LiveSync {
     if !content_type.reloads_in_game() && session_owns(cluster, db).await {
         tracing::debug!(
             file = file_name,
@@ -245,6 +255,25 @@ pub async fn try_unlink_materialized(
     }
 
     let path = root.join(&relative);
+    // A player can replace a feature file under the same name between launches.
+    // Relinquish the stale entry so the next sync sees their replacement.
+    if let Some(hash) = expected_hash {
+        if !loaded
+            .entries
+            .iter()
+            .any(|entry| entry.path == relative && entry.hash == hash)
+        {
+            return LiveSync::Skipped;
+        }
+        if !polyio::sha1_file(&path)
+            .await
+            .is_ok_and(|disk| polyio::normalize_hash(&disk) == hash)
+        {
+            loaded.entries.retain(|entry| entry.path != relative);
+            manifest::save(&root, manifest_name, &loaded).await;
+            return LiveSync::Skipped;
+        }
+    }
     if let Err(err) = remove_entry(&path).await {
         tracing::debug!(
             file = file_name,

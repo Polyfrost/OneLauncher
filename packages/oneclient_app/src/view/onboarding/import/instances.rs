@@ -975,6 +975,22 @@ pub(crate) fn tally_text(source: &SourcePlan, bytes: Option<u64>, client: bool) 
 pub(crate) fn instances_note(ctx: &ImportCtx, source: &SourcePlan) -> Element {
     let client = source.launcher.kind() == SourceKind::Client;
     let tally = super::frame::note_line(IconType::InfoCircle, tally(ctx, source, client), None);
+    let tally = if source.selected().any(|(key, pick)| {
+        pick.main.is_none()
+            && !pick.features
+            && super::plan::features_possible(ctx.support.get(key))
+    }) {
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .child(tally)
+            .child(super::bring::warning_line(
+                t("oneclient.onboarding.import.features_off").to_string(),
+            ))
+            .into_element()
+    } else {
+        tally
+    };
     let Some(toast) = ctx.toast.read().clone() else {
         return tally;
     };

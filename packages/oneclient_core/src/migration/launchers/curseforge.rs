@@ -34,11 +34,12 @@ pub fn default_roots() -> Vec<PathBuf> {
     roots.extend(storage_root());
     if let Some(dirs) = directories::BaseDirs::new() {
         let home = dirs.home_dir();
-        #[cfg(target_os = "macos")]
-        roots.push(home.join("Documents/curseforge/minecraft"));
-        #[cfg(not(target_os = "macos"))]
-        roots.push(home.join("curseforge").join("minecraft"));
-        #[cfg(target_os = "linux")]
+        roots.push(home.join("curseforge/minecraft"));
+        if let Some(user) = directories::UserDirs::new()
+            && let Some(documents) = user.document_dir()
+        {
+            roots.push(documents.join("curseforge/minecraft"));
+        }
         roots.push(home.join("Documents/curseforge/minecraft"));
     }
     let mut unique: Vec<PathBuf> = Vec::new();
@@ -73,13 +74,13 @@ fn storage_root() -> Option<PathBuf> {
     ];
     candidates.iter().find_map(|file| {
         let text = std::fs::read_to_string(file).ok()?;
-        let storage: Value = serde_json::from_str(&text).ok()?;
+        let storage: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
         let settings = match &storage["minecraft-settings"] {
             Value::String(inner) => serde_json::from_str::<Value>(inner).ok()?,
             other => other.clone(),
         };
         let root = settings["minecraftRoot"].as_str()?;
-        Some(super::tidy_path(root)).filter(|dir| dir.is_dir())
+        Some(super::tidy_path(root)).filter(|dir| looks_like_root(dir))
     })
 }
 

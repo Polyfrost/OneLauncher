@@ -59,6 +59,82 @@ pub struct UnpublishedCheck {
     pub unconfirmed: usize,
 }
 
+/// Advisory only. This list is separate from optional improvements and publication checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportBadModCheck {
+    pub names: Vec<String>,
+    /// False when a list, file or provider could not be checked.
+    pub complete: bool,
+}
+
+pub async fn check_import_bad_mods(
+    state: &Arc<LauncherState>,
+    instance: &ExternalInstance,
+) -> ImportBadModCheck {
+    let mut result = ImportBadModCheck {
+        names: Vec::new(),
+        complete: true,
+    };
+    if !instance.loader.is_modded() {
+        return result;
+    }
+    let root = instance.content_dir(ContentType::Mod);
+    let (mut files, read_all) = super::import::list_mods_checked(&root).await;
+    files.retain(|file| file.active_for(instance));
+    result.complete = read_all;
+    if files.is_empty() {
+        return result;
+    }
+    let (jars, hashed_all) = super::import::hash_mod_files_checked(files).await;
+    let content = state.services.content();
+    let Ok(list) = oneclient_content::packages::fetch_bad_mods(&content).await else {
+        return ImportBadModCheck::default();
+    };
+    let (found, identified) = identify(&jars, &content).await;
+    result.complete &= hashed_all && identified;
+    let needs_authors = list.has_name_only_entries();
+    let projects = if needs_authors {
+        fetch_projects(&found, &content).await
+    } else {
+        HashMap::new()
+    };
+    collect_bad_mods(&mut result, &list, &jars, &found, &projects);
+    result
+}
+
+fn collect_bad_mods(
+    result: &mut ImportBadModCheck,
+    list: &BadModList,
+    jars: &[ModJar],
+    found: &ProviderVersionLookup,
+    projects: &HashMap<(ProviderId, String), ProjectDetail>,
+) {
+    let needs_authors = list.has_name_only_entries();
+    for jar in jars {
+        let hit = found.get(&jar.hash);
+        let project = hit
+            .and_then(|(provider, version)| projects.get(&(*provider, version.project_id.clone())));
+        if needs_authors && hit.is_some() && project.is_none() {
+            result.complete = false;
+        }
+        let entry = list
+            .find(&jar.hash)
+            .or_else(|| {
+                hit.and_then(|(provider, version)| {
+                    list.find_project(*provider, &version.project_id)
+                })
+            })
+            .or_else(|| project.and_then(|p| list.find_by_name_and_author(p)));
+        if let Some(entry) = entry {
+            result
+                .names
+                .push(entry.name.clone().unwrap_or_else(|| file_name(jar)));
+        }
+    }
+    result.names.sort();
+    result.names.dedup();
+}
+
 #[tracing::instrument(skip_all, fields(instances = instances.len()))]
 pub async fn screen_instances(
     state: &Arc<LauncherState>,
@@ -444,6 +520,68 @@ mod tests {
             hash: format!("sha-{name}"),
             cf_fingerprint: None,
         }
+    }
+
+    #[tokio::test]
+    async fn fabric_warnings_ignore_hidden_jars_and_zip_archives() {
+        let temp = polyio::tempdir().await.unwrap();
+        let root = temp.dir_path();
+        let mut instance = ExternalInstance::blank(
+            super::super::ExternalLauncher::Prism,
+            "a",
+            "A",
+            root.to_path_buf(),
+            "1.21.1",
+        );
+        instance.loader = GameLoader::Fabric;
+        for file in ["on.jar", ".hidden.jar", "unused.zip", "off.jar.disabled"] {
+            std::fs::write(root.join(file), file).unwrap();
+        }
+        let mut files = list_mods_in(root).await;
+        files.retain(|file| file.active_for(&instance));
+        assert_eq!(files.len(), 1);
+        assert_eq!(hash_mod_files(files).await[0].name, "on.jar");
+    }
+
+    #[tokio::test]
+    async fn bad_mod_warnings_use_active_files_and_keep_partial_results() {
+        let temp = polyio::tempdir().await.unwrap();
+        let root = temp.dir_path();
+        let mut instance = ExternalInstance::blank(
+            super::super::ExternalLauncher::Lunar,
+            "a",
+            "A",
+            root.to_path_buf(),
+            "1.8.9",
+        );
+        instance.loader = GameLoader::Forge;
+        for file in [
+            "on.jar",
+            "off.jar.disabled",
+            "1.8.9/legacy.jar",
+            "1.12.2/other.jar",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, file).unwrap();
+        }
+        let mut files = list_mods_in(root).await;
+        files.retain(|file| file.active_for(&instance));
+        let jars = hash_mod_files(files).await;
+        assert_eq!(jars.len(), 2);
+        assert!(
+            jars.iter()
+                .all(|jar| jar.name == "on.jar" || jar.name == "1.8.9/legacy.jar")
+        );
+        let list: BadModList = serde_json::from_value(serde_json::json!({"bad-mods":[
+            {"hash":jars[0].hash,"name":"Confirmed"},
+            {"name":jars[1].name,"author":"Unknown"}
+        ]}))
+        .unwrap();
+        let mut result = ImportBadModCheck::default();
+        collect_bad_mods(&mut result, &list, &jars, &HashMap::new(), &HashMap::new());
+        assert_eq!(result.names, ["Confirmed"]);
+        assert!(!result.complete);
     }
 
     #[test]

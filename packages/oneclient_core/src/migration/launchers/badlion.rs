@@ -43,10 +43,15 @@ pub fn default_root() -> Option<PathBuf> {
 }
 
 pub fn looks_like_root(root: &Path) -> bool {
-    root.join(DATA_DIR).is_dir()
+    (root.join(DATA_DIR).is_dir()
         && (root.join(CONFIG).is_file()
             || root.join("versions.dat").is_file()
-            || root.join("logs").is_dir())
+            || root.join("logs").is_dir()))
+        || (root.join(CONFIG).is_file()
+            && root.join(LAUNCHER_LOGS).is_dir()
+            && root
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Badlion Client")))
 }
 
 /// When a version was last played and for how long, in seconds
@@ -95,15 +100,17 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
             }
         }
     }
-    let mut entries = polyio::read_dir(root.join(DATA_DIR)).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(version) = name.strip_suffix(".jar")
-            && super::version_json::looks_like_game_version(version)
-            && !versions.contains_key(version)
-        {
-            let last = super::modified_secs(&entry.path()).await;
-            versions.insert(version.to_string(), Played { last, total: 0 });
+    if root.join(DATA_DIR).is_dir() {
+        let mut entries = polyio::read_dir(root.join(DATA_DIR)).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(version) = name.strip_suffix(".jar")
+                && super::version_json::looks_like_game_version(version)
+                && !versions.contains_key(version)
+            {
+                let last = super::modified_secs(&entry.path()).await;
+                versions.insert(version.to_string(), Played { last, total: 0 });
+            }
         }
     }
     let game_log = game_dir.join(GAME_LOG);
@@ -294,7 +301,9 @@ mod tests {
         let root = dir.dir_path().join("Badlion Client");
         let mc = dir.dir_path().join("custom");
         polyio::create_dir_all(&mc).await.unwrap();
-        polyio::create_dir_all(root.join(DATA_DIR)).await.unwrap();
+        polyio::create_dir_all(root.join(LAUNCHER_LOGS))
+            .await
+            .unwrap();
         write(
             root.join(CONFIG),
             serde_json::json!({

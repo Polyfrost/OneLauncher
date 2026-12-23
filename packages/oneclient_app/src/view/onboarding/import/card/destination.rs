@@ -20,7 +20,7 @@ pub(super) struct Destination {
     pub(super) plan: State<ImportPlan>,
     pub(super) menu: State<Option<ImportKey>>,
     pub(super) toast: State<Option<Toast>>,
-    pub(super) names: Vec<(ImportKey, String)>,
+    pub(super) names: std::sync::Arc<[(ImportKey, String)]>,
 }
 
 impl Component for Destination {
@@ -51,7 +51,7 @@ impl Component for Destination {
 
         // Below the card when it fits above the tally and Back/Next, else
         // above it; never past the window's sides
-        let (offset_x, offset_y) = match (*trigger_area.read(), *list_area.read()) {
+        let (offset_x, offset_y) = match (*trigger_area.peek(), *list_area.read()) {
             (Some(trigger), Some(list)) => {
                 let window = window_logical_size();
                 let below = window.height - bottom_reserve() - trigger.max_y();

@@ -326,7 +326,10 @@ impl FeaturesView {
         // own words return once it clears
         match self.busy {
             Some(Busy::Game) => {
-                return tf("oneclient.cluster.settings.features.close_game", &[&self.name]);
+                return tf(
+                    "oneclient.cluster.settings.features.close_game",
+                    &[&self.name],
+                );
             }
             Some(Busy::Content) => {
                 return t("oneclient.cluster.settings.features.wait_content").to_owned();
@@ -387,8 +390,11 @@ impl Component for FeaturesView {
             None
         } else {
             self.busy.map(|busy| match busy {
-                Busy::Game => tf("oneclient.cluster.settings.features.close_game", &[&self.name])
-                    .into_boxed_str(),
+                Busy::Game => tf(
+                    "oneclient.cluster.settings.features.close_game",
+                    &[&self.name],
+                )
+                .into_boxed_str(),
                 Busy::Content => t("oneclient.cluster.settings.features.wait_content").into(),
             })
         };

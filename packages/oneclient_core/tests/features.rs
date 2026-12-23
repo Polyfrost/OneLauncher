@@ -140,6 +140,73 @@ fn hash(file: &BundleFile) -> &str {
 }
 
 #[tokio::test]
+async fn replacing_a_feature_jar_by_name_survives_disable_and_resync() {
+    use oneclient_content::packages::store::manifest::{
+        self, MODS_MANIFEST_NAME, ManifestEntry, MaterializedManifest,
+    };
+
+    let _fixtures = FIXTURES.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = instance(
+        &state,
+        "Replacement",
+        GameLoader::Fabric,
+        ClusterKind::Modded,
+    )
+    .await;
+    let shipped = cached_mod(&state, "added.jar", b"feature bytes").await;
+    bundle(&state, vec![shipped.clone()]).await;
+    features::enable(&state, cluster.id, BundleSelection::Defaults)
+        .await
+        .unwrap();
+
+    let dir = cluster.dir().unwrap();
+    let file = dir.join(&shipped.path);
+    tokio::fs::create_dir_all(file.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&file, b"feature bytes").await.unwrap();
+    let entry = ManifestEntry {
+        path: shipped.path.clone(),
+        hash: hash(&shipped).to_owned(),
+        stamp: None,
+    };
+    manifest::save(
+        &dir,
+        MODS_MANIFEST_NAME,
+        &MaterializedManifest::new(cluster.id, vec![entry]),
+    )
+    .await;
+    write_zip(
+        &file,
+        &[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"replacement","version":"1.0.0"}"#,
+        )],
+    )
+    .await;
+    let replacement = tokio::fs::read(&file).await.unwrap();
+    features::disable(&state, cluster.id).await.unwrap();
+    assert_eq!(tokio::fs::read(&file).await.unwrap(), replacement);
+    assert!(
+        !manifest::load(&dir, MODS_MANIFEST_NAME)
+            .await
+            .unwrap()
+            .contains(&shipped.path)
+    );
+    oneclient_core::game::sync_cluster_mods(&state, cluster.id).await;
+    assert_eq!(tokio::fs::read(&file).await.unwrap(), replacement);
+    let linked = artifact::get_cluster_artifact(
+        &state.services.db,
+        cluster.id,
+        &polyio::sha1_bytes(&replacement),
+    )
+    .await
+    .unwrap();
+    assert!(linked.is_some());
+}
+
+#[tokio::test]
 async fn turning_features_offline_off_preserves_preexisting_links_and_edited_files() {
     let _fixtures = FIXTURES.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();

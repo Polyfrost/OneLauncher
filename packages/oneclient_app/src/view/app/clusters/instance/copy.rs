@@ -123,6 +123,11 @@ pub fn footer_note(picks: &Picks) -> String {
             ),
             None => t("oneclient.clusters.instance.copy.note.version.none").to_string(),
         },
+        Step::Bundles
+            if picks.improving && picks.bundles.loaded && picks.bundles.taken_count() == 0 =>
+        {
+            t("oneclient.onboarding.import.features_off").to_string()
+        }
         Step::Bundles if picks.improving => screening_note(picks),
         Step::Bundles => {
             let taken = picks.bundles.taken_count();
@@ -157,9 +162,6 @@ pub fn footer_note(picks: &Picks) -> String {
             }
         },
         Step::ImportMode => match picks.import_mode {
-            ImportMode::AsIs if picks.choice == TypeChoice::Modpack => {
-                t("oneclient.clusters.instance.copy.note.import_mode.as_is_modpack").to_string()
-            }
             ImportMode::AsIs => {
                 t("oneclient.clusters.instance.copy.note.import_mode.as_is").to_string()
             }

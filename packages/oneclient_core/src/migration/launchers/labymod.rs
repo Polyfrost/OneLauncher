@@ -55,6 +55,16 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     let Some(file) = super::read_json_file(&root.join(INSTANCES)).await else {
         return Ok(None);
     };
+    // SKLauncher 4 also uses instances.json. Only claim LabyMod's component lists.
+    let Some(entries) = file["instances"].as_array() else {
+        return Ok(None);
+    };
+    if !entries
+        .iter()
+        .any(|entry| entry["uid"].is_string() && entry["components"].is_array())
+    {
+        return Ok(None);
+    }
     let config = super::read_json_file(&root.join(CONFIG))
         .await
         .unwrap_or(Value::Null);
@@ -86,7 +96,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         groups: &groups,
     };
     let mut instances = Vec::new();
-    for entry in file["instances"].as_array().into_iter().flatten() {
+    for entry in entries {
         if let Some(instance) = read_instance(entry, &source).await {
             instances.push(instance);
         }
@@ -150,7 +160,14 @@ async fn read_instance(entry: &Value, source: &Source<'_>) -> Option<ExternalIns
     };
 
     let raw_version = component(entry, "net.minecraft")?["version"].as_str()?;
-    let mc_version = resolve_latest(raw_version, &game_dir).await?;
+    // Separate instances can share the launcher's version manifest.
+    let mc_version = match resolve_latest(raw_version, &game_dir).await {
+        Some(version) => version,
+        None if game_dir != source.shared_game_dir => {
+            resolve_latest(raw_version, source.shared_game_dir).await?
+        }
+        None => return None,
+    };
 
     let mut instance = ExternalInstance::blank(
         ExternalLauncher::LabyMod,
@@ -313,13 +330,17 @@ mod tests {
         write(mc.join("labymod-neo/fabric/1.21.10/mods/zoom.jar"), "x").await;
         write(mc.join("labymod-neo/tokens.json"), "secret").await;
         write(
-            separate.join("versions/version_manifest_v2.json"),
+            mc.join("versions/version_manifest_v2.json"),
             r#"{"latest":{"release":"1.21.10","snapshot":"25w45a"}}"#,
         )
         .await;
         write(root.join("launchercache/instance-icons/a91f.png"), "png").await;
 
-        let detection = detect_at(&root).await.unwrap().unwrap();
+        let detection = super::super::detect_folder(root.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detection.launcher, ExternalLauncher::LabyMod);
         assert_eq!(detection.instances.len(), 2);
 
         let laby = &detection.instances[0];

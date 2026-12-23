@@ -384,6 +384,10 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
         .max()
         .unwrap_or_default();
     let mut lines: Vec<Element> = Vec::new();
+    if shown.contains(&Part::Mods) && source.parts.contains(Part::Mods) {
+        let (_, own) = super::picked_instances(&ctx.plan.read(), ctx.detection(&source.id));
+        lines.push(super::mod_warning::ModWarning(own).into_element());
+    }
     for part in list_order(&shown) {
         let finding = survey.get(part).cloned();
         let bytes = size_of(part);
@@ -661,7 +665,7 @@ impl Component for DiskWarning {
     }
 }
 
-fn warning_line(text: String) -> Element {
+pub(super) fn warning_line(text: String) -> Element {
     rect()
         .horizontal()
         .margin(Gaps::new(10., 0., 0., 0.))

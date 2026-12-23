@@ -251,7 +251,7 @@ impl Component for CreateInstanceModal {
                 let path = picks.modpack_file.clone()?;
                 let choices = pack_choices(
                     picks.import_screening.as_deref().unwrap_or_default(),
-                    kept.get(&path).cloned(),
+                    kept.get(&(path.clone(), String::new())).cloned(),
                 );
                 Some(Finish::Pack(path, choices))
             } else {

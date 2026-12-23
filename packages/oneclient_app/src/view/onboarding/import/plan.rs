@@ -495,12 +495,12 @@ pub(crate) fn default_source_plan(
 
     if selected.is_empty() {
         if client {
-            // Nothing played lately: the most recently played one
+            // Keep the first card on ties, especially when no play history is available.
             if let Some(latest) = detection
                 .instances
                 .iter()
                 .filter(|i| usable(i))
-                .max_by_key(|i| i.hints.last_played.unwrap_or(0))
+                .min_by_key(|i| std::cmp::Reverse(i.hints.last_played))
             {
                 selected.insert(import_key(latest));
             }
@@ -532,10 +532,7 @@ pub(crate) fn default_source_plan(
             let pick = InstancePick {
                 selected: selected.contains(&key) && importable(instance),
                 main,
-                // A client's own version kept as an instance of its own
-                // keeps the client-style features it had; anything from a
-                // launcher stays as the player set it up
-                features: client && instance.hints.client_profile,
+                features: true,
             };
             (key, pick)
         })
@@ -783,6 +780,17 @@ mod tests {
     }
 
     #[test]
+    fn client_without_play_history_defaults_to_the_first_available_card() {
+        let mut d = lunar();
+        for instance in &mut d.instances {
+            instance.hints.last_played = None;
+        }
+        let plan = default_source_plan(&d, &items(), &HashSet::new(), Stage::Source, NOW);
+        assert_eq!(plan.selected_count(), 1);
+        assert!(pick(&plan, &d, "lunar-262").selected);
+    }
+
+    #[test]
     fn a_clients_versions_become_oneclients_own_one_per_version() {
         let d = lunar();
         let plan = default_source_plan(&d, &items(), &HashSet::new(), Stage::Source, NOW);
@@ -804,7 +812,7 @@ mod tests {
         }
         // Modpacks: only recent ones, never ones not downloaded
         assert!(pick(&plan, &d, "hoplite").selected);
-        assert!(!pick(&plan, &d, "hoplite").features);
+        assert!(pick(&plan, &d, "hoplite").features);
         assert!(!pick(&plan, &d, "event").selected);
         assert!(!pick(&plan, &d, "wynncraft").selected);
         assert!(!pick(&plan, &d, "liteloader").selected);
@@ -822,14 +830,12 @@ mod tests {
             "not played in months"
         );
         assert_eq!(pick(&plan, &d, "fabulously-optimized").main, None);
-        assert!(!pick(&plan, &d, "fabulously-optimized").features);
-        // A launcher's vanilla install is an instance of its own too, as it
-        // was set up: no main version, no OneClient features
+        assert!(pick(&plan, &d, "fabulously-optimized").features);
         let survival = pick(&plan, &d, "survival");
         assert!(survival.selected);
         assert_eq!(survival.main, None);
-        assert!(!survival.features);
-        assert!(plan.picks.values().all(|p| p.main.is_none() && !p.features));
+        assert!(survival.features);
+        assert!(plan.picks.values().all(|p| p.main.is_none() && p.features));
 
         // Nothing played lately: everything that can come, comes
         let p = ExternalLauncher::Prism;
@@ -1088,6 +1094,7 @@ mod tests {
         let lid = plan.open_source(&l, &items, Stage::Source, NOW);
         plan.choose_first(Some(lid.clone()));
         let pid = plan.open_source(&p, &items, Stage::Another, NOW);
+        plan.set_features(&pid, &key_of(&p, "survival"), false);
         // Badlion 1.8.9 as an instance of its own, with features
         plan.set_selected(&lid, &key_of(&l, "badlion-189"), true);
         plan.source_mut(&lid)
@@ -1140,11 +1147,9 @@ mod tests {
             .unwrap();
         assert!(badlion.features.is_some() && !badlion.features_confirmed);
         assert!(job("badlion-189").parts.contains(Part::Mods));
-        assert!(
-            job("hoplite").features.is_none(),
-            "a modpack stays as it was"
-        );
+        assert_eq!(job("hoplite").features, Some(BundleSelection::Defaults));
         assert!(job("atm9").features.is_none());
+        assert!(job("survival").features.is_none());
         assert!(
             job("fabulously-optimized")
                 .parts

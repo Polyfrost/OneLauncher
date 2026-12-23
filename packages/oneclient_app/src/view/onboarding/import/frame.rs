@@ -138,29 +138,48 @@ fn faded_scroll(content: Element, controller: Option<ScrollController>) -> Rect 
         Some(controller) => scroll.scroll_controller(controller),
         None => scroll,
     };
-    {
+    rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .child(scroll)
+        .child(BottomFade {
+            visible: more,
+            page,
+        })
+}
+
+#[derive(PartialEq)]
+struct BottomFade {
+    visible: State<bool>,
+    page: Color,
+}
+
+impl Component for BottomFade {
+    fn render(&self) -> impl IntoElement {
+        if !*self.visible.read() {
+            return rect()
+                .position(Position::new_absolute().left(0.).bottom(0.))
+                .width(Size::px(0.))
+                .height(Size::px(0.))
+                .interactive(false)
+                .into_element();
+        }
         rect()
+            .position(Position::new_absolute().left(0.).bottom(0.))
+            .layer(Layer::Relative(6))
+            .interactive(false)
             .width(Size::fill())
-            .height(Size::fill())
-            .child(scroll)
-            .maybe_child(more().then(|| {
-                rect()
-                    .position(Position::new_absolute().left(0.).bottom(0.))
-                    .layer(Layer::Relative(6))
-                    .interactive(false)
-                    .width(Size::fill())
-                    .height(Size::px(28.))
-                    .padding(Gaps::new(0., SCROLL_GUTTER, 0., 0.))
-                    .child(
-                        rect().width(Size::fill()).height(Size::fill()).background(
-                            LinearGradient::new()
-                                .angle(0.0)
-                                .stop((page.with_a(0), 0.))
-                                .stop((page, 100.)),
-                        ),
-                    )
-                    .into_element()
-            }))
+            .height(Size::px(28.))
+            .padding(Gaps::new(0., SCROLL_GUTTER, 0., 0.))
+            .child(
+                rect().width(Size::fill()).height(Size::fill()).background(
+                    LinearGradient::new()
+                        .angle(0.0)
+                        .stop((self.page.with_a(0), 0.))
+                        .stop((self.page, 100.)),
+                ),
+            )
+            .into_element()
     }
 }
 
@@ -509,5 +528,79 @@ impl Component for Crumb {
                 .maybe(focus() == Focus::Keyboard, |el| el.border(focus_ring()));
         }
         crumb
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    use freya_testing::prelude::{PlatformEvent, TestingRunner, WheelEventName};
+
+    use super::*;
+
+    #[derive(PartialEq)]
+    struct InteractiveCard {
+        on_press: EventHandler<()>,
+    }
+
+    impl Component for InteractiveCard {
+        fn render(&self) -> impl IntoElement {
+            let renders = use_consume::<Rc<Cell<usize>>>();
+            renders.set(renders.get() + 1);
+            let on_press = self.on_press.clone();
+            rect()
+                .width(Size::fill())
+                .height(Size::px(800.))
+                .on_press(move |_| on_press.call(()))
+        }
+    }
+
+    #[test]
+    fn faded_scroll_does_not_rerender_children_when_crossing_bottom_fade() {
+        fn app() -> impl IntoElement {
+            FadedScroll {
+                content: InteractiveCard {
+                    on_press: EventHandler::new(|()| {}),
+                }
+                .into_element(),
+            }
+        }
+
+        let (mut runner, renders) = TestingRunner::new(
+            app,
+            Size2D::new(400., 240.),
+            |runner| runner.provide_root_context(|| Rc::new(Cell::new(0usize))),
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 5);
+        let initial = renders.get();
+        assert!(initial >= 1);
+
+        let has_fade = |runner: &TestingRunner| {
+            runner
+                .find(|node, _| {
+                    let area = node.layout().area;
+                    ((area.height() - 28.).abs() < 0.5 && (area.min_y() - 212.).abs() < 0.5)
+                        .then_some(())
+                })
+                .is_some()
+        };
+        assert!(has_fade(&runner));
+
+        let wheel = |delta_y| PlatformEvent::Wheel {
+            name: WheelEventName::Wheel,
+            source: WheelSource::Custom,
+            phase: TouchPhase::Moved,
+            scroll: (0., delta_y).into(),
+            cursor: (100., 100.).into(),
+        };
+        runner.send_event(wheel(-600.));
+        runner.poll_n(Duration::ZERO, 5);
+        assert!(!has_fade(&runner));
+        runner.send_event(wheel(300.));
+        runner.poll_n(Duration::ZERO, 5);
+        assert!(has_fade(&runner));
+        assert_eq!(renders.get(), initial);
     }
 }

@@ -230,7 +230,11 @@ mod tests {
         )
         .await;
 
-        let detection = detect_at(&root).await.unwrap().unwrap();
+        let detection = super::super::detect_folder(root.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detection.launcher, ExternalLauncher::SkLauncher);
         assert_eq!(detection.instances.len(), 1);
         let survival = &detection.instances[0];
         assert_eq!(survival.name, "Survival");

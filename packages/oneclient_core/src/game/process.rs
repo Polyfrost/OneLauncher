@@ -143,6 +143,24 @@ impl Drop for SyncGuard<'_> {
     }
 }
 
+pub struct FinishGuard<'a> {
+    games: &'a GameProcessManager,
+    cluster_id: i64,
+}
+
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        let mut finishing = self
+            .games
+            .finishing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = finishing.iter().position(|id| *id == self.cluster_id) {
+            finishing.swap_remove(at);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct GameProcessManager {
     inner: Mutex<HashMap<i64, GameProcess>>,
@@ -150,6 +168,7 @@ pub struct GameProcessManager {
     dirs: Mutex<HashMap<i64, PathBuf>>,
     syncs: Mutex<HashMap<i64, [PathBuf; 2]>>,
     natives: Mutex<HashMap<i64, PathBuf>>,
+    finishing: Mutex<Vec<i64>>,
     launching: tokio::sync::Mutex<()>,
     installing: tokio::sync::Mutex<()>,
 }
@@ -241,6 +260,24 @@ impl GameProcessManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&cluster_id);
+    }
+
+    pub fn begin_finishing(&self, cluster_id: i64) -> FinishGuard<'_> {
+        self.finishing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(cluster_id);
+        FinishGuard {
+            games: self,
+            cluster_id,
+        }
+    }
+
+    pub fn is_finishing(&self, cluster_id: i64) -> bool {
+        self.finishing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&cluster_id)
     }
 
     pub fn set_natives(&self, cluster_id: i64, dir: PathBuf) {
@@ -429,6 +466,24 @@ mod tests {
 
         games.remove(1);
         assert_eq!(games.claim_dir(2, shared, true), Ok(()));
+    }
+
+    #[test]
+    fn a_closed_game_is_finishing_until_its_last_guard_drops() {
+        let games = GameProcessManager::new();
+        games.set_stage(1, LaunchStage::Running);
+
+        let first = games.begin_finishing(1);
+        games.remove(1);
+        assert!(!games.is_active(1));
+        assert!(games.is_finishing(1));
+        assert!(!games.is_finishing(2));
+
+        let second = games.begin_finishing(1);
+        drop(first);
+        assert!(games.is_finishing(1));
+        drop(second);
+        assert!(!games.is_finishing(1));
     }
 
     #[test]

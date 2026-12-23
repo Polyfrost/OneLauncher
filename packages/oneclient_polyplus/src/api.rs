@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -22,9 +22,20 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 static CLIENT: LazyLock<Result<reqwest::Client, String>> =
     LazyLock::new(|| build_socket_client().map_err(|err| err.to_string()));
 
-type CachedTokens = HashMap<(String, Uuid), (String, Instant)>;
+type TokenSlot = Arc<Mutex<Option<(String, Instant)>>>;
 
-static TOKENS: LazyLock<Mutex<CachedTokens>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static TOKENS: LazyLock<StdMutex<HashMap<(String, Uuid), TokenSlot>>> =
+    LazyLock::new(StdMutex::default);
+
+fn token_slot(account: Uuid) -> TokenSlot {
+    Arc::clone(
+        TOKENS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((base_url(), account))
+            .or_default(),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -268,10 +279,10 @@ pub(crate) async fn token_for(
     account: &MinecraftAccount,
     stale: Option<&str>,
 ) -> Result<String, PlusError> {
-    let key = (base_url(), account.id);
-    let mut tokens = TOKENS.lock().await;
-    let cached = tokens
-        .get(&key)
+    let slot = token_slot(account.id);
+    let mut slot = slot.lock().await;
+    let cached = slot
+        .as_ref()
         .filter(|(token, _)| stale != Some(token.as_str()))
         .cloned();
     if let Some((token, issued)) = &cached
@@ -293,7 +304,7 @@ pub(crate) async fn token_for(
         },
         None => login(client()?, account).await?,
     };
-    tokens.insert(key, (token.clone(), Instant::now()));
+    *slot = Some((token.clone(), Instant::now()));
     Ok(token)
 }
 
@@ -312,10 +323,10 @@ pub async fn launch_token(account: &MinecraftAccount) -> Option<String> {
     }
 }
 
-pub(crate) async fn forget_token(account: Uuid) {
+pub(crate) fn forget_token(account: Uuid) {
     TOKENS
         .lock()
-        .await
+        .unwrap_or_else(PoisonError::into_inner)
         .retain(|(_, owner), _| *owner != account);
 }
 

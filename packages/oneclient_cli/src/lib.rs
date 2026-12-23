@@ -16,7 +16,7 @@ use oneclient_content::packages::SearchSort;
 use serde::{Deserialize, Serialize};
 
 pub use cli::CliCommand;
-pub use output::{Output, Reply};
+pub use output::{Output, Replies, Reply};
 pub use run::about::TermsCommand;
 pub use run::account::AccountCommand;
 pub use run::bisect::BisectCommand;

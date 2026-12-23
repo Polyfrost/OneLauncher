@@ -144,14 +144,21 @@ impl JavaRuntimeProvider for MojangRuntimeProvider {
         events: &EventBus,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<PathBuf> {
-        let root = paths::java_dir()?.join(polyio::sanitize_path(&package.name));
-        if root.exists() {
-            polyio::remove_dir_all(&root).await?;
-        }
+        let _installing = crate::install::INSTALLS.lock().await;
 
-        let result = install_files(package, &root, net, events, progress).await;
+        let java_dir = paths::java_dir()?;
+        let name = polyio::sanitize_path(&package.name);
+        let root = java_dir.join(&name);
+        let staging = java_dir.join(format!("{}.extracting", name.display()));
+        let _ = polyio::remove_dir_all(&staging).await;
+
+        let result = async {
+            install_files(package, &staging, &root, net, events, progress).await?;
+            crate::install::replace_install(&staging, &root).await
+        }
+        .await;
         if result.is_err() {
-            let _ = polyio::remove_dir_all(&root).await;
+            let _ = polyio::remove_dir_all(&staging).await;
         }
         result?;
 
@@ -171,6 +178,7 @@ impl JavaRuntimeProvider for MojangRuntimeProvider {
 
 async fn install_files(
     package: &JavaPackage,
+    staging: &Path,
     root: &Path,
     net: &RequestClient,
     events: &EventBus,
@@ -201,7 +209,7 @@ async fn install_files(
         let relative =
             contained(Path::new(""), Path::new(&path)).ok_or_else(|| malformed(package))?;
         match entry {
-            ManifestEntry::Directory => polyio::create_dir_all(root.join(&relative)).await?,
+            ManifestEntry::Directory => polyio::create_dir_all(staging.join(&relative)).await?,
             ManifestEntry::File {
                 executable,
                 downloads,
@@ -228,7 +236,7 @@ async fn install_files(
 
     futures_util::stream::iter(files.into_iter().map(Ok::<_, JavaError>))
         .try_for_each_concurrent(FILE_CONCURRENCY, |(relative, executable, raw)| {
-            let dest = root.join(relative);
+            let dest = staging.join(relative);
             let child = child.as_ref();
             let done = &done;
             async move {
@@ -262,8 +270,9 @@ async fn install_files(
         })
         .await?;
 
+    let link_base = if cfg!(windows) { staging } else { root };
     for (link, target) in links {
-        polyio::symlink_file(root.join(target), root.join(link)).await?;
+        polyio::symlink_file(link_base.join(target), staging.join(link)).await?;
     }
 
     Ok(())
@@ -325,6 +334,39 @@ const fn mojang_platform(os: HostOs, arch: HostArch) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_reinstall_keeps_the_existing_runtime() {
+        let java_dir = crate::install::tests::java_dir();
+        let name = "mojang-reinstall-21.0.7";
+        let existing = java_dir.join(name);
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("marker"), b"").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let package = JavaPackage {
+            download_url: format!("http://{addr}/manifest.json"),
+            name: name.to_string(),
+            java_version: vec![21],
+            vendor: JavaVendor::Mojang,
+            archive: HostTarget::CURRENT.archive(),
+            checksum: None,
+            size: None,
+        };
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let result = MojangRuntimeProvider
+            .install_package(&package, &net, &EventBus::new(tx), None)
+            .await;
+
+        assert!(result.is_err());
+        assert!(existing.join("marker").exists());
+        assert!(!java_dir.join(format!("{name}.extracting")).exists());
+        std::fs::remove_dir_all(&existing).unwrap();
+    }
 
     #[test]
     fn majors_come_from_the_leading_digits() {

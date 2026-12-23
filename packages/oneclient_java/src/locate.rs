@@ -1,38 +1,83 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
+
+use futures_util::StreamExt;
 
 use crate::checker::{JavaCheckInfo, check_java_runtime};
 use crate::data::java_executable_relative_path;
-use crate::error::JavaResult;
 use crate::platform::runs_natively;
 use crate::service::{below_patch_floor, parse_major_version};
 use oneclient_common::constants::JAVA_BIN;
 
 pub type LocatedJava = (PathBuf, JavaCheckInfo);
 
-/// Best first
-#[tracing::instrument(level = "debug")]
-pub async fn locate_java() -> JavaResult<Vec<LocatedJava>> {
-    let paths = internal_locate_java();
-    let mut valid: Vec<LocatedJava> = Vec::new();
+const PROBE_CONCURRENCY: usize = 4;
 
-    for path in paths {
-        if valid.iter().any(|(existing, _)| existing == &path) {
-            continue;
+#[derive(Default)]
+pub(crate) struct ProbeCache(Mutex<HashMap<PathBuf, (SystemTime, JavaCheckInfo)>>);
+
+impl ProbeCache {
+    pub(crate) fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    async fn probe(&self, path: PathBuf) -> Option<LocatedJava> {
+        let modified = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let known = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&path)
+            .filter(|(seen, _)| Some(*seen) == modified)
+            .map(|(_, info)| info.clone());
+        if let Some(info) = known {
+            return Some((path, info));
         }
 
         let Ok(info) = check_java_runtime(path.display().to_string()).await else {
             tracing::warn!("java installation at '{}' is not valid", path.display());
-            continue;
+            return None;
         };
-        valid.push((path, info));
+        if let Some(modified) = modified {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(path.clone(), (modified, info.clone()));
+        }
+        Some((path, info))
     }
+}
+
+/// Best first
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn locate_java(probes: &ProbeCache) -> Vec<LocatedJava> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for path in internal_locate_java() {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+
+    let mut valid: Vec<LocatedJava> =
+        futures_util::stream::iter(paths.into_iter().map(|path| probes.probe(path)))
+            .buffered(PROBE_CONCURRENCY)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
 
     valid.sort_by(|(_, a), (_, b)| compare_candidates(a, b));
 
     tracing::debug!(count = valid.len(), "located Java runtimes");
 
-    Ok(valid)
+    valid
 }
 
 /// `major` is a filter not a ranking input
@@ -231,6 +276,34 @@ mod tests {
                 is_jdk,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_java_is_not_probed_again() {
+        let dir = async_tempfile::TempDir::new().await.unwrap();
+        let path = dir.dir_path().join("java");
+        std::fs::write(&path, b"").unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let (_, info) = candidate("/jre", "21.0.3", false);
+
+        let probes = ProbeCache::default();
+        probes
+            .0
+            .lock()
+            .unwrap()
+            .insert(path.clone(), (modified, info.clone()));
+        assert_eq!(
+            probes.probe(path.clone()).await,
+            Some((path.clone(), info.clone()))
+        );
+
+        probes
+            .0
+            .lock()
+            .unwrap()
+            .insert(path.clone(), (SystemTime::UNIX_EPOCH, info));
+        assert_eq!(probes.probe(path.clone()).await, None);
+        assert_eq!(probes.0.lock().unwrap()[&path].0, SystemTime::UNIX_EPOCH);
     }
 
     fn ranked(mut candidates: Vec<LocatedJava>) -> Vec<String> {

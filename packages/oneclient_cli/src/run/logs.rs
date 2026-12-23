@@ -11,6 +11,7 @@ use oneclient_cluster::logs::{
 use oneclient_core::{Cluster, LauncherState};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::sync::CancellationToken;
 
 use super::find_cluster;
 use crate::output::{bad, bold, bytes, dim, table, warn, when};
@@ -105,7 +106,13 @@ pub(super) async fn run(
         LogsCommand::Show(args) => show(state, args, out).await,
         LogsCommand::Follow { cluster } => {
             let cluster = find_cluster(state, &cluster).await?;
-            follow_from(cluster, out.clone(), Some(FOLLOW_BACKLOG)).await
+            follow_from(
+                cluster_output_log(&cluster)?,
+                out.clone(),
+                Some(FOLLOW_BACKLOG),
+                CancellationToken::new(),
+            )
+            .await
         }
         LogsCommand::Delete { cluster, file, .. } => {
             let cluster = find_cluster(state, &cluster).await?;
@@ -234,12 +241,38 @@ fn tail_lines(chunk: &[u8], cut: bool, lines: usize) -> Vec<String> {
     all[skip..].iter().map(|line| (*line).to_string()).collect()
 }
 
-pub(super) async fn follow(cluster: Cluster, out: Output) -> anyhow::Result<()> {
-    follow_from(cluster, out, None).await
+const FOLLOW_CHUNK: u64 = 256 * 1024;
+
+fn take_lines(buffer: &mut Vec<u8>) -> Vec<String> {
+    let Some(end) = buffer.iter().rposition(|&byte| byte == b'\n') else {
+        return Vec::new();
+    };
+    let rest = buffer.split_off(end + 1);
+    let complete = std::mem::replace(buffer, rest);
+    complete[..end]
+        .split(|&byte| byte == b'\n')
+        .map(|line| {
+            String::from_utf8_lossy(line)
+                .trim_end_matches('\r')
+                .to_string()
+        })
+        .collect()
 }
 
-async fn follow_from(cluster: Cluster, out: Output, backlog: Option<usize>) -> anyhow::Result<()> {
-    let path = cluster_output_log(&cluster)?;
+pub(super) async fn follow(
+    cluster: Cluster,
+    out: Output,
+    finished: CancellationToken,
+) -> anyhow::Result<()> {
+    follow_from(cluster_output_log(&cluster)?, out, None, finished).await
+}
+
+async fn follow_from(
+    path: PathBuf,
+    out: Output,
+    backlog: Option<usize>,
+    finished: CancellationToken,
+) -> anyhow::Result<()> {
     let mut position = 0u64;
 
     if let Some(lines) = backlog
@@ -262,6 +295,8 @@ async fn follow_from(cluster: Cluster, out: Output, backlog: Option<usize>) -> a
     crate::ipc::allow_handover();
     let mut partial = Vec::new();
     while !out.is_closed() && !crate::ipc::winding_down() {
+        let last_pass = finished.is_cancelled();
+        let mut behind = false;
         if let Ok(mut file) = tokio::fs::File::open(&path).await {
             let len = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
             if len < position {
@@ -271,18 +306,30 @@ async fn follow_from(cluster: Cluster, out: Output, backlog: Option<usize>) -> a
             if len > position {
                 file.seek(SeekFrom::Start(position)).await?;
                 let before = partial.len();
-                file.read_to_end(&mut partial).await?;
-                position += (partial.len() - before) as u64;
+                file.take(FOLLOW_CHUNK).read_to_end(&mut partial).await?;
+                let read = (partial.len() - before) as u64;
+                position += read;
+                behind = read > 0 && position < len;
 
-                while let Some(end) = partial.iter().position(|&byte| byte == b'\n') {
-                    let line: Vec<u8> = partial.drain(..=end).collect();
-                    out.line(censor(
-                        String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']),
-                    ));
+                for line in take_lines(&mut partial) {
+                    out.stream_line(censor(&line)).await;
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        if behind {
+            continue;
+        }
+        if last_pass {
+            if !partial.is_empty() {
+                out.stream_line(censor(&String::from_utf8_lossy(&partial)))
+                    .await;
+            }
+            break;
+        }
+        tokio::select! {
+            () = finished.cancelled() => {}
+            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
     }
     Ok(())
 }
@@ -317,6 +364,31 @@ mod tests {
         );
         assert!(find_log(&logs, "test.log").is_none());
         assert!(find_log(&logs, "atest.log").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_finished_follow_prints_everything_and_waits_for_a_slow_reader() {
+        let path = std::env::temp_dir().join(format!("oneclient-follow-{}", std::process::id()));
+        let mut text: String = (0..40_000).map(|n| format!("line {n}\r\n")).collect();
+        text.push_str("no newline");
+        std::fs::write(&path, text).unwrap();
+
+        let (out, mut replies) = Output::channel();
+        let finished = CancellationToken::new();
+        finished.cancel();
+        let follow = tokio::spawn(follow_from(path.clone(), out, None, finished));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!follow.is_finished());
+
+        let mut lines = Vec::new();
+        while let Some(crate::Reply::Out(line)) = replies.recv().await {
+            lines.push(line);
+        }
+        follow.await.unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(lines.len(), 40_001);
+        assert_eq!(lines[39_999], "line 39999");
+        assert_eq!(lines[40_000], "no newline");
     }
 
     #[test]

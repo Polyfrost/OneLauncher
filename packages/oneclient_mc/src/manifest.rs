@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use interfrost::api::minecraft::VersionManifest as VanillaManifest;
 use interfrost::api::modded::Manifest as ModdedManifest;
-use reqwest::Method;
+use oneclient_net::{HttpRequest, RequestOptions};
+use reqwest::{Method, Request};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -13,12 +14,15 @@ use crate::error::{McError, McResult};
 use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 
+const REFETCH_COOLDOWN: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Default)]
 pub struct MetadataStore {
     initialized: bool,
     inner: MetadataInner,
     version_loader_cache: HashMap<String, Vec<GameLoader>>,
     pending: Option<oneshot::Receiver<MetadataInner>>,
+    last_refetch: Option<Instant>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -64,6 +68,10 @@ impl MetadataStore {
         }
 
         self.ensure_initialized(ctx).await?;
+
+        if self.get_modded(loader).is_err() {
+            self.refetch_missing_loaders(ctx).await;
+        }
 
         self.get_modded(loader)
     }
@@ -136,7 +144,8 @@ impl MetadataStore {
                         "cached metadata manifest is unusable, refetching: {err}"
                     );
                 }
-                metadata.inner.fetch_all(ctx).await;
+                metadata.fetch_all(ctx).await;
+                metadata.last_refetch = Some(Instant::now());
                 polyio::write_json_atomic(&path, &metadata.inner).await?;
             }
         }
@@ -169,45 +178,80 @@ impl MetadataStore {
 
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn refetch_errored(&mut self, ctx: &McCtx) -> u8 {
-        let mut changed: u8 = 0;
-
-        if self.inner.minecraft.is_none()
-            && let Ok(data) = fetch_vanilla_manifest(ctx).await
-        {
-            self.inner.minecraft = Some(data);
-            changed += 1;
-        }
-
-        macro_rules! check_modded {
-            ($var:ident) => {
-                if self.inner.$var.is_none() {
-                    if let Ok(loader) = GameLoader::from_str(stringify!($var)) {
-                        match fetch_modded_manifest(ctx, loader).await {
-                            Ok(data) => {
-                                self.inner.$var = Some(data);
-                                changed += 1;
-                            }
-                            Err(err) => {
-                                tracing::error!("failed to fetch manifest for {}: {}", loader, err);
-                            }
-                        }
-                    }
+        let missing = |slot: &Option<ModdedManifest>, loader| {
+            let wanted = slot.is_none();
+            async move {
+                if !wanted {
+                    return None;
                 }
-            };
-        }
+                fetch_modded_manifest(ctx, loader)
+                    .await
+                    .inspect_err(|err| {
+                        tracing::error!("failed to fetch manifest for {loader}: {err}");
+                    })
+                    .ok()
+            }
+        };
 
-        check_modded!(forge);
-        check_modded!(neo);
-        check_modded!(fabric);
-        check_modded!(quilt);
-        check_modded!(ornithe);
+        let inner = &self.inner;
+        let (minecraft, forge, neo, fabric, quilt, ornithe) = tokio::join!(
+            async {
+                match inner.minecraft {
+                    Some(_) => None,
+                    None => fetch_vanilla_manifest(ctx).await.ok(),
+                }
+            },
+            missing(&inner.forge, GameLoader::Forge),
+            missing(&inner.neo, GameLoader::NeoForge),
+            missing(&inner.fabric, GameLoader::Fabric),
+            missing(&inner.quilt, GameLoader::Quilt),
+            missing(&inner.ornithe, GameLoader::Ornithe),
+        );
+
+        let changed = u8::from(minecraft.is_some())
+            + [&forge, &neo, &fabric, &quilt, &ornithe]
+                .into_iter()
+                .map(|fetched| u8::from(fetched.is_some()))
+                .sum::<u8>();
+
+        self.inner.merge(MetadataInner {
+            minecraft,
+            forge,
+            neo,
+            fabric,
+            quilt,
+            ornithe,
+        });
+        self.last_refetch = Some(Instant::now());
+        if changed > 0 {
+            self.version_loader_cache.clear();
+        }
 
         changed
+    }
+
+    async fn refetch_missing_loaders(&mut self, ctx: &McCtx) {
+        let cooling_down = self
+            .last_refetch
+            .is_some_and(|at| at.elapsed() < REFETCH_COOLDOWN);
+        if self.inner.has_every_loader() || cooling_down || self.refetch_errored(ctx).await == 0 {
+            return;
+        }
+        let saved = match paths::caches_dir() {
+            Ok(dir) => polyio::write_json_atomic(dir.join("metadata.json"), &self.inner)
+                .await
+                .map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        };
+        if let Err(err) = saved {
+            tracing::warn!("failed to save the refetched metadata manifest: {err}");
+        }
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn fetch_all(&mut self, ctx: &McCtx) {
         self.inner.fetch_all(ctx).await;
+        self.version_loader_cache.clear();
     }
 
     #[tracing::instrument(level = "debug", skip(self, ctx))]
@@ -222,6 +266,8 @@ impl MetadataStore {
             return Ok(hit.clone());
         }
 
+        self.refetch_missing_loaders(ctx).await;
+
         let mut loaders = Vec::new();
         for loader in GameLoader::modded_loaders() {
             let Ok(manifest) = self.get_modded(*loader) else {
@@ -233,8 +279,10 @@ impl MetadataStore {
             }
         }
 
-        self.version_loader_cache
-            .insert(mc_version.to_owned(), loaders.clone());
+        if self.inner.has_every_loader() {
+            self.version_loader_cache
+                .insert(mc_version.to_owned(), loaders.clone());
+        }
 
         Ok(loaders)
     }
@@ -266,7 +314,7 @@ impl MetadataStore {
             return Ok(None);
         }
 
-        let Ok(manifest) = self.get_modded(loader) else {
+        let Ok(manifest) = self.get_modded_or_fetch(ctx, loader).await else {
             return Ok(None);
         };
 
@@ -300,6 +348,14 @@ impl MetadataInner {
             || self.fabric.is_some()
             || self.quilt.is_some()
             || self.ornithe.is_some()
+    }
+
+    const fn has_every_loader(&self) -> bool {
+        self.forge.is_some()
+            && self.neo.is_some()
+            && self.fabric.is_some()
+            && self.quilt.is_some()
+            && self.ornithe.is_some()
     }
 
     fn merge(&mut self, fresh: Self) {
@@ -411,16 +467,26 @@ async fn fetch_manifest<T: DeserializeOwned>(ctx: &McCtx, loader: GameLoader) ->
         loader.get_format_version()
     );
 
-    let parsed = url.parse().map_err(McError::Url)?;
-    ctx.net
-        .send_json(Method::GET, parsed, None, &[])
-        .await
-        .map_err(McError::from)
+    let request = HttpRequest {
+        request: Request::new(Method::GET, url.parse().map_err(McError::Url)?),
+        options: RequestOptions::default().has_fallback(loader == GameLoader::Vanilla),
+    };
+    ctx.net.send_as(request).await.map_err(McError::from)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MetadataInner, ModdedManifest, concrete_version_ids, manifest_supports_version};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use oneclient_common::domain::GameLoader;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use super::{
+        MetadataInner, MetadataStore, ModdedManifest, concrete_version_ids,
+        manifest_supports_version,
+    };
+    use crate::McCtx;
 
     fn manifest(raw: &str) -> ModdedManifest {
         serde_json::from_str(raw).unwrap()
@@ -465,6 +531,87 @@ mod tests {
             concrete_version_ids(&fabric_shaped()),
             Some(vec!["1.21.1".to_string(), "1.14".to_string()])
         );
+    }
+
+    #[tokio::test]
+    async fn loaders_come_back_once_the_server_does() {
+        let dir = std::env::temp_dir().join(format!("oneclient-mc-test-{}", std::process::id()));
+        oneclient_common::paths::set_launcher_dir(dir);
+        std::fs::create_dir_all(oneclient_common::paths::caches_dir().unwrap()).unwrap();
+
+        let up = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (server_up, server_hits) = (Arc::clone(&up), Arc::clone(&hits));
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = if server_up.load(Ordering::SeqCst) {
+                    (
+                        "200 OK",
+                        r#"{"gameVersions": [{ "id": "1.21.1", "stable": true, "loaders": [] }]}"#,
+                    )
+                } else {
+                    ("404 Not Found", "")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = reader.into_inner().write_all(response.as_bytes()).await;
+            }
+        });
+
+        let net = oneclient_net::RequestClient::new(oneclient_net::NetConfig {
+            metadata_api_url: format!("http://{addr}"),
+            ..Default::default()
+        })
+        .unwrap();
+        let (events, _rx) = oneclient_events::EventBus::channel();
+        let ctx = McCtx::new(net, events);
+        let mut store = MetadataStore {
+            initialized: true,
+            inner: MetadataInner {
+                minecraft: Some(
+                    serde_json::from_str(
+                        r#"{"latest": {"release": "1.21.1", "snapshot": "1.21.1"}, "versions": []}"#,
+                    )
+                    .unwrap(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let loaders = store.get_loaders_for_version(&ctx, "1.21.1").await.unwrap();
+        assert!(loaders.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+
+        up.store(true, Ordering::SeqCst);
+        assert!(
+            store
+                .get_modded_or_fetch(&ctx, GameLoader::Fabric)
+                .await
+                .is_err()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+
+        store.last_refetch = None;
+        assert!(
+            store
+                .get_modded_or_fetch(&ctx, GameLoader::Fabric)
+                .await
+                .is_ok()
+        );
+        let loaders = store.get_loaders_for_version(&ctx, "1.21.1").await.unwrap();
+        assert_eq!(loaders.len(), 5);
+        assert_eq!(hits.load(Ordering::SeqCst), 10);
     }
 
     #[test]

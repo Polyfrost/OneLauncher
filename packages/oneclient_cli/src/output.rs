@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use console::{Style, measure_text_width, pad_str};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
@@ -11,30 +14,56 @@ pub enum Reply {
     Released,
 }
 
+const STREAM_BACKLOG: usize = 256;
+
+type Queued = (Reply, Option<OwnedSemaphorePermit>);
+
+#[derive(Debug)]
+pub struct Replies(UnboundedReceiver<Queued>);
+
+impl Replies {
+    pub async fn recv(&mut self) -> Option<Reply> {
+        self.0.recv().await.map(|(reply, _)| reply)
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct Output(UnboundedSender<Reply>);
+pub struct Output {
+    replies: UnboundedSender<Queued>,
+    backlog: Arc<Semaphore>,
+}
 
 impl Output {
     #[must_use]
-    pub fn channel() -> (Self, UnboundedReceiver<Reply>) {
-        let (tx, rx) = unbounded_channel();
-        (Self(tx), rx)
+    pub fn channel() -> (Self, Replies) {
+        let (replies, rx) = unbounded_channel();
+        let backlog = Arc::new(Semaphore::new(STREAM_BACKLOG));
+        (Self { replies, backlog }, Replies(rx))
+    }
+
+    fn send(&self, reply: Reply) {
+        let _ = self.replies.send((reply, None));
     }
 
     pub fn line(&self, text: impl Into<String>) {
-        let _ = self.0.send(Reply::Out(text.into()));
+        self.send(Reply::Out(text.into()));
+    }
+
+    pub(crate) async fn stream_line(&self, text: impl Into<String>) {
+        let slot = Arc::clone(&self.backlog).acquire_owned().await.ok();
+        let _ = self.replies.send((Reply::Out(text.into()), slot));
     }
 
     pub fn error(&self, text: impl Into<String>) {
-        let _ = self.0.send(Reply::Err(text.into()));
+        self.send(Reply::Err(text.into()));
     }
 
     pub fn page(&self, text: impl Into<String>) {
-        let _ = self.0.send(Reply::Page(text.into()));
+        self.send(Reply::Page(text.into()));
     }
 
     pub fn exit(&self, code: i32) {
-        let _ = self.0.send(Reply::Exit(code));
+        self.send(Reply::Exit(code));
     }
 
     pub fn fail(&self, text: impl Into<String>) {
@@ -44,7 +73,7 @@ impl Output {
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.replies.is_closed()
     }
 }
 

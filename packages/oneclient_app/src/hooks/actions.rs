@@ -2175,7 +2175,7 @@ impl Actions {
         let state = state.clone();
         let updates = updates.to_vec();
         let total = updates.len();
-        let (applied, session_id) = off_ui(async move {
+        let (failed, session_id) = off_ui(async move {
             oneclient_core::install::apply_package_updates(
                 &state,
                 &updates,
@@ -2184,6 +2184,7 @@ impl Actions {
             .await
         })
         .await;
+        let applied = total - failed.len();
         let spec = (applied > 0).then(|| NotificationSpec {
             title: t("oneclient.actions.package_updates.updated.title").to_string(),
             body: if applied == 1 {

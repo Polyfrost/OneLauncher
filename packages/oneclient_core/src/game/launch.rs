@@ -367,6 +367,7 @@ async fn start(
             cluster.mc_loader_version.as_deref(),
         )
         .await?;
+        drop(metadata);
 
         let version_info = download_version_info(
             &state.services.mc(),
@@ -954,6 +955,7 @@ pub(crate) async fn finalize_session(
     end: SessionEnd,
 ) {
     let cluster_id = cluster.id;
+    let _finishing = state.games.begin_finishing(cluster_id);
     let played = (end.ended_at - end.started_at).to_std().unwrap_or_default();
 
     let outcome = match &end.outcome {
@@ -993,6 +995,12 @@ pub(crate) async fn finalize_session(
         recorder.finish_at(&end.ended_at.to_rfc3339(), code).await;
     }
 
+    let reported = end.watch.as_ref().is_some_and(CrashWatch::reported_crash);
+    let load_failed = end.watch.as_ref().is_some_and(CrashWatch::load_failed);
+    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported)
+        || (load_failed && matches!(end.outcome, Exit::Observed { .. }));
+    state.services.events.game_finished(cluster_id, crashed);
+
     if let Some(reason) = run_hook(post_hook, cwd).await {
         state
             .services
@@ -1012,6 +1020,7 @@ pub(crate) async fn finalize_session(
     } else {
         let (state, cluster, cwd) = (Arc::clone(state), cluster.clone(), cwd.to_path_buf());
         tokio::spawn(async move {
+            let _finishing = state.games.begin_finishing(cluster.id);
             let slot = state.games.launch_slot().await;
             clear_shared_folder(&state, &cluster, &cwd, slot).await;
             state
@@ -1026,11 +1035,6 @@ pub(crate) async fn finalize_session(
         .signal(oneclient_events::Signal::ClustersChanged);
 
     let name = &cluster.name;
-    let reported = end.watch.as_ref().is_some_and(CrashWatch::reported_crash);
-    let load_failed = end.watch.as_ref().is_some_and(CrashWatch::load_failed);
-    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported)
-        || (load_failed && matches!(end.outcome, Exit::Observed { .. }));
-
     crate::bisect::record_bisect_exit(
         state,
         cluster_id,
@@ -1542,6 +1546,123 @@ fn stderr_detail(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_closed_game_is_finishing_until_its_hook_and_crash_report_are_done() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let global = state.settings.read().global_game_settings.clone();
+        let options = crate::clusters::CreateClusterOptions::new(
+            "Slow hook",
+            "1.21.1",
+            oneclient_common::domain::GameLoader::Fabric,
+        );
+        let cluster = state.clusters.create(&global, options).await.unwrap();
+        let dir = polyio::testing::ScratchDir::new("slow_hook");
+        let hook = if cfg!(windows) {
+            "ping -n 3 127.0.0.1 >NUL"
+        } else {
+            "sleep 2"
+        };
+        state.games.set_stage(cluster.id, LaunchStage::Running);
+        let mut launches = oneclient_events::watch_launches();
+        let mut early = oneclient_events::watch_launches();
+
+        let now = chrono::Utc::now();
+        let watch = CrashWatch::new();
+        let end = SessionEnd {
+            started_at: now,
+            ended_at: now,
+            outcome: Exit::Observed {
+                code: Some(1),
+                success: false,
+                display: "exit code: 1".to_string(),
+            },
+            owns_slot: true,
+            diagnosis: crate::game::diagnose("java.lang.OutOfMemoryError: Java heap space"),
+            watch: Some(watch),
+        };
+        assert!(end.diagnosis.is_some());
+        let finalize = finalize_session(&state, &cluster, dir.path(), true, Some(hook), None, end);
+        let wait = async {
+            while state.games.is_active(cluster.id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let closed = std::time::Instant::now();
+            assert!(state.games.is_finishing(cluster.id));
+            let reported = async {
+                while !matches!(
+                    early.recv().await,
+                    Ok(oneclient_events::GameEvent::Finished { cluster_id, crashed: true })
+                        if cluster_id == cluster.id
+                ) {}
+            };
+            tokio::time::timeout(Duration::from_secs(1), reported)
+                .await
+                .expect("the result must not wait for the exit command");
+            while state.games.is_finishing(cluster.id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            closed.elapsed()
+        };
+        let ((), waited) = tokio::join!(finalize, wait);
+
+        assert!(waited > Duration::from_secs(1), "{waited:?}");
+        let mut crashed = false;
+        while let Ok(event) = launches.try_recv() {
+            crashed |= matches!(
+                event,
+                oneclient_events::GameEvent::Crashed(crash) if crash.cluster_id == cluster.id
+            );
+        }
+        assert!(crashed);
+    }
+
+    #[tokio::test]
+    async fn a_failed_exit_without_a_known_cause_finishes_as_crashed() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let global = state.settings.read().global_game_settings.clone();
+        let options = crate::clusters::CreateClusterOptions::new(
+            "Unknown crash",
+            "1.21.1",
+            oneclient_common::domain::GameLoader::Fabric,
+        );
+        let mut cluster = state.clusters.create(&global, options).await.unwrap();
+        cluster.id = 90_210;
+        let dir = polyio::testing::ScratchDir::new("unknown_crash");
+        let mut launches = oneclient_events::watch_launches();
+
+        for success in [false, true] {
+            let now = chrono::Utc::now();
+            let end = SessionEnd {
+                started_at: now,
+                ended_at: now,
+                outcome: Exit::Observed {
+                    code: Some(i64::from(!success)),
+                    success,
+                    display: String::new(),
+                },
+                owns_slot: true,
+                diagnosis: None,
+                watch: None,
+            };
+            finalize_session(&state, &cluster, dir.path(), true, None, None, end).await;
+        }
+
+        let mut results = Vec::new();
+        while let Ok(event) = launches.try_recv() {
+            match event {
+                oneclient_events::GameEvent::Crashed(crash) => {
+                    assert_ne!(crash.cluster_id, cluster.id);
+                }
+                oneclient_events::GameEvent::Finished {
+                    cluster_id,
+                    crashed,
+                } if cluster_id == cluster.id => results.push(crashed),
+                _ => {}
+            }
+        }
+        assert_eq!(results, [true, false]);
+    }
 
     #[tokio::test]
     async fn exit_cleanup_leaves_a_folder_another_game_took() {

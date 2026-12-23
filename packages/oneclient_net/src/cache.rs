@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use reqwest::{Method, StatusCode, header};
 
 use crate::error::RequestError;
+use crate::request::{HttpRequest, RequestOptions};
 use crate::service::RequestClient;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +99,11 @@ pub async fn fetch_cached(
         }
     };
 
-    match client.send_and_read(request.into()).await {
+    let request = HttpRequest {
+        request,
+        options: RequestOptions::default().has_fallback(cache_path.is_file()),
+    };
+    match client.send_and_read(request).await {
         Ok((status, _, _, _)) if status == StatusCode::NOT_MODIFIED => {
             tracing::debug!("cache hit (304)");
             cached(false).await

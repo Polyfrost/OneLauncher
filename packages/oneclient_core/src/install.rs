@@ -545,7 +545,7 @@ pub async fn apply_package_updates(
     state: &LauncherState,
     updates: &[crate::BrowserPackageUpdate],
     title: &str,
-) -> (usize, uuid::Uuid) {
+) -> (Vec<String>, uuid::Uuid) {
     let content = state.services.content();
     let session = oneclient_events::GroupedProgressSession::start(&state.services.events, title);
     session.expect(
@@ -554,7 +554,7 @@ pub async fn apply_package_updates(
         updates.len() as u64,
     );
 
-    let mut applied = 0usize;
+    let mut failed = Vec::new();
     for update in updates {
         let _write = crate::busy::ClusterWrite::take(update.cluster_id);
         let child = session.child(
@@ -563,19 +563,22 @@ pub async fn apply_package_updates(
             oneclient_events::TaskCategory::Packages,
         );
         match crate::apply_browser_package_update(update, Some(&child), &content).await {
-            Ok(_) => applied += 1,
+            Ok(_) => {}
             // Not a reason to hold the game back the cache row survives
             // so the next launch offers it again
-            Err(err) => tracing::warn!(
-                package = %update.display_name,
-                error = %err,
-                "automatic package update failed"
-            ),
+            Err(err) => {
+                tracing::warn!(
+                    package = %update.display_name,
+                    error = %err,
+                    "automatic package update failed"
+                );
+                failed.push(format!("{}: {err}", update.display_name));
+            }
         }
         child.finish();
     }
 
-    (applied, session.detach())
+    (failed, session.detach())
 }
 
 #[cfg(test)]

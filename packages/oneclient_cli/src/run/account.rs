@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::bail;
 use clap::Subcommand;
 use oneclient_core::LauncherState;
 use serde::{Deserialize, Serialize};
@@ -131,16 +132,39 @@ pub(super) async fn run(
             out.line(format!("Now playing as {}", bold(&account.username)));
             Ok(())
         }
-        AccountCommand::Refresh { account, .. } => {
-            let refreshed = match account {
-                Some(query) => {
-                    let account = find_account(state, &query).await?;
-                    vec![state.auth.refresh_account(account.id).await?]
+        AccountCommand::Refresh {
+            account: Some(query),
+            ..
+        } => {
+            let account = find_account(state, &query).await?;
+            if !account.is_microsoft() {
+                bail!(
+                    "{} is an offline account, it has no sign-in to refresh",
+                    account.username
+                );
+            }
+            let account = state.auth.refresh_account(account.id).await?;
+            out.line(format!("Refreshed {}", bold(&account.username)));
+            Ok(())
+        }
+        AccountCommand::Refresh { account: None, .. } => {
+            let results = state.auth.refresh_all_accounts().await;
+            let total = results.len();
+            if total == 0 {
+                out.line("No Microsoft accounts to refresh");
+            }
+            let mut failed = 0;
+            for (username, result) in results {
+                match result {
+                    Ok(account) => out.line(format!("Refreshed {}", bold(&account.username))),
+                    Err(err) => {
+                        failed += 1;
+                        out.error(format!("Could not refresh {username}: {err}"));
+                    }
                 }
-                None => state.auth.refresh_all_accounts().await?,
-            };
-            for account in refreshed {
-                out.line(format!("Refreshed {}", bold(&account.username)));
+            }
+            if failed > 0 {
+                bail!("{failed} of {total} accounts could not be refreshed");
             }
             Ok(())
         }

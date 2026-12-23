@@ -130,6 +130,13 @@ impl EventBus {
         self.emit_launch(GameEvent::Crashed(Box::new(crash)));
     }
 
+    pub fn game_finished(&self, cluster_id: i64, crashed: bool) {
+        self.emit_launch(GameEvent::Finished {
+            cluster_id,
+            crashed,
+        });
+    }
+
     pub fn signal(&self, signal: Signal) {
         self.emit(signal);
     }

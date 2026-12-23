@@ -767,6 +767,7 @@ impl Actions {
                 migrated,
                 total,
                 session_id,
+                ..
             }) = migrate_release_packages(
                 &state,
                 Some(&source),

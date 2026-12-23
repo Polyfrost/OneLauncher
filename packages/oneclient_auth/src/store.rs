@@ -152,6 +152,24 @@ impl CredentialsStore {
         Ok(())
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(%id))]
+    pub async fn rotate_refresh_token(
+        &mut self,
+        id: Uuid,
+        spent: &str,
+        fresh: &str,
+    ) -> AuthResult<()> {
+        let Some(account) = self.users.get_mut(&id) else {
+            return Ok(());
+        };
+        if account.refresh_token != spent || spent == fresh {
+            return Ok(());
+        }
+
+        account.refresh_token = fresh.to_string();
+        self.save().await
+    }
+
     /// Keeps the entry and its default slot so the UI can offer a sign-in for
     /// this exact account The refresh token is kept too Microsoft sometimes
     /// rejects a good one and the next renewal retries it

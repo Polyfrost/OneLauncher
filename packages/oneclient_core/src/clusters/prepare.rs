@@ -147,6 +147,7 @@ pub(crate) async fn cluster_version_info(
             cluster.mc_loader_version.as_deref(),
         )
         .await?;
+        drop(metadata);
         download_version_info(
             &state.services.mc(),
             None,

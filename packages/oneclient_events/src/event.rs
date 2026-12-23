@@ -115,6 +115,7 @@ pub enum GameEvent {
     Log { cluster_id: i64, line: String },
     Failed { cluster_id: i64, message: String },
     Crashed(Box<GameCrash>),
+    Finished { cluster_id: i64, crashed: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

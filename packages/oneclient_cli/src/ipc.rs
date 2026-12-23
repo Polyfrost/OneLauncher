@@ -123,6 +123,7 @@ async fn ask(request: &Request, on_reply: &mut impl FnMut(Reply)) -> Exchange {
 static WINDING_DOWN: AtomicBool = AtomicBool::new(false);
 static HOLDING: AtomicBool = AtomicBool::new(false);
 static HANDOVER: AtomicBool = AtomicBool::new(false);
+static FINISHING: AtomicBool = AtomicBool::new(false);
 static RELEASE: Notify = Notify::const_new();
 
 #[must_use]
@@ -136,6 +137,14 @@ pub fn hold() {
 
 pub fn allow_handover() {
     HANDOVER.store(true, Ordering::Release);
+}
+
+pub fn block_handover() {
+    FINISHING.store(true, Ordering::Release);
+}
+
+fn can_hand_over() -> bool {
+    HANDOVER.load(Ordering::Acquire) && !FINISHING.load(Ordering::Acquire)
 }
 
 fn listening() -> &'static watch::Sender<bool> {
@@ -249,9 +258,7 @@ where
         Ok(Request::Start(_) | Request::Run(_)) if HOLDING.load(Ordering::Acquire) => {
             refuse("OneClient's database is being recovered, try again once that finishes").to_vec()
         }
-        Ok(Request::Start(_))
-            if !windowed && (HANDOVER.load(Ordering::Acquire) || winding_down()) =>
-        {
+        Ok(Request::Start(_)) if !windowed && (can_hand_over() || winding_down()) => {
             release().await;
             vec![Reply::Released]
         }
@@ -672,6 +679,7 @@ mod tests {
         WINDING_DOWN.store(false, Ordering::Release);
         HOLDING.store(holding, Ordering::Release);
         HANDOVER.store(handover, Ordering::Release);
+        FINISHING.store(false, Ordering::Release);
     }
 
     async fn talk(line: &str) -> Vec<Reply> {
@@ -703,6 +711,19 @@ mod tests {
     async fn start_is_refused_while_a_command_runs() {
         let _serial = SERIAL.lock().await;
         reset(false, false);
+        assert_eq!(
+            talk(&start()).await,
+            vec![Reply::Err(BUSY.to_string()), Reply::Exit(1)]
+        );
+        assert!(!winding_down());
+    }
+
+    #[tokio::test]
+    async fn start_is_refused_while_a_closed_game_is_cleaned_up() {
+        let _serial = SERIAL.lock().await;
+        reset(false, true);
+        block_handover();
+        allow_handover();
         assert_eq!(
             talk(&start()).await,
             vec![Reply::Err(BUSY.to_string()), Reply::Exit(1)]

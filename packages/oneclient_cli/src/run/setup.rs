@@ -118,9 +118,11 @@ pub(super) async fn run(
     let content = state.services.content();
     if let Err(err) = state.versions.sync(&state.services).await {
         tracing::warn!("versions manifest sync failed: {err:#}");
+        out.error(format!("Could not fetch the versions: {err:#}"));
     }
     if let Err(err) = state.bundles.sync(&content).await {
         tracing::warn!("bundle catalog sync failed: {err:#}");
+        out.error(format!("Could not fetch the bundles: {err:#}"));
     }
     oneclient_core::ensure_from_versions(state).await?;
     oneclient_core::ensure_from_bundles(state).await?;

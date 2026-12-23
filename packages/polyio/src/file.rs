@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use async_tempfile::{TempDir, TempFile};
+use async_tempfile::TempDir;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{IOError, PolyIOResult};
@@ -202,33 +202,6 @@ pub async fn write(path: impl AsRef<std::path::Path>, data: impl AsRef<[u8]>) ->
         })
 }
 
-#[tracing::instrument(
-    level = "debug",
-    skip(path, f),
-    fields(path = %path.as_ref().display())
-)]
-pub async fn write_buf<E, F, Fut>(path: impl AsRef<std::path::Path>, f: F) -> Result<(), E>
-where
-    E: From<IOError>,
-    F: for<'a> FnOnce(&'a mut tokio::io::BufWriter<tokio::fs::File>) -> Fut,
-    Fut: std::future::Future<Output = Result<(), E>>,
-{
-    let path = path.as_ref();
-    let file = tokio::fs::File::create(path).await.map_err(IOError::from)?;
-    let mut writer = tokio::io::BufWriter::new(file);
-
-    let write_result = f(&mut writer).await;
-
-    let flush_result = tokio::io::AsyncWriteExt::flush(&mut writer)
-        .await
-        .map_err(IOError::from);
-
-    write_result?;
-    flush_result?;
-
-    Ok(())
-}
-
 /// Streams into a scratch sibling renamed over `path` on success so `path`
 /// never holds a truncated file and an existing good file survives a failure
 ///
@@ -281,25 +254,6 @@ where
     }
 
     Ok(())
-}
-
-#[tracing::instrument(
-    level = "debug",
-    skip(path, data),
-    fields(path = %path.as_ref().display())
-)]
-pub async fn write_json<T: Serialize>(
-    path: impl AsRef<std::path::Path>,
-    data: T,
-) -> PolyIOResult<()> {
-    write(
-        &path,
-        serde_json::to_vec(&data).map_err(|err| IOError::JsonFileParseError {
-            source: err,
-            file: path.as_ref().to_path_buf(),
-        })?,
-    )
-    .await
 }
 
 /// Keeps two concurrent atomic writes to the same path off the same scratch file
@@ -944,11 +898,6 @@ pub async fn remove_symlink_dir(path: impl AsRef<std::path::Path>) -> PolyIOResu
 #[tracing::instrument(level = "debug")]
 pub async fn tempdir() -> PolyIOResult<TempDir> {
     Ok(TempDir::new().await?)
-}
-
-#[tracing::instrument(level = "debug")]
-pub async fn tempfile() -> PolyIOResult<TempFile> {
-    Ok(TempFile::new().await?)
 }
 
 /// Sanitises every component and normalises separators to `/`

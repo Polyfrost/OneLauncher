@@ -206,6 +206,7 @@ impl EventPump {
                     failed.push((cluster_id, message));
                 }
                 Event::Game(GameEvent::Crashed(crash)) => crashed.push(*crash),
+                Event::Game(GameEvent::Finished { .. }) => {}
                 Event::Progress(ProgressEvent::Update {
                     id,
                     ref label,

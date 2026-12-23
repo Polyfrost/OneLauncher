@@ -399,13 +399,6 @@ pub struct VerifyReport {
     pub natives_unextracted: usize,
 }
 
-impl VerifyReport {
-    #[must_use]
-    pub fn needs_repair(&self) -> bool {
-        self.corrupt > 0 || self.missing > 0 || self.unverifiable > 0
-    }
-}
-
 const ARCH_SEGMENTS: [&str; 4] = ["x64", "arm64", "x86", "arm32"];
 
 fn arch_segment(java_arch: &str) -> &'static str {

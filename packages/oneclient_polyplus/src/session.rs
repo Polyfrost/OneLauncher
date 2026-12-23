@@ -143,7 +143,7 @@ async fn session(
         }
         Err(err) => {
             if err.is_unauthorized() {
-                api::forget_token(id).await;
+                api::forget_token(id);
             }
             tracing::warn!("[plus] session for {id} failed: {err}");
         }

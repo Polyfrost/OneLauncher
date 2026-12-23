@@ -872,15 +872,17 @@ pub(super) async fn run(
                 out.line("Nothing to update");
                 return Ok(());
             }
-            let (applied, session_id) =
+            let (failed, session_id) =
                 oneclient_core::install::apply_package_updates(state, &chosen, "Updating packages")
                     .await;
             super::end_progress(state, session_id);
             clusters_changed(state);
-            if applied < chosen.len() {
+            let applied = chosen.len() - failed.len();
+            if !failed.is_empty() {
                 bail!(
-                    "updated {applied} of {} packages, see the log for what failed",
-                    chosen.len()
+                    "updated {applied} of {} packages, these failed:\n{}",
+                    chosen.len(),
+                    failed.join("\n")
                 );
             }
             out.line(format!("{} Updated {applied} packages", good("✓")));
@@ -1488,6 +1490,18 @@ impl PackageRef {
     }
 }
 
+fn could_be_version_id(provider: ProviderId, given: &str) -> bool {
+    match provider {
+        ProviderId::Modrinth => {
+            given.len() == 8 && given.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        }
+        ProviderId::CurseForge => {
+            !given.is_empty() && given.bytes().all(|byte| byte.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn install(
     state: &Arc<LauncherState>,
@@ -1515,16 +1529,34 @@ async fn install(
         // people type the version number they see, the providers want their own id
         Some(given) => {
             let mut found = None;
-            'search: for mc_version in [Some(cluster.mc_version.as_str()), None] {
+            if could_be_version_id(provider_id, &given)
+                && let Ok(version) = provider.get_version(&project.id, &given, &ctx).await
+                && version.project_id == project.id
+            {
+                let blocked = version
+                    .primary_file()
+                    .is_some_and(|file| file.url.is_empty());
+                found = Some((version.version_id, version.name, blocked));
+            }
+            let searches: &[Option<&str>] = if found.is_some() {
+                &[]
+            } else {
+                &[Some(cluster.mc_version.as_str()), None]
+            };
+            'search: for &mc_version in searches {
                 let mut offset = 0;
                 loop {
                     let page = provider
                         .list_versions(&project.id, mc_version, None, offset, 200, &ctx)
                         .await?;
                     let fetched = page.items.len();
-                    found = page.items.into_iter().find(|v| {
-                        v.version_id == given || v.version_number == given || v.name == given
-                    });
+                    found = page
+                        .items
+                        .into_iter()
+                        .find(|v| {
+                            v.version_id == given || v.version_number == given || v.name == given
+                        })
+                        .map(|v| (v.version_id, v.name, v.blocked));
                     offset += fetched;
                     if found.is_some() {
                         break 'search;
@@ -1535,20 +1567,20 @@ async fn install(
                 }
             }
             match found {
-                Some(v) if v.blocked => bail!(
+                Some((version_id, name, true)) => bail!(
                     "CurseForge does not allow {} {} to be downloaded for you. Download it from {}, then add it with `oneclient cluster {} package import <file>`",
                     project.name,
-                    v.name,
+                    name,
                     oneclient_content::packages::types::version_web_url(
                         provider_id,
                         &project.id,
-                        &v.version_id,
+                        &version_id,
                         project.web_url().as_deref(),
                     )
                     .unwrap_or_else(|| project.name.clone()),
                     cluster.id
                 ),
-                Some(v) => v.version_id,
+                Some((version_id, ..)) => version_id,
                 None => given,
             }
         }

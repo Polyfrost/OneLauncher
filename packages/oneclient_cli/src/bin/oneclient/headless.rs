@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::bail;
 use oneclient_cli::ipc::{self, Incoming, Listener};
-use oneclient_cli::{Command, Host, Output, Reply};
+use oneclient_cli::{Command, Host, Output, Replies, Reply};
 use oneclient_common::paths;
 use oneclient_core::LauncherState;
 
@@ -58,7 +58,7 @@ pub async fn run(listener: Option<Listener>, command: Command) -> i32 {
     code
 }
 
-async fn print(mut replies: tokio::sync::mpsc::UnboundedReceiver<Reply>) -> i32 {
+async fn print(mut replies: Replies) -> i32 {
     while let Some(reply) = replies.recv().await {
         if let Reply::Exit(code) = reply {
             return code;
@@ -92,6 +92,7 @@ async fn start() -> anyhow::Result<Arc<LauncherState>> {
     let state = LauncherState::new(bus).await.map_err(|err| {
         anyhow::anyhow!("{err:#}, if the database is damaged try `oneclient recovery restore`")
     })?;
+    oneclient_core::game::crashdata::load_saved().await;
     oneclient_core::game::recover_sessions(&state).await;
     Ok(state)
 }

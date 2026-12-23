@@ -60,20 +60,6 @@ fn entry_name(entry: &StoredZipEntry) -> Cow<'_, str> {
 
 #[tracing::instrument(
     level = "debug",
-    skip(data, dest_path),
-    fields(
-        dest_path = %dest_path.as_ref().display()
-    )
-)]
-pub async fn unzip_bytes(
-    data: Vec<u8>,
-    dest_path: impl AsRef<std::path::Path>,
-) -> PolyIOResult<()> {
-    unzip_bytes_filtered(data, None::<fn(&str) -> bool>, dest_path).await
-}
-
-#[tracing::instrument(
-    level = "debug",
     skip(data, filter_entries, dest_path),
     fields(
         dest_path = %dest_path.as_ref().display()
@@ -326,40 +312,6 @@ pub async fn read_zip_file_entries(
     }
 
     Ok(out)
-}
-
-pub async fn read_zip_bytes_entry<K: Ord>(
-    data: Vec<u8>,
-    rank: impl Fn(&str) -> Option<K>,
-) -> PolyIOResult<Option<(String, Vec<u8>)>> {
-    let mut reader = open_zip(futures_lite::io::Cursor::new(data)).await?;
-    let mut candidates: Vec<(K, String, usize, u64)> = Vec::new();
-    for (index, entry) in reader.file().entries().iter().enumerate() {
-        let Ok(name) = entry.filename().as_str() else {
-            continue;
-        };
-        if name.ends_with('/') {
-            continue;
-        }
-        let Some(key) = rank(name) else {
-            continue;
-        };
-        candidates.push((key, name.to_string(), index, entry.uncompressed_size()));
-    }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    for (_, name, index, declared) in candidates {
-        if declared > MAX_ZIP_ENTRY_BYTES {
-            continue;
-        }
-        let entry_reader = reader.reader_without_entry(index).await?;
-        let data = read_entry(entry_reader, declared, MAX_ZIP_ENTRY_BYTES).await?;
-        if data.len() as u64 <= MAX_ZIP_ENTRY_BYTES {
-            return Ok(Some((name, data)));
-        }
-    }
-
-    Ok(None)
 }
 
 /// Entries over [`MAX_ZIP_ENTRY_BYTES`] are skipped

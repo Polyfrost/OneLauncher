@@ -50,6 +50,7 @@ pub struct JavaService {
     net: RequestClient,
     events: EventBus,
     no_fixed_package: Mutex<BTreeSet<(String, u32, String)>>,
+    probes: crate::locate::ProbeCache,
 }
 
 impl JavaService {
@@ -60,6 +61,7 @@ impl JavaService {
             net,
             events,
             no_fixed_package: Mutex::default(),
+            probes: crate::locate::ProbeCache::default(),
         }
     }
 
@@ -200,7 +202,8 @@ impl JavaService {
 
     #[tracing::instrument(level = "debug", skip(self))]
     pub async fn rescan(&self) -> JavaResult<()> {
-        self.register_located(&crate::locate::locate_java().await?)
+        self.probes.clear();
+        self.register_located(&crate::locate::locate_java(&self.probes).await)
             .await
     }
 
@@ -424,7 +427,7 @@ impl JavaService {
         native_ok: bool,
         current: Option<&JavaRuntime>,
     ) -> JavaResult<Option<JavaRuntime>> {
-        let located = crate::locate::locate_java().await?;
+        let located = crate::locate::locate_java(&self.probes).await;
         self.register_located(&located).await?;
         let usable: Vec<_> = located
             .into_iter()

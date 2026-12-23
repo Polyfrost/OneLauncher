@@ -8,6 +8,7 @@ use oneclient_core::{Cluster, LauncherState};
 use oneclient_events::{Choice, GameEvent, LaunchStage, Prompt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use super::{Host, clusters_changed, find_account, find_cluster, logs};
 use crate::Output;
@@ -61,6 +62,9 @@ const APP_LAUNCH_START: Duration = Duration::from_secs(10);
 /// The core ends a failed launch with `Exited` and the app's failure message
 /// follows it
 const FAILURE_GRACE: Duration = Duration::from_secs(2);
+const LOG_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const FINISH_TIMEOUT: Duration = Duration::from_secs(60);
+const EVENT_GRACE: Duration = Duration::from_millis(250);
 
 /// Waits for a launch the app runs: Ok once the game is running, the app's
 /// message when it fails. Answers to the app's dialogs have no time limit
@@ -228,15 +232,28 @@ pub(super) async fn launch(
     out.line(dim(
         "Waiting for the game to close, Ctrl-C leaves it running",
     ));
-    let follow = args
-        .logs
-        .then(|| tokio::spawn(logs::follow(cluster.clone(), out.clone())));
+    let game_closed = CancellationToken::new();
+    let follow = args.logs.then(|| {
+        tokio::spawn(logs::follow(
+            cluster.clone(),
+            out.clone(),
+            game_closed.clone(),
+        ))
+    });
     let mut launches = oneclient_events::watch_launches();
 
     while state.games.is_active(cluster.id) && !out.is_closed() && !ipc::winding_down() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    if let Some(follow) = follow {
+    if !state.games.is_active(cluster.id) {
+        ipc::block_handover();
+    }
+    game_closed.cancel();
+    if let Some(mut follow) = follow
+        && tokio::time::timeout(LOG_DRAIN_TIMEOUT, &mut follow)
+            .await
+            .is_err()
+    {
         follow.abort();
     }
     if state.games.is_active(cluster.id) {
@@ -244,8 +261,23 @@ pub(super) async fn launch(
         return Ok(());
     }
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
     out.line(format!("{} closed", cluster.name));
+    let closed = tokio::time::Instant::now();
+    let mut told = false;
+    while state.games.is_finishing(cluster.id) && !ipc::winding_down() {
+        if closed.elapsed() > FINISH_TIMEOUT {
+            out.error("Stopped waiting, the exit command or cleanup is still not done");
+            break;
+        }
+        if !told && closed.elapsed() > Duration::from_secs(2) {
+            told = true;
+            out.line(dim(
+                "Waiting for the exit command and cleanup, Ctrl-C skips what is left",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(EVENT_GRACE).await;
     super::share::cloud_sync_synced(state, &cluster, out).await;
     if crashed(&mut launches, cluster.id) {
         bail!("{} crashed", cluster.name);
@@ -257,7 +289,10 @@ pub(super) async fn launch(
 fn crashed(launches: &mut broadcast::Receiver<GameEvent>, cluster_id: i64) -> bool {
     loop {
         match launches.try_recv() {
-            Ok(GameEvent::Crashed(crash)) if crash.cluster_id == cluster_id => return true,
+            Ok(GameEvent::Finished {
+                cluster_id: id,
+                crashed: true,
+            }) if id == cluster_id => return true,
             Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
             Err(_) => return false,
         }
@@ -483,9 +518,13 @@ async fn package_updates(
         }
     };
 
-    let (applied, session_id) =
+    let (failed, session_id) =
         oneclient_core::install::apply_package_updates(state, &pending, "Updating packages").await;
     super::end_progress(state, session_id);
+    let applied = pending.len() - failed.len();
+    for failure in &failed {
+        out.error(format!("Could not update {failure}"));
+    }
     if applied > 0 {
         out.line(format!(
             "Updated {applied} package{}",
@@ -627,10 +666,14 @@ mod tests {
     #[test]
     fn only_this_clusters_crash_fails_the_wait() {
         let (tx, mut rx) = broadcast::channel(16);
-        tx.send(crash(2)).unwrap();
-        tx.send(stage(1, LaunchStage::Exited)).unwrap();
+        let finished = |cluster_id, crashed| GameEvent::Finished {
+            cluster_id,
+            crashed,
+        };
+        tx.send(finished(2, true)).unwrap();
+        tx.send(finished(1, false)).unwrap();
         assert!(!crashed(&mut rx, 1));
-        tx.send(crash(1)).unwrap();
+        tx.send(finished(1, true)).unwrap();
         assert!(crashed(&mut rx, 1));
     }
 

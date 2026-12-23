@@ -184,6 +184,7 @@ async fn run_verify(
             cluster.mc_loader_version.as_deref(),
         )
         .await?;
+        drop(metadata);
 
         let info = download_version_info(
             &state.services.mc(),

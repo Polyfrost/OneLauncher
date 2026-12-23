@@ -8,6 +8,8 @@ use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
 use oneclient_net::RequestClient;
 use oneclient_net::ResponseNotifyOptions;
 
+pub(crate) static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tracing::instrument(level = "debug", skip(net, events, progress))]
 pub async fn install_package(
     package: &JavaPackage,
@@ -15,7 +17,6 @@ pub async fn install_package(
     events: &EventBus,
     progress: Option<&GroupedProgressSession>,
 ) -> JavaResult<PathBuf> {
-    static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _installing = INSTALLS.lock().await;
 
     let java_dir = paths::java_dir()?;
@@ -89,10 +90,7 @@ pub async fn install_package(
                 .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?;
         }
 
-        if polyio::try_exists(&extract_root).await.unwrap_or(false) {
-            polyio::remove_dir_all(&extract_root).await?;
-        }
-        polyio::rename(&staging, &extract_root).await?;
+        replace_install(&staging, &extract_root).await?;
         renamed = true;
 
         // Walks the extract root and stats candidates, so it stays off the caller's
@@ -123,6 +121,26 @@ pub async fn install_package(
     tracing::info!(vendor = %package.vendor, major, "installed Java runtime");
 
     Ok(executable)
+}
+
+pub(crate) async fn replace_install(staging: &Path, root: &Path) -> JavaResult<()> {
+    let mut old = root.as_os_str().to_os_string();
+    old.push(".old");
+    let old = PathBuf::from(old);
+    let _ = polyio::remove_dir_all(&old).await;
+
+    let had_install = polyio::try_exists(root).await.unwrap_or(false);
+    if had_install {
+        polyio::rename(root, &old).await?;
+    }
+    if let Err(err) = polyio::rename(staging, root).await {
+        if had_install {
+            let _ = polyio::rename(&old, root).await;
+        }
+        return Err(err.into());
+    }
+    let _ = polyio::remove_dir_all(&old).await;
+    Ok(())
 }
 
 /// The directory this crate extracted for `executable`, or `None` when the
@@ -328,13 +346,13 @@ fn stem_without_archive(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Keeps the whole suite inside a temp tree the override is a `OnceLock` so
     /// the first caller wins and every case works under one java dir
-    fn java_dir() -> PathBuf {
+    pub(crate) fn java_dir() -> PathBuf {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             paths::set_launcher_dir(
@@ -407,6 +425,27 @@ mod tests {
         assert!(!java_dir.join("zulu21-corrupt.extracting").exists());
         assert!(!java_dir.join("zulu21-corrupt.zip").exists());
         std::fs::remove_dir_all(&existing).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacing_an_install_swaps_it_or_puts_it_back() {
+        let java_dir = java_dir();
+        let root = java_dir.join("swap-21.0.7");
+        let staging = java_dir.join("swap-21.0.7.extracting");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("old"), b"").unwrap();
+
+        assert!(replace_install(&staging, &root).await.is_err());
+        assert!(root.join("old").exists());
+
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("new"), b"").unwrap();
+        replace_install(&staging, &root).await.unwrap();
+        assert!(root.join("new").exists());
+        assert!(!root.join("old").exists());
+        assert!(!staging.exists());
+        assert!(!java_dir.join("swap-21.0.7.old").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

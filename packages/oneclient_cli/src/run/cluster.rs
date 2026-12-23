@@ -1126,6 +1126,9 @@ async fn create(state: &Arc<LauncherState>, args: CreateArgs, out: &Output) -> a
         let content = state.services.content();
         if let Err(err) = state.bundles.sync(&content).await {
             tracing::warn!("bundle catalog sync failed, using the cached one: {err:#}");
+            out.error(format!(
+                "Could not refresh the bundle list, using the saved one: {err:#}"
+            ));
         }
         let archives = state
             .bundles
@@ -1354,8 +1357,9 @@ async fn migrate(
             ));
             if outcome.migrated < outcome.total {
                 bail!(
-                    "{} packages could not be copied, see the log for what failed",
-                    outcome.total - outcome.migrated
+                    "{} packages could not be copied:\n{}",
+                    outcome.failed.len(),
+                    outcome.failed.join("\n")
                 );
             }
         }

@@ -15,6 +15,8 @@ use crate::response::{ResponseExt, ResponseOptions};
 
 const MAX_THROTTLE_RETRIES: u32 = 6;
 
+const MAX_FALLBACK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 const MAX_BODY_ATTEMPTS: u32 = 3;
 
 const MAX_INFLIGHT_REQUESTS: usize = 64;
@@ -40,6 +42,23 @@ fn backoff_delay(attempt: u32) -> std::time::Duration {
         .unwrap_or(0))
         % 250;
     std::time::Duration::from_millis(capped + jitter)
+}
+
+fn throttle_delay(
+    retry_after: Option<std::time::Duration>,
+    attempt: u32,
+    has_fallback: bool,
+) -> Option<std::time::Duration> {
+    let max_attempts = if has_fallback {
+        1
+    } else {
+        MAX_THROTTLE_RETRIES
+    };
+    if attempt > max_attempts {
+        return None;
+    }
+    let delay = retry_after.unwrap_or_else(|| backoff_delay(attempt));
+    (!has_fallback || delay <= MAX_FALLBACK_WAIT).then_some(delay)
 }
 
 fn is_curseforge_host(url: &reqwest::Url) -> bool {
@@ -166,11 +185,7 @@ impl RequestClient {
         );
 
         let res = loop {
-            let permit = if request.options.use_semaphore {
-                self.semaphore.acquire().await.ok()
-            } else {
-                None
-            };
+            let permit = self.semaphore.acquire().await.ok();
 
             let http = if request.options.own_connection {
                 &self.http1
@@ -182,10 +197,15 @@ impl RequestClient {
                     let status = response.status();
                     let retryable = status.as_u16() == 429 || status.is_server_error();
 
-                    if retryable && cloneable && throttle_retries < MAX_THROTTLE_RETRIES {
+                    if retryable
+                        && cloneable
+                        && let Some(delay) = throttle_delay(
+                            retry_after(&response),
+                            throttle_retries + 1,
+                            request.options.has_fallback,
+                        )
+                    {
                         throttle_retries += 1;
-                        let delay = retry_after(&response)
-                            .unwrap_or_else(|| backoff_delay(throttle_retries));
                         tracing::warn!(
                             status = status.as_u16(),
                             attempt = throttle_retries,
@@ -377,6 +397,22 @@ mod tests {
         req.headers()
             .get("x-api-key")
             .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn a_request_with_a_fallback_gives_up_early() {
+        use std::time::Duration;
+
+        assert!(throttle_delay(None, 1, true).is_some());
+        assert!(throttle_delay(None, 2, true).is_none());
+        assert!(throttle_delay(Some(Duration::from_secs(60)), 1, true).is_none());
+
+        assert!(throttle_delay(None, MAX_THROTTLE_RETRIES, false).is_some());
+        assert!(throttle_delay(None, MAX_THROTTLE_RETRIES + 1, false).is_none());
+        assert_eq!(
+            throttle_delay(Some(Duration::from_secs(60)), 1, false),
+            Some(Duration::from_secs(60))
+        );
     }
 
     #[test]

@@ -381,7 +381,7 @@ impl AuthService {
         }
 
         tracing::info!(username = %existing.username, "renewing Microsoft access token");
-        let result = msa::refresh_microsoft_account(self.net.http(), &existing).await;
+        let result = self.refresh_with_microsoft(&existing).await;
         self.note_renewal(id, &result);
         match result {
             Ok(refreshed) => {
@@ -409,7 +409,7 @@ impl AuthService {
                 })
             }
             Err(err) => {
-                if store::is_transient_auth_error(&err) {
+                if !force && store::is_transient_auth_error(&err) {
                     tracing::warn!("keeping existing token after transient renewal failure: {err}");
                     Ok(existing)
                 } else {
@@ -419,27 +419,42 @@ impl AuthService {
         }
     }
 
+    async fn refresh_with_microsoft(
+        &self,
+        existing: &MinecraftAccount,
+    ) -> Result<MinecraftAccount, MinecraftAuthError> {
+        let client = self.net.http();
+        let msa = msa::refresh_msa_token(client, &existing.refresh_token).await?;
+        if let Err(err) = self
+            .store()
+            .await
+            .rotate_refresh_token(existing.id, &existing.refresh_token, &msa.refresh_token)
+            .await
+        {
+            tracing::warn!("could not save the new refresh token: {err}");
+        }
+
+        let mut account = msa::account_from_msa_token(client, msa, |_, _, _| {}).await?;
+        account.id = existing.id;
+        Ok(account)
+    }
+
     #[tracing::instrument(level = "debug", skip(self), fields(%id))]
     pub async fn refresh_account(&self, id: Uuid) -> AuthResult<MinecraftAccount> {
         self.renew_token(id, true).await
     }
 
-    /// A signed-out account is skipped rather than failing the whole batch it
-    /// already shows as needing a sign-in
     #[tracing::instrument(level = "debug", skip_all)]
-    pub async fn refresh_all_accounts(&self) -> AuthResult<Vec<MinecraftAccount>> {
-        let ids: Vec<Uuid> = self.store().await.users.keys().copied().collect();
-        let mut refreshed = Vec::with_capacity(ids.len());
+    pub async fn refresh_all_accounts(&self) -> Vec<(String, AuthResult<MinecraftAccount>)> {
+        let accounts = self.list_accounts().await;
+        let mut results = Vec::with_capacity(accounts.len());
 
-        for id in ids {
-            match self.renew_token(id, true).await {
-                Ok(account) => refreshed.push(account),
-                Err(AuthError::SessionExpired { .. }) => {}
-                Err(err) => return Err(err),
-            }
+        for account in accounts.into_iter().filter(MinecraftAccount::is_microsoft) {
+            let result = self.renew_token(account.id, true).await;
+            results.push((account.username, result));
         }
 
-        Ok(refreshed)
+        results
     }
 
     /// A revoked refresh token is only discovered by trying it doing so at
@@ -646,11 +661,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_all_skips_signed_out_accounts() {
+    async fn refresh_all_reports_every_account() {
         let (service, id) = signed_out_service();
+        let mut second = service.get_account(id).await.unwrap();
+        second.id = Uuid::from_u128(2);
+        second.username = "Second".to_string();
+        let offline = crate::offline::offline_account("Offline".to_string());
+        {
+            let mut store = service.store.lock().await;
+            store.users.insert(second.id, second);
+            store.users.insert(offline.id, offline);
+        }
 
-        let refreshed = service.refresh_all_accounts().await.unwrap();
-        assert!(refreshed.is_empty());
+        let results = service.refresh_all_accounts().await;
+        assert_eq!(results.len(), 2);
+        assert!(
+            results
+                .iter()
+                .all(|(_, result)| matches!(result, Err(AuthError::SessionExpired { .. })))
+        );
         assert!(
             service.get_account(id).await.is_some(),
             "the entry must stay listed"
@@ -720,6 +749,30 @@ mod tests {
         let account = service.store.try_lock().unwrap().users[&id].clone();
         service.note_renewal(id, &Ok(account));
         assert!(service.recent_renewal_failure(id).is_none());
+    }
+
+    #[tokio::test]
+    async fn rotating_saves_the_token_and_ignores_a_spent_one() {
+        let dir = std::env::temp_dir().join(format!("oneclient-auth-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        oneclient_common::paths::set_launcher_dir(dir.clone());
+
+        let (service, id) = expired_service();
+        let mut store = service.store.lock().await;
+        store
+            .rotate_refresh_token(id, "refresh-token", "rotated")
+            .await
+            .unwrap();
+        store
+            .rotate_refresh_token(id, "refresh-token", "late")
+            .await
+            .unwrap();
+
+        assert_eq!(store.users[&id].refresh_token, "rotated");
+        assert_eq!(store.users[&id].access_token, "access-token");
+        let saved: CredentialsStore = polyio::read_json(dir.join("auth.json")).await.unwrap();
+        assert_eq!(saved.users[&id].refresh_token, "rotated");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

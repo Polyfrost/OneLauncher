@@ -645,10 +645,11 @@ mod tests {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MigrationOutcome {
     pub migrated: usize,
     pub total: usize,
+    pub failed: Vec<String>,
     pub session_id: uuid::Uuid,
 }
 
@@ -705,6 +706,7 @@ pub async fn migrate_release_packages(
     );
 
     let mut migrated = 0usize;
+    let mut failed = Vec::new();
     let mut blocked: HashSet<String> = HashSet::new();
     for (dependency, enabled) in &dependencies {
         let child = session.child(
@@ -728,6 +730,7 @@ pub async fn migrate_release_packages(
                     error = %err,
                     "release migration failed for dependency"
                 );
+                failed.push(format!("{}: {err}", dependency.project.name));
                 blocked.extend(dependency.required_by.iter().cloned());
             }
         }
@@ -745,16 +748,23 @@ pub async fn migrate_release_packages(
                 package = %package.display_name,
                 "skipping release migration for a package whose dependency failed"
             );
+            failed.push(format!(
+                "{}: a package it needs could not be copied",
+                package.display_name
+            ));
             child.finish();
             continue;
         }
         match apply_release_migration_package(target.id, package, Some(&child), &content).await {
             Ok(_) => migrated += 1,
-            Err(err) => tracing::warn!(
-                package = %package.display_name,
-                error = %err,
-                "release migration failed for package"
-            ),
+            Err(err) => {
+                tracing::warn!(
+                    package = %package.display_name,
+                    error = %err,
+                    "release migration failed for package"
+                );
+                failed.push(format!("{}: {err}", package.display_name));
+            }
         }
         child.finish();
     }
@@ -779,6 +789,7 @@ pub async fn migrate_release_packages(
     Some(MigrationOutcome {
         migrated,
         total,
+        failed,
         session_id: session.detach(),
     })
 }

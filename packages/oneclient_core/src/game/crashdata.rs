@@ -255,6 +255,44 @@ fn cache_path() -> Option<std::path::PathBuf> {
         .map(|dir| dir.join(CACHE_FILE))
 }
 
+fn usable(raw: &str) -> Option<CrashData> {
+    if raw.len() > DOWNLOAD_CAP {
+        tracing::warn!(
+            bytes = raw.len(),
+            "crash data is over the size cap, keeping the current set"
+        );
+        return None;
+    }
+
+    let data = match CrashData::parse(raw) {
+        Ok(data) => data,
+        Err(err) => {
+            tracing::warn!("crash data is not valid json: {err}");
+            return None;
+        }
+    };
+
+    if data.fixes.is_empty() {
+        tracing::warn!("crash data has no fixes, keeping the current set");
+        return None;
+    }
+    Some(data)
+}
+
+pub async fn load_saved() {
+    let Some(path) = cache_path().filter(|path| path.is_file()) else {
+        return;
+    };
+    match polyio::read(&path).await {
+        Ok(bytes) => {
+            if let Some(data) = usable(&String::from_utf8_lossy(&bytes)) {
+                store(data);
+            }
+        }
+        Err(err) => tracing::warn!("could not read the saved crash data: {err}"),
+    }
+}
+
 pub async fn load(requester: &oneclient_net::RequestClient) {
     let Some(path) = cache_path() else {
         tracing::warn!("no cache directory for crash data, keeping the bundled set");
@@ -280,26 +318,9 @@ pub async fn load(requester: &oneclient_net::RequestClient) {
         }
     };
 
-    if fetched.bytes.len() > DOWNLOAD_CAP {
-        tracing::warn!(
-            bytes = fetched.bytes.len(),
-            "crash data is over the size cap, keeping the current set"
-        );
+    let Some(data) = usable(&fetched.text()) else {
         return;
-    }
-
-    let data = match CrashData::parse(&fetched.text()) {
-        Ok(data) => data,
-        Err(err) => {
-            tracing::warn!("crash data is not valid json: {err}");
-            return;
-        }
     };
-
-    if data.fixes.is_empty() {
-        tracing::warn!("crash data has no fixes, keeping the current set");
-        return;
-    }
 
     tracing::info!(
         fixes = data.fixes.len(),
@@ -331,6 +352,14 @@ Dynamic libraries:
 VM Arguments:
 java_command: net.minecraft.client.main.Main
 ";
+
+    #[test]
+    fn broken_or_empty_saved_data_is_not_used() {
+        assert!(usable(BUNDLED).is_some());
+        assert!(usable("not json").is_none());
+        assert!(usable(r#"{"fixes": []}"#).is_none());
+        assert!(usable(&" ".repeat(DOWNLOAD_CAP + 1)).is_none());
+    }
 
     #[test]
     fn the_module_list_is_out_of_scope_for_matching() {

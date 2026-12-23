@@ -346,18 +346,6 @@ fn pkce_challenge(verifier: &str) -> String {
     BASE64_URL_SAFE_NO_PAD.encode(digest)
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(username = %creds.username))]
-pub async fn refresh_microsoft_account(
-    client: &Client,
-    creds: &MinecraftAccount,
-) -> Result<MinecraftAccount, MinecraftAuthError> {
-    tracing::debug!("refreshing Microsoft account token");
-    let msa = refresh_msa_token(client, &creds.refresh_token).await?;
-    let mut account = account_from_msa_token(client, msa, |_, _, _| {}).await?;
-    account.id = creds.id;
-    Ok(account)
-}
-
 #[tracing::instrument(level = "debug", skip_all)]
 async fn request_device_code(client: &Client) -> Result<DeviceCodeLogin, MinecraftAuthError> {
     let body = [
@@ -464,7 +452,7 @@ async fn poll_device_token(
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-async fn refresh_msa_token(
+pub async fn refresh_msa_token(
     client: &Client,
     refresh_token: &str,
 ) -> Result<MsaToken, MinecraftAuthError> {
@@ -514,9 +502,9 @@ fn is_revoked_refresh_error(error: &str) -> bool {
     matches!(error, "invalid_grant" | "interaction_required")
 }
 
-struct MsaToken {
+pub struct MsaToken {
     access_token: String,
-    refresh_token: String,
+    pub refresh_token: String,
 }
 
 impl MsaToken {
@@ -529,7 +517,7 @@ impl MsaToken {
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-async fn account_from_msa_token(
+pub async fn account_from_msa_token(
     client: &Client,
     msa: MsaToken,
     on_progress: impl Fn(&str, u64, u64),

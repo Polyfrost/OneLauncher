@@ -378,8 +378,10 @@ impl Component for ExportInstanceModal {
             };
             team.load(code);
         });
-        let share = use_share_progress(self.cluster_id);
         let service_off = use_cloud_sync().service_off;
+        let share = use_share_progress(self.cluster_id).filter(|progress| {
+            !(service_off && matches!(progress, ShareProgress::Failed(_) | ShareProgress::Ready(_)))
+        });
         let cluster_id = self.cluster_id;
 
         let cluster = use_cluster(cluster_id);
@@ -1024,8 +1026,8 @@ fn settings_card(picks: Picks, fill: bool) -> Element {
     card.into_element()
 }
 
-fn team_button(owner: &OwnerCheck, team: Team) -> Option<Element> {
-    let owns = matches!(owner, OwnerCheck::Shared(_) | OwnerCheck::Unknown(_));
+fn team_button(owner: &OwnerCheck, team: Team, service_off: bool) -> Option<Element> {
+    let owns = !service_off && matches!(owner, OwnerCheck::Shared(_) | OwnerCheck::Unknown(_));
     let (mut open, mut people, mut message) = (team.open, team.people, team.message);
     owns.then(|| {
         Button::new()
@@ -1078,7 +1080,7 @@ fn options_view(
         share_tile(),
         tf("oneclient.clusters.export.share_title", &[&name]),
         (!service_off).then(|| t("oneclient.clusters.export.subtitle")),
-        team_button(owner, picks.team),
+        team_button(owner, picks.team, service_off),
         close,
     )];
     if service_off {
@@ -1087,8 +1089,9 @@ fn options_view(
             colors::fg_secondary(),
             t("oneclient.clusters.export.unavailable"),
         ));
+    } else {
+        body.extend(owner_panel(owner, copied));
     }
-    body.extend(owner_panel(owner, copied));
     body.push(fitted_settings(summary, picks));
 
     let share_dispatch = dispatch.clone();

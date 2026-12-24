@@ -2252,7 +2252,7 @@ dependencies = [
 [[package]]
 name = "freya"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "cfg-if",
  "freya-android",
@@ -2276,7 +2276,7 @@ dependencies = [
 [[package]]
 name = "freya-android"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-components",
  "freya-core",
@@ -2289,7 +2289,7 @@ dependencies = [
 [[package]]
 name = "freya-animation"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "easer",
  "freya-core",
@@ -2298,7 +2298,7 @@ dependencies = [
 [[package]]
 name = "freya-borderless-plugin"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
  "freya-engine",
@@ -2309,7 +2309,7 @@ dependencies = [
 [[package]]
 name = "freya-clipboard"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "copypasta",
  "freya-core",
@@ -2320,7 +2320,7 @@ dependencies = [
 [[package]]
 name = "freya-components"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2345,7 +2345,7 @@ dependencies = [
 [[package]]
 name = "freya-core"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "accesskit",
  "async-io",
@@ -2377,7 +2377,7 @@ dependencies = [
 [[package]]
 name = "freya-edit"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "bitflags 2.13.2",
  "freya-clipboard",
@@ -2391,7 +2391,7 @@ dependencies = [
 [[package]]
 name = "freya-engine"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-skia-safe",
 ]
@@ -2399,7 +2399,7 @@ dependencies = [
 [[package]]
 name = "freya-markdown"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-components",
  "freya-core",
@@ -2410,7 +2410,7 @@ dependencies = [
 [[package]]
 name = "freya-metrics-plugin"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
  "freya-engine",
@@ -2421,7 +2421,7 @@ dependencies = [
 [[package]]
 name = "freya-query"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
  "futures-util",
@@ -2430,7 +2430,7 @@ dependencies = [
 [[package]]
 name = "freya-radio"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
 ]
@@ -2438,7 +2438,7 @@ dependencies = [
 [[package]]
 name = "freya-router"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
  "freya-router-macro",
@@ -2450,7 +2450,7 @@ dependencies = [
 [[package]]
 name = "freya-router-macro"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2461,7 +2461,7 @@ dependencies = [
 [[package]]
 name = "freya-sdk"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
  "tokio",
@@ -2511,7 +2511,7 @@ dependencies = [
 [[package]]
 name = "freya-testing"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "accesskit",
  "freya-clipboard",
@@ -2526,7 +2526,7 @@ dependencies = [
 [[package]]
 name = "freya-winit"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -5245,7 +5245,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 [[package]]
 name = "pathgraph"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 
 [[package]]
 name = "percent-encoding"
@@ -5762,7 +5762,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "ragnarok"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "euclid",
  "hashbrown 0.16.1",
@@ -7386,7 +7386,7 @@ dependencies = [
 [[package]]
 name = "tiny-cache"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "rustc-hash",
  "smallvec",
@@ -7395,7 +7395,7 @@ dependencies = [
 [[package]]
 name = "tiny-diff"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "hashbrown 0.16.1",
  "rustc-hash",
@@ -7404,7 +7404,7 @@ dependencies = [
 [[package]]
 name = "tiny-notify"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 
 [[package]]
 name = "tiny-skia"
@@ -7593,7 +7593,7 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 [[package]]
 name = "torin"
 version = "0.5.4"
-source = "git+https://github.com/Polyfrost/freya?rev=fc5ff1145b2b59b0927cc2d58d74edc7265fde00#fc5ff1145b2b59b0927cc2d58d74edc7265fde00"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "euclid",
  "hashbrown 0.16.1",

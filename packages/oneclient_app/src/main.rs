@@ -336,8 +336,8 @@ fn main() {
         .with_plugin(freya::metrics::MetricsPlugin::default())
         .with_default_font(theme::DEFAULT_FONT);
 
-    if let Ok(dir) = oneclient_common::paths::caches_dir() {
-        launch_config = launch_config.with_shader_cache_dir(dir.join("shaders"));
+    if let Ok(dir) = oneclient_common::paths::shader_cache_dir() {
+        launch_config = launch_config.with_shader_cache_dir(dir);
     }
 
     #[cfg(target_os = "windows")]

@@ -241,6 +241,87 @@ fn select_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
         .map_err(std::io::Error::other)
 }
 
+#[cfg(target_os = "linux")]
+pub fn fix_x11_scale_factor() {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    if set("WAYLAND_DISPLAY")
+        || set("WAYLAND_SOCKET")
+        || !set("DISPLAY")
+        || set("WINIT_X11_SCALE_FACTOR")
+    {
+        return;
+    }
+    if x11_monitor_sizes_are_aspect_ratios().unwrap_or(false) {
+        unsafe { std::env::set_var("WINIT_X11_SCALE_FACTOR", "1") };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_monitor_sizes_are_aspect_ratios() -> Result<bool, Box<dyn std::error::Error>> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::randr::ConnectionExt as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    let (conn, screen) = x11rb::connect(None)?;
+    let xsettings = conn
+        .intern_atom(true, format!("_XSETTINGS_S{screen}").as_bytes())?
+        .reply()?
+        .atom;
+    if xsettings != x11rb::NONE
+        && conn.get_selection_owner(xsettings)?.reply()?.owner != x11rb::NONE
+    {
+        return Ok(false);
+    }
+    let xft_dpi = x11rb::resource_manager::new_from_default(&conn)?
+        .get_string("Xft.dpi", "")
+        .and_then(|dpi| dpi.parse::<f64>().ok());
+    if xft_dpi.is_some() {
+        return Ok(false);
+    }
+
+    let version = conn.randr_query_version(1, 3)?.reply()?;
+    if (version.major_version, version.minor_version) < (1, 3) {
+        return Ok(false);
+    }
+    let Some(root) = conn.setup().roots.get(screen).map(|root| root.root) else {
+        return Ok(false);
+    };
+    let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
+    let mut aspect_as_size = false;
+    for crtc in resources.crtcs {
+        let crtc = conn.randr_get_crtc_info(crtc, x11rb::CURRENT_TIME)?.reply()?;
+        let Some(&output) = crtc.outputs.first() else {
+            continue;
+        };
+        if crtc.width == 0 || crtc.height == 0 {
+            continue;
+        }
+        let output = conn.randr_get_output_info(output, x11rb::CURRENT_TIME)?.reply()?;
+        let mm = (output.mm_width, output.mm_height);
+        if matches!(
+            (mm.0.max(mm.1), mm.0.min(mm.1)),
+            (1600, 900) | (1600, 1000) | (160, 90) | (160, 100) | (16, 9) | (16, 10)
+        ) {
+            aspect_as_size = true;
+        } else if randr_scale_factor((crtc.width, crtc.height), mm) > 1.0 {
+            return Ok(false);
+        }
+    }
+    Ok(aspect_as_size)
+}
+
+#[cfg(target_os = "linux")]
+fn randr_scale_factor((width_px, height_px): (u16, u16), (width_mm, height_mm): (u32, u32)) -> f64 {
+    if width_mm == 0 || height_mm == 0 {
+        return 1.0;
+    }
+    let ppmm = ((f64::from(width_px) * f64::from(height_px))
+        / (f64::from(width_mm) * f64::from(height_mm)))
+    .sqrt();
+    let factor = ((ppmm * (12.0 * 25.4 / 96.0)).round() / 12.0).max(1.0);
+    if factor <= 20.0 { factor } else { 1.0 }
+}
+
 /// winit can't see the desktop color scheme on Linux, so ask the settings portal.
 /// Calls `on_change` with `true` for dark and `false` for light, once at startup and then on
 /// every change. It blocks while the portal is around, so keep it off the UI thread

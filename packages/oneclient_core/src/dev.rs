@@ -292,7 +292,7 @@ pub async fn ephemeral_state() -> LauncherResult<Arc<LauncherState>> {
         versions: Arc::new(crate::versions::VersionsManager::new()),
         images: crate::images::ImageCacheStore::new(),
         games: crate::game::GameProcessManager::new(),
-        discord: oneclient_discord::DiscordRpc::spawn(false),
+        discord: oneclient_discord::DiscordRpc::spawn(false, || {}),
     }))
 }
 

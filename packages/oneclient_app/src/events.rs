@@ -182,6 +182,16 @@ impl EventPump {
                     sync_complete = true;
                     folded.clusters = true;
                 }
+                Event::Signal(Signal::DiscordAccessDenied) => {
+                    engine_events.push(Event::Notification(
+                        oneclient_events::Notification::Message(oneclient_events::Message {
+                            title: t("oneclient.discord.access_denied.title").into(),
+                            body: t("oneclient.discord.access_denied.body").into(),
+                            level: oneclient_events::Level::Error,
+                            link: None,
+                        }),
+                    ));
+                }
                 Event::Game(GameEvent::Stage { cluster_id, stage }) => {
                     folded.saw_stage = true;
                     if stage == LaunchStage::Exited {

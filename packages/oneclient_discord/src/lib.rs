@@ -2,6 +2,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use discord_rich_presence::activity::{Activity, Assets, Button, Timestamps};
+use discord_rich_presence::error::Error;
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 
 use oneclient_common::constants::DISCORD_CLIENT_ID;
@@ -55,12 +56,12 @@ pub struct DiscordRpc {
 }
 
 impl DiscordRpc {
-    pub fn spawn(enabled: bool) -> Self {
+    pub fn spawn(enabled: bool, on_access_denied: impl FnOnce() + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
 
         std::thread::Builder::new()
             .name("discord-rpc".to_owned())
-            .spawn(move || Worker::new(enabled).run(&rx))
+            .spawn(move || Worker::new(enabled, Box::new(on_access_denied)).run(&rx))
             .expect("failed to spawn the Discord RPC thread");
 
         Self { tx }
@@ -98,10 +99,11 @@ struct Worker {
     strings: RpcStrings,
     presence_since: i64,
     next_attempt: Instant,
+    on_access_denied: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Worker {
-    fn new(enabled: bool) -> Self {
+    fn new(enabled: bool, on_access_denied: Box<dyn FnOnce() + Send>) -> Self {
         Self {
             client: DiscordIpcClient::new(DISCORD_CLIENT_ID),
             enabled,
@@ -111,6 +113,7 @@ impl Worker {
             strings: RpcStrings::default(),
             presence_since: chrono::Utc::now().timestamp(),
             next_attempt: Instant::now(),
+            on_access_denied: Some(on_access_denied),
         }
     }
 
@@ -236,6 +239,15 @@ impl Worker {
             }
             Err(err) => {
                 tracing::debug!("Discord RPC connect failed (is Discord running?): {err}");
+                if matches!(err, Error::IPCConnectionFailed)
+                    && let Some(on_access_denied) =
+                        self.on_access_denied.take_if(|_| pipe_access_denied())
+                {
+                    tracing::warn!(
+                        "Discord RPC pipe refused access, Discord is probably running as administrator or under another account"
+                    );
+                    on_access_denied();
+                }
                 false
             }
         }
@@ -255,4 +267,21 @@ impl Worker {
         let _ = self.client.close();
         self.connected = false;
     }
+}
+
+#[cfg(windows)]
+fn pipe_access_denied() -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    (0..10).any(|i| {
+        std::fs::OpenOptions::new()
+            .access_mode(0x3)
+            .open(format!(r"\\?\pipe\discord-ipc-{i}"))
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
+#[cfg(not(windows))]
+fn pipe_access_denied() -> bool {
+    false
 }

@@ -1606,6 +1606,8 @@ async fn sync_mods_folder(
         let path = cluster_dir.join(&entry.path);
         let kept = if entry.path.ends_with(".disabled") {
             still_parked(&path, &entry.hash).await
+        } else if !has_content_extension(ContentType::Mod, &entry.path) {
+            hash_matches(&path, &entry.hash).await
         } else {
             polyio::symlink_metadata(&path).await.is_ok()
                 && !polyio::try_exists(&path).await.unwrap_or(true)

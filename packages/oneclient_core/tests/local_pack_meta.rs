@@ -6,7 +6,7 @@ use oneclient_common::paths;
 use oneclient_content::packages::{PackageStore, ProviderId, fetch_package_meta};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{Cluster, ClusterKind, CreateClusterOptions};
-use oneclient_core::game::{list_folder_packs, materialize_content};
+use oneclient_core::game::{list_folder_packs, materialize_content, sync_cluster_mods};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot really pixels but bytes the icon cache must keep";
 const META: &str = r#"{"pack":{"pack_format":75,"description":"§bWater §7by §eptil"}}"#;
@@ -161,6 +161,8 @@ async fn folder_packs_show_their_own_icon_and_follow_changes() {
 
 type Entry = (&'static str, &'static [u8]);
 
+const RECIPE: Entry = ("data/example/recipe/a.json", b"{}");
+const SHADER: Entry = ("shaders/final.fsh", b"void main() {}");
 const TEXTURE: Entry = ("assets/minecraft/textures/block/web.png", b"cobweb");
 
 async fn types_of(state: &LauncherState, cluster: &Cluster) -> Vec<(String, ContentType)> {
@@ -181,7 +183,7 @@ async fn packs_added_as_mods_are_filed_as_packs_and_mods_stay_mods() {
     let ctx = state.services.content();
     let scratch = polyio::tempdir().await.unwrap();
     let meta = ("pack.mcmeta", META.as_bytes());
-    let archives: [(&str, &[Entry], ContentType); 7] = [
+    let archives: [(&str, &[Entry], ContentType); 11] = [
         ("a pack.ZIP", &[meta, TEXTURE], ContentType::ResourcePack),
         (
             "b jar.jar",
@@ -213,6 +215,22 @@ async fn packs_added_as_mods_are_filed_as_packs_and_mods_stay_mods() {
             &[meta, TEXTURE, ("pack.png", PNG)],
             ContentType::Mod,
         ),
+        (
+            "h combined.zip",
+            &[meta, TEXTURE, RECIPE],
+            ContentType::ResourcePack,
+        ),
+        ("i shader.zip", &[SHADER], ContentType::Shader),
+        (
+            "j nested shader.zip",
+            &[("Pretty/shaders/final.fsh", b"void main() {}")],
+            ContentType::Shader,
+        ),
+        (
+            "k shader mod.zip",
+            &[SHADER, ("mcmod.info", b"[]")],
+            ContentType::Mod,
+        ),
     ];
     let mut files = Vec::new();
     for (name, entries, _) in &archives {
@@ -226,7 +244,7 @@ async fn packs_added_as_mods_are_filed_as_packs_and_mods_stay_mods() {
         .unwrap();
 
     assert!(report.failed.is_empty());
-    assert_eq!(report.filed_as_packs, 1);
+    assert_eq!(report.filed_as_packs, 4);
     let expected: Vec<_> = archives
         .iter()
         .map(|(name, _, content_type)| ((*name).to_string(), *content_type))
@@ -337,4 +355,88 @@ async fn an_instance_without_a_loader_takes_a_pack_added_as_a_mod() {
         types_of(&state, &cluster).await,
         [("pack.zip".to_string(), ContentType::ResourcePack)]
     );
+}
+
+#[tokio::test]
+async fn a_pack_stored_as_a_mod_takes_the_type_it_is_added_again_with() {
+    let packs: [(&[Entry], ContentType, &str); 3] = [
+        (
+            &[("pack.mcmeta", META.as_bytes()), TEXTURE, RECIPE],
+            ContentType::ResourcePack,
+            "resourcepacks",
+        ),
+        (&[SHADER], ContentType::Shader, "shaderpacks"),
+        (
+            &[("pack.mcmeta", META.as_bytes()), RECIPE],
+            ContentType::ResourcePack,
+            "resourcepacks",
+        ),
+    ];
+    for (entries, content_type, folder) in packs {
+        let (state, cluster) = setup("first instance").await;
+        let global = state.settings.read().global_game_settings.clone();
+        let other = state
+            .clusters
+            .create(
+                &global,
+                CreateClusterOptions::new("second instance", "1.21.1", GameLoader::Fabric),
+            )
+            .await
+            .unwrap();
+        let ctx = state.services.content();
+        let scratch = polyio::tempdir().await.unwrap();
+        let source = scratch.dir_path().join("Mixed.zip");
+        write_zip(&source, entries).await;
+        let mut hash = String::new();
+        for cluster in [&cluster, &other] {
+            hash = PackageStore::import_local_file(
+                &source,
+                None,
+                ContentType::ResourcePack,
+                cluster.id,
+                &ctx,
+            )
+            .await
+            .unwrap()
+            .hash;
+        }
+        sqlx::query("UPDATE artifacts SET content_type = 0 WHERE hash = ?")
+            .bind(&hash)
+            .execute(&state.services.db)
+            .await
+            .unwrap();
+        let launch = async |cluster: &Cluster| {
+            materialize_content(
+                &state.services,
+                &state.bundles,
+                cluster,
+                &cluster.game_dir().unwrap(),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        };
+        let in_mods = |cluster: &Cluster| cluster.dir().unwrap().join("mods/Mixed.zip");
+        for cluster in [&cluster, &other] {
+            launch(cluster).await;
+            assert!(in_mods(cluster).exists());
+        }
+
+        PackageStore::import_local_file(&source, None, content_type, cluster.id, &ctx)
+            .await
+            .unwrap();
+
+        for cluster in [&cluster, &other] {
+            sync_cluster_mods(&state, cluster.id).await;
+            launch(cluster).await;
+            assert_eq!(
+                types_of(&state, cluster).await,
+                [("Mixed.zip".to_string(), content_type)]
+            );
+            assert!(!in_mods(cluster).exists());
+            let game_dir = cluster.game_dir().unwrap();
+            assert!(game_dir.join(folder).join("Mixed.zip").exists());
+        }
+    }
 }

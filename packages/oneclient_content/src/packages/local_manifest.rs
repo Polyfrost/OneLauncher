@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use oneclient_cluster::pack_meta::PACK_META;
-use oneclient_common::domain::GameLoader;
+use oneclient_common::domain::{ContentType, GameLoader};
 use serde::Deserialize;
 
 const MAX_DESCRIPTION: usize = 600;
@@ -99,34 +99,61 @@ pub async fn read_jar_manifest(jar: &Path) -> JarManifest {
 }
 
 #[tracing::instrument(level = "debug", fields(archive = %archive.display()))]
-pub async fn is_resource_pack_zip(archive: &Path) -> bool {
+pub async fn settle_content_type(archive: &Path, requested: ContentType) -> ContentType {
+    if requested != ContentType::Mod {
+        return requested;
+    }
+    match zip_names(archive).await {
+        Some(names) if !holds_mod(&names) => pack_type(&names).unwrap_or(requested),
+        _ => requested,
+    }
+}
+
+#[tracing::instrument(level = "debug", fields(archive = %archive.display()))]
+pub async fn pack_stored_as_mod(archive: &Path, requested: ContentType) -> Option<ContentType> {
+    let names = zip_names(archive).await?;
+    if holds_mod(&names) {
+        return None;
+    }
+    match requested {
+        ContentType::ResourcePack | ContentType::Shader => Some(requested),
+        _ => pack_type(&names),
+    }
+}
+
+async fn zip_names(archive: &Path) -> Option<Vec<String>> {
     if !archive
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
-        return false;
+        return None;
     }
 
-    match polyio::zip_entry_names(archive).await {
-        Ok(names) => holds_resource_pack(&names),
-        Err(err) => {
-            tracing::debug!("could not read {}: {err}", archive.display());
-            false
-        }
-    }
+    polyio::zip_entry_names(archive)
+        .await
+        .inspect_err(|err| tracing::debug!("could not read {}: {err}", archive.display()))
+        .ok()
 }
 
-fn holds_resource_pack(names: &[String]) -> bool {
-    let has = |test: &dyn Fn(&str) -> bool| names.iter().any(|name| test(name));
+fn holds_mod(names: &[String]) -> bool {
+    names.iter().any(|name| {
+        MANIFESTS.contains(&name.as_str()) || name == LITELOADER || name.ends_with(".class")
+    })
+}
 
-    has(&|name| name == PACK_META)
-        && has(&|name| name.starts_with("assets/") || name.contains("/assets/"))
-        && !has(&|name| {
-            MANIFESTS.contains(&name)
-                || name == LITELOADER
-                || name.ends_with(".class")
-                || name.starts_with("data/")
-        })
+fn pack_type(names: &[String]) -> Option<ContentType> {
+    let assets = |name: &String| name.starts_with("assets/") || name.contains("/assets/");
+    if names.iter().any(|name| name == PACK_META) && names.iter().any(assets) {
+        return Some(ContentType::ResourcePack);
+    }
+
+    let shaders = |name: &String| {
+        name.starts_with("shaders/")
+            || name
+                .split_once('/')
+                .is_some_and(|(_, inner)| inner.starts_with("shaders/"))
+    };
+    names.iter().any(shaders).then_some(ContentType::Shader)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

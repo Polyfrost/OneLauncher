@@ -49,24 +49,30 @@ pub(crate) async fn cached_copy(hash: &str, ctx: &ContentCtx) -> ContentResult<C
     Ok(CachedCopy::Damaged(cached))
 }
 
-pub(super) async fn refile_pack(row: ArtifactRow, ctx: &ContentCtx) -> ContentResult<ArtifactRow> {
-    if row.content_type != ContentType::Mod as i64
-        || !local_manifest::is_resource_pack_zip(&artifact_absolute_path(&row.path)?).await
-    {
+pub(super) async fn refile_pack(
+    row: ArtifactRow,
+    requested: ContentType,
+    ctx: &ContentCtx,
+) -> ContentResult<ArtifactRow> {
+    if row.content_type != ContentType::Mod as i64 {
         return Ok(row);
     }
+    let path = artifact_absolute_path(&row.path)?;
+    let Some(content_type) = local_manifest::pack_stored_as_mod(&path, requested).await else {
+        return Ok(row);
+    };
 
-    tracing::info!(file = %row.file_name, "filing a resource pack that was stored as a mod");
+    tracing::info!(file = %row.file_name, ?content_type, "filing a pack that was stored as a mod");
     let row = artifact_dao::insert_artifact(
         &ctx.db,
         &row.hash,
-        ContentType::ResourcePack as i64,
+        content_type as i64,
         &row.path,
         &row.file_name,
         row.size_bytes,
     )
     .await?;
-    if let Err(err) = super::record_manifest(&row, ContentType::ResourcePack, ctx).await {
+    if let Err(err) = super::record_manifest(&row, content_type, ctx).await {
         tracing::debug!("could not read {} for metadata: {err}", row.file_name);
     }
     Ok(row)
@@ -171,7 +177,7 @@ pub async fn download_version_file(
     let cached = if force {
         CachedCopy::Missing
     } else {
-        cached_version_file(provider, project_id, version, &hash, ctx).await?
+        cached_version_file(provider, project_id, version, content_type, &hash, ctx).await?
     };
     if let CachedCopy::Intact(row) = cached {
         return Ok(row);
@@ -186,6 +192,7 @@ pub async fn download_version_file(
     )?;
 
     let size = ensure_artifact_file(&hash, &file.url, &dest, meta, child, ctx).await?;
+    let content_type = local_manifest::settle_content_type(&dest, content_type).await;
     let stored_path = relative_cache_path(&dest)?;
 
     let row = artifact_dao::insert_artifact(
@@ -208,12 +215,13 @@ pub(super) async fn cached_version_file(
     provider: ProviderId,
     project_id: &str,
     version: &VersionDetail,
+    content_type: ContentType,
     hash: &str,
     ctx: &ContentCtx,
 ) -> ContentResult<CachedCopy> {
     let mut cached = cached_copy(hash, ctx).await?;
     if let CachedCopy::Intact(row) = cached {
-        cached = CachedCopy::Intact(refile_pack(row, ctx).await?);
+        cached = CachedCopy::Intact(refile_pack(row, content_type, ctx).await?);
         // The cached copy may have arrived as a local import, which
         // knows nothing of its provider; this download does
         record_release(provider, project_id, version, hash, ctx).await?;
@@ -303,7 +311,7 @@ pub async fn download_external(
         cached_copy(&hash, ctx).await?
     };
     if let CachedCopy::Intact(row) = cached {
-        return refile_pack(row, ctx).await;
+        return refile_pack(row, file.content_type, ctx).await;
     }
 
     let dest = cache_file_path(
@@ -314,12 +322,13 @@ pub async fn download_external(
         &file.name,
     )?;
     let size = ensure_artifact_file(&hash, &file.url, &dest, meta, child, ctx).await?;
+    let content_type = local_manifest::settle_content_type(&dest, file.content_type).await;
     let stored_path = relative_cache_path(&dest)?;
 
     let row = artifact_dao::insert_artifact(
         &ctx.db,
         &hash,
-        file.content_type as i64,
+        content_type as i64,
         &stored_path,
         &file.name,
         Some(size as i64),

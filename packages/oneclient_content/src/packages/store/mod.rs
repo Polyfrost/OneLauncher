@@ -115,7 +115,15 @@ impl PackageStore {
             }
             let sha1 = normalize_hash(&file.sha1);
             if let CachedCopy::Intact(row) =
-                download::cached_version_file(provider_id, &project.id, version, &sha1, ctx).await?
+                download::cached_version_file(
+                    provider_id,
+                    &project.id,
+                    version,
+                    project.content_type,
+                    &sha1,
+                    ctx,
+                )
+                .await?
             {
                 return Ok(row);
             }
@@ -649,8 +657,7 @@ impl PackageStore {
             match store_local_file(path, None, *content_type, &cluster, ctx).await {
                 Ok(row) => {
                     let stored_type = stored_type(&row, *content_type);
-                    if *content_type == ContentType::Mod && stored_type == ContentType::ResourcePack
-                    {
+                    if *content_type == ContentType::Mod && stored_type != ContentType::Mod {
                         report.filed_as_packs += 1;
                     }
                     stored.push((row.clone(), stored_type));
@@ -752,19 +759,14 @@ async fn store_local_file(
     cluster: &ClusterRow,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
-    let content_type = if content_type == ContentType::Mod
-        && local_manifest::is_resource_pack_zip(path).await
-    {
-        ContentType::ResourcePack
-    } else {
-        content_type
-    };
+    let content_type = local_manifest::settle_content_type(path, content_type).await;
     ensure_takes_mods(content_type, cluster)?;
 
-    let row = match hash {
-        Some(hash) => cache_hashed_file(path, hash, content_type, ctx).await?,
-        None => cache_local_file(path, content_type, ctx).await?,
+    let hash = match hash {
+        Some(hash) => hash.to_string(),
+        None => normalize_hash(&sha1_file(path).await?),
     };
+    let row = cache_hashed_file(path, &hash, content_type, ctx).await?;
     PackageStore::link_artifact(&row, cluster, None, ctx).await?;
     Ok(row)
 }
@@ -774,6 +776,7 @@ pub async fn cache_local_file(
     content_type: ContentType,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
+    let content_type = local_manifest::settle_content_type(path, content_type).await;
     let hash = normalize_hash(&sha1_file(path).await?);
     cache_hashed_file(path, &hash, content_type, ctx).await
 }
@@ -792,7 +795,7 @@ async fn cache_hashed_file(
 
     let cached = cached_copy(hash, ctx).await?;
     if let CachedCopy::Intact(row) = cached {
-        return download::refile_pack(row, ctx).await;
+        return download::refile_pack(row, content_type, ctx).await;
     }
 
     let dest = cache_file_path(

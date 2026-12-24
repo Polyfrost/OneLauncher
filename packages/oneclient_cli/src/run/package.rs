@@ -589,7 +589,7 @@ pub(super) async fn run(
                 out.line(format!("Added {}", bold(&row.file_name)));
             }
             if report.filed_as_packs > 0 {
-                out.line(dim("Resource packs were added as resource packs, not mods"));
+                out.line(dim("Packs were added as packs, not mods"));
             }
             for (path, err) in &report.failed {
                 out.error(format!(

@@ -1,4 +1,5 @@
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
@@ -157,6 +158,7 @@ impl EventBus {
             })))
             .map_err(|_| EventError::BusClosed)?;
 
+        let _waiting = WaitingPrompt::new();
         // A dropped sender means the UI went away without answering
         let Some(answer) = reply_rx.await.map_err(|_| EventError::BusClosed)? else {
             return Ok(None);
@@ -174,6 +176,28 @@ impl EventBus {
             .ok_or(EventError::UnknownChoice(id))?;
 
         Ok(Some(Chosen { value, input }))
+    }
+}
+
+static WAITING_PROMPTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether anything is waiting for the player to answer a prompt
+pub fn prompt_waiting() -> bool {
+    WAITING_PROMPTS.load(Ordering::Acquire) > 0
+}
+
+struct WaitingPrompt;
+
+impl WaitingPrompt {
+    fn new() -> Self {
+        WAITING_PROMPTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for WaitingPrompt {
+    fn drop(&mut self) {
+        WAITING_PROMPTS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

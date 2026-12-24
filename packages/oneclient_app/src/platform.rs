@@ -129,6 +129,11 @@ pub fn quit() {
         if imports_unfinished() {
             hide_window();
             while imports_unfinished() {
+                // Only the player can answer, and nothing goes on until they do
+                if oneclient_events::prompt_waiting() {
+                    focus_window();
+                    return;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             // Opened again in the meantime, so the player is using it

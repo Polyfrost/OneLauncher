@@ -667,9 +667,12 @@ pub(crate) async fn prefetch_bundle_file(
                 .and_then(|version| version.clone().ok());
             let version = match batched {
                 Some(version) => version,
-                None => resolve_bundle_version(*provider, project_id, version_id, sha1, ctx)
-                    .await
-                    .map_err(|err| format!("{err:#}"))?,
+                None => {
+                    let _lookup = ctx.prefetches.lookups.acquire().await;
+                    resolve_bundle_version(*provider, project_id, version_id, sha1, ctx)
+                        .await
+                        .map_err(|err| format!("{err:#}"))?
+                }
             };
             let _permit = ctx.prefetches.permits.acquire().await;
             PackageStore::download_and_cache(
@@ -1580,6 +1583,7 @@ impl PresentContent {
 
 /// Kept modest each fetch also costs a provider API call rate limited per-minute
 pub(crate) const BUNDLE_INSTALL_CONCURRENCY: usize = 6;
+pub(crate) const BUNDLE_LOOKUP_CONCURRENCY: usize = 16;
 
 #[tracing::instrument(level = "debug", skip(bundles, ctx))]
 pub async fn enabled_bundle_bytes(
@@ -2779,6 +2783,15 @@ mod tests {
         assert!(!version.primary_file().unwrap().url.is_empty());
     }
 
+    fn batch_failure(status: u16) -> ContentError {
+        RequestError::HttpStatus {
+            status,
+            url: String::new(),
+            snippet: "batch failed".to_string(),
+        }
+        .into()
+    }
+
     struct BatchOnly {
         batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         fail: Option<u16>,
@@ -2858,12 +2871,7 @@ mod tests {
             self.batches
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(status) = self.fail {
-                return Err(RequestError::HttpStatus {
-                    status,
-                    url: String::new(),
-                    snippet: "batch failed".to_string(),
-                }
-                .into());
+                return Err(batch_failure(status));
             }
             Ok(version_ids
                 .iter()
@@ -2878,6 +2886,9 @@ mod tests {
         ) -> ContentResult<crate::packages::VersionLookup> {
             self.batches
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(status) = self.fail {
+                return Err(batch_failure(status));
+            }
             Ok(files
                 .iter()
                 .map(|file| (file.sha1.clone(), batch_version(&file.sha1)))
@@ -3038,7 +3049,6 @@ mod tests {
     #[tokio::test]
     async fn a_download_looks_its_version_up_alone_when_the_batch_failed() {
         let dir = polyio::tempdir().await.unwrap();
-        let file = managed("aaa", b"jar");
         let sha1 = polyio::sha1_bytes(b"jar");
         let jar = dir.dir_path().join("mod.jar");
         tokio::fs::write(&jar, b"jar").await.unwrap();
@@ -3065,11 +3075,36 @@ mod tests {
         .await
         .unwrap();
 
-        let versions = resolve_bundle_versions(std::slice::from_ref(&file), &ctx).await;
-        assert!(versions.values().all(Result::is_err));
+        for version_id in ["aaa", "1.0.0"] {
+            let file = managed(version_id, b"jar");
+            let versions = resolve_bundle_versions(std::slice::from_ref(&file), &ctx).await;
+            assert_eq!(versions.len(), 1);
+            assert!(versions.values().all(Result::is_err));
 
-        let fetched = prefetch_bundle_file(&file, Some(&versions), None, None, &ctx).await;
-        assert_eq!(fetched, Ok(()));
+            let fetched = prefetch_bundle_file(&file, Some(&versions), None, None, &ctx).await;
+            assert_eq!(fetched, Ok(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_version_lookup_does_not_wait_for_running_downloads() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _) = batch_ctx(dir.dir_path(), None).await;
+        let _downloads = ctx
+            .prefetches
+            .permits
+            .acquire_many(BUNDLE_INSTALL_CONCURRENCY as u32)
+            .await
+            .unwrap();
+
+        let file = managed("gone", b"jar");
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            prefetch_bundle_file(&file, None, None, None, &ctx),
+        )
+        .await
+        .expect("the lookup waited for a download permit");
+        assert!(fetched.unwrap_err().contains("no such version"));
     }
 
     #[tokio::test]

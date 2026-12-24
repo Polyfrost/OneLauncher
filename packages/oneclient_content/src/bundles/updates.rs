@@ -22,12 +22,13 @@ use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt};
 
 use crate::bundles::install::{
-    BUNDLE_INSTALL_CONCURRENCY, BundleVersions, accepted_bundles, adopt_external_ids,
-    bundle_cluster, cached_bundle_version, decline_unasked_skyblock, detach_artifact,
-    disable_was_deliberate, external_ids_by_sha1, find_override, find_user_suppression,
-    heal_bundle_activity, heal_restores, hidden_flags, install_package_from_bundle,
-    outdated_user_copies, overrides_outside_declined, prefetch_bundle_file,
-    remove_artifact_from_cluster, resolve_bundle_versions, set_artifact_enabled_to, takes_bundle,
+    BUNDLE_INSTALL_CONCURRENCY, BUNDLE_LOOKUP_CONCURRENCY, BundleVersions, accepted_bundles,
+    adopt_external_ids, bundle_cluster, cached_bundle_version, decline_unasked_skyblock,
+    detach_artifact, disable_was_deliberate, external_ids_by_sha1, find_override,
+    find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
+    install_package_from_bundle, outdated_user_copies, overrides_outside_declined,
+    prefetch_bundle_file, remove_artifact_from_cluster, resolve_bundle_versions,
+    set_artifact_enabled_to, takes_bundle,
 };
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
@@ -51,6 +52,7 @@ pub(crate) type SharedVersions = Shared<BoxFuture<'static, Arc<BundleVersions>>>
 pub struct Prefetches {
     running: Mutex<HashMap<String, (SharedPrefetch, GroupedProgressChild)>>,
     pub(super) permits: Semaphore,
+    pub(super) lookups: Semaphore,
     /// Half of `permits` across every background prefetch, so a launch of
     /// another instance can still download
     background: Semaphore,
@@ -61,6 +63,7 @@ impl Default for Prefetches {
         Self {
             running: Mutex::default(),
             permits: Semaphore::new(BUNDLE_INSTALL_CONCURRENCY),
+            lookups: Semaphore::new(BUNDLE_LOOKUP_CONCURRENCY),
             background: Semaphore::new(BUNDLE_INSTALL_CONCURRENCY / 2),
         }
     }

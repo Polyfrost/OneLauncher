@@ -238,6 +238,58 @@ pub(super) fn archived_loader_problem(pack_json: &[u8], patches: &[&[u8]]) -> Op
             .iter()
             .any(|patch| String::from_utf8_lossy(patch).contains(ORNITHE_GROUP));
     loader_problem(&pack, ornithe)
+        .or_else(|| patches.iter().find_map(|patch| patch_custom_client(patch)))
+}
+
+/// The client entrypoint a vanilla install launches
+const VANILLA_MAIN_CLASS: &str = "net.minecraft.client.main.Main";
+
+/// A patch outside the known set that swaps the client jar or its entrypoint can't
+/// be carried over: the jar and its libraries stay behind, so importing the
+/// instance would silently launch plain vanilla instead
+fn patch_custom_client(patch: &[u8]) -> Option<String> {
+    let patch: serde_json::Value = serde_json::from_slice(patch).ok()?;
+    let uid = patch
+        .get("uid")
+        .and_then(|uid| uid.as_str())
+        .unwrap_or_default();
+    if known_component(uid) {
+        return None;
+    }
+
+    let overrides_client = patch.get("mainJar").is_some()
+        || patch.get("jarMods").is_some()
+        || patch
+            .get("mainClass")
+            .and_then(|class| class.as_str())
+            .is_some_and(|class| class != VANILLA_MAIN_CLASS);
+    if !overrides_client {
+        return None;
+    }
+
+    Some(match patch.get("name").and_then(|name| name.as_str()) {
+        Some(name) => format!("a custom client jar ({name})"),
+        None => "a custom client jar".to_string(),
+    })
+}
+
+/// The folder twin of [`patch_custom_client`], over the instance's patch files
+async fn custom_client_problem(dir: &Path) -> Option<String> {
+    let Ok(mut entries) = polyio::read_dir(dir.join("patches")).await else {
+        return None;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(patch) = polyio::read_to_string(&path).await
+            && let Some(problem) = patch_custom_client(patch.as_bytes())
+        {
+            return Some(problem);
+        }
+    }
+    None
 }
 
 fn known_component(uid: &str) -> bool {
@@ -328,7 +380,10 @@ async fn read_instance(
     if loader == GameLoader::Fabric && ornithe {
         loader = GameLoader::Ornithe;
     }
-    let unsupported_loader = loader_problem(&pack, ornithe);
+    let unsupported_loader = match loader_problem(&pack, ornithe) {
+        Some(problem) => Some(problem),
+        None => custom_client_problem(dir).await,
+    };
     let skipped_parts = pack
         .components
         .iter()
@@ -613,5 +668,35 @@ mod tests {
             looks_like_root(tmp.dir_path()),
             Some(ExternalLauncher::MultiMc)
         );
+    }
+
+    #[test]
+    fn a_custom_client_patch_blocks_the_import() {
+        let labymod = br#"{"uid":"net.labymod","name":"LabyMod","mainClass":"net.minecraft.launchwrapper.Launch","tweakers":["net.labymod.core.loader.vanilla.launchwrapper.LabyModLaunchWrapperTweaker"]}"#;
+        assert_eq!(
+            patch_custom_client(labymod).as_deref(),
+            Some("a custom client jar (LabyMod)")
+        );
+
+        let jar_override = br#"{"uid":"com.example.custom","mainJar":"com/example/custom.jar"}"#;
+        assert_eq!(
+            patch_custom_client(jar_override).as_deref(),
+            Some("a custom client jar")
+        );
+
+        let jarmod = br#"{"uid":"optifine","jarMods":[{"filename":"OptiFine.jar"}]}"#;
+        assert!(patch_custom_client(jarmod).is_some());
+    }
+
+    #[test]
+    fn known_and_harmless_patches_still_import() {
+        let vanilla = br#"{"uid":"net.minecraft","name":"Minecraft","mainClass":"net.minecraft.client.main.Main","mainJar":"net/minecraft/minecraft.jar"}"#;
+        assert!(patch_custom_client(vanilla).is_none());
+
+        let libraries_only = br#"{"uid":"com.example.harmless","libraries":[{"name":"com.example:lib:1"}]}"#;
+        assert!(patch_custom_client(libraries_only).is_none());
+
+        let invalid = b"not json at all";
+        assert!(patch_custom_client(invalid).is_none());
     }
 }

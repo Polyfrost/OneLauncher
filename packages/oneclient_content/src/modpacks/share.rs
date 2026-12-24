@@ -1007,7 +1007,7 @@ pub async fn install_shared_content(
             }
         }
     }
-    PackageStore::describe_artifacts(&stored, ctx).await;
+    PackageStore::describe_artifacts(&stored, &cluster, ctx).await;
 
     import_embedded(archive_path, cluster_id, &mut report, ctx).await?;
     if cluster.is_isolated()

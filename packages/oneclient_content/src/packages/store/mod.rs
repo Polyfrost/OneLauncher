@@ -62,6 +62,8 @@ pub struct PackageStore;
 pub struct LocalImportReport {
     pub imported: Vec<ArtifactRow>,
     pub failed: Vec<(PathBuf, ContentError)>,
+    /// Copies the instance already had linked before this import
+    pub already_installed: Vec<ArtifactRow>,
 }
 
 impl PackageStore {
@@ -624,7 +626,7 @@ impl PackageStore {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
         let row = store_local_file(path, hash, content_type, &cluster, ctx).await?;
 
-        describe_imports(&[(row.clone(), content_type)], ctx).await;
+        describe_imports(&[(row.clone(), content_type)], &cluster, ctx).await;
         Ok(row)
     }
 
@@ -641,11 +643,38 @@ impl PackageStore {
     ) -> ContentResult<LocalImportReport> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
 
+        // A zip handed over as a mod is a container of jars rather than a mod
+        // itself: pull the jars out and import those, leaving zips without any
+        // jars alone.
+        let temp_root =
+            std::env::temp_dir().join(format!("oneclient-mods-zip-{}", std::process::id()));
+        let files = expand_mod_zips(files, &temp_root).await;
+
         let mut report = LocalImportReport::default();
         let mut stored = Vec::with_capacity(files.len());
 
-        for (path, content_type) in files {
-            match store_local_file(path, None, *content_type, &cluster, ctx).await {
+        for (path, content_type) in &files {
+            // Hash up front so a copy the instance already has can be reported
+            // instead of silently stored again; the cache layer hashes the
+            // non-cached remainder anyway, so nothing is hashed twice on the
+            // storing path
+            let hash = match sha1_file(path).await {
+                Ok(hash) => Some(normalize_hash(&hash)),
+                Err(_) => None,
+            };
+
+            if let Some(hash) = hash.as_deref() {
+                let known = artifact_dao::get_artifact_by_hash(&ctx.db, hash).await?;
+                if let Some(row) = known
+                    && artifact_absolute_path(&row.path)?.exists()
+                    && artifact_dao::is_cluster_linked(&ctx.db, cluster_id, hash).await?
+                {
+                    report.already_installed.push(row);
+                    continue;
+                }
+            }
+
+            match store_local_file(path, hash.as_deref(), *content_type, &cluster, ctx).await {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));
                     report.imported.push(row);
@@ -657,13 +686,20 @@ impl PackageStore {
             }
         }
 
-        describe_imports(&stored, ctx).await;
+        describe_imports(&stored, &cluster, ctx).await;
+        if polyio::try_exists(&temp_root).await.unwrap_or(false) {
+            let _ = polyio::remove_dir_all(&temp_root).await;
+        }
         Ok(report)
     }
 
-    #[tracing::instrument(level = "debug", skip(artifacts, ctx), fields(files = artifacts.len()))]
-    pub async fn describe_artifacts(artifacts: &[(ArtifactRow, ContentType)], ctx: &ContentCtx) {
-        describe_imports(artifacts, ctx).await;
+    #[tracing::instrument(level = "debug", skip(artifacts, cluster, ctx), fields(files = artifacts.len()))]
+    pub async fn describe_artifacts(
+        artifacts: &[(ArtifactRow, ContentType)],
+        cluster: &ClusterRow,
+        ctx: &ContentCtx,
+    ) {
+        describe_imports(artifacts, cluster, ctx).await;
     }
 
     #[tracing::instrument(level = "debug", skip(ctx, progress))]
@@ -731,6 +767,98 @@ pub(crate) async fn ensure_mods_unlocked(
         return Err(PackageError::DiagnosticsRunning.into());
     }
     Ok(())
+}
+
+/// Replaces zip entries handed over as mods with the jars they contain. Zips
+/// without any jar entry (a resource pack dropped on the mods page, say) and
+/// zips that cannot be read are handed over untouched, like before.
+async fn expand_mod_zips(
+    files: &[(PathBuf, ContentType)],
+    temp_root: &Path,
+) -> Vec<(PathBuf, ContentType)> {
+    let mut expanded = Vec::with_capacity(files.len());
+    for (path, content_type) in files {
+        let is_zip = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        if *content_type != ContentType::Mod || !is_zip {
+            expanded.push((path.clone(), *content_type));
+            continue;
+        }
+        match extract_mod_jars(path, temp_root).await {
+            Ok(jars) if !jars.is_empty() => {
+                tracing::debug!(
+                    zip = %path.display(),
+                    count = jars.len(),
+                    "importing the jars inside a dropped zip"
+                );
+                expanded.extend(jars.into_iter().map(|jar| (jar, ContentType::Mod)));
+            }
+            Ok(_) => expanded.push((path.clone(), *content_type)),
+            Err(err) => {
+                tracing::warn!(
+                    zip = %path.display(),
+                    %err,
+                    "could not open the dropped zip as a mod container"
+                );
+                expanded.push((path.clone(), *content_type));
+            }
+        }
+    }
+    expanded
+}
+
+/// Writes every jar entry of a zip into a fresh folder under `temp_root`, one
+/// temp file per jar and named after the jar so the imported artifacts keep
+/// their original file names.
+async fn extract_mod_jars(zip: &Path, temp_root: &Path) -> ContentResult<Vec<PathBuf>> {
+    let jar_names: Vec<String> = polyio::zip_entry_names(zip)
+        .await?
+        .into_iter()
+        .filter(|name| {
+            !name.ends_with('/')
+                && Path::new(name)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        })
+        .collect();
+    if jar_names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let stem = zip
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("zip");
+    let dir = temp_root.join(polyio::sanitize_path(stem));
+    polyio::create_dir_all(&dir).await?;
+
+    let mut cursor =
+        polyio::ZipEntryCursor::open(zip, |name| jar_names.iter().any(|jar| jar == name)).await?;
+    let mut jars = Vec::with_capacity(jar_names.len());
+    let mut used = std::collections::HashSet::new();
+    for name in jar_names {
+        let bytes = cursor.read(&name).await?;
+        // Keep the jar's own name so the imported artifact is named after it,
+        // suffixing a copy from a nested folder whose name collides.
+        let base = Path::new(&name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| name.clone());
+        let mut file_name = base.clone();
+        let mut attempt = 1;
+        while !used.insert(file_name.clone()) {
+            file_name = format!("{base}.{attempt}.jar");
+            attempt += 1;
+        }
+        let target = dir.join(polyio::sanitize_path(&file_name));
+        polyio::write(&target, &bytes).await?;
+        jars.push(target);
+    }
+    Ok(jars)
 }
 
 /// Copies the file into the cache unless an identical one is already there and
@@ -816,7 +944,7 @@ async fn cache_hashed_file(
 ///
 /// Never fails an unidentified mod is still a perfectly good import
 #[tracing::instrument(level = "debug", skip(imports, ctx), fields(files = imports.len()))]
-async fn describe_imports(imports: &[(ArtifactRow, ContentType)], ctx: &ContentCtx) {
+async fn describe_imports(imports: &[(ArtifactRow, ContentType)], cluster: &ClusterRow, ctx: &ContentCtx) {
     let mut unknown = Vec::new();
     for (row, content_type) in imports {
         if !already_described(row, ctx).await {
@@ -843,11 +971,21 @@ async fn describe_imports(imports: &[(ArtifactRow, ContentType)], ctx: &ContentC
 
     for (row, content_type) in unknown {
         if let Some((provider, version)) = found.get(&row.hash) {
-            match record_release(*provider, version, &row.hash, ctx).await {
-                Ok(()) => continue,
-                Err(err) => {
-                    tracing::debug!("could not record a release for {}: {err}", row.file_name);
+            // A hash can identify a project whose matched build has nothing to do
+            // with the cluster the file was dropped into; that jar is a local file
+            // and must not end up under the provider as an installable release
+            if version_matches_cluster(version, content_type, cluster) {
+                match record_release(*provider, version, &row.hash, ctx).await {
+                    Ok(()) => continue,
+                    Err(err) => {
+                        tracing::debug!("could not record a release for {}: {err}", row.file_name);
+                    }
                 }
+            } else {
+                tracing::debug!(
+                    file = row.file_name,
+                    "matched release does not fit the cluster, keeping the file local"
+                );
             }
         }
 
@@ -855,6 +993,30 @@ async fn describe_imports(imports: &[(ArtifactRow, ContentType)], ctx: &ContentC
             tracing::debug!("could not read {} for metadata: {err}", row.file_name);
         }
     }
+}
+
+/// Whether the identified build fits the cluster it was imported into, the same
+/// loader and game version checks a download has to pass
+fn version_matches_cluster(
+    version: &VersionDetail,
+    content_type: ContentType,
+    cluster: &ClusterRow,
+) -> bool {
+    if content_type == ContentType::Mod {
+        let cluster_loader =
+            GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
+
+        if !version.loaders.is_empty()
+            && !version
+                .loaders
+                .iter()
+                .any(|l| cluster_loader.compatible_with(*l))
+        {
+            return false;
+        }
+    }
+
+    crate::packages::dependencies::supports_game_version(&version.game_versions, &cluster.mc_version)
 }
 
 /// The same file may already have arrived through the browser or an earlier
@@ -1072,6 +1234,20 @@ pub(crate) mod tests {
     use crate::packages::types::PackageBody;
     use chrono::Utc;
 
+    async fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = tokio::fs::File::create(path).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        for (name, bytes) in entries {
+            let builder =
+                async_zip::ZipEntryBuilder::new((*name).into(), async_zip::Compression::Deflate);
+            writer
+                .write_entry_whole(builder, bytes)
+                .await
+                .unwrap();
+        }
+        writer.close().await.unwrap();
+    }
+
     fn project(content_type: ContentType) -> ProjectDetail {
         ProjectDetail {
             id: "p".into(),
@@ -1248,5 +1424,58 @@ pub(crate) mod tests {
         let read = tokio::fs::read(&cached).await;
         let _ = std::fs::remove_dir_all(cached.parent().unwrap());
         assert_eq!(read.unwrap(), wanted);
+#[tokio::test]
+    async fn a_zip_of_mods_expands_to_its_jars() {
+        let root = polyio::testing::ScratchDir::new("mods_zip_expands");
+        polyio::create_dir_all(root.path()).await.unwrap();
+        let zip = root.path().join("pack of mods.zip");
+        write_zip(
+            &zip,
+            &[
+                ("sodium.jar", b"first".as_slice()),
+                ("nested/deep/flashback.jar", b"second".as_slice()),
+                ("pack.mcmeta", b"not a jar".as_slice()),
+            ],
+        )
+        .await;
+
+        let temp_root = root.path().join("temp");
+        let jars = extract_mod_jars(&zip, &temp_root).await.unwrap();
+
+        assert_eq!(jars.len(), 2);
+        let mut names: Vec<String> = jars
+            .iter()
+            .map(|jar| jar.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["flashback.jar", "sodium.jar"]);
+        for jar in &jars {
+            let name = jar.file_name().unwrap().to_string_lossy();
+            let expected: &[u8] = if name == "sodium.jar" {
+                b"first"
+            } else {
+                b"second"
+            };
+            assert_eq!(polyio::read(jar).await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_zip_without_jars_stays_whole() {
+        let root = polyio::testing::ScratchDir::new("mods_zip_without_jars");
+        polyio::create_dir_all(root.path()).await.unwrap();
+        let zip = root.path().join("resource.zip");
+        write_zip(&zip, &[("pack.mcmeta", b"{}".as_slice())]).await;
+        let temp_root = root.path().join("temp");
+
+        let files = expand_mod_zips(
+            &[(zip.clone(), ContentType::Mod), (zip.clone(), ContentType::ResourcePack)],
+            &temp_root,
+        )
+        .await;
+
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0], (zip.clone(), ContentType::Mod));
+        assert_eq!(files[1], (zip.clone(), ContentType::ResourcePack));
     }
 }

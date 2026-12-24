@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::data::{LoginPageCopy, MicrosoftLoginSession, MinecraftAccount};
-use crate::error::{AuthError, AuthResult, MinecraftAuthError, MinecraftAuthStep};
+use crate::error::{
+    AuthError, AuthResult, CHILD_ACCOUNT_XERR, MinecraftAuthError, MinecraftAuthStep,
+};
 use crate::msa::{self, PendingBrowserLogin};
 use crate::store::{self, CredentialsStore};
 
@@ -24,8 +26,14 @@ pub const MICROSOFT_LOGIN_PROGRESS: Uuid =
 struct PendingLogin {
     /// `None` once a flow owns the listener or once a cancel freed the port
     /// before any flow got that far
-    browser: Option<PendingBrowserLogin>,
+    flow: Option<PendingFlow>,
     cancel: CancellationToken,
+}
+
+enum PendingFlow {
+    Dual(PendingBrowserLogin),
+    /// Has no loopback listener its app only offers the device code
+    ChildAccount,
 }
 
 pub struct AuthService {
@@ -125,19 +133,23 @@ impl AuthService {
         logins.insert(
             browser.state.clone(),
             PendingLogin {
-                browser: Some(pending),
+                flow: Some(PendingFlow::Dual(pending)),
                 cancel: CancellationToken::new(),
             },
         );
 
-        Ok(MicrosoftLoginSession { browser, device })
+        Ok(MicrosoftLoginSession {
+            browser,
+            device,
+            child_account: false,
+        })
     }
 
     /// Only one caller can ever claim a login
     async fn claim_pending_login(
         &self,
         state_token: &str,
-    ) -> AuthResult<(PendingBrowserLogin, CancellationToken)> {
+    ) -> AuthResult<(PendingFlow, CancellationToken)> {
         let mut logins = self.pending_logins.lock().await;
 
         // Cancelled between `begin` and here the listener is already gone and
@@ -154,11 +166,11 @@ impl AuthService {
             MinecraftAuthError::BrowserLoginNotFound,
         ))?;
         let cancel = login.cancel.clone();
-        let browser = login.browser.take().ok_or(AuthError::Minecraft(
+        let flow = login.flow.take().ok_or(AuthError::Minecraft(
             MinecraftAuthError::BrowserLoginNotFound,
         ))?;
 
-        Ok((browser, cancel))
+        Ok((flow, cancel))
     }
 
     #[tracing::instrument(skip_all)]
@@ -171,21 +183,37 @@ impl AuthService {
         let (pending, cancel) = self.claim_pending_login(&session.browser.state).await?;
 
         let events = self.events.clone();
-        let flow = msa::finish_dual_login(
-            self.net.http(),
-            pending,
-            &session.device,
-            |label, current, total| {
-                events.progress(MICROSOFT_LOGIN_PROGRESS, label, current, total);
-            },
-        );
+        let on_progress = |label: &str, current, total| {
+            events.progress(MICROSOFT_LOGIN_PROGRESS, label, current, total);
+        };
+        let client = self.net.http();
+        let flow = async {
+            match pending {
+                PendingFlow::Dual(browser) => {
+                    match msa::finish_dual_login(client, browser, &session.device, on_progress)
+                        .await
+                    {
+                        Err(err) if is_child_account(&err) => {
+                            on_progress("Waiting for sign-in", 0, 1);
+                            Err(self.begin_child_login().await)
+                        }
+                        res => res.map_err(AuthError::from),
+                    }
+                }
+                PendingFlow::ChildAccount => {
+                    msa::finish_child_login(client, &session.device, on_progress)
+                        .await
+                        .map_err(AuthError::from)
+                }
+            }
+        };
 
         // Losing the race drops `flow` and with it the device-code poll the
         // loopback listener and whichever request was mid-flight
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(AuthError::LoginCancelled),
-            res = flow => res.map_err(AuthError::from),
+            res = flow => res,
         };
 
         // Whoever runs the flow owns the cleanup a cancel only flips the token
@@ -221,6 +249,23 @@ impl AuthService {
         self.store().await.commit_account(account).await
     }
 
+    async fn begin_child_login(&self) -> AuthError {
+        tracing::info!("child account rejected, starting the official launcher sign-in");
+        let session = match msa::begin_child_login(self.net.http()).await {
+            Ok(session) => session,
+            Err(err) => return err.into(),
+        };
+
+        self.pending_logins.lock().await.insert(
+            session.browser.state.clone(),
+            PendingLogin {
+                flow: Some(PendingFlow::ChildAccount),
+                cancel: CancellationToken::new(),
+            },
+        );
+        AuthError::ChildAccountSignIn(Box::new(session))
+    }
+
     /// The entry is deliberately left in the map `finish_microsoft_login` may
     /// not have claimed it yet and must find the cancelled token not a hole
     #[tracing::instrument(level = "debug", skip_all)]
@@ -233,7 +278,7 @@ impl AuthService {
         login.cancel.cancel();
         // Frees the port now if no flow ever took the listener once one has the
         // flow drops it as it unwinds
-        login.browser = None;
+        login.flow = None;
     }
 
     #[tracing::instrument(skip(self), fields(username = %username))]
@@ -498,6 +543,16 @@ impl AuthService {
     }
 }
 
+fn is_child_account(err: &MinecraftAuthError) -> bool {
+    matches!(
+        err,
+        MinecraftAuthError::XboxError {
+            error_code: CHILD_ACCOUNT_XERR,
+            ..
+        }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use oneclient_net::NetConfig;
@@ -528,7 +583,7 @@ mod tests {
         service.pending_logins.lock().await.insert(
             browser.state.clone(),
             PendingLogin {
-                browser: Some(pending),
+                flow: Some(PendingFlow::Dual(pending)),
                 cancel: CancellationToken::new(),
             },
         );
@@ -543,6 +598,7 @@ mod tests {
                 interval: 5,
                 message: String::new(),
             },
+            child_account: false,
         }
     }
 
@@ -575,7 +631,7 @@ mod tests {
             .expect("the entry is what a flow starting late reads the cancel from");
         assert!(login.cancel.is_cancelled());
         assert!(
-            login.browser.is_none(),
+            login.flow.is_none(),
             "the listener should be dropped rather than left bound"
         );
     }

@@ -94,6 +94,23 @@ pub fn use_microsoft_login() -> MicrosoftLogin {
     });
 
     use_side_effect(move || {
+        let session = match &*finish.read().state() {
+            MutationStateData::Settled { res: Err(err), .. } => {
+                err.child_account_sign_in().cloned()
+            }
+            _ => None,
+        };
+        let Some(session) = session else { return };
+        if *cancelled.peek() || login_code_already_handled(session.dedupe_key()) {
+            return;
+        }
+
+        platform::open_url(session.auth_url());
+        finish.mutate(session.clone());
+        pending_login.set(Some(session));
+    });
+
+    use_side_effect(move || {
         if matches!(
             &*finish.read().state(),
             MutationStateData::Settled { res: Ok(_), .. }
@@ -142,7 +159,8 @@ where
             res: Some(Err(err)),
         } => {
             // Cancellation arrives as an error surfacing it would persist into the next sign-in
-            if err.is_login_cancelled() {
+            // A child account only moves on to its second sign-in
+            if err.is_login_cancelled() || err.child_account_sign_in().is_some() {
                 return None;
             }
             Some(AuthErrorInfo {
@@ -166,6 +184,7 @@ fn microsoft_dialog(
         login.auth_url().to_string(),
         login.user_code().to_string(),
         login.verification_uri().to_string(),
+        login.child_account,
         handle.locked,
         status,
         error,
@@ -179,6 +198,7 @@ pub(crate) fn login_dialog(
     auth_url: String,
     user_code: String,
     verification_uri: String,
+    child_account: bool,
     locked: bool,
     status: Option<LoginProgress>,
     error: Option<String>,
@@ -224,6 +244,14 @@ pub(crate) fn login_dialog(
                                         .width(Size::fill())
                                         .cross_align(Alignment::Center)
                                         .spacing(18.)
+                                        .maybe_child(child_account.then(|| {
+                                            label()
+                                                .text(t(
+                                                    "oneclient.components.microsoft_login.child_account",
+                                                ))
+                                                .font_size(text_size(13.))
+                                                .color(colors::fg_primary())
+                                        }))
                                         .child(browser_dialog_body(auth_url))
                                         .child(dialog_divider())
                                         .child(device_code_dialog_body(user_code, verification_uri))

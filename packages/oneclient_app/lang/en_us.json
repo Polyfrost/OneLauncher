@@ -1719,6 +1719,7 @@
   "oneclient.components.memory_field.custom": "Custom",
   "oneclient.components.microsoft_java_prompt.never": "Don't ask again",
   "oneclient.components.microsoft_java_prompt.proceed": "Proceed",
+  "oneclient.components.microsoft_login.child_account": "This is a child account. Microsoft only accepts those through the official Minecraft sign-in, so please sign in one more time.",
   "oneclient.components.microsoft_login.copy_code": "Copy code",
   "oneclient.components.microsoft_login.enter_code": "Or enter this code at the Microsoft sign-in page:",
   "oneclient.components.microsoft_login.open_again": "Open in browser again",

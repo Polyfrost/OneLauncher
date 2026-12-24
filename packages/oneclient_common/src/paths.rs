@@ -126,6 +126,10 @@ pub fn logs_dir() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("logs"))
 }
 
+pub fn shader_cache_dir() -> PathsResult<PathBuf> {
+    Ok(config_dir()?.join("shaders"))
+}
+
 pub fn java_dir() -> PathsResult<PathBuf> {
     Ok(data_dir()?.join("metadata").join("java"))
 }

@@ -4,6 +4,7 @@ use oneclient_db::models::ArtifactRow;
 use super::paths::{artifact_absolute_path, cache_file_path, relative_cache_path};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::error::PackageError;
 use crate::packages::types::{ExternalFile, VersionDetail, VersionFile};
 use oneclient_common::constants::MODRINTH_CDN_PREFIX;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -151,6 +152,14 @@ pub async fn download_version_file(
     };
     if let CachedCopy::Intact(row) = cached {
         return Ok(row);
+    }
+
+    // CurseForge leaves the download URL empty when a project turns off
+    // third-party downloads. A cached copy was already served above, so this
+    // file cannot be fetched at all - say that instead of letting the empty
+    // URL die as "relative URL without a base" deep in the net layer.
+    if file.url.is_empty() {
+        return Err(PackageError::DownloadsDisabled.into());
     }
 
     let dest = cache_file_path(

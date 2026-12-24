@@ -1,12 +1,45 @@
 use freya::prelude::*;
 
+use oneclient_content::packages::ContentType;
+
 use super::MarkdownStyle;
 use super::embed_card::EmbedCard;
 use super::image::MarkdownImage;
 use super::parse::{Block, Inline, List, TextSpan};
 use crate::components::CodeBlock;
-use crate::hooks::LinkConfirmState;
+use crate::hooks::{ActiveClusterState, LinkConfirmState};
 use crate::theme::{rounded, text_size};
+
+/// Modrinth project pages (`modrinth.com/mod/<slug>` and friends) open inside
+/// the launcher instead of the browser. Returns the content type the path
+/// segment maps to and the project slug.
+pub(crate) fn modrinth_project(url: &str) -> Option<(ContentType, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let path = rest.split(['?', '#']).next()?;
+    let mut segments = path.split('/');
+    let host = segments.next()?.to_ascii_lowercase();
+    if !matches!(host.as_str(), "modrinth.com" | "www.modrinth.com") {
+        return None;
+    }
+    let kind = segments.next()?.to_ascii_lowercase();
+    let slug = segments.next().filter(|slug| !slug.is_empty())?;
+    if segments.next().is_some() {
+        return None;
+    }
+    let content_type = match kind.as_str() {
+        "mod" | "plugin" => ContentType::Mod,
+        "resourcepack" => ContentType::ResourcePack,
+        "shader" => ContentType::Shader,
+        "datapack" => ContentType::DataPack,
+        "modpack" => ContentType::Modpack,
+        "world" => ContentType::World,
+        _ => return None,
+    };
+    Some((content_type, slug.to_string()))
+}
 
 pub fn render_block(block: &Block, key: usize, style: &MarkdownStyle) -> Element {
     match block {
@@ -237,6 +270,7 @@ impl Component for MarkdownLink {
 
         let url = self.url.clone();
         let alt = self.title.clone().filter(|title| !title.is_empty());
+        let active = try_consume_root_context::<ActiveClusterState>().map(|state| state.0);
 
         let mut text = paragraph().font_size(text_size(self.style.paragraph_size));
         for item in &self.content {
@@ -266,10 +300,31 @@ impl Component for MarkdownLink {
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovering.set(true))
             .on_pointer_leave(move |_| hovering.set(false))
-            .on_press(move |_| match pending {
-                _ if url == crate::constants::RELEASES_URL => crate::platform::open_url(&url),
-                Some(mut pending) => pending.set(Some(url.clone())),
-                None => tracing::warn!("no link confirmation available, not opening {url}"),
+            .on_press(move |_| {
+                // A modrinth project link with a cluster to install into stays
+                // in the launcher; everything else keeps the confirm popup
+                if let Some((content_type, slug)) = modrinth_project(&url) {
+                    let cluster_id = active.as_ref().and_then(|active| *active.read());
+                    if let (Some(cluster_id), Some(router)) =
+                        (cluster_id, crate::layout::window_router())
+                    {
+                        crate::routes::push_from_global_task(
+                            &router,
+                            &crate::Route::BrowserPackage {
+                                cluster_id,
+                                package_type: content_type.modrinth_type().to_string(),
+                                package_id: slug,
+                                add_to_cluster: false,
+                            },
+                        );
+                        return;
+                    }
+                }
+                match pending {
+                    _ if url == crate::constants::RELEASES_URL => crate::platform::open_url(&url),
+                    Some(mut pending) => pending.set(Some(url.clone())),
+                    None => tracing::warn!("no link confirmation available, not opening {url}"),
+                }
             })
             .maybe(hovering(), |element| {
                 element.text_decoration(TextDecoration::Underline)
@@ -277,5 +332,52 @@ impl Component for MarkdownLink {
             .a11y_role(AccessibilityRole::Link)
             .map(alt, |element, alt| element.a11y_alt(alt))
             .child(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_links_map_to_content_types() {
+        for (url, expected) in [
+            ("https://modrinth.com/mod/x", ContentType::Mod),
+            ("https://modrinth.com/plugin/x", ContentType::Mod),
+            ("https://modrinth.com/resourcepack/x", ContentType::ResourcePack),
+            ("https://modrinth.com/shader/x", ContentType::Shader),
+            ("https://modrinth.com/datapack/x", ContentType::DataPack),
+            ("https://modrinth.com/modpack/x", ContentType::Modpack),
+            ("https://modrinth.com/world/x", ContentType::World),
+        ] {
+            let (content_type, slug) = modrinth_project(url).unwrap();
+            assert_eq!(content_type, expected, "{url}");
+            assert_eq!(slug, "x", "{url}");
+        }
+    }
+
+    #[test]
+    fn non_project_links_do_not_navigate() {
+        for url in [
+            "https://modrinth.com/user/apple",
+            "https://modrinth.com/mod",
+            "https://modrinth.com/mod/sodium/versions",
+            "http://modrinth.com/mod/sodium",
+            "https://curseforge.com/minecraft/mods/x",
+            "https://modrinth.com",
+        ] {
+            assert!(modrinth_project(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn query_parameters_and_fragments_survive() {
+        let (content_type, slug) =
+            modrinth_project("https://modrinth.com/mod/sodium?utm=chat#top").unwrap();
+        assert_eq!(content_type, ContentType::Mod);
+        assert_eq!(slug, "sodium");
+
+        let (_, slug) = modrinth_project("https://www.modrinth.com/mod/sodium").unwrap();
+        assert_eq!(slug, "sodium");
     }
 }

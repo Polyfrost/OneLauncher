@@ -17,9 +17,11 @@ use crate::view::app::ExportInstanceModal;
 use crate::view::app::cluster::is_litematica;
 use crate::view::app::{launch_button_state, launch_syncing, use_shared_dir_taken};
 
-const HEADER_HEIGHT: f32 = 64.;
+/// Cluster header height; overlays opening from the navbar must clear it so
+/// the header's Launch button stays clickable
+pub const HEADER_HEIGHT: f32 = 64.;
 const TABS_HEIGHT: f32 = 38.;
-const BAR_SPACING: f32 = 16.;
+pub const BAR_SPACING: f32 = 16.;
 /// Launch button height; the icon buttons beside it are squares of the same size
 const ACTION_HEIGHT: f32 = 40.;
 const ACTION_ICON_SIZE: f32 = 20.;

@@ -5,6 +5,7 @@ use freya::router::RouterContext;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::{VersionKey, parse_mc_version};
 use oneclient_core::clusters::Cluster;
+use oneclient_core::images::DEFAULT_IMAGE_EDGE;
 use oneclient_core::settings::ViewLayout;
 
 use crate::components::ClusterMenuTarget;
@@ -762,7 +763,9 @@ impl Sidebar {
             width,
             cluster_id: cluster.id,
             uses_bundles: cluster.uses_bundles(),
-            art: DynamicArt::for_cluster(cluster).max_edge(ART_PREVIEW_EDGE),
+            art: DynamicArt::for_cluster(cluster)
+                .max_edge(DEFAULT_IMAGE_EDGE)
+                .preview_edge(ART_PREVIEW_EDGE),
             type_label: "OneClient",
             title: cluster.name.clone(),
             subtitle: cluster_caption(cluster),

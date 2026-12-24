@@ -22,9 +22,9 @@ use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt};
 
 use crate::bundles::install::{
-    BUNDLE_INSTALL_CONCURRENCY, accepted_bundles, bundle_cluster, decline_unasked_skyblock,
-    detach_artifact, disable_was_deliberate, external_ids_by_sha1, find_override,
-    find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
+    BUNDLE_INSTALL_CONCURRENCY, accepted_bundles, adopt_external_ids, bundle_cluster,
+    decline_unasked_skyblock, detach_artifact, disable_was_deliberate, external_ids_by_sha1,
+    find_override, find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
     install_package_from_bundle, outdated_user_copies, overrides_outside_declined,
     prefetch_bundle_file, remove_artifact_from_cluster, set_artifact_enabled_to, takes_bundle,
 };
@@ -198,7 +198,7 @@ pub(crate) async fn follow_version_move(
         return Ok(());
     }
     let cluster_id = cluster.id;
-    let old: HashMap<String, Option<String>> = bundle_catalog_dao::list_moved_from(
+    let renamed: HashMap<String, String> = bundle_catalog_dao::list_moved_from(
         &ctx.db,
         cluster_id,
         &cluster.mc_version,
@@ -207,17 +207,20 @@ pub(crate) async fn follow_version_move(
     )
     .await?
     .into_iter()
+    .filter_map(|(name, category)| {
+        let category = category?;
+        let to = archives.iter().find(|archive| {
+            let candidate = archive.manifest.category.trim();
+            candidate.eq_ignore_ascii_case(category.trim())
+        })?;
+        Some((name, to.manifest.name.clone()))
+    })
     .collect();
-    if old.is_empty() {
+    if renamed.is_empty() {
         return Ok(());
     }
+    adopt_external_ids(cluster_id, archives, ctx).await?;
 
-    let same_category = |archive: &BundleArchive, name: &str| {
-        old.get(name).and_then(Option::as_deref).is_some_and(|old| {
-            old.trim()
-                .eq_ignore_ascii_case(archive.manifest.category.trim())
-        })
-    };
     let accepted = accepted_bundles(cluster_id, ctx).await?;
     let successor = |name: &str, package_id: &str| {
         archives
@@ -228,7 +231,7 @@ pub(crate) async fn follow_version_move(
             })
             .max_by_key(|archive| {
                 (
-                    same_category(archive, name),
+                    renamed.get(name) == Some(&archive.manifest.name),
                     takes_bundle(archive, &accepted),
                 )
             })
@@ -247,19 +250,10 @@ pub(crate) async fn follow_version_move(
                 .into_iter()
                 .filter_map(|row| Some((row.bundle_name?, row.package_id?))),
         )
-        .filter(|(name, _)| old.contains_key(name))
+        .filter(|(name, _)| renamed.contains_key(name))
         .filter_map(|(name, package_id)| {
             let to = successor(&name, &package_id)?;
             Some((name, package_id, to))
-        })
-        .collect();
-    let renamed: Vec<(String, String)> = old
-        .keys()
-        .filter_map(|name| {
-            let to = archives
-                .iter()
-                .find(|archive| same_category(archive, name))?;
-            Some((name.clone(), to.manifest.name.clone()))
         })
         .collect();
 

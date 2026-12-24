@@ -5200,16 +5200,14 @@ async fn mods_wait_for_their_bundle_to_reach_the_new_version() {
         )]
     };
 
-    seed_bundle_with_pack(
-        &state,
-        renamed_manifest("Other Bundle 26.4.1", "other", vec![]),
-    )
-    .await;
+    let other = |files| renamed_manifest("Other Bundle 26.4.1", "other", files);
+    seed_bundle_with_pack(&state, other(vec![managed_file(false)])).await;
     move_to_26_4_1(&state, cluster_id).await;
     apply_and_install(&state, cluster_id).await;
     assert!(linked(&state, cluster_id, HASH).await);
     assert_eq!(sorted_overrides(&state, cluster_id).await, off(BUNDLE));
 
+    seed_bundle_with_pack(&state, other(vec![])).await;
     let mut opt_in = renamed_manifest(RENAMED, "test", vec![]);
     opt_in.enabled = false;
     seed_bundle_with_pack(&state, opt_in).await;

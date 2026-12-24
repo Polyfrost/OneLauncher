@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::Utc;
 use sqlx::SqlitePool;
 
@@ -381,7 +383,7 @@ pub async fn move_to_bundles(
     pool: &SqlitePool,
     cluster_id: i64,
     packages: &[(String, String, String)],
-    bundles: &[(String, String)],
+    bundles: &HashMap<String, String>,
     mod_type: i64,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;

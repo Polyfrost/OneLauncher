@@ -741,7 +741,7 @@ pub(crate) fn external_ids_by_sha1(
         .collect()
 }
 
-async fn adopt_external_ids(
+pub(crate) async fn adopt_external_ids(
     cluster_id: i64,
     archives: &[BundleArchive],
     ctx: &ContentCtx,

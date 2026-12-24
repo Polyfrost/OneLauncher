@@ -1,3 +1,14 @@
+## 2.16.1 (2026-12-24)
+
+### Fixes
+
+- The back button now names the page it goes to after you go back by [simply-sunny](https://github.com/simply-sunny)
+- Optional bundle mods you turned on now keep updating after an instance moves to a new Minecraft version, and mods the new version no longer includes are removed by [Wyvest](https://github.com/Wyvest)
+- A mod you installed yourself now stays on until the newer version from a bundle has finished downloading
+- Mod updates for your last played instance now download when OneClient opens, and slow downloads ask whether to wait or play
+- Fixed the launcher sometimes using all of the memory on startup by [rozwader](https://github.com/rozwader)
+- The OneClient mod no longer updates bundles itself in instances where the launcher already does by [Wyvest](https://github.com/Wyvest)
+
 ## 2.16.0 (2026-12-17)
 
 ### Features

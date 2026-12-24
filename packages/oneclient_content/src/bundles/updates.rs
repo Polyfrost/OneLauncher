@@ -23,11 +23,11 @@ use futures_util::{FutureExt, StreamExt};
 
 use crate::bundles::install::{
     BUNDLE_INSTALL_CONCURRENCY, BundleVersions, accepted_bundles, bundle_cluster,
-    bundle_file_version, cached_bundle_version, decline_unasked_skyblock, disable_was_deliberate,
-    external_ids_by_sha1, find_override, find_user_suppression, heal_bundle_activity,
-    heal_restores, hidden_flags, install_package_from_bundle, outdated_user_copies,
-    overrides_outside_declined, prefetch_bundle_file, remove_artifact_from_cluster,
-    resolve_bundle_versions, set_artifact_enabled_to, takes_bundle,
+    cached_bundle_version, decline_unasked_skyblock, disable_was_deliberate, external_ids_by_sha1,
+    find_override, find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
+    install_package_from_bundle, outdated_user_copies, overrides_outside_declined,
+    prefetch_bundle_file, remove_artifact_from_cluster, resolve_bundle_versions,
+    set_artifact_enabled_to, takes_bundle,
 };
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
@@ -133,23 +133,16 @@ fn shared_prefetch(
         let key = key.clone();
         async move {
             let fetched = async {
-                let local = cached_bundle_version(&file, &ctx).await;
-                let batch = match (&local, versions, &file.kind) {
-                    (None, Some(versions), BundleFileKind::Managed { .. }) => {
+                let cached = cached_bundle_version(&file, &ctx).await.is_some();
+                let batch = match (versions, &file.kind) {
+                    (Some(versions), BundleFileKind::Managed { .. }) if !cached => {
                         Some(versions.await)
                     }
                     _ => None,
                 };
                 let _permit = ctx.prefetches.permits.acquire().await;
-                let version = match local {
-                    Some(local) => Some(local),
-                    None => bundle_file_version(&file, batch.as_deref(), &ctx)
-                        .await
-                        .map_err(|err| format!("{err:#}"))?,
-                };
-                prefetch_bundle_file(&file, version.as_ref(), meta.as_ref(), Some(&source), &ctx)
+                prefetch_bundle_file(&file, batch.as_deref(), meta.as_ref(), Some(&source), &ctx)
                     .await
-                    .map_err(|err| format!("{err:#}"))
             }
             .await;
             ctx.prefetches
@@ -839,7 +832,7 @@ pub async fn apply_bundle_updates_with(
         match fetched {
             Some(Ok(())) => {}
             Some(Err(err)) => {
-                tracing::debug!(
+                tracing::warn!(
                     cluster_id,
                     package_id = %file.kind.package_id(),
                     error = %err,
@@ -1855,9 +1848,10 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use crate::bundles::install::batch_key;
     use crate::bundles::types::BundleFileType;
     use crate::packages::provider::PackageProviderRegistry;
-    use crate::packages::types::ExternalFile;
+    use crate::packages::types::{ExternalFile, VersionDetail, VersionFile};
 
     async fn test_ctx(dir: &Path) -> (ContentCtx, EventBus, UnboundedReceiver<Event>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1933,6 +1927,76 @@ mod tests {
         .await;
 
         assert!(fetched.expect("waited for the lookup").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_managed_file_downloads_with_the_version_from_the_batch() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _events, _rx) = test_ctx(dir.dir_path()).await;
+        let sha1 = polyio::sha1_bytes(b"jar");
+        let jar = dir.dir_path().join("mod.jar");
+        tokio::fs::write(&jar, b"jar").await.unwrap();
+        artifact_dao::insert_artifact(
+            &ctx.db,
+            &sha1,
+            ContentType::Mod as i64,
+            &jar.to_string_lossy(),
+            "mod.jar",
+            Some(3),
+        )
+        .await
+        .unwrap();
+        let version = VersionDetail {
+            version_id: "aaa".to_string(),
+            project_id: "project".to_string(),
+            name: String::new(),
+            version_number: String::new(),
+            changelog: None,
+            game_versions: Vec::new(),
+            loaders: Vec::new(),
+            published: chrono::Utc::now(),
+            downloads: 0,
+            files: vec![VersionFile {
+                sha1: sha1.clone(),
+                url: String::new(),
+                file_name: "mod.jar".to_string(),
+                primary: true,
+                size: 3,
+                fingerprint: None,
+            }],
+            dependencies: Vec::new(),
+        };
+        let batch = Arc::new(BundleVersions::from([(
+            batch_key(ProviderId::Modrinth, "aaa"),
+            Ok(version),
+        )]));
+        let versions: SharedVersions = futures_util::future::ready(batch).boxed().shared();
+
+        let fetched =
+            shared_prefetch(&managed_file("aaa", &sha1), Some(&versions), None, None, &ctx).await;
+
+        assert_eq!(fetched, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_version_lookup_takes_no_download_slot() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _events, _rx) = test_ctx(dir.dir_path()).await;
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let never: SharedVersions = async move {
+            let _ = started.send(());
+            std::future::pending().await
+        }
+        .boxed()
+        .shared();
+
+        let _task = shared_prefetch(&managed_file("aaa", "a"), Some(&never), None, None, &ctx);
+        waiting.await.unwrap();
+
+        assert_eq!(
+            ctx.prefetches.permits.available_permits(),
+            BUNDLE_INSTALL_CONCURRENCY
+        );
     }
 
     #[tokio::test]

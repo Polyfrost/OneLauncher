@@ -29,6 +29,7 @@ use crate::packages::store::{
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
+use oneclient_net::RequestError;
 
 fn is_base62(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())
@@ -472,9 +473,19 @@ async fn local_bundle_version(
     .then_some(version)
 }
 
-pub(crate) type BundleVersions = HashMap<String, VersionDetail>;
+pub(crate) type BundleVersions = HashMap<String, Result<VersionDetail, String>>;
 
-fn batch_key(provider: ProviderId, version_id: &str) -> String {
+fn worth_single_lookups(err: &ContentError) -> bool {
+    match err {
+        ContentError::Request(RequestError::DeserializeError { .. }) => true,
+        ContentError::Request(RequestError::HttpStatus { status, .. }) => {
+            (400..500).contains(status) && *status != 429
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn batch_key(provider: ProviderId, version_id: &str) -> String {
     format!("{}:{version_id}", provider as i64)
 }
 
@@ -514,7 +525,7 @@ pub(crate) async fn resolve_bundle_versions(
             continue;
         }
         if let Some(version) = cached_bundle_version(file, ctx).await {
-            out.insert(batch_key(*provider, version_id), version);
+            out.insert(batch_key(*provider, version_id), Ok(version));
         } else {
             wanted
                 .entry(*provider)
@@ -531,11 +542,16 @@ pub(crate) async fn resolve_bundle_versions(
             match client.get_versions(chunk, ctx).await {
                 Ok(found) => {
                     for version in found {
-                        out.insert(batch_key(provider, &version.version_id), version);
+                        out.insert(batch_key(provider, &version.version_id), Ok(version));
                     }
                 }
                 Err(err) => {
                     tracing::warn!(%provider, files = chunk.len(), error = %format!("{err:#}"), "could not look up bundle versions in one request");
+                    if !worth_single_lookups(&err) {
+                        for id in chunk {
+                            out.insert(batch_key(provider, id), Err(format!("{err:#}")));
+                        }
+                    }
                 }
             }
         }
@@ -543,26 +559,20 @@ pub(crate) async fn resolve_bundle_versions(
     out
 }
 
-pub(crate) async fn bundle_file_version(
-    file: &BundleFile,
+async fn bundle_file_version(
+    provider: ProviderId,
+    project_id: &str,
+    version_id: &str,
+    sha1: &str,
     batch: Option<&BundleVersions>,
     ctx: &ContentCtx,
-) -> ContentResult<Option<VersionDetail>> {
-    let BundleFileKind::Managed {
-        provider,
-        project_id,
-        version_id,
-        sha1,
-    } = &file.kind
-    else {
-        return Ok(None);
-    };
-    if let Some(version) = batch.and_then(|batch| batch.get(&batch_key(*provider, version_id))) {
-        return Ok(Some(version.clone()));
+) -> Result<VersionDetail, String> {
+    if let Some(version) = batch.and_then(|batch| batch.get(&batch_key(provider, version_id))) {
+        return version.clone();
     }
-    resolve_bundle_version(*provider, project_id, version_id, sha1, ctx)
+    resolve_bundle_version(provider, project_id, version_id, sha1, ctx)
         .await
-        .map(Some)
+        .map_err(|err| format!("{err:#}"))
 }
 
 /// Puts the file in the package cache without linking it to any cluster
@@ -570,11 +580,11 @@ pub(crate) async fn bundle_file_version(
 #[tracing::instrument(level = "debug", skip_all, fields(package_id = %file.kind.package_id()))]
 pub(crate) async fn prefetch_bundle_file(
     file: &BundleFile,
-    version: Option<&VersionDetail>,
+    batch: Option<&BundleVersions>,
     meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
-) -> ContentResult<()> {
+) -> Result<(), String> {
     match &file.kind {
         BundleFileKind::Managed {
             provider,
@@ -589,19 +599,18 @@ pub(crate) async fn prefetch_bundle_file(
                 file.content_type(),
             )
             .await;
-            let version = match version {
-                Some(version) => version.clone(),
-                None => {
-                    resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?
-                }
-            };
+            let version =
+                bundle_file_version(*provider, project_id, version_id, sha1, batch, ctx).await?;
             PackageStore::download_and_cache(
                 *provider, &project, &version, false, meta, child, ctx,
             )
-            .await?;
+            .await
+            .map_err(|err| format!("{err:#}"))?;
         }
         BundleFileKind::External { file: ext, .. } => {
-            crate::packages::store::download_external(ext, false, meta, child, ctx).await?;
+            crate::packages::store::download_external(ext, false, meta, child, ctx)
+                .await
+                .map_err(|err| format!("{err:#}"))?;
         }
     }
     Ok(())
@@ -1007,16 +1016,25 @@ pub(crate) async fn outdated_user_copies(
         let BundleFileKind::Managed {
             provider,
             project_id,
-            ..
+            version_id,
+            sha1,
         } = &file.kind
         else {
             continue;
         };
-        let shipped = match bundle_file_version(file, Some(&batch), ctx).await {
-            Ok(Some(shipped)) => shipped,
-            Ok(None) => continue,
+        let shipped = match bundle_file_version(
+            *provider,
+            project_id,
+            version_id,
+            sha1,
+            Some(&batch),
+            ctx,
+        )
+        .await
+        {
+            Ok(shipped) => shipped,
             Err(err) => {
-                tracing::warn!(cluster_id, project_id, error = %format!("{err:#}"), "could not read the shipped version, leaving the user's copy on");
+                tracing::warn!(cluster_id, project_id, error = %err, "could not read the shipped version, leaving the user's copy on");
                 kept.extend(copies.iter().map(|copy| copy.hash.clone()));
                 continue;
             }
@@ -2696,7 +2714,7 @@ mod tests {
 
     struct BatchOnly {
         batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        fail: bool,
+        fail: Option<u16>,
     }
 
     fn batch_version(version_id: &str) -> VersionDetail {
@@ -2769,10 +2787,13 @@ mod tests {
         ) -> ContentResult<Vec<VersionDetail>> {
             self.batches
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.fail {
-                return Err(ContentError::InvalidData {
-                    reason: "api down".to_string(),
-                });
+            if let Some(status) = self.fail {
+                return Err(RequestError::HttpStatus {
+                    status,
+                    url: String::new(),
+                    snippet: "batch failed".to_string(),
+                }
+                .into());
             }
             Ok(version_ids
                 .iter()
@@ -2800,7 +2821,7 @@ mod tests {
 
     async fn batch_ctx(
         dir: &std::path::Path,
-        fail: bool,
+        fail: Option<u16>,
     ) -> (ContentCtx, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let batches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut providers = crate::packages::PackageProviderRegistry::new();
@@ -2835,10 +2856,27 @@ mod tests {
         }
     }
 
+    async fn version_of(
+        file: &BundleFile,
+        versions: &BundleVersions,
+        ctx: &ContentCtx,
+    ) -> Result<VersionDetail, String> {
+        let BundleFileKind::Managed {
+            provider,
+            project_id,
+            version_id,
+            sha1,
+        } = &file.kind
+        else {
+            unreachable!()
+        };
+        bundle_file_version(*provider, project_id, version_id, sha1, Some(versions), ctx).await
+    }
+
     #[tokio::test]
     async fn bundle_versions_come_from_one_request() {
         let dir = polyio::tempdir().await.unwrap();
-        let (ctx, batches) = batch_ctx(dir.dir_path(), false).await;
+        let (ctx, batches) = batch_ctx(dir.dir_path(), None).await;
         let files = [
             managed("aaa", b"a"),
             managed("bbb", b"b"),
@@ -2849,23 +2887,15 @@ mod tests {
 
         assert_eq!(batches.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(versions.len(), 2);
-        let found = bundle_file_version(&files[0], Some(&versions), &ctx)
-            .await
-            .unwrap()
-            .unwrap();
+        let found = version_of(&files[0], &versions, &ctx).await.unwrap();
         assert_eq!(found.version_id, "aaa");
-        assert!(
-            bundle_file_version(&files[1], Some(&versions), &ctx)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(version_of(&files[1], &versions, &ctx).await.is_ok());
     }
 
     #[tokio::test]
     async fn identical_bytes_in_two_releases_keep_their_own_version() {
         let dir = polyio::tempdir().await.unwrap();
-        let (ctx, _) = batch_ctx(dir.dir_path(), false).await;
+        let (ctx, _) = batch_ctx(dir.dir_path(), None).await;
         let files = [managed("aaa", b"same"), managed("bbb", b"same")];
 
         let versions = resolve_bundle_versions(&files, &ctx).await;
@@ -2874,10 +2904,7 @@ mod tests {
             let BundleFileKind::Managed { version_id, .. } = &file.kind else {
                 unreachable!()
             };
-            let found = bundle_file_version(file, Some(&versions), &ctx)
-                .await
-                .unwrap()
-                .unwrap();
+            let found = version_of(file, &versions, &ctx).await.unwrap();
             assert_eq!(&found.version_id, version_id);
         }
     }
@@ -2885,22 +2912,34 @@ mod tests {
     #[tokio::test]
     async fn a_file_the_batch_missed_is_looked_up_on_its_own() {
         let dir = polyio::tempdir().await.unwrap();
-        let (ctx, _) = batch_ctx(dir.dir_path(), false).await;
+        let (ctx, _) = batch_ctx(dir.dir_path(), None).await;
         let files = [managed("aaa", b"a"), managed("gone", b"c")];
 
         let versions = resolve_bundle_versions(&files, &ctx).await;
 
         assert!(!versions.contains_key(&batch_key(ProviderId::Modrinth, "gone")));
-        let err = bundle_file_version(&files[1], Some(&versions), &ctx)
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("no such version"));
+        let err = version_of(&files[1], &versions, &ctx).await.unwrap_err();
+        assert!(err.contains("no such version"));
     }
 
     #[tokio::test]
-    async fn a_failed_lookup_leaves_files_to_their_own_lookup() {
+    async fn an_unavailable_provider_fails_the_files_without_asking_again() {
         let dir = polyio::tempdir().await.unwrap();
-        let (ctx, batches) = batch_ctx(dir.dir_path(), true).await;
+        let (ctx, _) = batch_ctx(dir.dir_path(), Some(503)).await;
+        let files = [managed("aaa", b"a"), managed("bbb", b"b")];
+
+        let versions = resolve_bundle_versions(&files, &ctx).await;
+
+        for file in &files {
+            let err = version_of(file, &versions, &ctx).await.unwrap_err();
+            assert!(err.contains("batch failed"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_batch_leaves_files_to_their_own_lookup() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, batches) = batch_ctx(dir.dir_path(), Some(400)).await;
         let files = [managed("aaa", b"a"), managed("bbb", b"b")];
 
         let versions = resolve_bundle_versions(&files, &ctx).await;
@@ -2908,17 +2947,15 @@ mod tests {
         assert_eq!(batches.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(versions.is_empty());
         for file in &files {
-            let err = bundle_file_version(file, Some(&versions), &ctx)
-                .await
-                .unwrap_err();
-            assert!(format!("{err:#}").contains("no such version"));
+            let err = version_of(file, &versions, &ctx).await.unwrap_err();
+            assert!(err.contains("no such version"));
         }
     }
 
     #[tokio::test]
     async fn a_cached_bundle_file_needs_no_request() {
         let dir = polyio::tempdir().await.unwrap();
-        let (ctx, batches) = batch_ctx(dir.dir_path(), true).await;
+        let (ctx, batches) = batch_ctx(dir.dir_path(), Some(503)).await;
         let file = managed("cached", b"cached jar");
         let BundleFileKind::Managed { sha1, .. } = &file.kind else {
             unreachable!()

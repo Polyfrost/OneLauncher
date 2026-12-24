@@ -34,27 +34,51 @@ fn app_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-pub fn default_root() -> Option<PathBuf> {
+/// The game data folder XMCL is set to use
+fn configured_root() -> Option<PathBuf> {
     let app = app_dir()?;
     let root = std::fs::read_to_string(app.join("root"))
         .ok()
         .map(|text| super::tidy_path(&text))
         .filter(|dir| dir.is_dir())
         .unwrap_or(app);
-    looks_like_root(&root).then_some(root)
+    Some(root)
+}
+
+pub fn default_root() -> Option<PathBuf> {
+    configured_root().filter(|root| looks_like_root(root))
+}
+
+fn is_instance(dir: &Path) -> bool {
+    // ATLauncher and the FTB App also write `instance.json`; XMCL's alone
+    // has `runtime`
+    std::fs::read_to_string(dir.join(INSTANCE_FILE))
+        .is_ok_and(|text| text.contains("\"runtime\""))
 }
 
 pub fn looks_like_root(root: &Path) -> bool {
-    std::fs::read_dir(root.join("instances")).is_ok_and(|mut entries| {
-        entries.any(|entry| {
-            entry.is_ok_and(|e| {
-                let file = e.path().join(INSTANCE_FILE);
-                // ATLauncher and the FTB App also write `instance.json`;
-                // XMCL's alone has `runtime`
-                std::fs::read_to_string(file).is_ok_and(|text| text.contains("\"runtime\""))
-            })
+    let own = std::fs::read_dir(root.join("instances"))
+        .is_ok_and(|mut entries| entries.any(|entry| entry.is_ok_and(|e| is_instance(&e.path()))));
+    // Every instance can be kept elsewhere. The app folder's list only speaks
+    // for the root XMCL uses, not for any folder the player points at
+    own || lists_instance(root)
+        || configured_root().is_some_and(|used| super::same_folder(&used, root))
+            && app_dir().is_some_and(|app| lists_instance(&app))
+}
+
+/// Whether the `instances.json` in `dir` names an instance that is there
+fn lists_instance(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("instances.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|listing| {
+            listing["instances"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|path| is_instance(&super::tidy_path(path)))
         })
-    })
 }
 
 #[tracing::instrument]
@@ -233,6 +257,25 @@ mod tests {
             .await
             .unwrap();
         polyio::write(path, body.as_bytes().to_vec()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_root_whose_instances_all_live_elsewhere_is_read() {
+        let dir = polyio::tempdir().await.unwrap();
+        let root = dir.dir_path().join(".minecraftx");
+        let away = dir.dir_path().join("drive/Away");
+        let listing = serde_json::json!({ "instances": [away.to_string_lossy()] });
+        write(root.join("instances.json"), &listing.to_string()).await;
+        assert!(!looks_like_root(&root));
+        write(
+            away.join("instance.json"),
+            r#"{"name":"Away","runtime":{"minecraft":"1.21.4"}}"#,
+        )
+        .await;
+        assert!(looks_like_root(&root));
+        let detection = detect_at(&root).await.unwrap().unwrap();
+        assert_eq!(detection.instances.len(), 1);
+        assert_eq!(detection.instances[0].name, "Away");
     }
 
     #[tokio::test]

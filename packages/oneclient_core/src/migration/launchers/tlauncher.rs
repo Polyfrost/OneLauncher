@@ -41,24 +41,37 @@ fn system_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Java `.properties`: `key=value`, `\` escapes (`C\:\\Users`)
+/// Java `.properties`: `key=value`, `\` escapes (`C\:\\Users`), and `\u00E9`
+/// in UTF-16 for anything past ASCII
 pub(super) fn parse_properties(text: &str) -> HashMap<String, String> {
     let unescape = |s: &str| {
-        let mut out = String::with_capacity(s.len());
-        let mut chars = s.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some(other) => out.push(other),
-                    None => {}
-                }
-            } else {
-                out.push(c);
+        let mut out: Vec<u16> = Vec::with_capacity(s.len());
+        let push = |out: &mut Vec<u16>, c: char| out.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+        let mut rest = s.chars();
+        while let Some(c) = rest.next() {
+            if c != '\\' {
+                push(&mut out, c);
+                continue;
+            }
+            match rest.next() {
+                Some('n') => push(&mut out, '\n'),
+                Some('t') => push(&mut out, '\t'),
+                Some('u') => match rest
+                    .as_str()
+                    .get(..4)
+                    .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+                {
+                    Some(unit) => {
+                        out.push(unit);
+                        rest = rest.as_str()[4..].chars();
+                    }
+                    None => push(&mut out, 'u'),
+                },
+                Some(other) => push(&mut out, other),
+                None => {}
             }
         }
-        out
+        String::from_utf16_lossy(&out)
     };
     text.lines()
         .map(str::trim)
@@ -341,6 +354,9 @@ mod tests {
         );
         assert_eq!(props["minecraft.gamedir"], "C:\\Games\\mc");
         assert_eq!(props["minecraft.size"], "925;530");
+        let props = parse_properties("a=C\\:\\\\Jos\\u00E9\\\\\\uD83C\\uDFAE\nb=\\uXYZ\n");
+        assert_eq!(props["a"], "C:\\José\\🎮");
+        assert_eq!(props["b"], "uXYZ");
     }
 
     #[tokio::test]

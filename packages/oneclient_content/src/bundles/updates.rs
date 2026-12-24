@@ -22,11 +22,11 @@ use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt};
 
 use crate::bundles::install::{
-    BUNDLE_INSTALL_CONCURRENCY, accepted_bundles, bundle_cluster, decline_unasked_skyblock,
-    disable_was_deliberate, external_ids_by_sha1, find_override, find_user_suppression,
-    heal_bundle_activity, heal_restores, hidden_flags, install_package_from_bundle,
-    outdated_user_copies, overrides_outside_declined, prefetch_bundle_file,
-    remove_artifact_from_cluster, set_artifact_enabled_to, takes_bundle,
+    BUNDLE_INSTALL_CONCURRENCY, accepted_bundles, adopt_external_ids, bundle_cluster,
+    decline_unasked_skyblock, detach_artifact, disable_was_deliberate, external_ids_by_sha1,
+    find_override, find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
+    install_package_from_bundle, outdated_user_copies, overrides_outside_declined,
+    prefetch_bundle_file, remove_artifact_from_cluster, set_artifact_enabled_to, takes_bundle,
 };
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
@@ -176,13 +176,103 @@ pub async fn check_bundle_updates(
             ..Default::default()
         });
     }
-    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
     let archives = bundles
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
+    follow_version_move(&cluster, &archives, ctx).await?;
+    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let outdated = outdated_user_copies(cluster_id, &archives, &archives, false, ctx).await?;
     check_bundle_updates_inner(cluster_id, &archives, ctx, &overrides, &outdated).await
+}
+
+/// A bundle with no counterpart among `archives` keeps its files and choices,
+/// as it may not be published for the new version yet
+#[tracing::instrument(level = "debug", skip_all, fields(cluster_id = cluster.id))]
+pub(crate) async fn follow_version_move(
+    cluster: &ClusterRow,
+    archives: &[BundleArchive],
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    if archives.is_empty() {
+        return Ok(());
+    }
+    let cluster_id = cluster.id;
+    let renamed: HashMap<String, String> = bundle_catalog_dao::list_moved_from(
+        &ctx.db,
+        cluster_id,
+        &cluster.mc_version,
+        cluster.mc_loader,
+        ContentType::Mod as i64,
+    )
+    .await?
+    .into_iter()
+    .filter_map(|(name, category)| {
+        let category = category?;
+        let to = archives.iter().find(|archive| {
+            let candidate = archive.manifest.category.trim();
+            candidate.eq_ignore_ascii_case(category.trim())
+        })?;
+        Some((name, to.manifest.name.clone()))
+    })
+    .collect();
+    if renamed.is_empty() {
+        return Ok(());
+    }
+    adopt_external_ids(cluster_id, archives, ctx).await?;
+
+    let accepted = accepted_bundles(cluster_id, ctx).await?;
+    let successor = |name: &str, package_id: &str| {
+        archives
+            .iter()
+            .filter(|archive| {
+                let mut files = archive.manifest.files.iter();
+                files.any(|file| file.kind.package_id() == package_id)
+            })
+            .max_by_key(|archive| {
+                (
+                    renamed.get(name) == Some(&archive.manifest.name),
+                    takes_bundle(archive, &accepted),
+                )
+            })
+            .map(|archive| archive.manifest.name.clone())
+    };
+
+    let mut overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    overrides
+        .sort_by_key(|row| OverrideType::parse(&row.override_type) == Some(OverrideType::Enabled));
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let packages: Vec<(String, String, String)> = overrides
+        .into_iter()
+        .map(|row| (row.bundle_name, row.package_id))
+        .chain(
+            tracked
+                .into_iter()
+                .filter_map(|row| Some((row.bundle_name?, row.package_id?))),
+        )
+        .filter(|(name, _)| renamed.contains_key(name))
+        .filter_map(|(name, package_id)| {
+            let to = successor(&name, &package_id)?;
+            Some((name, package_id, to))
+        })
+        .collect();
+
+    bundle_dao::move_to_bundles(
+        &ctx.db,
+        cluster_id,
+        &packages,
+        &renamed,
+        ContentType::Mod as i64,
+    )
+    .await?;
+    if !packages.is_empty() {
+        tracing::info!(
+            cluster_id,
+            packages = packages.len(),
+            "moved bundle choices to the bundles of the new game version"
+        );
+    }
+    Ok(())
 }
 
 /// Local only nothing tracked and nothing opted into is a cluster no bundle can
@@ -711,6 +801,7 @@ pub async fn apply_bundle_updates_with(
     let archives = &bundles
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
+    follow_version_move(&cluster, archives, ctx).await?;
     // Must run first
     // the check below never consults `enabled` so unrecorded disables would
     // read as healthy and be left untouched
@@ -838,7 +929,8 @@ pub async fn apply_bundle_updates_with(
         {
             continue;
         }
-        match remove_artifact_from_cluster(cluster_id, &removal.hash, false, ctx).await {
+        // Keeps the user's choice, as a later bundle can ship the mod again
+        match detach_artifact(cluster_id, &removal.hash, ctx).await {
             Ok(()) => result.removals_applied.push(removal),
             Err(err) => {
                 tracing::warn!(

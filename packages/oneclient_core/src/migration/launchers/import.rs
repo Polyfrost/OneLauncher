@@ -2060,6 +2060,7 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
         polyio::create_dir_all(parent).await?;
     }
     let mut backup = false;
+    let mut servers = None;
     match tokio::fs::symlink_metadata(dst).await {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
@@ -2072,12 +2073,13 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
             {
                 return Ok(());
             }
-            // An empty list would only put the player's own servers away
-            if dst.file_name().is_some_and(|name| name == "servers.dat")
-                && super::nbt_peek::server_addresses(&polyio::read(src).await?)
-                    .is_some_and(|servers| servers.is_empty())
-            {
-                return Ok(());
+            // OneClient's versions share one list, so the servers there stay in it
+            if dst.file_name().is_some_and(|name| name == "servers.dat") {
+                let list = polyio::read(src).await?;
+                if super::nbt_peek::server_addresses(&list).is_some_and(|found| found.is_empty()) {
+                    return Ok(());
+                }
+                servers = super::nbt_peek::with_servers_of(&list, &polyio::read(dst).await?);
             }
             backup = true;
         }
@@ -2089,7 +2091,10 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
     let id = uuid::Uuid::new_v4();
     let incoming = dst.with_file_name(format!(".{id}.import"));
     let result = async {
-        polyio::copy(src, &incoming).await?;
+        match servers {
+            Some(list) => polyio::write(&incoming, list).await?,
+            None => polyio::copy(src, &incoming).await.map(drop)?,
+        }
         if backup {
             keep_existing(dst).await?;
         }
@@ -2127,10 +2132,13 @@ async fn keep_packs_in_place(
             continue;
         };
         let there = game_dir.join(file.content_type.folder_name()).join(name);
-        if !tokio::fs::symlink_metadata(&there)
-            .await
-            .is_ok_and(|meta| meta.is_file())
-        {
+        let Ok(meta) = tokio::fs::symlink_metadata(&there).await else {
+            continue;
+        };
+        // The packs folder can be a link into another launcher's, whose files
+        // and links stay as they are
+        let ours = in_our_folders(game_dir, there.parent().unwrap_or(game_dir)).await;
+        if meta.is_dir() || (ours && !meta.is_file()) {
             continue;
         }
         let same = polyio::sha1_file(&there)
@@ -2139,8 +2147,7 @@ async fn keep_packs_in_place(
         if same {
             continue;
         }
-        // The packs folder can be a link into another launcher's, whose files stay as they are
-        let kept = if in_our_folders(game_dir, &there).await {
+        let kept = if ours {
             keep_existing(&there).await
         } else {
             Err(std::io::Error::other("The pack belongs to another folder").into())

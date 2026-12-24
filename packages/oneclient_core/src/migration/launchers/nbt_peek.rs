@@ -1,5 +1,8 @@
 //! Just enough NBT to read the server list out of an uncompressed
-//! `servers.dat`, for counting it on the import screens
+//! `servers.dat`, for counting it on the import screens and for keeping the
+//! servers of two lists
+
+use std::ops::Range;
 
 const TAG_END: u8 = 0;
 const TAG_BYTE: u8 = 1;
@@ -119,9 +122,53 @@ impl<'a> Reader<'a> {
     }
 }
 
+struct ServerList {
+    /// Where the number of entries is, and what follows the last one starts
+    count_at: usize,
+    end: usize,
+    /// Each entry's bytes, and its address when the game lists it
+    entries: Vec<(Range<usize>, Option<String>)>,
+}
+
 /// The addresses in a `servers.dat`, in the order the game lists them;
 /// `None` when the file is not the uncompressed NBT the game writes
 pub(super) fn server_addresses(bytes: &[u8]) -> Option<Vec<String>> {
+    let entries = server_list(bytes)?.map_or_else(Vec::new, |list| list.entries);
+    Some(entries.into_iter().filter_map(|(_, ip)| ip).collect())
+}
+
+/// `list` with the servers only `other` has added at its end; `None` when
+/// there are none, or either file can't be read
+pub(super) fn with_servers_of(list: &[u8], other: &[u8]) -> Option<Vec<u8>> {
+    let into = server_list(list)??;
+    let from = server_list(other)??;
+    let known = |ip: &String| {
+        into.entries
+            .iter()
+            .any(|(_, there)| there.as_ref().is_some_and(|t| t.eq_ignore_ascii_case(ip)))
+    };
+    let missing: Vec<&Range<usize>> = from
+        .entries
+        .iter()
+        .filter(|(_, ip)| ip.as_ref().is_some_and(|ip| !known(ip)))
+        .map(|(entry, _)| entry)
+        .collect();
+    if into.entries.is_empty() || missing.is_empty() {
+        return None;
+    }
+    let count = i32::try_from(into.entries.len() + missing.len()).ok()?;
+    let mut out = list[..into.count_at].to_vec();
+    out.extend(count.to_be_bytes());
+    out.extend(&list[into.count_at + 4..into.end]);
+    for entry in missing {
+        out.extend(&other[entry.clone()]);
+    }
+    out.extend(&list[into.end..]);
+    Some(out)
+}
+
+/// `Some(None)` for a readable file without a list
+fn server_list(bytes: &[u8]) -> Option<Option<ServerList>> {
     let mut reader = Reader { bytes, at: 0 };
     if reader.u8()? != TAG_COMPOUND {
         return None;
@@ -130,23 +177,27 @@ pub(super) fn server_addresses(bytes: &[u8]) -> Option<Vec<String>> {
     loop {
         let tag = reader.u8()?;
         if tag == TAG_END {
-            // No list at all: an empty server list
-            return Some(Vec::new());
+            return Some(None);
         }
         let name = reader.string()?;
         if tag == TAG_LIST && name == "servers" {
             let inner = reader.u8()?;
+            let count_at = reader.at;
             let n = reader.len()?;
             if n > 0 && inner != TAG_COMPOUND {
                 return None;
             }
-            let mut found = Vec::with_capacity(n.min(1024));
+            let mut entries = Vec::with_capacity(n.min(1024));
             for _ in 0..n {
-                if let Some(ip) = reader.server_ip()? {
-                    found.push(ip);
-                }
+                let start = reader.at;
+                let ip = reader.server_ip()?;
+                entries.push((start..reader.at, ip));
             }
-            return Some(found);
+            return Some(Some(ServerList {
+                count_at,
+                end: reader.at,
+                entries,
+            }));
         }
         reader.skip_payload(tag, 0)?;
     }
@@ -208,6 +259,26 @@ pub(super) mod tests {
         let read = server_addresses(&servers_dat(&refs)).unwrap();
         assert_eq!(read.len(), 40);
         assert_eq!(read[39], "play39.example.org");
+    }
+
+    #[test]
+    fn two_lists_keep_every_server_once() {
+        let new = servers_dat(&[("A", "a.example"), ("B", "b.example")]);
+        let old = servers_dat(&[
+            ("B", "B.example"),
+            ("Minecraft Server", "direct.example"),
+            ("C", "c.example"),
+        ]);
+        assert_eq!(
+            with_servers_of(&new, &old),
+            Some(servers_dat(&[
+                ("A", "a.example"),
+                ("B", "b.example"),
+                ("C", "c.example"),
+            ]))
+        );
+        assert_eq!(with_servers_of(&new, &new), None);
+        assert_eq!(with_servers_of(&new, &old[..old.len() - 6]), None);
     }
 
     #[test]

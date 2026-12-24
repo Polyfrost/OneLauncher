@@ -489,6 +489,20 @@ async fn a_pack_already_in_place_is_kept_beside_an_imported_one_of_its_name() {
 }
 
 #[tokio::test]
+async fn a_second_imported_server_list_joins_the_first() {
+    use super::super::nbt_peek::{server_addresses, tests::servers_dat};
+    let tmp = polyio::tempdir().await.unwrap();
+    let dest = tmp.dir_path().join("game/servers.dat");
+    for (from, ip) in [("a", "a.example"), ("b", "b.example")] {
+        let src = tmp.dir_path().join(from);
+        std::fs::write(&src, servers_dat(&[(from, ip)])).unwrap();
+        copy_file(&src, &dest).await.unwrap();
+    }
+    let both = server_addresses(&std::fs::read(&dest).unwrap()).unwrap();
+    assert_eq!(both, ["b.example", "a.example"]);
+}
+
+#[tokio::test]
 async fn a_pack_in_another_launchers_linked_folder_is_left_alone() {
     let tmp = polyio::tempdir().await.unwrap();
     let root = tmp.dir_path();

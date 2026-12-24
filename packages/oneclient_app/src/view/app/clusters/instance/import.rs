@@ -40,8 +40,11 @@ impl Component for ImportStep {
 
         let mut detections = found;
         for added in extra.read().iter() {
-            if !detections.iter().any(|d| d.root == added.root) {
-                detections.push(added.clone());
+            match detections.iter_mut().find(|d| d.root == added.root) {
+                // Read by hand since, like once its drive was back
+                Some(known) if known.problem.is_some() => *known = added.clone(),
+                Some(_) => {}
+                None => detections.push(added.clone()),
             }
         }
 
@@ -172,7 +175,9 @@ fn choose_folder_button(
                 let found = off_ui(async move {
                     let detection = detect_external_folder(root).await?;
                     let already = detection.as_ref().is_some_and(|detection| {
-                        listed.iter().any(|known| known.covers(detection))
+                        listed
+                            .iter()
+                            .any(|known| known.problem.is_none() && known.covers(detection))
                     });
                     Ok::<_, oneclient_core::LauncherError>((detection, already))
                 })

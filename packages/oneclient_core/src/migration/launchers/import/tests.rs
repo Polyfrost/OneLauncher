@@ -1236,28 +1236,32 @@ async fn a_world_open_in_the_game_is_left_out_and_named() {
 
 #[tokio::test]
 async fn a_world_played_while_it_was_copied_is_named() {
-    let src = polyio::tempdir().await.unwrap();
-    let dst = polyio::tempdir().await.unwrap();
-    let (src, dst) = (src.dir_path(), dst.dir_path());
-    touch(src.join("saves/World/session.lock")).await;
-    for n in 0..300 {
-        touch(src.join(format!("saves/World/region/{n}.mca"))).await;
-    }
-    let mut skipped = Vec::new();
-    // Opened and closed again before the copy is done
-    let play = async {
-        while !dst.join("saves/World/region").exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    for changed in ["session.lock", "level.dat"] {
+        let src = polyio::tempdir().await.unwrap();
+        let dst = polyio::tempdir().await.unwrap();
+        let (src, dst) = (src.dir_path(), dst.dir_path());
+        for file in ["session.lock", "level.dat"] {
+            touch(src.join("saves/World").join(file)).await;
         }
-        let lock = std::fs::File::options()
-            .write(true)
-            .open(src.join("saves/World/session.lock"))
-            .unwrap();
-        lock.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
-            .unwrap();
-    };
-    tokio::join!(copy_tree(src, dst, src, &[], &mut skipped), play);
-    assert_eq!(skipped, ["saves/World (opened in Minecraft while copying)"]);
+        for n in 0..300 {
+            touch(src.join(format!("saves/World/region/{n}.mca"))).await;
+        }
+        let mut skipped = Vec::new();
+        // Opened and closed again, or saved by an old version, before the copy is done
+        let play = async {
+            while !dst.join("saves/World/region").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let lock = std::fs::File::options()
+                .write(true)
+                .open(src.join("saves/World").join(changed))
+                .unwrap();
+            lock.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+                .unwrap();
+        };
+        tokio::join!(copy_tree(src, dst, src, &[], &mut skipped), play);
+        assert_eq!(skipped, ["saves/World (played in Minecraft while copying)"]);
+    }
 }
 
 #[tokio::test]

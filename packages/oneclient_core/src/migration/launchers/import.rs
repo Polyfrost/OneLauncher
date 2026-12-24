@@ -1612,7 +1612,7 @@ async fn copy_tree_except(
                 continue;
             }
             if in_saves {
-                worlds.push((child_src.clone(), last_opened(&child_src)));
+                worlds.push((child_src.clone(), last_played(&child_src)));
             }
             // Never combine the level or region files of two distinct worlds.
             if in_saves
@@ -1668,20 +1668,24 @@ async fn copy_tree_except(
     // What came over of such a world can be from two moments
     for (world, _) in worlds
         .iter()
-        .filter(|(world, before)| world_is_open(world) || last_opened(world) != *before)
+        .filter(|(world, before)| world_is_open(world) || last_played(world) != *before)
     {
         skipped.push(format!(
-            "{} (opened in Minecraft while copying)",
+            "{} (played in Minecraft while copying)",
             shown(world)
         ));
     }
 }
 
-/// When the game last opened the world: it writes this file every time
-fn last_opened(world: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(world.join("session.lock"))
-        .and_then(|lock| lock.modified())
-        .ok()
+/// When the game last opened and last saved the world: it writes the one file
+/// each time it opens it, the other with every save. Old versions like 1.8.9
+/// hold no lock that would tell
+fn last_played(world: &Path) -> [Option<std::time::SystemTime>; 2] {
+    ["session.lock", "level.dat"].map(|file| {
+        std::fs::metadata(world.join(file))
+            .and_then(|file| file.modified())
+            .ok()
+    })
 }
 
 /// Whether a running game holds the world's lock, where the system tells
